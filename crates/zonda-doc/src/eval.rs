@@ -19,6 +19,7 @@ use crate::shader::{
     ClipTransitionBinding, EvaluatedFilteredLayer, EvaluatedTransitionInput,
     EvaluatedTransitionLayer, EvaluatedVisualSource, read_shader_effects_ext,
 };
+use crate::shape::{EvaluatedShapeLayer, ShapeFill, TimedShapeLayer};
 use crate::variables::{LayerProperty, VariableType, VariableValue};
 
 /// Pure evaluated image draw call emitted by static Composition evaluation at `t = 0`.
@@ -83,6 +84,7 @@ pub enum EvaluatedLayer {
     Text(EvaluatedTextLayer),
     Audio(EvaluatedAudioLayer),
     Caption(EvaluatedCaptionLayer),
+    Shape(EvaluatedShapeLayer),
     /// A visual layer/clip wrapped with one or more validated runtime `.wgsl` filter passes.
     Filtered(Box<EvaluatedFilteredLayer>),
     /// Two overlapping visual clips composited through a validated runtime `.wgsl` transition pass.
@@ -172,7 +174,8 @@ impl EvaluatedFrame {
                 EvaluatedLayer::Image(_)
                 | EvaluatedLayer::Text(_)
                 | EvaluatedLayer::Audio(_)
-                | EvaluatedLayer::Caption(_) => {}
+                | EvaluatedLayer::Caption(_)
+                | EvaluatedLayer::Shape(_) => {}
             }
         }
         out
@@ -789,6 +792,51 @@ fn eval_timed_timeline(
         }
     }
 
+    // Evaluate active visible timed Shape overlays in author order on top of tracks.
+    for timed_shape in project.timed_shapes(composition_id) {
+        let TimedShapeLayer {
+            id: shape_id,
+            name: _,
+            timeline_in: _,
+            duration: _,
+            visible,
+            locked: _,
+            opacity,
+            transform,
+            shape,
+            fill_variable,
+            stroke_variable,
+        } = timed_shape;
+
+        if !*visible {
+            continue;
+        }
+        let range = timed_shape.timeline_range()?;
+        if !range.contains(t) {
+            continue;
+        }
+
+        let mut resolved_shape = shape.clone();
+        if let Some(fill_var_id) = fill_variable {
+            let color = resolve_color_variable_by_id(project, fill_var_id)?;
+            resolved_shape.fill = ShapeFill::Solid(color);
+        }
+        if let Some(stroke_var_id) = stroke_variable {
+            let color = resolve_color_variable_by_id(project, stroke_var_id)?;
+            if let Some(stroke) = &mut resolved_shape.stroke {
+                stroke.color = color;
+            }
+        }
+        resolved_shape.validate()?;
+
+        evaluated_layers.push(EvaluatedLayer::Shape(EvaluatedShapeLayer {
+            layer_id: shape_id.clone(),
+            shape: resolved_shape,
+            transform: *transform,
+            opacity: *opacity,
+        }));
+    }
+
     // Evaluate active unmuted audio clips on explicit AudioTracks for this timed Composition.
     for audio_track in project.audio_tracks(composition_id) {
         let AudioTrack {
@@ -1326,6 +1374,36 @@ fn eval_page_inner(
                     opacity: resolved_opacity,
                 })
             }
+            LayerKind::Shape(shape) => {
+                let mut resolved_shape = shape.clone();
+                if let Some(bound_fill) = resolve_bound_color(
+                    project,
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    LayerProperty::ShapeFillColor,
+                )? {
+                    resolved_shape.fill = ShapeFill::Solid(bound_fill);
+                }
+                if let Some(bound_stroke) = resolve_bound_color(
+                    project,
+                    composition_id,
+                    page_id,
+                    layer_id,
+                    LayerProperty::ShapeStrokeColor,
+                )? && let Some(stroke) = &mut resolved_shape.stroke
+                {
+                    stroke.color = bound_stroke;
+                }
+                resolved_shape.validate()?;
+
+                EvaluatedVisualSource::Shape(EvaluatedShapeLayer {
+                    layer_id: layer_id.clone(),
+                    shape: resolved_shape,
+                    transform: *transform,
+                    opacity: resolved_opacity,
+                })
+            }
         };
 
         let filters = match shader_effects_ext.as_ref() {
@@ -1365,6 +1443,26 @@ fn resolve_bound_value<'a>(
         });
     };
     Ok(Some((var_id.as_str(), &variable.value)))
+}
+
+fn resolve_color_variable_by_id(
+    project: &Project,
+    var_id: &crate::variables::VariableId,
+) -> Result<ColorRgba, DocError> {
+    let Some(variable) = project.variables.get(var_id) else {
+        return Err(DocError::MissingReference {
+            kind: "variable",
+            id: var_id.as_str().to_string(),
+        });
+    };
+    match &variable.value {
+        VariableValue::Color(color) => Ok(*color),
+        other => Err(DocError::VariableTypeMismatch {
+            variable_id: var_id.as_str().to_string(),
+            expected: VariableType::Color,
+            actual: other.value_type(),
+        }),
+    }
 }
 
 fn resolve_bound_color(
@@ -1562,6 +1660,7 @@ fn wrap_visual_source_with_filters(
             EvaluatedVisualSource::Video(vid) => EvaluatedLayer::Video(vid),
             EvaluatedVisualSource::Text(txt) => EvaluatedLayer::Text(txt),
             EvaluatedVisualSource::Caption(cap) => EvaluatedLayer::Caption(cap),
+            EvaluatedVisualSource::Shape(shp) => EvaluatedLayer::Shape(shp),
         }
     } else {
         EvaluatedLayer::Filtered(Box::new(EvaluatedFilteredLayer { source, filters }))

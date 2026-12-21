@@ -13,24 +13,28 @@ use serde_json::{Value, json};
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
-    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
+    AudioSynthRequest, AudioSynthResult, ConsolidateMediaHostRequest, CreateBrandKitHostRequest,
+    CreateProjectHostRequest, CreateSnapshotHostRequest, DeleteProjectHostRequest,
+    DescribeCommandsRequest, EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture,
+    ImageGenRequest, ImageGenResult, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest,
+    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
+    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER,
+    MCP_TOOL_AUDIO_SYNTH, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
     MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE,
+    MCP_TOOL_IMPORT_MEDIA, MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS,
+    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
-    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
-    RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
-    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
-    zonda_mcp_tool_descriptors,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT,
+    MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN,
+    InspectLayoutDiagnosticsRequest, InspectLayoutDiagnosticsResult, MatteSegmentRequest,
+    MatteSegmentResult, OpenProjectHostRequest, RelinkMediaHostRequest, RenderFrameRequest,
+    RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest, SwitchProjectHostRequest,
+    TranscribeMediaHostRequest, TurnSnapshotContext, VideoGenRequest, zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
     ASSETS_DIR_NAME, CompositionKind, EvaluatedFrame, EvaluatedScene, INTERNALS_DIR_NAME,
@@ -45,16 +49,32 @@ use zonda_plugin::{
     MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, SafeZoneGuides,
     ShaderFilterTarget, read_applied_platform_preset,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_engine::EngineError;
+use zonda_proto::{
+    DocumentDiff, InpaintEditRequest, LayoutDiagnosticReport, LayoutDiagnosticsConfig,
+    NormalizedZoneRect, ProtoError, SafeZoneBounds, Transaction,
+    evaluate_frame_layout_diagnostics_with_captions,
+    evaluate_scene_layout_diagnostics_with_captions, validate_snapshot_id,
+};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
-    YuvColorSpace, encode_png_bytes, yuv_layer_cache_key,
+    YuvColorSpace, decode_png_bytes, encode_png_bytes, measure_caption_layout_bounds,
+    measure_text_layout_bounds, yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
+use crate::media_job::run_audio_synth_for_state;
+use crate::protocol::{
+    InpaintMediaJobRequest, MatteSegmentJobStartRequest, MediaJobStartRequest,
+    VideoGenStartRequest,
+};
 use crate::security::RequestAuth;
-use crate::server::{ApiError, AppState, read_bounded_body_json};
+use crate::server::{
+    ApiError, AppState, read_bounded_body_json, run_image_gen_for_state,
+    start_inpaint_job_for_state, start_matte_segment_job_for_state, start_media_job_for_state,
+    start_video_gen_for_state,
+};
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
 pub const MCP_ENDPOINT_PATH: &str = "/v1/mcp";
@@ -458,9 +478,62 @@ impl AgentHost for DaemonAgentHost {
                     .await
                     .map_err(map_daemon_error)
                 }
+                "start_media_job" => {
+                    let tool_id = args
+                        .get("tool_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AcpError::HostRejected {
+                            reason: "start_media_job requires string `args.tool_id`".to_string(),
+                        })?
+                        .to_string();
+                    let params: BTreeMap<String, Value> = match args.get("params") {
+                        None | Some(Value::Null) => BTreeMap::new(),
+                        Some(Value::Object(map)) => {
+                            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        Some(_) => {
+                            return Err(AcpError::HostRejected {
+                                reason: "start_media_job `args.params` must be a JSON object"
+                                    .to_string(),
+                            });
+                        }
+                    };
+                    let media_id = args
+                        .get("media_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let req = MediaJobStartRequest {
+                        project_dir: canonical_dir.to_string_lossy().into_owned(),
+                        tool_id,
+                        params,
+                        media_id,
+                        config_dir: None,
+                    };
+                    let resp = start_media_job_for_state(&self.state, &req)
+                        .await
+                        .map_err(map_daemon_error)?;
+                    serde_json::to_value(resp)
+                        .map_err(|source| AcpError::MalformedJson { source })
+                }
+                "image_gen" => {
+                    if !args.is_object() {
+                        return Err(AcpError::HostRejected {
+                            reason: "image_gen args must be a JSON object".to_string(),
+                        });
+                    }
+                    let request: ImageGenRequest =
+                        serde_json::from_value(args).map_err(|err| AcpError::HostRejected {
+                            reason: format!("invalid image_gen args: {err}"),
+                        })?;
+                    request.validate().map_err(|err| AcpError::HostRejected {
+                        reason: err.to_string(),
+                    })?;
+                    let res = self.generate_image(project_dir, request, None).await?;
+                    serde_json::to_value(res).map_err(|source| AcpError::MalformedJson { source })
+                }
                 other => Err(AcpError::HostRejected {
                     reason: format!(
-                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, or transcribe_media)"
+                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, transcribe_media, start_media_job, or image_gen)"
                     ),
                 }),
             }
@@ -922,6 +995,205 @@ impl AgentHost for DaemonAgentHost {
         })
     }
 
+    fn inspect_layout_diagnostics<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InspectLayoutDiagnosticsRequest,
+    ) -> HostFuture<'a, InspectLayoutDiagnosticsResult> {
+        Box::pin(async move {
+            validate_render_deliverable_id(&request.deliverable_id)?;
+
+            let raw = project_dir.to_string_lossy();
+            let (canonical_dir, session_lock) = self
+                .state
+                .get_or_open_session(&raw)
+                .await
+                .map_err(map_daemon_error)?;
+            let mut session = session_lock.lock().await;
+            self.state
+                .reload_session_and_notify(&canonical_dir, &mut session)
+                .map_err(map_daemon_error)?;
+            let project = session.engine.project().clone();
+            drop(session);
+
+            let deliverable_id = request.deliverable_id;
+            let target = request.target;
+            let (composition_id, eval_target) =
+                evaluate_deliverable_render_target(&project, &deliverable_id, target)?;
+
+            tokio::task::spawn_blocking(move || {
+                let report =
+                    compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
+                Ok(InspectLayoutDiagnosticsResult {
+                    project_dir: canonical_dir.to_string_lossy().into_owned(),
+                    deliverable_id,
+                    composition_id,
+                    target,
+                    width: report.canvas_width,
+                    height: report.canvas_height,
+                    diagnostics: report.diagnostics,
+                    truncated: report.truncated,
+                    total_count: report.total_count,
+                })
+            })
+            .await
+            .map_err(|err| AcpError::HostRejected {
+                reason: format!("inspect_layout_diagnostics worker task failed: {err}"),
+            })?
+        })
+    }
+
+    fn media_job_status<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        job_id: Option<&'a str>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let (canonical_dir, _) = self
+                .state
+                .get_or_open_session(&raw)
+                .await
+                .map_err(map_daemon_error)?;
+            match job_id {
+                Some(id) => {
+                    let resp = self
+                        .state
+                        .media_jobs
+                        .get_job(&canonical_dir, id)
+                        .map_err(map_daemon_error)?;
+                    serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+                }
+                None => {
+                    let resp = self.state.media_jobs.list_jobs(&canonical_dir);
+                    serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+                }
+            }
+        })
+    }
+
+    fn media_job_cancel<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        job_id: &'a str,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let (canonical_dir, _) = self
+                .state
+                .get_or_open_session(&raw)
+                .await
+                .map_err(map_daemon_error)?;
+            let resp = self
+                .state
+                .media_jobs
+                .cancel_job(&canonical_dir, job_id, &self.state.ws_tx)
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn generate_image<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ImageGenRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, ImageGenResult> {
+        Box::pin(async move {
+            request.validate().map_err(|err| AcpError::HostRejected {
+                reason: err.to_string(),
+            })?;
+            run_image_gen_for_state(&self.state, project_dir, request, turn_context, None)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn matte_segment<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: MatteSegmentRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, MatteSegmentResult> {
+        Box::pin(async move {
+            request.validate().map_err(|err| AcpError::HostRejected {
+                reason: err.to_string(),
+            })?;
+            let daemon_req = MatteSegmentJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                asset_id: request.asset_id,
+                composition_id: request.composition_id,
+                page_id: request.page_id,
+                layer_id: request.layer_id,
+                tool_id: request.tool_id,
+                foreground_hint: request.foreground_hint,
+                apply_mode: request.apply_mode,
+                config_dir: None,
+            };
+            let (_started, completion_rx) =
+                start_matte_segment_job_for_state(&self.state, &daemon_req, turn_context)
+                    .await
+                    .map_err(map_daemon_error)?;
+            let outcome = completion_rx.await.map_err(|_| AcpError::HostRejected {
+                reason: "matte_segment worker terminated before returning a result".to_string(),
+            })?;
+            outcome.map_err(map_daemon_error)
+        })
+    }
+
+    fn audio_synth<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: AudioSynthRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, AudioSynthResult> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let resp = run_audio_synth_for_state(&self.state, &raw, request, None, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            Ok(resp.result)
+        })
+    }
+
+    fn video_gen<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: VideoGenRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let req = VideoGenStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                request,
+                config_dir: None,
+            };
+            let resp = start_video_gen_for_state(&self.state, &req, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn inpaint_edit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InpaintEditRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let req = InpaintMediaJobRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                request,
+                config_dir: None,
+            };
+            let resp = start_inpaint_job_for_state(&self.state, &req, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
     fn render_frame<'a>(
         &'a self,
         project_dir: &'a Path,
@@ -940,80 +1212,34 @@ impl AgentHost for DaemonAgentHost {
             self.state
                 .reload_session_and_notify(&canonical_dir, &mut session)
                 .map_err(map_daemon_error)?;
-            let project = session.engine.project().clone();
+            let (validated_snapshot_key, project) =
+                if let Some(raw_snap_id) = request.snapshot_id.as_deref() {
+                    let valid_id =
+                        validate_snapshot_id(raw_snap_id).map_err(|err| AcpError::HostRejected {
+                            reason: err.to_string(),
+                        })?;
+                    let loaded = session.engine.load_snapshot(valid_id).map_err(|err| match err {
+                        EngineError::SnapshotNotFound { snapshot_id } => AcpError::HostNotFound {
+                            reason: format!("snapshot `{snapshot_id}` not found"),
+                        },
+                        other => AcpError::HostRejected {
+                            reason: other.to_string(),
+                        },
+                    })?;
+                    (
+                        Some((valid_id.to_string(), loaded.metadata.payload_sha256)),
+                        loaded.project,
+                    )
+                } else {
+                    (None, session.engine.project().clone())
+                };
             drop(session);
 
-            let Some(deliverable) = project.deliverables.get(&request.deliverable_id) else {
-                return Err(AcpError::HostNotFound {
-                    reason: format!("deliverable `{}` not found", request.deliverable_id),
-                });
-            };
-            let Some(composition) = project.compositions.get(&deliverable.composition_id) else {
-                return Err(AcpError::HostNotFound {
-                    reason: format!("composition `{}` not found", deliverable.composition_id),
-                });
-            };
-            let composition_id = composition.id.clone();
-
-            let eval_target = match (&composition.body, request.target) {
-                (CompositionKind::Static { pages }, RenderFrameTarget::Page { page_index }) => {
-                    if page_index >= pages.len() {
-                        return Err(AcpError::HostRejected {
-                            reason: format!(
-                                "page_index {page_index} out of range for static composition `{composition_id}` ({} page(s))",
-                                pages.len()
-                            ),
-                        });
-                    }
-                    let scenes = eval_deliverable_pages(&project, &request.deliverable_id)
-                        .map_err(|err| AcpError::HostRejected {
-                            reason: err.to_string(),
-                        })?;
-                    let Some(scene) = scenes.into_iter().nth(page_index) else {
-                        return Err(AcpError::HostRejected {
-                            reason: format!(
-                                "page_index {page_index} missing from evaluated static composition `{composition_id}`"
-                            ),
-                        });
-                    };
-                    EvaluatedRenderTarget::StaticScene(scene)
-                }
-                (CompositionKind::Static { pages: _ }, RenderFrameTarget::Tick { ticks: _ }) => {
-                    return Err(AcpError::HostRejected {
-                        reason: format!(
-                            "deliverable `{}` binds static composition `{composition_id}`; specify `page_index` instead of `ticks`",
-                            request.deliverable_id
-                        ),
-                    });
-                }
-                (CompositionKind::Timed { timeline }, RenderFrameTarget::Tick { ticks }) => {
-                    if ticks < 0 || ticks >= timeline.duration.as_i64() {
-                        return Err(AcpError::HostRejected {
-                            reason: format!(
-                                "tick {ticks} out of range for timed composition `{composition_id}` duration [0, {})",
-                                timeline.duration.as_i64()
-                            ),
-                        });
-                    }
-                    let frame =
-                        eval_deliverable_at(&project, &request.deliverable_id, Ticks::new(ticks))
-                            .map_err(|err| AcpError::HostRejected {
-                            reason: err.to_string(),
-                        })?;
-                    EvaluatedRenderTarget::TimedFrame(frame)
-                }
-                (
-                    CompositionKind::Timed { timeline: _ },
-                    RenderFrameTarget::Page { page_index: _ },
-                ) => {
-                    return Err(AcpError::HostRejected {
-                        reason: format!(
-                            "deliverable `{}` binds timed composition `{composition_id}`; specify exact `zonda-time` `ticks` instead of `page_index`",
-                            request.deliverable_id
-                        ),
-                    });
-                }
-            };
+            let (composition_id, eval_target) = evaluate_deliverable_render_target(
+                &project,
+                &request.deliverable_id,
+                request.target,
+            )?;
 
             let guides = if request.show_safe_zones {
                 let zones = match read_applied_platform_preset(&project, &composition_id) {
@@ -1033,8 +1259,85 @@ impl AgentHost for DaemonAgentHost {
                 None
             };
 
+            let (expected_width, expected_height) = eval_target.output_dimensions();
             // Pre-validate `.zonda/cache/qa` canonical boundary before doing GPU/FFmpeg work.
-            let _qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
+            let qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
+
+            // Snapshots are immutable in `.zonda/history.db`, so key snapshot QA PNGs
+            // deterministically (including `payload_sha256` so recreated history DBs never
+            // collide on reused sequential snapshot IDs) and reuse an existing validated PNG on
+            // disk to prevent duplicate cache accumulation across repeated Compare requests.
+            let deterministic_file_name =
+                validated_snapshot_key
+                    .as_ref()
+                    .map(|(snap_id, payload_sha256)| {
+                        build_snapshot_qa_png_filename(
+                            snap_id,
+                            payload_sha256,
+                            &request.deliverable_id,
+                            request.target,
+                            request.show_safe_zones,
+                        )
+                    });
+            if let Some(ref cached_file_name) = deterministic_file_name {
+                let candidate = qa_dir.join(cached_file_name);
+                // Reject symlinks (including intra-cache symlinks) before trusting a cached file;
+                // treat them as a cache miss so the subsequent atomic temp+rename replaces the
+                // symlink itself without touching its target. `load_validated_cached_png` also
+                // opens `candidate` with `O_NOFOLLOW` on Unix to close any TOCTOU window.
+                if let Ok(Some(canonical_cached)) =
+                    verify_existing_child_within_root(&qa_dir, cached_file_name)
+                    && canonical_cached == candidate
+                {
+                    let candidate_bg = candidate.clone();
+                    let cached_hit = tokio::task::spawn_blocking(move || {
+                        load_validated_cached_png(
+                            &candidate_bg,
+                            expected_width,
+                            expected_height,
+                        )
+                    })
+                    .await
+                    .map_err(|err| AcpError::HostRejected {
+                        reason: format!("cached snapshot PNG validation worker failed: {err}"),
+                    })?;
+                    if let Some((png_bytes_len, sha256, png_base64)) = cached_hit {
+                        let project_diag = project.clone();
+                        let composition_id_diag = composition_id.clone();
+                        let report = tokio::task::spawn_blocking(move || {
+                            compute_target_layout_diagnostics(
+                                &project_diag,
+                                &composition_id_diag,
+                                &eval_target,
+                            )
+                        })
+                        .await
+                        .map_err(|err| AcpError::HostRejected {
+                            reason: format!(
+                                "cached snapshot layout diagnostics worker failed: {err}"
+                            ),
+                        })??;
+                        return Ok(RenderFrameResult {
+                            project_dir: canonical_dir.to_string_lossy().into_owned(),
+                            deliverable_id: request.deliverable_id,
+                            composition_id,
+                            target: request.target,
+                            show_safe_zones: request.show_safe_zones,
+                            width: expected_width,
+                            height: expected_height,
+                            relative_path: format!(
+                                "{INTERNALS_DIR_NAME}/{CACHE_DIR_NAME}/{QA_CACHE_DIR_NAME}/{cached_file_name}"
+                            ),
+                            output_path: canonical_cached.to_string_lossy().into_owned(),
+                            mime_type: "image/png".to_string(),
+                            png_bytes: png_bytes_len,
+                            sha256,
+                            png_base64,
+                            diagnostics: report.diagnostics,
+                        });
+                    }
+                }
+            }
 
             let mut gpu_guard = self.state.offscreen_gpu.clone().lock_owned().await;
             let deliverable_id = request.deliverable_id.clone();
@@ -1042,6 +1345,9 @@ impl AgentHost for DaemonAgentHost {
             let show_safe_zones = request.show_safe_zones;
 
             tokio::task::spawn_blocking(move || {
+                let report =
+                    compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
+
                 if gpu_guard.is_none() {
                     let gpu = OffscreenGpu::new().map_err(|err| AcpError::HostRejected {
                         reason: err.to_string(),
@@ -1129,7 +1435,9 @@ impl AgentHost for DaemonAgentHost {
                         reason: err.to_string(),
                     })?;
                 let qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
-                let file_name = build_qa_png_filename(&deliverable_id, target, show_safe_zones);
+                let file_name = deterministic_file_name.unwrap_or_else(|| {
+                    build_qa_png_filename(&deliverable_id, target, show_safe_zones)
+                });
                 let written_path =
                     write_atomic(&qa_dir, &file_name, &png_bytes).map_err(|err| {
                         AcpError::HostRejected {
@@ -1170,6 +1478,7 @@ impl AgentHost for DaemonAgentHost {
                     png_bytes: png_bytes.len(),
                     sha256,
                     png_base64,
+                    diagnostics: report.diagnostics,
                 })
             })
             .await
@@ -1183,6 +1492,262 @@ impl AgentHost for DaemonAgentHost {
 enum EvaluatedRenderTarget {
     StaticScene(EvaluatedScene),
     TimedFrame(EvaluatedFrame),
+}
+
+impl EvaluatedRenderTarget {
+    fn output_dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::StaticScene(scene) => (scene.output_width, scene.output_height),
+            Self::TimedFrame(frame) => (frame.output_width, frame.output_height),
+        }
+    }
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const PNG_IHDR_TAG: &[u8; 4] = b"IHDR";
+const PNG_MIN_HEADER_BYTES: usize = 24;
+const MAX_CACHED_SNAPSHOT_PNG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CACHED_SNAPSHOT_DIMENSION: u32 = 8_192;
+const MAX_CACHED_SNAPSHOT_PIXELS: u64 = 33_554_432;
+
+/// Parses PNG signature and IHDR width/height from the first 24 bytes BEFORE full RGBA
+/// decompression so oversized/mismatched PNGs (e.g., an 8192×8192 bomb) never allocate pixel RAM.
+fn parse_png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < PNG_MIN_HEADER_BYTES || !bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes(bytes.get(8..12)?.try_into().ok()?);
+    if ihdr_len != 13 || bytes.get(12..16) != Some(PNG_IHDR_TAG.as_slice()) {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?);
+    let height = u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Opens a regular file without following symlinks (`O_NOFOLLOW` on Unix), verifies `fstat`
+/// `is_file()` on the open descriptor, and reads at most `max_bytes` directly from that FD.
+fn read_bounded_regular_file_nofollow(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf).ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn load_validated_cached_png(
+    path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+) -> Option<(usize, String, Option<String>)> {
+    let png_bytes = read_bounded_regular_file_nofollow(path, MAX_CACHED_SNAPSHOT_PNG_BYTES)?;
+    let (ihdr_width, ihdr_height) = parse_png_ihdr_dimensions(&png_bytes)?;
+    let ihdr_pixels = u64::from(ihdr_width).saturating_mul(u64::from(ihdr_height));
+    if ihdr_width > MAX_CACHED_SNAPSHOT_DIMENSION
+        || ihdr_height > MAX_CACHED_SNAPSHOT_DIMENSION
+        || ihdr_pixels > MAX_CACHED_SNAPSHOT_PIXELS
+        || ihdr_width != expected_width
+        || ihdr_height != expected_height
+    {
+        return None;
+    }
+    let decoded = decode_png_bytes(&png_bytes).ok()?;
+    if decoded.width != expected_width || decoded.height != expected_height {
+        return None;
+    }
+    let sha256 = sha256_bytes(&png_bytes);
+    let png_base64 = if png_bytes.len() <= MAX_INLINE_MCP_PNG_BYTES {
+        Some(encode_base64_standard(&png_bytes))
+    } else {
+        None
+    };
+    Some((png_bytes.len(), sha256, png_base64))
+}
+
+fn evaluate_deliverable_render_target(
+    project: &zonda_doc::Project,
+    deliverable_id: &str,
+    target: RenderFrameTarget,
+) -> Result<(String, EvaluatedRenderTarget), AcpError> {
+    let Some(deliverable) = project.deliverables.get(deliverable_id) else {
+        return Err(AcpError::HostNotFound {
+            reason: format!("deliverable `{deliverable_id}` not found"),
+        });
+    };
+    let Some(composition) = project.compositions.get(&deliverable.composition_id) else {
+        return Err(AcpError::HostNotFound {
+            reason: format!("composition `{}` not found", deliverable.composition_id),
+        });
+    };
+    let composition_id = composition.id.clone();
+
+    let eval_target = match (&composition.body, target) {
+        (CompositionKind::Static { pages }, RenderFrameTarget::Page { page_index }) => {
+            if page_index >= pages.len() {
+                return Err(AcpError::HostRejected {
+                    reason: format!(
+                        "page_index {page_index} out of range for static composition `{composition_id}` ({} page(s))",
+                        pages.len()
+                    ),
+                });
+            }
+            let scenes =
+                eval_deliverable_pages(project, deliverable_id).map_err(|err| {
+                    AcpError::HostRejected {
+                        reason: err.to_string(),
+                    }
+                })?;
+            let Some(scene) = scenes.into_iter().nth(page_index) else {
+                return Err(AcpError::HostRejected {
+                    reason: format!(
+                        "page_index {page_index} missing from evaluated static composition `{composition_id}`"
+                    ),
+                });
+            };
+            EvaluatedRenderTarget::StaticScene(scene)
+        }
+        (CompositionKind::Static { pages: _ }, RenderFrameTarget::Tick { ticks: _ }) => {
+            return Err(AcpError::HostRejected {
+                reason: format!(
+                    "deliverable `{deliverable_id}` binds static composition `{composition_id}`; specify `page_index` instead of `ticks`"
+                ),
+            });
+        }
+        (CompositionKind::Timed { timeline }, RenderFrameTarget::Tick { ticks }) => {
+            if ticks < 0 || ticks >= timeline.duration.as_i64() {
+                return Err(AcpError::HostRejected {
+                    reason: format!(
+                        "tick {ticks} out of range for timed composition `{composition_id}` duration [0, {})",
+                        timeline.duration.as_i64()
+                    ),
+                });
+            }
+            let frame = eval_deliverable_at(project, deliverable_id, Ticks::new(ticks)).map_err(
+                |err| AcpError::HostRejected {
+                    reason: err.to_string(),
+                },
+            )?;
+            EvaluatedRenderTarget::TimedFrame(frame)
+        }
+        (CompositionKind::Timed { timeline: _ }, RenderFrameTarget::Page { page_index: _ }) => {
+            return Err(AcpError::HostRejected {
+                reason: format!(
+                    "deliverable `{deliverable_id}` binds timed composition `{composition_id}`; specify exact `zonda-time` `ticks` instead of `page_index`"
+                ),
+            });
+        }
+    };
+
+    Ok((composition_id, eval_target))
+}
+
+fn compute_target_layout_diagnostics(
+    project: &zonda_doc::Project,
+    composition_id: &str,
+    eval_target: &EvaluatedRenderTarget,
+) -> Result<LayoutDiagnosticReport, AcpError> {
+    let safe_zones = match read_applied_platform_preset(project, composition_id) {
+        Ok(Some(applied)) => Some(SafeZoneBounds {
+            action_safe: NormalizedZoneRect {
+                x: applied.safe_zones.action_safe.x,
+                y: applied.safe_zones.action_safe.y,
+                width: applied.safe_zones.action_safe.width,
+                height: applied.safe_zones.action_safe.height,
+            },
+            title_safe: NormalizedZoneRect {
+                x: applied.safe_zones.title_safe.x,
+                y: applied.safe_zones.title_safe.y,
+                width: applied.safe_zones.title_safe.width,
+                height: applied.safe_zones.title_safe.height,
+            },
+        }),
+        Ok(None) => None,
+        Err(err) => {
+            return Err(AcpError::HostRejected {
+                reason: err.to_string(),
+            });
+        }
+    };
+
+    let config = LayoutDiagnosticsConfig {
+        safe_zones,
+        ..LayoutDiagnosticsConfig::default()
+    };
+
+    let mut text_measure_err: Option<String> = None;
+    let mut caption_measure_err: Option<String> = None;
+    let result = {
+        let measure_text = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
+            measure_text_layout_bounds(text, language, style).map_err(|err| {
+                text_measure_err = Some(format!("Parley text layout measurement failed: {err}"));
+                ProtoError::InvalidField {
+                    field: "text.measured_size",
+                    reason: "Parley text layout measurement failed",
+                }
+            })
+        };
+        let measure_caption = |caption: &zonda_doc::EvaluatedCaptionLayer| {
+            measure_caption_layout_bounds(caption).map_err(|err| {
+                caption_measure_err =
+                    Some(format!("Parley caption layout measurement failed: {err}"));
+                ProtoError::InvalidField {
+                    field: "caption.measured_size",
+                    reason: "Parley caption layout measurement failed",
+                }
+            })
+        };
+
+        match eval_target {
+            EvaluatedRenderTarget::StaticScene(scene) => {
+                evaluate_scene_layout_diagnostics_with_captions(
+                    scene,
+                    &config,
+                    measure_text,
+                    measure_caption,
+                )
+            }
+            EvaluatedRenderTarget::TimedFrame(frame) => {
+                evaluate_frame_layout_diagnostics_with_captions(
+                    frame,
+                    &config,
+                    measure_text,
+                    measure_caption,
+                )
+            }
+        }
+    };
+
+    result.map_err(|err| AcpError::HostRejected {
+        reason: text_measure_err
+            .or(caption_measure_err)
+            .unwrap_or_else(|| err.to_string()),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1275,7 +1840,7 @@ pub(crate) async fn handle_mcp(
                     Ok(mcp_jsonrpc_ok(id, mcp_tool_ok(tool_payload)))
                 }
                 Ok(McpToolPayload::RenderFrame(rendered)) => {
-                    Ok(mcp_jsonrpc_ok(id, mcp_tool_render_frame_ok(rendered)))
+                    Ok(mcp_jsonrpc_ok(id, mcp_tool_render_frame_ok(*rendered)))
                 }
                 Err(McpCallFailure::UnknownTool(name)) => Ok(mcp_jsonrpc_error(
                     Some(id),
@@ -1295,7 +1860,7 @@ pub(crate) async fn handle_mcp(
 
 enum McpToolPayload {
     Structured(Value),
-    RenderFrame(RenderFrameResult),
+    RenderFrame(Box<RenderFrameResult>),
 }
 
 enum McpCallFailure {
@@ -1384,6 +1949,7 @@ fn parse_exact_ticks(val: &Value, field: &str) -> Result<i64, McpCallFailure> {
 }
 
 fn parse_render_frame_target(
+    tool_name: &str,
     args_obj: &serde_json::Map<String, Value>,
 ) -> Result<RenderFrameTarget, McpCallFailure> {
     let target_val = args_obj.get("target").filter(|v| !v.is_null());
@@ -1451,12 +2017,12 @@ fn parse_render_frame_target(
             ))),
             None => {
                 if let Some(v) = obj.get("page_index").filter(|v| !v.is_null()) {
-                    reject_unknown_arg_keys(obj, &["page_index"])?;
+                    reject_unknown_arg_keys(obj, &["kind", "page_index"])?;
                     Ok(RenderFrameTarget::Page {
                         page_index: parse_non_negative_usize(v, "target.page_index")?,
                     })
                 } else if let Some(v) = obj.get("ticks").filter(|v| !v.is_null()) {
-                    reject_unknown_arg_keys(obj, &["ticks"])?;
+                    reject_unknown_arg_keys(obj, &["kind", "ticks"])?;
                     Ok(RenderFrameTarget::Tick {
                         ticks: parse_exact_ticks(v, "target.ticks")?,
                     })
@@ -1476,9 +2042,9 @@ fn parse_render_frame_target(
             ticks: parse_exact_ticks(v, "ticks")?,
         })
     } else {
-        Err(McpCallFailure::ToolError(
-            "render_frame requires `target`, `page_index`, or `ticks`".to_string(),
-        ))
+        Err(McpCallFailure::ToolError(format!(
+            "{tool_name} requires `target`, `page_index`, or `ticks`"
+        )))
     }
 }
 
@@ -1544,6 +2110,20 @@ fn parse_transcribe_args(
         tool_id: optional_str_arg(args_obj, "tool_id")?.map(ToOwned::to_owned),
         model_path: optional_str_arg(args_obj, "model_path")?.map(ToOwned::to_owned),
     })
+}
+
+fn parse_image_gen_args(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<ImageGenRequest, McpCallFailure> {
+    // `ImageGenRequest` carries `#[serde(deny_unknown_fields)]`, so serde rejects unknown keys.
+    let request: ImageGenRequest = serde_json::from_value(Value::Object(args_obj.clone()))
+        .map_err(|err| {
+            McpCallFailure::ToolError(format!("invalid generate_image arguments: {err}"))
+        })?;
+    request
+        .validate()
+        .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+    Ok(request)
 }
 
 fn parse_create_brand_kit_args(
@@ -1827,6 +2407,22 @@ async fn dispatch_mcp_tool_call(
                     .map(McpToolPayload::Structured)
                     .map_err(|e| McpCallFailure::ToolError(e.to_string()));
             }
+            if media_tool_name == "image_gen" {
+                let Value::Object(nested) = &tool_args else {
+                    return Err(McpCallFailure::ToolError(
+                        "image_gen args must be a JSON object".to_string(),
+                    ));
+                };
+                let request = parse_image_gen_args(nested)?;
+                let turn_ctx = active_turn_context_for(state, auth).await;
+                let result = host
+                    .generate_image(&project_dir, request, turn_ctx)
+                    .await
+                    .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+                return serde_json::to_value(result)
+                    .map(McpToolPayload::Structured)
+                    .map_err(|err| McpCallFailure::ToolError(err.to_string()));
+            }
             host.run_media_tool(&project_dir, media_tool_name, tool_args)
                 .await
                 .map(McpToolPayload::Structured)
@@ -1862,20 +2458,23 @@ async fn dispatch_mcp_tool_call(
                     "page_index",
                     "ticks",
                     "show_safe_zones",
+                    "snapshot_id",
                 ],
             )?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
-            let target = parse_render_frame_target(&args_obj)?;
+            let target = parse_render_frame_target(MCP_TOOL_RENDER_FRAME, &args_obj)?;
             let show_safe_zones = optional_bool_arg(&args_obj, "show_safe_zones")?.unwrap_or(false);
+            let snapshot_id = optional_str_arg(&args_obj, "snapshot_id")?.map(ToOwned::to_owned);
             let req = RenderFrameRequest {
                 deliverable_id,
                 target,
                 show_safe_zones,
+                snapshot_id,
             };
             host.render_frame(&project_dir, req)
                 .await
-                .map(McpToolPayload::RenderFrame)
+                .map(|rendered| McpToolPayload::RenderFrame(Box::new(rendered)))
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
         MCP_TOOL_DESCRIBE_COMMANDS => {
@@ -2225,6 +2824,182 @@ async fn dispatch_mcp_tool_call(
                 .map(McpToolPayload::Structured)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
         }
+        MCP_TOOL_MEDIA_JOB_STATUS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "job_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let job_id = optional_str_arg(&args_obj, "job_id")?;
+            host.media_job_status(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_MEDIA_JOB_CANCEL => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "job_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let job_id = required_str_arg(&args_obj, "job_id")?;
+            host.media_job_cancel(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_GENERATE_IMAGE => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "tool_id",
+                    "prompt",
+                    "negative_prompt",
+                    "width",
+                    "height",
+                    "aspect_ratio",
+                    "seed",
+                    "reference_asset_ids",
+                    "placement",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request = parse_image_gen_args(&req_obj)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .generate_image(&project_dir, request, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            serde_json::to_value(result)
+                .map(McpToolPayload::Structured)
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))
+        }
+        MCP_TOOL_MATTE_SEGMENT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "asset_id",
+                    "composition_id",
+                    "page_id",
+                    "layer_id",
+                    "tool_id",
+                    "foreground_hint",
+                    "apply_mode",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut stripped = args_obj.clone();
+            let _ = stripped.remove("project_dir");
+            let req: MatteSegmentRequest = serde_json::from_value(Value::Object(stripped))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid matte_segment arguments: {err}"))
+                })?;
+            req.validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .matte_segment(&project_dir, req, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let structured = serde_json::to_value(result)
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            Ok(McpToolPayload::Structured(structured))
+        }
+        MCP_TOOL_AUDIO_SYNTH => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "text",
+                    "copy_doc_path",
+                    "language",
+                    "tool_id",
+                    "voice_id",
+                    "speed",
+                    "deliverable_id",
+                    "track_id",
+                    "timeline_start_ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: AudioSynthRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|e| {
+                    McpCallFailure::ToolError(format!("invalid audio_synth arguments: {e}"))
+                })?;
+            request
+                .validate()
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .audio_synth(&project_dir, request, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let structured = serde_json::to_value(&result)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            Ok(McpToolPayload::Structured(structured))
+        }
+        MCP_TOOL_VIDEO_GEN => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "tool_id",
+                    "prompt",
+                    "reference_image_asset_id",
+                    "end_frame_asset_id",
+                    "aspect_ratio",
+                    "duration_secs",
+                    "seed",
+                    "deliverable_id",
+                    "track_id",
+                    "timeline_start_ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: VideoGenRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid video_gen arguments: {err}"))
+                })?;
+            request
+                .validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.video_gen(&project_dir, request, turn_ctx)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_INPAINT_EDIT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "asset_id",
+                    "composition_id",
+                    "page_id",
+                    "layer_id",
+                    "tool_id",
+                    "mask",
+                    "prompt",
+                    "seed",
+                    "apply_mode",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_map = args_obj.clone();
+            let _ = req_map.remove("project_dir");
+            let request: InpaintEditRequest = serde_json::from_value(Value::Object(req_map))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid inpaint_edit request: {err}"))
+                })?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.inpaint_edit(&project_dir, request, turn_ctx)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
         MCP_TOOL_UNDO => {
             reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
@@ -2359,6 +3134,33 @@ async fn dispatch_mcp_tool_call(
             .await
             .map(McpToolPayload::Structured)
             .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "deliverable_id",
+                    "target",
+                    "page_index",
+                    "ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
+            let target = parse_render_frame_target(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS, &args_obj)?;
+            let req = InspectLayoutDiagnosticsRequest {
+                deliverable_id,
+                target,
+            };
+            let result = host
+                .inspect_layout_diagnostics(&project_dir, req)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let val = serde_json::to_value(result).map_err(|e| {
+                McpCallFailure::ToolError(format!("failed to serialize layout diagnostics: {e}"))
+            })?;
+            Ok(McpToolPayload::Structured(val))
         }
         other => Err(McpCallFailure::UnknownTool(other.to_string())),
     }
@@ -2647,6 +3449,7 @@ fn mcp_tool_render_frame_ok(result: RenderFrameResult) -> Value {
         png_bytes,
         sha256,
         png_base64,
+        diagnostics,
     } = result;
 
     let structured = json!({
@@ -2663,6 +3466,7 @@ fn mcp_tool_render_frame_ok(result: RenderFrameResult) -> Value {
         "png_bytes": png_bytes,
         "sha256": sha256,
         "inline_image_omitted": png_base64.is_none(),
+        "diagnostics": diagnostics,
     });
     let text = serde_json::to_string_pretty(&structured).unwrap_or_else(|_| "{}".to_string());
 
@@ -2743,6 +3547,28 @@ fn sanitize_qa_slug(raw: &str) -> String {
     }
 }
 
+fn build_snapshot_qa_png_filename(
+    snapshot_id: &str,
+    payload_sha256: &str,
+    deliverable_id: &str,
+    target: RenderFrameTarget,
+    show_safe_zones: bool,
+) -> String {
+    let snap_slug = sanitize_qa_slug(snapshot_id);
+    let deliv_slug = sanitize_qa_slug(deliverable_id);
+    let target_tag = match target {
+        RenderFrameTarget::Page { page_index } => format!("p{page_index}"),
+        RenderFrameTarget::Tick { ticks } => format!("t{ticks}"),
+    };
+    let guides_tag = if show_safe_zones { "safe" } else { "clean" };
+    let key_material = format!(
+        "{snapshot_id}\0{payload_sha256}\0{deliverable_id}\0{target_tag}\0{guides_tag}"
+    );
+    let digest = sha256_bytes(key_material.as_bytes());
+    let short_hash = &digest[..12.min(digest.len())];
+    format!("qa-snap-{snap_slug}-{deliv_slug}-{target_tag}-{guides_tag}-{short_hash}.png")
+}
+
 fn build_qa_png_filename(
     deliverable_id: &str,
     target: RenderFrameTarget,
@@ -2764,7 +3590,7 @@ fn build_qa_png_filename(
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode_base64_standard(input: &[u8]) -> String {
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     let (chunks, rem) = input.as_chunks::<3>();
     for &[a, b, c] in chunks {
@@ -2853,39 +3679,69 @@ mod tests {
     fn parse_render_frame_target_validates_strictly() {
         let obj = json!({ "target": { "kind": "page", "page_index": 2 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 2 })
         );
 
         let obj = json!({ "target": { "kind": "tick", "ticks": 352_800_000_i64 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 352_800_000 })
         );
 
         let obj = json!({ "target": { "page_index": 0 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 0 })
         );
 
         let obj = json!({ "target": { "ticks": 0 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
+            Some(RenderFrameTarget::Tick { ticks: 0 })
+        );
+
+        let obj = json!({ "target": { "kind": null, "page_index": 0 } });
+        assert_eq!(
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
+            Some(RenderFrameTarget::Page { page_index: 0 })
+        );
+
+        let obj = json!({ "target": { "kind": null, "ticks": 0 } });
+        assert_eq!(
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 0 })
         );
 
         let obj = json!({ "page_index": 1 });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 1 })
         );
 
         let obj = json!({ "ticks": 705_600_000_i64 });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 705_600_000 })
         );
+
+        // Missing target must name the specific MCP tool in the error message.
+        let empty = json!({});
+        let err = parse_render_frame_target(
+            MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
+            empty.as_object().expect("obj"),
+        )
+        .expect_err("missing target must fail");
+        match err {
+            McpCallFailure::ToolError(msg) => {
+                assert!(
+                    msg.contains(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS)
+                        && !msg.contains(MCP_TOOL_RENDER_FRAME),
+                    "expected tool-specific error message, got: {msg}"
+                );
+            }
+            _ => panic!("expected ToolError"),
+        }
 
         // Reject floats, negatives, conflicts, unknown keys, missing targets.
         for bad in [
@@ -2900,7 +3756,8 @@ mod tests {
             json!({ "target": "page:0" }),
         ] {
             assert!(
-                parse_render_frame_target(bad.as_object().expect("obj")).is_err(),
+                parse_render_frame_target(MCP_TOOL_RENDER_FRAME, bad.as_object().expect("obj"))
+                    .is_err(),
                 "expected error for `{bad}`"
             );
         }
@@ -2951,5 +3808,678 @@ mod tests {
             .is_ok(),
             "daemon bearer token may import arbitrary absolute local files"
         );
+    }
+
+    #[test]
+    fn snapshot_qa_png_filename_is_deterministic_and_avoids_slug_collisions() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let a1 = build_snapshot_qa_png_filename(
+            "snap-000001",
+            &sha_a,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        let a2 = build_snapshot_qa_png_filename(
+            "snap-000001",
+            &sha_a,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        let b = build_snapshot_qa_png_filename(
+            "snap-000001",
+            &sha_a,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 1 },
+            false,
+        );
+        let c = build_snapshot_qa_png_filename(
+            "snap-000001",
+            &sha_a,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            true,
+        );
+        let d = build_snapshot_qa_png_filename(
+            "snap-000002",
+            &sha_a,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        let e = build_snapshot_qa_png_filename(
+            "snap-000001",
+            &sha_b,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        assert_eq!(a1, a2, "identical snapshot render inputs must reuse filename");
+        assert_ne!(a1, b);
+        assert_ne!(a1, c);
+        assert_ne!(a1, d);
+        assert_ne!(
+            a1, e,
+            "recreating history.db with reused snap-000001 and different payload_sha256 must not collide"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_frame_ignores_and_overwrites_poisoned_or_mismatched_cached_snapshot() {
+        use zonda_doc::{
+            ColorRgba, Composition, Deliverable, ExportFormat, Page, Project, save_project_dir,
+        };
+        use zonda_engine::ProjectEngine;
+        use zonda_render::{RgbaImageBuffer, encode_jpg_bytes};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::create_dir_all(&proj_dir).expect("create proj");
+
+        let mut project = Project::new("Cache Guard", "2026-12-20T00:00:00Z").expect("project");
+        project.compositions.insert(
+            "comp-card".to_string(),
+            Composition {
+                id: "comp-card".to_string(),
+                name: "Card".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 48,
+                        background: ColorRgba::from_u8(20, 40, 80, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-card".to_string(),
+            Deliverable {
+                id: "deliv-card".to_string(),
+                name: "Card PNG".to_string(),
+                composition_id: "comp-card".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 48,
+                copy_docs: Vec::new(),
+            },
+        );
+        save_project_dir(&proj_dir, &project).expect("save project");
+
+        let canonical_dir = fs::canonicalize(&proj_dir).expect("canonical project");
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("before-turn"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let target = RenderFrameTarget::Page { page_index: 0 };
+        let file_name = build_snapshot_qa_png_filename(
+            &snap.snapshot_id,
+            &snap.payload_sha256,
+            "deliv-card",
+            target,
+            false,
+        );
+        let qa_dir = canonical_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(QA_CACHE_DIR_NAME);
+        fs::create_dir_all(&qa_dir).expect("create qa cache dir");
+        let cached_path = qa_dir.join(&file_name);
+
+        let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));
+
+        // 1. Poison the cache path with a valid 1x1 JPEG — `render_frame` must reject the
+        //    non-PNG signature, re-render the real 64x48 snapshot, and overwrite atomically.
+        let one_by_one = RgbaImageBuffer::new(1, 1, vec![255, 0, 0, 255]).expect("1x1 rgba");
+        let fake_jpeg = encode_jpg_bytes(&one_by_one, 85).expect("encode 1x1 jpeg");
+        assert!(!fake_jpeg.starts_with(PNG_SIGNATURE));
+        fs::write(&cached_path, &fake_jpeg).expect("write poisoned jpeg");
+
+        let res = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-card".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id.clone()),
+                },
+            )
+            .await
+            .expect("render_frame must ignore poisoned JPEG and re-render genuine PNG");
+        assert_eq!((res.width, res.height), (64, 48));
+        let disk_after_jpeg = fs::read(&cached_path).expect("read overwritten png");
+        assert!(
+            disk_after_jpeg.starts_with(PNG_SIGNATURE),
+            "overwritten cache file must have PNG signature"
+        );
+        let decoded = decode_png_bytes(&disk_after_jpeg).expect("decode overwritten png");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+
+        // 2. Overwrite the cache path with a valid 1x1 PNG (mismatched dimensions) — `render_frame`
+        //    must reject the dimension mismatch, re-render, and overwrite with a 64x48 PNG.
+        let wrong_dim_png = encode_png_bytes(&one_by_one).expect("encode 1x1 png");
+        assert!(wrong_dim_png.starts_with(PNG_SIGNATURE));
+        fs::write(&cached_path, &wrong_dim_png).expect("write mismatched-dimension png");
+
+        let res2 = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-card".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id),
+                },
+            )
+            .await
+            .expect("render_frame must ignore mismatched-dimension PNG and re-render");
+        assert_eq!((res2.width, res2.height), (64, 48));
+        let disk_after_mismatch = fs::read(&cached_path).expect("read overwritten png");
+        assert!(disk_after_mismatch.starts_with(PNG_SIGNATURE));
+        let decoded2 = decode_png_bytes(&disk_after_mismatch).expect("decode overwritten png");
+        assert_eq!((decoded2.width, decoded2.height), (64, 48));
+    }
+
+    /// Builds a valid, spec-compliant 8-bit grayscale all-zero PNG of arbitrary `(width, height)`
+    /// using fixed-Huffman DEFLATE RLE in O(width*height / 258) time and ~20 KiB RAM so unit tests
+    /// can exercise genuine 8192×8192 solid PNGs without allocating a 256 MiB RGBA buffer.
+    fn build_valid_solid_zero_png(width: u32, height: u32) -> Vec<u8> {
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let crc_start = out.len();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let crc = crc32(&out[crc_start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        struct BitWriter {
+            buf: Vec<u8>,
+            acc: u32,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    buf: Vec::new(),
+                    acc: 0,
+                    bits: 0,
+                }
+            }
+            fn push_lsb(&mut self, value: u32, count: u8) {
+                self.acc |= value << self.bits;
+                self.bits += count;
+                while self.bits >= 8 {
+                    self.buf.push((self.acc & 0xFF) as u8);
+                    self.acc >>= 8;
+                    self.bits -= 8;
+                }
+            }
+            fn push_msb(&mut self, value: u32, count: u8) {
+                for i in (0..count).rev() {
+                    self.push_lsb((value >> i) & 1, 1);
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.bits > 0 {
+                    self.buf.push((self.acc & 0xFF) as u8);
+                }
+                self.buf
+            }
+        }
+
+        // Raw PNG image stream for 1-bit grayscale (color type 0, bit_depth 1): each row has 1
+        // filter byte (0) followed by `ceil(width / 8)` zero pixel bytes (~53 KiB for 8192×8192).
+        let row_bytes = 1 + u64::from(width.div_ceil(8));
+        let total_raw: u64 = row_bytes * u64::from(height);
+        let mut zlib = Vec::new();
+        zlib.extend_from_slice(&[0x78, 0x01]); // zlib header: deflate, 32K window, FCHECK valid
+
+        let mut bw = BitWriter::new();
+        bw.push_lsb(1, 1); // BFINAL = 1
+        bw.push_lsb(1, 2); // BTYPE = 01 (fixed Huffman)
+
+        // Emit one literal 0 (fixed Huffman code 0b0011_0000, 8 bits MSB), then repeat length-258
+        // distance-1 matches (symbol 285 = 0b1100_0101 [8 bits MSB], dist 0 = 0b00000 [5 bits MSB]).
+        bw.push_msb(0b0011_0000, 8);
+        let mut remaining = total_raw - 1;
+        while remaining >= 258 {
+            bw.push_msb(0b1100_0101, 8);
+            bw.push_msb(0, 5);
+            remaining -= 258;
+        }
+        for _ in 0..remaining {
+            bw.push_msb(0b0011_0000, 8);
+        }
+        bw.push_msb(0, 7); // end-of-block symbol 256
+        zlib.extend_from_slice(&bw.finish());
+
+        // Adler-32 of `total_raw` zero bytes: s1 = 1, s2 = (total_raw % 65521) as u32 (mod 65521).
+        let s1: u32 = 1;
+        let s2: u32 = (total_raw % 65_521) as u32;
+        let adler32: u32 = (s2 << 16) | s1;
+        zlib.extend_from_slice(&adler32.to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(PNG_SIGNATURE);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[1, 0, 0, 0, 0]); // bit_depth=1, color_type=0 (grayscale)
+        push_chunk(&mut png, PNG_IHDR_TAG, &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[tokio::test]
+    async fn render_frame_rejects_8192x8192_cached_png_via_ihdr_before_decode_and_rerenders() {
+        use zonda_doc::{
+            ColorRgba, Composition, Deliverable, ExportFormat, Page, Project, save_project_dir,
+        };
+        use zonda_engine::ProjectEngine;
+
+        // Sanity-check that our helper produces a genuinely decodable PNG on a small image.
+        let tiny_valid = build_valid_solid_zero_png(4, 4);
+        let tiny_decoded = decode_png_bytes(&tiny_valid).expect("4x4 helper PNG must decode");
+        assert_eq!((tiny_decoded.width, tiny_decoded.height), (4, 4));
+
+        // Build a genuine 8192×8192 solid PNG (~20 KiB compressed, 256 MiB if decompressed to RGBA).
+        let bomb_png = build_valid_solid_zero_png(8_192, 8_192);
+        assert!(
+            bomb_png.len() < 128 * 1024,
+            "8192x8192 solid PNG should compress well under 128 KiB (got {} bytes)",
+            bomb_png.len()
+        );
+        assert_eq!(parse_png_ihdr_dimensions(&bomb_png), Some((8_192, 8_192)));
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::create_dir_all(&proj_dir).expect("create proj");
+
+        let mut project = Project::new("IHDR Guard", "2026-12-20T00:00:00Z").expect("project");
+        project.compositions.insert(
+            "comp-small".to_string(),
+            Composition {
+                id: "comp-small".to_string(),
+                name: "Small".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 48,
+                        background: ColorRgba::from_u8(20, 40, 80, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-small".to_string(),
+            Deliverable {
+                id: "deliv-small".to_string(),
+                name: "Small PNG".to_string(),
+                composition_id: "comp-small".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 48,
+                copy_docs: Vec::new(),
+            },
+        );
+        save_project_dir(&proj_dir, &project).expect("save project");
+
+        let canonical_dir = fs::canonicalize(&proj_dir).expect("canonical project");
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("ihdr-snap"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let target = RenderFrameTarget::Page { page_index: 0 };
+        let file_name = build_snapshot_qa_png_filename(
+            &snap.snapshot_id,
+            &snap.payload_sha256,
+            "deliv-small",
+            target,
+            false,
+        );
+        let qa_dir = canonical_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(QA_CACHE_DIR_NAME);
+        fs::create_dir_all(&qa_dir).expect("create qa dir");
+        let cached_path = qa_dir.join(&file_name);
+        fs::write(&cached_path, &bomb_png).expect("write 8192x8192 png");
+
+        // Pre-decode IHDR check must reject immediately without decoding 256 MiB RGBA, even if
+        // expected dimensions also claim 8192×8192 (exceeding `MAX_CACHED_SNAPSHOT_PIXELS`).
+        assert!(
+            load_validated_cached_png(&cached_path, 64, 48).is_none(),
+            "load_validated_cached_png must reject 8192x8192 PNG via IHDR before decoding"
+        );
+        assert!(
+            load_validated_cached_png(&cached_path, 8_192, 8_192).is_none(),
+            "load_validated_cached_png must enforce MAX_CACHED_SNAPSHOT_PIXELS before decoding"
+        );
+
+        let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));
+        let res = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-small".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id),
+                },
+            )
+            .await
+            .expect("render_frame must reject 8192x8192 cached PNG and re-render cleanly");
+        assert_eq!((res.width, res.height), (64, 48));
+        let disk_after = fs::read(&cached_path).expect("read re-rendered png");
+        assert_eq!(parse_png_ihdr_dimensions(&disk_after), Some((64, 48)));
+        let decoded = decode_png_bytes(&disk_after).expect("decode re-rendered png");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn render_frame_ignores_and_atomically_replaces_intra_cache_symlink() {
+        use std::os::unix::fs::symlink;
+        use zonda_doc::{
+            ColorRgba, Composition, Deliverable, ExportFormat, Page, Project, save_project_dir,
+        };
+        use zonda_engine::ProjectEngine;
+        use zonda_render::RgbaImageBuffer;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::create_dir_all(&proj_dir).expect("create proj");
+
+        let mut project = Project::new("Symlink Guard", "2026-12-20T00:00:00Z").expect("project");
+        project.compositions.insert(
+            "comp-sym".to_string(),
+            Composition {
+                id: "comp-sym".to_string(),
+                name: "Sym".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 32,
+                        height: 24,
+                        background: ColorRgba::from_u8(20, 40, 80, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-sym".to_string(),
+            Deliverable {
+                id: "deliv-sym".to_string(),
+                name: "Sym PNG".to_string(),
+                composition_id: "comp-sym".to_string(),
+                format: ExportFormat::Png,
+                width: 32,
+                height: 24,
+                copy_docs: Vec::new(),
+            },
+        );
+        save_project_dir(&proj_dir, &project).expect("save project");
+
+        let canonical_dir = fs::canonicalize(&proj_dir).expect("canonical project");
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("sym-snap"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let target = RenderFrameTarget::Page { page_index: 0 };
+        let file_name = build_snapshot_qa_png_filename(
+            &snap.snapshot_id,
+            &snap.payload_sha256,
+            "deliv-sym",
+            target,
+            false,
+        );
+        let qa_dir = canonical_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(QA_CACHE_DIR_NAME);
+        fs::create_dir_all(&qa_dir).expect("create qa dir");
+
+        // Place a valid red 32×24 sibling PNG inside `.zonda/cache/qa/` and point the snapshot's
+        // cache path to it via an intra-cache symlink.
+        let red_pixels = [255u8, 0, 0, 255].repeat(32 * 24);
+        let red_png = encode_png_bytes(
+            &RgbaImageBuffer::new(32, 24, red_pixels).expect("red rgba"),
+        )
+        .expect("encode red png");
+        let sibling_path = qa_dir.join("sibling-target.png");
+        fs::write(&sibling_path, &red_png).expect("write sibling png");
+
+        let cached_path = qa_dir.join(&file_name);
+        symlink(&sibling_path, &cached_path).expect("create intra-cache symlink");
+        assert!(
+            fs::symlink_metadata(&cached_path)
+                .expect("symlink meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            load_validated_cached_png(&cached_path, 32, 24).is_none(),
+            "load_validated_cached_png must reject symlinks"
+        );
+
+        let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));
+        let res = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-sym".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id),
+                },
+            )
+            .await
+            .expect("render_frame must treat intra-cache symlink as miss and replace atomically");
+        assert_eq!((res.width, res.height), (32, 24));
+
+        // Cache path is now a real non-symlink file with the blue snapshot pixels.
+        let new_meta = fs::symlink_metadata(&cached_path).expect("replaced file meta");
+        assert!(!new_meta.file_type().is_symlink() && new_meta.file_type().is_file());
+        let replaced_decoded =
+            decode_png_bytes(&fs::read(&cached_path).expect("read replaced")).expect("decode");
+        assert_eq!(
+            &replaced_decoded.pixels[0..4],
+            &[20, 40, 80, 255],
+            "replaced cache file must hold the real rendered snapshot, not the symlinked red sibling"
+        );
+
+        // Symlink target must remain completely untouched (atomic temp+rename replaced the link).
+        let sibling_after =
+            decode_png_bytes(&fs::read(&sibling_path).expect("read sibling")).expect("decode");
+        assert_eq!(
+            &sibling_after.pixels[0..4],
+            &[255, 0, 0, 255],
+            "atomic replacement of intra-cache symlink must never clobber the symlink target"
+        );
+    }
+
+    #[test]
+    fn compute_target_layout_diagnostics_rejects_line_amplification_and_preserves_render_error() {
+        use zonda_doc::{
+            CaptionAnimationMode, ColorRgba, EvaluatedCaptionLayer, EvaluatedLayer,
+            EvaluatedTextLayer, Project, TextAlignment, TextStyle, Transform2D,
+        };
+
+        let project = Project::new("Diag Bounds", "2026-01-01T00:00:00Z").expect("project");
+
+        let make_caption_frame = |full_text: String, max_width: Option<f32>| {
+            EvaluatedRenderTarget::TimedFrame(EvaluatedFrame {
+                time: Ticks::new(50),
+                composition_id: "comp-1".to_string(),
+                page_id: None,
+                canvas_width: 1080,
+                canvas_height: 1920,
+                output_width: 1080,
+                output_height: 1920,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+                    track_id: "track-cap".to_string(),
+                    active_clip_id: Some("clip-cap".to_string()),
+                    active_word_index: None,
+                    full_text,
+                    language: "en".to_string(),
+                    mode: CaptionAnimationMode::Pop,
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 32.0,
+                    alignment: TextAlignment::Center,
+                    max_width,
+                    base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                    active_color: ColorRgba::from_u8(255, 220, 0, 255),
+                    spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+                    background_pill: None,
+                    outline: None,
+                    shadow: None,
+                    words: Vec::new(),
+                    transform: Transform2D {
+                        x: 540.0,
+                        y: 960.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })],
+            })
+        };
+
+        let make_text_scene = |text: String| {
+            EvaluatedRenderTarget::StaticScene(EvaluatedScene {
+                time_ticks: 0,
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                canvas_width: 1080,
+                canvas_height: 1080,
+                output_width: 1080,
+                output_height: 1080,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![EvaluatedLayer::Text(EvaluatedTextLayer {
+                    layer_id: "txt-1".to_string(),
+                    text,
+                    language: "en".to_string(),
+                    style: TextStyle {
+                        font_family: "Liberation Sans".to_string(),
+                        font_size: 32.0,
+                        font_weight: 400,
+                        color: ColorRgba::from_u8(255, 255, 255, 255),
+                        alignment: TextAlignment::Left,
+                        max_width: Some(400.0),
+                    },
+                    transform: Transform2D {
+                        x: 540.0,
+                        y: 540.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })],
+            })
+        };
+
+        // 1. Pre-shaping explicit line-break amplification payloads on the MCP caption path must
+        //    all be rejected cleanly before Parley shaping.
+        for (label, payload) in [
+            ("lf_32768", "a\n".repeat(32_768)),
+            ("cr_3000", "a\r".repeat(3_000)),
+            ("ls_3000", "a\u{2028}".repeat(3_000)),
+            ("ps_3000", "a\u{2029}".repeat(3_000)),
+        ] {
+            let err = compute_target_layout_diagnostics(
+                &project,
+                "comp-1",
+                &make_caption_frame(payload.clone(), Some(400.0)),
+            )
+            .expect_err("MCP caption path must reject line-break amplification");
+            match err {
+                AcpError::HostRejected { reason } => {
+                    assert!(
+                        reason.contains("MAX_TEXT_LINES") || reason.contains("2048"),
+                        "caption `{label}` rejection should mention line limit, got: {reason}"
+                    );
+                }
+                other => panic!("expected AcpError::HostRejected for `{label}`, got {other:?}"),
+            }
+
+            // 2. Text layer path must also reject pre-shaping AND preserve the concrete
+            //    `RenderError` reason (`2048` lines) into `AcpError::HostRejected { reason }`.
+            let txt_err = compute_target_layout_diagnostics(
+                &project,
+                "comp-1",
+                &make_text_scene(payload),
+            )
+            .expect_err("MCP text path must reject line-break amplification");
+            match txt_err {
+                AcpError::HostRejected { reason } => {
+                    assert!(
+                        reason.contains("Parley text layout measurement failed")
+                            && reason.contains("2048"),
+                        "text `{label}` rejection must preserve concrete RenderError reason, got: {reason}"
+                    );
+                }
+                other => {
+                    panic!("expected AcpError::HostRejected for text `{label}`, got {other:?}")
+                }
+            }
+        }
+
+        // 3. Wrapped caption exceeding 2_048 lines inside Parley preserves the concrete
+        //    `RenderError::TextLayoutExceededLimits` reason through `caption_measure_err`.
+        let wrapped_caption_err = compute_target_layout_diagnostics(
+            &project,
+            "comp-1",
+            &make_caption_frame("a ".repeat(2_200), Some(1.0)),
+        )
+        .expect_err("wrapped caption > 2048 lines must fail");
+        match wrapped_caption_err {
+            AcpError::HostRejected { reason } => {
+                assert!(
+                    reason.contains("Parley caption layout measurement failed")
+                        && reason.contains("2048"),
+                    "wrapped caption rejection must preserve concrete RenderError reason, got: {reason}"
+                );
+            }
+            other => panic!("expected AcpError::HostRejected for wrapped caption, got {other:?}"),
+        }
     }
 }

@@ -17,13 +17,17 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
-use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
+use zonda_acp::{
+    AcpError, ActiveWorkspaceContext, AgentHost, ChatStore, ExternalMcpRegistry,
+    RenderFrameRequest, RenderFrameResult, RenderedSessionContext, SessionContextLimits,
+    TurnSnapshotContext, validate_thread_id,
+};
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, ParseLimits,
-    SmartMedia, inspect_missing_media, load_project_dir, load_project_dir_with_limits,
-    read_bounded_file, read_copy_docs, sha256_bytes, validate_asset_file_name,
-    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
-    verify_existing_child_within_root,
+    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage,
+    PROJECT_FILE_NAME, ParseLimits, SmartMedia, inspect_missing_media, load_project_dir,
+    load_project_dir_with_limits, read_bounded_file, read_copy_docs, resolve_smart_media_path,
+    sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_identifier,
+    validate_label, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
@@ -31,10 +35,15 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    GlobalSkillsState, PluginError, PluginRegistry, ProjectSkillsExt, SkillStateScope,
-    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
+    BUILTIN_VIDEO_GEN_STARTER_TOOL_ID, GlobalSkillsState, HttpEndpointPolicy, MediaToolBackend,
+    MediaToolKind, PluginError, PluginParseLimits, PluginRegistry, ProjectSkillsExt,
+    SkillStateScope, build_set_project_skill_enabled_transaction, read_project_skills_ext,
+    validate_skill_id, validate_video_gen_manifest,
 };
-use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
+use zonda_proto::{
+    Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, ImageGenRequest, ImageGenResult, Transaction,
+    TurnDiffSummary, TurnSnapshotLink, compute_turn_diff_summary, validate_snapshot_id,
+};
 use zonda_render::{OffscreenGpu, RenderError};
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
@@ -48,27 +57,44 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
-use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
+use crate::inpaint::{
+    InpaintJobContext, PARAM_MASK_PATH, PARAM_MODE, PARAM_PROMPT, PARAM_SEED,
+    probe_image_dimensions_bounded, read_checked_cache_mask, resolve_inpaint_target_metadata,
+};
+use crate::mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH, handle_mcp};
+use crate::media_job::{
+    ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_matte_segment_target,
+    resolve_optional_input_media, resolve_optional_reference_image, run_audio_synth_for_state,
+    validate_video_gen_placement_preflight,
+};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
-    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
-    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
-    ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
-    ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, AudioSynthDaemonRequest,
+    AudioSynthResponse, ChatAgentInstallRequest, ChatAgentStatusRequest, ChatAgentStatusResponse,
+    ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
+    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
+    ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ChatTurnDiffRequest, ChatTurnDiffResponse, ChatUndoTurnRequest,
+    ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse, ErrorResponse,
+    EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
-    HealthResponse, ImportMediaRequest, ImportMediaResponse, InstantiateCopyTemplateRequest,
-    MediaStatusResponse, PluginReloadRequest,
-    PluginsResponse, ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest,
-    ProjectSnapshot, RelinkMediaRequest, RelinkMediaResponse, ShutdownResponse, SkillToggleRequest,
+    ExternalMcpDeleteRequest, ExternalMcpDeleteResponse, ExternalMcpListResponse,
+    ExternalMcpServerResponse, ExternalMcpToggleRequest, ExternalMcpUpsertRequest, HealthResponse,
+    ImageGenJobStartRequest, ImportMediaRequest, ImportMediaResponse, InpaintMediaJobRequest,
+    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse, PluginReloadRequest, PluginsResponse, ProjectDirRequest,
+    ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, RenderFrameHttpRequest, SecretKeyRequest,
+    SecretPresenceResponse, SecretsListResponse, SetSecretRequest, SetSecretResponse,
+    ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    TxDispatchRequest, TxResponse, VideoGenStartRequest, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
+use crate::secrets::UserSecretStore;
 use crate::security::{
     SecurityState, decode_bounded_json, security_middleware, validate_loopback_bind,
 };
@@ -270,18 +296,55 @@ pub(crate) struct AppState {
     project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
     skills_state_lock: Arc<Mutex<()>>,
+    external_mcp_lock: Arc<Mutex<()>>,
     pub(crate) registry_lock: Arc<Mutex<()>>,
     pub(crate) security: SecurityState,
     active_ws_projects: Arc<std::sync::Mutex<BTreeMap<PathBuf, usize>>>,
     pub(crate) brand_kit_write_lock: Arc<Mutex<()>>,
+    pub(crate) secrets_write_lock: Arc<Mutex<()>>,
+    pub(crate) http_policy: HttpEndpointPolicy,
     pub(crate) chats: Arc<ChatManager>,
     pub(crate) exports: Arc<ExportJobManager>,
+    pub(crate) media_jobs: Arc<MediaJobManager>,
     command_registry: Arc<CommandRegistry>,
     pub(crate) ws_tx: broadcast::Sender<WsServerMessage>,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cfg_dir: PathBuf, proj_root: PathBuf) -> Self {
+        let (ws_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, _) = watch::channel(false);
+        let security = SecurityState::new(12345, "test-token");
+        Self {
+            pid: std::process::id(),
+            default_config_dir: Some(cfg_dir),
+            default_projects_dir: Some(proj_root),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            plugins: Arc::new(Mutex::new(PluginCacheState {
+                generation: 0,
+                entries: BTreeMap::new(),
+            })),
+            project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
+            offscreen_gpu: Arc::new(Mutex::new(None)),
+            skills_state_lock: Arc::new(Mutex::new(())),
+            external_mcp_lock: Arc::new(Mutex::new(())),
+            registry_lock: Arc::new(Mutex::new(())),
+            security: security.clone(),
+            active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            brand_kit_write_lock: Arc::new(Mutex::new(())),
+            secrets_write_lock: Arc::new(Mutex::new(())),
+            http_policy: HttpEndpointPolicy::default(),
+            chats: Arc::new(ChatManager::with_mcp_security(security)),
+            exports: Arc::new(ExportJobManager::new()),
+            media_jobs: Arc::new(MediaJobManager::new()),
+            command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
+            ws_tx,
+            shutdown_tx,
+        }
+    }
+
     pub(crate) fn resolve_effective_config_dir(
         &self,
         req_override: Option<&str>,
@@ -401,9 +464,15 @@ impl AppState {
     async fn discover_plugins_blocking(
         cfg_dir: PathBuf,
         project_dir: Option<PathBuf>,
+        http_policy: HttpEndpointPolicy,
     ) -> Result<PluginRegistry, DaemonError> {
         tokio::task::spawn_blocking(move || {
-            PluginRegistry::discover(Some(&cfg_dir), project_dir.as_deref())
+            PluginRegistry::discover_with_policy(
+                Some(&cfg_dir),
+                project_dir.as_deref(),
+                PluginParseLimits::default(),
+                http_policy,
+            )
         })
         .await
         .map_err(|err| DaemonError::Transport {
@@ -479,6 +548,7 @@ impl AppState {
             let discovered = Self::discover_plugins_blocking(
                 cfg_dir.to_path_buf(),
                 project_dir.map(Path::to_path_buf),
+                self.http_policy,
             )
             .await?;
 
@@ -497,8 +567,12 @@ impl AppState {
             return Ok(discovered);
         }
 
-        Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
-            .await
+        Self::discover_plugins_blocking(
+            cfg_dir.to_path_buf(),
+            project_dir.map(Path::to_path_buf),
+            self.http_policy,
+        )
+        .await
     }
 
     /// Recomputes per-project skill overrides from the authoritative open session (or `zonda.json`
@@ -554,9 +628,12 @@ impl AppState {
     ) -> Result<PluginRegistry, DaemonError> {
         self.record_project_plugin_config(project_dir, cfg_dir).await;
         let cfg_key = Self::normalize_config_cache_key(cfg_dir);
-        let discovered =
-            Self::discover_plugins_blocking(cfg_dir.to_path_buf(), project_dir.map(Path::to_path_buf))
-                .await?;
+        let discovered = Self::discover_plugins_blocking(
+            cfg_dir.to_path_buf(),
+            project_dir.map(Path::to_path_buf),
+            self.http_policy,
+        )
+        .await?;
         let mut cache = self.plugins.lock().await;
         cache.generation = cache.generation.saturating_add(1);
         match project_dir {
@@ -616,23 +693,60 @@ impl AppState {
         canonical_dir: &Path,
         thread_id: &str,
         turn_id: &str,
-    ) {
+        pre_turn_snapshot_id: Option<&str>,
+    ) -> Option<(TurnSnapshotLink, TurnDiffSummary)> {
+        let pre_id = pre_turn_snapshot_id?;
+        if validate_snapshot_id(pre_id).is_err() {
+            return None;
+        }
         let raw = canonical_dir.to_string_lossy();
         let Ok((canon, session_lock)) = self.get_or_open_session(&raw).await else {
-            return;
+            return None;
         };
         let mut session = session_lock.lock().await;
         let _ = self.reload_session_and_notify(&canon, &mut session);
+        let loaded_pre = session.engine.load_snapshot(pre_id).ok()?;
+        if session.engine.revision() <= loaded_pre.metadata.revision {
+            return None;
+        }
         let label = format!("AI turn {thread_id} ({turn_id}): post-turn");
-        let _ = session
+        let post_meta = session
             .engine
-            .create_auto_snapshot(Some(&label), now_rfc3339());
+            .create_auto_snapshot(Some(&label), now_rfc3339())
+            .ok()?;
+
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: loaded_pre.metadata.snapshot_id,
+            post_snapshot_id: post_meta.snapshot_id,
+            pre_revision: loaded_pre.metadata.revision,
+            post_revision: post_meta.revision,
+        };
+        if link.validate().is_err() {
+            return None;
+        }
+        let summary = compute_turn_diff_summary(
+            &loaded_pre.project,
+            &loaded_pre.copy_docs,
+            session.engine.project(),
+            session.engine.copy_docs(),
+        );
+        Some((link, summary))
     }
 }
 
-/// Starts a loopback `zondad` instance, failing with [`DaemonError::AlreadyRunning`] if another
-/// instance already holds the per-user lock in `config.runtime_dir`.
+/// Starts a loopback `zondad` instance using the strict default [`HttpEndpointPolicy::strict`],
+/// failing with [`DaemonError::AlreadyRunning`] if another instance already holds the per-user
+/// lock in `config.runtime_dir`.
 pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonError> {
+    start_daemon_with_http_policy(config, HttpEndpointPolicy::strict()).await
+}
+
+/// Starts a loopback `zondad` instance with an explicit host [`HttpEndpointPolicy`] (e.g.,
+/// [`HttpEndpointPolicy::allow_loopback_for_tests`] in hermetic CI tests).
+pub async fn start_daemon_with_http_policy(
+    config: DaemonConfig,
+    http_policy: HttpEndpointPolicy,
+) -> Result<RunningDaemon, DaemonError> {
     validate_loopback_bind(config.bind_addr)?;
     let canonical_runtime_dir = ensure_runtime_dir_0700(&config.runtime_dir)?;
     let instance_lock = InstanceLock::try_acquire(&canonical_runtime_dir)?;
@@ -706,13 +820,21 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                 // Discover built-in + global plugins at daemon startup (manual Reload refreshes later).
                 let mut initial_plugins = BTreeMap::new();
                 if let Ok(startup_cfg) = resolve_config_dir(thread_cfg_dir.clone())
-                    && let Ok(registry) = PluginRegistry::discover(Some(&startup_cfg), None)
+                    && let Ok(registry) = PluginRegistry::discover_with_policy(
+                        Some(&startup_cfg),
+                        None,
+                        PluginParseLimits::default(),
+                        http_policy,
+                    )
                 {
                     let key_cfg = AppState::normalize_config_cache_key(&startup_cfg);
                     initial_plugins.insert((key_cfg, None), registry);
                 }
 
                 let mut chat_manager = ChatManager::with_mcp_security(security.clone());
+                if let Ok(startup_cfg) = resolve_config_dir(thread_cfg_dir.clone()) {
+                    chat_manager = chat_manager.with_config_dir(startup_cfg);
+                }
                 if let Ok(agents_dir) = resolve_agents_dir(thread_cfg_dir.clone()) {
                     chat_manager = chat_manager.with_agents_dir(agents_dir);
                 }
@@ -720,6 +842,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                 let chats_for_shutdown = Arc::clone(&chats);
                 let exports = Arc::new(ExportJobManager::new());
                 let exports_for_shutdown = Arc::clone(&exports);
+                let media_jobs = Arc::new(MediaJobManager::new());
+                let media_jobs_for_shutdown = Arc::clone(&media_jobs);
                 let state = AppState {
                     pid,
                     default_config_dir: thread_cfg_dir,
@@ -732,12 +856,16 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
                     offscreen_gpu: Arc::new(Mutex::new(None)),
                     skills_state_lock: Arc::new(Mutex::new(())),
+                    external_mcp_lock: Arc::new(Mutex::new(())),
                     registry_lock: Arc::new(Mutex::new(())),
                     security: security.clone(),
                     active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
                     brand_kit_write_lock: Arc::new(Mutex::new(())),
+                    secrets_write_lock: Arc::new(Mutex::new(())),
+                    http_policy,
                     chats,
                     exports,
+                    media_jobs,
                     command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
                     ws_tx,
                     shutdown_tx: thread_shutdown_tx.clone(),
@@ -765,6 +893,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                         "/v1/projects/snapshots/restore",
                         post(handle_restore_time_travel_snapshot),
                     )
+                    .route("/v1/projects/render-frame", post(handle_render_frame))
                     .route("/v1/projects/tx", post(handle_tx))
                     .route("/v1/projects/transcript/doc", post(handle_get_transcript_doc))
                     .route("/v1/projects/transcript/cut", post(handle_transcript_cut))
@@ -824,10 +953,32 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     .route("/v1/chats/agent-status", post(handle_chat_agent_status))
                     .route("/v1/chats/agent-install", post(handle_chat_agent_install))
                     .route("/v1/chats/permission", post(handle_chat_permission))
+                    .route("/v1/chats/turn-diff", post(handle_chat_turn_diff))
+                    .route("/v1/chats/undo-turn", post(handle_chat_undo_turn))
+                    .route("/v1/external-mcp", get(handle_list_external_mcp))
+                    .route("/v1/external-mcp/upsert", post(handle_upsert_external_mcp))
+                    .route("/v1/external-mcp/toggle", post(handle_toggle_external_mcp))
+                    .route("/v1/external-mcp/delete", post(handle_delete_external_mcp))
                     .route("/v1/exports/start", post(handle_export_start))
                     .route("/v1/exports/list", post(handle_export_list))
                     .route("/v1/exports/get", post(handle_export_get))
                     .route("/v1/exports/cancel", post(handle_export_cancel))
+                    .route("/v1/secrets", get(handle_list_secrets))
+                    .route("/v1/secrets/set", post(handle_set_secret))
+                    .route("/v1/secrets/check", post(handle_check_secret))
+                    .route("/v1/secrets/delete", post(handle_delete_secret))
+                    .route("/v1/media-jobs/start", post(handle_media_job_start))
+                    .route("/v1/media-jobs/image-gen", post(handle_image_gen_job_start))
+                    .route(
+                        "/v1/media-jobs/matte-segment",
+                        post(handle_matte_segment_job_start),
+                    )
+                    .route("/v1/media-jobs/video-gen", post(handle_video_gen_start))
+                    .route("/v1/media-jobs/inpaint", post(handle_media_job_inpaint))
+                    .route("/v1/media-jobs/list", post(handle_media_job_list))
+                    .route("/v1/media-jobs/get", post(handle_media_job_get))
+                    .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
+                    .route("/v1/media-tools/audio-synth", post(handle_audio_synth))
                     .route(MCP_ENDPOINT_PATH, post(handle_mcp))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
@@ -880,6 +1031,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<RunningDaemon, DaemonE
                     }
                 });
                 let _ = server.await;
+                media_jobs_for_shutdown.cancel_all();
                 exports_for_shutdown.cancel_all();
                 chats_for_shutdown.shutdown_all().await;
                 watchdog_task.abort();
@@ -1296,20 +1448,31 @@ async fn handle_transcript_cut(
     // committed response or diff broadcast (and leaves the session eligible for a later reload).
     let _ = session.refresh_hashes();
 
-    let (transcript, removed_ranges) = match diff.ops.first() {
-        Some(DiffOp::TranscriptCutApplied {
-            new_transcript_asset,
-            removed_ranges,
-            ..
-        }) => ((**new_transcript_asset).clone(), removed_ranges.clone()),
-        _ => {
-            return Err(DaemonError::Transport {
-                reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
-                    .to_string(),
-            }
-            .into());
-        }
-    };
+    let (transcript, removed_ranges) = diff
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            DiffOp::TranscriptCutApplied {
+                composition_id: _,
+                transcript_id: _,
+                removed_ranges,
+                transcript_removed_ranges: _,
+                old_timeline_duration: _,
+                new_timeline_duration: _,
+                track_deltas: _,
+                audio_track_deltas: _,
+                timed_shape_transitions: _,
+                old_transcript_asset: _,
+                new_transcript_asset,
+                removed_words: _,
+                reverted: _,
+            } => Some(((**new_transcript_asset).clone(), removed_ranges.clone())),
+            _ => None,
+        })
+        .ok_or_else(|| DaemonError::Transport {
+            reason: "transcript cut transaction did not emit TranscriptCutApplied diff"
+                .to_string(),
+        })?;
     let remaining_word_count = transcript.word_count;
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
@@ -2338,13 +2501,19 @@ async fn handle_chat_prompt(
             .await?,
     );
     let hook_state = state.clone();
-    let post_turn_hook: PostTurnSnapshotCallback = Arc::new(move |proj_dir, thread_id, turn_id| {
-        let st = hook_state.clone();
-        Box::pin(async move {
-            st.capture_post_turn_snapshot(&proj_dir, &thread_id, &turn_id)
-                .await;
-        })
-    });
+    let post_turn_hook: PostTurnSnapshotCallback =
+        Arc::new(move |proj_dir, thread_id, turn_id, pre_snap_id| {
+            let st = hook_state.clone();
+            Box::pin(async move {
+                st.capture_post_turn_snapshot(
+                    &proj_dir,
+                    &thread_id,
+                    &turn_id,
+                    pre_snap_id.as_deref(),
+                )
+                .await
+            })
+        });
     let resp = state
         .chats
         .send_prompt_with_context_and_snapshot_hook(
@@ -2422,6 +2591,319 @@ async fn handle_chat_permission(
     Ok(Json(resp))
 }
 
+async fn handle_render_frame(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<RenderFrameResult>, ApiError> {
+    let req: RenderFrameHttpRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let host = DaemonAgentHost::new(state);
+    let result = host
+        .render_frame(
+            &canonical_dir,
+            RenderFrameRequest {
+                deliverable_id: req.deliverable_id,
+                target: req.target,
+                show_safe_zones: req.show_safe_zones,
+                snapshot_id: req.snapshot_id,
+            },
+        )
+        .await
+        .map_err(DaemonError::Acp)?;
+    Ok(Json(result))
+}
+
+async fn handle_chat_turn_diff(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ChatTurnDiffResponse>, ApiError> {
+    let req: ChatTurnDiffRequest = read_bounded_body_json(body).await?;
+    let _ = validate_thread_id(&req.thread_id).map_err(DaemonError::Acp)?;
+    validate_identifier(&req.turn_id, "turn_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let store = ChatStore::new(&canonical_dir).map_err(DaemonError::Acp)?;
+    let thread = store
+        .load_thread(&req.thread_id)
+        .map_err(DaemonError::Acp)?;
+    let Some(turn) = thread.turns.into_iter().find(|t| t.turn_id == req.turn_id) else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostNotFound {
+            reason: format!(
+                "chat turn `{}` not found in thread `{}`",
+                req.turn_id, req.thread_id
+            ),
+        })));
+    };
+
+    if let Some(link) = turn.snapshot_link.as_ref() {
+        link.validate()?;
+    }
+
+    let mut diff_summary = turn.diff_summary;
+    if diff_summary.is_none()
+        && let Some(link) = turn.snapshot_link.as_ref()
+    {
+        let session = session_lock.lock().await;
+        if let (Ok(before), Ok(after)) = (
+            session.engine.load_snapshot(&link.pre_snapshot_id),
+            session.engine.load_snapshot(&link.post_snapshot_id),
+        ) {
+            diff_summary = Some(compute_turn_diff_summary(
+                &before.project,
+                &before.copy_docs,
+                &after.project,
+                &after.copy_docs,
+            ));
+        }
+    }
+
+    Ok(Json(ChatTurnDiffResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        thread_id: req.thread_id,
+        turn_id: req.turn_id,
+        snapshot_link: turn.snapshot_link,
+        diff_summary,
+    }))
+}
+
+async fn handle_chat_undo_turn(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<TxResponse>, ApiError> {
+    let req: ChatUndoTurnRequest = read_bounded_body_json(body).await?;
+    let _ = validate_thread_id(&req.thread_id).map_err(DaemonError::Acp)?;
+    validate_identifier(&req.turn_id, "turn_id")?;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+
+    if state.chats.has_active_turn_for_project(&canonical_dir).await {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
+    }
+
+    let store = ChatStore::new(&canonical_dir).map_err(DaemonError::Acp)?;
+    let thread = store
+        .load_thread(&req.thread_id)
+        .map_err(DaemonError::Acp)?;
+    let Some(turn) = thread.turns.into_iter().find(|t| t.turn_id == req.turn_id) else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostNotFound {
+            reason: format!(
+                "chat turn `{}` not found in thread `{}`",
+                req.turn_id, req.thread_id
+            ),
+        })));
+    };
+    let Some(link) = turn.snapshot_link else {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::HostRejected {
+            reason: format!(
+                "chat turn `{}` has no pre-turn snapshot link to undo",
+                req.turn_id
+            ),
+        })));
+    };
+    link.validate()?;
+
+    let project_gate = state.chats.project_turn_gate(&canonical_dir).await;
+    let _project_gate_guard = project_gate.lock().await;
+    let mut session = session_lock.lock().await;
+    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    if state.chats.has_active_turn_for_project(&canonical_dir).await {
+        return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
+    }
+
+    let diff = session.engine.restore_snapshot(&link.pre_snapshot_id)?;
+    session.refresh_hashes()?;
+
+    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
+    let base_revision = diff.base_revision;
+    let revision = diff.revision;
+    let _ = state.ws_tx.send(WsServerMessage::Diff {
+        project_dir: project_dir_str.clone(),
+        base_revision,
+        revision,
+        diff: diff.clone(),
+    });
+    drop(session);
+    drop(_project_gate_guard);
+
+    Ok(Json(TxResponse {
+        project_dir: project_dir_str,
+        base_revision,
+        revision,
+        diff,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExternalMcpQuery {
+    config_dir: Option<String>,
+}
+
+fn has_project_file_in_ancestors(path: &Path) -> bool {
+    path.ancestors().any(|ancestor| {
+        !ancestor.as_os_str().is_empty() && ancestor.join(PROJECT_FILE_NAME).exists()
+    })
+}
+
+fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), DaemonError> {
+    let err = || {
+        DaemonError::Acp(AcpError::InvalidExternalMcp {
+            field: "config_dir",
+            reason: "External MCP configuration cannot be stored inside a Project directory"
+                .to_string(),
+        })
+    };
+    let normalized: PathBuf = cfg_dir.components().collect();
+    let effective = if normalized.is_absolute() {
+        normalized
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(&normalized)
+    } else {
+        normalized
+    };
+    if has_project_file_in_ancestors(&effective) {
+        return Err(err());
+    }
+    if let Some(existing_ancestor) = effective
+        .ancestors()
+        .find(|ancestor| !ancestor.as_os_str().is_empty() && ancestor.exists())
+        && let Ok(canonical) = fs::canonicalize(existing_ancestor)
+        && has_project_file_in_ancestors(&canonical)
+    {
+        return Err(err());
+    }
+    Ok(())
+}
+
+fn resolve_external_mcp_config_dir(
+    state: &AppState,
+    req_override: Option<&str>,
+) -> Result<PathBuf, DaemonError> {
+    let cfg_dir = state.resolve_effective_config_dir(req_override)?;
+    ensure_external_mcp_config_dir_not_project(&cfg_dir)?;
+    Ok(cfg_dir)
+}
+
+async fn mutate_external_mcp_registry<T, F>(
+    state: &AppState,
+    config_dir: Option<&str>,
+    op_label: &'static str,
+    mutate: F,
+) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut ExternalMcpRegistry) -> Result<T, AcpError> + Send + 'static,
+{
+    let cfg_dir = resolve_external_mcp_config_dir(state, config_dir)?;
+    let out = {
+        let _lock = state.external_mcp_lock.lock().await;
+        tokio::task::spawn_blocking(move || -> Result<T, AcpError> {
+            let mut registry = ExternalMcpRegistry::load(&cfg_dir)?;
+            let result = mutate(&mut registry)?;
+            let _ = registry.save(&cfg_dir)?;
+            Ok(result)
+        })
+        .await
+        .map_err(|err| {
+            ApiError(DaemonError::Transport {
+                reason: format!("external MCP {op_label} task failed: {err}"),
+            })
+        })?
+        .map_err(|err| ApiError(DaemonError::Acp(err)))?
+    };
+    state.chats.invalidate_idle_sessions().await;
+    Ok(out)
+}
+
+async fn handle_list_external_mcp(
+    State(state): State<AppState>,
+    Query(query): Query<ExternalMcpQuery>,
+) -> Result<Json<ExternalMcpListResponse>, ApiError> {
+    let cfg_dir = resolve_external_mcp_config_dir(&state, query.config_dir.as_deref())?;
+    let _lock = state.external_mcp_lock.lock().await;
+    let servers = tokio::task::spawn_blocking(move || -> Result<_, AcpError> {
+        let registry = ExternalMcpRegistry::load(&cfg_dir)?;
+        Ok(registry.redacted_servers())
+    })
+    .await
+    .map_err(|err| {
+        ApiError(DaemonError::Transport {
+            reason: format!("external MCP list task failed: {err}"),
+        })
+    })?
+    .map_err(|err| ApiError(DaemonError::Acp(err)))?;
+    Ok(Json(ExternalMcpListResponse { servers }))
+}
+
+async fn handle_upsert_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
+    let req: ExternalMcpUpsertRequest = read_bounded_body_json(body).await?;
+    req.server.validate().map_err(DaemonError::Acp)?;
+    let server_to_upsert = req.server;
+    let preserve_existing_secrets = req.preserve_existing_secrets;
+
+    let (server, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "upsert",
+        move |registry| {
+            let redacted = if preserve_existing_secrets {
+                registry
+                    .upsert_preserving_secrets(server_to_upsert)?
+                    .redacted()
+            } else {
+                let redacted = server_to_upsert.redacted();
+                registry.upsert(server_to_upsert)?;
+                redacted
+            };
+            Ok((redacted, registry.redacted_servers()))
+        },
+    )
+    .await?;
+    Ok(Json(ExternalMcpServerResponse { server, servers }))
+}
+
+async fn handle_toggle_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpServerResponse>, ApiError> {
+    let req: ExternalMcpToggleRequest = read_bounded_body_json(body).await?;
+    let name = req.name;
+    let enabled = req.enabled;
+
+    let (server, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "toggle",
+        move |registry| {
+            let updated = registry.set_enabled(&name, enabled)?.redacted();
+            Ok((updated, registry.redacted_servers()))
+        },
+    )
+    .await?;
+    Ok(Json(ExternalMcpServerResponse { server, servers }))
+}
+
+async fn handle_delete_external_mcp(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<ExternalMcpDeleteResponse>, ApiError> {
+    let req: ExternalMcpDeleteRequest = read_bounded_body_json(body).await?;
+    let name = req.name;
+
+    let (deleted, servers) = mutate_external_mcp_registry(
+        &state,
+        req.config_dir.as_deref(),
+        "delete",
+        move |registry| {
+            let removed = registry.remove(&name)?;
+            Ok((removed.name, registry.redacted_servers()))
+        },
+    )
+    .await?;
+    Ok(Json(ExternalMcpDeleteResponse { deleted, servers }))
+}
+
 async fn handle_export_start(
     State(state): State<AppState>,
     body: Body,
@@ -2471,6 +2953,707 @@ async fn handle_export_cancel(
     let resp = state
         .exports
         .cancel_export(&canonical_dir, &req.job_id, &state.ws_tx)?;
+    Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretsQuery {
+    config_dir: Option<String>,
+}
+
+async fn handle_list_secrets(
+    State(state): State<AppState>,
+    Query(query): Query<SecretsQuery>,
+) -> Result<Json<SecretsListResponse>, ApiError> {
+    let cfg_dir = state.resolve_effective_config_dir(query.config_dir.as_deref())?;
+    let store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    Ok(Json(SecretsListResponse {
+        secrets: store.list_metadata(),
+    }))
+}
+
+async fn handle_set_secret(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SetSecretResponse>, ApiError> {
+    let req: SetSecretRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let _guard = state.secrets_write_lock.lock().await;
+    let mut store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    let secret = store.set_secret(&req.key, &req.value)?;
+    let _ = store.save_atomic(&cfg_dir)?;
+    let secrets = store.list_metadata();
+    Ok(Json(SetSecretResponse { secret, secrets }))
+}
+
+async fn handle_check_secret(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<SecretPresenceResponse>, ApiError> {
+    let req: SecretKeyRequest = read_bounded_body_json(body).await?;
+    zonda_plugin::validate_secret_key_name(&req.key)?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    let present = store.has_secret(&req.key);
+    Ok(Json(SecretPresenceResponse {
+        key: req.key,
+        present,
+    }))
+}
+
+async fn handle_delete_secret(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<DeleteSecretResponse>, ApiError> {
+    let req: SecretKeyRequest = read_bounded_body_json(body).await?;
+    let cfg_dir = state.resolve_effective_config_dir(req.config_dir.as_deref())?;
+    let _guard = state.secrets_write_lock.lock().await;
+    let mut store = UserSecretStore::load_from_config_dir(&cfg_dir)?;
+    let deleted = store.delete_secret(&req.key)?;
+    if deleted {
+        let _ = store.save_atomic(&cfg_dir)?;
+    }
+    let secrets = store.list_metadata();
+    Ok(Json(DeleteSecretResponse {
+        key: req.key,
+        deleted,
+        secrets,
+    }))
+}
+
+pub(crate) async fn start_media_job_for_state(
+    state: &AppState,
+    req: &MediaJobStartRequest,
+) -> Result<MediaJobResponse, DaemonError> {
+    validate_identifier(&req.tool_id, "tool_id")?;
+    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // verifying active-job guards before trashing a project directory are atomic.
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+    let resolved = registry
+        .media_tool(&req.tool_id)
+        .cloned()
+        .ok_or_else(|| PluginError::ToolNotFound {
+            tool_id: req.tool_id.clone(),
+        })?;
+    if resolved.tool.kind == zonda_plugin::MediaToolKind::AudioSynth {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "AudioSynth Media Tools must be invoked via /v1/media-tools/audio-synth (or MCP audio_synth)",
+        });
+    }
+    if matches!(resolved.tool.kind, MediaToolKind::InpaintEdit) {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "inpaint_edit tools must be started via POST /v1/media-jobs/inpaint or MCP inpaint_edit",
+        });
+    }
+    if req.params.contains_key(PARAM_MASK_PATH) {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "generic media job params cannot supply mask_path directly",
+        });
+    }
+
+    crate::media_job::validate_generic_start_request(&resolved.tool, req, state.http_policy)?;
+
+    let input_media_path = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        resolve_optional_input_media(
+            &canonical_dir,
+            session.engine.project(),
+            req.media_id.as_deref(),
+        )?
+    };
+
+    state.media_jobs.start_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        resolved.tool,
+        req,
+        input_media_path,
+    )
+}
+
+async fn handle_media_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MediaJobStartRequest = read_bounded_body_json(body).await?;
+    let resp = start_media_job_for_state(&state, &req).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_inpaint_job_for_state(
+    state: &AppState,
+    req: &InpaintMediaJobRequest,
+    turn_context: Option<zonda_acp::TurnSnapshotContext>,
+) -> Result<MediaJobResponse, DaemonError> {
+    req.request.validate()?;
+
+    // Phase 1: short-locked metadata resolution (no disk image I/O or mask rasterization under locks).
+    let (canonical_dir, cfg_dir, resolved_tool, target_meta) = {
+        let _reg_guard = state.registry_lock.lock().await;
+        let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+        let cfg_dir = match req.config_dir.as_deref() {
+            Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+            None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+        };
+        let registry = state
+            .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+            .await?;
+
+        let resolved_tool = match req.request.tool_id.as_deref() {
+            Some(tool_id) => {
+                let found = registry
+                    .media_tool(tool_id)
+                    .cloned()
+                    .ok_or_else(|| PluginError::ToolNotFound {
+                        tool_id: tool_id.to_string(),
+                    })?;
+                match found.tool.kind {
+                    MediaToolKind::InpaintEdit => found,
+                    MediaToolKind::Transcribe
+                    | MediaToolKind::ImageGen
+                    | MediaToolKind::MatteSegment
+                    | MediaToolKind::AudioSynth
+                    | MediaToolKind::VideoGen => {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "selected media tool is not an inpaint_edit tool",
+                        });
+                    }
+                }
+            }
+            None => registry
+                .media_tools()
+                .into_iter()
+                .find(|t| matches!(t.tool.kind, MediaToolKind::InpaintEdit))
+                .cloned()
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "no inpaint_edit media tool plugin is registered",
+                })?,
+        };
+
+        let target_meta = {
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            resolve_inpaint_target_metadata(&canonical_dir, session.engine.project(), &req.request)?
+        };
+        (canonical_dir, cfg_dir, resolved_tool, target_meta)
+    };
+
+    // Phase 2: off-lock header-only source image probe & bounded synchronous CacheMaskPath validation.
+    let src_path_for_probe = target_meta.source_image_path.clone();
+    let dir_for_mask = canonical_dir.clone();
+    let cache_mask_path_opt = match &req.request.mask {
+        zonda_proto::InpaintMask::CacheMaskPath { path } => Some(path.clone()),
+        zonda_proto::InpaintMask::NormalizedRects { .. }
+        | zonda_proto::InpaintMask::BrushStrokes { .. } => None,
+    };
+    let (source_width, source_height, prefetched_cache_mask_bytes) =
+        if let Some(rel_path) = cache_mask_path_opt {
+            state
+                .media_jobs
+                .run_with_cache_mask_decode_permit(move || {
+                    let (w, h) = probe_image_dimensions_bounded(&src_path_for_probe)?;
+                    let prefetched = read_checked_cache_mask(&dir_for_mask, &rel_path, w, h)?;
+                    Ok((w, h, Some(prefetched)))
+                })
+                .await?
+        } else {
+            let (w, h) = tokio::task::spawn_blocking(move || {
+                probe_image_dimensions_bounded(&src_path_for_probe)
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("inpaint pre-flight image probe task failed: {err}"),
+            })??;
+            (w, h, None)
+        };
+
+    let mode = req.request.effective_mode();
+    let prompt_str = req.request.normalized_prompt().unwrap_or("").to_string();
+
+    // Host-resolved paths (`input_image_path` and `mask_path`) are supplied via `MediaJobExecutionSpec`
+    // and `TempInpaintMaskGuard` (never via caller-style `params`) so reserved host path keys remain
+    // strictly tamper-proof.
+    let mut params = BTreeMap::new();
+    params.insert(
+        PARAM_PROMPT.to_string(),
+        serde_json::Value::String(prompt_str),
+    );
+    params.insert(
+        PARAM_MODE.to_string(),
+        serde_json::Value::String(mode.as_str().to_string()),
+    );
+    if let Some(seed) = req.request.seed {
+        params.insert(PARAM_SEED.to_string(), serde_json::Value::Number(seed.into()));
+    } else {
+        params.insert(PARAM_SEED.to_string(), serde_json::Value::Null);
+    }
+
+    let inpaint_ctx = InpaintJobContext {
+        mode,
+        apply_mode: req.request.apply_mode,
+        source_asset_id: target_meta.source_asset_id,
+        source_width,
+        source_height,
+        mask: req.request.mask.clone(),
+        prefetched_cache_mask_bytes,
+        sanitized_prompt: req.request.normalized_prompt().map(ToOwned::to_owned),
+        seed: req.request.seed,
+        mask_kind: req.request.mask.kind_str(),
+        layer_target: target_meta.layer_target,
+        turn_context,
+    };
+
+    // Phase 3: atomic registration under `registry_lock` coordinating with `delete_project_tool`.
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir_p3, _) = state.get_or_open_session(&req.project_dir).await?;
+    if canonical_dir_p3 != canonical_dir {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "project directory changed during inpaint pre-flight validation",
+        });
+    }
+    state.media_jobs.start_job_with_inpaint(
+        state.clone(),
+        canonical_dir_p3,
+        cfg_dir,
+        resolved_tool.tool,
+        params,
+        Some(target_meta.source_image_path),
+        Some(inpaint_ctx),
+    )
+}
+
+async fn handle_media_job_inpaint(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: InpaintMediaJobRequest = read_bounded_body_json(body).await?;
+    let resp = start_inpaint_job_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_video_gen_for_state(
+    state: &AppState,
+    req: &VideoGenStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<MediaJobResponse, DaemonError> {
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+    req.request.validate()?;
+
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let resolved_tool = if let Some(explicit_id) = req.request.tool_id.as_deref() {
+        let resolved = registry
+            .media_tool(explicit_id)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: explicit_id.to_string(),
+            })?;
+        if resolved.tool.kind != MediaToolKind::VideoGen {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected Media Tool does not implement kind `video_gen`",
+            });
+        }
+        resolved.tool
+    } else {
+        let mut video_tools: Vec<_> = registry
+            .media_tools()
+            .into_iter()
+            .filter(|t| t.tool.kind == MediaToolKind::VideoGen)
+            .collect();
+        // Prefer higher-precedence PluginSource (ProjectLocal > Global > BuiltIn), then
+        // user-configured custom tools over the unconfigured built-in starter.
+        video_tools.sort_by_key(|t| {
+            (
+                std::cmp::Reverse(t.source),
+                u8::from(t.tool.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID),
+                t.tool.id.clone(),
+            )
+        });
+        video_tools
+            .first()
+            .map(|t| t.tool.clone())
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: BUILTIN_VIDEO_GEN_STARTER_TOOL_ID.to_string(),
+            })?
+    };
+
+    validate_video_gen_manifest(&resolved_tool, state.http_policy)?;
+
+    let (ref_image_path, end_frame_path) = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        let project = session.engine.project();
+        let ref_img = resolve_optional_reference_image(
+            &canonical_dir,
+            project,
+            req.request.reference_image_asset_id.as_deref(),
+            "video_gen.reference_image_asset_id",
+        )?;
+        let end_img = resolve_optional_reference_image(
+            &canonical_dir,
+            project,
+            req.request.end_frame_asset_id.as_deref(),
+            "video_gen.end_frame_asset_id",
+        )?;
+        validate_video_gen_placement_preflight(
+            project,
+            req.request.deliverable_id.as_deref(),
+            req.request.track_id.as_deref(),
+        )?;
+        (ref_img, end_img)
+    };
+
+    state.media_jobs.start_video_gen_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        resolved_tool,
+        req.request.clone(),
+        ref_image_path,
+        end_frame_path,
+        turn_context,
+    )
+}
+
+async fn handle_video_gen_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: VideoGenStartRequest = read_bounded_body_json(body).await?;
+    let resp = start_video_gen_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_matte_segment_job_for_state(
+    state: &AppState,
+    req: &MatteSegmentJobStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<
+    (
+        MediaJobResponse,
+        oneshot::Receiver<Result<zonda_proto::MatteSegmentResult, DaemonError>>,
+    ),
+    DaemonError,
+> {
+    let proto_req = req.to_proto_request();
+    proto_req.validate()?;
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let tool = if let Some(tid) = proto_req.tool_id.as_deref() {
+        let resolved = registry
+            .media_tool(tid)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: tid.to_string(),
+            })?;
+        if resolved.tool.kind != MediaToolKind::MatteSegment {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected media tool does not support matte_segment",
+            });
+        }
+        resolved.tool
+    } else {
+        let matte_tools = registry.media_tools_by_kind(MediaToolKind::MatteSegment);
+        matte_tools
+            .first()
+            .map(|resolved| resolved.tool.clone())
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "no matte_segment media tool is configured",
+            })?
+    };
+
+    let (source_asset_id, source_path, layer_target) = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        resolve_matte_segment_target(&canonical_dir, session.engine.project(), &proto_req)?
+    };
+
+    let mut params = BTreeMap::new();
+    let hint_json = match proto_req.foreground_hint {
+        Some(hint) => {
+            serde_json::to_string(&hint).map_err(|source| DaemonError::MalformedJson { source })?
+        }
+        None => "null".to_string(),
+    };
+    params.insert("hint_json".to_string(), serde_json::Value::String(hint_json));
+    if let Ok(mode_val) = serde_json::to_value(proto_req.apply_mode) {
+        params.insert("apply_mode".to_string(), mode_val);
+    }
+    if let Some(hint) = proto_req.foreground_hint
+        && let Ok(hint_val) = serde_json::to_value(hint)
+    {
+        params.insert("foreground_hint".to_string(), hint_val);
+    }
+
+    state.media_jobs.start_matte_segment_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        tool,
+        params,
+        source_asset_id,
+        source_path,
+        proto_req.apply_mode,
+        layer_target,
+        turn_context,
+    )
+}
+
+async fn handle_matte_segment_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MatteSegmentJobStartRequest = read_bounded_body_json(body).await?;
+    let (resp, _completion_rx) = start_matte_segment_job_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_image_gen_job_for_state(
+    state: &AppState,
+    req: &ImageGenJobStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<
+    (
+        MediaJobResponse,
+        PathBuf,
+        oneshot::Receiver<Result<ImageGenResult, DaemonError>>,
+        u64,
+    ),
+    DaemonError,
+> {
+    req.request.validate()?;
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+
+    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // checking active-job guards before trashing a project directory are atomic.
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let resolved_tool = match req.request.tool_id.as_deref() {
+        Some(explicit_id) => {
+            let found = registry
+                .media_tool(explicit_id)
+                .cloned()
+                .ok_or_else(|| PluginError::ToolNotFound {
+                    tool_id: explicit_id.to_string(),
+                })?;
+            match found.tool.kind {
+                MediaToolKind::ImageGen => found.tool,
+                MediaToolKind::Transcribe
+                | MediaToolKind::MatteSegment
+                | MediaToolKind::AudioSynth
+                | MediaToolKind::VideoGen
+                | MediaToolKind::InpaintEdit => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "specified tool_id does not implement the image_gen capability",
+                    });
+                }
+            }
+        }
+        None => {
+            let image_tools: Vec<_> = registry
+                .media_tools()
+                .into_iter()
+                .filter(|t| t.tool.kind == MediaToolKind::ImageGen)
+                .collect();
+            match image_tools.as_slice() {
+                [] => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "no image_gen media tool is configured; install a declarative image_gen manifest and configure its key in Providers & Keys",
+                    });
+                }
+                [single] => single.tool.clone(),
+                _ => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "multiple image_gen media tools are installed; specify an explicit tool_id",
+                    });
+                }
+            }
+        }
+    };
+
+    let tool_timeout_ms = match resolved_tool.effective_backend() {
+        MediaToolBackend::Subprocess(cfg) => cfg.timeout_ms,
+        MediaToolBackend::HttpAsync(cfg) => cfg.timeout_ms,
+    };
+
+    let reference_paths = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        let project = session.engine.project();
+
+        let mut refs = Vec::with_capacity(req.request.reference_asset_ids.len());
+        for ref_id in &req.request.reference_asset_ids {
+            let media = project.media.get(ref_id).ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: ref_id.clone(),
+                })
+            })?;
+            let resolved = resolve_smart_media_path(&canonical_dir, media)?;
+            if !resolved.is_file() {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "reference Smart Media backing file does not exist on disk",
+                });
+            }
+            refs.push(resolved);
+        }
+
+        if let Some(target) = &req.request.placement {
+            let _ = resolve_image_gen_placement(project, target)?;
+        }
+        refs
+    };
+
+    let (resp, completion_rx) = state.media_jobs.start_image_gen_job(
+        state.clone(),
+        canonical_dir.clone(),
+        cfg_dir,
+        resolved_tool,
+        &req.request,
+        ImageGenJobOptions {
+            placement: req.request.placement.clone(),
+            reference_paths,
+            turn_context,
+        },
+    )?;
+
+    Ok((resp, canonical_dir, completion_rx, tool_timeout_ms))
+}
+
+pub(crate) async fn run_image_gen_for_state(
+    state: &AppState,
+    project_dir: &Path,
+    request: ImageGenRequest,
+    turn_context: Option<TurnSnapshotContext>,
+    config_dir: Option<String>,
+) -> Result<ImageGenResult, DaemonError> {
+    let start_req = ImageGenJobStartRequest {
+        project_dir: project_dir.to_string_lossy().into_owned(),
+        request,
+        config_dir,
+    };
+    let (resp, canonical_dir, completion_rx, tool_timeout_ms) =
+        start_image_gen_job_for_state(state, &start_req, turn_context).await?;
+    let wait_budget = Duration::from_millis(tool_timeout_ms.saturating_add(30_000));
+    match tokio::time::timeout(wait_budget, completion_rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(DaemonError::Transport {
+            reason: "image_gen worker exited before reporting completion".to_string(),
+        }),
+        Err(_) => {
+            let _ = state
+                .media_jobs
+                .cancel_job(&canonical_dir, resp.job.job_id.as_str(), &state.ws_tx);
+            Err(DaemonError::Transport {
+                reason: format!(
+                    "image_gen job timed out after {} ms",
+                    wait_budget.as_millis()
+                ),
+            })
+        }
+    }
+}
+
+async fn handle_image_gen_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: ImageGenJobStartRequest = read_bounded_body_json(body).await?;
+    let (resp, _canonical_dir, _completion_rx, _timeout_ms) =
+        start_image_gen_job_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_media_job_list(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobListResponse>, ApiError> {
+    let req: ProjectDirRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    Ok(Json(state.media_jobs.list_jobs(&canonical_dir)))
+}
+
+async fn handle_media_job_get(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MediaJobRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state.media_jobs.get_job(&canonical_dir, &req.job_id)?;
+    Ok(Json(resp))
+}
+
+async fn handle_media_job_cancel(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobCancelResponse>, ApiError> {
+    let req: MediaJobRefRequest = read_bounded_body_json(body).await?;
+    let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
+    let resp = state
+        .media_jobs
+        .cancel_job(&canonical_dir, &req.job_id, &state.ws_tx)?;
+    Ok(Json(resp))
+}
+
+async fn handle_audio_synth(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<AudioSynthResponse>, ApiError> {
+    let req: AudioSynthDaemonRequest = read_bounded_body_json(body).await?;
+    let resp = run_audio_synth_for_state(
+        &state,
+        &req.project_dir,
+        req.request,
+        req.config_dir.as_deref(),
+        None,
+    )
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2590,6 +3773,8 @@ async fn run_ws_connection(
                             (Some(target), WsServerMessage::PermissionRequest { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ChatSessionConfigUpdated { project_dir, .. }) => project_dir == target,
                             (Some(target), WsServerMessage::ExportJobEvent { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::TurnReceiptUpdated { project_dir, .. }) => project_dir == target,
+                            (Some(target), WsServerMessage::MediaJobEvent { project_dir, .. }) => project_dir == target,
                             (Some(_), WsServerMessage::Hello { .. })
                             | (Some(_), WsServerMessage::SwitchProjectRequested { .. })
                             | (Some(_), WsServerMessage::ProjectsListUpdated) => true,
@@ -2759,6 +3944,7 @@ impl IntoResponse for ApiError {
             )
             | DaemonError::CopyDocNotFound { .. }
             | DaemonError::ExportJobNotFound { .. }
+            | DaemonError::MediaJobNotFound { .. }
             | DaemonError::Media(
                 MediaError::MediaNotFound { .. }
                 | MediaError::MissingSource { .. }
@@ -2768,7 +3954,8 @@ impl IntoResponse for ApiError {
             | DaemonError::Acp(
                 AcpError::ThreadNotFound { .. }
                 | AcpError::HostNotFound { .. }
-                | AcpError::UnknownPermissionRequest { .. },
+                | AcpError::UnknownPermissionRequest { .. }
+                | AcpError::ExternalMcpNotFound { .. },
             ) => {
                 StatusCode::NOT_FOUND
             }
@@ -2811,10 +3998,15 @@ impl IntoResponse for ApiError {
                 | RenderError::ImageDecode { .. },
             )
             | DaemonError::InvalidMediaToolRequest { .. }
+            | DaemonError::InvalidSecretRequest { .. }
+            | DaemonError::MissingSecretReference { .. }
             | DaemonError::InvalidCopyGuideRequest { .. }
             | DaemonError::InvalidMediaRequest { .. }
             | DaemonError::Acp(
                 AcpError::InvalidProfile { .. }
+                | AcpError::InvalidExternalMcp { .. }
+                | AcpError::TooManyExternalMcpServers { .. }
+                | AcpError::MissingExternalMcpSecret { .. }
                 | AcpError::InvalidContext { .. }
                 | AcpError::InvalidThreadId { .. }
                 | AcpError::PathTraversal { .. }
@@ -2845,8 +4037,11 @@ impl IntoResponse for ApiError {
             DaemonError::AlreadyRunning { .. }
             | DaemonError::ChatThreadExists { .. }
             | DaemonError::TooManyActiveExports { .. }
+            | DaemonError::TooManyActiveMediaJobs { .. }
+            | DaemonError::MediaJobCancelled
             | DaemonError::ProjectInUse { .. }
             | DaemonError::Acp(AcpError::TurnInProgress) => StatusCode::CONFLICT,
+            DaemonError::CacheMaskDecodeBusy { .. } => StatusCode::TOO_MANY_REQUESTS,
             DaemonError::Acp(
                 AcpError::Protocol { .. }
                 | AcpError::RpcError { .. }
@@ -2975,5 +4170,274 @@ mod tests {
 
         drop(g2);
         assert!(!active.lock().expect("lock").contains_key(&proj));
+    }
+
+    #[tokio::test]
+    async fn capture_post_turn_snapshot_creates_no_orphan_when_pre_snapshot_missing_or_unreadable() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_root = tmp.path().join("projects");
+        let (canonical_dir, _proj) = init_project_in_dir(
+            &proj_root.join("orphan-check"),
+            "Orphan Check",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let base_snap = engine
+            .create_auto_snapshot(Some("pre-turn"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create base snapshot");
+        let initial_count = engine.list_snapshots().expect("list snaps").len();
+        drop(engine);
+
+        let (ws_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, _) = watch::channel(false);
+        let security = SecurityState::new(12345, "test-token");
+        let state = AppState {
+            pid: std::process::id(),
+            default_config_dir: Some(cfg_dir),
+            default_projects_dir: Some(proj_root),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            plugins: Arc::new(Mutex::new(PluginCacheState {
+                generation: 0,
+                entries: BTreeMap::new(),
+            })),
+            project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
+            offscreen_gpu: Arc::new(Mutex::new(None)),
+            skills_state_lock: Arc::new(Mutex::new(())),
+            external_mcp_lock: Arc::new(Mutex::new(())),
+            registry_lock: Arc::new(Mutex::new(())),
+            security: security.clone(),
+            active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            brand_kit_write_lock: Arc::new(Mutex::new(())),
+            secrets_write_lock: Arc::new(Mutex::new(())),
+            http_policy: HttpEndpointPolicy::default(),
+            chats: Arc::new(ChatManager::with_mcp_security(security)),
+            exports: Arc::new(ExportJobManager::new()),
+            media_jobs: Arc::new(MediaJobManager::new()),
+            command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
+            ws_tx,
+            shutdown_tx,
+        };
+
+        // Missing, traversal, nonexistent, and non-advancing pre_turn_snapshot_id must all return
+        // None without creating any orphan snapshot in `.zonda/history.db`.
+        for pre_id in [
+            None,
+            Some("../escape"),
+            Some("snap-999999"),
+            Some(base_snap.snapshot_id.as_str()),
+        ] {
+            assert!(
+                state
+                    .capture_post_turn_snapshot(&canonical_dir, "thread-1", "turn-1", pre_id)
+                    .await
+                    .is_none(),
+                "expected None for pre_turn_snapshot_id={pre_id:?}"
+            );
+        }
+
+        let engine_after = ProjectEngine::open(&canonical_dir).expect("reopen engine");
+        assert_eq!(
+            engine_after.list_snapshots().expect("list snaps").len(),
+            initial_count,
+            "failed capture_post_turn_snapshot calls must never leave orphaned snapshots"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_render_frame_reuses_cache_and_turn_diff_rejects_tampered_link() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let rt_dir = tmp.path().join("rt");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_root = tmp.path().join("projects");
+        let (canonical_dir, mut project) = init_project_in_dir(
+            &proj_root.join("cache-and-tamper"),
+            "Cache And Tamper",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+        project.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Comp 1".to_string(),
+                body: zonda_doc::CompositionKind::Static {
+                    pages: vec![zonda_doc::Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 64,
+                        background: zonda_doc::ColorRgba::from_u8(30, 60, 90, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-1".to_string(),
+            zonda_doc::Deliverable {
+                id: "deliv-1".to_string(),
+                name: "Poster".to_string(),
+                composition_id: "comp-1".to_string(),
+                format: zonda_doc::ExportFormat::Png,
+                width: 64,
+                height: 64,
+                copy_docs: Vec::new(),
+            },
+        );
+        zonda_doc::save_project_dir(&canonical_dir, &project).expect("save project");
+
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("snap-cache"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let daemon = start_daemon(DaemonConfig {
+            runtime_dir: rt_dir,
+            config_dir: Some(cfg_dir),
+            projects_dir: Some(proj_root),
+            bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        })
+        .await
+        .expect("start daemon");
+        let client = DaemonClient::from_discovery(daemon.discovery().clone());
+
+        // 1. Repeated snapshot render_frame reuses a single deterministic PNG in `.zonda/cache/qa/`.
+        let req = RenderFrameHttpRequest {
+            project_dir: canonical_dir.to_string_lossy().into_owned(),
+            deliverable_id: "deliv-1".to_string(),
+            target: zonda_acp::RenderFrameTarget::Page { page_index: 0 },
+            show_safe_zones: false,
+            snapshot_id: Some(snap.snapshot_id.clone()),
+        };
+        let first = client.render_frame(&req).await.expect("first snapshot render");
+        let second = client
+            .render_frame(&req)
+            .await
+            .expect("second snapshot render");
+        assert_eq!(first.output_path, second.output_path);
+        assert_eq!(first.sha256, second.sha256);
+        let qa_entries: Vec<_> = fs::read_dir(canonical_dir.join(".zonda/cache/qa"))
+            .expect("read qa cache dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(
+            qa_entries.len(),
+            1,
+            "repeated snapshot render_frame must not accumulate duplicate QA PNGs"
+        );
+
+        // 2. Tampered `.zonda/chats/<id>.json` with invalid snapshot_link is rejected by turn-diff.
+        let store = ChatStore::new(&canonical_dir).expect("store");
+        let mut thread = zonda_acp::ChatThread::new(
+            "thread-tampered".to_string(),
+            canonical_dir.to_string_lossy().into_owned(),
+            zonda_acp::AgentProfileKind::Mock,
+            Some("Tampered".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        thread.turns.push(zonda_acp::ChatTurn {
+            turn_id: "turn-1".to_string(),
+            turn_index: 1,
+            prompt: "edit".to_string(),
+            attachments: Vec::new(),
+            status: zonda_acp::TurnStatus::Completed,
+            stop_reason: Some(zonda_acp::StopReason::EndTurn),
+            assistant_text: "ok".to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: None,
+            snapshot_link: Some(TurnSnapshotLink {
+                pre_snapshot_id: "snap-000001".to_string(),
+                post_snapshot_id: "snap-000002".to_string(),
+                pre_revision: 1,
+                post_revision: 2,
+            }),
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: Some("2026-12-20T00:00:01Z".to_string()),
+        });
+        let chat_file = store.save_thread(&thread).expect("save valid chat thread");
+        thread.turns[0].snapshot_link = Some(TurnSnapshotLink {
+            pre_snapshot_id: "../escape".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        });
+        fs::write(
+            &chat_file,
+            serde_json::to_string_pretty(&thread).expect("serialize"),
+        )
+        .expect("tamper chat file");
+
+        let diff_err = client
+            .chat_turn_diff(&canonical_dir, "thread-tampered", "turn-1")
+            .await
+            .expect_err("turn-diff must reject tampered snapshot_link");
+        assert!(
+            matches!(diff_err, DaemonError::HttpStatus { status: 400, .. }),
+            "expected HTTP 400 on tampered snapshot_link, got {diff_err:?}"
+        );
+
+        daemon.shutdown().await.expect("shutdown daemon");
+    }
+
+    #[test]
+    fn external_mcp_config_dir_rejects_project_directories() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let proj_dir = tmp.path().join("my-project");
+        let (canonical_proj, _project) =
+            init_project_in_dir(&proj_dir, "Boundary Check", "2026-12-20T00:00:00Z")
+                .expect("init project");
+        let nested_zonda = canonical_proj.join(".zonda");
+        fs::create_dir_all(&nested_zonda).expect("mkdir .zonda");
+
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&canonical_proj).is_err(),
+            "Project root directory must be rejected as External MCP config_dir"
+        );
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&nested_zonda).is_err(),
+            "Directory directly inside a Project folder must be rejected as External MCP config_dir"
+        );
+
+        // Depth >= 2 existing and non-existent subdirectories inside a Project folder.
+        let deep_existing = canonical_proj.join("assets").join("mcp");
+        fs::create_dir_all(&deep_existing).expect("mkdir assets/mcp");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&deep_existing).is_err(),
+            "Existing depth >= 2 subdirectory inside a Project folder must be rejected"
+        );
+        let deep_nonexistent = canonical_proj
+            .join(".zonda")
+            .join("mcp")
+            .join("nested-nonexistent");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&deep_nonexistent).is_err(),
+            "Non-existent depth >= 2 subdirectory inside a Project folder must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_assets = tmp.path().join("sym-project-assets");
+            symlink(canonical_proj.join("assets"), &sym_assets).expect("symlink assets");
+            let through_symlink = sym_assets.join("nonexistent-mcp");
+            assert!(
+                ensure_external_mcp_config_dir_not_project(&through_symlink).is_err(),
+                "Non-existent child under symlink pointing into Project folder must be rejected"
+            );
+        }
+
+        let user_cfg = tmp.path().join("user-config");
+        fs::create_dir_all(&user_cfg).expect("mkdir user-config");
+        assert!(
+            ensure_external_mcp_config_dir_not_project(&user_cfg).is_ok(),
+            "Standalone user config directory must be accepted"
+        );
     }
 }

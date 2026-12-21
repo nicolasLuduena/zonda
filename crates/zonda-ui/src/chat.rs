@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, ParseLimits, read_bounded_file, validate_no_traversal,
-    verify_existing_child_within_root,
+    DocError, INTERNALS_DIR_NAME, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_media::WakeupCallback;
+use zonda_proto::{TurnDiffSummary, TurnSnapshotLink};
 use zonda_render::decode_png_bytes;
 
 const CACHE_DIR_NAME: &str = "cache";
@@ -739,6 +739,10 @@ pub struct ChatTurn {
     pub started_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_link: Option<TurnSnapshotLink>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_summary: Option<TurnDiffSummary>,
 }
 
 /// Persisted project-scoped ACP chat thread stored under `<project>/.zonda/chats/<id>.json`.
@@ -1053,6 +1057,23 @@ pub fn resolve_safe_preview_path(
         });
     }
 
+    let candidate_meta = fs::symlink_metadata(&candidate_path).map_err(|source| {
+        ChatPreviewError::Io {
+            path: candidate_path.clone(),
+            source,
+        }
+    })?;
+    if candidate_meta.file_type().is_symlink() {
+        return Err(ChatPreviewError::InvalidPath {
+            reason: "preview path must not be a symlink",
+        });
+    }
+    if !candidate_meta.file_type().is_file() {
+        return Err(ChatPreviewError::NotAPngFile {
+            path: candidate_path,
+        });
+    }
+
     let canonical_file = fs::canonicalize(&candidate_path).map_err(|source| ChatPreviewError::Io {
         path: candidate_path.clone(),
         source,
@@ -1064,6 +1085,23 @@ pub fn resolve_safe_preview_path(
         });
     }
 
+    // Reject intra-cache symlinks at any intermediate directory component inside `.zonda/cache/`.
+    if let Ok(rel_in_cache) = candidate_path.strip_prefix(&canonical_cache) {
+        let mut cur = canonical_cache.clone();
+        for comp in rel_in_cache.components() {
+            cur.push(comp);
+            let meta = fs::symlink_metadata(&cur).map_err(|source| ChatPreviewError::Io {
+                path: cur.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(ChatPreviewError::InvalidPath {
+                    reason: "preview path inside cache must not traverse a symlink",
+                });
+            }
+        }
+    }
+
     if !canonical_file.is_file() || !has_png_extension(&canonical_file) {
         return Err(ChatPreviewError::NotAPngFile {
             path: canonical_file,
@@ -1071,6 +1109,57 @@ pub fn resolve_safe_preview_path(
     }
 
     Ok(canonical_file)
+}
+
+/// Opens a regular file without following symlinks (`O_NOFOLLOW` on Unix), validates `fstat`
+/// `is_file()` on the open descriptor, and reads at most `max_bytes` directly from that FD.
+pub(crate) fn read_bounded_regular_file_nofollow(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to open symlink or non-regular file",
+            ));
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds max byte bound ({} > {max_bytes})", meta.len()),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
+    let mut limited = file.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("file exceeds max byte bound (> {max_bytes})"),
+        ));
+    }
+    Ok(buf)
 }
 
 fn has_png_extension(path: &Path) -> bool {
@@ -1081,7 +1170,7 @@ fn has_png_extension(path: &Path) -> bool {
 
 /// Inspects the 24-byte PNG signature and IHDR header BEFORE invoking the decoder so crafted
 /// dimension-bomb PNGs (e.g., 65535×65535) are rejected before allocating pixel buffers.
-fn validate_png_ihdr_bounds(bytes: &[u8]) -> Result<(u32, u32), ChatPreviewError> {
+pub(crate) fn validate_png_ihdr_bounds(bytes: &[u8]) -> Result<(u32, u32), ChatPreviewError> {
     if bytes.len() < PNG_MIN_HEADER_BYTES {
         return Err(ChatPreviewError::Decode {
             reason: "PNG file is shorter than 24-byte signature + IHDR header".to_string(),
@@ -1349,11 +1438,11 @@ fn decode_preview_job_inner(
     preview: &RenderFramePreviewRef,
 ) -> Result<(u32, u32, Arc<[u8]>), ChatPreviewError> {
     let canonical_file = resolve_safe_preview_path(project_dir, preview)?;
-    let limits = ParseLimits {
-        max_bytes: MAX_PREVIEW_PNG_BYTES,
-        max_depth: 1,
-    };
-    let bytes = read_bounded_file(&canonical_file, limits)?;
+    let bytes = read_bounded_regular_file_nofollow(&canonical_file, MAX_PREVIEW_PNG_BYTES)
+        .map_err(|source| ChatPreviewError::Io {
+            path: canonical_file.clone(),
+            source,
+        })?;
     let _ = validate_png_ihdr_bounds(&bytes)?;
     let decoded = decode_png_bytes(&bytes).map_err(|err| ChatPreviewError::Decode {
         reason: err.to_string(),
@@ -2083,6 +2172,8 @@ impl ChatPaneState {
             error: None,
             started_at,
             completed_at: None,
+            snapshot_link: None,
+            diff_summary: None,
         });
         if let Some(summary) = self.threads.iter_mut().find(|s| s.id == thread_id) {
             summary.turn_count = thread.turns.len();
@@ -2160,6 +2251,35 @@ impl ChatPaneState {
         self.bump_revision();
     }
 
+    /// Attaches a persisted [`TurnSnapshotLink`] and [`TurnDiffSummary`] to an existing turn in
+    /// the active thread (for live Turn Receipt rendering right as a mutating turn finishes).
+    pub fn apply_turn_receipt(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        snapshot_link: TurnSnapshotLink,
+        diff_summary: TurnDiffSummary,
+    ) -> bool {
+        let Some(thread) = self.active_thread.as_mut() else {
+            return false;
+        };
+        if thread.id != thread_id {
+            return false;
+        }
+        let Some(turn) = thread.turns.iter_mut().find(|t| t.turn_id == turn_id) else {
+            return false;
+        };
+        if turn.snapshot_link.as_ref() == Some(&snapshot_link)
+            && turn.diff_summary.as_ref() == Some(&diff_summary)
+        {
+            return false;
+        }
+        turn.snapshot_link = Some(snapshot_link);
+        turn.diff_summary = Some(diff_summary);
+        self.bump_revision();
+        true
+    }
+
     /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
     ///
     /// Returns `true` when state changed; ignores events for other threads or duplicate/stale
@@ -2228,6 +2348,8 @@ impl ChatPaneState {
                     error: None,
                     started_at: String::new(),
                     completed_at: None,
+                    snapshot_link: None,
+                    diff_summary: None,
                 });
                 match thread.turns.last_mut() {
                     Some(t) => t,
@@ -3225,6 +3347,8 @@ mod tests {
                 error: None,
                 started_at: String::new(),
                 completed_at: None,
+                snapshot_link: None,
+                diff_summary: None,
             },
             ChatTurn {
                 turn_id: "t2".to_string(),
@@ -3239,6 +3363,8 @@ mod tests {
                 error: None,
                 started_at: String::new(),
                 completed_at: None,
+                snapshot_link: None,
+                diff_summary: None,
             },
         ];
 

@@ -46,6 +46,7 @@ fn sample_tool_manifest(id: &str, binary: &str) -> MediaToolManifest {
         max_output_bytes: 512 * 1024,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     }
 }
 

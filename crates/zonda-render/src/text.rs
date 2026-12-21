@@ -310,6 +310,20 @@ impl TextEngine {
         Ok([layout_width, layout_height])
     }
 
+    pub(crate) fn measure_caption_layout_bounds(
+        &mut self,
+        layer: &EvaluatedCaptionLayer,
+    ) -> Result<[f32; 2], RenderError> {
+        let (layout, _metrics) = self.shape_caption_layout_inner(layer)?;
+        let [layout_width, layout_height] = compute_text_layout_bounds(&layout, layer.max_width);
+        if !layout_width.is_finite() || !layout_height.is_finite() {
+            return Err(RenderError::InvalidTextLayer {
+                reason: "Parley produced non-finite caption layout dimensions".to_string(),
+            });
+        }
+        Ok([layout_width, layout_height])
+    }
+
     pub(crate) fn shape_caption_layer(
         &mut self,
         layer: &EvaluatedCaptionLayer,
@@ -336,14 +350,7 @@ impl TextEngine {
             return Ok(None);
         }
 
-        let layout_width = layer
-            .max_width
-            .map_or_else(
-                || layout.full_width().max(layout.width()),
-                |mw| mw.max(layout.full_width()),
-            )
-            .max(1.0);
-        let layout_height = layout.height().max(1.0);
+        let [layout_width, layout_height] = compute_text_layout_bounds(&layout, layer.max_width);
 
         if !layout_width.is_finite()
             || !layout_height.is_finite()
@@ -1235,6 +1242,18 @@ pub fn measure_text_layout_bounds(
     })
 }
 
+/// Measures the exact Parley/HarfRust layout box `[width, height]` in canvas pixels for an
+/// evaluated animated caption layer, preserving per-word `scale` and `font_weight` shaping
+/// to match the quad extents used when rasterizing a caption layer.
+pub fn measure_caption_layout_bounds(
+    layer: &EvaluatedCaptionLayer,
+) -> Result<[f32; 2], RenderError> {
+    TEXT_MEASURE_ENGINE.with(|engine| match engine.try_borrow_mut() {
+        Ok(mut engine) => engine.measure_caption_layout_bounds(layer),
+        Err(_) => TextEngine::new().measure_caption_layout_bounds(layer),
+    })
+}
+
 fn compute_text_layout_bounds(layout: &Layout<[u8; 4]>, max_width: Option<f32>) -> [f32; 2] {
     let layout_width = max_width
         .map_or_else(
@@ -1244,6 +1263,29 @@ fn compute_text_layout_bounds(layout: &Layout<[u8; 4]>, max_width: Option<f32>) 
         .max(1.0);
     let layout_height = layout.height().max(1.0);
     [layout_width, layout_height]
+}
+
+fn count_explicit_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut lines: usize = 1;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                lines = lines.saturating_add(1);
+            }
+            '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+                lines = lines.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    lines
 }
 
 pub(crate) fn validate_caption_layer(
@@ -1260,6 +1302,13 @@ pub(crate) fn validate_caption_layer(
     if layer.full_text.contains('\0') {
         return Err(RenderError::InvalidTextLayer {
             reason: "caption text content cannot contain NUL bytes".to_string(),
+        });
+    }
+    if count_explicit_lines(&layer.full_text) > MAX_TEXT_LINES {
+        return Err(RenderError::TextLayoutExceededLimits {
+            reason: format!(
+                "caption line count exceeds maximum supported limit ({MAX_TEXT_LINES})"
+            ),
         });
     }
     validate_bcp47_language_tag(&layer.language).map_err(|err| RenderError::InvalidTextLayer {
@@ -1677,6 +1726,11 @@ fn validate_text_inputs(
             reason: "text layer content cannot contain NUL bytes".to_string(),
         });
     }
+    if count_explicit_lines(text) > MAX_TEXT_LINES {
+        return Err(RenderError::TextLayoutExceededLimits {
+            reason: format!("text line count exceeds maximum supported limit ({MAX_TEXT_LINES})"),
+        });
+    }
     validate_bcp47_language_tag(language).map_err(|err| RenderError::InvalidTextLayer {
         reason: err.to_string(),
     })?;
@@ -2080,5 +2134,175 @@ mod tests {
                 .expect_err("invalid font_size must error");
             assert!(matches!(err, RenderError::InvalidTextLayer { .. }));
         }
+    }
+
+    #[test]
+    fn measure_caption_layout_bounds_respects_per_word_scale_and_weight_with_raster_parity() {
+        use zonda_doc::{CaptionAnimationMode, CaptionWordState, EvaluatedCaptionWord};
+        use zonda_time::Ticks;
+
+        let make_caption = |active_scale: f32, active_weight: u16| EvaluatedCaptionLayer {
+            track_id: "track-cap".to_string(),
+            active_clip_id: Some("clip-cap".to_string()),
+            active_word_index: Some(1),
+            full_text: "Go BIGWORD".to_string(),
+            language: "en".to_string(),
+            mode: CaptionAnimationMode::Pop,
+            font_family: "Liberation Sans".to_string(),
+            font_size: 32.0,
+            alignment: TextAlignment::Center,
+            max_width: Some(180.0),
+            base_color: ColorRgba::from_u8(255, 255, 255, 255),
+            active_color: ColorRgba::from_u8(255, 220, 0, 255),
+            spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+            background_pill: None,
+            outline: None,
+            shadow: None,
+            words: vec![
+                EvaluatedCaptionWord {
+                    clip_id: "w-0".to_string(),
+                    word_index: 0,
+                    text: "Go".to_string(),
+                    byte_start: 0,
+                    byte_end: 2,
+                    state: CaptionWordState::Spoken,
+                    timeline_in: Ticks::ZERO,
+                    duration: Ticks::new(100),
+                    elapsed_ticks: Ticks::new(100),
+                    progress_bps: 10_000,
+                    progress: 1.0,
+                    scale: 1.0,
+                    color: ColorRgba::from_u8(255, 240, 120, 255),
+                    font_weight: 400,
+                },
+                EvaluatedCaptionWord {
+                    clip_id: "w-1".to_string(),
+                    word_index: 1,
+                    text: "BIGWORD".to_string(),
+                    byte_start: 3,
+                    byte_end: 10,
+                    state: CaptionWordState::Active,
+                    timeline_in: Ticks::new(100),
+                    duration: Ticks::new(100),
+                    elapsed_ticks: Ticks::new(50),
+                    progress_bps: 5_000,
+                    progress: 0.5,
+                    scale: active_scale,
+                    color: ColorRgba::from_u8(255, 220, 0, 255),
+                    font_weight: active_weight,
+                },
+            ],
+            transform: Transform2D {
+                x: 540.0,
+                y: 960.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+        };
+
+        let base = make_caption(1.0, 400);
+        let popped = make_caption(2.0, 900);
+
+        let base_bounds = measure_caption_layout_bounds(&base).expect("measure base caption");
+        let popped_bounds = measure_caption_layout_bounds(&popped).expect("measure popped caption");
+        assert!(
+            popped_bounds[0] > base_bounds[0] && popped_bounds[1] > base_bounds[1],
+            "per-word 2x scaled heavy caption ({popped_bounds:?}) must measure strictly larger than base ({base_bounds:?})"
+        );
+
+        let mut engine = TextEngine::new();
+        let rasterized = engine
+            .rasterize_caption_layer(&popped, 2048)
+            .expect("rasterize popped caption")
+            .expect("non-empty popped caption");
+        assert_eq!(popped_bounds[0], rasterized.layout_width);
+        assert_eq!(popped_bounds[1], rasterized.layout_height);
+    }
+
+    #[test]
+    fn explicit_line_break_amplification_rejected_before_parley_shaping() {
+        use zonda_doc::CaptionAnimationMode;
+
+        assert_eq!(count_explicit_lines(""), 0);
+        assert_eq!(count_explicit_lines("hello"), 1);
+        assert_eq!(count_explicit_lines("a\nb"), 2);
+        assert_eq!(count_explicit_lines("a\r\nb"), 2);
+        assert_eq!(count_explicit_lines("a\rb"), 2);
+        assert_eq!(count_explicit_lines("a\u{2028}b"), 2);
+        assert_eq!(count_explicit_lines("a\u{2029}b"), 2);
+        assert_eq!(count_explicit_lines("a\n\r"), 3);
+
+        let make_caption = |full_text: String| EvaluatedCaptionLayer {
+            track_id: "track-cap".to_string(),
+            active_clip_id: Some("clip-cap".to_string()),
+            active_word_index: None,
+            full_text,
+            language: "en".to_string(),
+            mode: CaptionAnimationMode::Pop,
+            font_family: "Liberation Sans".to_string(),
+            font_size: 32.0,
+            alignment: TextAlignment::Center,
+            max_width: Some(400.0),
+            base_color: ColorRgba::from_u8(255, 255, 255, 255),
+            active_color: ColorRgba::from_u8(255, 220, 0, 255),
+            spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+            background_pill: None,
+            outline: None,
+            shadow: None,
+            words: Vec::new(),
+            transform: Transform2D {
+                x: 540.0,
+                y: 960.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+        };
+
+        let payloads = [
+            ("lf_32768", "a\n".repeat(32_768)),
+            ("cr_3000", "a\r".repeat(3_000)),
+            ("ls_3000", "a\u{2028}".repeat(3_000)),
+            ("ps_3000", "a\u{2029}".repeat(3_000)),
+            ("crlf_over_limit", "a\r\n".repeat(MAX_TEXT_LINES)),
+        ];
+
+        for (label, payload) in payloads {
+            let cap = make_caption(payload.clone());
+            let val_cap_err = validate_caption_layer(&cap)
+                .expect_err("validate_caption_layer must reject before Parley shaping");
+            assert!(
+                matches!(val_cap_err, RenderError::TextLayoutExceededLimits { .. }),
+                "validate_caption_layer `{label}` expected TextLayoutExceededLimits, got {val_cap_err:?}"
+            );
+            let meas_cap_err = measure_caption_layout_bounds(&cap)
+                .expect_err("measure_caption_layout_bounds must reject before Parley shaping");
+            assert!(
+                matches!(meas_cap_err, RenderError::TextLayoutExceededLimits { .. }),
+                "measure_caption_layout_bounds `{label}` expected TextLayoutExceededLimits, got {meas_cap_err:?}"
+            );
+
+            let txt = sample_text_layer(&payload, "en", Some(400.0));
+            let val_txt_err = validate_text_layer(&txt)
+                .expect_err("validate_text_layer must reject before Parley shaping");
+            assert!(
+                matches!(val_txt_err, RenderError::TextLayoutExceededLimits { .. }),
+                "validate_text_layer `{label}` expected TextLayoutExceededLimits, got {val_txt_err:?}"
+            );
+            let meas_txt_err = measure_text_layout_bounds(&txt.text, &txt.language, &txt.style)
+                .expect_err("measure_text_layout_bounds must reject before Parley shaping");
+            assert!(
+                matches!(meas_txt_err, RenderError::TextLayoutExceededLimits { .. }),
+                "measure_text_layout_bounds `{label}` expected TextLayoutExceededLimits, got {meas_txt_err:?}"
+            );
+        }
+
+        // Exact MAX_TEXT_LINES via CRLF (`\r\n` as a single break) must pass pre-shaping validation.
+        let at_limit = format!("{}a", "a\r\n".repeat(MAX_TEXT_LINES - 1));
+        assert!(validate_caption_layer(&make_caption(at_limit.clone())).is_ok());
+        assert!(validate_text_layer(&sample_text_layer(&at_limit, "en", Some(400.0))).is_ok());
     }
 }

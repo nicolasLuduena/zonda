@@ -2,9 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use zonda_doc::{
     AudioClip, Clip, Composition, CompositionKind, DocError, MAX_AUDIO_CLIPS_PER_TRACK, MediaKind,
-    Project, SmartMedia, Timeline, Track, TrackKind, TranscriptAsset,
+    Project, SmartMedia, TimedShapeLayer, Timeline, Track, TrackKind, TranscriptAsset,
 };
-use zonda_proto::{AudioTrackClipsTransition, DiffOp, RippleDeleteTarget, TrackClipsTransition};
+use zonda_proto::{
+    AudioTrackClipsTransition, DiffOp, RippleDeleteTarget, TimedShapeTransition,
+    TrackClipsTransition, apply_timed_shape_transitions,
+};
 use zonda_time::{Rational, Ticks, TimeError, TimeRange};
 
 use crate::error::EngineError;
@@ -1050,6 +1053,102 @@ pub(crate) fn compute_ripple_deleted_audio_clips_for_range(
     Ok(out)
 }
 
+pub(crate) fn compute_ripple_timed_shape_transitions(
+    shapes: &[TimedShapeLayer],
+    removed_ranges: &[TimeRange],
+) -> Result<(Vec<TimedShapeLayer>, Vec<TimedShapeTransition>), EngineError> {
+    if removed_ranges.is_empty() || shapes.is_empty() {
+        return Ok((shapes.to_vec(), Vec::new()));
+    }
+
+    let mut updates: Vec<(usize, TimedShapeLayer, TimedShapeLayer)> = Vec::new();
+    let mut removals: Vec<(usize, TimedShapeLayer)> = Vec::new();
+
+    for (idx, shape) in shapes.iter().enumerate() {
+        let shape_start = shape.timeline_in;
+        let shape_end = shape_start
+            .checked_add(shape.duration)
+            .map_err(DocError::Time)?;
+        let mut before_ticks = Ticks::ZERO;
+        let mut overlap_ticks = Ticks::ZERO;
+        for range in removed_ranges {
+            if range.start < shape_start {
+                let before_end = range.end.min(shape_start);
+                let delta = before_end
+                    .checked_sub(range.start)
+                    .map_err(DocError::Time)?;
+                before_ticks = before_ticks.checked_add(delta).map_err(DocError::Time)?;
+            }
+            let ov_start = range.start.max(shape_start);
+            let ov_end = range.end.min(shape_end);
+            if ov_end > ov_start {
+                let ov = ov_end.checked_sub(ov_start).map_err(DocError::Time)?;
+                overlap_ticks = overlap_ticks.checked_add(ov).map_err(DocError::Time)?;
+            }
+        }
+        let new_start = shape_start
+            .checked_sub(before_ticks)
+            .map_err(DocError::Time)?;
+        let new_dur = shape
+            .duration
+            .checked_sub(overlap_ticks)
+            .map_err(DocError::Time)?;
+        if new_dur <= Ticks::ZERO {
+            if shape.locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: shape.id.clone(),
+                });
+            }
+            removals.push((idx, shape.clone()));
+        } else if new_start != shape.timeline_in || new_dur != shape.duration {
+            if shape.locked {
+                return Err(EngineError::LayerLocked {
+                    layer_id: shape.id.clone(),
+                });
+            }
+            let mut updated = shape.clone();
+            updated.timeline_in = new_start;
+            updated.duration = new_dur;
+            updates.push((idx, shape.clone(), updated));
+        }
+    }
+
+    if updates.is_empty() && removals.is_empty() {
+        return Ok((shapes.to_vec(), Vec::new()));
+    }
+
+    let mut next_shapes = shapes.to_vec();
+    let mut transitions = Vec::with_capacity(updates.len().saturating_add(removals.len()));
+    for (idx, old_shape, new_shape) in updates {
+        let Some(slot) = next_shapes.get_mut(idx) else {
+            return Err(EngineError::IndexOutOfBounds {
+                index: idx,
+                len: next_shapes.len(),
+            });
+        };
+        *slot = new_shape.clone();
+        transitions.push(TimedShapeTransition::Updated {
+            old_shape: Box::new(old_shape),
+            new_shape: Box::new(new_shape),
+        });
+    }
+    for (idx, removed_shape) in removals.into_iter().rev() {
+        if idx >= next_shapes.len() {
+            return Err(EngineError::IndexOutOfBounds {
+                index: idx,
+                len: next_shapes.len(),
+            });
+        }
+        let _ = next_shapes.remove(idx);
+        transitions.push(TimedShapeTransition::Removed {
+            index: idx,
+            shape_layer: Box::new(removed_shape),
+        });
+    }
+
+    Ok((next_shapes, transitions))
+}
+
 pub(crate) fn apply_ripple_delete(
     project: &mut Project,
     composition_id: String,
@@ -1058,189 +1157,221 @@ pub(crate) fn apply_ripple_delete(
     let media_snapshot = project.media.clone();
     let transcripts_snapshot = project.transcripts.clone();
     let audio_tracks_snapshot = project.audio_tracks(&composition_id).to_vec();
+    let timed_shapes_snapshot = project.timed_shapes(&composition_id).to_vec();
 
-    let (removed_range, track_transitions, audio_track_transitions) = match target {
-        RippleDeleteTarget::Clip { track_id, clip_id } => {
-            let timeline = find_timeline_mut(project, &composition_id)?;
-            let track_idx = find_track_index(timeline, &track_id)?;
-            let track =
-                timeline
-                    .tracks
-                    .get_mut(track_idx)
-                    .ok_or_else(|| EngineError::NotFound {
-                        kind: "track",
-                        id: track_id.clone(),
-                    })?;
-            let clip_idx = find_clip_index(track, &clip_id)?;
-            let (removed_range, removed_dur) = {
-                let clip = track
-                    .clips
-                    .get(clip_idx)
-                    .ok_or_else(|| EngineError::NotFound {
-                        kind: "clip",
-                        id: clip_id.clone(),
-                    })?;
-                (clip.timeline_range()?, clip.duration)
-            };
-
-            let old_clips = track.clips.clone();
-            let mut new_clips = Vec::with_capacity(old_clips.len().saturating_sub(1));
-            for (idx, clip) in old_clips.iter().enumerate() {
-                if idx == clip_idx {
-                    continue;
-                }
-                let mut next_clip = clip.clone();
-                if next_clip.timeline_in >= removed_range.end {
-                    let shifted = next_clip
-                        .timeline_in
-                        .checked_sub(removed_dur)
-                        .map_err(DocError::Time)?;
-                    if shifted < Ticks::ZERO {
-                        return Err(EngineError::InvalidTimelineEdit {
-                            reason: "ripple delete shift produced negative timeline_in",
-                        });
-                    }
-                    next_clip.timeline_in = shifted;
-                }
-                new_clips.push(next_clip);
-            }
-            track.clips = new_clips.clone();
-
-            (
-                removed_range,
-                vec![TrackClipsTransition {
-                    track_id,
-                    old_clips,
-                    new_clips,
-                }],
-                Vec::new(),
-            )
-        }
-        RippleDeleteTarget::Range { track_id, range } => {
-            let removed_dur = range.duration().map_err(DocError::Time)?;
-            if range.start < Ticks::ZERO || removed_dur <= Ticks::ZERO {
-                return Err(EngineError::InvalidTimelineEdit {
-                    reason: "ripple delete range must be non-negative with strictly positive duration",
-                });
-            }
-
-            let (timeline_duration, target_indices, mut used_ids, timeline_tracks_snapshot) = {
+    let (removed_range, track_transitions, audio_track_transitions, timed_shape_transitions) =
+        match target {
+            RippleDeleteTarget::Clip { track_id, clip_id } => {
                 let timeline = find_timeline_mut(project, &composition_id)?;
-                if range.end > timeline.duration {
-                    return Err(EngineError::InvalidTimelineEdit {
-                        reason: "ripple delete range exceeds timeline duration",
-                    });
-                }
-                let target_indices: Vec<usize> = match &track_id {
-                    Some(tid) => vec![find_track_index(timeline, tid)?],
-                    None => (0..timeline.tracks.len()).collect(),
+                let track_idx = find_track_index(timeline, &track_id)?;
+                let track =
+                    timeline
+                        .tracks
+                        .get_mut(track_idx)
+                        .ok_or_else(|| EngineError::NotFound {
+                            kind: "track",
+                            id: track_id.clone(),
+                        })?;
+                let clip_idx = find_clip_index(track, &clip_id)?;
+                let (removed_range, removed_dur) = {
+                    let clip =
+                        track
+                            .clips
+                            .get(clip_idx)
+                            .ok_or_else(|| EngineError::NotFound {
+                                kind: "clip",
+                                id: clip_id.clone(),
+                            })?;
+                    (clip.timeline_range()?, clip.duration)
                 };
-                let used_ids: BTreeSet<String> = timeline
-                    .tracks
-                    .iter()
-                    .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
-                    .chain(
-                        audio_tracks_snapshot
-                            .iter()
-                            .flat_map(|t| t.clips.iter().map(|c| c.id.clone())),
-                    )
-                    .collect();
-                (
-                    timeline.duration,
-                    target_indices,
-                    used_ids,
-                    timeline.tracks.clone(),
-                )
-            };
-            let _ = timeline_duration;
 
-            let mut computed_tracks: Vec<(usize, TrackClipsTransition)> =
-                Vec::with_capacity(target_indices.len());
-            for track_idx in target_indices {
-                let track = timeline_tracks_snapshot.get(track_idx).ok_or(
-                    EngineError::InvalidTimelineEdit {
-                        reason: "target track disappeared during ripple delete",
-                    },
-                )?;
                 let old_clips = track.clips.clone();
-                let new_clips = compute_ripple_deleted_clips_for_range(
-                    &old_clips,
-                    track.kind,
-                    range,
-                    removed_dur,
-                    &media_snapshot,
-                    &transcripts_snapshot,
-                    &mut used_ids,
-                )?;
-                computed_tracks.push((
-                    track_idx,
-                    TrackClipsTransition {
-                        track_id: track.id.clone(),
+                let mut new_clips = Vec::with_capacity(old_clips.len().saturating_sub(1));
+                for (idx, clip) in old_clips.iter().enumerate() {
+                    if idx == clip_idx {
+                        continue;
+                    }
+                    let mut next_clip = clip.clone();
+                    if next_clip.timeline_in >= removed_range.end {
+                        let shifted = next_clip
+                            .timeline_in
+                            .checked_sub(removed_dur)
+                            .map_err(DocError::Time)?;
+                        if shifted < Ticks::ZERO {
+                            return Err(EngineError::InvalidTimelineEdit {
+                                reason: "ripple delete shift produced negative timeline_in",
+                            });
+                        }
+                        next_clip.timeline_in = shifted;
+                    }
+                    new_clips.push(next_clip);
+                }
+                track.clips = new_clips.clone();
+
+                (
+                    removed_range,
+                    vec![TrackClipsTransition {
+                        track_id,
                         old_clips,
                         new_clips,
-                    },
-                ));
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
+            RippleDeleteTarget::Range { track_id, range } => {
+                let removed_dur = range.duration().map_err(DocError::Time)?;
+                if range.start < Ticks::ZERO || removed_dur <= Ticks::ZERO {
+                    return Err(EngineError::InvalidTimelineEdit {
+                        reason: "ripple delete range must be non-negative with strictly positive duration",
+                    });
+                }
 
-            let mut computed_audio_tracks: Vec<(usize, AudioTrackClipsTransition)> = Vec::new();
-            if track_id.is_none() {
-                computed_audio_tracks.reserve(audio_tracks_snapshot.len());
-                for (audio_idx, audio_track) in audio_tracks_snapshot.iter().enumerate() {
-                    let old_clips = audio_track.clips.clone();
-                    let new_clips = compute_ripple_deleted_audio_clips_for_range(
+                let (timeline_duration, target_indices, mut used_ids, timeline_tracks_snapshot) = {
+                    let timeline = find_timeline_mut(project, &composition_id)?;
+                    if range.end > timeline.duration {
+                        return Err(EngineError::InvalidTimelineEdit {
+                            reason: "ripple delete range exceeds timeline duration",
+                        });
+                    }
+                    let target_indices: Vec<usize> = match &track_id {
+                        Some(tid) => vec![find_track_index(timeline, tid)?],
+                        None => (0..timeline.tracks.len()).collect(),
+                    };
+                    let used_ids: BTreeSet<String> = timeline
+                        .tracks
+                        .iter()
+                        .flat_map(|t| t.clips.iter().map(|c| c.id.clone()))
+                        .chain(
+                            audio_tracks_snapshot
+                                .iter()
+                                .flat_map(|t| t.clips.iter().map(|c| c.id.clone())),
+                        )
+                        .collect();
+                    (
+                        timeline.duration,
+                        target_indices,
+                        used_ids,
+                        timeline.tracks.clone(),
+                    )
+                };
+
+                let mut computed_tracks: Vec<(usize, TrackClipsTransition)> =
+                    Vec::with_capacity(target_indices.len());
+                for track_idx in target_indices {
+                    let track = timeline_tracks_snapshot.get(track_idx).ok_or(
+                        EngineError::InvalidTimelineEdit {
+                            reason: "target track disappeared during ripple delete",
+                        },
+                    )?;
+                    let old_clips = track.clips.clone();
+                    let new_clips = compute_ripple_deleted_clips_for_range(
                         &old_clips,
+                        track.kind,
                         range,
                         removed_dur,
                         &media_snapshot,
+                        &transcripts_snapshot,
                         &mut used_ids,
                     )?;
-                    computed_audio_tracks.push((
-                        audio_idx,
-                        AudioTrackClipsTransition {
-                            track_id: audio_track.id.clone(),
+                    computed_tracks.push((
+                        track_idx,
+                        TrackClipsTransition {
+                            track_id: track.id.clone(),
                             old_clips,
                             new_clips,
                         },
                     ));
                 }
-            }
 
-            // Apply all computed transitions only after every track succeeded validation.
-            let mut transitions = Vec::with_capacity(computed_tracks.len());
-            {
-                let timeline = find_timeline_mut(project, &composition_id)?;
-                for (track_idx, transition) in computed_tracks {
-                    let track = timeline.tracks.get_mut(track_idx).ok_or(
+                let mut computed_audio_tracks: Vec<(usize, AudioTrackClipsTransition)> = Vec::new();
+                let mut computed_timed_shapes: Option<(
+                    Vec<TimedShapeLayer>,
+                    Vec<TimedShapeTransition>,
+                )> = None;
+                if track_id.is_none() {
+                    computed_audio_tracks.reserve(audio_tracks_snapshot.len());
+                    for (audio_idx, audio_track) in audio_tracks_snapshot.iter().enumerate() {
+                        let old_clips = audio_track.clips.clone();
+                        let new_clips = compute_ripple_deleted_audio_clips_for_range(
+                            &old_clips,
+                            range,
+                            removed_dur,
+                            &media_snapshot,
+                            &mut used_ids,
+                        )?;
+                        computed_audio_tracks.push((
+                            audio_idx,
+                            AudioTrackClipsTransition {
+                                track_id: audio_track.id.clone(),
+                                old_clips,
+                                new_clips,
+                            },
+                        ));
+                    }
+
+                    let (next_shapes, shape_transitions) = compute_ripple_timed_shape_transitions(
+                        &timed_shapes_snapshot,
+                        &[range],
+                    )?;
+                    for shape in &next_shapes {
+                        let _ = shape.validate(timeline_duration, &project.variables)?;
+                    }
+                    if !shape_transitions.is_empty() {
+                        computed_timed_shapes = Some((next_shapes, shape_transitions));
+                    }
+                }
+
+                // Apply all computed transitions only after every track and timed shape succeeded validation.
+                let mut transitions = Vec::with_capacity(computed_tracks.len());
+                {
+                    let timeline = find_timeline_mut(project, &composition_id)?;
+                    for (track_idx, transition) in computed_tracks {
+                        let track = timeline.tracks.get_mut(track_idx).ok_or(
+                            EngineError::InvalidTimelineEdit {
+                                reason: "target track disappeared during ripple delete",
+                            },
+                        )?;
+                        track.clips = transition.new_clips.clone();
+                        transitions.push(transition);
+                    }
+                }
+
+                let mut audio_transitions = Vec::with_capacity(computed_audio_tracks.len());
+                if !computed_audio_tracks.is_empty() {
+                    let audio_tracks = project.audio_tracks.get_mut(&composition_id).ok_or(
                         EngineError::InvalidTimelineEdit {
-                            reason: "target track disappeared during ripple delete",
+                            reason: "composition audio tracks disappeared during ripple delete",
                         },
                     )?;
-                    track.clips = transition.new_clips.clone();
-                    transitions.push(transition);
+                    for (audio_idx, transition) in computed_audio_tracks {
+                        let audio_track = audio_tracks.get_mut(audio_idx).ok_or(
+                            EngineError::InvalidTimelineEdit {
+                                reason: "target audio track disappeared during ripple delete",
+                            },
+                        )?;
+                        audio_track.clips = transition.new_clips.clone();
+                        audio_transitions.push(transition);
+                    }
                 }
-            }
 
-            let mut audio_transitions = Vec::with_capacity(computed_audio_tracks.len());
-            if !computed_audio_tracks.is_empty() {
-                let audio_tracks = project.audio_tracks.get_mut(&composition_id).ok_or(
-                    EngineError::InvalidTimelineEdit {
-                        reason: "composition audio tracks disappeared during ripple delete",
-                    },
-                )?;
-                for (audio_idx, transition) in computed_audio_tracks {
-                    let audio_track = audio_tracks.get_mut(audio_idx).ok_or(
-                        EngineError::InvalidTimelineEdit {
-                            reason: "target audio track disappeared during ripple delete",
-                        },
-                    )?;
-                    audio_track.clips = transition.new_clips.clone();
-                    audio_transitions.push(transition);
-                }
-            }
+                let shape_transitions = match computed_timed_shapes {
+                    Some((next_shapes, shape_transitions)) => {
+                        if next_shapes.is_empty() {
+                            let _ = project.timed_shapes.remove(&composition_id);
+                        } else {
+                            project
+                                .timed_shapes
+                                .insert(composition_id.clone(), next_shapes);
+                        }
+                        shape_transitions
+                    }
+                    None => Vec::new(),
+                };
 
-            (range, transitions, audio_transitions)
-        }
-    };
+                (range, transitions, audio_transitions, shape_transitions)
+            }
+        };
 
     let inverse_transitions = track_transitions
         .iter()
@@ -1258,6 +1389,11 @@ pub(crate) fn apply_ripple_delete(
             new_clips: t.old_clips.clone(),
         })
         .collect();
+    let inverse_timed_shape_transitions = timed_shape_transitions
+        .iter()
+        .rev()
+        .map(TimedShapeTransition::invert)
+        .collect();
 
     Ok((
         DiffOp::TimelineRippleApplied {
@@ -1265,12 +1401,14 @@ pub(crate) fn apply_ripple_delete(
             removed_range,
             track_transitions,
             audio_track_transitions,
+            timed_shape_transitions,
         },
         DiffOp::TimelineRippleApplied {
             composition_id,
             removed_range,
             track_transitions: inverse_transitions,
             audio_track_transitions: inverse_audio_transitions,
+            timed_shape_transitions: inverse_timed_shape_transitions,
         },
     ))
 }
@@ -1547,10 +1685,11 @@ pub(crate) fn replay_timeline_ripple_applied(
     composition_id: &str,
     track_transitions: &[TrackClipsTransition],
     audio_track_transitions: &[AudioTrackClipsTransition],
+    timed_shape_transitions: &[TimedShapeTransition],
 ) -> Result<(), EngineError> {
-    // Pre-validate all timeline and audio track targets before mutating any state.
+    // Pre-validate all timeline, audio track, and timed shape targets before mutating any state.
     let mut track_indices = Vec::with_capacity(track_transitions.len());
-    {
+    let timeline_duration = {
         let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
             EngineError::CorruptHistory {
                 reason: "cannot replay TimelineRippleApplied: timed composition not found",
@@ -1575,7 +1714,8 @@ pub(crate) fn replay_timeline_ripple_applied(
             }
             track_indices.push(track_idx);
         }
-    }
+        timeline.duration
+    };
 
     let mut audio_track_indices = Vec::with_capacity(audio_track_transitions.len());
     if !audio_track_transitions.is_empty() {
@@ -1604,6 +1744,23 @@ pub(crate) fn replay_timeline_ripple_applied(
             audio_track_indices.push(audio_idx);
         }
     }
+
+    let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+        None
+    } else {
+        let next_shapes = apply_timed_shape_transitions(
+            project.timed_shapes(composition_id),
+            timed_shape_transitions,
+            false,
+        )
+        .map_err(|_| EngineError::CorruptHistory {
+            reason: "timed shapes diverged from undo history during ripple replay",
+        })?;
+        for shape in &next_shapes {
+            let _ = shape.validate(timeline_duration, &project.variables)?;
+        }
+        Some(next_shapes)
+    };
 
     {
         let timeline = find_timeline_mut(project, composition_id).map_err(|_| {
@@ -1639,6 +1796,16 @@ pub(crate) fn replay_timeline_ripple_applied(
                         reason: "cannot replay TimelineRippleApplied: audio track not found",
                     })?;
             audio_track.clips = transition.new_clips.clone();
+        }
+    }
+
+    if let Some(next_shapes) = staged_timed_shapes {
+        if next_shapes.is_empty() {
+            let _ = project.timed_shapes.remove(composition_id);
+        } else {
+            project
+                .timed_shapes
+                .insert(composition_id.to_string(), next_shapes);
         }
     }
 

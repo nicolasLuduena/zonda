@@ -26,8 +26,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[path = "../updater_identity.rs"]
+mod updater_identity;
+
 use rune_update::tar_zst::{Policy, unpack_file, unpack_slice};
-use zonda_ui::updater::{build_channel, build_version};
+use updater_identity::{build_channel, build_version};
 
 #[cfg(zonda_embedded_setup_payload)]
 const EMBEDDED_PAYLOAD: Option<&[u8]> = Some(include_bytes!(env!("ZONDA_SETUP_PAYLOAD")));
@@ -188,7 +191,7 @@ fn run_install(args: &SetupArgs) -> Result<(), String> {
     use std::time::Duration;
 
     use rune_update::win_install::{self, InstallLocation};
-    use zonda_ui::updater::{WINDOWS_EXE_NAME, stop_local_daemon, zonda_product_spec};
+    use updater_identity::{WINDOWS_EXE_NAME, stop_daemon_via_cli, zonda_product_spec};
 
     let spec = zonda_product_spec(build_version(), build_channel());
     let loc = InstallLocation::resolve(&spec, args.dir.as_deref())?;
@@ -221,7 +224,7 @@ fn run_install(args: &SetupArgs) -> Result<(), String> {
 
     // Stop any running `zondad` and Zonda processes under `root` before swapping directories.
     if root.exists() {
-        stop_local_daemon(None, Some(&root));
+        stop_daemon_via_cli(None, Some(&root));
         if loc.running() && !loc.close_running(Duration::from_secs(5), true) {
             let _ = win_install::remove_dir(&stage_dir);
             return Err(format!(

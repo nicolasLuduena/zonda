@@ -686,6 +686,8 @@ fn chat_store_roundtrips_attachments_and_preferences_without_base64_and_loads_le
         error: None,
         started_at: "2026-12-19T00:00:01Z".to_string(),
         completed_at: Some("2026-12-19T00:00:02Z".to_string()),
+        snapshot_link: None,
+        diff_summary: None,
     });
 
     let saved_path = store.save_thread(&thread).expect("save thread");

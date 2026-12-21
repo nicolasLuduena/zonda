@@ -1,8 +1,14 @@
+use std::collections::BTreeMap;
+
 use zonda_doc::{
-    EvaluatedLayer, EvaluatedScene, EvaluatedVisualSource, Layer, LayerKind, Page, Project,
-    Transform2D,
+    ColorRgba, CompositionKind, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer,
+    EvaluatedVisualSource, Layer, LayerKind, LayerProperty, Page, Project, TextStyle, Transform2D,
+    VariableValue,
 };
-use zonda_proto::{Command, Transaction};
+use zonda_proto::{
+    Command, LayoutDiagnostic, LayoutDiagnosticsConfig, Transaction,
+    evaluate_scene_layout_diagnostics,
+};
 
 use crate::viewport::{
     MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, fit_canvas_rect_in_slot_with_zoom_and_pan,
@@ -23,6 +29,47 @@ pub const SELECTION_HANDLE_SIZE: f32 = 10.0;
 /// Stable Rune element keys for the active Layer selection overlay.
 pub const SELECTION_BOUNDS_KEY: &str = "canvas-selection-bounds";
 pub const SELECTION_READOUT_KEY: &str = "canvas-selection-readout";
+
+/// Stable Rune element key prefix for dynamic scaling text safe-margin frames.
+pub const TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX: &str = "canvas-text-safe-margin-";
+/// Stable Rune element key prefix for text-overflow warning badges on the canvas.
+pub const TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX: &str = "canvas-text-overflow-badge-";
+/// Proportional safe-margin pad around a Text layer as a fraction of its font size.
+pub const TEXT_SAFE_MARGIN_FONT_RATIO: f32 = 0.25;
+/// Minimum safe-margin frame pad in canvas pixels on either axis.
+pub const MIN_TEXT_SAFE_MARGIN_CANVAS_PX: f32 = 6.0;
+
+/// Returns the deterministic Rune element key for a Text layer's safe-margin indicator frame.
+pub fn text_safe_margin_frame_key(layer_id: &str) -> String {
+    format!("{TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX}{layer_id}")
+}
+
+/// Returns the deterministic Rune element key for a Text layer's canvas overflow warning badge.
+pub fn text_overflow_badge_key(layer_id: &str) -> String {
+    format!("{TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX}{layer_id}")
+}
+
+/// Visual status of a Text layer's dynamic scaling safe-margin frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextSafeMarginStatus {
+    Normal,
+    OverflowWarning,
+}
+
+/// Slot-local and canvas-space geometry for a Text layer's proportional safe-margin frame and
+/// overflow warning state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSafeMarginOverlay {
+    pub layer_id: String,
+    pub layer_name: String,
+    pub text_bounds_canvas: [f32; 4],
+    pub safe_margin_canvas: [f32; 4],
+    pub frame_slot_local: [f32; 4],
+    pub rotation_deg: f32,
+    pub status: TextSafeMarginStatus,
+    pub overflow_x_px: f32,
+    pub overflow_y_px: f32,
+}
 
 /// Corner scale handle of a selected [`Layer`] bounding box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -440,7 +487,12 @@ impl CanvasManipulationState {
             return None;
         }
 
-        let Some(hit_id) = hit_test_layer_at_canvas_point(project, page, canvas_point) else {
+        let Some(hit_id) = hit_test_layer_at_canvas_point_in_composition(
+            project,
+            Some(composition_id),
+            page,
+            canvas_point,
+        ) else {
             self.selected_layer_id = None;
             return None;
         };
@@ -453,7 +505,9 @@ impl CanvasManipulationState {
             self.selected_layer_id = None;
             return None;
         }
-        let Some(natural_size) = layer_natural_size(project, layer) else {
+        let Some(natural_size) =
+            layer_natural_size_for_page(project, Some(composition_id), &page.id, layer)
+        else {
             self.selected_layer_id = None;
             return None;
         };
@@ -494,7 +548,9 @@ impl CanvasManipulationState {
         if !layer.visible || layer.locked || layer.transform.validate().is_err() {
             return false;
         }
-        let Some(natural_size) = layer_natural_size(project, layer) else {
+        let Some(natural_size) =
+            layer_natural_size_for_page(project, Some(composition_id), &page.id, layer)
+        else {
             return false;
         };
 
@@ -594,12 +650,33 @@ pub fn compute_selected_layer_overlay(
     transform_override: Option<Transform2D>,
     viewport: &CanvasViewportTransform,
 ) -> Option<SelectedLayerOverlay> {
+    compute_selected_layer_overlay_with_size(
+        project,
+        page,
+        selected_layer_id,
+        transform_override,
+        viewport,
+        None,
+    )
+}
+
+pub(crate) fn compute_selected_layer_overlay_with_size(
+    project: &Project,
+    page: &Page,
+    selected_layer_id: &str,
+    transform_override: Option<Transform2D>,
+    viewport: &CanvasViewportTransform,
+    precomputed_natural_size: Option<[f32; 2]>,
+) -> Option<SelectedLayerOverlay> {
     let layer = page.layers.iter().find(|l| l.id == selected_layer_id)?;
     if !layer.visible || layer.locked {
         return None;
     }
     let effective_transform = transform_override.unwrap_or(layer.transform);
-    let natural_size = layer_natural_size(project, layer)?;
+    let natural_size = precomputed_natural_size.or_else(|| {
+        let comp_id = find_composition_id_for_page(project, page);
+        layer_natural_size_for_page(project, comp_id, &page.id, layer)
+    })?;
     let bounds = compute_layer_bounds(natural_size, effective_transform)?;
     let bounds_slot_local = viewport.canvas_rect_to_slot_local(bounds.aabb)?;
 
@@ -641,6 +718,440 @@ pub fn compute_selected_layer_overlay(
     })
 }
 
+/// Cached single-pass Parley measurement and overflow evaluation for a visible static Text layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct EvaluatedTextMeasurement {
+    pub natural_size: [f32; 2],
+    pub resolved_font_size: f32,
+    pub overflow: Option<(f32, f32)>,
+}
+
+/// Per-frame map of visible Text layer measurements keyed by `layer_id`, computed once per
+/// `view()` rebuild and shared across safe-margin overlays, selection bounds, and the Inspector.
+pub(crate) type StaticTextMeasurements = BTreeMap<String, EvaluatedTextMeasurement>;
+
+struct ResolvedTextLayer {
+    text: String,
+    language: String,
+    style: TextStyle,
+    opacity: f32,
+}
+
+fn find_composition_id_for_page<'a>(project: &'a Project, page: &Page) -> Option<&'a str> {
+    for (comp_id, comp) in &project.compositions {
+        if let CompositionKind::Static { pages } = &comp.body
+            && pages.iter().any(|p| std::ptr::eq(p, page))
+        {
+            return Some(comp_id.as_str());
+        }
+    }
+    let mut exact_match: Option<&'a str> = None;
+    for (comp_id, comp) in &project.compositions {
+        if let CompositionKind::Static { pages } = &comp.body
+            && pages.iter().any(|p| p == page)
+        {
+            if exact_match.is_some() {
+                return None;
+            }
+            exact_match = Some(comp_id.as_str());
+        }
+    }
+    if exact_match.is_some() {
+        return exact_match;
+    }
+
+    let mut id_match: Option<&'a str> = None;
+    for (comp_id, comp) in &project.compositions {
+        if let CompositionKind::Static { pages } = &comp.body
+            && pages.iter().any(|p| p.id == page.id)
+        {
+            if id_match.is_some() {
+                return None;
+            }
+            id_match = Some(comp_id.as_str());
+        }
+    }
+    id_match
+}
+
+fn resolve_text_layer_with_bindings(
+    project: &Project,
+    composition_id: Option<&str>,
+    page_id: &str,
+    layer: &Layer,
+) -> Option<ResolvedTextLayer> {
+    if !layer.visible {
+        return None;
+    }
+    let LayerKind::Text {
+        text,
+        language,
+        style,
+    } = &layer.content
+    else {
+        return None;
+    };
+
+    let mut resolved_opacity = layer.opacity;
+    let mut resolved_text = text.clone();
+    let mut resolved_style = style.clone();
+
+    if let Some(comp_id) = composition_id {
+        if let Some(var_id) =
+            project.layer_binding(comp_id, page_id, &layer.id, LayerProperty::Opacity)
+            && let Some(var) = project.variables.get(var_id)
+            && let VariableValue::Scalar(op) = var.value
+        {
+            resolved_opacity = op;
+        }
+        if let Some(var_id) =
+            project.layer_binding(comp_id, page_id, &layer.id, LayerProperty::TextContent)
+            && let Some(var) = project.variables.get(var_id)
+            && let VariableValue::String(ref bound_text) = var.value
+        {
+            resolved_text = bound_text.clone();
+        }
+        if let Some(var_id) =
+            project.layer_binding(comp_id, page_id, &layer.id, LayerProperty::TextFontFamily)
+            && let Some(var) = project.variables.get(var_id)
+            && let VariableValue::Font(ref bound_family) = var.value
+        {
+            resolved_style.font_family = bound_family.clone();
+        }
+        if let Some(var_id) =
+            project.layer_binding(comp_id, page_id, &layer.id, LayerProperty::TextFontSize)
+            && let Some(var) = project.variables.get(var_id)
+            && let VariableValue::Scalar(bound_size) = var.value
+        {
+            resolved_style.font_size = bound_size;
+        }
+    }
+
+    if !resolved_opacity.is_finite() || resolved_opacity <= 0.0 || resolved_opacity > 1.0 {
+        return None;
+    }
+    if resolved_style.validate().is_err() {
+        return None;
+    }
+
+    Some(ResolvedTextLayer {
+        text: resolved_text,
+        language: language.clone(),
+        style: resolved_style,
+        opacity: resolved_opacity,
+    })
+}
+
+fn estimate_text_natural_size_fallback(text: &str, style: &TextStyle) -> Option<[f32; 2]> {
+    if !style.font_size.is_finite() || style.font_size <= 0.0 {
+        return None;
+    }
+    let font_size = style.font_size;
+    let char_advance = font_size * 0.6;
+    let line_height = font_size * 1.25;
+
+    let chars_per_line = match style.max_width {
+        Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
+            Some((max_w / char_advance).floor().max(1.0) as usize)
+        }
+        _ => None,
+    };
+
+    let mut max_chars: usize = 1;
+    let mut explicit_line_count: usize = 0;
+    let mut wrapped_lines: usize = 0;
+    for line in text.lines() {
+        let char_count = line.chars().count();
+        max_chars = max_chars.max(char_count);
+        explicit_line_count += 1;
+        if let Some(cpl) = chars_per_line {
+            wrapped_lines += char_count.max(1).div_ceil(cpl).max(1);
+        }
+    }
+    if explicit_line_count == 0 {
+        explicit_line_count = 1;
+        if chars_per_line.is_some() {
+            wrapped_lines = 1;
+        }
+    }
+
+    let raw_width = (max_chars as f32 * char_advance).max(font_size);
+    let (width, total_lines) = match style.max_width {
+        Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
+            (raw_width.min(max_w).max(font_size), wrapped_lines.max(1))
+        }
+        _ => (raw_width, explicit_line_count),
+    };
+    let height = (total_lines as f32 * line_height).max(font_size);
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some([width, height])
+}
+
+fn measure_resolved_text_natural_size(
+    text: &str,
+    language: &str,
+    style: &TextStyle,
+) -> Option<[f32; 2]> {
+    if !style.font_size.is_finite() || style.font_size <= 0.0 {
+        return None;
+    }
+    if let Ok([w, h]) = zonda_render::measure_text_layout_bounds(text, language, style)
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+    {
+        if text.trim().is_empty() {
+            return Some([w.max(1.0), h.max(1.0)]);
+        }
+        return Some([w, h]);
+    }
+    estimate_text_natural_size_fallback(text, style)
+}
+
+pub(crate) fn layer_natural_size_for_page(
+    project: &Project,
+    composition_id: Option<&str>,
+    page_id: &str,
+    layer: &Layer,
+) -> Option<[f32; 2]> {
+    match &layer.content {
+        LayerKind::Image { media_id } => {
+            let media = project.media.get(media_id)?;
+            if media.width == 0 || media.height == 0 {
+                return None;
+            }
+            Some([media.width as f32, media.height as f32])
+        }
+        LayerKind::Shape(_) => layer_natural_size(project, layer),
+        LayerKind::Text { .. } => {
+            let resolved =
+                resolve_text_layer_with_bindings(project, composition_id, page_id, layer)?;
+            measure_resolved_text_natural_size(&resolved.text, &resolved.language, &resolved.style)
+        }
+    }
+}
+
+/// Evaluates deterministic Parley-backed natural bounds and text overflow deltas
+/// `(overflow_x_px, overflow_y_px)` for a single visible Text [`Layer`] on `page`, resolving any
+/// bound `Project` Variables and shaping with Parley at most once.
+pub(crate) fn evaluate_single_text_layer_overflow(
+    project: &Project,
+    composition_id: Option<&str>,
+    page: &Page,
+    layer: &Layer,
+    effective_transform: Transform2D,
+) -> Option<EvaluatedTextMeasurement> {
+    if effective_transform.validate().is_err()
+        || effective_transform.scale_x.abs() <= 0.0
+        || effective_transform.scale_y.abs() <= 0.0
+    {
+        return None;
+    }
+    let comp_id = composition_id.or_else(|| find_composition_id_for_page(project, page));
+    let resolved = resolve_text_layer_with_bindings(project, comp_id, &page.id, layer)?;
+    let resolved_font_size = resolved.style.font_size;
+
+    if resolved.text.trim().is_empty() {
+        let natural_size = measure_resolved_text_natural_size(
+            &resolved.text,
+            &resolved.language,
+            &resolved.style,
+        )?;
+        return Some(EvaluatedTextMeasurement {
+            natural_size,
+            resolved_font_size,
+            overflow: None,
+        });
+    }
+
+    let measured_result = zonda_render::measure_text_layout_bounds(
+        &resolved.text,
+        &resolved.language,
+        &resolved.style,
+    );
+    let (natural_size, parley_ok) = match measured_result {
+        Ok([w, h]) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => ([w, h], true),
+        _ => (
+            estimate_text_natural_size_fallback(&resolved.text, &resolved.style)?,
+            false,
+        ),
+    };
+
+    let overflow = if parley_ok {
+        let scene = EvaluatedScene {
+            time_ticks: 0,
+            composition_id: comp_id.unwrap_or("ui-preview").to_string(),
+            page_id: page.id.clone(),
+            canvas_width: page.width,
+            canvas_height: page.height,
+            output_width: page.width,
+            output_height: page.height,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![EvaluatedLayer::Text(EvaluatedTextLayer {
+                layer_id: layer.id.clone(),
+                text: resolved.text,
+                language: resolved.language,
+                style: resolved.style,
+                transform: effective_transform,
+                opacity: resolved.opacity,
+            })],
+        };
+        let config = LayoutDiagnosticsConfig::default();
+        evaluate_scene_layout_diagnostics(&scene, &config, |_, _, _| Ok(natural_size))
+            .ok()
+            .and_then(|report| {
+                report.diagnostics.into_iter().find_map(|diag| match diag {
+                    LayoutDiagnostic::TextOverflow {
+                        layer_id,
+                        overflow_x_px,
+                        overflow_y_px,
+                    } if layer_id == layer.id => Some((overflow_x_px, overflow_y_px)),
+                    LayoutDiagnostic::TextOverflow { .. }
+                    | LayoutDiagnostic::OutOfBounds { .. }
+                    | LayoutDiagnostic::SafeZoneViolation { .. }
+                    | LayoutDiagnostic::TextShapeCollision { .. } => None,
+                })
+            })
+    } else {
+        None
+    };
+
+    Some(EvaluatedTextMeasurement {
+        natural_size,
+        resolved_font_size,
+        overflow,
+    })
+}
+
+/// Measures every visible Text [`Layer`] on `page` once (resolving `Project` Variable bindings)
+/// so canvas overlays, selection bounds, and the Inspector reuse a single Parley shaping pass.
+pub(crate) fn measure_page_text_layers(
+    project: &Project,
+    composition_id: Option<&str>,
+    page: &Page,
+    transform_override: Option<(&str, Transform2D)>,
+) -> StaticTextMeasurements {
+    let comp_id = composition_id.or_else(|| find_composition_id_for_page(project, page));
+    let mut measurements = StaticTextMeasurements::new();
+    for layer in &page.layers {
+        if !matches!(layer.content, LayerKind::Text { .. }) {
+            continue;
+        }
+        let effective_transform = transform_override
+            .and_then(|(id, tr)| (id == layer.id).then_some(tr))
+            .unwrap_or(layer.transform);
+        if let Some(m) =
+            evaluate_single_text_layer_overflow(project, comp_id, page, layer, effective_transform)
+        {
+            measurements.insert(layer.id.clone(), m);
+        }
+    }
+    measurements
+}
+
+pub(crate) fn compute_text_safe_margin_overlays_from_measurements(
+    page: &Page,
+    selected_layer_id: Option<&str>,
+    transform_override: Option<(&str, Transform2D)>,
+    viewport: &CanvasViewportTransform,
+    measurements: &StaticTextMeasurements,
+) -> Vec<TextSafeMarginOverlay> {
+    let mut overlays = Vec::new();
+    for layer in &page.layers {
+        let Some(measured) = measurements.get(&layer.id) else {
+            continue;
+        };
+        let effective_transform = transform_override
+            .and_then(|(id, tr)| (id == layer.id).then_some(tr))
+            .unwrap_or(layer.transform);
+        if effective_transform.validate().is_err()
+            || effective_transform.scale_x.abs() <= 0.0
+            || effective_transform.scale_y.abs() <= 0.0
+        {
+            continue;
+        }
+
+        let is_selected = selected_layer_id == Some(layer.id.as_str());
+        if !is_selected && measured.overflow.is_none() {
+            continue;
+        }
+
+        let [nat_w, nat_h] = measured.natural_size;
+        let half_w = 0.5 * f64::from(nat_w) * f64::from(effective_transform.scale_x.abs());
+        let half_h = 0.5 * f64::from(nat_h) * f64::from(effective_transform.scale_y.abs());
+        let cx = f64::from(effective_transform.x);
+        let cy = f64::from(effective_transform.y);
+        let text_bounds_canvas = [
+            (cx - half_w) as f32,
+            (cy - half_h) as f32,
+            (2.0 * half_w) as f32,
+            (2.0 * half_h) as f32,
+        ];
+        if !text_bounds_canvas.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+
+        let pad_x = (measured.resolved_font_size
+            * TEXT_SAFE_MARGIN_FONT_RATIO
+            * effective_transform.scale_x.abs())
+        .max(MIN_TEXT_SAFE_MARGIN_CANVAS_PX);
+        let pad_y = (measured.resolved_font_size
+            * TEXT_SAFE_MARGIN_FONT_RATIO
+            * effective_transform.scale_y.abs())
+        .max(MIN_TEXT_SAFE_MARGIN_CANVAS_PX);
+        let safe_margin_canvas = [
+            text_bounds_canvas[0] - pad_x,
+            text_bounds_canvas[1] - pad_y,
+            text_bounds_canvas[2] + 2.0 * pad_x,
+            text_bounds_canvas[3] + 2.0 * pad_y,
+        ];
+        let Some(frame_slot_local) = viewport.canvas_rect_to_slot_local(safe_margin_canvas) else {
+            continue;
+        };
+
+        let (status, overflow_x_px, overflow_y_px) = match measured.overflow {
+            Some((dx, dy)) => (TextSafeMarginStatus::OverflowWarning, dx, dy),
+            None => (TextSafeMarginStatus::Normal, 0.0, 0.0),
+        };
+
+        overlays.push(TextSafeMarginOverlay {
+            layer_id: layer.id.clone(),
+            layer_name: layer.name.clone(),
+            text_bounds_canvas,
+            safe_margin_canvas,
+            frame_slot_local,
+            rotation_deg: effective_transform.rotation_deg,
+            status,
+            overflow_x_px,
+            overflow_y_px,
+        });
+    }
+    overlays
+}
+
+/// Computes dynamic scaling text safe-margin indicator overlays in slot-local logical points for
+/// every visible Text [`Layer`] on `page` that is either currently selected or actively
+/// overflowing its text box / safe text margin.
+pub fn compute_text_safe_margin_overlays(
+    project: &Project,
+    page: &Page,
+    selected_layer_id: Option<&str>,
+    transform_override: Option<(&str, Transform2D)>,
+    viewport: &CanvasViewportTransform,
+) -> Vec<TextSafeMarginOverlay> {
+    let measurements = measure_page_text_layers(project, None, page, transform_override);
+    compute_text_safe_margin_overlays_from_measurements(
+        page,
+        selected_layer_id,
+        transform_override,
+        viewport,
+        &measurements,
+    )
+}
+
 /// Resolves the unscaled natural width and height (in Composition pixels) of a [`Layer`].
 pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> {
     match &layer.content {
@@ -651,67 +1162,38 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             }
             Some([media.width as f32, media.height as f32])
         }
+        LayerKind::Shape(shape) => match &shape.geometry {
+            zonda_doc::ShapeGeometry::Rect {
+                width,
+                height,
+                corner_radius: _,
+            }
+            | zonda_doc::ShapeGeometry::Ellipse { width, height } => {
+                if width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0 {
+                    Some([*width, *height])
+                } else {
+                    None
+                }
+            }
+            zonda_doc::ShapeGeometry::Line { x2, y2 } => {
+                if !x2.is_finite() || !y2.is_finite() || (*x2 == 0.0 && *y2 == 0.0) {
+                    return None;
+                }
+                let pad = shape
+                    .stroke
+                    .as_ref()
+                    .map(|s| s.width)
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .unwrap_or(8.0)
+                    .max(8.0);
+                Some([x2.abs().max(pad), y2.abs().max(pad)])
+            }
+        },
         LayerKind::Text {
             text,
             language,
             style,
-        } => {
-            if !style.font_size.is_finite() || style.font_size <= 0.0 {
-                return None;
-            }
-            if let Ok([w, h]) = zonda_render::measure_text_layout_bounds(text, language, style)
-                && w.is_finite()
-                && h.is_finite()
-                && w > 0.0
-                && h > 0.0
-            {
-                if text.trim().is_empty() {
-                    return Some([w.max(1.0), h.max(1.0)]);
-                }
-                return Some([w, h]);
-            }
-            let font_size = style.font_size;
-            let char_advance = font_size * 0.6;
-            let line_height = font_size * 1.25;
-
-            let chars_per_line = match style.max_width {
-                Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
-                    Some((max_w / char_advance).floor().max(1.0) as usize)
-                }
-                _ => None,
-            };
-
-            let mut max_chars: usize = 1;
-            let mut explicit_line_count: usize = 0;
-            let mut wrapped_lines: usize = 0;
-            for line in text.lines() {
-                let char_count = line.chars().count();
-                max_chars = max_chars.max(char_count);
-                explicit_line_count += 1;
-                if let Some(cpl) = chars_per_line {
-                    wrapped_lines += char_count.max(1).div_ceil(cpl).max(1);
-                }
-            }
-            if explicit_line_count == 0 {
-                explicit_line_count = 1;
-                if chars_per_line.is_some() {
-                    wrapped_lines = 1;
-                }
-            }
-
-            let raw_width = (max_chars as f32 * char_advance).max(font_size);
-            let (width, total_lines) = match style.max_width {
-                Some(max_w) if max_w.is_finite() && max_w > 0.0 => {
-                    (raw_width.min(max_w).max(font_size), wrapped_lines.max(1))
-                }
-                _ => (raw_width, explicit_line_count),
-            };
-            let height = (total_lines as f32 * line_height).max(font_size);
-            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-                return None;
-            }
-            Some([width, height])
-        }
+        } => measure_resolved_text_natural_size(text, language, style),
     }
 }
 
@@ -795,6 +1277,16 @@ pub fn hit_test_layer_at_canvas_point(
     page: &Page,
     canvas_point: [f32; 2],
 ) -> Option<String> {
+    let comp_id = find_composition_id_for_page(project, page);
+    hit_test_layer_at_canvas_point_in_composition(project, comp_id, page, canvas_point)
+}
+
+fn hit_test_layer_at_canvas_point_in_composition(
+    project: &Project,
+    composition_id: Option<&str>,
+    page: &Page,
+    canvas_point: [f32; 2],
+) -> Option<String> {
     let [px, py] = canvas_point;
     if !px.is_finite() || !py.is_finite() {
         return None;
@@ -807,7 +1299,8 @@ pub fn hit_test_layer_at_canvas_point(
         if layer.transform.validate().is_err() {
             continue;
         }
-        let Some([nw, nh]) = layer_natural_size(project, layer) else {
+        let Some([nw, nh]) = layer_natural_size_for_page(project, composition_id, &page.id, layer)
+        else {
             continue;
         };
         let Transform2D {
@@ -829,6 +1322,47 @@ pub fn hit_test_layer_at_canvas_point(
         // Inverse rotate by -rotation_deg into layer-local space
         let lx = dx * cos_t + dy * sin_t;
         let ly = -dx * sin_t + dy * cos_t;
+
+        if let LayerKind::Shape(shape) = &layer.content
+            && let zonda_doc::ShapeGeometry::Line { x2, y2 } = &shape.geometry
+        {
+            // Evaluate local-space point-to-segment distance against the rendered stroke capsule
+            // (matching `shape.wgsl`) plus a 4px canvas-space pick halo for thin lines so
+            // anisotropic scaling never inflates the hit target perpendicular to the segment.
+            let sx = f64::from(scale_x);
+            let sy = f64::from(scale_y);
+            let ux = lx / sx;
+            let uy = ly / sy;
+            let half_x = 0.5 * f64::from(*x2);
+            let half_y = 0.5 * f64::from(*y2);
+            let pax = ux + half_x;
+            let pay = uy + half_y;
+            let bax = f64::from(*x2);
+            let bay = f64::from(*y2);
+            let denom = (bax * bax + bay * bay).max(1e-6);
+            let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+            let local_dist = (pax - bax * h).hypot(pay - bay * h);
+            let stroke_half = shape
+                .stroke
+                .as_ref()
+                .map(|s| 0.5 * f64::from(s.width))
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(0.0);
+            if local_dist <= stroke_half {
+                return Some(layer.id.clone());
+            }
+            let ax = -half_x * sx;
+            let ay = -half_y * sy;
+            let wbax = bax * sx;
+            let wbay = bay * sy;
+            let wdenom = (wbax * wbax + wbay * wbay).max(1e-6);
+            let wh = (((lx - ax) * wbax + (ly - ay) * wbay) / wdenom).clamp(0.0, 1.0);
+            let world_dist = ((lx - ax) - wbax * wh).hypot((ly - ay) - wbay * wh);
+            if world_dist <= 4.0 {
+                return Some(layer.id.clone());
+            }
+            continue;
+        }
 
         if lx.abs() <= half_w && ly.abs() <= half_h {
             return Some(layer.id.clone());
@@ -912,6 +1446,9 @@ pub fn apply_preview_transform_to_scene(
             EvaluatedLayer::Text(txt) if txt.layer_id == layer_id => {
                 txt.transform = transform;
             }
+            EvaluatedLayer::Shape(shape) if shape.layer_id == layer_id => {
+                shape.transform = transform;
+            }
             EvaluatedLayer::Filtered(filtered) => match &mut filtered.source {
                 EvaluatedVisualSource::Image(img) if img.layer_id == layer_id => {
                     img.transform = transform;
@@ -919,13 +1456,18 @@ pub fn apply_preview_transform_to_scene(
                 EvaluatedVisualSource::Text(txt) if txt.layer_id == layer_id => {
                     txt.transform = transform;
                 }
+                EvaluatedVisualSource::Shape(shape) if shape.layer_id == layer_id => {
+                    shape.transform = transform;
+                }
                 EvaluatedVisualSource::Image(_)
                 | EvaluatedVisualSource::Text(_)
+                | EvaluatedVisualSource::Shape(_)
                 | EvaluatedVisualSource::Video(_)
                 | EvaluatedVisualSource::Caption(_) => {}
             },
             EvaluatedLayer::Image(_)
             | EvaluatedLayer::Text(_)
+            | EvaluatedLayer::Shape(_)
             | EvaluatedLayer::Video(_)
             | EvaluatedLayer::Audio(_)
             | EvaluatedLayer::Caption(_)
@@ -1219,6 +1761,781 @@ mod tests {
         assert!(
             wide_w > narrow_w * 2.0,
             "Parley metrics must measure wide glyphs ({wide_w}) significantly wider than narrow glyphs ({narrow_w}) at equal char count"
+        );
+    }
+
+    #[test]
+    fn ui_text_safe_margin_overlays_and_inspector_respect_variable_bindings_and_spaced_layer_ids() {
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, LayerProperty, LayerVariableBinding,
+            TextAlignment, TextStyle, Variable, VariableId, VariableValue,
+        };
+
+        use crate::inspector_view::detect_text_layer_overflow;
+
+        let mut project = Project::new("Variable Binding Overflow Test", "2026-01-01T00:00:00Z")
+            .expect("valid project");
+
+        let var_long_text = VariableId::new("brand.headline").expect("var id");
+        let var_large_size = VariableId::new("brand.size").expect("var id");
+        let var_zero_opacity = VariableId::new("brand.hidden").expect("var id");
+
+        project.variables.insert(
+            var_long_text.clone(),
+            Variable {
+                id: var_long_text.clone(),
+                name: Some("Headline".to_string()),
+                value: VariableValue::String(
+                    "SUPERLONGVARIABLEBOUNDHEADLINETHATOVERFLOWSBOX".to_string(),
+                ),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_large_size.clone(),
+            Variable {
+                id: var_large_size.clone(),
+                name: Some("Big Font Size".to_string()),
+                value: VariableValue::Scalar(96.0),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_zero_opacity.clone(),
+            Variable {
+                id: var_zero_opacity.clone(),
+                name: Some("Zero Opacity".to_string()),
+                value: VariableValue::Scalar(0.0),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let base_style = TextStyle {
+            font_family: "Liberation Sans".to_string(),
+            font_size: 28.0,
+            font_weight: 700,
+            color: ColorRgba::from_u8(255, 255, 255, 255),
+            alignment: TextAlignment::Center,
+            max_width: Some(140.0),
+        };
+
+        // Layer 1: raw text "Hi" fits easily, but Variable binding substitutes long overflowing text,
+        // AND uses a valid zonda-doc layer_id containing spaces ("Hero Title").
+        let bound_content_layer = Layer {
+            id: "Hero Title".to_string(),
+            name: "Hero Title".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 400.0,
+                y: 200.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "Hi".to_string(),
+                language: "en".to_string(),
+                style: base_style.clone(),
+            },
+        };
+
+        // Layer 2: raw font_size 28 fits "Headline", but Variable binding raises font_size to 96.
+        let bound_size_layer = Layer {
+            id: "layer-size-bound".to_string(),
+            name: "Size Bound".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 400.0,
+                y: 350.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "Headline".to_string(),
+                language: "en".to_string(),
+                style: base_style.clone(),
+            },
+        };
+
+        // Layer 3: raw text overflows, but Variable binding sets Opacity = 0.0 -> must be silent!
+        let bound_hidden_layer = Layer {
+            id: "layer-opacity-zero".to_string(),
+            name: "Opacity Zero".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 400.0,
+                y: 480.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "UNBREAKABLEOVERFLOWBUTBOUNDOPACITYZERO".to_string(),
+                language: "en".to_string(),
+                style: base_style,
+            },
+        };
+
+        project.compositions.insert(
+            "comp-var".to_string(),
+            Composition {
+                id: "comp-var".to_string(),
+                name: "Variable Comp".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Page 1".to_string(),
+                        width: 800,
+                        height: 600,
+                        background: ColorRgba::from_u8(15, 20, 30, 255),
+                        layers: vec![bound_content_layer, bound_size_layer, bound_hidden_layer],
+                    }],
+                },
+            },
+        );
+
+        project.variable_bindings = vec![
+            LayerVariableBinding {
+                composition_id: "comp-var".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "Hero Title".to_string(),
+                property: LayerProperty::TextContent,
+                variable_id: var_long_text,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-var".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-size-bound".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_large_size,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-var".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-opacity-zero".to_string(),
+                property: LayerProperty::Opacity,
+                variable_id: var_zero_opacity,
+            },
+        ];
+
+        let page = match &project.compositions["comp-var"].body {
+            CompositionKind::Static { pages } => &pages[0],
+            CompositionKind::Timed { .. } => panic!("expected static"),
+        };
+        let vp = CanvasViewportTransform::fit([0.0, 0.0, 800.0, 600.0], 800, 600).expect("vp");
+
+        let overlays = compute_text_safe_margin_overlays(&project, page, None, None, &vp);
+        assert_eq!(
+            overlays.len(),
+            2,
+            "expected overlays for both variable-bound overflowing layers and none for 0-opacity layer: {overlays:?}"
+        );
+        assert!(overlays.iter().any(|o| {
+            o.layer_id == "Hero Title"
+                && o.status == TextSafeMarginStatus::OverflowWarning
+                && o.overflow_x_px > 50.0
+        }));
+        assert!(overlays.iter().any(|o| {
+            o.layer_id == "layer-size-bound"
+                && o.status == TextSafeMarginStatus::OverflowWarning
+                && o.overflow_x_px > 50.0
+        }));
+        assert!(
+            !overlays.iter().any(|o| o.layer_id == "layer-opacity-zero"),
+            "0-opacity variable-bound layer must not emit safe-margin overlay"
+        );
+
+        let hero_layer = &page.layers[0];
+        let size_layer = &page.layers[1];
+        let zero_layer = &page.layers[2];
+        assert!(
+            detect_text_layer_overflow(&project, page, hero_layer, hero_layer.transform)
+                .is_some_and(|s| s.overflow_x_px > 50.0),
+            "Inspector must detect overflow on variable-bound TextContent with spaced layer_id"
+        );
+        assert!(
+            detect_text_layer_overflow(&project, page, size_layer, size_layer.transform)
+                .is_some_and(|s| s.overflow_x_px > 50.0),
+            "Inspector must detect overflow on variable-bound TextFontSize"
+        );
+        assert_eq!(
+            detect_text_layer_overflow(&project, page, zero_layer, zero_layer.transform),
+            None,
+            "Inspector must suppress overflow on variable-bound 0-opacity layer"
+        );
+    }
+
+    #[test]
+    fn variable_bound_text_layer_hit_test_and_corner_scaling_sync_with_rendered_overlay() {
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, LayerProperty, LayerVariableBinding,
+            TextAlignment, TextStyle, Variable, VariableId, VariableValue,
+        };
+
+        let mut project = Project::new("Variable HitTest & Scale Test", "2026-01-01T00:00:00Z")
+            .expect("valid project");
+
+        let var_text = VariableId::new("brand.wide_title").expect("var id");
+        let var_size = VariableId::new("brand.big_size").expect("var id");
+
+        project.variables.insert(
+            var_text.clone(),
+            Variable {
+                id: var_text.clone(),
+                name: Some("Wide Title".to_string()),
+                value: VariableValue::String("SUPERWIDE VARIABLE BOUND HEADLINE".to_string()),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_size.clone(),
+            Variable {
+                id: var_size.clone(),
+                name: Some("Big Size".to_string()),
+                value: VariableValue::Scalar(64.0),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let text_layer = Layer {
+            id: "layer-bound-text".to_string(),
+            name: "Bound Headline".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 600.0,
+                y: 400.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "Hi".to_string(),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 24.0,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                },
+            },
+        };
+
+        project.compositions.insert(
+            "comp-var-drag".to_string(),
+            Composition {
+                id: "comp-var-drag".to_string(),
+                name: "Variable Drag Comp".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Page 1".to_string(),
+                        width: 1200,
+                        height: 800,
+                        background: ColorRgba::from_u8(15, 20, 30, 255),
+                        layers: vec![text_layer],
+                    }],
+                },
+            },
+        );
+
+        project.variable_bindings = vec![
+            LayerVariableBinding {
+                composition_id: "comp-var-drag".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-bound-text".to_string(),
+                property: LayerProperty::TextContent,
+                variable_id: var_text,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-var-drag".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-bound-text".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_size,
+            },
+        ];
+
+        let page = match &project.compositions["comp-var-drag"].body {
+            CompositionKind::Static { pages } => &pages[0],
+            CompositionKind::Timed { .. } => panic!("expected static"),
+        };
+        let layer = &page.layers[0];
+        let raw_size = layer_natural_size(&project, layer).expect("raw size");
+        let bound_size =
+            layer_natural_size_for_page(&project, Some("comp-var-drag"), &page.id, layer)
+                .expect("bound size");
+        assert!(
+            bound_size[0] > raw_size[0] * 4.0,
+            "bound text width ({}) must be much wider than raw text width ({})",
+            bound_size[0],
+            raw_size[0]
+        );
+
+        // Point well outside raw "Hi" bounds, but cleanly inside the variable-bound text box.
+        let probe_x = layer.transform.x + raw_size[0] * 0.5 + 80.0;
+        assert!(
+            probe_x < layer.transform.x + bound_size[0] * 0.5,
+            "probe_x ({probe_x}) must lie inside bound text bounds"
+        );
+        let probe_pt = [probe_x, layer.transform.y];
+
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, page, probe_pt),
+            Some("layer-bound-text".to_string()),
+            "hit_test_layer_at_canvas_point must resolve variable-bound text dimensions"
+        );
+
+        let mut manip = CanvasManipulationState::new();
+        assert_eq!(
+            manip.pointer_down(&project, "comp-var-drag", page, probe_pt),
+            Some("layer-bound-text".to_string())
+        );
+        assert_eq!(
+            manip.active_drag().expect("active drag").natural_size,
+            bound_size,
+            "pointer_down must capture variable-bound natural size"
+        );
+        let _ = manip.cancel_drag();
+
+        // Rendered selection overlay corner handles must align with hit_test_scale_handle and scale drag.
+        let vp = CanvasViewportTransform::fit([0.0, 0.0, 1200.0, 800.0], 1200, 800).expect("vp");
+        let overlay =
+            compute_selected_layer_overlay(&project, page, "layer-bound-text", None, &vp)
+                .expect("rendered overlay");
+        let (_, br_slot_pt) = overlay
+            .handle_centers_slot_local
+            .iter()
+            .copied()
+            .find(|(h, _)| *h == ScaleHandle::BottomRight)
+            .expect("bottom-right handle");
+
+        let bound_bounds = compute_layer_bounds(bound_size, layer.transform).expect("bound bounds");
+        assert_eq!(
+            hit_test_scale_handle(&bound_bounds, &vp, br_slot_pt, DEFAULT_HANDLE_HIT_RADIUS),
+            Some(ScaleHandle::BottomRight),
+            "handle hit-test must match rendered selection overlay corner"
+        );
+
+        let br_canvas = bound_bounds.corners[ScaleHandle::BottomRight.corner_index()];
+        assert!(manip.begin_scale_handle_drag(
+            &project,
+            "comp-var-drag",
+            page,
+            "layer-bound-text",
+            ScaleHandle::BottomRight,
+            br_canvas,
+        ));
+
+        // Dragging bottom-right corner outward by 0.5 * bound_size must scale by 1.5x (not ~15x from raw "Hi").
+        let moved = manip
+            .pointer_move([
+                br_canvas[0] + bound_size[0] * 0.5,
+                br_canvas[1] + bound_size[1] * 0.5,
+            ])
+            .expect("scaled transform");
+        assert!(
+            (moved.scale_x - 1.5).abs() < 1e-3 && (moved.scale_y - 1.5).abs() < 1e-3,
+            "expected ~1.5x uniform scale using bound natural size, got ({}, {})",
+            moved.scale_x,
+            moved.scale_y
+        );
+        assert!(matches!(
+            manip.pointer_up("Scale bound text".to_string()),
+            DragCommitOutcome::Commit { .. }
+        ));
+    }
+
+    #[test]
+    fn variable_bound_zero_opacity_or_invalid_font_size_returns_none_and_skips_hit_test() {
+        use std::collections::BTreeMap;
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, Layer, LayerKind, LayerProperty,
+            LayerVariableBinding, Page, Project, TextAlignment, TextStyle, Variable, VariableId,
+            VariableValue,
+        };
+
+        let mut project = Project::new("Zero Opacity & Invalid Bound Style", "2026-12-20T00:00:00Z")
+            .expect("project");
+        let var_zero_opacity = VariableId::new("var_zero_opacity").expect("var id");
+        let var_zero_font = VariableId::new("var_zero_font").expect("var id");
+        let var_nan_font = VariableId::new("var_nan_font").expect("var id");
+        project.variables.insert(
+            var_zero_opacity.clone(),
+            Variable {
+                id: var_zero_opacity.clone(),
+                name: Some("Zero Opacity".to_string()),
+                value: VariableValue::Scalar(0.0),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_zero_font.clone(),
+            Variable {
+                id: var_zero_font.clone(),
+                name: Some("Zero Font Size".to_string()),
+                value: VariableValue::Scalar(0.0),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_nan_font.clone(),
+            Variable {
+                id: var_nan_font.clone(),
+                name: Some("NaN Font Size".to_string()),
+                value: VariableValue::Scalar(f32::NAN),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let make_text_layer = |id: &str| Layer {
+            id: id.to_string(),
+            name: id.to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 400.0,
+                y: 300.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "Visible Fallback".to_string(),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 36.0,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                },
+            },
+        };
+
+        let bottom_layer = make_text_layer("layer-bottom-ok");
+        let zero_opacity_layer = make_text_layer("layer-zero-opacity");
+        let zero_font_layer = make_text_layer("layer-zero-font");
+        let nan_font_layer = make_text_layer("layer-nan-font");
+
+        project.compositions.insert(
+            "comp-1".to_string(),
+            Composition {
+                id: "comp-1".to_string(),
+                name: "Comp 1".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Page 1".to_string(),
+                        width: 800,
+                        height: 600,
+                        background: ColorRgba::from_u8(10, 10, 10, 255),
+                        layers: vec![
+                            bottom_layer,
+                            zero_opacity_layer,
+                            zero_font_layer,
+                            nan_font_layer,
+                        ],
+                    }],
+                },
+            },
+        );
+
+        project.variable_bindings = vec![
+            LayerVariableBinding {
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-zero-opacity".to_string(),
+                property: LayerProperty::Opacity,
+                variable_id: var_zero_opacity,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-zero-font".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_zero_font,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-nan-font".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_nan_font,
+            },
+        ];
+
+        let page = match &project.compositions["comp-1"].body {
+            CompositionKind::Static { pages } => &pages[0],
+            CompositionKind::Timed { .. } => panic!("expected static"),
+        };
+
+        assert!(
+            layer_natural_size_for_page(&project, Some("comp-1"), &page.id, &page.layers[1])
+                .is_none(),
+            "Opacity = 0.0 variable binding must return None"
+        );
+        assert!(
+            layer_natural_size_for_page(&project, Some("comp-1"), &page.id, &page.layers[2])
+                .is_none(),
+            "TextFontSize = 0.0 variable binding must return None"
+        );
+        assert!(
+            layer_natural_size_for_page(&project, Some("comp-1"), &page.id, &page.layers[3])
+                .is_none(),
+            "TextFontSize = NaN variable binding must return None"
+        );
+
+        // Topmost invalid/zero-opacity layers must NOT intercept hits aimed at the layer beneath.
+        let center = [400.0, 300.0];
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, page, center),
+            Some("layer-bottom-ok".to_string())
+        );
+
+        let mut manip = CanvasManipulationState::new();
+        assert_eq!(
+            manip.pointer_down(&project, "comp-1", page, center),
+            Some("layer-bottom-ok".to_string())
+        );
+    }
+
+    #[test]
+    fn pointer_down_uses_explicit_composition_id_on_duplicated_pages_and_find_rejects_ambiguity() {
+        use std::collections::BTreeMap;
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, Layer, LayerKind, LayerProperty,
+            LayerVariableBinding, Page, Project, TextAlignment, TextStyle, Variable, VariableId,
+            VariableValue,
+        };
+
+        let mut project = Project::new("Duplicated Pages", "2026-12-20T00:00:00Z").expect("project");
+        let var_wide = VariableId::new("var_wide").expect("var id");
+        project.variables.insert(
+            var_wide.clone(),
+            Variable {
+                id: var_wide.clone(),
+                name: Some("Wide Headline".to_string()),
+                value: VariableValue::String("EXTRAORDINARILY WIDE BOUND HEADLINE".to_string()),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let template_page = Page {
+            id: "page-1".to_string(),
+            name: "Shared Page".to_string(),
+            width: 1200,
+            height: 800,
+            background: ColorRgba::from_u8(15, 20, 30, 255),
+            layers: vec![Layer {
+                id: "layer-title".to_string(),
+                name: "Title".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 600.0,
+                    y: 400.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Text {
+                    text: "Hi".to_string(),
+                    language: "en".to_string(),
+                    style: TextStyle {
+                        font_family: "Liberation Sans".to_string(),
+                        font_size: 40.0,
+                        font_weight: 700,
+                        color: ColorRgba::from_u8(255, 255, 255, 255),
+                        alignment: TextAlignment::Center,
+                        max_width: None,
+                    },
+                },
+            }],
+        };
+
+        project.compositions.insert(
+            "comp-a".to_string(),
+            Composition {
+                id: "comp-a".to_string(),
+                name: "Comp A".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![template_page.clone()],
+                },
+            },
+        );
+        project.compositions.insert(
+            "comp-b".to_string(),
+            Composition {
+                id: "comp-b".to_string(),
+                name: "Comp B".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![template_page.clone()],
+                },
+            },
+        );
+
+        // Only `comp-a` binds `TextContent` to the wide string.
+        project.variable_bindings.push(LayerVariableBinding {
+            composition_id: "comp-a".to_string(),
+            page_id: "page-1".to_string(),
+            layer_id: "layer-title".to_string(),
+            property: LayerProperty::TextContent,
+            variable_id: var_wide,
+        });
+
+        let cloned_page = template_page.clone();
+        // Ambiguous clone matches both comp-a and comp-b identically -> must return None.
+        assert_eq!(find_composition_id_for_page(&project, &cloned_page), None);
+
+        let layer = &cloned_page.layers[0];
+        let raw_size = layer_natural_size(&project, layer).expect("raw size");
+        let bound_size =
+            layer_natural_size_for_page(&project, Some("comp-a"), &cloned_page.id, layer)
+                .expect("bound size");
+        assert!(bound_size[0] > raw_size[0] * 4.0);
+
+        let wide_pt = [layer.transform.x + raw_size[0] * 0.5 + 80.0, layer.transform.y];
+        assert!(wide_pt[0] < layer.transform.x + bound_size[0] * 0.5);
+
+        // `pointer_down` receives `composition_id` explicitly, so `comp-a` hits the wide bound box
+        // even with a cloned page, whereas `comp-b` (unbound "Hi") misses at `wide_pt`.
+        let mut manip = CanvasManipulationState::new();
+        assert_eq!(
+            manip.pointer_down(&project, "comp-a", &cloned_page, wide_pt),
+            Some("layer-title".to_string())
+        );
+        assert_eq!(
+            manip.active_drag().expect("comp-a active drag").natural_size,
+            bound_size
+        );
+        let _ = manip.cancel_drag();
+
+        assert_eq!(
+            manip.pointer_down(&project, "comp-b", &cloned_page, wide_pt),
+            None
+        );
+
+        // Mutating comp-b's page name makes exact match uniquely identify comp-a's clone!
+        if let CompositionKind::Static { pages } = &mut project
+            .compositions
+            .get_mut("comp-b")
+            .expect("comp-b")
+            .body
+        {
+            pages[0].name = "Different Page Name".to_string();
+        }
+        assert_eq!(
+            find_composition_id_for_page(&project, &cloned_page),
+            Some("comp-a")
+        );
+    }
+
+    #[test]
+    fn diagonal_line_shape_hit_tests_along_segment_and_misses_empty_bbox_corners() {
+        use zonda_doc::{ColorRgba, ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke};
+
+        let project = Project::new("LineHit", "2026-12-20T18:00:00Z").expect("project");
+        let page = Page {
+            id: "page-1".to_string(),
+            name: "Page 1".to_string(),
+            width: 300,
+            height: 300,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![Layer {
+                id: "diag-line".to_string(),
+                name: "Diagonal".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 150.0,
+                    y: 150.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Shape(ShapeLayer {
+                    geometry: ShapeGeometry::Line {
+                        x2: 100.0,
+                        y2: 100.0,
+                    },
+                    fill: ShapeFill::None,
+                    stroke: Some(ShapeStroke {
+                        color: ColorRgba::from_u8(255, 220, 80, 255),
+                        width: 4.0,
+                    }),
+                }),
+            }],
+        };
+
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [150.0, 150.0]).as_deref(),
+            Some("diag-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [180.0, 180.0]).as_deref(),
+            Some("diag-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &page, [190.0, 110.0]),
+            None,
+            "empty corner of diagonal line bounding box must not register a hit"
+        );
+
+        // Anisotropic scale (scale_x = 10.0, scale_y = 1.0) on a horizontal line of stroke 2px:
+        // rendered stroke thickness perpendicular to the line is 2px (half-thickness 1px), so a
+        // point 12px off the line must NOT hit (old scale_max halo would have inflated it to 10px+).
+        let aniso_page = Page {
+            id: "p2".to_string(),
+            name: "Aniso".to_string(),
+            width: 400,
+            height: 400,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![Layer {
+                id: "aniso-line".to_string(),
+                name: "Stretched Line".to_string(),
+                visible: true,
+                locked: false,
+                opacity: 1.0,
+                transform: Transform2D {
+                    x: 200.0,
+                    y: 200.0,
+                    scale_x: 10.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                content: LayerKind::Shape(ShapeLayer {
+                    geometry: ShapeGeometry::Line { x2: 20.0, y2: 0.0 },
+                    fill: ShapeFill::None,
+                    stroke: Some(ShapeStroke {
+                        color: ColorRgba::from_u8(255, 220, 80, 255),
+                        width: 2.0,
+                    }),
+                }),
+            }],
+        };
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &aniso_page, [200.0, 200.0]).as_deref(),
+            Some("aniso-line")
+        );
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, &aniso_page, [200.0, 208.0]),
+            None,
+            "anisotropic scale along line axis must not inflate perpendicular hit halo"
         );
     }
 }

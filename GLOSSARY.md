@@ -36,7 +36,11 @@ The temporal structure of a timed Composition expressed in exact rational/intege
 
 ## Layer
 
-An addressable element inside a Composition (such as vector geometry, typography, shader effect, image/media element, or nested Composition) carrying transform, styling, blend, and—in timed Compositions—exact `zonda-time` timing properties.
+An addressable element inside a Composition (such as a geometric **Shape**, typography, shader effect, image/media element, or nested Composition) carrying transform, styling, blend, and—in timed Compositions—exact `zonda-time` timing properties.
+
+## Shape
+
+A flat parametric geometric **Layer** inside a Composition (such as a rectangle, rounded card, ellipse, or line) styled with solid or gradient fills, strokes, and corner radii, rendered resolution-independently without rasterizing source assets.
 
 ## Copy Doc
 
@@ -64,6 +68,10 @@ An atomic, all-or-nothing batch of one or more **Commands** validated and applie
 ## Time Travel Snapshot
 
 An immutable, point-in-time checkpoint of `zonda.json` and attached Markdown Copy Docs stored compressed in `.zonda/history.db` (SQLite) along the Transaction history, enabling instant scrubbing, diffing, and non-destructive recovery without mutating source media or requiring Git internals.
+
+## Turn Diff
+
+A before/after visual and structural comparison between the pre-turn and post-turn **Time Travel Snapshots** produced by an AI agent turn, paired with 1-click atomic undo of the entire turn.
 
 ## Smart Media
 
@@ -96,6 +104,14 @@ A Plugin-layer declarative pack defining target aspect ratio, pixel dimensions, 
 ## Skill
 
 A configurable, plain-Markdown (`.md`) agent workflow definition (built-in Starter Skills, global user overrides in `~/.config/zonda/`, or project-local overrides in `plugins/`, each individually editable or disableable) that teaches an AI agent how to inspect, author, transform, or verify Zonda Projects through Zonda's tools.
+
+## Media Tool
+
+A declarative capability declared by a **Plugin** (either a local external-process executable or a user-configured BYOK HTTPS provider) that analyzes, transforms, or generates media (such as transcription, image generation, background removal, voiceover synthesis, video generation, or masked image erase/inpaint). Every Media Tool writes new outputs non-destructively into `assets/` via **Smart Media** with provenance metadata and never mutates existing source media.
+
+## External MCP Server
+
+A user-configured third-party Model Context Protocol server (local stdio or remote Streamable HTTP) registered in Zonda's user-scoped settings and forwarded alongside Zonda's loopback MCP server in **ACP** `session/new`, letting connected AI agents invoke external tools while importing outputs back into Zonda.
 
 ## ACP
 

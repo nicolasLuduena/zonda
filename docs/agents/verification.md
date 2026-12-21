@@ -107,6 +107,42 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_mcp_create_brand_kit.rs`
 - `crates/zondad/tests/acceptance_mcp_project_lifecycle.rs`
 - `crates/zonda-ui/tests/acceptance_mcp_switch_project_ui.rs`
+- `crates/zonda-acp/tests/acceptance_external_mcp_registry.rs`
+- `crates/zondad/tests/acceptance_external_mcp_passthrough.rs`
+- `crates/zonda-ui/tests/acceptance_external_mcp_settings_ui.rs`
+- `crates/zonda-plugin/tests/acceptance_media_tool_generalized.rs`
+- `crates/zondad/tests/acceptance_secrets_and_media_jobs.rs`
+- `crates/zonda-ui/tests/acceptance_providers_and_media_jobs.rs`
+- `crates/zonda-proto/tests/acceptance_image_gen_proto.rs`
+- `crates/zonda-plugin/tests/acceptance_image_gen_plugin.rs`
+- `crates/zondad/tests/acceptance_image_gen_e2e.rs`
+- `crates/zonda-ui/tests/acceptance_image_gen_ui.rs`
+- `crates/zonda-proto/tests/acceptance_matte_segment_proto.rs`
+- `crates/zonda-plugin/tests/acceptance_matte_segment_plugin.rs`
+- `crates/zondad/tests/acceptance_matte_segment.rs`
+- `crates/zonda-ui/tests/acceptance_matte_segment_ui.rs`
+- `crates/zonda-proto/tests/acceptance_audio_synth_proto.rs`
+- `crates/zonda-plugin/tests/acceptance_audio_synth_plugin.rs`
+- `crates/zondad/tests/acceptance_audio_synth_e2e.rs`
+- `crates/zonda-ui/tests/acceptance_audio_synth_ui.rs`
+- `crates/zonda-plugin/tests/acceptance_video_gen_manifest.rs`
+- `crates/zondad/tests/acceptance_video_gen_media_tool.rs`
+- `crates/zonda-ui/tests/acceptance_video_gen_ui.rs`
+- `crates/zonda-proto/tests/acceptance_inpaint_edit_proto.rs`
+- `crates/zondad/tests/acceptance_inpaint_edit_jobs.rs`
+- `crates/zonda-ui/tests/acceptance_inpaint_mask_overlay.rs`
+- `crates/zonda-doc/tests/acceptance_shape_layer.rs`
+- `crates/zonda-engine/tests/acceptance_shape_commands_and_undo.rs`
+- `crates/zonda-render/tests/acceptance_shape_rendering_and_parity.rs`
+- `crates/zondad/tests/acceptance_mcp_shape_authoring.rs`
+- `crates/zonda-ui/tests/acceptance_shape_authoring_ui.rs`
+- `crates/zonda-proto/tests/acceptance_layout_diagnostics.rs`
+- `crates/zonda-plugin/tests/acceptance_design_cheat_sheet_skill.rs`
+- `crates/zondad/tests/acceptance_layout_diagnostics_mcp.rs`
+- `crates/zonda-ui/tests/acceptance_text_safe_margin_overlay.rs`
+- `crates/zonda-proto/tests/acceptance_turn_diff_proto.rs`
+- `crates/zondad/tests/acceptance_turn_diff_and_snapshot_render.rs`
+- `crates/zonda-ui/tests/acceptance_turn_diff_ui.rs`
 
 ## Threat model and adversarial checks
 

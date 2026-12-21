@@ -738,3 +738,232 @@ inspector-tx-text-font-size = Actualizar tamaño de fuente
 inspector-tx-clip-opacity = Actualizar opacidad de clip
 viewport-zoom-reset = Ajustar
 viewport-zoom-reset-tooltip = Restablecer el zoom y paneo del lienzo para ajustar (Mod+0)
+
+# B3 Comparación Antes/Después de turnos y deshacer turno en 1 clic
+turn-receipt-rev = Rev. { $from } → { $to }
+turn-receipt-compare = Comparar
+turn-receipt-compare-active = Comparando
+turn-receipt-compare-tooltip = Comparar antes y después en el visor
+turn-receipt-undo = Deshacer turno
+turn-receipt-undo-tooltip = Restaurar el proyecto a la instantánea capturada antes de este turno
+turn-receipt-summary-deliverables = { $count ->
+    [one] 1 entregable
+   *[other] { $count } entregables
+}
+turn-receipt-summary-layers = { $count ->
+    [one] 1 capa
+   *[other] { $count } capas
+}
+turn-receipt-summary-clips = { $count ->
+    [one] 1 clip
+   *[other] { $count } clips
+}
+turn-receipt-summary-variables = { $count ->
+    [one] 1 variable
+   *[other] { $count } variables
+}
+turn-receipt-summary-copy-docs = { $count ->
+    [one] 1 documento de texto
+   *[other] { $count } documentos de texto
+}
+turn-receipt-summary-generic = Proyecto actualizado
+turn-receipt-undo-success = Turno deshecho y restaurada la Rev. { $rev }
+turn-receipt-undo-failed = No se pudo deshacer el turno: { $reason }
+turn-receipt-err-no-snapshot = Este turno no tiene una instantánea previa para restaurar.
+viewport-compare-before = Antes
+viewport-compare-after = Después
+viewport-compare-split = Dividido
+viewport-compare-toggle-btn = Antes / Después
+viewport-compare-toggle-tooltip = Alternar entre las vistas Dividido, Antes y Después (B)
+viewport-compare-exit-btn = Salir
+viewport-compare-loading = Renderizando instantánea de comparación…
+viewport-compare-error = No se pudo renderizar la instantánea de comparación: { $reason }
+
+# Marcos de margen seguro de texto y avisos de desbordamiento (B2 / #143)
+canvas-text-safe-margin-label = Margen seguro de texto
+canvas-text-overflow-warning-label = Aviso de desbordamiento de texto
+canvas-text-overflow-badge = Desborde +{ $dx }×{ $dy } px
+inspector-text-overflow-badge = Desbordamiento de texto
+inspector-text-overflow-detail = Supera el cuadro o margen seguro por +{ $dx } × +{ $dy } px
+
+# A1 Configuración de Servidores MCP externos
+cmd-category-settings = Configuración
+cmd-settings-external-mcp-title = Servidores MCP externos
+external-mcp-drawer-title = Servidores MCP externos
+external-mcp-empty = Todavía no hay Servidores MCP externos configurados. Agrega un servidor HTTPS o stdio arriba para reenviarlo en las sesiones ACP.
+external-mcp-add-heading = Agregar Servidor MCP externo
+external-mcp-name-label = Nombre del servidor
+external-mcp-transport-http = HTTP
+external-mcp-transport-stdio = Stdio
+external-mcp-url-label = URL del servidor (https://…)
+external-mcp-command-label = Comando ejecutable
+external-mcp-args-label = Argumentos (separados por espacio)
+external-mcp-secret-key-label = Nombre de cabecera / variable de entorno
+external-mcp-secret-value-label = Valor o referencia secreta (p. ej. ${ "{" }env:CLAVE{ "}" })
+external-mcp-add-btn = Agregar servidor
+external-mcp-toggle-enabled = Habilitado
+external-mcp-toggle-disabled = Deshabilitado
+external-mcp-edit-btn = Editar
+external-mcp-remove-btn = Eliminar
+external-mcp-close-btn = Cerrar
+external-mcp-loopback-label = Permitir HTTP inseguro en loopback
+external-mcp-err-secret-key-required = Ingresa un nombre de cabecera o variable de entorno cuando indiques un valor secreto.
+external-mcp-err-secret-value-required = Ingresa un valor o una referencia secreta para esta cabecera o variable de entorno.
+external-mcp-notice-saved = Servidor MCP externo guardado: { $name }
+external-mcp-notice-toggled = Servidor MCP externo actualizado: { $name }
+external-mcp-notice-removed = Servidor MCP externo eliminado: { $name }
+external-mcp-action-failed = Error al actualizar MCP externo: { $reason }
+
+layers-kind-shape = Forma
+layers-kind-shape-label = Capa de forma
+layers-toolbar-add-shape = + Forma
+layers-tx-insert-shape = Insertar capa de forma
+inspector-shape-heading = Forma
+inspector-shape-geometry-label = Geometría
+inspector-shape-geom-rect = Rectángulo
+inspector-shape-geom-ellipse = Elipse
+inspector-shape-geom-line = Línea
+inspector-shape-fill-label = Relleno
+inspector-shape-fill-none = Ninguno
+inspector-shape-fill-solid = Sólido
+inspector-shape-fill-gradient = Degradado
+inspector-shape-gradient-angle-label = Ángulo de degradado
+inspector-shape-var-bound-label = Variable vinculada
+inspector-shape-stroke-label = Trazo
+inspector-shape-stroke-none = Sin trazo
+inspector-shape-stroke-clear = Quitar
+inspector-shape-stroke-add = Añadir
+inspector-shape-stroke-width-label = Grosor de trazo
+inspector-shape-corner-radius-label = Radio de esquina
+inspector-tx-shape-fill = Actualizar relleno de forma
+inspector-tx-shape-stroke = Actualizar trazo de forma
+inspector-tx-shape-corner-radius = Actualizar radio de esquina de forma
+cmd-shape-insert-rect-title = Insertar forma de rectángulo
+cmd-shape-insert-rounded-rect-title = Insertar forma de tarjeta redondeada
+cmd-shape-insert-ellipse-title = Insertar forma de elipse
+cmd-shape-insert-line-title = Insertar forma de línea
+
+providers-open-button = Proveedores y Claves
+providers-drawer-title = Proveedores y Claves API
+providers-drawer-close = Cerrar
+providers-keys-heading = Claves de usuario guardadas
+providers-keys-empty = Aún no hay claves API guardadas. Las claves permanecen en tu configuración personal y nunca entran al proyecto.
+providers-key-name-label = Nombre de la clave
+providers-key-value-label = Valor secreto
+providers-key-save-button = Guardar clave
+providers-key-delete-button = Eliminar
+providers-key-present-badge = Guardada
+providers-key-saved-notice = Clave { $key } guardada de forma segura.
+providers-key-deleted-notice = Clave { $key } eliminada.
+providers-key-invalid-name = El nombre de clave debe tener entre 1 y 64 letras, dígitos, guiones bajos o guiones.
+providers-key-empty-value = El valor secreto no puede estar vacío.
+providers-secrets-failed = Error en el almacén de claves: { $reason }
+
+media-jobs-heading = Trabajos de generación multimedia
+media-jobs-empty = No hay trabajos de generación multimedia en este proyecto.
+media-job-state-queued = En cola
+media-job-state-running = En progreso
+media-job-state-succeeded = Completado
+media-job-state-failed = Fallido
+media-job-state-cancelled = Cancelado
+media-job-cancel-button = Cancelar trabajo
+media-job-progress-percent = { $percent }%
+media-job-active-indicator = Trabajos Multimedia ({ $count })
+media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
+
+# AI Background Removal & Cutout (matte_segment)
+cmd-category-layer = Capa
+cmd-layer-remove-background-title = Quitar fondo
+inspector-remove-background-button = Quitar fondo
+matte-segment-setup-hint = Configura un complemento Media Tool matte_segment para habilitar la eliminación de fondo.
+matte-segment-running-hint = Quitando el fondo…
+matte-segment-select-image-hint = Selecciona una capa de imagen para quitar su fondo.
+matte-segment-replace-layer-label = Reemplazar activo de capa
+matte-segment-add-layer-above-label = Agregar recorte encima
+matte-segment-import-only-label = Solo importar recorte
+
+# Generación de imágenes IA (image_gen), botón en Medios y Paleta de comandos
+image-gen-open-button = Generar imagen
+image-gen-drawer-title = Generar imagen
+image-gen-drawer-close = Cerrar
+image-gen-tool-label = Generador de imágenes
+image-gen-prompt-label = Descripción (prompt)
+image-gen-prompt-placeholder = Describe la imagen que quieres generar…
+image-gen-negative-prompt-label = Prompt negativo (opcional)
+image-gen-aspect-ratio-label = Relación de aspecto
+image-gen-place-on-page-label = Colocar en la página activa
+image-gen-submit-button = Generar imagen
+image-gen-setup-hint-title = Ningún generador de imágenes configurado
+image-gen-setup-hint-body = Agrega un manifiesto de generador de imágenes local o con tu propia clave en tu carpeta de complementos y guarda tu clave API en Proveedores y Claves.
+image-gen-open-providers-button = Abrir Proveedores y Claves
+image-gen-started-notice = Generación de imagen iniciada. Sigue el progreso en Trabajos Multimedia.
+image-gen-err-empty-prompt = Escribe un prompt antes de generar una imagen.
+image-gen-err-prompt-too-long = El prompt supera la longitud máxima permitida.
+image-gen-err-negative-prompt-too-long = El prompt negativo supera la longitud máxima permitida.
+image-gen-err-invalid-request = Revisa el prompt, la relación de aspecto y el destino antes de generar.
+image-gen-err-no-tool = Configura un generador de imágenes antes de generar una imagen.
+image-gen-palette-subtitle-ready = Genera una imagen rasterizada con una herramienta configurada
+image-gen-palette-subtitle-setup = Configura un generador local o BYOK en Proveedores y Claves
+
+# Locución y TTS con IA (audio_synth)
+cmd-category-media = Medios
+cmd-audio-synth-generate-title = Generar locución
+copy-doc-generate-voiceover-btn = Generar locución
+copy-doc-generate-voiceover-tooltip = Sintetizar audio de locución desde este documento
+audio-synth-completed-notice = Locución generada en { $path }.
+audio-synth-failed-notice = Error al generar la locución: { $reason }
+copy-doc-err-invalid-voiceover-request = Los parámetros de locución no son válidos para este documento.
+
+# Generación de video con IA (video_gen)
+cmd-media-generate-video-title = Generar video
+video-gen-trigger-button = Generar video
+video-gen-drawer-title = Generar video
+video-gen-drawer-close = Cerrar
+video-gen-prompt-label = Descripción
+video-gen-prompt-placeholder = Describe el clip de video que quieres generar…
+video-gen-aspect-ratio-label = Relación de aspecto
+video-gen-aspect-ratio-placeholder = 16:9
+video-gen-duration-label = Duración (s)
+video-gen-duration-placeholder = 4
+video-gen-seed-label = Semilla
+video-gen-seed-placeholder = 42
+video-gen-reference-image-label = ID de imagen de referencia
+video-gen-reference-image-placeholder = medio-ref
+video-gen-end-frame-label = ID de fotograma final
+video-gen-end-frame-placeholder = fotograma-final
+video-gen-track-id-label = ID de pista destino (opcional)
+video-gen-track-id-placeholder = pista-v1
+video-gen-timeline-start-label = Posición inicial (ticks): { $ticks }
+video-gen-place-on-timeline-label = Colocar en la línea de tiempo
+video-gen-submit-button = Generar video
+video-gen-jobs-heading = Trabajos de generación de video
+video-gen-jobs-empty = Todavía no hay trabajos de generación de video en este proyecto.
+video-gen-err-empty-prompt = Escribe una descripción antes de generar un video.
+video-gen-err-prompt-too-long = La descripción supera el límite máximo de 4096 bytes.
+video-gen-err-invalid-aspect-ratio = La relación de aspecto debe usar formato W:H positivo (por ejemplo 16:9).
+video-gen-err-invalid-duration = La duración debe ser un número entero de segundos entre 1 y 60.
+video-gen-err-invalid-seed = La semilla debe ser un número entero no negativo.
+video-gen-err-negative-start-ticks = La posición inicial en la línea de tiempo no puede ser negativa.
+video-gen-err-no-timed-deliverable = Selecciona o crea un entregable de video antes de colocar un clip en la línea de tiempo.
+video-gen-err-invalid-field = Uno o más identificadores opcionales no son válidos.
+video-gen-started-notice = Trabajo de generación de video { $jobId } iniciado.
+
+# Borrado Mágico y Relleno Generativo (inpaint_edit) Modo de máscara
+inpaint-mask-overlay-title = Modo de máscara
+inpaint-mask-tool-rect = Caja
+inpaint-mask-tool-brush = Pincel
+inpaint-mask-clear = Limpiar
+inpaint-mask-erase = Borrar
+inpaint-mask-fill = Rellenar
+inpaint-mask-cancel = Cancelar
+inpaint-mask-prompt-placeholder = Instrucción opcional (vacío para Borrado Mágico)
+inpaint-mask-hint = Arrastra sobre la imagen para marcar la región. Pulsa Escape para cancelar sin editar.
+palette-cmd-inpaint-mask-overlay = Máscara de Borrado Mágico / Relleno Generativo
+inpaint-mask-err-no-selected-layer = Selecciona una capa de imagen desbloqueada antes de abrir el modo de máscara.
+inpaint-mask-err-layer-not-found = No se encontró la capa de imagen en la página activa.
+inpaint-mask-err-not-image-layer = El modo de máscara solo admite capas de imagen.
+inpaint-mask-err-layer-locked = Desbloquea esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
+inpaint-mask-err-layer-hidden = Haz visible esta capa de imagen antes de ejecutar Borrado Mágico o Relleno Generativo.
+inpaint-mask-err-empty-mask = Dibuja al menos una región de caja o pincel antes de enviar.
+inpaint-mask-err-prompt-too-long = La instrucción supera la longitud máxima permitida.
+inpaint-mask-err-invalid-request = La solicitud de máscara no cumple los límites de validación.

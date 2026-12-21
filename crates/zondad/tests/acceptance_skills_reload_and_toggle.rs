@@ -11,8 +11,8 @@ use tokio::net::TcpStream;
 use zonda_doc::init_project_in_dir;
 use zonda_plugin::{
     BUILTIN_STARTER_SKILL_IDS, DEFAULT_MAX_SKILL_BYTES, PLUGINS_DIR_NAME, PluginWarningCode,
-    SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER,
-    SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME, SkillSource, SkillStateScope,
+    SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_DESIGN_CHEAT_SHEET, SKILL_ID_HOOK_WRITER,
+    SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME, SkillSource, SkillStateScope,
     read_project_skills_ext,
 };
 use zondad::{DaemonClient, DaemonConfig, RunningDaemon, start_daemon};
@@ -108,7 +108,7 @@ async fn startup_lists_four_starter_skills_and_reload_applies_global_and_project
         .await
         .expect("list skills at startup");
     assert!(initial.warnings.is_empty());
-    assert_eq!(initial.skills.len(), 4);
+    assert_eq!(initial.skills.len(), 5);
     for id in BUILTIN_STARTER_SKILL_IDS {
         let item = initial
             .skills
@@ -124,7 +124,7 @@ async fn startup_lists_four_starter_skills_and_reload_applies_global_and_project
         .list_plugins(Some(&project_dir), Some(&config_dir))
         .await
         .expect("list plugins");
-    assert_eq!(plugins_resp.skills.len(), 4);
+    assert_eq!(plugins_resp.skills.len(), 5);
 
     // Localized query for `es` returns bundled Spanish starter skill content.
     let es_list = client
@@ -265,7 +265,11 @@ async fn toggling_skill_disabled_persists_across_reload_and_daemon_restarts_and_
         .collect();
     assert_eq!(
         active_ids_1,
-        vec![SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_REPURPOSER]
+        vec![
+            SKILL_ID_AD_VARIANT_MATRIX,
+            SKILL_ID_DESIGN_CHEAT_SHEET,
+            SKILL_ID_REPURPOSER
+        ]
     );
 
     // Manual Reload preserves persisted disable flags.
@@ -308,7 +312,11 @@ async fn toggling_skill_disabled_persists_across_reload_and_daemon_restarts_and_
         .collect();
     assert_eq!(
         active_ids_after_restart,
-        vec![SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_REPURPOSER],
+        vec![
+            SKILL_ID_AD_VARIANT_MATRIX,
+            SKILL_ID_DESIGN_CHEAT_SHEET,
+            SKILL_ID_REPURPOSER
+        ],
         "disabled skills must remain excluded across daemon restart"
     );
 
@@ -338,7 +346,7 @@ async fn toggling_skill_disabled_persists_across_reload_and_daemon_restarts_and_
         .list_skills(Some(&project_dir), Some(&config_dir), true, None)
         .await
         .expect("active skills after re-enable");
-    assert_eq!(active_restored.skills.len(), 4);
+    assert_eq!(active_restored.skills.len(), 5);
 
     daemon2.shutdown().await.expect("shutdown daemon #2");
 }
@@ -390,8 +398,8 @@ async fn adversarial_oversized_and_traversing_skills_emit_warnings_and_security_
     assert!(codes.contains(&PluginWarningCode::PathTraversal));
     assert_eq!(
         reloaded.skills.len(),
-        4,
-        "only the 4 valid builtin starter skills should be present"
+        5,
+        "only the 5 valid builtin starter skills should be present"
     );
 
     // Daemon stays healthy after hostile reload.

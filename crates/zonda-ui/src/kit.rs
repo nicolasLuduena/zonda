@@ -293,6 +293,19 @@ pub fn zonda_button_secondary(label: impl Into<String>, kit: &Kit) -> Button {
         ))
 }
 
+/// Selected toggle/segment action: raised surface fill, hover surface, amber text, no border.
+pub fn zonda_button_toggle_selected(label: impl Into<String>, kit: &Kit) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .skin(zonda_button_skin(
+            kit.c.bg_button_neutral,
+            kit.c.hover,
+            kit.c.pressed,
+            kit.c.text_accent,
+            kit.c.icon_accent,
+        ))
+}
+
 /// Quiet action: transparent until hovered, secondary text, no border or sheen.
 pub fn zonda_button_quiet(label: impl Into<String>, kit: &Kit) -> Button {
     Button::new(label)
@@ -317,6 +330,20 @@ pub fn zonda_button_danger(label: impl Into<String>, kit: &Kit) -> Button {
             kit.c.danger.fg,
             kit.c.danger.icon,
         ))
+}
+
+/// Applies a single-line truncating label with an optional ink override to a `rune-kit-core` [`Button`].
+pub(crate) fn ellipsize_button(button: Button, label: String, color: Option<Color>) -> Button {
+    button.label_with(move |font, ink| {
+        text(label)
+            .min_w(0.0)
+            .truncate()
+            .font(font)
+            .color(match color {
+                Some(color) => color,
+                None => ink,
+            })
+    })
 }
 
 /// Status banner: `_soft` fill in the status colour, square, `text_primary` text.

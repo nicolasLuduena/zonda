@@ -109,6 +109,7 @@ impl AgentHost for RenderStubHost {
                 png_bytes: 8,
                 sha256: "0".repeat(64),
                 png_base64: Some("iVBORw0KGgo=".to_string()),
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -123,6 +124,7 @@ async fn agent_host_render_frame_supports_static_page_and_timed_tick_targets() {
         deliverable_id: "deliv-static".to_string(),
         target: RenderFrameTarget::Page { page_index: 1 },
         show_safe_zones: true,
+        snapshot_id: None,
     };
     let page_res = host
         .render_frame(project_dir, page_req)
@@ -133,11 +135,13 @@ async fn agent_host_render_frame_supports_static_page_and_timed_tick_targets() {
     assert!(page_res.show_safe_zones);
     assert_eq!(page_res.mime_type, "image/png");
     assert!(page_res.relative_path.starts_with(".zonda/cache/qa/"));
+    assert!(page_res.diagnostics.is_empty());
 
     let tick_req = RenderFrameRequest {
         deliverable_id: "deliv-video".to_string(),
         target: RenderFrameTarget::Tick { ticks: 352_800_000 },
         show_safe_zones: false,
+        snapshot_id: None,
     };
     let tick_res = host
         .render_frame(project_dir, tick_req)

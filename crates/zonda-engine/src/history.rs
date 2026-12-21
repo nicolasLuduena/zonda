@@ -6,7 +6,8 @@ use zonda_doc::{
     validate_label, verify_existing_child_within_root, write_atomic,
 };
 use zonda_proto::{
-    AudioTrackClipsTransition, DEFAULT_MAX_COMMANDS_PER_TX, DiffOp, TrackClipsTransition,
+    AudioTrackClipsTransition, DEFAULT_MAX_COMMANDS_PER_TX, DiffOp, TimedShapeTransition,
+    TrackClipsTransition,
 };
 
 use crate::error::EngineError;
@@ -245,6 +246,7 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             removed_range: _,
             track_transitions: _,
             audio_track_transitions: _,
+            timed_shape_transitions: _,
         }
         | DiffOp::TranscriptCutApplied {
             composition_id: _,
@@ -255,6 +257,7 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             new_timeline_duration: _,
             track_deltas: _,
             audio_track_deltas: _,
+            timed_shape_transitions: _,
             old_transcript_asset: _,
             new_transcript_asset: _,
             removed_words: _,
@@ -357,6 +360,22 @@ pub(crate) fn can_derive_inverse_op(op: &DiffOp) -> bool {
             deliverable_id: _,
             old_deliverable: _,
             new_deliverable: _,
+        }
+        | DiffOp::TimedShapeAdded {
+            composition_id: _,
+            index: _,
+            shape_layer: _,
+        }
+        | DiffOp::TimedShapeUpdated {
+            composition_id: _,
+            shape_id: _,
+            old_shape: _,
+            new_shape: _,
+        }
+        | DiffOp::TimedShapeRemoved {
+            composition_id: _,
+            index: _,
+            shape_layer: _,
         } => true,
         DiffOp::CompositionRemoved { composition_id: _ }
         | DiffOp::DeliverableRemoved { deliverable_id: _ }
@@ -702,6 +721,7 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             removed_range,
             track_transitions,
             audio_track_transitions,
+            timed_shape_transitions,
         } => Some(DiffOp::TimelineRippleApplied {
             composition_id: composition_id.clone(),
             removed_range: *removed_range,
@@ -721,6 +741,11 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
                     new_clips: t.old_clips.clone(),
                 })
                 .collect(),
+            timed_shape_transitions: timed_shape_transitions
+                .iter()
+                .rev()
+                .map(TimedShapeTransition::invert)
+                .collect(),
         }),
         DiffOp::TranscriptCutApplied {
             composition_id,
@@ -731,6 +756,7 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             new_timeline_duration,
             track_deltas,
             audio_track_deltas,
+            timed_shape_transitions,
             old_transcript_asset,
             new_transcript_asset,
             removed_words,
@@ -744,6 +770,7 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             new_timeline_duration: *old_timeline_duration,
             track_deltas: track_deltas.clone(),
             audio_track_deltas: audio_track_deltas.clone(),
+            timed_shape_transitions: timed_shape_transitions.clone(),
             old_transcript_asset: new_transcript_asset.clone(),
             new_transcript_asset: old_transcript_asset.clone(),
             removed_words: removed_words.clone(),
@@ -929,6 +956,35 @@ pub(crate) fn derive_inverse_op(op: &DiffOp) -> Option<DiffOp> {
             deliverable_id: deliverable_id.clone(),
             old_deliverable: new_deliverable.clone(),
             new_deliverable: old_deliverable.clone(),
+        }),
+        DiffOp::TimedShapeAdded {
+            composition_id,
+            index,
+            shape_layer,
+        } => Some(DiffOp::TimedShapeRemoved {
+            composition_id: composition_id.clone(),
+            index: *index,
+            shape_layer: shape_layer.clone(),
+        }),
+        DiffOp::TimedShapeUpdated {
+            composition_id,
+            shape_id,
+            old_shape,
+            new_shape,
+        } => Some(DiffOp::TimedShapeUpdated {
+            composition_id: composition_id.clone(),
+            shape_id: shape_id.clone(),
+            old_shape: new_shape.clone(),
+            new_shape: old_shape.clone(),
+        }),
+        DiffOp::TimedShapeRemoved {
+            composition_id,
+            index,
+            shape_layer,
+        } => Some(DiffOp::TimedShapeAdded {
+            composition_id: composition_id.clone(),
+            index: *index,
+            shape_layer: shape_layer.clone(),
         }),
     }
 }
