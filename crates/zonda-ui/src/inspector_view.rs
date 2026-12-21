@@ -55,15 +55,6 @@ impl RemoveBackgroundActionState {
     }
 }
 
-/// Maps a [`MatteApplyMode`] exhaustively to its Fluent `.ftl` label key.
-pub const fn matte_apply_mode_label_key(mode: MatteApplyMode) -> &'static str {
-    match mode {
-        MatteApplyMode::ImportOnly => "matte-segment-import-only-label",
-        MatteApplyMode::ReplaceLayerAsset => "matte-segment-replace-layer-label",
-        MatteApplyMode::AddLayerAbove => "matte-segment-add-layer-above-label",
-    }
-}
-
 /// Evaluates availability of the Layer Inspector "Remove Background" trigger for `layer`.
 pub fn evaluate_remove_background_action(
     layer: &Layer,
@@ -827,7 +818,9 @@ fn view_layer_inspector(
                     },
                 );
                 img_group = img_group.child(remove_bg_btn);
-                if let Some(hint_key) = matte_state.hint_key() {
+                if matte_state.disabled_reason != Some(RemoveBackgroundDisabledReason::LayerLocked)
+                    && let Some(hint_key) = matte_state.hint_key()
+                {
                     img_group = img_group.child(
                         text(s.catalog.lookup(hint_key))
                             .key("inspector-remove-background-hint")

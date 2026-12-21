@@ -972,6 +972,9 @@ impl ShellState {
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
+                if self.active_mirror.is_some() {
+                    self.bridge.send_async(BridgeCommand::ListMediaJobs);
+                }
             }
             BridgeEvent::Disconnected { reason } => {
                 self.chat_submit_pending = false;
@@ -995,6 +998,7 @@ impl ShellState {
                 self.skills_panel.reset_for_disconnect();
                 self.export_drawer.clear_for_project_switch();
                 self.export_starts_pending = 0;
+                self.media_jobs.clear_for_project_switch();
                 self.matte_start_in_flight = false;
                 self.media_requests_in_flight = 0;
                 self.media_pending_import_path = None;
@@ -3575,9 +3579,15 @@ impl ShellState {
             self.error_banner = Some(self.catalog.lookup("matte-segment-running-hint"));
             return;
         }
-        let req = self.selected_static_layer_id().and_then(|sel_id| {
+        let target_result = self.selected_static_layer_id().and_then(|sel_id| {
             let (_, active, page) = self.active_static_page_ref()?;
             let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+            if !matches!(layer.content, zonda_doc::LayerKind::Image { .. }) {
+                return None;
+            }
+            if layer.locked {
+                return Some(Err("inspector-layer-locked-hint"));
+            }
             build_inspector_matte_segment_request(
                 &active.composition_id,
                 &page.id,
@@ -3585,9 +3595,16 @@ impl ShellState {
                 zonda_proto::MatteApplyMode::ReplaceLayerAsset,
                 None,
             )
+            .map(Ok)
         });
-        if let Some(request) = req {
-            self.trigger_start_matte_segment(request);
+        match target_result {
+            Some(Ok(request)) => self.trigger_start_matte_segment(request),
+            Some(Err(hint_key)) => {
+                self.error_banner = Some(self.catalog.lookup(hint_key));
+            }
+            None => {
+                self.error_banner = Some(self.catalog.lookup("matte-segment-select-image-hint"));
+            }
         }
     }
 
@@ -10019,11 +10036,217 @@ mod tests {
         });
         assert!(!state.has_active_matte_segment_job());
 
-        // 6. Disconnect also resets `matte_start_in_flight`.
+        // 6. Disconnect clears both `matte_start_in_flight` and stale `media_jobs`, and reconnect
+        // requests a fresh `ListMediaJobs` sync when an active project is present.
+        state.media_jobs.upsert_job(crate::daemon::MediaJobRecord {
+            job_id: "job-matte-stale".to_string(),
+            project_dir: state
+                .active_mirror
+                .as_ref()
+                .expect("mirror")
+                .project_dir()
+                .to_string_lossy()
+                .into_owned(),
+            tool_id: "user.rembg".to_string(),
+            tool_kind: "matte_segment".to_string(),
+            backend_kind: "subprocess".to_string(),
+            state: crate::daemon::MediaJobState::Running { progress: 0.25 },
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:01Z".to_string(),
+        });
         state.matte_start_in_flight = true;
+        assert!(state.has_active_matte_segment_job());
+
         state.apply_bridge_event(BridgeEvent::Disconnected {
             reason: "offline".to_string(),
         });
         assert!(!state.matte_start_in_flight);
+        assert!(state.media_jobs.jobs().is_empty());
+        assert!(
+            !state.has_active_matte_segment_job(),
+            "disconnect must clear stale Running media jobs so Remove Background is not stuck"
+        );
+
+        let _ = rec.drain_commands();
+        let reconnect_mirror = build_test_mirror(2, "Initial", "Script", false);
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 7777,
+            recent_projects: Vec::new(),
+            active_mirror: Some(reconnect_mirror),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        let reconnect_cmds = rec.drain_commands();
+        assert!(
+            reconnect_cmds
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::ListMediaJobs)),
+            "reconnecting with an active project must refresh media_jobs via ListMediaJobs"
+        );
+    }
+
+    #[test]
+    fn palette_remove_background_surfaces_localized_hints_for_locked_non_image_or_missing_selection()
+    {
+        let mut proj = Project::new("Matte Palette Test", "en").expect("project");
+        proj.media.insert(
+            "img-1".to_string(),
+            zonda_doc::SmartMedia {
+                id: "img-1".to_string(),
+                kind: zonda_doc::MediaKind::Image,
+                storage: zonda_doc::MediaStorage::CopiedAsset,
+                asset_path: "assets/photo.png".to_string(),
+                sha256: "a".repeat(64),
+                size_bytes: 128,
+                width: 64,
+                height: 64,
+                duration: None,
+            },
+        );
+        proj.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Canvas".to_string(),
+                body: zonda_doc::CompositionKind::Static {
+                    pages: vec![zonda_doc::Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 640,
+                        height: 360,
+                        background: zonda_doc::ColorRgba::from_u8(20, 20, 20, 255),
+                        layers: vec![
+                            zonda_doc::Layer {
+                                id: "layer-text".to_string(),
+                                name: "Title".to_string(),
+                                visible: true,
+                                locked: false,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                                content: zonda_doc::LayerKind::Text {
+                                    text: "Hello".to_string(),
+                                    language: "en".to_string(),
+                                    style: zonda_doc::TextStyle {
+                                        font_family: "sans-serif".to_string(),
+                                        font_size: 24.0,
+                                        font_weight: 600,
+                                        color: zonda_doc::ColorRgba::from_u8(255, 255, 255, 255),
+                                        alignment: zonda_doc::TextAlignment::Left,
+                                        max_width: None,
+                                    },
+                                },
+                            },
+                            zonda_doc::Layer {
+                                id: "layer-locked-img".to_string(),
+                                name: "Locked Photo".to_string(),
+                                visible: true,
+                                locked: true,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                                content: zonda_doc::LayerKind::Image {
+                                    media_id: "img-1".to_string(),
+                                },
+                            },
+                            zonda_doc::Layer {
+                                id: "layer-open-img".to_string(),
+                                name: "Unlocked Photo".to_string(),
+                                visible: true,
+                                locked: false,
+                                opacity: 1.0,
+                                transform: zonda_doc::Transform2D::identity(),
+                                content: zonda_doc::LayerKind::Image {
+                                    media_id: "img-1".to_string(),
+                                },
+                            },
+                        ],
+                    }],
+                },
+            },
+        );
+        proj.deliverables.insert(
+            "deliv-1".to_string(),
+            Deliverable {
+                id: "deliv-1".to_string(),
+                name: "Post".to_string(),
+                composition_id: "comp-1".to_string(),
+                format: ExportFormat::Png,
+                width: 640,
+                height: 360,
+                copy_docs: Vec::new(),
+            },
+        );
+
+        let mirror = ReadOnlyMirror::from_parts(PathBuf::from("/tmp/zonda-matte-palette"), 1, proj);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.command_registry = Some(crate::daemon::CommandRegistryResponse {
+            schema_version: 1,
+            active_project: Some("/tmp/zonda-matte-palette".to_string()),
+            commands: vec![crate::daemon::CommandDescriptor {
+                id: PALETTE_CMD_REMOVE_BACKGROUND_ID.to_string(),
+                title_key: "cmd-layer-remove-background-title".to_string(),
+                category_key: "cmd-category-layer".to_string(),
+                keywords: Vec::new(),
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: Vec::new(),
+            }],
+            projects: Vec::new(),
+        });
+        state.refresh_active_canvas();
+
+        // 1. No layer selected -> localized select-image hint banner (and no command sent).
+        state.layout.selection_mut().selected_layer_id = None;
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(
+                state
+                    .catalog
+                    .lookup("matte-segment-select-image-hint")
+                    .as_str()
+            )
+        );
+        assert_ne!(
+            state.catalog.lookup_exact_locale("en", "matte-segment-select-image-hint"),
+            state.catalog.lookup_exact_locale("es", "matte-segment-select-image-hint")
+        );
+
+        // 2. Non-image (Text) layer selected -> localized select-image hint banner.
+        state.layout.selection_mut().selected_layer_id = Some("layer-text".to_string());
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(
+                state
+                    .catalog
+                    .lookup("matte-segment-select-image-hint")
+                    .as_str()
+            )
+        );
+
+        // 3. Locked Image layer selected -> localized locked-layer hint banner.
+        state.layout.selection_mut().selected_layer_id = Some("layer-locked-img".to_string());
+        state.trigger_remove_background_for_selected_layer();
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(
+            state.error_banner.as_deref(),
+            Some(state.catalog.lookup("inspector-layer-locked-hint").as_str())
+        );
+
+        // 4. Unlocked Image layer selected -> dispatches StartMatteSegmentJob & clears banner.
+        state.layout.selection_mut().selected_layer_id = Some("layer-open-img".to_string());
+        state.trigger_remove_background_for_selected_layer();
+        assert_eq!(state.error_banner, None);
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], BridgeCommand::StartMatteSegmentJob { .. }));
     }
 }

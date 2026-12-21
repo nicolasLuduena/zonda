@@ -773,6 +773,7 @@ cmd-layer-remove-background-title = Quitar fondo
 inspector-remove-background-button = Quitar fondo
 matte-segment-setup-hint = Configura un complemento Media Tool matte_segment para habilitar la eliminación de fondo.
 matte-segment-running-hint = Quitando el fondo…
+matte-segment-select-image-hint = Selecciona una capa de imagen para quitar su fondo.
 matte-segment-replace-layer-label = Reemplazar activo de capa
 matte-segment-add-layer-above-label = Agregar recorte encima
 matte-segment-import-only-label = Solo importar recorte

@@ -1125,7 +1125,8 @@ async fn execute_http_async_job(
     let http_policy = ctx.state.http_policy;
 
     let mut exec_params = params.clone();
-    let has_inline_image = json_contains_placeholder(&cfg.submit.body_template, "{input_image_base64}");
+    let has_inline_image =
+        http_submit_requires_inline_image(cfg.submit.method, &cfg.submit.body_template);
     let body_budget = if has_inline_image {
         let input_path = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
             reason: "submit.body_template requires {input_image_base64} but no input image was provided",
@@ -1146,16 +1147,16 @@ async fn execute_http_async_job(
     };
 
     let submit_headers = resolve_headers(&cfg.submit.headers, secret_store, redactions)?;
-    let submit_body = render_body_template_with_budget(
-        &cfg.submit.body_template,
-        &exec_params,
-        secret_store,
-        redactions,
-        body_budget,
-    )?;
     let submit_body_bytes = match cfg.submit.method {
         HttpMethod::Get => None,
         HttpMethod::Post | HttpMethod::Put => {
+            let submit_body = render_body_template_with_budget(
+                &cfg.submit.body_template,
+                &exec_params,
+                secret_store,
+                redactions,
+                body_budget,
+            )?;
             let encoded = serde_json::to_vec(&submit_body)
                 .map_err(|source| DaemonError::MalformedJson { source })?;
             if encoded.len() > body_budget {
@@ -1445,6 +1446,11 @@ async fn import_and_commit_generated_artifact(
             });
 
         let mut sanitized_params = sanitize_provenance_params(params, redactions);
+        if matte_plan.is_some() {
+            // Structured `foreground_hint` is already persisted when present; drop the template-only
+            // serialized `hint_json` helper parameter from persisted provenance.
+            sanitized_params.remove("hint_json");
+        }
         if let Some(source_id) = matte_plan
             .map(|p| p.source_asset_id.as_str())
             .or(input_media_id)
@@ -1619,6 +1625,11 @@ fn build_matte_apply_commands(
                 &target.page_id,
                 &target.layer_id,
             )?;
+            if !matches!(target_layer.content, LayerKind::Image { .. }) {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "matte_segment target layer must be an Image Layer",
+                });
+            }
             let new_id = allocate_unique_cutout_layer_id(&target.layer_id, &page.layers);
             let new_layer = Layer {
                 id: new_id.clone(),
@@ -2014,16 +2025,6 @@ fn resolve_headers(
         out.push((k.clone(), resolved));
     }
     Ok(out)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn render_body_template(
-    template: &Value,
-    params: &BTreeMap<String, Value>,
-    secret_store: &UserSecretStore,
-    redactions: &mut Vec<String>,
-) -> Result<Value, DaemonError> {
-    render_body_template_with_budget(template, params, secret_store, redactions, MAX_HTTP_BODY_BYTES)
 }
 
 fn render_body_template_with_budget(
@@ -3154,27 +3155,66 @@ fn allocate_unique_cutout_layer_id(base_layer_id: &str, existing_layers: &[Layer
     )
 }
 
-fn stage_readonly_input_copy(src: &Path, dst: &Path) -> Result<(), DaemonError> {
-    let lstat = fs::symlink_metadata(src).map_err(|source| DaemonError::Io {
-        path: src.to_path_buf(),
+fn open_regular_file_readonly(path: &Path) -> Result<(File, fs::Metadata), DaemonError> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| {
+                if source.raw_os_error() == Some(libc::ELOOP) {
+                    DaemonError::NotAFile {
+                        path: path.to_path_buf(),
+                    }
+                } else {
+                    DaemonError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                }
+            })?
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let lstat = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+            return Err(DaemonError::NotAFile {
+                path: path.to_path_buf(),
+            });
+        }
+        File::open(path).map_err(|source| DaemonError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+    };
+
+    let meta = file.metadata().map_err(|source| DaemonError::Io {
+        path: path.to_path_buf(),
         source,
     })?;
-    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+    if !meta.file_type().is_file() {
         return Err(DaemonError::NotAFile {
-            path: src.to_path_buf(),
+            path: path.to_path_buf(),
         });
     }
-    if lstat.len() == 0 || lstat.len() > MAX_COPY_IMPORT_BYTES {
+    Ok((file, meta))
+}
+
+fn stage_readonly_input_copy(src: &Path, dst: &Path) -> Result<(), DaemonError> {
+    let (file, meta) = open_regular_file_readonly(src)?;
+    if meta.len() == 0 || meta.len() > MAX_COPY_IMPORT_BYTES {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "source image is empty or exceeds maximum supported byte size",
         });
     }
-    let mut reader = File::open(src)
-        .map_err(|source| DaemonError::Io {
-            path: src.to_path_buf(),
-            source,
-        })?
-        .take(MAX_COPY_IMPORT_BYTES.saturating_add(1));
+    let mut reader = file.take(MAX_COPY_IMPORT_BYTES.saturating_add(1));
     let mut writer = File::create(dst).map_err(|source| DaemonError::Io {
         path: dst.to_path_buf(),
         source,
@@ -3202,38 +3242,51 @@ fn stage_readonly_input_copy(src: &Path, dst: &Path) -> Result<(), DaemonError> 
     Ok(())
 }
 
-fn json_contains_placeholder(val: &Value, needle: &str) -> bool {
+fn str_contains_param_placeholder(s: &str, param_name: &str) -> bool {
+    if !s.starts_with("${")
+        && let Some(key) = s.strip_prefix('{').and_then(|r| r.strip_suffix('}'))
+        && !key.contains('{')
+        && !key.contains('}')
+    {
+        return key == param_name;
+    }
+
+    let mut rest = s;
+    while let Some(open) = rest.find('{') {
+        let is_dollar_ref = open > 0 && rest.as_bytes().get(open - 1) == Some(&b'$');
+        let after = rest.get(open + 1..).unwrap_or("");
+        let Some(close) = after.find('}') else {
+            return false;
+        };
+        let key = after.get(..close).unwrap_or("");
+        if !is_dollar_ref && key == param_name {
+            return true;
+        }
+        rest = after.get(close + 1..).unwrap_or("");
+    }
+    false
+}
+
+fn http_submit_requires_inline_image(method: HttpMethod, body_template: &Value) -> bool {
+    !matches!(method, HttpMethod::Get)
+        && json_contains_param_placeholder(body_template, "input_image_base64")
+}
+
+fn json_contains_param_placeholder(val: &Value, param_name: &str) -> bool {
     match val {
-        Value::String(s) => s.contains(needle),
-        Value::Array(items) => items.iter().any(|item| json_contains_placeholder(item, needle)),
-        Value::Object(map) => map.values().any(|v| json_contains_placeholder(v, needle)),
+        Value::String(s) => str_contains_param_placeholder(s, param_name),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_contains_param_placeholder(item, param_name)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| json_contains_param_placeholder(v, param_name)),
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
 fn read_and_encode_base64_readonly(path: &Path, max_raw_bytes: usize) -> Result<String, DaemonError> {
-    let lstat = fs::symlink_metadata(path).map_err(|source| DaemonError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
-        return Err(DaemonError::NotAFile {
-            path: path.to_path_buf(),
-        });
-    }
-    let file = File::open(path).map_err(|source| DaemonError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let meta = file.metadata().map_err(|source| DaemonError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Err(DaemonError::NotAFile {
-            path: path.to_path_buf(),
-        });
-    }
+    let (file, meta) = open_regular_file_readonly(path)?;
     if meta.len() > max_raw_bytes as u64 {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "source image exceeds maximum size for inline base64 HTTP submit body",
@@ -3296,6 +3349,21 @@ mod tests {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use serde_json::json;
     use tokio::net::TcpListener;
+
+    fn render_body_template(
+        template: &Value,
+        params: &BTreeMap<String, Value>,
+        secret_store: &UserSecretStore,
+        redactions: &mut Vec<String>,
+    ) -> Result<Value, DaemonError> {
+        render_body_template_with_budget(
+            template,
+            params,
+            secret_store,
+            redactions,
+            MAX_HTTP_BODY_BYTES,
+        )
+    }
 
     // Test-only ECDSA P-256 CA + end-entity loopback certificate chain (IP:127.0.0.1, DNS:localhost),
     // valid 2020-01-01..2099-01-01, used solely for hermetic in-process TLS tests.
@@ -4057,6 +4125,153 @@ mod tests {
         assert!(matches!(
             resolve_matte_segment_target(&project_dir, &project, &bad_layer_req),
             Err(DaemonError::InvalidMediaToolRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn build_matte_apply_commands_rechecks_image_layer_kind_at_commit_time() {
+        let mut project = zonda_doc::Project::new("Concurrent Mutation", "en").expect("project");
+        let text_layer = Layer {
+            id: "hero".to_string(),
+            name: "Hero".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: zonda_doc::Transform2D::identity(),
+            content: LayerKind::Text {
+                text: "Mutated concurrently to text".to_string(),
+                language: "en".to_string(),
+                style: zonda_doc::TextStyle {
+                    font_family: "sans-serif".to_string(),
+                    font_size: 24.0,
+                    font_weight: 400,
+                    color: zonda_doc::ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: zonda_doc::TextAlignment::Left,
+                    max_width: None,
+                },
+            },
+        };
+        project.compositions.insert(
+            "comp-1".to_string(),
+            zonda_doc::Composition {
+                id: "comp-1".to_string(),
+                name: "Deck".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "P1".to_string(),
+                        width: 100,
+                        height: 100,
+                        background: zonda_doc::ColorRgba::from_u8(0, 0, 0, 255),
+                        layers: vec![text_layer],
+                    }],
+                },
+            },
+        );
+
+        for mode in [MatteApplyMode::AddLayerAbove, MatteApplyMode::ReplaceLayerAsset] {
+            let plan = MatteSegmentJobPlan {
+                source_asset_id: "img-1".to_string(),
+                apply_mode: mode,
+                layer_target: Some(MatteLayerTarget {
+                    composition_id: "comp-1".to_string(),
+                    page_id: "page-1".to_string(),
+                    layer_id: "hero".to_string(),
+                }),
+                turn_context: None,
+                completion_tx: None,
+            };
+            let err = build_matte_apply_commands(&project, &plan, "cutout-1", "user.rembg")
+                .expect_err("non-image target layer must fail at commit time");
+            assert!(
+                matches!(err, DaemonError::InvalidMediaToolRequest { .. }),
+                "expected InvalidMediaToolRequest for {mode:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_contains_param_placeholder_ignores_dollar_refs_and_matches_real_placeholders() {
+        assert!(json_contains_param_placeholder(
+            &json!({"image": "{input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(json_contains_param_placeholder(
+            &json!({"items": ["data:image/png;base64,{input_image_base64}"]}),
+            "input_image_base64"
+        ));
+        assert!(json_contains_param_placeholder(
+            &json!({"combo": "${secret:KEY}:{input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(!json_contains_param_placeholder(
+            &json!({"not_param": "${input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(!json_contains_param_placeholder(
+            &json!({"secret": "${secret:input_image_base64}"}),
+            "input_image_base64"
+        ));
+        assert!(!json_contains_param_placeholder(
+            &json!({"unclosed": "{input_image_base64"}),
+            "input_image_base64"
+        ));
+
+        let with_inline = json!({"image": "{input_image_base64}"});
+        assert!(!http_submit_requires_inline_image(
+            HttpMethod::Get,
+            &with_inline
+        ));
+        assert!(http_submit_requires_inline_image(
+            HttpMethod::Post,
+            &with_inline
+        ));
+        assert!(http_submit_requires_inline_image(
+            HttpMethod::Put,
+            &with_inline
+        ));
+        assert!(!http_submit_requires_inline_image(
+            HttpMethod::Post,
+            &json!({"image": "${input_image_base64}"})
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readonly_file_helpers_reject_symlinks_and_fifos_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let regular = tmp.path().join("regular.png");
+        fs::write(&regular, b"hello").expect("write regular");
+
+        let link = tmp.path().join("link.png");
+        std::os::unix::fs::symlink(&regular, &link).expect("create symlink");
+        let dst = tmp.path().join("staged.png");
+
+        assert!(matches!(
+            stage_readonly_input_copy(&link, &dst),
+            Err(DaemonError::NotAFile { .. })
+        ));
+        assert!(matches!(
+            read_and_encode_base64_readonly(&link, 1024),
+            Err(DaemonError::NotAFile { .. })
+        ));
+
+        let fifo = tmp.path().join("pipe.png");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("cstring fifo");
+        // SAFETY: c_fifo is a valid NUL-terminated path inside our private TempDir.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo must succeed");
+
+        assert!(matches!(
+            stage_readonly_input_copy(&fifo, &dst),
+            Err(DaemonError::NotAFile { .. })
+        ));
+        assert!(matches!(
+            read_and_encode_base64_readonly(&fifo, 1024),
+            Err(DaemonError::NotAFile { .. })
         ));
     }
 }

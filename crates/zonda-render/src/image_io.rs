@@ -194,48 +194,74 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     decode_image_bytes_bounded(bytes)
 }
 
+fn open_regular_file_readonly(path: &Path) -> Result<File, RenderError> {
+    #[cfg(unix)]
+    {
+        use std::fs::OpenOptions;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|source| {
+                if source.raw_os_error() == Some(libc::ELOOP) {
+                    RenderError::ImageDecode {
+                        message: format!(
+                            "symlinks are not permitted for RGBA PNG file {}",
+                            path.display()
+                        ),
+                    }
+                } else {
+                    RenderError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    }
+                }
+            })?;
+        Ok(file)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let lstat = std::fs::symlink_metadata(path).map_err(|source| RenderError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if lstat.file_type().is_symlink() {
+            return Err(RenderError::ImageDecode {
+                message: format!(
+                    "symlinks are not permitted for RGBA PNG file {}",
+                    path.display()
+                ),
+            });
+        }
+        if !lstat.file_type().is_file() {
+            return Err(RenderError::ImageDecode {
+                message: format!("expected regular PNG file at {}", path.display()),
+            });
+        }
+        File::open(path).map_err(|source| RenderError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+}
+
 /// Validates that `path` points to a non-empty, bounded RGBA PNG regular file (rejecting symlinks,
-/// FIFOs, and non-regular files before opening; requiring PNG color type 6 with alpha channel,
-/// dimensions within `1..=MAX_CANVAS_DIMENSION`, and a clean bounded full PNG decode).
+/// FIFOs, and non-regular files atomically via `O_NOFOLLOW | O_NONBLOCK` on Unix and post-open
+/// `is_file()` verification; requiring PNG color type 6 with alpha channel, dimensions within
+/// `1..=MAX_CANVAS_DIMENSION`, and a clean bounded full PNG decode).
 ///
 /// Opens `path` strictly read-only and never mutates it on disk.
 pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32), RenderError> {
     let limit = max_bytes.min(MAX_COPY_IMPORT_BYTES);
-    let lstat = std::fs::symlink_metadata(path).map_err(|source| RenderError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if lstat.file_type().is_symlink() {
-        return Err(RenderError::ImageDecode {
-            message: format!("symlinks are not permitted for RGBA PNG file {}", path.display()),
-        });
-    }
-    if !lstat.file_type().is_file() {
-        return Err(RenderError::ImageDecode {
-            message: format!("expected regular PNG file at {}", path.display()),
-        });
-    }
-    if lstat.len() == 0 {
-        return Err(RenderError::ImageDecode {
-            message: "RGBA PNG file is empty".to_string(),
-        });
-    }
-    if lstat.len() > limit {
-        return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
-            actual: lstat.len(),
-            max: limit,
-        }));
-    }
-
-    let file = File::open(path).map_err(|source| RenderError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let file = open_regular_file_readonly(path)?;
     let meta = file.metadata().map_err(|source| RenderError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(RenderError::ImageDecode {
             message: format!("expected regular PNG file at {}", path.display()),
         });
@@ -567,9 +593,12 @@ mod tests {
         std::fs::write(&empty_path, []).expect("write empty");
         assert!(validate_rgba_png_file(&empty_path, MAX_COPY_IMPORT_BYTES).is_err());
 
-        // 4. Symlinks are rejected before File::open on Unix.
+        // 4. Symlinks and FIFOs are rejected cleanly without blocking on Unix.
         #[cfg(unix)]
         {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
             let link_path = dir.path().join("link_rgba.png");
             std::os::unix::fs::symlink(&rgba_path, &link_path).expect("create symlink");
             let sym_err = validate_rgba_png_file(&link_path, MAX_COPY_IMPORT_BYTES)
@@ -577,6 +606,18 @@ mod tests {
             assert!(
                 sym_err.to_string().contains("symlink"),
                 "expected symlink rejection error, got: {sym_err}"
+            );
+
+            let fifo_path = dir.path().join("pipe_rgba.png");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("cstring fifo");
+            // SAFETY: c_fifo is a valid NUL-terminated path in a private temp directory.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo must succeed in temp dir");
+            let fifo_err = validate_rgba_png_file(&fifo_path, MAX_COPY_IMPORT_BYTES)
+                .expect_err("FIFO must be rejected without blocking");
+            assert!(
+                fifo_err.to_string().contains("regular PNG"),
+                "expected non-regular file rejection for FIFO, got: {fifo_err}"
             );
         }
     }

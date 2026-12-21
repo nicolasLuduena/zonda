@@ -773,6 +773,7 @@ cmd-layer-remove-background-title = Remove Background
 inspector-remove-background-button = Remove Background
 matte-segment-setup-hint = Configure a matte_segment Media Tool plugin to enable background removal.
 matte-segment-running-hint = Removing background…
+matte-segment-select-image-hint = Select an Image layer to remove its background.
 matte-segment-replace-layer-label = Replace Layer Asset
 matte-segment-add-layer-above-label = Add Cutout Above
 matte-segment-import-only-label = Import Cutout Only

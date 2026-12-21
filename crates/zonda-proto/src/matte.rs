@@ -66,13 +66,13 @@ impl MatteForegroundHint {
                         reason: "height must be finite and within (0.0, 1.0]",
                     });
                 }
-                if width > 1.0 - x {
+                if width > 1.0 - x || x > 1.0 - width {
                     return Err(ProtoError::InvalidField {
                         field: "foreground_hint.width",
                         reason: "x + width must not exceed 1.0",
                     });
                 }
-                if height > 1.0 - y {
+                if height > 1.0 - y || y > 1.0 - height {
                     return Err(ProtoError::InvalidField {
                         field: "foreground_hint.height",
                         reason: "y + height must not exceed 1.0",
@@ -387,6 +387,30 @@ mod tests {
             height: 1e-17,
         };
         assert!(edge_y.validate().is_err());
+
+        let sym_x = MatteForegroundHint::Box {
+            x: 1e-17,
+            y: 0.0,
+            width: 1.0,
+            height: 0.5,
+        };
+        assert!(sym_x.validate().is_err());
+
+        let sym_y = MatteForegroundHint::Box {
+            x: 0.0,
+            y: 1e-17,
+            width: 0.5,
+            height: 1.0,
+        };
+        assert!(sym_y.validate().is_err());
+
+        let full_frame = MatteForegroundHint::Box {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        assert!(full_frame.validate().is_ok());
     }
 
     #[test]
