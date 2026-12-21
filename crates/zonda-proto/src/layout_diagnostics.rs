@@ -504,6 +504,7 @@ impl LayoutMeasurers<'_> {
     }
 
     fn measure_caption(&mut self, cap: &EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError> {
+        validate_caption_bounds(cap)?;
         match self.measure_caption.as_mut() {
             Some(caption_measurer) => caption_measurer(cap),
             None => measure_caption_via_text_callback(cap, self.measure_text),
@@ -908,6 +909,29 @@ fn evaluate_caption_layer(
     Ok(())
 }
 
+fn count_explicit_lines(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut lines: usize = 1;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                lines = lines.saturating_add(1);
+            }
+            '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
+                lines = lines.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn validate_caption_bounds(cap: &EvaluatedCaptionLayer) -> Result<(), ProtoError> {
     if cap.full_text.len() > MAX_TEXT_LAYER_BYTES || cap.full_text.contains('\0') {
         return Err(ProtoError::InvalidField {
@@ -915,7 +939,7 @@ fn validate_caption_bounds(cap: &EvaluatedCaptionLayer) -> Result<(), ProtoError
             reason: "caption text must be within MAX_TEXT_LAYER_BYTES and contain no NUL bytes",
         });
     }
-    if cap.full_text.bytes().filter(|&b| b == b'\n').count() >= MAX_TEXT_LINES {
+    if count_explicit_lines(&cap.full_text) > MAX_TEXT_LINES {
         return Err(ProtoError::InvalidField {
             field: "caption_layer.full_text",
             reason: "caption text exceeds maximum supported line count (MAX_TEXT_LINES)",
@@ -1064,14 +1088,36 @@ fn measure_caption_via_text_callback(
             }
             if !is_word {
                 let trimmed_end = segment.trim_end();
-                let trailing_ws = &segment[trimmed_end.len()..];
+                let trailing_ws = segment.get(trimmed_end.len()..).unwrap_or("");
                 if !trimmed_end.is_empty() {
                     let [sw, sh] = measure_text(trimmed_end, &cap.language, &span_style)?;
                     validate_measured_size([sw, sh])?;
-                    cur_line_w += pending_gap_w + sw;
-                    cur_line_h = cur_line_h.max(pending_gap_h).max(sh);
-                    pending_gap_w = 0.0;
-                    pending_gap_h = 0.0;
+                    if cur_line_w > 0.0
+                        && max_line_limit
+                            .is_some_and(|limit| cur_line_w + pending_gap_w + sw > limit)
+                    {
+                        max_line_w = max_line_w.max(cur_line_w);
+                        total_h += cur_line_h;
+                        let wrapped = trimmed_end.trim_start();
+                        let (next_w, next_h) =
+                            if !wrapped.is_empty() && wrapped.len() < trimmed_end.len() {
+                                let [ww, wh] =
+                                    measure_text(wrapped, &cap.language, &span_style)?;
+                                validate_measured_size([ww, wh])?;
+                                (ww, wh)
+                            } else {
+                                (sw, sh)
+                            };
+                        cur_line_w = next_w;
+                        cur_line_h = next_h;
+                        pending_gap_w = 0.0;
+                        pending_gap_h = 0.0;
+                    } else {
+                        cur_line_w += pending_gap_w + sw;
+                        cur_line_h = cur_line_h.max(pending_gap_h).max(sh);
+                        pending_gap_w = 0.0;
+                        pending_gap_h = 0.0;
+                    }
                 }
                 if !trailing_ws.is_empty() {
                     let [gw, gh] = measure_text(trailing_ws, &cap.language, &span_style)?;
@@ -2287,6 +2333,256 @@ mod tests {
         assert!(
             (h - 132.0).abs() < 1e-3,
             "expected blank-line total height 132.0, got {h}"
+        );
+    }
+
+    #[test]
+    fn count_explicit_lines_handles_crlf_and_unicode_line_breaks() {
+        assert_eq!(count_explicit_lines(""), 0);
+        assert_eq!(count_explicit_lines("hello"), 1);
+        assert_eq!(count_explicit_lines("a\nb"), 2);
+        assert_eq!(count_explicit_lines("a\r\nb"), 2);
+        assert_eq!(count_explicit_lines("a\rb"), 2);
+        assert_eq!(count_explicit_lines("a\u{2028}b"), 2);
+        assert_eq!(count_explicit_lines("a\u{2029}b"), 2);
+        assert_eq!(count_explicit_lines("a\n\r"), 3);
+        assert_eq!(count_explicit_lines("a\r\r\n"), 3);
+        assert_eq!(
+            count_explicit_lines(&format!("{}a", "a\r\n".repeat(MAX_TEXT_LINES - 1))),
+            MAX_TEXT_LINES
+        );
+        assert_eq!(
+            count_explicit_lines(&"a\r\n".repeat(MAX_TEXT_LINES)),
+            MAX_TEXT_LINES + 1
+        );
+    }
+
+    #[test]
+    fn caption_explicit_line_break_amplification_rejected_before_measurement_on_both_paths() {
+        let make_frame = |full_text: String| EvaluatedFrame {
+            time: Ticks::new(50),
+            composition_id: "comp-cap".to_string(),
+            page_id: None,
+            canvas_width: 1080,
+            canvas_height: 1920,
+            output_width: 1080,
+            output_height: 1920,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+                track_id: "track-cap".to_string(),
+                active_clip_id: Some("clip-cap".to_string()),
+                active_word_index: Some(0),
+                full_text,
+                language: "en".to_string(),
+                mode: CaptionAnimationMode::Pop,
+                font_family: "Liberation Sans".to_string(),
+                font_size: 40.0,
+                alignment: TextAlignment::Center,
+                max_width: Some(400.0),
+                base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                active_color: ColorRgba::from_u8(255, 220, 0, 255),
+                spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+                background_pill: None,
+                outline: None,
+                shadow: None,
+                words: vec![EvaluatedCaptionWord {
+                    clip_id: "w-0".to_string(),
+                    word_index: 0,
+                    text: "a".to_string(),
+                    byte_start: 0,
+                    byte_end: 1,
+                    state: CaptionWordState::Active,
+                    timeline_in: Ticks::ZERO,
+                    duration: Ticks::new(100),
+                    elapsed_ticks: Ticks::new(50),
+                    progress_bps: 5_000,
+                    progress: 0.5,
+                    scale: 1.25,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    font_weight: 800,
+                }],
+                transform: Transform2D {
+                    x: 540.0,
+                    y: 960.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            })],
+        };
+
+        let payloads = [
+            ("lf_32768", "a\n".repeat(32_768)),
+            ("cr_3000", "a\r".repeat(3_000)),
+            ("ls_3000", "a\u{2028}".repeat(3_000)),
+            ("ps_3000", "a\u{2029}".repeat(3_000)),
+            ("crlf_over_limit", "a\r\n".repeat(MAX_TEXT_LINES)),
+        ];
+
+        let config = LayoutDiagnosticsConfig::default();
+        for (label, text) in payloads {
+            let frame = make_frame(text);
+
+            let mut fallback_calls: usize = 0;
+            let fallback_err = evaluate_frame_layout_diagnostics(&frame, &config, |_, _, _| {
+                fallback_calls += 1;
+                Ok([10.0, 40.0])
+            });
+            assert!(
+                matches!(
+                    fallback_err,
+                    Err(ProtoError::InvalidField {
+                        field: "caption_layer.full_text",
+                        ..
+                    })
+                ),
+                "fallback path must reject `{label}`: {fallback_err:?}"
+            );
+            assert_eq!(
+                fallback_calls, 0,
+                "fallback path must reject `{label}` before invoking measure_text"
+            );
+
+            let mut text_calls: usize = 0;
+            let mut caption_calls: usize = 0;
+            let dedicated_err = evaluate_frame_layout_diagnostics_with_captions(
+                &frame,
+                &config,
+                |_, _, _| {
+                    text_calls += 1;
+                    Ok([10.0, 40.0])
+                },
+                |_| {
+                    caption_calls += 1;
+                    Ok([10.0, 40.0])
+                },
+            );
+            assert!(
+                matches!(
+                    dedicated_err,
+                    Err(ProtoError::InvalidField {
+                        field: "caption_layer.full_text",
+                        ..
+                    })
+                ),
+                "dedicated caption callback path must reject `{label}`: {dedicated_err:?}"
+            );
+            assert_eq!(
+                text_calls, 0,
+                "dedicated path must reject `{label}` before invoking measure_text"
+            );
+            assert_eq!(
+                caption_calls, 0,
+                "dedicated path must reject `{label}` before invoking measure_caption"
+            );
+        }
+
+        // Exact MAX_TEXT_LINES via CRLF (`\r\n` counted as a single break) must pass validation.
+        let at_limit_frame = make_frame(format!("{}a", "a\r\n".repeat(MAX_TEXT_LINES - 1)));
+        let mut caption_calls: usize = 0;
+        let ok = evaluate_frame_layout_diagnostics_with_captions(
+            &at_limit_frame,
+            &config,
+            |_, _, _| Ok([10.0, 40.0]),
+            |_| {
+                caption_calls += 1;
+                Ok([120.0, 40.0])
+            },
+        );
+        assert!(
+            ok.is_ok(),
+            "exact MAX_TEXT_LINES via CRLF must pass pre-shaping validation: {ok:?}"
+        );
+        assert_eq!(caption_calls, 1);
+    }
+
+    #[test]
+    fn caption_fallback_wraps_non_word_gap_span_without_false_overflow() {
+        let make_word = |idx: usize, text: &str, start: usize, end: usize, scale: f32, weight: u16| {
+            EvaluatedCaptionWord {
+                clip_id: format!("w-{idx}"),
+                word_index: idx,
+                text: text.to_string(),
+                byte_start: start,
+                byte_end: end,
+                state: CaptionWordState::Active,
+                timeline_in: Ticks::ZERO,
+                duration: Ticks::new(100),
+                elapsed_ticks: Ticks::new(50),
+                progress_bps: 5_000,
+                progress: 0.5,
+                scale,
+                color: ColorRgba::from_u8(255, 255, 255, 255),
+                font_weight: weight,
+            }
+        };
+
+        // `"ALPHA (BETA)"`: `"ALPHA"` is 90px, non-word gap `" ("` is 15px (90 + 15 > 100),
+        // wrapped `"("` is 8px, `"BETA"` is 60px, tail `")"` is 8px -> wraps cleanly with zero
+        // false `TextOverflow`.
+        let cap = EvaluatedCaptionLayer {
+            track_id: "track-cap".to_string(),
+            active_clip_id: Some("clip-paren".to_string()),
+            active_word_index: Some(0),
+            full_text: "ALPHA (BETA)".to_string(),
+            language: "en".to_string(),
+            mode: CaptionAnimationMode::Pop,
+            font_family: "Liberation Sans".to_string(),
+            font_size: 40.0,
+            alignment: TextAlignment::Center,
+            max_width: Some(100.0),
+            base_color: ColorRgba::from_u8(255, 255, 255, 255),
+            active_color: ColorRgba::from_u8(255, 220, 0, 255),
+            spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+            background_pill: None,
+            outline: None,
+            shadow: None,
+            words: vec![
+                make_word(0, "ALPHA", 0, 5, 1.2, 800),
+                make_word(1, "BETA", 7, 11, 1.0, 700),
+            ],
+            transform: Transform2D {
+                x: 540.0,
+                y: 960.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+        };
+        let frame = EvaluatedFrame {
+            time: Ticks::new(50),
+            composition_id: "comp-cap".to_string(),
+            page_id: None,
+            canvas_width: 1080,
+            canvas_height: 1920,
+            output_width: 1080,
+            output_height: 1920,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![EvaluatedLayer::Caption(cap)],
+        };
+
+        let report = evaluate_frame_layout_diagnostics(
+            &frame,
+            &LayoutDiagnosticsConfig::default(),
+            |text, _, _| match text {
+                "ALPHA" => Ok([90.0, 48.0]),
+                " (" => Ok([15.0, 40.0]),
+                "(" => Ok([8.0, 40.0]),
+                "BETA" => Ok([60.0, 40.0]),
+                ")" => Ok([8.0, 40.0]),
+                other => panic!("unexpected span `{other}`"),
+            },
+        )
+        .expect("non-word gap wrap evaluation must succeed");
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d, LayoutDiagnostic::TextOverflow { .. })),
+            "wrapping non-word gap span `\" (\"` must NOT cause false TextOverflow: {:?}",
+            report.diagnostics
         );
     }
 }

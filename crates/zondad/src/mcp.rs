@@ -3165,4 +3165,153 @@ mod tests {
             "daemon bearer token may import arbitrary absolute local files"
         );
     }
+
+    #[test]
+    fn compute_target_layout_diagnostics_rejects_line_amplification_and_preserves_render_error() {
+        use zonda_doc::{
+            CaptionAnimationMode, ColorRgba, EvaluatedCaptionLayer, EvaluatedLayer,
+            EvaluatedTextLayer, Project, TextAlignment, TextStyle, Transform2D,
+        };
+
+        let project = Project::new("Diag Bounds", "2026-01-01T00:00:00Z").expect("project");
+
+        let make_caption_frame = |full_text: String, max_width: Option<f32>| {
+            EvaluatedRenderTarget::TimedFrame(EvaluatedFrame {
+                time: Ticks::new(50),
+                composition_id: "comp-1".to_string(),
+                page_id: None,
+                canvas_width: 1080,
+                canvas_height: 1920,
+                output_width: 1080,
+                output_height: 1920,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+                    track_id: "track-cap".to_string(),
+                    active_clip_id: Some("clip-cap".to_string()),
+                    active_word_index: None,
+                    full_text,
+                    language: "en".to_string(),
+                    mode: CaptionAnimationMode::Pop,
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 32.0,
+                    alignment: TextAlignment::Center,
+                    max_width,
+                    base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                    active_color: ColorRgba::from_u8(255, 220, 0, 255),
+                    spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+                    background_pill: None,
+                    outline: None,
+                    shadow: None,
+                    words: Vec::new(),
+                    transform: Transform2D {
+                        x: 540.0,
+                        y: 960.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })],
+            })
+        };
+
+        let make_text_scene = |text: String| {
+            EvaluatedRenderTarget::StaticScene(EvaluatedScene {
+                time_ticks: 0,
+                composition_id: "comp-1".to_string(),
+                page_id: "page-1".to_string(),
+                canvas_width: 1080,
+                canvas_height: 1080,
+                output_width: 1080,
+                output_height: 1080,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![EvaluatedLayer::Text(EvaluatedTextLayer {
+                    layer_id: "txt-1".to_string(),
+                    text,
+                    language: "en".to_string(),
+                    style: TextStyle {
+                        font_family: "Liberation Sans".to_string(),
+                        font_size: 32.0,
+                        font_weight: 400,
+                        color: ColorRgba::from_u8(255, 255, 255, 255),
+                        alignment: TextAlignment::Left,
+                        max_width: Some(400.0),
+                    },
+                    transform: Transform2D {
+                        x: 540.0,
+                        y: 540.0,
+                        scale_x: 1.0,
+                        scale_y: 1.0,
+                        rotation_deg: 0.0,
+                    },
+                    opacity: 1.0,
+                })],
+            })
+        };
+
+        // 1. Pre-shaping explicit line-break amplification payloads on the MCP caption path must
+        //    all be rejected cleanly before Parley shaping.
+        for (label, payload) in [
+            ("lf_32768", "a\n".repeat(32_768)),
+            ("cr_3000", "a\r".repeat(3_000)),
+            ("ls_3000", "a\u{2028}".repeat(3_000)),
+            ("ps_3000", "a\u{2029}".repeat(3_000)),
+        ] {
+            let err = compute_target_layout_diagnostics(
+                &project,
+                "comp-1",
+                &make_caption_frame(payload.clone(), Some(400.0)),
+            )
+            .expect_err("MCP caption path must reject line-break amplification");
+            match err {
+                AcpError::HostRejected { reason } => {
+                    assert!(
+                        reason.contains("MAX_TEXT_LINES") || reason.contains("2048"),
+                        "caption `{label}` rejection should mention line limit, got: {reason}"
+                    );
+                }
+                other => panic!("expected AcpError::HostRejected for `{label}`, got {other:?}"),
+            }
+
+            // 2. Text layer path must also reject pre-shaping AND preserve the concrete
+            //    `RenderError` reason (`2048` lines) into `AcpError::HostRejected { reason }`.
+            let txt_err = compute_target_layout_diagnostics(
+                &project,
+                "comp-1",
+                &make_text_scene(payload),
+            )
+            .expect_err("MCP text path must reject line-break amplification");
+            match txt_err {
+                AcpError::HostRejected { reason } => {
+                    assert!(
+                        reason.contains("Parley text layout measurement failed")
+                            && reason.contains("2048"),
+                        "text `{label}` rejection must preserve concrete RenderError reason, got: {reason}"
+                    );
+                }
+                other => {
+                    panic!("expected AcpError::HostRejected for text `{label}`, got {other:?}")
+                }
+            }
+        }
+
+        // 3. Wrapped caption exceeding 2_048 lines inside Parley preserves the concrete
+        //    `RenderError::TextLayoutExceededLimits` reason through `caption_measure_err`.
+        let wrapped_caption_err = compute_target_layout_diagnostics(
+            &project,
+            "comp-1",
+            &make_caption_frame("a ".repeat(2_200), Some(1.0)),
+        )
+        .expect_err("wrapped caption > 2048 lines must fail");
+        match wrapped_caption_err {
+            AcpError::HostRejected { reason } => {
+                assert!(
+                    reason.contains("Parley caption layout measurement failed")
+                        && reason.contains("2048"),
+                    "wrapped caption rejection must preserve concrete RenderError reason, got: {reason}"
+                );
+            }
+            other => panic!("expected AcpError::HostRejected for wrapped caption, got {other:?}"),
+        }
+    }
 }
