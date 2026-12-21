@@ -24,28 +24,35 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::sync::{Semaphore, broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
+use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, SmartMedia,
-    resolve_smart_media_path, validate_identifier, validate_json_depth, validate_no_traversal,
+    AudioClip, AudioTrack, CompositionKind, DocError, INTERNALS_DIR_NAME, MAX_AUDIO_TRACKS,
+    MediaKind, MediaStorage, PROJECT_FILE_NAME, SmartMedia, resolve_smart_media_path,
+    validate_identifier, validate_json_depth, validate_no_traversal,
 };
-use zonda_media::{ImportOptions, smart_media_import};
+use zonda_media::{ImportOptions, probe_audio, smart_media_import};
 use zonda_plugin::{
     HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
     MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
     MediaToolBackendKind, MediaToolKind, MediaToolManifest, ParsedHttpEndpointUrl,
     SubprocessBackendConfig, is_forbidden_endpoint_ip, is_sensitive_key_name,
-    parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
-    validate_http_download_url, validate_http_endpoint_url,
+    is_supported_audio_synth_extension, parse_validated_download_url,
+    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_download_url,
+    validate_http_endpoint_url,
 };
-use zonda_proto::{Command as ProtoCommand, Transaction};
+use zonda_proto::{
+    AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, MAX_AUDIO_SYNTH_TEXT_BYTES,
+    Transaction,
+};
+use zonda_time::{Rational, Ticks};
 
 use crate::error::DaemonError;
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
-    MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
-    WsServerMessage,
+    AudioSynthResponse, MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse,
+    MediaJobStartRequest, WsServerMessage,
 };
 use crate::secrets::{UserSecretStore, redact_secrets_in_text};
 use crate::server::{
@@ -218,6 +225,18 @@ impl Default for MediaJobManager {
     }
 }
 
+/// Validated parameters carried by a tracked asynchronous `audio_synth` Media Job.
+pub(crate) struct AudioSynthJobSpec {
+    pub(crate) request: AudioSynthRequest,
+    pub(crate) source_copy_doc_path: Option<String>,
+    pub(crate) turn_context: Option<TurnSnapshotContext>,
+}
+
+struct AudioSynthCompletion {
+    spec: AudioSynthJobSpec,
+    tx: oneshot::Sender<Result<AudioSynthResponse, DaemonError>>,
+}
+
 impl MediaJobManager {
     pub fn new() -> Self {
         Self {
@@ -238,6 +257,59 @@ impl MediaJobManager {
         tool: MediaToolManifest,
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
+    ) -> Result<MediaJobResponse, DaemonError> {
+        self.start_job_inner(
+            state,
+            canonical_dir,
+            cfg_dir,
+            tool,
+            req.params.clone(),
+            input_media_path,
+            None,
+        )
+    }
+
+    /// Starts a tracked asynchronous `audio_synth` Media Job and returns both its initial
+    /// [`MediaJobResponse`] and a one-shot completion receiver yielding [`AudioSynthResponse`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_audio_synth_job(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        spec: AudioSynthJobSpec,
+    ) -> Result<
+        (
+            MediaJobResponse,
+            oneshot::Receiver<Result<AudioSynthResponse, DaemonError>>,
+        ),
+        DaemonError,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let resp = self.start_job_inner(
+            state,
+            canonical_dir,
+            cfg_dir,
+            tool,
+            params,
+            None,
+            Some(AudioSynthCompletion { spec, tx }),
+        )?;
+        Ok((resp, rx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_job_inner(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        input_media_path: Option<PathBuf>,
+        audio_synth: Option<AudioSynthCompletion>,
     ) -> Result<MediaJobResponse, DaemonError> {
         let http_policy = state.http_policy;
         tool.validate_with_policy(http_policy)?;
@@ -264,7 +336,6 @@ impl MediaJobManager {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let params = req.params.clone();
 
         let store_bg = Arc::clone(&self.store);
         let ws_seq_bg = Arc::clone(&self.ws_sequence);
@@ -293,7 +364,7 @@ impl MediaJobManager {
                     job_id: job_id_bg,
                     cancel_rx,
                 };
-                run_media_job_worker(ctx, tool, params, input_media_path).await;
+                run_media_job_worker(ctx, tool, params, input_media_path, audio_synth).await;
             });
 
             store.insert_job(
@@ -538,25 +609,39 @@ async fn run_media_job_worker(
     tool: MediaToolManifest,
     params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
+    audio_synth: Option<AudioSynthCompletion>,
 ) {
-    if ctx.is_cancelled() {
+    let finish_cancelled = |ctx: &MediaJobRunContext, completion: Option<AudioSynthCompletion>| {
         ctx.finish_terminal(MediaJobState::Cancelled);
+        if let Some(c) = completion {
+            let _ = c.tx.send(Err(DaemonError::Transport {
+                reason: "audio_synth job was cancelled".to_string(),
+            }));
+        }
+    };
+
+    if ctx.is_cancelled() {
+        finish_cancelled(&ctx, audio_synth);
         return;
     }
 
     let secret_store = match UserSecretStore::load_from_config_dir(&ctx.cfg_dir) {
         Ok(store) => store,
         Err(err) => {
+            let reason = err.to_string();
             ctx.finish_terminal(MediaJobState::Failed {
-                reason: err.to_string(),
+                reason: reason.clone(),
             });
+            if let Some(c) = audio_synth {
+                let _ = c.tx.send(Err(err));
+            }
             return;
         }
     };
     let mut redactions = secret_store.all_secret_values_for_redaction();
 
     if !ctx.set_running(0.0) {
-        ctx.finish_terminal(MediaJobState::Cancelled);
+        finish_cancelled(&ctx, audio_synth);
         return;
     }
 
@@ -567,6 +652,7 @@ async fn run_media_job_worker(
             execute_subprocess_job(
                 &ctx,
                 &tool.id,
+                tool.kind,
                 &cfg,
                 &params,
                 input_media_path.as_deref(),
@@ -583,15 +669,20 @@ async fn run_media_job_worker(
     let artifact_guard = match exec_result {
         Ok(ExecutionOutcome::Artifact(guard)) => guard,
         Ok(ExecutionOutcome::Cancelled) => {
-            ctx.finish_terminal(MediaJobState::Cancelled);
+            finish_cancelled(&ctx, audio_synth);
             return;
         }
         Err(err) => {
             if ctx.is_cancelled() {
-                ctx.finish_terminal(MediaJobState::Cancelled);
+                finish_cancelled(&ctx, audio_synth);
             } else {
                 let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
-                ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+                ctx.finish_terminal(MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                });
+                if let Some(c) = audio_synth {
+                    let _ = c.tx.send(Err(DaemonError::Transport { reason: sanitized }));
+                }
             }
             return;
         }
@@ -599,7 +690,40 @@ async fn run_media_job_worker(
 
     if ctx.is_cancelled() {
         drop(artifact_guard);
-        ctx.finish_terminal(MediaJobState::Cancelled);
+        finish_cancelled(&ctx, audio_synth);
+        return;
+    }
+
+    if let Some(completion) = audio_synth {
+        match import_and_commit_audio_synth_artifact(
+            &ctx,
+            &tool,
+            backend_kind,
+            &completion.spec,
+            &redactions,
+            artifact_guard.path(),
+        )
+        .await
+        {
+            Ok(resp) => {
+                drop(artifact_guard);
+                ctx.finish_terminal(MediaJobState::Succeeded {
+                    asset_id: resp.result.asset_id.clone(),
+                    relative_path: resp.result.relative_path.clone(),
+                });
+                let _ = completion.tx.send(Ok(resp));
+            }
+            Err(err) => {
+                drop(artifact_guard);
+                let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+                ctx.finish_terminal(MediaJobState::Failed {
+                    reason: sanitized.clone(),
+                });
+                let _ = completion
+                    .tx
+                    .send(Err(sanitize_audio_synth_error(err, sanitized)));
+            }
+        }
         return;
     }
 
@@ -628,9 +752,11 @@ async fn run_media_job_worker(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_subprocess_job(
     ctx: &MediaJobRunContext,
     tool_id: &str,
+    tool_kind: MediaToolKind,
     cfg: &SubprocessBackendConfig,
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
@@ -641,17 +767,57 @@ async fn execute_subprocess_job(
         return Ok(ExecutionOutcome::Cancelled);
     }
 
-    let ext = cfg.output_extension.as_deref().unwrap_or("bin");
+    let default_ext = if tool_kind == MediaToolKind::AudioSynth {
+        "wav"
+    } else {
+        "bin"
+    };
+    let ext = cfg.output_extension.as_deref().unwrap_or(default_ext);
     let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, ext)?;
     let uses_output_file = cfg
         .args_template
         .iter()
         .any(|a| a.contains("{output_path}") || a.contains("{output_prefix}"));
+    let uses_text_file = cfg
+        .args_template
+        .iter()
+        .any(|a| a.contains("{text_file_path}"));
+
+    let text_file_guard = if uses_text_file {
+        let text_value = params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {text_file_path} but no text parameter was provided",
+            })?;
+        if text_value.len() > MAX_AUDIO_SYNTH_TEXT_BYTES || text_value.contains('\0') {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "text parameter for {text_file_path} exceeds bounds or contains NUL",
+            });
+        }
+        let guard = allocate_temp_artifact_path(&ctx.canonical_dir, "txt")?;
+        let text_owned = text_value.to_string();
+        let text_path = guard.path().to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            fs::write(&text_path, text_owned.as_bytes()).map_err(|source| DaemonError::Io {
+                path: text_path,
+                source,
+            })
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("failed to write temporary text input file: {err}"),
+        })??;
+        Some(guard)
+    } else {
+        None
+    };
 
     let argv = render_general_subprocess_argv(
         &cfg.args_template,
         params,
         input_media_path,
+        text_file_guard.as_ref().map(TempArtifactGuard::path),
         artifact_guard.path(),
     )?;
 
@@ -879,6 +1045,7 @@ async fn execute_subprocess_job(
         })??;
     }
 
+    drop(text_file_guard);
     Ok(ExecutionOutcome::Artifact(artifact_guard))
 }
 
@@ -1210,6 +1377,553 @@ async fn import_and_commit_generated_artifact(
     Ok((imported.id, imported.asset_path))
 }
 
+fn clean_f32_json_value(value: f32) -> Value {
+    let formatted = format!("{value}");
+    if let Ok(num) = serde_json::from_str::<serde_json::Number>(&formatted) {
+        return Value::Number(num);
+    }
+    serde_json::Number::from_f64(f64::from(value))
+        .map_or_else(|| Value::String(formatted), Value::Number)
+}
+
+fn sanitize_audio_synth_error(err: DaemonError, sanitized: String) -> DaemonError {
+    match err {
+        DaemonError::InvalidMediaToolRequest { .. }
+        | DaemonError::Doc(_)
+        | DaemonError::Proto(_)
+        | DaemonError::Engine(_)
+        | DaemonError::Media(_)
+        | DaemonError::Plugin(_) => err,
+        _ => DaemonError::Transport { reason: sanitized },
+    }
+}
+
+fn allocate_unique_voiceover_track_id(existing: &[AudioTrack]) -> String {
+    for n in 1u64..=10_000 {
+        let candidate = format!("audio-voiceover-{n}");
+        if !existing.iter().any(|t| t.id == candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "audio-voiceover-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn allocate_unique_audio_clip_id(existing: &[AudioTrack], asset_id: &str) -> String {
+    let base = format!("clip-{asset_id}");
+    let exists = |id: &str| {
+        existing
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == id))
+    };
+    if !exists(&base) {
+        return base;
+    }
+    for n in 1u64..=10_000 {
+        let candidate = format!("{base}-{n}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "clip-vo-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Validates requested `audio_synth` timeline placement against `project` before invoking an
+/// external TTS binary or cloud provider so invalid targets fail fast without side effects.
+pub(crate) fn precheck_audio_synth_placement(
+    project: &zonda_doc::Project,
+    request: &AudioSynthRequest,
+) -> Result<(), DaemonError> {
+    let Some(deliv_id) = request.deliverable_id.as_deref() else {
+        return Ok(());
+    };
+    let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+        DaemonError::Doc(DocError::MissingReference {
+            kind: "deliverable",
+            id: deliv_id.to_string(),
+        })
+    })?;
+    let composition = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .ok_or_else(|| {
+            DaemonError::Doc(DocError::MissingReference {
+                kind: "composition",
+                id: deliverable.composition_id.clone(),
+            })
+        })?;
+    let timeline = match &composition.body {
+        CompositionKind::Timed { timeline } => timeline,
+        CompositionKind::Static { .. } => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "audio_synth timeline placement requires a timed Composition",
+            });
+        }
+    };
+    let start = request.timeline_start_ticks.unwrap_or(Ticks::ZERO);
+    if start < Ticks::ZERO || start >= timeline.duration {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "audio_synth timeline_start_ticks must lie within the Composition timeline duration",
+        });
+    }
+    let existing_tracks = project.audio_tracks(&composition.id);
+    let creates_new_track = match request.track_id.as_deref() {
+        Some(tid) => !existing_tracks.iter().any(|t| t.id == tid),
+        None => true,
+    };
+    if creates_new_track && existing_tracks.len() >= MAX_AUDIO_TRACKS {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "composition already reached MAX_AUDIO_TRACKS",
+        });
+    }
+    Ok(())
+}
+
+/// Executes the full `audio_synth` workflow via `MediaJobManager`: validates request, resolves
+/// inline text or canonical `docs/*.md` Copy Doc, pre-validates optional timeline placement,
+/// runs the configured `AudioSynth` Media Tool (subprocess or `HttpAsync`), probes exact audio
+/// duration in `zonda-time::Ticks`, imports non-destructively into `<project>/assets/` with
+/// sanitized provenance, and commits Smart Media + optional `AudioTrack`/`AudioClip` placement
+/// in a single atomic, undoable `zonda-proto` Transaction.
+pub(crate) async fn run_audio_synth_for_state(
+    state: &AppState,
+    project_dir: &str,
+    request: AudioSynthRequest,
+    config_dir: Option<&str>,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<AudioSynthResponse, DaemonError> {
+    request.validate()?;
+
+    let completion_rx = {
+        // Coordinate job registration with `delete_project_tool` under `registry_lock`.
+        let _reg_guard = state.registry_lock.lock().await;
+        let (canonical_dir, session_lock) = state.get_or_open_session(project_dir).await?;
+        let cfg_dir = match config_dir {
+            Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+            None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+        };
+        let registry = state
+            .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+            .await?;
+
+        let resolved_tool = match request.tool_id.as_deref() {
+            Some(tid) => {
+                let found = registry.media_tool(tid).cloned().ok_or_else(|| {
+                    zonda_plugin::PluginError::ToolNotFound {
+                        tool_id: tid.to_string(),
+                    }
+                })?;
+                if found.tool.kind != MediaToolKind::AudioSynth {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "specified media tool is not of kind `audio_synth`",
+                    });
+                }
+                found.tool
+            }
+            None => {
+                let mut candidates: Vec<&zonda_plugin::ResolvedMediaTool> = registry
+                    .media_tools()
+                    .into_iter()
+                    .filter(|t| t.tool.kind == MediaToolKind::AudioSynth)
+                    .collect();
+                candidates.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
+                candidates
+                    .first()
+                    .map(|t| t.tool.clone())
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "no `audio_synth` Media Tool plugin is configured",
+                    })?
+            }
+        };
+
+        let (resolved_text, source_copy_doc_path) = match (&request.text, &request.copy_doc_path) {
+            (Some(inline), None) => (inline.clone(), None),
+            (None, Some(rel_path)) => {
+                let normalized = zonda_doc::validate_copy_doc_path(rel_path)?;
+                let content = zonda_doc::read_copy_doc(&canonical_dir, &normalized)?;
+                if content.trim().is_empty() {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc is empty and cannot be synthesized to voiceover audio",
+                    });
+                }
+                if content.contains('\0') {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc content cannot contain NUL bytes",
+                    });
+                }
+                if content.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "Copy Doc exceeds MAX_AUDIO_SYNTH_TEXT_BYTES",
+                    });
+                }
+                (content, Some(normalized))
+            }
+            _ => {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "exactly one of `text` or `copy_doc_path` is required",
+                });
+            }
+        };
+
+        {
+            let mut session = session_lock.lock().await;
+            state.reload_session_and_notify(&canonical_dir, &mut session)?;
+            precheck_audio_synth_placement(session.engine.project(), &request)?;
+        }
+
+        let mut params = BTreeMap::new();
+        params.insert("text".to_string(), Value::String(resolved_text));
+        params.insert("language".to_string(), Value::String(request.language.clone()));
+        params.insert(
+            "voice_id".to_string(),
+            Value::String(request.voice_id.clone().unwrap_or_default()),
+        );
+        params.insert(
+            "speed".to_string(),
+            clean_f32_json_value(request.speed.unwrap_or(1.0)),
+        );
+
+        let spec = AudioSynthJobSpec {
+            request,
+            source_copy_doc_path,
+            turn_context,
+        };
+
+        let (_job_resp, rx) = state.media_jobs.start_audio_synth_job(
+            state.clone(),
+            canonical_dir,
+            cfg_dir,
+            resolved_tool,
+            params,
+            spec,
+        )?;
+        rx
+    };
+
+    completion_rx.await.map_err(|_| DaemonError::Transport {
+        reason: "audio_synth job terminated without returning a result".to_string(),
+    })?
+}
+
+async fn import_and_commit_audio_synth_artifact(
+    ctx: &MediaJobRunContext,
+    tool: &MediaToolManifest,
+    backend_kind: MediaToolBackendKind,
+    spec: &AudioSynthJobSpec,
+    redactions: &[String],
+    temp_artifact_path: &Path,
+) -> Result<AudioSynthResponse, DaemonError> {
+    let ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| is_supported_audio_synth_extension(e))
+        .ok_or(DaemonError::InvalidMediaToolRequest {
+            reason: "audio_synth output file extension must be one of wav, mp3, flac, m4a, ogg",
+        })?
+        .to_ascii_lowercase();
+
+    // Validate and probe audio duration in exact `zonda-time::Ticks` BEFORE touching `assets/`.
+    let probe_path = temp_artifact_path.to_path_buf();
+    let probed = tokio::task::spawn_blocking(move || probe_audio(&probe_path))
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("audio probe task failed: {err}"),
+        })?
+        .map_err(DaemonError::Media)?;
+    if probed.duration <= Ticks::ZERO {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "probed synthesized audio has zero or negative duration",
+        });
+    }
+    let duration_ticks = probed.duration;
+
+    let raw_dir = ctx.canonical_dir.to_string_lossy();
+    let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
+    let mut session = session_lock.lock().await;
+    ctx.state
+        .reload_session_and_notify(&canonical_dir, &mut session)?;
+
+    // Re-validate placement under lock before copying into `<project>/assets/`.
+    precheck_audio_synth_placement(session.engine.project(), &spec.request)?;
+
+    let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
+    let asset_file_name = format!("{asset_id}.{ext}");
+
+    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
+    let dir_for_import = canonical_dir.clone();
+    let src_for_import = temp_artifact_path.to_path_buf();
+    let id_for_import = asset_id.clone();
+    let file_name_for_import = asset_file_name.clone();
+
+    let mut imported: SmartMedia = tokio::task::spawn_blocking(move || {
+        smart_media_import(
+            &dir_for_import,
+            &src_for_import,
+            &id_for_import,
+            ImportOptions {
+                asset_file_name: Some(file_name_for_import),
+                is_ai_generated: true,
+            },
+        )
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("Smart Media import task failed: {err}"),
+    })?
+    .map_err(DaemonError::Media)?;
+
+    let newly_created_asset = match imported.storage {
+        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
+            let candidate = canonical_dir.join(&imported.asset_path);
+            let existed = existing_assets_before.contains(&candidate)
+                || fs::canonicalize(&candidate)
+                    .ok()
+                    .is_some_and(|canon| existing_assets_before.contains(&canon));
+            if existed { None } else { Some(candidate) }
+        }
+        MediaStorage::PathReference => None,
+    };
+
+    if imported.kind != MediaKind::Audio {
+        if let Some(created) = newly_created_asset.as_deref() {
+            rollback_imported_asset_file(&canonical_dir, created);
+        }
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "synthesized artifact was not classified as audio SmartMedia",
+        });
+    }
+    imported.duration = Some(duration_ticks);
+
+    struct PlacementMeta {
+        deliverable_id: String,
+        composition_id: String,
+        track_id: String,
+        clip_id: String,
+    }
+
+    let build_tx = || -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
+        let project = session.engine.project();
+        let mut provenance = read_media_provenance_ext(project)?.unwrap_or(MediaProvenanceExt {
+            schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+        });
+
+        let mut sanitized_params = BTreeMap::new();
+        sanitized_params.insert(
+            "language".to_string(),
+            Value::String(redact_secrets_in_text(&spec.request.language, redactions)),
+        );
+        sanitized_params.insert(
+            "duration_ticks".to_string(),
+            Value::Number(duration_ticks.as_i64().into()),
+        );
+        if let Some(voice_id) = &spec.request.voice_id {
+            sanitized_params.insert(
+                "voice_id".to_string(),
+                Value::String(redact_secrets_in_text(voice_id, redactions)),
+            );
+        }
+        if let Some(speed) = spec.request.speed {
+            sanitized_params.insert("speed".to_string(), clean_f32_json_value(speed));
+        }
+        if let Some(copy_doc_path) = &spec.source_copy_doc_path {
+            sanitized_params.insert(
+                "source_copy_doc_path".to_string(),
+                Value::String(copy_doc_path.clone()),
+            );
+        }
+
+        let entry = MediaProvenanceEntry {
+            asset_id: imported.id.clone(),
+            relative_path: imported.asset_path.clone(),
+            tool_id: tool.id.clone(),
+            tool_kind: MediaToolKind::AudioSynth,
+            backend_kind,
+            created_at: now_rfc3339(),
+            sanitized_params,
+            asset_sha256: imported.sha256.clone(),
+        };
+        entry.validate()?;
+        provenance.entries.insert(imported.id.clone(), entry);
+        provenance.validate()?;
+        let prov_value = serde_json::to_value(&provenance)
+            .map_err(|source| DaemonError::MalformedJson { source })?;
+
+        let mut commands = vec![
+            ProtoCommand::AddSmartMedia {
+                media: imported.clone(),
+            },
+            ProtoCommand::SetProjectExt {
+                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+                value: Some(prov_value),
+            },
+        ];
+
+        let placement_meta = if let Some(deliv_id) = spec.request.deliverable_id.as_deref() {
+            let deliverable = project.deliverables.get(deliv_id).ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "deliverable",
+                    id: deliv_id.to_string(),
+                })
+            })?;
+            let composition = project
+                .compositions
+                .get(&deliverable.composition_id)
+                .ok_or_else(|| {
+                    DaemonError::Doc(DocError::MissingReference {
+                        kind: "composition",
+                        id: deliverable.composition_id.clone(),
+                    })
+                })?;
+            let timeline = match &composition.body {
+                CompositionKind::Timed { timeline } => timeline,
+                CompositionKind::Static { .. } => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "audio_synth timeline placement requires a timed Composition",
+                    });
+                }
+            };
+
+            let start = spec.request.timeline_start_ticks.unwrap_or(Ticks::ZERO);
+            let end = start.checked_add(duration_ticks).map_err(|_| {
+                DaemonError::InvalidMediaToolRequest {
+                    reason: "audio clip end tick overflow",
+                }
+            })?;
+            if end > timeline.duration {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "synthesized audio clip exceeds Composition timeline duration",
+                });
+            }
+
+            let existing_tracks = project.audio_tracks(&composition.id);
+            let clip_id = allocate_unique_audio_clip_id(existing_tracks, &imported.id);
+            let clip_name = format!("Voiceover ({})", spec.request.language);
+            let clip = AudioClip {
+                id: clip_id.clone(),
+                name: clip_name,
+                media_id: imported.id.clone(),
+                timeline_in: start,
+                duration: duration_ticks,
+                source_in: Ticks::ZERO,
+                playback_rate: Rational::ONE,
+                gain: 1.0,
+                muted: false,
+            };
+
+            let resolved_track_id = match spec.request.track_id.as_deref() {
+                Some(tid) if existing_tracks.iter().any(|t| t.id == tid) => {
+                    commands.push(ProtoCommand::AddAudioClip {
+                        composition_id: composition.id.clone(),
+                        track_id: tid.to_string(),
+                        clip,
+                    });
+                    tid.to_string()
+                }
+                Some(new_tid) => {
+                    commands.push(ProtoCommand::AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: AudioTrack {
+                            id: new_tid.to_string(),
+                            name: "Voiceover".to_string(),
+                            gain: 1.0,
+                            muted: false,
+                            clips: vec![clip],
+                        },
+                        index: None,
+                    });
+                    new_tid.to_string()
+                }
+                None => {
+                    let auto_tid = allocate_unique_voiceover_track_id(existing_tracks);
+                    commands.push(ProtoCommand::AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: AudioTrack {
+                            id: auto_tid.clone(),
+                            name: "Voiceover".to_string(),
+                            gain: 1.0,
+                            muted: false,
+                            clips: vec![clip],
+                        },
+                        index: None,
+                    });
+                    auto_tid
+                }
+            };
+
+            Some(PlacementMeta {
+                deliverable_id: deliv_id.to_string(),
+                composition_id: composition.id.clone(),
+                track_id: resolved_track_id,
+                clip_id,
+            })
+        } else {
+            None
+        };
+
+        let tx = Transaction::new(
+            format!("Synthesize voiceover `{}` via `{}`", imported.id, tool.id),
+            commands,
+        )
+        .map_err(DaemonError::Proto)?;
+        Ok((tx, placement_meta))
+    };
+
+    let (tx, placement_meta) = match build_tx() {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    let diff = match commit_with_turn_context(
+        &ctx.state,
+        &canonical_dir,
+        &mut session,
+        tx,
+        spec.turn_context.as_ref(),
+    )
+    .await
+    {
+        Ok(diff) => diff,
+        Err(err) => {
+            if let Some(created) = newly_created_asset.as_deref() {
+                rollback_imported_asset_file(&canonical_dir, created);
+            }
+            return Err(err);
+        }
+    };
+
+    let result = AudioSynthResult {
+        job_id: ctx.job_id.as_str().to_string(),
+        tool_id: tool.id.clone(),
+        asset_id: imported.id,
+        relative_path: imported.asset_path,
+        duration_ticks,
+        deliverable_id: placement_meta.as_ref().map(|p| p.deliverable_id.clone()),
+        composition_id: placement_meta.as_ref().map(|p| p.composition_id.clone()),
+        track_id: placement_meta.as_ref().map(|p| p.track_id.clone()),
+        clip_id: placement_meta.as_ref().map(|p| p.clip_id.clone()),
+    };
+    result.validate()?;
+
+    Ok(AudioSynthResponse {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        result,
+        base_revision: diff.base_revision,
+        revision: diff.revision,
+        diff,
+    })
+}
+
 fn allocate_unique_generated_asset_id(
     tool_id: &str,
     existing: &BTreeMap<String, SmartMedia>,
@@ -1419,11 +2133,15 @@ fn render_general_subprocess_argv(
     template: &[String],
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
+    text_file_path: Option<&Path>,
     output_path: &Path,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
     if let Some(inp) = input_media_path {
         validate_no_traversal(inp)?;
+    }
+    if let Some(tf) = text_file_path {
+        validate_no_traversal(tf)?;
     }
 
     let output_prefix = output_path.with_extension("");
@@ -1452,6 +2170,20 @@ fn render_general_subprocess_argv(
             push_bounded_argv_chunk(
                 &mut arg,
                 output_prefix.as_os_str(),
+                &mut arg_budget,
+                &mut total_budget,
+            )?;
+            rendered.push(arg);
+            continue;
+        }
+        if entry == "{text_file_path}" {
+            let tf = text_file_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "tool args_template requires {text_file_path} but no text input file was prepared",
+            })?;
+            let mut arg = OsString::new();
+            push_bounded_argv_chunk(
+                &mut arg,
+                tf.as_os_str(),
                 &mut arg_budget,
                 &mut total_budget,
             )?;
@@ -1510,6 +2242,17 @@ fn render_general_subprocess_argv(
                     &mut arg_budget,
                     &mut total_budget,
                 )?,
+                "text_file_path" => {
+                    let tf = text_file_path.ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "tool args_template requires {text_file_path} but no text input file was prepared",
+                    })?;
+                    push_bounded_argv_chunk(
+                        &mut arg,
+                        tf.as_os_str(),
+                        &mut arg_budget,
+                        &mut total_budget,
+                    )?;
+                }
                 "input_path" | "media_path" => {
                     let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
                         reason: "tool args_template requires {input_path} but no media_id was provided",
@@ -3006,7 +3749,7 @@ mod tests {
         let empty_params = BTreeMap::new();
         for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
             let tpl = vec![forbidden.to_string()];
-            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path);
+            let err = render_general_subprocess_argv(&tpl, &empty_params, None, None, out_path);
             assert!(
                 matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
                 "subprocess argv render must reject `{forbidden}`, got {err:?}"
@@ -3017,7 +3760,8 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("p".to_string(), json!("X".repeat(2048)));
         let single_arg_amp = vec!["{p}".repeat(40)];
-        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, out_path);
+        let err_arg =
+            render_general_subprocess_argv(&single_arg_amp, &params, None, None, out_path);
         assert!(matches!(
             err_arg,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -3028,7 +3772,7 @@ mod tests {
         params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
         let multi_arg_amp = vec!["{chunk}".to_string(); 10];
         let err_total =
-            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, out_path);
+            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, None, out_path);
         assert!(matches!(
             err_total,
             Err(DaemonError::InvalidMediaToolRequest { .. })

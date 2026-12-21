@@ -16,6 +16,9 @@ pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
 /// Command Palette item ID for opening the Providers & API Keys drawer.
 pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
 
+/// Command Palette item ID for synthesizing voiceover audio from text or a Copy Doc.
+pub const PALETTE_CMD_GENERATE_VOICEOVER_ID: &str = "audio_synth.generate";
+
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
@@ -32,6 +35,7 @@ pub enum PaletteAction {
     ReloadPlugins,
     ToggleSafeZones,
     OpenProviders,
+    GenerateVoiceover,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -485,6 +489,28 @@ pub fn build_palette_items_with_snapshots(
             ],
             enabled: registry.is_some(),
             action: PaletteAction::OpenProviders,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VOICEOVER_ID.to_string(),
+            title: catalog.lookup("cmd-audio-synth-generate-title"),
+            category: catalog.lookup("cmd-category-media"),
+            subtitle: Some(catalog.lookup("copy-doc-generate-voiceover-tooltip")),
+            shortcut: None,
+            keywords: vec![
+                "voiceover".to_string(),
+                "tts".to_string(),
+                "audio".to_string(),
+                "synth".to_string(),
+                "speech".to_string(),
+                "narration".to_string(),
+                "generate".to_string(),
+                "locución".to_string(),
+                "locucion".to_string(),
+                "voz".to_string(),
+                "generar".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::GenerateVoiceover,
         });
     }
 

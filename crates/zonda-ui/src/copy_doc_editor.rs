@@ -8,10 +8,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 use zonda_doc::{
-    CopyDoc, MAX_COPY_DOC_BYTES, Project, validate_bcp47_language_tag, validate_copy_doc_content,
-    validate_copy_doc_path, validate_identifier,
+    CompositionKind, CopyDoc, MAX_COPY_DOC_BYTES, Project, validate_bcp47_language_tag,
+    validate_copy_doc_content, validate_copy_doc_path, validate_identifier,
 };
-use zonda_proto::{Command, Transaction};
+use zonda_proto::{AudioSynthRequest, Command, Transaction};
+use zonda_time::Ticks;
 
 use crate::brand_presets::{PluginPackSource, sanitize_key_segment, validate_pack_id};
 use crate::daemon::ReadOnlyMirror;
@@ -62,6 +63,8 @@ pub const COPY_DOC_RELOAD_EXTERNAL_BTN_KEY: &str = "copy-doc-reload-external-btn
 pub const COPY_DOC_GUIDE_SELECTOR_KEY: &str = "copy-doc-guide-selector";
 /// Element key for the 1-click starter template buttons container.
 pub const COPY_DOC_TEMPLATES_SECTION_KEY: &str = "copy-doc-templates-section";
+/// Element key for the localized Generate Voiceover (`audio_synth`) button in the Copy Doc editor.
+pub const COPY_DOC_GENERATE_VOICEOVER_BTN_KEY: &str = "copy-doc-generate-voiceover-btn";
 
 /// Canonical display ordering for Zonda's six built-in Social Copy platform guides.
 pub const CANONICAL_COPY_GUIDE_ORDER: [&str; 6] = [
@@ -167,12 +170,13 @@ impl CopyTemplateItem {
     }
 }
 
-/// Decoded Social Copy platform guides and starter templates returned by `GET /v1/plugins`
-/// or `POST /v1/plugins/reload`.
+/// Decoded Social Copy platform guides, starter templates, and discovered `audio_synth` tool IDs
+/// returned by `GET /v1/plugins` or `POST /v1/plugins/reload`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SocialCopyCatalog {
     pub copy_guides: Vec<CopyGuideItem>,
     pub copy_templates: Vec<CopyTemplateItem>,
+    audio_synth_tool_ids: Vec<String>,
 }
 
 impl SocialCopyCatalog {
@@ -233,10 +237,47 @@ impl SocialCopyCatalog {
             rank_a.cmp(&rank_b).then_with(|| a.id.cmp(&b.id))
         });
 
+        let mut audio_synth_tool_ids = Vec::new();
+        let mut seen_tts_ids = BTreeSet::new();
+        if let Some(tools_arr) = root.get("media_tools").and_then(Value::as_array) {
+            for entry in tools_arr.iter().take(MAX_RAW_SOCIAL_COPY_SCAN) {
+                if audio_synth_tool_ids.len() >= MAX_CATALOG_COPY_TEMPLATES {
+                    break;
+                }
+                let Some(tool_obj) = entry.get("tool").and_then(Value::as_object) else {
+                    continue;
+                };
+                if tool_obj.get("kind").and_then(Value::as_str) != Some("audio_synth") {
+                    continue;
+                }
+                let Some(raw_id) = tool_obj.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if validate_pack_id(raw_id).is_ok()
+                    && !raw_id.contains("..")
+                    && seen_tts_ids.insert(raw_id.to_string())
+                {
+                    audio_synth_tool_ids.push(raw_id.to_string());
+                }
+            }
+        }
+        audio_synth_tool_ids.sort();
+
         Ok(Self {
             copy_guides,
             copy_templates,
+            audio_synth_tool_ids,
         })
+    }
+
+    /// Returns `true` when at least one valid `MediaToolKind::AudioSynth` plugin is discovered.
+    pub fn has_audio_synth_tool(&self) -> bool {
+        !self.audio_synth_tool_ids.is_empty()
+    }
+
+    /// Returns sorted, validated identifiers of discovered `audio_synth` Media Tools.
+    pub fn audio_synth_tool_ids(&self) -> &[String] {
+        &self.audio_synth_tool_ids
     }
 
     /// Looks up a discovered platform guide by its `platform_id`.
@@ -250,6 +291,80 @@ impl SocialCopyCatalog {
     pub fn find_template(&self, template_id: &str) -> Option<&CopyTemplateItem> {
         self.copy_templates.iter().find(|tpl| tpl.id == template_id)
     }
+}
+
+/// Constructs and validates an [`AudioSynthRequest`] from the currently active Copy Doc in
+/// `editor`.
+///
+/// - Clean saved Copy Docs pass `copy_doc_path`; dirty unsaved drafts pass inline `text` so
+///   synthesis never reads stale disk content.
+/// - Language resolves from the Copy Doc's BCP-47 `language` field if set, falling back to
+///   `fallback_language`.
+/// - When the active Deliverable binds a timed Composition, populates `deliverable_id` and
+///   `timeline_start_ticks: Some(Ticks::ZERO)` for atomic audio Clip placement; static
+///   Deliverables omit timeline placement fields.
+pub fn build_copy_doc_audio_synth_request(
+    project: &Project,
+    editor: &CopyDocEditorState,
+    fallback_language: &str,
+    tool_id: Option<&str>,
+    voice_id: Option<&str>,
+    speed: Option<f32>,
+) -> Result<AudioSynthRequest, String> {
+    let deliv_id = editor
+        .active_deliverable_id()
+        .ok_or_else(|| "no active Deliverable selected for voiceover synthesis".to_string())?;
+    let copy_doc_id = editor
+        .active_copy_doc_id()
+        .ok_or_else(|| "no active Copy Doc selected for voiceover synthesis".to_string())?;
+    let deliverable = project
+        .deliverables
+        .get(deliv_id)
+        .ok_or_else(|| format!("active Deliverable `{deliv_id}` not found"))?;
+    let doc = deliverable
+        .copy_docs
+        .iter()
+        .find(|d| d.id == copy_doc_id)
+        .ok_or_else(|| format!("active Copy Doc `{copy_doc_id}` not found"))?;
+
+    let (text, copy_doc_path) = if editor.is_dirty() {
+        (Some(editor.draft_content().to_string()), None)
+    } else {
+        (None, Some(doc.path.clone()))
+    };
+
+    let language = doc
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_language)
+        .to_string();
+
+    let is_timed = project
+        .compositions
+        .get(&deliverable.composition_id)
+        .is_some_and(|c| matches!(c.body, CompositionKind::Timed { .. }));
+
+    let (deliverable_id, track_id, timeline_start_ticks) = if is_timed {
+        (Some(deliverable.id.clone()), None, Some(Ticks::ZERO))
+    } else {
+        (None, None, None)
+    };
+
+    let req = AudioSynthRequest {
+        text,
+        copy_doc_path,
+        language,
+        tool_id: tool_id.map(str::to_string),
+        voice_id: voice_id.map(str::to_string),
+        speed,
+        deliverable_id,
+        track_id,
+        timeline_start_ticks,
+    };
+    req.validate().map_err(|err| err.to_string())?;
+    Ok(req)
 }
 
 /// Exact live UTF-8/grapheme character-limit and copy-lint evaluation metrics for the UI.
@@ -1570,15 +1685,59 @@ pub(crate) fn view_copy_doc_editor_pane(
             .child(editor_field)
     };
 
-    panel = panel.child(
-        col()
-            .key("copy-doc-editor-group")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(toolbar)
-            .child(editor_surface),
-    );
+    let mut editor_group = col()
+        .key("copy-doc-editor-group")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(toolbar)
+        .child(editor_surface);
+
+    // Render Generate Voiceover action only when an `audio_synth` Media Tool plugin is configured,
+    // keeping no-TTS workspaces uncluttered and existing Copy Doc snapshot goldens pixel-identical.
+    if s.social_copy_catalog
+        .as_ref()
+        .is_some_and(SocialCopyCatalog::has_audio_synth_tool)
+    {
+        let vo_label = catalog.lookup("copy-doc-generate-voiceover-btn");
+        let vo_tooltip = catalog.lookup("copy-doc-generate-voiceover-tooltip");
+        let vo_visible = vo_label.clone();
+        let can_synth = has_active_doc;
+        let mut vo_btn = if can_synth {
+            zonda_button_secondary(vo_label, &s.kit)
+        } else {
+            zonda_button_quiet(vo_label, &s.kit).disabled(true)
+        };
+        if can_synth {
+            vo_btn = vo_btn.on_press(|s: &mut ShellState, tx: &mut Tx| {
+                tx.instant();
+                s.trigger_generate_voiceover();
+            });
+        }
+        let vo_btn = vo_btn
+            .help(vo_tooltip)
+            .label_with(move |font, ink| {
+                text(vo_visible)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(font)
+                    .color(if can_synth { ink } else { t.text_muted })
+            })
+            .build(&s.kit)
+            .key(COPY_DOC_GENERATE_VOICEOVER_BTN_KEY)
+            .shrink()
+            .min_w(0.0);
+        editor_group = editor_group.child(
+            row()
+                .key("copy-doc-voiceover-row")
+                .w_full()
+                .min_w(0.0)
+                .justify_end()
+                .child(vo_btn),
+        );
+    }
+
+    panel = panel.child(editor_group);
 
     // 4. Live Social Copy Helper Platform Character-Limit Guides
     panel = panel.child(view_social_copy_guides_section(s, catalog, t));

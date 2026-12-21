@@ -766,3 +766,10 @@ media-job-cancel-button = Cancelar trabajo
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Trabajos Multimedia ({ $count })
 media-jobs-action-failed = Error en el trabajo multimedia: { $reason }
+
+cmd-category-media = Medios
+cmd-audio-synth-generate-title = Generar locución
+copy-doc-generate-voiceover-btn = Generar locución
+copy-doc-generate-voiceover-tooltip = Sintetizar audio de locución desde este documento
+audio-synth-completed-notice = Locución generada en { $path }.
+audio-synth-failed-notice = Error al generar la locución: { $reason }

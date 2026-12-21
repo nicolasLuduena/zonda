@@ -67,17 +67,17 @@ pub use media_tool::{
     build_transcript_caption_transaction, find_mock_whisper_binary, parse_whisper_output_bytes,
 };
 pub use media_tool_general::{
-    DEFAULT_HTTP_MAX_DOWNLOAD_BYTES, DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
-    DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_POLL_INTERVAL_MS, HttpAsyncBackendConfig,
-    HttpEndpointPolicy, HttpMethod, HttpPollSpec, HttpResultSpec, HttpSubmitSpec,
-    MAX_HTTP_DOWNLOAD_BYTES, MAX_HTTP_POLL_ATTEMPTS, MAX_HTTP_POLL_INTERVAL_MS,
-    MAX_HTTP_RESPONSE_BYTES, MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION,
-    MIN_HTTP_POLL_INTERVAL_MS, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
-    MediaToolBackendKind, ParsedHttpEndpointUrl, SubprocessBackendConfig,
-    find_mock_media_tool_binary, is_forbidden_endpoint_ip, is_sensitive_key_name,
-    parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
-    validate_env_var_name, validate_http_download_url, validate_http_endpoint_url,
-    validate_secret_key_name,
+    AUDIO_SYNTH_OUTPUT_EXTENSIONS, AUDIO_SYNTH_PLACEHOLDERS, DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+    DEFAULT_HTTP_MAX_POLL_ATTEMPTS, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+    DEFAULT_HTTP_POLL_INTERVAL_MS, HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod,
+    HttpPollSpec, HttpResultSpec, HttpSubmitSpec, MAX_HTTP_DOWNLOAD_BYTES, MAX_HTTP_POLL_ATTEMPTS,
+    MAX_HTTP_POLL_INTERVAL_MS, MAX_HTTP_RESPONSE_BYTES, MEDIA_PROVENANCE_EXT_NAMESPACE,
+    MEDIA_PROVENANCE_SCHEMA_VERSION, MIN_HTTP_POLL_INTERVAL_MS, MediaProvenanceEntry,
+    MediaProvenanceExt, MediaToolBackend, MediaToolBackendKind, ParsedHttpEndpointUrl,
+    SubprocessBackendConfig, find_mock_media_tool_binary, is_forbidden_endpoint_ip,
+    is_sensitive_key_name, is_supported_audio_synth_extension, parse_validated_download_url,
+    parse_validated_http_endpoint_url, read_media_provenance_ext, validate_env_var_name,
+    validate_http_download_url, validate_http_endpoint_url, validate_secret_key_name,
 };
 pub use registry::{
     LoadedPlugin, PLUGIN_MANIFEST_FILE_NAME, PLUGINS_DIR_NAME, PluginRegistry, PluginSource,

@@ -29,8 +29,9 @@ use zonda_doc::{
 };
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_proto::{
-    CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
-    apply_audio_track_clips_delta, apply_track_clips_delta, apply_transcript_words_delta,
+    AudioSynthRequest, AudioSynthResult, CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH,
+    DiffOp, DocumentDiff, Transaction, apply_audio_track_clips_delta, apply_track_clips_delta,
+    apply_transcript_words_delta,
 };
 use zonda_time::Ticks;
 
@@ -1177,6 +1178,25 @@ struct MediaJobCancelEnvelope {
     job: MediaJobRecord,
 }
 
+#[derive(Debug, Serialize)]
+struct AudioSynthBody {
+    project_dir: String,
+    request: AudioSynthRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthResponse {
+    pub project_dir: String,
+    pub result: AudioSynthResult,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ErrorBody {
@@ -2159,6 +2179,30 @@ impl DaemonConnection {
             .request_json(Method::POST, "/v1/media-jobs/cancel", &body)
             .await?;
         Ok(env.job)
+    }
+
+    /// Synthesizes voiceover audio via a configured `audio_synth` Media Tool
+    /// (`POST /v1/media-tools/audio-synth`).
+    pub async fn audio_synth(
+        &self,
+        project_dir: &Path,
+        request: &AudioSynthRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<AudioSynthResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        request.validate().map_err(|err| DaemonError::Transport {
+            reason: err.to_string(),
+        })?;
+        let body = AudioSynthBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request: request.clone(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/media-tools/audio-synth", &body)
+            .await
     }
 
     /// Queries enabled Skills via `GET /v1/skills?active_only=true`, optionally localized to `locale`.
@@ -4885,6 +4929,9 @@ pub enum BridgeCommand {
     CancelMediaJob {
         job_id: String,
     },
+    AudioSynth {
+        request: AudioSynthRequest,
+    },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -4986,6 +5033,12 @@ pub enum BridgeEvent {
     },
     MediaJobUpdated {
         job: MediaJobRecord,
+    },
+    AudioSynthCompleted {
+        mirror: ReadOnlyMirror,
+        ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
+        result: AudioSynthResult,
     },
     ChatStateLoaded {
         project_dir: PathBuf,
@@ -7362,6 +7415,65 @@ async fn handle_bridge_command(
             };
             match c.cancel_media_job(&project_dir, &job_id).await {
                 Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::AudioSynth { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .audio_synth(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => {
+                    let tx = TxResult {
+                        project_dir: resp.project_dir.clone(),
+                        base_revision: resp.base_revision,
+                        revision: resp.revision,
+                        diff: resp.diff,
+                    };
+                    let synced_mirror =
+                        match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
+                            Ok(fresh) => fresh,
+                            Err(baseline_err) => {
+                                return bridge_action_error(
+                                    conn,
+                                    ws_stream,
+                                    BridgeActionErrorKind::MediaJob,
+                                    baseline_err,
+                                );
+                            }
+                        };
+                    record_local_tx_echo(
+                        recent_local_tx_echoes,
+                        (project_dir.clone(), tx.base_revision, tx.revision),
+                    );
+                    let command_registry = c
+                        .list_commands(Some(&project_dir), Some(&paths.config_dir))
+                        .await
+                        .ok();
+                    (
+                        BridgeEvent::AudioSynthCompleted {
+                            mirror: synced_mirror,
+                            ws_live: ws_stream.is_some(),
+                            command_registry,
+                            result: resp.result,
+                        },
+                        None,
+                    )
+                }
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
                 }

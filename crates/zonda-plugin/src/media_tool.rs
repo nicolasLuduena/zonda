@@ -19,6 +19,7 @@ use crate::manifest::{
 };
 use crate::media_tool_general::{
     HttpEndpointPolicy, MediaToolBackend, MediaToolBackendKind, SubprocessBackendConfig,
+    is_supported_audio_synth_extension,
 };
 
 /// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
@@ -204,6 +205,36 @@ impl MediaToolManifest {
                         reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
                     });
                 }
+            }
+        }
+
+        if *kind == MediaToolKind::AudioSynth {
+            if *output_format != MediaToolOutputFormat::BinaryArtifact {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.output_format",
+                    reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
+                });
+            }
+            match backend {
+                Some(MediaToolBackend::Subprocess(cfg)) => {
+                    if let Some(ext) = &cfg.output_extension
+                        && !is_supported_audio_synth_extension(ext)
+                    {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend.output_extension",
+                            reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                        });
+                    }
+                }
+                Some(MediaToolBackend::HttpAsync(cfg))
+                    if !is_supported_audio_synth_extension(&cfg.result.output_extension) =>
+                {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.backend.result.output_extension",
+                        reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
+                    });
+                }
+                Some(MediaToolBackend::HttpAsync(_)) | None => {}
             }
         }
 

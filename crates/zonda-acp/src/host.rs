@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{AudioSynthRequest, AudioSynthResult, DocumentDiff, Transaction};
 
 use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
@@ -102,9 +102,11 @@ pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
 pub const MCP_TOOL_MEDIA_JOB_STATUS: &str = "media_job_status";
 /// Canonical MCP tool name for cancelling a tracked asynchronous Media Job.
 pub const MCP_TOOL_MEDIA_JOB_CANCEL: &str = "media_job_cancel";
+/// Canonical MCP tool name for synthesizing voiceover audio from text or a Copy Doc.
+pub const MCP_TOOL_AUDIO_SYNTH: &str = "audio_synth";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 38] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 39] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -143,6 +145,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 38] = [
     MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_MEDIA_JOB_STATUS,
     MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_AUDIO_SYNTH,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -733,9 +736,21 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Synthesizes voiceover audio from inline text or a Copy Doc via a configured `audio_synth`
+    /// Media Tool, probes exact duration in `zonda-time` ticks, imports it non-destructively into
+    /// Smart Media with provenance, and optionally places an audio Clip on a timed Composition.
+    fn audio_synth<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: AudioSynthRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, AudioSynthResult> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 38 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 39 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1437,6 +1452,60 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["job_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_AUDIO_SYNTH.to_string(),
+            description: "Synthesize voiceover audio from inline UTF-8 text or a Markdown Copy Doc (`docs/*.md`) via a configured local or BYOK `audio_synth` Media Tool, probe its exact duration in `zonda-time` ticks, import it non-destructively into `<project>/assets/` with provenance, and optionally place an audio Clip onto a timed Composition's audio Track inside an atomic Transaction.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Bounded inline UTF-8 narration text (mutually exclusive with `copy_doc_path`)."
+                    },
+                    "copy_doc_path": {
+                        "type": "string",
+                        "description": "Canonical project-relative Copy Doc path under `docs/*.md` (mutually exclusive with `text`)."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Generic BCP-47 language tag (for example `en`, `es-419`, `ja`, `fr-CA`, or `pt-BR`)."
+                    },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional registered `audio_synth` Media Tool identifier; defaults to the first configured `audio_synth` tool."
+                    },
+                    "voice_id": {
+                        "type": "string",
+                        "description": "Optional provider-specific voice identifier."
+                    },
+                    "speed": {
+                        "type": "number",
+                        "minimum": 0.25,
+                        "maximum": 4.0,
+                        "description": "Optional finite speech speed multiplier within `[0.25, 4.0]`."
+                    },
+                    "deliverable_id": {
+                        "type": "string",
+                        "description": "Optional timed Deliverable identifier to place the generated audio Clip onto."
+                    },
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional target audio Track identifier (requires `deliverable_id`; created automatically if not present)."
+                    },
+                    "timeline_start_ticks": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional exact `zonda-time` integer start tick (705_600_000 ticks/sec; requires `deliverable_id`, defaults to `0`)."
+                    }
+                },
+                "required": ["language"],
                 "additionalProperties": false
             }),
         },

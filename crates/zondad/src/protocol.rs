@@ -20,7 +20,10 @@ use zonda_plugin::{
     ResolvedPlatformPreset, ResolvedShaderEffect, ResolvedSkill, ShaderFilterTarget,
     SkillStateScope,
 };
-use zonda_proto::{DocumentDiff, Transaction, TranscriptCutMode, TranscriptCutSpan};
+use zonda_proto::{
+    AudioSynthRequest, AudioSynthResult, DocumentDiff, Transaction, TranscriptCutMode,
+    TranscriptCutSpan,
+};
 use zonda_time::{Ticks, TimeRange};
 
 use crate::media_job::MediaJobRecord;
@@ -1162,4 +1165,25 @@ pub struct MediaJobCancelResponse {
     pub job_id: String,
     pub cancelled: bool,
     pub job: MediaJobRecord,
+}
+
+/// Request payload for `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthDaemonRequest {
+    pub project_dir: String,
+    pub request: AudioSynthRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthResponse {
+    pub project_dir: String,
+    pub result: AudioSynthResult,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }

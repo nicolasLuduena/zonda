@@ -45,6 +45,26 @@ pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
 /// Current schema version for [`MediaProvenanceExt`].
 pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 
+/// Supported audio container/codec file extensions for `MediaToolKind::AudioSynth` outputs.
+pub const AUDIO_SYNTH_OUTPUT_EXTENSIONS: [&str; 5] = ["wav", "mp3", "flac", "m4a", "ogg"];
+
+/// Canonical manifest placeholders supported by `MediaToolKind::AudioSynth` tools.
+pub const AUDIO_SYNTH_PLACEHOLDERS: [&str; 6] = [
+    "{text}",
+    "{text_file_path}",
+    "{language}",
+    "{voice_id}",
+    "{speed}",
+    "{output_path}",
+];
+
+/// Returns `true` when `ext` matches one of [`AUDIO_SYNTH_OUTPUT_EXTENSIONS`] (ASCII case-insensitive).
+pub fn is_supported_audio_synth_extension(ext: &str) -> bool {
+    AUDIO_SYNTH_OUTPUT_EXTENSIONS
+        .iter()
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+}
+
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
 const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;

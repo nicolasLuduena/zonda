@@ -37,8 +37,8 @@ use crate::chat_view::{
     view_global_permission_banner,
 };
 use crate::copy_doc_editor::{
-    CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, is_copy_doc_save_shortcut,
-    resolve_active_deliverable_id, view_copy_doc_editor_pane,
+    CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, build_copy_doc_audio_synth_request,
+    is_copy_doc_save_shortcut, resolve_active_deliverable_id, view_copy_doc_editor_pane,
 };
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
@@ -1467,6 +1467,32 @@ impl ShellState {
                     self.media_jobs.upsert_job(job);
                 }
                 return;
+            }
+            BridgeEvent::AudioSynthCompleted {
+                mirror,
+                ws_live,
+                command_registry,
+                result,
+            } => {
+                let is_stale = self
+                    .active_mirror
+                    .as_ref()
+                    .is_none_or(|m| m.project_dir() != mirror.project_dir());
+                if is_stale {
+                    return;
+                }
+                self.active_mirror = Some(mirror);
+                self.ws_live = ws_live;
+                self.command_registry = command_registry;
+                self.error_banner = None;
+                self.copy_doc_editor.set_error_message(None);
+                let mut args = FluentArgs::new();
+                args.set("path", result.relative_path);
+                let notice = self
+                    .catalog
+                    .lookup_args("audio-synth-completed-notice", &args);
+                self.copy_doc_editor.set_status_notice(Some(notice));
+                self.bridge.send_async(BridgeCommand::ListMediaJobs);
             }
             BridgeEvent::ChatStateLoaded {
                 project_dir,
@@ -4132,6 +4158,42 @@ impl ShellState {
         self.trigger_redo_action();
     }
 
+    pub(crate) fn trigger_generate_voiceover(&mut self) {
+        self.force_sync_copy_doc_draft_from_input();
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let default_tool_id = self
+            .social_copy_catalog
+            .as_ref()
+            .and_then(|c| c.audio_synth_tool_ids().first())
+            .map(String::as_str);
+        let fallback_locale = self.catalog.active_locale().to_string();
+        match build_copy_doc_audio_synth_request(
+            mirror.project(),
+            &self.copy_doc_editor,
+            &fallback_locale,
+            default_tool_id,
+            None,
+            None,
+        ) {
+            Ok(request) => {
+                self.error_banner = None;
+                self.copy_doc_editor.set_error_message(None);
+                self.copy_doc_editor.set_status_notice(None);
+                self.bridge
+                    .send_async(BridgeCommand::AudioSynth { request });
+            }
+            Err(reason) => {
+                let mut args = FluentArgs::new();
+                args.set("reason", reason);
+                let msg = self.catalog.lookup_args("audio-synth-failed-notice", &args);
+                self.copy_doc_editor.set_error_message(Some(msg.clone()));
+                self.error_banner = Some(msg);
+            }
+        }
+    }
+
     pub(crate) fn trigger_create_copy_doc(&mut self) {
         if self.copy_doc_tx_in_flight {
             return;
@@ -4322,6 +4384,9 @@ impl ShellState {
             }
             PaletteAction::OpenProviders => {
                 self.open_providers_drawer();
+            }
+            PaletteAction::GenerateVoiceover => {
+                self.trigger_generate_voiceover();
             }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();

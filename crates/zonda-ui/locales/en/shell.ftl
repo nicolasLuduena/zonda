@@ -766,3 +766,10 @@ media-job-cancel-button = Cancel Job
 media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
+
+cmd-category-media = Media
+cmd-audio-synth-generate-title = Generate Voiceover
+copy-doc-generate-voiceover-btn = Generate Voiceover
+copy-doc-generate-voiceover-tooltip = Synthesize voiceover audio from this Copy Doc
+audio-synth-completed-notice = Generated voiceover at { $path }.
+audio-synth-failed-notice = Voiceover synthesis failed: { $reason }

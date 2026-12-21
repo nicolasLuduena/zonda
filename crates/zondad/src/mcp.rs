@@ -13,20 +13,21 @@ use serde_json::{Value, json};
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
-    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
-    MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
-    MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
+    AudioSynthRequest, AudioSynthResult, ConsolidateMediaHostRequest, CreateBrandKitHostRequest,
+    CreateProjectHostRequest, CreateSnapshotHostRequest, DeleteProjectHostRequest,
+    DescribeCommandsRequest, EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture,
+    ImportMediaHostRequest, InstantiateCopyTemplateHostRequest, ListPluginsRequest,
+    MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION,
+    MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_AUDIO_SYNTH,
+    MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT, MCP_TOOL_CREATE_PROJECT,
+    MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT, MCP_TOOL_DESCRIBE_COMMANDS,
+    MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE, MCP_TOOL_EXPORT_CANCEL,
+    MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
+    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
     MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
     RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
@@ -54,6 +55,7 @@ use zonda_render::{
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
+use crate::media_job::run_audio_synth_for_state;
 use crate::protocol::MediaJobStartRequest;
 use crate::security::RequestAuth;
 use crate::server::{ApiError, AppState, read_bounded_body_json, start_media_job_for_state};
@@ -1008,6 +1010,21 @@ impl AgentHost for DaemonAgentHost {
                 .cancel_job(&canonical_dir, job_id, &self.state.ws_tx)
                 .map_err(map_daemon_error)?;
             serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn audio_synth<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: AudioSynthRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, AudioSynthResult> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let resp = run_audio_synth_for_state(&self.state, &raw, request, None, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            Ok(resp.result)
         })
     }
 
@@ -2331,6 +2348,39 @@ async fn dispatch_mcp_tool_call(
                 .await
                 .map(McpToolPayload::Structured)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_AUDIO_SYNTH => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "text",
+                    "copy_doc_path",
+                    "language",
+                    "tool_id",
+                    "voice_id",
+                    "speed",
+                    "deliverable_id",
+                    "track_id",
+                    "timeline_start_ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: AudioSynthRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|e| McpCallFailure::ToolError(format!("invalid audio_synth arguments: {e}")))?;
+            request
+                .validate()
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .audio_synth(&project_dir, request, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let structured = serde_json::to_value(&result)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            Ok(McpToolPayload::Structured(structured))
         }
         MCP_TOOL_UNDO => {
             reject_unknown_arg_keys(&args_obj, &["project_dir"])?;
