@@ -10,6 +10,7 @@ This directory holds system-wide Architecture Decision Records for Zonda (single
 | [0002](0002-daemon-lifecycle-transport-and-security.md) | Daemon Lifecycle, WebSocket State Sync, and Localhost Security | Accepted | Single-instance-per-user `zondad` auto-spawned by `zonda-ui`, `0600` runtime discovery file, loopback HTTP + WebSocket with monotonic `revision` & resync, and `Origin`/`Host`/token/path-traversal security. |
 | [0003](0003-whisper-external-process-tool-plugin.md) | Whisper as an External-Process Tool Plugin | Accepted | Runs Whisper via a declarative external-process manifest (e.g. `whisper-cli`) emitting bounded JSON word timings; CI-mockable and keeps C++/GGML builds out of `zonda-plugin`. |
 | [0004](0004-ffmpeg-packaging-and-licensing.md) | FFmpeg Packaging, CI Pinning, and H.264 Licensing Trade-Offs | Accepted | Uses `ffmpeg-next 9.1` isolated in `zonda-media`, pins/caches FFmpeg 9.x + `libclang` in CI, and gates public binary release on an explicit GPL vs. LGPL/OpenH264/HW-encoder choice. |
+| [0005](0005-byo-media-tools-secrets-and-external-mcp.md) | Generalized BYO Media Tools, User Secret Store, and External MCP Passthrough | Accepted | Extends ADR-0003 `MediaTool` to local CLIs + declarative HTTPS/async-poll BYOK manifests, adds user-scoped `0600` secrets + `${env:KEY}` refs, and forwards user External MCP Servers in ACP `session/new`. |
 
 ## Naming & format
 
