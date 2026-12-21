@@ -1,5 +1,5 @@
 //! Frozen acceptance tests for Ticket #144 (`zonda-ui`):
-//! - ADR-0001 layer firewall on `zonda_ui::turn_diff`
+//! - Layer firewall on `zonda_ui::turn_diff`
 //! - Pure `TurnCompareState` state machine, `CompareViewMode` transitions, split-wipe clamping,
 //!   and zoom/pan-aligned `compute_compare_overlay_layout`
 //! - `TurnReceiptView`, `should_show_turn_receipt`, `TurnUndoGuard`, and Fluent `.ftl` i18n (`en`,
@@ -335,7 +335,7 @@ fn adversarial_layer_firewall_turn_diff_module_isolation() {
     for forbidden in ["use rune", "rune::", "zonda_engine", "zondad", "zonda_acp"] {
         assert!(
             !src.contains(forbidden),
-            "crates/zonda-ui/src/turn_diff.rs must never reference `{forbidden}` (ADR-0001)"
+            "crates/zonda-ui/src/turn_diff.rs must never reference `{forbidden}` (layer firewall)"
         );
     }
     for name in ["Language", "Locale", "Lang"] {

@@ -6,7 +6,7 @@
 //!   `.zonda/chats/<thread>.json` (and omission on read-only turns), exposed via `POST /v1/chats/turn-diff`
 //! - Atomic 1-click turn undo via `POST /v1/chats/undo-turn` (with 409 Conflict guard when an agent
 //!   turn is active on the project)
-//! - ADR-0002 adversarial checks on all new HTTP endpoints (401 auth, 403 foreign Origin / spoofed Host,
+//! - Adversarial HTTP security checks on all new endpoints (401 auth, 403 foreign Origin / spoofed Host,
 //!   400 traversal / invalid IDs)
 
 use std::collections::BTreeMap;
