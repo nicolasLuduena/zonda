@@ -108,19 +108,23 @@ fn updater_fluent_keys_resolve_in_all_bundled_locales() {
 }
 
 #[test]
-fn windows_bundle_workflow_uses_rune_update_installer_and_removes_inno_setup() {
+fn release_bundle_workflow_builds_windows_and_linux_targets_with_icons() {
     let root = repo_root();
     assert!(
         !root.join("packaging/windows/zonda.iss").exists(),
         "legacy Inno Setup script must be removed after migrating to rune-update installer"
     );
+    assert!(
+        !root.join(".github/workflows/windows-bundle.yml").exists(),
+        "legacy windows-bundle.yml must be replaced by unified release-bundle.yml"
+    );
 
-    let workflow = fs::read_to_string(root.join(".github/workflows/windows-bundle.yml"))
-        .expect("read windows-bundle.yml");
+    let workflow = fs::read_to_string(root.join(".github/workflows/release-bundle.yml"))
+        .expect("read release-bundle.yml");
     for forbidden in ["ISCC.exe", "innosetup", "zonda.iss"] {
         assert!(
             !workflow.contains(forbidden),
-            "windows-bundle.yml must not reference legacy Inno Setup token `{forbidden}`"
+            "release-bundle.yml must not reference legacy Inno Setup token `{forbidden}`"
         );
     }
     for required in [
@@ -130,12 +134,34 @@ fn windows_bundle_workflow_uses_rune_update_installer_and_removes_inno_setup() {
         "latest.json",
         "windows-x64-zst",
         "windows-x64-setup",
+        "linux-x64-zst",
+        "linux-x64-appimage",
+        "install-linux.sh",
+        "build-appimage.sh",
+        "stage-bundle.sh",
         "ZONDA_UPDATE_PUBLIC_KEYS",
         "ZONDA_UPDATE_SIGNING_KEY",
     ] {
         assert!(
             workflow.contains(required),
-            "windows-bundle.yml must include rune-update token `{required}`"
+            "release-bundle.yml must include rune-update token `{required}`"
+        );
+    }
+
+    // Verify Linux packaging assets and all FreeDesktop hicolor icon sizes are committed.
+    assert!(root.join("packaging/icons/zonda.svg").is_file());
+    assert!(root.join("packaging/linux/com.zonda.studio.desktop").is_file());
+    assert!(root.join("packaging/linux/stage-bundle.sh").is_file());
+    assert!(root.join("packaging/linux/build-appimage.sh").is_file());
+    assert!(root.join("packaging/linux/install.sh").is_file());
+    for size in [16, 22, 24, 32, 48, 64, 128, 256, 512] {
+        let icon = root.join(format!(
+            "packaging/icons/hicolor/{size}x{size}/apps/zonda-ui.png"
+        ));
+        assert!(
+            icon.is_file(),
+            "missing Linux hicolor app icon: {}",
+            icon.display()
         );
     }
 }
@@ -145,7 +171,7 @@ fn windows_bundle_workflow_uses_rune_update_installer_and_removes_inno_setup() {
 fn zonda_pack_and_zonda_setup_roundtrip_pack_sign_delta_and_unpack() {
     use rune_update::delta::apply_patch;
     use rune_update::engine::UpdateEngine;
-    use rune_update::feed::{FeedOutcome, StaticJsonFeed};
+    use rune_update::feed::{Feed, FeedOutcome, StaticJsonFeed};
     use rune_update::model::{BuildChannel, InstallKind, TargetArch, TargetOs, TargetPlatform};
     use rune_update::store::MemoryUpdateStore;
     use rune_update::transport::{HttpRequest, HttpResponse, Transport, TransportError};
@@ -267,11 +293,22 @@ fn zonda_pack_and_zonda_setup_roundtrip_pack_sign_delta_and_unpack() {
         b"zonda-binary-v0.2.0-updated"
     );
 
-    // 4. Build Ed25519-signed latest.json manifest and verify it through rune-update's StaticJsonFeed
+    // 4. Build Ed25519-signed multi-platform latest.json manifest (Windows + Linux targets)
+    //    and verify all targets through rune-update's StaticJsonFeed.
+    let fake_appimage = tmp.path().join("Zonda-0.2.0-x86_64.AppImage");
+    fs::write(&fake_appimage, b"\x7fELFappimage-test-payload").expect("write fake appimage");
     let manifest_path = tmp.path().join("latest.json");
     let target_arg = format!(
         "windows-x64-zst={}@zonda-0.2.0-windows-x64.tar.zst",
         v2_zst.display()
+    );
+    let linux_zst_arg = format!(
+        "linux-x64-zst={}@zonda-0.2.0-linux-x64.tar.zst",
+        v2_zst.display()
+    );
+    let linux_appimage_arg = format!(
+        "linux-x64-appimage={}@Zonda-0.2.0-x86_64.AppImage",
+        fake_appimage.display()
     );
     let patch_arg = format!(
         "windows-x64-zst:{v1_sha}={}@v1-to-v2.rnpatch",
@@ -288,6 +325,10 @@ fn zonda_pack_and_zonda_setup_roundtrip_pack_sign_delta_and_unpack() {
             "42",
             "--target",
             &target_arg,
+            "--target",
+            &linux_zst_arg,
+            "--target",
+            &linux_appimage_arg,
             "--patch",
             &patch_arg,
             "--key-file",
@@ -307,12 +348,17 @@ fn zonda_pack_and_zonda_setup_roundtrip_pack_sign_delta_and_unpack() {
     let manifest_url = "https://releases.zonda.test/latest.json";
     let mut responses = HashMap::new();
     responses.insert(manifest_url.to_owned(), manifest_bytes);
-    let transport = Arc::new(StaticTransport { responses });
-    let feed = Arc::new(StaticJsonFeed::new(manifest_url));
-    let trust = build_trust_policy(pub_keys, false).expect("trust policy");
+    let transport: Arc<dyn Transport> = Arc::new(StaticTransport { responses });
+    let feed: Arc<dyn Feed> = Arc::new(StaticJsonFeed::new(manifest_url));
+    let trust = build_trust_policy(pub_keys.clone(), false).expect("trust policy");
     let updater_cfg = build_updater_config("0.1.0", BuildChannel::Stable, trust, None);
     let store = Arc::new(MemoryUpdateStore::default());
-    let engine = UpdateEngine::new(updater_cfg, feed, transport, store);
+    let engine = UpdateEngine::new(
+        updater_cfg,
+        Arc::clone(&feed),
+        Arc::clone(&transport),
+        store,
+    );
     let platform = TargetPlatform {
         os: TargetOs::Windows,
         arch: TargetArch::X86_64,
@@ -331,6 +377,66 @@ fn zonda_pack_and_zonda_setup_roundtrip_pack_sign_delta_and_unpack() {
             );
         }
         other => panic!("expected verified FeedOutcome::Available, got {other:?}"),
+    }
+
+    let linux_unpacked_engine = UpdateEngine::new(
+        build_updater_config(
+            "0.1.0",
+            BuildChannel::Stable,
+            build_trust_policy(pub_keys.clone(), false).expect("trust policy"),
+            None,
+        ),
+        Arc::clone(&feed),
+        Arc::clone(&transport),
+        Arc::new(MemoryUpdateStore::default()),
+    );
+    let linux_unpacked = TargetPlatform {
+        os: TargetOs::Linux,
+        arch: TargetArch::X86_64,
+        install: InstallKind::Linux(rune_update::model::LinuxPkgKind::Unpacked),
+    };
+    match linux_unpacked_engine
+        .check_feed(linux_unpacked, &["linux-x64-zst"])
+        .expect("verify signed linux-x64-zst target")
+    {
+        FeedOutcome::Available(cand) => {
+            assert_eq!(cand.offer.version, "0.2.0");
+            assert_eq!(
+                cand.offer.payload.as_ref().expect("linux zst").format,
+                rune_update::model::PayloadFormat::TarZst
+            );
+        }
+        other => panic!("expected linux-x64-zst FeedOutcome::Available, got {other:?}"),
+    }
+
+    let linux_appimage_engine = UpdateEngine::new(
+        build_updater_config(
+            "0.1.0",
+            BuildChannel::Stable,
+            build_trust_policy(pub_keys, false).expect("trust policy"),
+            None,
+        ),
+        Arc::clone(&feed),
+        Arc::clone(&transport),
+        Arc::new(MemoryUpdateStore::default()),
+    );
+    let linux_appimage = TargetPlatform {
+        os: TargetOs::Linux,
+        arch: TargetArch::X86_64,
+        install: InstallKind::Linux(rune_update::model::LinuxPkgKind::AppImage),
+    };
+    match linux_appimage_engine
+        .check_feed(linux_appimage, &["linux-x64-appimage"])
+        .expect("verify signed linux-x64-appimage target")
+    {
+        FeedOutcome::Available(cand) => {
+            assert_eq!(cand.offer.version, "0.2.0");
+            assert_eq!(
+                cand.offer.payload.as_ref().expect("linux appimage").format,
+                rune_update::model::PayloadFormat::AppImage
+            );
+        }
+        other => panic!("expected linux-x64-appimage FeedOutcome::Available, got {other:?}"),
     }
 
     // 5. Verify zonda-setup unpacks the .tar.zst payload cleanly

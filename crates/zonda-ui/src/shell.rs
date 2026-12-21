@@ -10475,6 +10475,8 @@ pub fn run_shell() {
         ..AppSpec::without_init("Zonda", (WINDOW_W, WINDOW_H), view)
     };
 
+    rune::set_app_id(crate::updater::BUNDLE_ID);
+
     let quit_requester_slot: Arc<Mutex<Option<QuitRequester>>> = Arc::new(Mutex::new(None));
     let slot_for_init = Arc::clone(&quit_requester_slot);
     let app = App::new_with(spec, move || {
@@ -10482,6 +10484,7 @@ pub fn run_shell() {
         state.updater_quit_requester = Arc::clone(&slot_for_init);
         state
     })
+    .app_id(crate::updater::BUNDLE_ID)
     .compositor(ViewportCompositor::new())
     .on_focus(|s, focused, _tx| {
         if let Some(updater) = s.updater.as_mut() {

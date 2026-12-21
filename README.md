@@ -6,6 +6,41 @@ Zonda is a local-first, non-destructive creative studio and media composition wo
 
 ## Installation
 
+### Linux (x64)
+
+Two self-contained Linux x64 release formats are published on [GitHub Releases](https://github.com/nicolasLuduena/zonda/releases/latest) (both bundle FFmpeg 9.1 shared libraries and support Ed25519-signed in-app `rune-update` auto-updates):
+
+#### Option 1: Per-User Bundle Installer (Recommended — GUI + CLI + Desktop Entry)
+
+```bash
+curl -fsSL https://github.com/nicolasLuduena/zonda/releases/latest/download/install-linux.sh | bash
+```
+
+- Verifies the SHA-256 checksum against `SHA256SUMS.txt` and installs into `~/.local/lib/zonda-ui` (**no root required**).
+- Links `zonda-ui` (GUI) and `zonda` (CLI) into `~/.local/bin`, installs the Zonda app icon (`hicolor`) and `com.zonda.studio.desktop` launcher entry (`zonda://` URL scheme), and writes a `rune-update` receipt so in-app updates swap atomically.
+- To install from a locally downloaded `.tar.zst` archive:
+  ```bash
+  ./install-linux.sh --archive ./zonda-<version>-linux-x64.tar.zst
+  ```
+
+#### Option 2: Portable Single-File AppImage
+
+1. Download **`Zonda-<version>-x86_64.AppImage`** from [Releases](https://github.com/nicolasLuduena/zonda/releases/latest).
+2. Make it executable and launch it:
+   ```bash
+   chmod +x ./Zonda-<version>-x86_64.AppImage
+   ./Zonda-<version>-x86_64.AppImage
+   ```
+- When placed in a user-writable directory, in-app `rune-update` updates swap the AppImage atomically (with automatic fallback to `APPIMAGE_EXTRACT_AND_RUN=1` if FUSE is unavailable).
+
+#### Verifying downloads (Linux)
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS.txt
+```
+
+---
+
 ### Windows (x64) — Recommended
 
 1. Download **`Zonda-Setup-<version>-x64.exe`** from the [latest GitHub Release](https://github.com/nicolasLuduena/zonda/releases/latest).
@@ -50,7 +85,17 @@ Installed copies of Zonda include built-in **`rune-update`** auto-updates:
 
 ---
 
-### Uninstalling (Windows)
+### Uninstalling
+
+#### Linux
+
+```bash
+~/.local/lib/zonda-ui/bin/zonda-ui --uninstall-linux
+# Or via the installer script (also cleans up ~/.local/bin/zonda):
+curl -fsSL https://github.com/nicolasLuduena/zonda/releases/latest/download/install-linux.sh | bash -s -- --uninstall
+```
+
+#### Windows
 
 Open **Settings → Apps → Installed apps → Zonda → Uninstall**, or run:
 

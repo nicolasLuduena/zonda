@@ -84,6 +84,10 @@ pub fn build_updater_config(
         "zondad".to_owned(),
         "zonda".to_owned(),
     ];
+    #[cfg(target_os = "linux")]
+    {
+        cfg.extra_warm_binaries = vec!["bin/zondad".to_owned(), "bin/zonda".to_owned()];
+    }
     cfg.auto_check = true;
     cfg.auto_install_on_ready = false;
     cfg.install_on_quit = true;
@@ -213,9 +217,22 @@ fn build_apply_host_config() -> ApplyHostConfig<fn() -> Option<PathBuf>> {
         let trust = build_trust_policy(configured_public_keys().unwrap_or_default(), true)
             .unwrap_or_default();
         let ucfg = build_updater_config(build_version(), build_channel(), trust, None);
-        rune_update::linux::LinuxUpdateConfig::from_updater(&ucfg)
+        build_linux_update_config(&ucfg)
     });
     cfg
+}
+
+/// Builds Zonda's Linux [`rune_update::linux::LinuxUpdateConfig`] aligned with the multi-binary
+/// bundle layout (`bin/zonda-ui` GUI, `bin/zondad` daemon, `bin/zonda` CLI) so `package_name`
+/// matches the GUI binary without colliding with `zonda` in `excluded_sibling_binaries`.
+#[cfg(target_os = "linux")]
+pub fn build_linux_update_config(ucfg: &UpdaterConfig) -> rune_update::linux::LinuxUpdateConfig {
+    rune_update::linux::LinuxUpdateConfig::from_updater(ucfg)
+        .with_package_name(UNIX_EXE_NAME)
+        .with_appimage_inner_bin(Some(UNIX_EXE_NAME.to_owned()))
+        .with_version_banner_prefix(APP_SLUG)
+        .with_url_scheme(APP_SCHEME)
+        .with_stage_root_prefix(APP_SLUG)
 }
 
 fn default_zonda_data_dir() -> Option<PathBuf> {
@@ -353,7 +370,7 @@ fn build_make_platform(
                 transport,
                 store,
             ));
-            let mut linux_cfg = rune_update::linux::LinuxUpdateConfig::from_updater(&config);
+            let mut linux_cfg = build_linux_update_config(&config);
             linux_cfg.allow_local_channel = allow_local_override;
             rune_update::linux::Linux::with_engine(&exe_path, linux_cfg, engine, hooks)
                 .map(|p| Arc::new(p) as Arc<dyn Platform>)
@@ -540,5 +557,38 @@ mod tests {
     fn start_updater_service_is_suppressed_in_headless_mode() {
         let svc = start_updater_service(true, None, None, None, None);
         assert!(svc.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_update_config_matches_zonda_ui_bundle_and_excludes_cli_and_daemon() {
+        use rune_update::linux::detect::is_positive_gui_exe;
+
+        let trust = build_trust_policy(vec![[5u8; 32]], false).expect("trust");
+        let ucfg = build_updater_config("0.2.0", BuildChannel::Stable, trust, None);
+        let lcfg = build_linux_update_config(&ucfg);
+
+        assert_eq!(lcfg.package_name, "zonda-ui");
+        assert_eq!(lcfg.appimage_inner_bin.as_deref(), Some("zonda-ui"));
+        assert_eq!(lcfg.version_banner_prefix, "zonda");
+        assert_eq!(lcfg.wm_class, "com.zonda.studio");
+        assert_eq!(lcfg.url_scheme, "zonda");
+        assert_eq!(lcfg.stage_root_prefix, "zonda");
+        assert!(ucfg.extra_warm_binaries.iter().any(|s| s == "bin/zondad"));
+        assert!(ucfg.extra_warm_binaries.iter().any(|s| s == "bin/zonda"));
+
+        let unpacked_gui = Path::new("/home/user/.local/lib/zonda-ui/bin/zonda-ui");
+        let unpacked_cli = Path::new("/home/user/.local/lib/zonda-ui/bin/zonda");
+        let unpacked_daemon = Path::new("/home/user/.local/lib/zonda-ui/bin/zondad");
+        let appimage_gui = Path::new("/tmp/.mount_ZondaXXXXXX/usr/bin/zonda-ui");
+
+        assert!(is_positive_gui_exe(unpacked_gui, Some(unpacked_gui), &lcfg));
+        assert!(is_positive_gui_exe(appimage_gui, None, &lcfg));
+        assert!(!is_positive_gui_exe(unpacked_cli, Some(unpacked_gui), &lcfg));
+        assert!(!is_positive_gui_exe(
+            unpacked_daemon,
+            Some(unpacked_gui),
+            &lcfg
+        ));
     }
 }
