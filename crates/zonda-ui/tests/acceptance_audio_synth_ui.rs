@@ -405,6 +405,7 @@ fn palette_and_fluent_i18n_expose_localized_generate_voiceover_preserving_empty_
         .expect("active project palette must include audio_synth.generate");
     assert_eq!(en_vo.action, PaletteAction::GenerateVoiceover);
     assert!(en_vo.enabled);
+    let en_vo_title = en_vo.title.clone();
 
     let en_hits = filter_palette_items(&en_items, "voiceover");
     assert!(
@@ -440,7 +441,7 @@ fn palette_and_fluent_i18n_expose_localized_generate_voiceover_preserving_empty_
         .iter()
         .find(|i| i.id == PALETTE_CMD_GENERATE_VOICEOVER_ID)
         .expect("ES palette must include audio_synth.generate");
-    assert_ne!(en_vo.title, es_vo.title);
+    assert_ne!(en_vo_title, es_vo.title);
     let es_hits = filter_palette_items(&es_items, "locución");
     assert!(
         es_hits
