@@ -2727,25 +2727,25 @@ pub(crate) async fn start_inpaint_job_for_state(
         zonda_proto::InpaintMask::NormalizedRects { .. }
         | zonda_proto::InpaintMask::BrushStrokes { .. } => None,
     };
-    let _cache_mask_decode_permit = if cache_mask_path_opt.is_some() {
-        Some(state.media_jobs.try_acquire_cache_mask_decode_permit()?)
-    } else {
-        None
-    };
     let (source_width, source_height, prefetched_cache_mask_bytes) =
-        tokio::task::spawn_blocking(move || {
-            let (w, h) = probe_image_dimensions_bounded(&src_path_for_probe)?;
-            let prefetched = match cache_mask_path_opt {
-                Some(ref rel_path) => Some(read_checked_cache_mask(&dir_for_mask, rel_path, w, h)?),
-                None => None,
-            };
-            Ok::<(u32, u32, Option<Vec<u8>>), DaemonError>((w, h, prefetched))
-        })
-        .await
-        .map_err(|err| DaemonError::Transport {
-            reason: format!("inpaint pre-flight image probe task failed: {err}"),
-        })??;
-    drop(_cache_mask_decode_permit);
+        if let Some(rel_path) = cache_mask_path_opt {
+            state
+                .media_jobs
+                .run_with_cache_mask_decode_permit(move || {
+                    let (w, h) = probe_image_dimensions_bounded(&src_path_for_probe)?;
+                    let prefetched = read_checked_cache_mask(&dir_for_mask, &rel_path, w, h)?;
+                    Ok((w, h, Some(prefetched)))
+                })
+                .await?
+        } else {
+            let (w, h) =
+                tokio::task::spawn_blocking(move || probe_image_dimensions_bounded(&src_path_for_probe))
+                    .await
+                    .map_err(|err| DaemonError::Transport {
+                        reason: format!("inpaint pre-flight image probe task failed: {err}"),
+                    })??;
+            (w, h, None)
+        };
 
     let mode = req.request.effective_mode();
     let prompt_str = req.request.normalized_prompt().unwrap_or("").to_string();

@@ -1529,7 +1529,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                                                         "additionalProperties": false
                                                     }
                                                 },
-                                                "radius": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 0.5 }
+                                                "radius": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
                                             },
                                             "required": ["points", "radius"],
                                             "additionalProperties": false

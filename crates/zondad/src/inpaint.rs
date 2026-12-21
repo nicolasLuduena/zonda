@@ -198,22 +198,91 @@ fn point_to_segment_dist_sq(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64
     dx * dx + dy * dy
 }
 
-/// Computes the exact horizontal `px` interval `[x_lo, x_hi]` where horizontal scanline `y = py`
-/// intersects the convex capsule `dist((px, py), segment AB) <= r`.
-fn capsule_row_x_bounds(
-    py: f64,
+/// Precomputed brush capsule geometry for row-by-row merged-interval scanline rasterization.
+#[derive(Debug, Clone, Copy)]
+struct BrushCapsule {
     ax: f64,
     ay: f64,
     bx: f64,
     by: f64,
     r: f64,
     r_sq: f64,
-) -> Option<(f64, f64)> {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
+    abx: f64,
+    aby: f64,
+    ab_len_sq: f64,
+    inv_aby: f64,
+    slab_half_w: f64,
+    inv_abx: f64,
+    y_min: u32,
+    y_max: u32,
+}
 
-    let mut include_interval = |a: f64, b: f64| {
-        if a <= b {
+impl BrushCapsule {
+    fn new(start: (f64, f64), end: (f64, f64), radius_px: f64, height: u32) -> Option<Self> {
+        let (ax, ay) = start;
+        let (bx, by) = end;
+        let min_y_f = (ay.min(by) - radius_px).floor();
+        let max_y_f = (ay.max(by) + radius_px).ceil();
+        if max_y_f < 0.0 || min_y_f >= f64::from(height) {
+            return None;
+        }
+        let max_h = i64::from(height) - 1;
+        let y_min = (min_y_f as i64).clamp(0, max_h) as u32;
+        let y_max = (max_y_f as i64).clamp(0, max_h) as u32;
+        let abx = bx - ax;
+        let aby = by - ay;
+        let ab_len_sq = abx * abx + aby * aby;
+        let (inv_aby, slab_half_w) = if ab_len_sq > 1e-12 && aby.abs() > 1e-9 {
+            (1.0 / aby, radius_px * ab_len_sq.sqrt() / aby.abs())
+        } else {
+            (0.0, 0.0)
+        };
+        let inv_abx = if ab_len_sq > 1e-12 && abx.abs() > 1e-9 {
+            1.0 / abx
+        } else {
+            0.0
+        };
+        Some(Self {
+            ax,
+            ay,
+            bx,
+            by,
+            r: radius_px,
+            r_sq: radius_px * radius_px,
+            abx,
+            aby,
+            ab_len_sq,
+            inv_aby,
+            slab_half_w,
+            inv_abx,
+            y_min,
+            y_max,
+        })
+    }
+
+    /// Computes the exact real `px` interval `[x_lo, x_hi]` where horizontal scanline `y = py`
+    /// intersects this convex capsule `dist((px, py), segment AB) <= r`.
+    #[inline]
+    fn row_real_x_bounds(&self, py: f64) -> Option<(f64, f64)> {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+
+        // 1. Endpoint disk centered at A.
+        let dy_a = py - self.ay;
+        let rem_a = self.r_sq - dy_a * dy_a;
+        if rem_a >= 0.0 {
+            let dx = rem_a.sqrt();
+            lo = self.ax - dx;
+            hi = self.ax + dx;
+        }
+
+        // 2. Endpoint disk centered at B.
+        let dy_b = py - self.by;
+        let rem_b = self.r_sq - dy_b * dy_b;
+        if rem_b >= 0.0 {
+            let dx = rem_b.sqrt();
+            let a = self.bx - dx;
+            let b = self.bx + dx;
             if a < lo {
                 lo = a;
             }
@@ -221,115 +290,234 @@ fn capsule_row_x_bounds(
                 hi = b;
             }
         }
-    };
 
-    // 1. Endpoint disk centered at A.
-    let dy_a = py - ay;
-    let rem_a = r_sq - dy_a * dy_a;
-    if rem_a >= 0.0 {
-        let dx = rem_a.sqrt();
-        include_interval(ax - dx, ax + dx);
-    }
-
-    // 2. Endpoint disk centered at B.
-    let dy_b = py - by;
-    let rem_b = r_sq - dy_b * dy_b;
-    if rem_b >= 0.0 {
-        let dx = rem_b.sqrt();
-        include_interval(bx - dx, bx + dx);
-    }
-
-    // 3. Oriented rectangle (slab) between A and B of half-width `r`:
-    //    |(P - A) · N| <= r  AND  0 <= (P - A) · AB <= |AB|^2.
-    let abx = bx - ax;
-    let aby = by - ay;
-    let ab_len_sq = abx * abx + aby * aby;
-    if ab_len_sq > 1e-12 {
-        let ab_len = ab_len_sq.sqrt();
-        let (strip_lo, strip_hi) = if aby.abs() > 1e-9 {
-            let x_center = ax + (py - ay) * (abx / aby);
-            let half_w = r * ab_len / aby.abs();
-            (x_center - half_w, x_center + half_w)
-        } else if (py - ay).abs() <= r {
-            (f64::NEG_INFINITY, f64::INFINITY)
-        } else {
-            (f64::INFINITY, f64::NEG_INFINITY)
-        };
-
-        if strip_lo <= strip_hi {
-            let l = (py - ay) * aby;
-            let (proj_lo, proj_hi) = if abx > 1e-9 {
-                (ax - l / abx, ax + (ab_len_sq - l) / abx)
-            } else if abx < -1e-9 {
-                (ax + (ab_len_sq - l) / abx, ax - l / abx)
-            } else if l >= 0.0 && l <= ab_len_sq {
+        // 3. Oriented slab between A and B of half-width `r`.
+        if self.ab_len_sq > 1e-12 {
+            let (strip_lo, strip_hi) = if self.inv_aby != 0.0 {
+                let x_center = self.ax + dy_a * (self.abx * self.inv_aby);
+                (x_center - self.slab_half_w, x_center + self.slab_half_w)
+            } else if dy_a.abs() <= self.r {
                 (f64::NEG_INFINITY, f64::INFINITY)
             } else {
                 (f64::INFINITY, f64::NEG_INFINITY)
             };
 
-            let slab_lo = strip_lo.max(proj_lo);
-            let slab_hi = strip_hi.min(proj_hi);
-            include_interval(slab_lo, slab_hi);
+            if strip_lo <= strip_hi {
+                let l = dy_a * self.aby;
+                let (proj_lo, proj_hi) = if self.abx > 1e-9 {
+                    (
+                        self.ax - l * self.inv_abx,
+                        self.ax + (self.ab_len_sq - l) * self.inv_abx,
+                    )
+                } else if self.abx < -1e-9 {
+                    (
+                        self.ax + (self.ab_len_sq - l) * self.inv_abx,
+                        self.ax - l * self.inv_abx,
+                    )
+                } else if l >= 0.0 && l <= self.ab_len_sq {
+                    (f64::NEG_INFINITY, f64::INFINITY)
+                } else {
+                    (f64::INFINITY, f64::NEG_INFINITY)
+                };
+
+                let slab_lo = strip_lo.max(proj_lo);
+                let slab_hi = strip_hi.min(proj_hi);
+                if slab_lo <= slab_hi {
+                    if slab_lo < lo {
+                        lo = slab_lo;
+                    }
+                    if slab_hi > hi {
+                        hi = slab_hi;
+                    }
+                }
+            }
+        }
+
+        if lo <= hi && lo.is_finite() && hi.is_finite() {
+            Some((lo, hi))
+        } else {
+            None
         }
     }
 
-    if lo <= hi && lo.is_finite() && hi.is_finite() {
-        Some((lo, hi))
-    } else {
-        None
+    /// Computes the exact inclusive integer pixel span `(x_start, x_end)` covered by this capsule
+    /// on row `y` (bit-for-bit identical to `point_to_segment_dist_sq(x + 0.5, y + 0.5, ...) <= r_sq`).
+    #[inline]
+    fn row_pixel_span(&self, py: f64, width: u32) -> Option<(u32, u32)> {
+        let (x_lo, x_hi) = self.row_real_x_bounds(py)?;
+        let max_x = i64::from(width) - 1;
+        let lo_f = (x_lo - 0.5).ceil();
+        let hi_f = (x_hi - 0.5).floor();
+        if hi_f < -1.0 || lo_f > f64::from(width) {
+            return None;
+        }
+        let mut x0 = (lo_f as i64).clamp(0, max_x) as u32;
+        let mut x1 = (hi_f as i64).clamp(0, max_x) as u32;
+
+        // Refine boundary pixels by at most 1 pixel for exact floating-point parity.
+        while x0 > 0
+            && point_to_segment_dist_sq(
+                f64::from(x0 - 1) + 0.5,
+                py,
+                self.ax,
+                self.ay,
+                self.bx,
+                self.by,
+            ) <= self.r_sq
+        {
+            x0 -= 1;
+        }
+        while x0 <= x1
+            && point_to_segment_dist_sq(
+                f64::from(x0) + 0.5,
+                py,
+                self.ax,
+                self.ay,
+                self.bx,
+                self.by,
+            ) > self.r_sq
+        {
+            x0 += 1;
+        }
+        if x0 > x1 {
+            return None;
+        }
+        while x1 + 1 < width
+            && point_to_segment_dist_sq(
+                f64::from(x1 + 1) + 0.5,
+                py,
+                self.ax,
+                self.ay,
+                self.bx,
+                self.by,
+            ) <= self.r_sq
+        {
+            x1 += 1;
+        }
+        while x1 >= x0
+            && point_to_segment_dist_sq(
+                f64::from(x1) + 0.5,
+                py,
+                self.ax,
+                self.ay,
+                self.bx,
+                self.by,
+            ) > self.r_sq
+        {
+            if x1 == 0 {
+                return None;
+            }
+            x1 -= 1;
+        }
+        if x0 <= x1 { Some((x0, x1)) } else { None }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn stamp_capsule(
+/// Rasterizes a deduplicated set of [`BrushCapsule`]s using a row-by-row merged-interval scanline
+/// sweep so every pixel is written at most once via `slice::fill(255)` (`O(pixels + segments * rows_hit)`).
+fn rasterize_capsules_scanline(
     pixels: &mut [u8],
-    filled_pixels: &mut usize,
-    pixel_count: usize,
     width: u32,
     height: u32,
-    start: (f64, f64),
-    end: (f64, f64),
-    radius_px: f64,
+    mut capsules: Vec<BrushCapsule>,
     cancelled: &AtomicBool,
 ) -> Result<(), DaemonError> {
-    if *filled_pixels >= pixel_count {
+    if capsules.is_empty() {
         return Ok(());
     }
-    let (ax, ay) = start;
-    let (bx, by) = end;
-    let r_sq = radius_px * radius_px;
-    let min_y = ((ay.min(by) - radius_px).floor() as i64).clamp(0, i64::from(height) - 1) as u32;
-    let max_y = ((ay.max(by) + radius_px).ceil() as i64).clamp(0, i64::from(height) - 1) as u32;
+    capsules.sort_unstable_by_key(|c| c.y_min);
 
     let w_usize = width as usize;
-    let max_x_bound = i64::from(width) - 1;
-    for (row_idx, y) in (min_y..=max_y).enumerate() {
-        if (row_idx & 0xFF) == 0 && cancelled.load(Ordering::Relaxed) {
+    let max_x = width.saturating_sub(1);
+    let mut active: Vec<usize> = Vec::with_capacity(capsules.len().min(256));
+    let mut spans: Vec<(u32, u32)> = Vec::with_capacity(capsules.len().min(256));
+    let mut next_idx = 0usize;
+
+    for y in 0..height {
+        if (y & 0xF) == 0 && cancelled.load(Ordering::Relaxed) {
             return Err(DaemonError::MediaJobCancelled);
         }
-        let py = f64::from(y) + 0.5;
-        let Some((x_lo, x_hi)) = capsule_row_x_bounds(py, ax, ay, bx, by, radius_px, r_sq) else {
+        while let Some(cap) = capsules.get(next_idx) {
+            if cap.y_min <= y {
+                active.push(next_idx);
+                next_idx += 1;
+            } else {
+                break;
+            }
+        }
+        active.retain(|&idx| capsules.get(idx).is_some_and(|c| c.y_max >= y));
+        if active.is_empty() {
             continue;
-        };
-        let row_min_x = (((x_lo - 0.5).floor() as i64) - 1).clamp(0, max_x_bound) as u32;
-        let row_max_x = (((x_hi - 0.5).ceil() as i64) + 1).clamp(0, max_x_bound) as u32;
+        }
+
+        let py = f64::from(y) + 0.5;
         let row_offset = (y as usize).saturating_mul(w_usize);
-        for x in row_min_x..=row_max_x {
-            let idx = row_offset.saturating_add(x as usize);
-            let Some(cell) = pixels.get_mut(idx) else {
+        spans.clear();
+        let mut full_row = false;
+        for &idx in &active {
+            let Some(cap) = capsules.get(idx) else {
                 continue;
             };
-            if *cell == 255 {
+            let Some((s, e)) = cap.row_pixel_span(py, width) else {
+                continue;
+            };
+            if s == 0 && e == max_x {
+                full_row = true;
+                break;
+            }
+            if let Some(last) = spans.last_mut()
+                && s <= last.1.saturating_add(1)
+                && e.saturating_add(1) >= last.0
+            {
+                if s < last.0 {
+                    last.0 = s;
+                }
+                if e > last.1 {
+                    last.1 = e;
+                }
+                if last.0 == 0 && last.1 == max_x {
+                    full_row = true;
+                    break;
+                }
                 continue;
             }
-            let px = f64::from(x) + 0.5;
-            if point_to_segment_dist_sq(px, py, ax, ay, bx, by) <= r_sq {
-                *cell = 255;
-                *filled_pixels = filled_pixels.saturating_add(1);
-                if *filled_pixels >= pixel_count {
-                    return Ok(());
+            spans.push((s, e));
+        }
+
+        if full_row {
+            if let Some(row_slice) = pixels.get_mut(row_offset..row_offset.saturating_add(w_usize))
+            {
+                row_slice.fill(255);
+            }
+            continue;
+        }
+        if spans.is_empty() {
+            continue;
+        }
+        if spans.len() > 1 {
+            spans.sort_unstable_by_key(|&(s, _)| s);
+        }
+        let mut span_iter = spans.iter().copied();
+        if let Some((mut cur_s, mut cur_e)) = span_iter.next() {
+            for (s, e) in span_iter {
+                if s <= cur_e.saturating_add(1) {
+                    if e > cur_e {
+                        cur_e = e;
+                    }
+                } else {
+                    let start = row_offset.saturating_add(cur_s as usize);
+                    let end = row_offset.saturating_add(cur_e as usize).saturating_add(1);
+                    if let Some(slice) = pixels.get_mut(start..end) {
+                        slice.fill(255);
+                    }
+                    cur_s = s;
+                    cur_e = e;
                 }
+            }
+            let start = row_offset.saturating_add(cur_s as usize);
+            let end = row_offset.saturating_add(cur_e as usize).saturating_add(1);
+            if let Some(slice) = pixels.get_mut(start..end) {
+                slice.fill(255);
             }
         }
     }
@@ -561,45 +749,33 @@ pub fn rasterize_inpaint_mask_png_cancellable(
         }
         InpaintMask::BrushStrokes { strokes } => {
             let mut pixels = vec![0u8; pixel_count];
-            let mut filled_pixels: usize = 0;
             let w_f = f64::from(width);
             let h_f = f64::from(height);
             let min_dim = f64::from(width.min(height));
 
-            'strokes: for stroke in strokes {
+            // Collect globally deduplicated capsules across all strokes before scanning rows.
+            let mut seen_capsules: HashSet<[u64; 5]> = HashSet::new();
+            let mut capsules: Vec<BrushCapsule> = Vec::new();
+
+            for stroke in strokes {
                 if cancelled.load(Ordering::Relaxed) {
                     return Err(DaemonError::MediaJobCancelled);
                 }
-                if filled_pixels >= pixel_count {
-                    break 'strokes;
-                }
                 let radius_px = (f64::from(stroke.radius) * min_dim).max(1.0);
+                let r_bits = radius_px.to_bits();
                 if stroke.points.len() == 1 {
                     if let Some(pt) = stroke.points.first() {
                         let cx = f64::from(pt.x) * w_f;
                         let cy = f64::from(pt.y) * h_f;
-                        stamp_capsule(
-                            &mut pixels,
-                            &mut filled_pixels,
-                            pixel_count,
-                            width,
-                            height,
-                            (cx, cy),
-                            (cx, cy),
-                            radius_px,
-                            cancelled,
-                        )?;
+                        let key = [r_bits, cx.to_bits(), cy.to_bits(), cx.to_bits(), cy.to_bits()];
+                        if seen_capsules.insert(key)
+                            && let Some(cap) = BrushCapsule::new((cx, cy), (cx, cy), radius_px, height)
+                        {
+                            capsules.push(cap);
+                        }
                     }
                 } else {
-                    let mut seen_segments: HashSet<((u64, u64), (u64, u64))> = HashSet::new();
-                    let mut prev_emitted_single = false;
                     for pair in stroke.points.windows(2) {
-                        if cancelled.load(Ordering::Relaxed) {
-                            return Err(DaemonError::MediaJobCancelled);
-                        }
-                        if filled_pixels >= pixel_count {
-                            break 'strokes;
-                        }
                         if let (Some(a), Some(b)) = (pair.first(), pair.get(1)) {
                             let ax = f64::from(a.x) * w_f;
                             let ay = f64::from(a.y) * h_f;
@@ -607,33 +783,19 @@ pub fn rasterize_inpaint_mask_png_cancellable(
                             let by = f64::from(b.y) * h_f;
                             let ak = (ax.to_bits(), ay.to_bits());
                             let bk = (bx.to_bits(), by.to_bits());
-                            if ak == bk {
-                                if prev_emitted_single {
-                                    continue;
-                                }
-                                prev_emitted_single = true;
-                            } else {
-                                prev_emitted_single = false;
+                            let ((x0, y0), (x1, y1)) = if ak <= bk { (ak, bk) } else { (bk, ak) };
+                            if seen_capsules.insert([r_bits, x0, y0, x1, y1])
+                                && let Some(cap) =
+                                    BrushCapsule::new((ax, ay), (bx, by), radius_px, height)
+                            {
+                                capsules.push(cap);
                             }
-                            let canonical_seg = if ak <= bk { (ak, bk) } else { (bk, ak) };
-                            if !seen_segments.insert(canonical_seg) {
-                                continue;
-                            }
-                            stamp_capsule(
-                                &mut pixels,
-                                &mut filled_pixels,
-                                pixel_count,
-                                width,
-                                height,
-                                (ax, ay),
-                                (bx, by),
-                                radius_px,
-                                cancelled,
-                            )?;
                         }
                     }
                 }
             }
+
+            rasterize_capsules_scanline(&mut pixels, width, height, capsules, cancelled)?;
             if cancelled.load(Ordering::Relaxed) {
                 return Err(DaemonError::MediaJobCancelled);
             }

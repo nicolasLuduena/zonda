@@ -260,6 +260,26 @@ impl MediaJobManager {
             })
     }
 
+    /// Acquires a bounded pre-admission `CacheMaskPath` decode permit and runs `f` inside
+    /// `tokio::task::spawn_blocking`, transferring permit ownership into the blocking closure so
+    /// client disconnect or future cancellation cannot release the permit before `f` finishes and
+    /// drops its decoded buffers.
+    pub async fn run_with_cache_mask_decode_permit<F, T>(&self, f: F) -> Result<T, DaemonError>
+    where
+        F: FnOnce() -> Result<T, DaemonError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let permit = self.try_acquire_cache_mask_decode_permit()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f()
+        })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("inpaint pre-flight image probe task failed: {err}"),
+        })?
+    }
+
     /// Validates a Media Tool job start request, registers a `Queued` job, broadcasts its initial
     /// WebSocket event, and spawns the background execution + Smart Media import worker.
     pub(crate) fn start_job(

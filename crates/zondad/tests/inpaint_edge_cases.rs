@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -23,7 +23,7 @@ use zonda_proto::{
     Command as ProtoCommand, InpaintApplyMode, InpaintBrushStroke, InpaintEditRequest, InpaintMask,
     MAX_INPAINT_TOTAL_BRUSH_POINTS, NormalizedMaskPoint, NormalizedMaskRect, Transaction,
 };
-use zonda_render::{RgbaImageBuffer, encode_png_bytes};
+use zonda_render::{RgbaImageBuffer, decode_png_bytes, encode_png_bytes};
 use zondad::inpaint::{
     INPAINT_MASKS_CACHE_SUBDIR, rasterize_inpaint_mask_png, rasterize_inpaint_mask_png_cancellable,
 };
@@ -614,4 +614,150 @@ fn cache_mask_decode_admission_is_strictly_bounded() {
         .expect("permit available after release");
     drop(regained);
     drop(held_permits);
+}
+
+#[tokio::test]
+async fn cache_mask_decode_permit_survives_task_abort_until_blocking_work_finishes() {
+    let manager = Arc::new(MediaJobManager::new());
+    let mut handles = Vec::new();
+    let mut entered_rxs = Vec::new();
+    let mut release_txs = Vec::new();
+    let mut done_rxs = Vec::new();
+
+    for _ in 0..MAX_CONCURRENT_CACHE_MASK_DECODES {
+        let mgr = Arc::clone(&manager);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        entered_rxs.push(entered_rx);
+        release_txs.push(release_tx);
+        done_rxs.push(done_rx);
+
+        handles.push(tokio::spawn(async move {
+            let _ = mgr
+                .run_with_cache_mask_decode_permit(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = done_tx.send(());
+                    Ok(())
+                })
+                .await;
+        }));
+    }
+
+    // Wait until every blocking closure has entered and owns its decode permit.
+    for rx in entered_rxs {
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("blocking decode closure start timeout")
+            .expect("blocking decode closure must start");
+    }
+
+    // Simulate abrupt client disconnect: abort and drain every outer async task.
+    for handle in &handles {
+        handle.abort();
+    }
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    // Because permit ownership lives inside the blocking closure, admission MUST stay saturated!
+    let overflow = manager.try_acquire_cache_mask_decode_permit();
+    assert!(
+        matches!(
+            overflow,
+            Err(DaemonError::CacheMaskDecodeBusy {
+                limit
+            }) if limit == MAX_CONCURRENT_CACHE_MASK_DECODES
+        ),
+        "aborting outer async future must NOT release cache mask decode permit early"
+    );
+
+    // Unblock the blocking closures and wait for them to complete & drop their permits.
+    for tx in release_txs {
+        let _ = tx.send(());
+    }
+    for rx in done_rxs {
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("blocking closure finish timeout")
+            .expect("blocking closure signaled done");
+    }
+
+    // Wait briefly for the blocking closure stack frame to drop `_permit`, then verify all
+    // permits are cleanly restored.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut regained = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CACHE_MASK_DECODES {
+            if let Ok(p) = manager.try_acquire_cache_mask_decode_permit() {
+                regained.push(p);
+            }
+        }
+        if regained.len() == MAX_CONCURRENT_CACHE_MASK_DECODES {
+            break;
+        }
+        drop(regained);
+        assert!(
+            Instant::now() < deadline,
+            "decode permits were not restored after blocking closures exited"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn brush_rasterizer_overlapping_large_radius_jittered_segments_on_4k_is_fast_and_exact() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (project_dir, _) = init_project_in_dir(
+        &tmp.path().join("overlap-4k-proj"),
+        "Overlap 4K",
+        "2026-12-21T00:00:00Z",
+    )
+    .expect("init project");
+
+    // 4 strokes × 2,048 points (8,188 distinct jittered horizontal segments) along y = 0.25,
+    // x ∈ [0.25, 0.75] at radius = 0.25, leaving bottom half y > 0.5 unpainted.
+    let mut strokes = Vec::with_capacity(4);
+    for s in 0..4 {
+        let mut pts = Vec::with_capacity(2_048);
+        for i in 0..2_048 {
+            let jitter = ((s * 2_048 + i) as f32) * 1e-6;
+            let x = if i % 2 == 0 {
+                0.25 + jitter
+            } else {
+                0.75 - jitter
+            };
+            let y = 0.25 + ((i % 7) as f32) * 1e-6;
+            pts.push(NormalizedMaskPoint { x, y });
+        }
+        strokes.push(InpaintBrushStroke {
+            points: pts,
+            radius: 0.25,
+        });
+    }
+    let mask = InpaintMask::BrushStrokes { strokes };
+    mask.validate().expect("overlapping 4K mask valid");
+
+    let t0 = Instant::now();
+    let png = rasterize_inpaint_mask_png(&mask, 4096, 4096, &project_dir)
+        .expect("4K overlapping large-radius mask must rasterize cleanly");
+    assert!(
+        t0.elapsed() < Duration::from_secs(15),
+        "4K 8,188 overlapping large-radius segments took too long: {:?}",
+        t0.elapsed()
+    );
+
+    let decoded = decode_png_bytes(&png).expect("decode 4K mask PNG");
+    assert_eq!((decoded.width, decoded.height), (4096, 4096));
+    let px = &decoded.pixels;
+    let pixel_r = |x: u32, y: u32| -> u8 {
+        let idx = ((y as usize) * 4096 + (x as usize)) * 4;
+        px[idx]
+    };
+    // Center of painted horizontal strip at y = 0.25 (1024), x = 0.5 (2048) must be white.
+    assert_eq!(pixel_r(2048, 1024), 255);
+    // Unpainted bottom half (y > 0.5, e.g., y = 3072 and y = 3800) must remain strictly 0.
+    assert_eq!(pixel_r(2048, 3072), 0);
+    assert_eq!(pixel_r(100, 3800), 0);
 }
