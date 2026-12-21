@@ -110,6 +110,9 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-plugin/tests/acceptance_media_tool_generalized.rs`
 - `crates/zondad/tests/acceptance_secrets_and_media_jobs.rs`
 - `crates/zonda-ui/tests/acceptance_providers_and_media_jobs.rs`
+- `crates/zonda-plugin/tests/acceptance_video_gen_manifest.rs`
+- `crates/zondad/tests/acceptance_video_gen_media_tool.rs`
+- `crates/zonda-ui/tests/acceptance_video_gen_ui.rs`
 
 ## Threat model and adversarial checks
 
