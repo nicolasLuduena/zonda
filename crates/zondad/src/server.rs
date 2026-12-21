@@ -290,6 +290,35 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(cfg_dir: PathBuf, proj_root: PathBuf) -> Self {
+        let (ws_tx, _) = broadcast::channel(16);
+        let (shutdown_tx, _) = watch::channel(false);
+        let security = SecurityState::new(12345, "test-token");
+        Self {
+            pid: std::process::id(),
+            default_config_dir: Some(cfg_dir),
+            default_projects_dir: Some(proj_root),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            plugins: Arc::new(Mutex::new(PluginCacheState {
+                generation: 0,
+                entries: BTreeMap::new(),
+            })),
+            project_plugin_configs: Arc::new(Mutex::new(BTreeMap::new())),
+            offscreen_gpu: Arc::new(Mutex::new(None)),
+            skills_state_lock: Arc::new(Mutex::new(())),
+            registry_lock: Arc::new(Mutex::new(())),
+            security: security.clone(),
+            active_ws_projects: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            brand_kit_write_lock: Arc::new(Mutex::new(())),
+            chats: Arc::new(ChatManager::with_mcp_security(security)),
+            exports: Arc::new(ExportJobManager::new()),
+            command_registry: Arc::new(CommandRegistry::with_builtin_commands()),
+            ws_tx,
+            shutdown_tx,
+        }
+    }
+
     pub(crate) fn resolve_effective_config_dir(
         &self,
         req_override: Option<&str>,

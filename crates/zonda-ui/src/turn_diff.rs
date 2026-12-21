@@ -6,7 +6,7 @@ use crate::i18n::{FluentArgs, I18nCatalog};
 
 /// Stable UI element key for the viewport Before/After comparison overlay container.
 pub const VIEWPORT_COMPARE_OVERLAY_KEY: &str = "viewport-compare-overlay";
-/// Stable UI element key for the floating Before/After comparison HUD bar.
+/// Stable UI element key for the docked Before/After comparison HUD bar.
 pub const VIEWPORT_COMPARE_BAR_KEY: &str = "viewport-compare-bar";
 /// Stable UI element key for the draggable vertical split-wipe divider handle.
 pub const VIEWPORT_COMPARE_DIVIDER_KEY: &str = "viewport-compare-divider";

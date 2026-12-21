@@ -776,5 +776,5 @@ viewport-compare-split = Dividido
 viewport-compare-toggle-btn = Antes / Después
 viewport-compare-toggle-tooltip = Alternar entre las vistas Dividido, Antes y Después (B)
 viewport-compare-exit-btn = Salir
-viewport-compare-loading = Renderizando instantánea previa…
-viewport-compare-error = No se pudo renderizar la instantánea previa: { $reason }
+viewport-compare-loading = Renderizando instantánea de comparación…
+viewport-compare-error = No se pudo renderizar la instantánea de comparación: { $reason }

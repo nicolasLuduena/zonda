@@ -6433,14 +6433,8 @@ async fn handle_bridge_command(
                     None,
                 ),
                 Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
+                    let (reason, transport_lost) =
+                        record_transport_disconnect(conn, ws_stream, &err);
                     (
                         BridgeEvent::SnapshotFrameRenderFailed {
                             project_dir,
@@ -7471,12 +7465,11 @@ async fn reconcile_local_tx_result(
     }
 }
 
-fn bridge_action_error(
+fn record_transport_disconnect(
     conn: &mut Option<DaemonConnection>,
     ws_stream: &mut Option<WsEventStream>,
-    kind: BridgeActionErrorKind,
-    err: DaemonError,
-) -> (BridgeEvent, Option<String>) {
+    err: &DaemonError,
+) -> (String, Option<String>) {
     let reason = err.to_string();
     let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
         *conn = None;
@@ -7485,6 +7478,16 @@ fn bridge_action_error(
     } else {
         None
     };
+    (reason, transport_lost)
+}
+
+fn bridge_action_error(
+    conn: &mut Option<DaemonConnection>,
+    ws_stream: &mut Option<WsEventStream>,
+    kind: BridgeActionErrorKind,
+    err: DaemonError,
+) -> (BridgeEvent, Option<String>) {
+    let (reason, transport_lost) = record_transport_disconnect(conn, ws_stream, &err);
     (BridgeEvent::ActionError { kind, reason }, transport_lost)
 }
 

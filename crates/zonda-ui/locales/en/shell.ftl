@@ -776,5 +776,5 @@ viewport-compare-split = Split
 viewport-compare-toggle-btn = Before / After
 viewport-compare-toggle-tooltip = Cycle Split, Before, and After comparison views (B)
 viewport-compare-exit-btn = Exit compare
-viewport-compare-loading = Rendering pre-turn snapshot…
-viewport-compare-error = Could not render pre-turn snapshot: { $reason }
+viewport-compare-loading = Rendering comparison snapshot…
+viewport-compare-error = Could not render comparison snapshot: { $reason }

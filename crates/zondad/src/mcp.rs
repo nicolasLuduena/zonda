@@ -941,7 +941,7 @@ impl AgentHost for DaemonAgentHost {
             self.state
                 .reload_session_and_notify(&canonical_dir, &mut session)
                 .map_err(map_daemon_error)?;
-            let (validated_snapshot_id, project) =
+            let (validated_snapshot_key, project) =
                 if let Some(raw_snap_id) = request.snapshot_id.as_deref() {
                     let valid_id =
                         validate_snapshot_id(raw_snap_id).map_err(|err| AcpError::HostRejected {
@@ -955,7 +955,10 @@ impl AgentHost for DaemonAgentHost {
                             reason: other.to_string(),
                         },
                     })?;
-                    (Some(valid_id.to_string()), loaded.project)
+                    (
+                        Some((valid_id.to_string(), loaded.metadata.payload_sha256)),
+                        loaded.project,
+                    )
                 } else {
                     (None, session.engine.project().clone())
                 };
@@ -1051,20 +1054,26 @@ impl AgentHost for DaemonAgentHost {
                 None
             };
 
+            let (expected_width, expected_height) = eval_target.output_dimensions();
             // Pre-validate `.zonda/cache/qa` canonical boundary before doing GPU/FFmpeg work.
             let qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
 
             // Snapshots are immutable in `.zonda/history.db`, so key snapshot QA PNGs
-            // deterministically and reuse an existing validated PNG on disk to prevent duplicate
-            // cache accumulation across repeated Compare requests.
-            let deterministic_file_name = validated_snapshot_id.as_deref().map(|snap_id| {
-                build_snapshot_qa_png_filename(
-                    snap_id,
-                    &request.deliverable_id,
-                    request.target,
-                    request.show_safe_zones,
-                )
-            });
+            // deterministically (including `payload_sha256` so recreated history DBs never
+            // collide on reused sequential snapshot IDs) and reuse an existing validated PNG on
+            // disk to prevent duplicate cache accumulation across repeated Compare requests.
+            let deterministic_file_name =
+                validated_snapshot_key
+                    .as_ref()
+                    .map(|(snap_id, payload_sha256)| {
+                        build_snapshot_qa_png_filename(
+                            snap_id,
+                            payload_sha256,
+                            &request.deliverable_id,
+                            request.target,
+                            request.show_safe_zones,
+                        )
+                    });
             if let Some(ref cached_file_name) = deterministic_file_name {
                 let maybe_existing = verify_existing_child_within_root(&qa_dir, cached_file_name)
                     .map_err(|err| AcpError::HostRejected {
@@ -1072,38 +1081,38 @@ impl AgentHost for DaemonAgentHost {
                     })?;
                 if let Some(canonical_cached) = maybe_existing
                     && canonical_cached.is_file()
-                    && let Ok(png_bytes) = read_bounded_file(
-                        &canonical_cached,
-                        ParseLimits {
-                            max_bytes: 16 * 1024 * 1024,
-                            max_depth: 16,
-                        },
-                    )
-                    && let Ok(decoded) = decode_png_bytes(&png_bytes)
                 {
-                    let sha256 = sha256_bytes(&png_bytes);
-                    let png_base64 = if png_bytes.len() <= MAX_INLINE_MCP_PNG_BYTES {
-                        Some(encode_base64_standard(&png_bytes))
-                    } else {
-                        None
-                    };
-                    return Ok(RenderFrameResult {
-                        project_dir: canonical_dir.to_string_lossy().into_owned(),
-                        deliverable_id: request.deliverable_id,
-                        composition_id,
-                        target: request.target,
-                        show_safe_zones: request.show_safe_zones,
-                        width: decoded.width,
-                        height: decoded.height,
-                        relative_path: format!(
-                            "{INTERNALS_DIR_NAME}/{CACHE_DIR_NAME}/{QA_CACHE_DIR_NAME}/{cached_file_name}"
-                        ),
-                        output_path: canonical_cached.to_string_lossy().into_owned(),
-                        mime_type: "image/png".to_string(),
-                        png_bytes: png_bytes.len(),
-                        sha256,
-                        png_base64,
-                    });
+                    let canonical_cached_bg = canonical_cached.clone();
+                    let cached_hit = tokio::task::spawn_blocking(move || {
+                        load_validated_cached_png(
+                            &canonical_cached_bg,
+                            expected_width,
+                            expected_height,
+                        )
+                    })
+                    .await
+                    .map_err(|err| AcpError::HostRejected {
+                        reason: format!("cached snapshot PNG validation worker failed: {err}"),
+                    })?;
+                    if let Some((png_bytes_len, sha256, png_base64)) = cached_hit {
+                        return Ok(RenderFrameResult {
+                            project_dir: canonical_dir.to_string_lossy().into_owned(),
+                            deliverable_id: request.deliverable_id,
+                            composition_id,
+                            target: request.target,
+                            show_safe_zones: request.show_safe_zones,
+                            width: expected_width,
+                            height: expected_height,
+                            relative_path: format!(
+                                "{INTERNALS_DIR_NAME}/{CACHE_DIR_NAME}/{QA_CACHE_DIR_NAME}/{cached_file_name}"
+                            ),
+                            output_path: canonical_cached.to_string_lossy().into_owned(),
+                            mime_type: "image/png".to_string(),
+                            png_bytes: png_bytes_len,
+                            sha256,
+                            png_base64,
+                        });
+                    }
                 }
             }
 
@@ -1256,6 +1265,46 @@ impl AgentHost for DaemonAgentHost {
 enum EvaluatedRenderTarget {
     StaticScene(EvaluatedScene),
     TimedFrame(EvaluatedFrame),
+}
+
+impl EvaluatedRenderTarget {
+    fn output_dimensions(&self) -> (u32, u32) {
+        match self {
+            Self::StaticScene(scene) => (scene.output_width, scene.output_height),
+            Self::TimedFrame(frame) => (frame.output_width, frame.output_height),
+        }
+    }
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn load_validated_cached_png(
+    path: &Path,
+    expected_width: u32,
+    expected_height: u32,
+) -> Option<(usize, String, Option<String>)> {
+    let png_bytes = read_bounded_file(
+        path,
+        ParseLimits {
+            max_bytes: 16 * 1024 * 1024,
+            max_depth: 16,
+        },
+    )
+    .ok()?;
+    if !png_bytes.starts_with(PNG_SIGNATURE) {
+        return None;
+    }
+    let decoded = decode_png_bytes(&png_bytes).ok()?;
+    if decoded.width != expected_width || decoded.height != expected_height {
+        return None;
+    }
+    let sha256 = sha256_bytes(&png_bytes);
+    let png_base64 = if png_bytes.len() <= MAX_INLINE_MCP_PNG_BYTES {
+        Some(encode_base64_standard(&png_bytes))
+    } else {
+        None
+    };
+    Some((png_bytes.len(), sha256, png_base64))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2821,6 +2870,7 @@ fn sanitize_qa_slug(raw: &str) -> String {
 
 fn build_snapshot_qa_png_filename(
     snapshot_id: &str,
+    payload_sha256: &str,
     deliverable_id: &str,
     target: RenderFrameTarget,
     show_safe_zones: bool,
@@ -2832,7 +2882,9 @@ fn build_snapshot_qa_png_filename(
         RenderFrameTarget::Tick { ticks } => format!("t{ticks}"),
     };
     let guides_tag = if show_safe_zones { "safe" } else { "clean" };
-    let key_material = format!("{snapshot_id}\0{deliverable_id}\0{target_tag}\0{guides_tag}");
+    let key_material = format!(
+        "{snapshot_id}\0{payload_sha256}\0{deliverable_id}\0{target_tag}\0{guides_tag}"
+    );
     let digest = sha256_bytes(key_material.as_bytes());
     let short_hash = &digest[..12.min(digest.len())];
     format!("qa-snap-{snap_slug}-{deliv_slug}-{target_tag}-{guides_tag}-{short_hash}.png")
@@ -3050,32 +3102,46 @@ mod tests {
 
     #[test]
     fn snapshot_qa_png_filename_is_deterministic_and_avoids_slug_collisions() {
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
         let a1 = build_snapshot_qa_png_filename(
             "snap-000001",
+            &sha_a,
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
         );
         let a2 = build_snapshot_qa_png_filename(
             "snap-000001",
+            &sha_a,
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
         );
         let b = build_snapshot_qa_png_filename(
             "snap-000001",
+            &sha_a,
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 1 },
             false,
         );
         let c = build_snapshot_qa_png_filename(
             "snap-000001",
+            &sha_a,
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             true,
         );
         let d = build_snapshot_qa_png_filename(
             "snap-000002",
+            &sha_a,
+            "deliv-carousel",
+            RenderFrameTarget::Page { page_index: 0 },
+            false,
+        );
+        let e = build_snapshot_qa_png_filename(
+            "snap-000001",
+            &sha_b,
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
@@ -3084,5 +3150,132 @@ mod tests {
         assert_ne!(a1, b);
         assert_ne!(a1, c);
         assert_ne!(a1, d);
+        assert_ne!(
+            a1, e,
+            "recreating history.db with reused snap-000001 and different payload_sha256 must not collide"
+        );
+    }
+
+    #[tokio::test]
+    async fn render_frame_ignores_and_overwrites_poisoned_or_mismatched_cached_snapshot() {
+        use zonda_doc::{
+            ColorRgba, Composition, Deliverable, ExportFormat, Page, Project, save_project_dir,
+        };
+        use zonda_engine::ProjectEngine;
+        use zonda_render::{RgbaImageBuffer, encode_jpg_bytes};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let cfg_dir = tmp.path().join("cfg");
+        let proj_dir = tmp.path().join("proj");
+        fs::create_dir_all(&cfg_dir).expect("create cfg");
+        fs::create_dir_all(&proj_dir).expect("create proj");
+
+        let mut project = Project::new("Cache Guard", "2026-12-20T00:00:00Z").expect("project");
+        project.compositions.insert(
+            "comp-card".to_string(),
+            Composition {
+                id: "comp-card".to_string(),
+                name: "Card".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 64,
+                        height: 48,
+                        background: ColorRgba::from_u8(20, 40, 80, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-card".to_string(),
+            Deliverable {
+                id: "deliv-card".to_string(),
+                name: "Card PNG".to_string(),
+                composition_id: "comp-card".to_string(),
+                format: ExportFormat::Png,
+                width: 64,
+                height: 48,
+                copy_docs: Vec::new(),
+            },
+        );
+        save_project_dir(&proj_dir, &project).expect("save project");
+
+        let canonical_dir = fs::canonicalize(&proj_dir).expect("canonical project");
+        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
+        let snap = engine
+            .create_auto_snapshot(Some("before-turn"), "2026-12-20T00:00:01Z".to_string())
+            .expect("create snapshot");
+        drop(engine);
+
+        let target = RenderFrameTarget::Page { page_index: 0 };
+        let file_name = build_snapshot_qa_png_filename(
+            &snap.snapshot_id,
+            &snap.payload_sha256,
+            "deliv-card",
+            target,
+            false,
+        );
+        let qa_dir = canonical_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(QA_CACHE_DIR_NAME);
+        fs::create_dir_all(&qa_dir).expect("create qa cache dir");
+        let cached_path = qa_dir.join(&file_name);
+
+        let host = DaemonAgentHost::new(AppState::new_for_test(cfg_dir, tmp.path().to_path_buf()));
+
+        // 1. Poison the cache path with a valid 1x1 JPEG — `render_frame` must reject the
+        //    non-PNG signature, re-render the real 64x48 snapshot, and overwrite atomically.
+        let one_by_one = RgbaImageBuffer::new(1, 1, vec![255, 0, 0, 255]).expect("1x1 rgba");
+        let fake_jpeg = encode_jpg_bytes(&one_by_one, 85).expect("encode 1x1 jpeg");
+        assert!(!fake_jpeg.starts_with(PNG_SIGNATURE));
+        fs::write(&cached_path, &fake_jpeg).expect("write poisoned jpeg");
+
+        let res = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-card".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id.clone()),
+                },
+            )
+            .await
+            .expect("render_frame must ignore poisoned JPEG and re-render genuine PNG");
+        assert_eq!((res.width, res.height), (64, 48));
+        let disk_after_jpeg = fs::read(&cached_path).expect("read overwritten png");
+        assert!(
+            disk_after_jpeg.starts_with(PNG_SIGNATURE),
+            "overwritten cache file must have PNG signature"
+        );
+        let decoded = decode_png_bytes(&disk_after_jpeg).expect("decode overwritten png");
+        assert_eq!((decoded.width, decoded.height), (64, 48));
+
+        // 2. Overwrite the cache path with a valid 1x1 PNG (mismatched dimensions) — `render_frame`
+        //    must reject the dimension mismatch, re-render, and overwrite with a 64x48 PNG.
+        let wrong_dim_png = encode_png_bytes(&one_by_one).expect("encode 1x1 png");
+        assert!(wrong_dim_png.starts_with(PNG_SIGNATURE));
+        fs::write(&cached_path, &wrong_dim_png).expect("write mismatched-dimension png");
+
+        let res2 = host
+            .render_frame(
+                &canonical_dir,
+                RenderFrameRequest {
+                    deliverable_id: "deliv-card".to_string(),
+                    target,
+                    show_safe_zones: false,
+                    snapshot_id: Some(snap.snapshot_id),
+                },
+            )
+            .await
+            .expect("render_frame must ignore mismatched-dimension PNG and re-render");
+        assert_eq!((res2.width, res2.height), (64, 48));
+        let disk_after_mismatch = fs::read(&cached_path).expect("read overwritten png");
+        assert!(disk_after_mismatch.starts_with(PNG_SIGNATURE));
+        let decoded2 = decode_png_bytes(&disk_after_mismatch).expect("decode overwritten png");
+        assert_eq!((decoded2.width, decoded2.height), (64, 48));
     }
 }

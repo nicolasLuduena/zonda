@@ -1662,9 +1662,8 @@ impl ShellState {
                         if is_after {
                             self.turn_compare_after_pixels = Some((key, pixels));
                         }
-                        let ready = self.is_turn_compare_ready();
-                        self.turn_compare.set_loading(!ready);
-                        if ready {
+                        if self.is_turn_compare_ready() {
+                            self.turn_compare.set_loading(false);
                             self.turn_compare.set_error(None);
                         }
                     }
@@ -2359,7 +2358,9 @@ impl ShellState {
             let _ = video.scrub_normalized(mirror.project(), fraction, settle_headless);
             self.refresh_video_live_hud();
         }
-        self.refresh_turn_compare_for_active_target();
+        if settle_headless {
+            self.refresh_turn_compare_for_active_target();
+        }
     }
 
     pub(crate) fn select_deliverable(&mut self, deliverable_id: String) {
@@ -5035,6 +5036,7 @@ impl TranscriptHost for ShellState {
         ) {
             Ok(transaction) => {
                 let project_dir = mirror.project_dir().to_path_buf();
+                self.dismiss_turn_compare();
                 let request_id = self.next_transcript_cut_request_id;
                 self.next_transcript_cut_request_id = request_id.saturating_add(1);
                 self.transcript_panel.set_cut_pending(true);
@@ -5060,6 +5062,7 @@ impl TranscriptHost for ShellState {
         if !matches!(self.status, DaemonStatus::Connected { .. }) || self.active_mirror.is_none() {
             return;
         }
+        self.dismiss_turn_compare();
         self.transcript_panel.set_error(None);
         self.transcript_panel.set_notice(None);
         self.transcript_undo_pending = true;
@@ -8062,8 +8065,12 @@ fn view_video_transport_dock(
             };
             let settle = matches!(d.phase, Phase::Up);
             s.scrub_video_playhead(frac, settle);
-            // Zero view() rebuilds on 120Hz pointer-move scrubbing: update Live<T> & LiveText only.
-            tx.live_only();
+            if settle && s.turn_compare.is_active() {
+                tx.instant();
+            } else {
+                // Zero view() rebuilds on 120Hz pointer-move scrubbing: update Live<T> & LiveText only.
+                tx.live_only();
+            }
         })
         .child(
             el().key("video-playhead-fill")
@@ -10681,6 +10688,254 @@ mod tests {
                     SnapshotRenderTarget::Page { page_index: 1 }
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn turn_compare_older_turn_preserves_error_when_other_snapshot_arrives_before_or_after() {
+        let mut project = Project::new("Compare Error Test", "2026-12-20T00:00:00Z").expect("proj");
+        project.compositions.insert(
+            "comp-social".to_string(),
+            Composition {
+                id: "comp-social".to_string(),
+                name: "Card".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Slide 1".to_string(),
+                        width: 320,
+                        height: 240,
+                        background: ColorRgba::from_u8(16, 24, 40, 255),
+                        layers: Vec::new(),
+                    }],
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-social".to_string(),
+            Deliverable {
+                id: "deliv-social".to_string(),
+                name: "Card PNG".to_string(),
+                composition_id: "comp-social".to_string(),
+                format: ExportFormat::Png,
+                width: 320,
+                height: 240,
+                copy_docs: Vec::new(),
+            },
+        );
+        let proj_dir = PathBuf::from("/tmp/zonda-compare-error-test");
+        let mirror = ReadOnlyMirror::from_parts(proj_dir.clone(), 5, project);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.refresh_active_canvas();
+        let _ = rec.drain_commands();
+
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        };
+        let (deliv_id, target) = state
+            .active_compare_render_target()
+            .expect("active compare render target");
+
+        // Case 1: `pre` fails first, then `post` succeeds — error must stay visible and loading false.
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        let _ = rec.drain_commands();
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRenderFailed {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000001".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            reason: "pre snapshot corrupt".to_string(),
+        });
+        let session = state.turn_compare.active().expect("active");
+        assert!(!session.loading);
+        let pre_err = session.error.clone().expect("pre failure recorded");
+
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000002".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+        });
+        let session = state.turn_compare.active().expect("active");
+        assert!(
+            !session.loading,
+            "receiving one snapshot after the other failed must never re-enter infinite loading"
+        );
+        assert_eq!(
+            session.error.as_deref(),
+            Some(pre_err.as_str()),
+            "receiving the other snapshot must not wipe the recorded error"
+        );
+
+        // Case 2: `post` succeeds first, then `pre` fails — error must be visible and loading false.
+        state.dismiss_turn_compare();
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
+        let _ = rec.drain_commands();
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000002".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![128; 16],
+        });
+        let session = state.turn_compare.active().expect("active");
+        assert!(session.loading);
+        assert!(session.error.is_none());
+
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRenderFailed {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000001".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            reason: "pre snapshot missing".to_string(),
+        });
+        let session = state.turn_compare.active().expect("active");
+        assert!(!session.loading);
+        assert!(session.error.is_some());
+
+        // Case 3: `post` fails first, then `pre` succeeds — error must stay visible and loading false.
+        state.dismiss_turn_compare();
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        let _ = rec.drain_commands();
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRenderFailed {
+            project_dir: proj_dir.clone(),
+            snapshot_id: "snap-000002".to_string(),
+            deliverable_id: deliv_id.clone(),
+            target,
+            reason: "post snapshot missing".to_string(),
+        });
+        let post_err = state
+            .turn_compare
+            .active()
+            .expect("active")
+            .error
+            .clone()
+            .expect("post failure recorded");
+
+        state.apply_bridge_event(BridgeEvent::SnapshotFrameRendered {
+            project_dir: proj_dir,
+            snapshot_id: "snap-000001".to_string(),
+            deliverable_id: deliv_id,
+            target,
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        });
+        let session = state.turn_compare.active().expect("active");
+        assert!(!session.loading);
+        assert_eq!(session.error.as_deref(), Some(post_err.as_str()));
+    }
+
+    #[test]
+    fn turn_compare_video_scrub_refreshes_only_on_settle() {
+        let mut project = Project::new("Timed Compare Scrub", "2026-12-20T00:00:00Z").expect("proj");
+        project.compositions.insert(
+            "comp-v".to_string(),
+            Composition {
+                id: "comp-v".to_string(),
+                name: "Reel".to_string(),
+                body: CompositionKind::Timed {
+                    timeline: zonda_doc::Timeline {
+                        width: 320,
+                        height: 180,
+                        background: ColorRgba::from_u8(0, 0, 0, 255),
+                        frame_rate: zonda_time::FrameRate::FPS_30,
+                        duration: Ticks::from_seconds(2).expect("2s"),
+                        tracks: Vec::new(),
+                    },
+                },
+            },
+        );
+        project.deliverables.insert(
+            "deliv-reel".to_string(),
+            Deliverable {
+                id: "deliv-reel".to_string(),
+                name: "Reel".to_string(),
+                composition_id: "comp-v".to_string(),
+                format: ExportFormat::Mp4,
+                width: 320,
+                height: 180,
+                copy_docs: Vec::new(),
+            },
+        );
+        let proj_dir = PathBuf::from("/tmp/zonda-compare-video-scrub");
+        let controller = VideoPlaybackController::open_for_project_with_settle(
+            &proj_dir,
+            &project,
+            2,
+            None,
+            Some("comp-v"),
+            Ticks::ZERO,
+            false,
+            WakeupSlot::new(),
+            false,
+            false,
+        )
+        .expect("timed controller");
+        let mirror = ReadOnlyMirror::from_parts(proj_dir, 2, project);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.active_static_canvas = None;
+        state.video_playback = Some(controller);
+        let _ = rec.drain_commands();
+
+        let link = TurnSnapshotLink {
+            pre_snapshot_id: "snap-000001".to_string(),
+            post_snapshot_id: "snap-000002".to_string(),
+            pre_revision: 1,
+            post_revision: 2,
+        };
+        state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link);
+        let initial_cmds = rec.drain_commands();
+        assert_eq!(
+            initial_cmds
+                .iter()
+                .filter(|c| matches!(c, BridgeCommand::RenderSnapshotFrame { .. }))
+                .count(),
+            1
+        );
+
+        // Live 120Hz scrubbing (`settle == false`) must NEVER flood DaemonBridge with renders.
+        state.scrub_video_playhead(0.25, false);
+        state.scrub_video_playhead(0.5, false);
+        let move_cmds = rec.drain_commands();
+        assert!(
+            !move_cmds
+                .iter()
+                .any(|c| matches!(c, BridgeCommand::RenderSnapshotFrame { .. })),
+            "non-settling video scrub must not enqueue RenderSnapshotFrame commands"
+        );
+
+        // Settling on pointer release (`settle == true`) refreshes once for the new playhead tick.
+        state.scrub_video_playhead(0.5, true);
+        let settle_targets: Vec<SnapshotRenderTarget> = rec
+            .drain_commands()
+            .into_iter()
+            .filter_map(|cmd| match cmd {
+                BridgeCommand::RenderSnapshotFrame { target, .. } => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(settle_targets.len(), 1);
+        let expected_tick = state
+            .video_playback
+            .as_ref()
+            .expect("vp")
+            .playhead()
+            .as_i64();
+        assert!(expected_tick > 0);
+        assert_eq!(
+            settle_targets[0],
+            SnapshotRenderTarget::Tick {
+                ticks: expected_tick,
+            }
         );
     }
 }
