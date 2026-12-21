@@ -17,13 +17,15 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, broadcast, oneshot, watch};
-use zonda_acp::{ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits};
+use zonda_acp::{
+    ActiveWorkspaceContext, RenderedSessionContext, SessionContextLimits, TurnSnapshotContext,
+};
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, ParseLimits,
-    SmartMedia, inspect_missing_media, load_project_dir, load_project_dir_with_limits,
-    read_bounded_file, read_copy_docs, sha256_bytes, validate_asset_file_name,
-    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
-    verify_existing_child_within_root,
+    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage,
+    PROJECT_FILE_NAME, ParseLimits, SmartMedia, inspect_missing_media, load_project_dir,
+    load_project_dir_with_limits, read_bounded_file, read_copy_docs, resolve_smart_media_path,
+    sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_identifier,
+    validate_label, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
@@ -31,11 +33,14 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    GlobalSkillsState, HttpEndpointPolicy, MediaToolKind, PluginError, PluginParseLimits,
-    PluginRegistry, ProjectSkillsExt, SkillStateScope,
-    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
+    BUILTIN_VIDEO_GEN_STARTER_TOOL_ID, GlobalSkillsState, HttpEndpointPolicy, MediaToolBackend,
+    MediaToolKind, PluginError, PluginParseLimits, PluginRegistry, ProjectSkillsExt,
+    SkillStateScope, build_set_project_skill_enabled_transaction, read_project_skills_ext,
+    validate_skill_id, validate_video_gen_manifest,
 };
-use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
+use zonda_proto::{
+    Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, ImageGenRequest, ImageGenResult, Transaction,
+};
 use zonda_render::{OffscreenGpu, RenderError};
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
@@ -50,34 +55,36 @@ use crate::discovery::{
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
 use crate::inpaint::{
-    InpaintJobContext, PARAM_INPUT_IMAGE_PATH, PARAM_MASK_PATH, PARAM_MODE, PARAM_PROMPT,
-    PARAM_SEED, probe_image_dimensions_bounded, read_checked_cache_mask,
-    resolve_inpaint_target_metadata,
+    InpaintJobContext, PARAM_MASK_PATH, PARAM_MODE, PARAM_PROMPT, PARAM_SEED,
+    probe_image_dimensions_bounded, read_checked_cache_mask, resolve_inpaint_target_metadata,
 };
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
-use crate::media_job::{MediaJobManager, resolve_optional_input_media};
+use crate::media_job::{
+    ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_matte_segment_target,
+    resolve_optional_input_media, resolve_optional_reference_image, run_audio_synth_for_state,
+    validate_video_gen_placement_preflight,
+};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
-    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
-    ChatPermissionAnswerRequest, ChatPermissionAnswerResponse,
-    ChatAgentStatusRequest, ChatAgentStatusResponse, ChatCancelResponse, ChatCloseResponse,
-    ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest, ChatSetConfigResponse,
-    ChatStartRequest, ChatThreadListResponse,
-    ChatThreadRefRequest, ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse,
-    DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
-    ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
-    ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
-    InpaintMediaJobRequest, InstantiateCopyTemplateRequest, MediaJobCancelResponse,
-    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
-    MediaStatusResponse,
-    PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
-    ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
-    RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
-    SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
+    ApplyPlatformPresetRequest, ApplyShaderFilterRequest, AudioSynthDaemonRequest,
+    AudioSynthResponse, ChatAgentInstallRequest, ChatAgentStatusRequest, ChatAgentStatusResponse,
+    ChatCancelResponse, ChatCloseResponse, ChatPermissionAnswerRequest,
+    ChatPermissionAnswerResponse, ChatPromptRequest, ChatPromptResponse, ChatSetConfigRequest,
+    ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadRefRequest,
+    ChatThreadResponse, ConsolidateMediaRequest, ConsolidateMediaResponse, DeleteSecretResponse,
+    ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
+    ExportJobListResponse, ExportJobRefRequest, ExportJobResponse, ExportStartRequest,
+    HealthResponse, ImageGenJobStartRequest, ImportMediaRequest, ImportMediaResponse,
+    InpaintMediaJobRequest, InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest,
+    MediaJobCancelResponse, MediaJobListResponse, MediaJobRefRequest, MediaJobResponse,
+    MediaJobStartRequest, MediaStatusResponse, PluginReloadRequest, PluginsResponse,
+    ProjectDirRequest, ProjectInfoResponse, ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot,
+    RelinkMediaRequest, RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse,
+    SecretsListResponse, SetSecretRequest, SetSecretResponse, ShutdownResponse, SkillToggleRequest,
     SkillToggleResponse, SkillsResponse, SnapshotCreateRequest, SnapshotCreateResponse,
     SnapshotListResponse, SnapshotRestoreRequest, TranscribeMediaRequest, TranscribeMediaResponse,
     TranscriptCutRequest, TranscriptCutResponse, TranscriptDocRequest, TranscriptDocResponse,
-    TxDispatchRequest, TxResponse, WsServerMessage,
+    TxDispatchRequest, TxResponse, VideoGenStartRequest, WsServerMessage,
 };
 use crate::registry::ProjectRegistry;
 use crate::secrets::UserSecretStore;
@@ -882,10 +889,17 @@ pub async fn start_daemon_with_http_policy(
                     .route("/v1/secrets/check", post(handle_check_secret))
                     .route("/v1/secrets/delete", post(handle_delete_secret))
                     .route("/v1/media-jobs/start", post(handle_media_job_start))
+                    .route("/v1/media-jobs/image-gen", post(handle_image_gen_job_start))
+                    .route(
+                        "/v1/media-jobs/matte-segment",
+                        post(handle_matte_segment_job_start),
+                    )
+                    .route("/v1/media-jobs/video-gen", post(handle_video_gen_start))
                     .route("/v1/media-jobs/inpaint", post(handle_media_job_inpaint))
                     .route("/v1/media-jobs/list", post(handle_media_job_list))
                     .route("/v1/media-jobs/get", post(handle_media_job_get))
                     .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
+                    .route("/v1/media-tools/audio-synth", post(handle_audio_synth))
                     .route(MCP_ENDPOINT_PATH, post(handle_mcp))
                     .route("/v1/shutdown", post(handle_shutdown))
                     .route("/v1/ws", get(handle_ws))
@@ -2621,6 +2635,11 @@ pub(crate) async fn start_media_job_for_state(
         .ok_or_else(|| PluginError::ToolNotFound {
             tool_id: req.tool_id.clone(),
         })?;
+    if resolved.tool.kind == zonda_plugin::MediaToolKind::AudioSynth {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "AudioSynth Media Tools must be invoked via /v1/media-tools/audio-synth (or MCP audio_synth)",
+        });
+    }
     if matches!(resolved.tool.kind, MediaToolKind::InpaintEdit) {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "inpaint_edit tools must be started via POST /v1/media-jobs/inpaint or MCP inpaint_edit",
@@ -2631,6 +2650,8 @@ pub(crate) async fn start_media_job_for_state(
             reason: "generic media job params cannot supply mask_path directly",
         });
     }
+
+    crate::media_job::validate_generic_start_request(&resolved.tool, req, state.http_policy)?;
 
     let input_media_path = {
         let mut session = session_lock.lock().await;
@@ -2738,28 +2759,23 @@ pub(crate) async fn start_inpaint_job_for_state(
                 })
                 .await?
         } else {
-            let (w, h) =
-                tokio::task::spawn_blocking(move || probe_image_dimensions_bounded(&src_path_for_probe))
-                    .await
-                    .map_err(|err| DaemonError::Transport {
-                        reason: format!("inpaint pre-flight image probe task failed: {err}"),
-                    })??;
+            let (w, h) = tokio::task::spawn_blocking(move || {
+                probe_image_dimensions_bounded(&src_path_for_probe)
+            })
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("inpaint pre-flight image probe task failed: {err}"),
+            })??;
             (w, h, None)
         };
 
     let mode = req.request.effective_mode();
     let prompt_str = req.request.normalized_prompt().unwrap_or("").to_string();
 
+    // Host-resolved paths (`input_image_path` and `mask_path`) are supplied via `MediaJobExecutionSpec`
+    // and `TempInpaintMaskGuard` (never via caller-style `params`) so reserved host path keys remain
+    // strictly tamper-proof.
     let mut params = BTreeMap::new();
-    params.insert(
-        PARAM_INPUT_IMAGE_PATH.to_string(),
-        serde_json::Value::String(
-            target_meta
-                .source_image_path
-                .to_string_lossy()
-                .into_owned(),
-        ),
-    );
     params.insert(
         PARAM_PROMPT.to_string(),
         serde_json::Value::String(prompt_str),
@@ -2817,6 +2833,374 @@ async fn handle_media_job_inpaint(
     Ok(Json(resp))
 }
 
+pub(crate) async fn start_video_gen_for_state(
+    state: &AppState,
+    req: &VideoGenStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<MediaJobResponse, DaemonError> {
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+    req.request.validate()?;
+
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let resolved_tool = if let Some(explicit_id) = req.request.tool_id.as_deref() {
+        let resolved = registry
+            .media_tool(explicit_id)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: explicit_id.to_string(),
+            })?;
+        if resolved.tool.kind != MediaToolKind::VideoGen {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected Media Tool does not implement kind `video_gen`",
+            });
+        }
+        resolved.tool
+    } else {
+        let mut video_tools: Vec<_> = registry
+            .media_tools()
+            .into_iter()
+            .filter(|t| t.tool.kind == MediaToolKind::VideoGen)
+            .collect();
+        // Prefer higher-precedence PluginSource (ProjectLocal > Global > BuiltIn), then
+        // user-configured custom tools over the unconfigured built-in starter.
+        video_tools.sort_by_key(|t| {
+            (
+                std::cmp::Reverse(t.source),
+                u8::from(t.tool.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID),
+                t.tool.id.clone(),
+            )
+        });
+        video_tools
+            .first()
+            .map(|t| t.tool.clone())
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: BUILTIN_VIDEO_GEN_STARTER_TOOL_ID.to_string(),
+            })?
+    };
+
+    validate_video_gen_manifest(&resolved_tool, state.http_policy)?;
+
+    let (ref_image_path, end_frame_path) = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        let project = session.engine.project();
+        let ref_img = resolve_optional_reference_image(
+            &canonical_dir,
+            project,
+            req.request.reference_image_asset_id.as_deref(),
+            "video_gen.reference_image_asset_id",
+        )?;
+        let end_img = resolve_optional_reference_image(
+            &canonical_dir,
+            project,
+            req.request.end_frame_asset_id.as_deref(),
+            "video_gen.end_frame_asset_id",
+        )?;
+        validate_video_gen_placement_preflight(
+            project,
+            req.request.deliverable_id.as_deref(),
+            req.request.track_id.as_deref(),
+        )?;
+        (ref_img, end_img)
+    };
+
+    state.media_jobs.start_video_gen_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        resolved_tool,
+        req.request.clone(),
+        ref_image_path,
+        end_frame_path,
+        turn_context,
+    )
+}
+
+async fn handle_video_gen_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: VideoGenStartRequest = read_bounded_body_json(body).await?;
+    let resp = start_video_gen_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_matte_segment_job_for_state(
+    state: &AppState,
+    req: &MatteSegmentJobStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<
+    (
+        MediaJobResponse,
+        oneshot::Receiver<Result<zonda_proto::MatteSegmentResult, DaemonError>>,
+    ),
+    DaemonError,
+> {
+    let proto_req = req.to_proto_request();
+    proto_req.validate()?;
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let tool = if let Some(tid) = proto_req.tool_id.as_deref() {
+        let resolved = registry
+            .media_tool(tid)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: tid.to_string(),
+            })?;
+        if resolved.tool.kind != MediaToolKind::MatteSegment {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected media tool does not support matte_segment",
+            });
+        }
+        resolved.tool
+    } else {
+        let matte_tools = registry.media_tools_by_kind(MediaToolKind::MatteSegment);
+        matte_tools
+            .first()
+            .map(|resolved| resolved.tool.clone())
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "no matte_segment media tool is configured",
+            })?
+    };
+
+    let (source_asset_id, source_path, layer_target) = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        resolve_matte_segment_target(&canonical_dir, session.engine.project(), &proto_req)?
+    };
+
+    let mut params = BTreeMap::new();
+    let hint_json = match proto_req.foreground_hint {
+        Some(hint) => {
+            serde_json::to_string(&hint).map_err(|source| DaemonError::MalformedJson { source })?
+        }
+        None => "null".to_string(),
+    };
+    params.insert("hint_json".to_string(), serde_json::Value::String(hint_json));
+    if let Ok(mode_val) = serde_json::to_value(proto_req.apply_mode) {
+        params.insert("apply_mode".to_string(), mode_val);
+    }
+    if let Some(hint) = proto_req.foreground_hint
+        && let Ok(hint_val) = serde_json::to_value(hint)
+    {
+        params.insert("foreground_hint".to_string(), hint_val);
+    }
+
+    state.media_jobs.start_matte_segment_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        tool,
+        params,
+        source_asset_id,
+        source_path,
+        proto_req.apply_mode,
+        layer_target,
+        turn_context,
+    )
+}
+
+async fn handle_matte_segment_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MatteSegmentJobStartRequest = read_bounded_body_json(body).await?;
+    let (resp, _completion_rx) = start_matte_segment_job_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_image_gen_job_for_state(
+    state: &AppState,
+    req: &ImageGenJobStartRequest,
+    turn_context: Option<TurnSnapshotContext>,
+) -> Result<
+    (
+        MediaJobResponse,
+        PathBuf,
+        oneshot::Receiver<Result<ImageGenResult, DaemonError>>,
+        u64,
+    ),
+    DaemonError,
+> {
+    req.request.validate()?;
+    validate_no_traversal(Path::new(&req.project_dir))?;
+    if let Some(cfg) = req.config_dir.as_deref() {
+        validate_no_traversal(Path::new(cfg))?;
+    }
+
+    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // checking active-job guards before trashing a project directory are atomic.
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let resolved_tool = match req.request.tool_id.as_deref() {
+        Some(explicit_id) => {
+            let found = registry
+                .media_tool(explicit_id)
+                .cloned()
+                .ok_or_else(|| PluginError::ToolNotFound {
+                    tool_id: explicit_id.to_string(),
+                })?;
+            match found.tool.kind {
+                MediaToolKind::ImageGen => found.tool,
+                MediaToolKind::Transcribe
+                | MediaToolKind::MatteSegment
+                | MediaToolKind::AudioSynth
+                | MediaToolKind::VideoGen
+                | MediaToolKind::InpaintEdit => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "specified tool_id does not implement the image_gen capability",
+                    });
+                }
+            }
+        }
+        None => {
+            let image_tools: Vec<_> = registry
+                .media_tools()
+                .into_iter()
+                .filter(|t| t.tool.kind == MediaToolKind::ImageGen)
+                .collect();
+            match image_tools.as_slice() {
+                [] => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "no image_gen media tool is configured; install a declarative image_gen manifest and configure its key in Providers & Keys",
+                    });
+                }
+                [single] => single.tool.clone(),
+                _ => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "multiple image_gen media tools are installed; specify an explicit tool_id",
+                    });
+                }
+            }
+        }
+    };
+
+    let tool_timeout_ms = match resolved_tool.effective_backend() {
+        MediaToolBackend::Subprocess(cfg) => cfg.timeout_ms,
+        MediaToolBackend::HttpAsync(cfg) => cfg.timeout_ms,
+    };
+
+    let reference_paths = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        let project = session.engine.project();
+
+        let mut refs = Vec::with_capacity(req.request.reference_asset_ids.len());
+        for ref_id in &req.request.reference_asset_ids {
+            let media = project.media.get(ref_id).ok_or_else(|| {
+                DaemonError::Doc(DocError::MissingReference {
+                    kind: "smart_media",
+                    id: ref_id.clone(),
+                })
+            })?;
+            let resolved = resolve_smart_media_path(&canonical_dir, media)?;
+            if !resolved.is_file() {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "reference Smart Media backing file does not exist on disk",
+                });
+            }
+            refs.push(resolved);
+        }
+
+        if let Some(target) = &req.request.placement {
+            let _ = resolve_image_gen_placement(project, target)?;
+        }
+        refs
+    };
+
+    let (resp, completion_rx) = state.media_jobs.start_image_gen_job(
+        state.clone(),
+        canonical_dir.clone(),
+        cfg_dir,
+        resolved_tool,
+        &req.request,
+        ImageGenJobOptions {
+            placement: req.request.placement.clone(),
+            reference_paths,
+            turn_context,
+        },
+    )?;
+
+    Ok((resp, canonical_dir, completion_rx, tool_timeout_ms))
+}
+
+pub(crate) async fn run_image_gen_for_state(
+    state: &AppState,
+    project_dir: &Path,
+    request: ImageGenRequest,
+    turn_context: Option<TurnSnapshotContext>,
+    config_dir: Option<String>,
+) -> Result<ImageGenResult, DaemonError> {
+    let start_req = ImageGenJobStartRequest {
+        project_dir: project_dir.to_string_lossy().into_owned(),
+        request,
+        config_dir,
+    };
+    let (resp, canonical_dir, completion_rx, tool_timeout_ms) =
+        start_image_gen_job_for_state(state, &start_req, turn_context).await?;
+    let wait_budget = Duration::from_millis(tool_timeout_ms.saturating_add(30_000));
+    match tokio::time::timeout(wait_budget, completion_rx).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) => Err(DaemonError::Transport {
+            reason: "image_gen worker exited before reporting completion".to_string(),
+        }),
+        Err(_) => {
+            let _ = state
+                .media_jobs
+                .cancel_job(&canonical_dir, resp.job.job_id.as_str(), &state.ws_tx);
+            Err(DaemonError::Transport {
+                reason: format!(
+                    "image_gen job timed out after {} ms",
+                    wait_budget.as_millis()
+                ),
+            })
+        }
+    }
+}
+
+async fn handle_image_gen_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: ImageGenJobStartRequest = read_bounded_body_json(body).await?;
+    let (resp, _canonical_dir, _completion_rx, _timeout_ms) =
+        start_image_gen_job_for_state(&state, &req, None).await?;
+    Ok(Json(resp))
+}
+
 async fn handle_media_job_list(
     State(state): State<AppState>,
     body: Body,
@@ -2845,6 +3229,22 @@ async fn handle_media_job_cancel(
     let resp = state
         .media_jobs
         .cancel_job(&canonical_dir, &req.job_id, &state.ws_tx)?;
+    Ok(Json(resp))
+}
+
+async fn handle_audio_synth(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<AudioSynthResponse>, ApiError> {
+    let req: AudioSynthDaemonRequest = read_bounded_body_json(body).await?;
+    let resp = run_audio_synth_for_state(
+        &state,
+        &req.project_dir,
+        req.request,
+        req.config_dir.as_deref(),
+        None,
+    )
+    .await?;
     Ok(Json(resp))
 }
 

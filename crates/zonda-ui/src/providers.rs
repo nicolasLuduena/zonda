@@ -466,89 +466,14 @@ pub(crate) fn view_providers_drawer_with_overlays(
             .min_w(0.0)
             .gap(12.0);
         for job in s.media_jobs.jobs() {
-            let state_text = catalog.lookup(media_job_state_key(&job.state));
-            let pct = media_job_progress_percent(&job.state);
-            let mut pct_args = FluentArgs::new();
-            pct_args.set("percent", i64::from(pct));
-            let pct_label = catalog.lookup_args("media-job-progress-percent", &pct_args);
-            let job_id_for_cancel = job.job_id.clone();
-            let row_key = format!("media-job-row-{}", sanitize_key_segment(&job.job_id));
-            let bar_key = format!("media-job-bar-{}", sanitize_key_segment(&job.job_id));
-            let state_color = match job.state {
-                MediaJobState::Succeeded { .. } => t.status_ok,
-                MediaJobState::Failed { .. } => t.status_error,
-                MediaJobState::Cancelled => t.text_secondary,
-                MediaJobState::Queued | MediaJobState::Running { .. } => t.accent_amber,
-            };
-
-            let top_row = row()
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(job.tool_id.clone())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(DirectionCTheme::mono_tabular(11.5, 600.0))
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(state_text)
-                        .font(DirectionCTheme::sans(11.0, 600.0))
-                        .color(state_color),
-                );
-
-            let mut progress_row = row()
-                .w_full()
-                .min_w(0.0)
-                .h(24.0)
-                .items_center()
-                .justify_between()
-                .gap(8.0)
-                .child(
-                    text(pct_label)
-                        .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                        .color(t.text_secondary),
-                );
-
-            if !job.state.is_terminal() {
-                let cancel_key = format!(
-                    "btn-media-job-cancel-{}",
-                    sanitize_key_segment(&job.job_id)
-                );
-                progress_row = progress_row.child(
-                    zonda_button_quiet(cancel_label.clone(), kit)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                            tx.instant();
-                            s.trigger_cancel_media_job(job_id_for_cancel.clone());
-                        })
-                        .build(kit)
-                        .key(cancel_key),
-                );
-            }
-
-            let job_card = col()
-                .key(row_key)
-                .w_full()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(top_row)
-                .child(progress_row)
-                .child(
-                    Progress::new(Some(f32::from(pct) / 100.0))
-                        .height(5.0)
-                        .color(state_color)
-                        .track_color(t.bg_input)
-                        .build(kit)
-                        .key(bar_key)
-                        .w(PROGRESS_TRACK_W),
-                );
-
-            jobs_col = jobs_col.child(job_card);
+            jobs_col = jobs_col.child(view_media_job_card(
+                job,
+                "media-job",
+                &cancel_label,
+                catalog,
+                &t,
+                kit,
+            ));
         }
         jobs_section = jobs_section.child(jobs_col);
     }
@@ -600,6 +525,97 @@ pub(crate) fn view_providers_drawer_with_overlays(
         .child(drawer_panel);
 
     overlays.push(backdrop);
+}
+
+/// Renders a single Media Job progress card (tool ID, localized status, percentage,
+/// active cancellation button, and progress bar) shared by the Providers and Generate Video drawers.
+pub(crate) fn view_media_job_card(
+    job: &MediaJobRecord,
+    key_prefix: &str,
+    cancel_label: &str,
+    catalog: &I18nCatalog,
+    t: &DirectionCTheme,
+    kit: &Kit,
+) -> El {
+    let state_text = catalog.lookup(media_job_state_key(&job.state));
+    let pct = media_job_progress_percent(&job.state);
+    let mut pct_args = FluentArgs::new();
+    pct_args.set("percent", i64::from(pct));
+    let pct_label = catalog.lookup_args("media-job-progress-percent", &pct_args);
+    let job_id_for_cancel = job.job_id.clone();
+    let seg = sanitize_key_segment(&job.job_id);
+    let row_key = format!("{key_prefix}-row-{seg}");
+    let bar_key = format!("{key_prefix}-bar-{seg}");
+    let state_color = match job.state {
+        MediaJobState::Succeeded { .. } => t.status_ok,
+        MediaJobState::Failed { .. } => t.status_error,
+        MediaJobState::Cancelled => t.text_secondary,
+        MediaJobState::Queued | MediaJobState::Running { .. } => t.accent_amber,
+    };
+
+    let top_row = row()
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(job.tool_id.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(DirectionCTheme::mono_tabular(11.5, 600.0))
+                .color(t.text_primary),
+        )
+        .child(
+            text(state_text)
+                .font(DirectionCTheme::sans(11.0, 600.0))
+                .color(state_color),
+        );
+
+    let mut progress_row = row()
+        .w_full()
+        .min_w(0.0)
+        .h(24.0)
+        .items_center()
+        .justify_between()
+        .gap(8.0)
+        .child(
+            text(pct_label)
+                .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                .color(t.text_secondary),
+        );
+
+    if !job.state.is_terminal() {
+        let cancel_key = format!("btn-{key_prefix}-cancel-{seg}");
+        progress_row = progress_row.child(
+            zonda_button_quiet(cancel_label.to_string(), kit)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+                    tx.instant();
+                    s.trigger_cancel_media_job(job_id_for_cancel.clone());
+                })
+                .build(kit)
+                .key(cancel_key),
+        );
+    }
+
+    col()
+        .key(row_key)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(top_row)
+        .child(progress_row)
+        .child(
+            Progress::new(Some(f32::from(pct) / 100.0))
+                .height(5.0)
+                .color(state_color)
+                .track_color(t.bg_input)
+                .build(kit)
+                .key(bar_key)
+                .w(PROGRESS_TRACK_W),
+        )
 }
 
 #[cfg(test)]

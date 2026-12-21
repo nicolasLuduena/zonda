@@ -5,6 +5,11 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use zonda_proto::{
+    AudioSynthRequest, AudioSynthResult, ImageGenPlacement, ImageGenRequest, ImageGenResult,
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult, VideoGenRequest,
+    VideoGenResult,
+};
 use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
 
 use crate::bounds::validate_no_traversal;
@@ -102,11 +107,19 @@ pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
 pub const MCP_TOOL_MEDIA_JOB_STATUS: &str = "media_job_status";
 /// Canonical MCP tool name for cancelling a tracked asynchronous Media Job.
 pub const MCP_TOOL_MEDIA_JOB_CANCEL: &str = "media_job_cancel";
+/// Canonical MCP tool name for generating a raster image via an installed `image_gen` Media Tool.
+pub const MCP_TOOL_GENERATE_IMAGE: &str = "generate_image";
+/// Canonical MCP tool name for non-destructive AI background removal / RGBA PNG cutout.
+pub const MCP_TOOL_MATTE_SEGMENT: &str = "matte_segment";
+/// Canonical MCP tool name for synthesizing voiceover audio from text or a Copy Doc.
+pub const MCP_TOOL_AUDIO_SYNTH: &str = "audio_synth";
+/// Canonical MCP tool name for starting an asynchronous AI video generation (`video_gen`) job.
+pub const MCP_TOOL_VIDEO_GEN: &str = "video_gen";
 /// Canonical MCP tool name for non-destructive masked image Erase or Generative Fill (`inpaint_edit`).
 pub const MCP_TOOL_INPAINT_EDIT: &str = "inpaint_edit";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 39] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 43] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -145,6 +158,10 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 39] = [
     MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_MEDIA_JOB_STATUS,
     MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_GENERATE_IMAGE,
+    MCP_TOOL_MATTE_SEGMENT,
+    MCP_TOOL_AUDIO_SYNTH,
+    MCP_TOOL_VIDEO_GEN,
     MCP_TOOL_INPAINT_EDIT,
 ];
 
@@ -737,6 +754,50 @@ pub trait AgentHost: Send + Sync {
         capability_not_implemented()
     }
 
+    /// Generates a raster image through an installed `image_gen` Media Tool, imports it into
+    /// `<project>/assets/` with provenance, and optionally places an undoable Image Layer on a Page.
+    fn generate_image<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: ImageGenRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, ImageGenResult> {
+        capability_not_implemented()
+    }
+
+    /// Runs a configured `matte_segment` Media Tool to produce an RGBA PNG cutout non-destructively,
+    /// importing it into `<project>/assets/` with provenance and optionally swapping or layering it.
+    fn matte_segment<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: MatteSegmentRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, MatteSegmentResult> {
+        capability_not_implemented()
+    }
+
+    /// Synthesizes voiceover audio from inline text or a Copy Doc via a configured `audio_synth`
+    /// Media Tool, probes exact duration in `zonda-time` ticks, imports it non-destructively into
+    /// Smart Media with provenance, and optionally places an audio Clip on a timed Composition.
+    fn audio_synth<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: AudioSynthRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, AudioSynthResult> {
+        capability_not_implemented()
+    }
+
+    /// Starts a tracked asynchronous AI video generation (`video_gen`) Media Job.
+    fn video_gen<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: VideoGenRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        capability_not_implemented()
+    }
+
     /// Starts a non-destructive masked image Magic Erase or Generative Fill (`inpaint_edit`) Media Job.
     fn inpaint_edit<'a>(
         &'a self,
@@ -748,7 +809,7 @@ pub trait AgentHost: Send + Sync {
     }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 39 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 43 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -828,7 +889,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RUN_MEDIA_TOOL.to_string(),
-            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`, `start_media_job`); source media files are never mutated.".to_string(),
+            description: "Run a non-destructive project-scoped media tool (`list_media`, `verify_media`, `probe_media`, `transcribe_media`, `start_media_job`, `image_gen`); source media files are never mutated.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -840,7 +901,8 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                             "verify_media",
                             "probe_media",
                             "transcribe_media",
-                            "start_media_job"
+                            "start_media_job",
+                            "image_gen"
                         ]
                     },
                     "args": { "type": "object" }
@@ -1450,6 +1512,240 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["job_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_GENERATE_IMAGE.to_string(),
+            description: "Generate a raster image (PNG, JPG, or WebP) via a configured `image_gen` Media Tool (discoverable with `list_plugins`), import it non-destructively into `<project>/assets/` via Smart Media with sanitized provenance, and optionally place it as an undoable Image Layer on a target Deliverable Page.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional installed `image_gen` Media Tool ID; omit when exactly one `image_gen` tool is configured."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Bounded UTF-8 text prompt describing the image to generate."
+                    },
+                    "negative_prompt": {
+                        "type": "string",
+                        "description": "Optional bounded negative prompt describing elements to avoid."
+                    },
+                    "width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional target pixel width (must be paired with `height`)."
+                    },
+                    "height": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional target pixel height (must be paired with `width`)."
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "description": "Optional target aspect ratio in `W:H` format (for example `1:1`, `4:5`, `9:16`, `16:9`)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional deterministic generation seed."
+                    },
+                    "reference_asset_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional read-only Smart Media IDs resolved to local paths as references."
+                    },
+                    "placement": {
+                        "type": "object",
+                        "properties": {
+                            "deliverable_id": { "type": "string" },
+                            "page_index": { "type": "integer", "minimum": 0 },
+                            "layer_name": { "type": "string" }
+                        },
+                        "required": ["deliverable_id"],
+                        "additionalProperties": false,
+                        "description": "Optional target Deliverable Page where an undoable Image Layer will be placed atomically."
+                    }
+                },
+                "required": ["prompt"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_MATTE_SEGMENT.to_string(),
+            description: "Remove the background from an image Smart Media asset or Image Layer non-destructively via a configured `matte_segment` Media Tool, importing an RGBA PNG cutout into `<project>/assets/` with provenance and optionally applying `replace_layer_asset` or `add_layer_above` atomically while preserving `Transform2D`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "asset_id": {
+                        "type": "string",
+                        "description": "Source image Smart Media asset ID (optional when `layer_id` targets an Image Layer)."
+                    },
+                    "composition_id": {
+                        "type": "string",
+                        "description": "Optional static Composition ID containing the target Image Layer."
+                    },
+                    "page_id": {
+                        "type": "string",
+                        "description": "Optional static Page ID containing the target Image Layer."
+                    },
+                    "layer_id": {
+                        "type": "string",
+                        "description": "Target Image Layer ID (required for `replace_layer_asset` and `add_layer_above`)."
+                    },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional configured `matte_segment` Media Tool ID; omit to auto-select the configured tool."
+                    },
+                    "foreground_hint": {
+                        "type": "object",
+                        "description": "Optional normalized foreground subject hint (`point` or `box` in [0.0, 1.0]).",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "point" },
+                                    "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                    "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                                },
+                                "required": ["kind", "x", "y"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "box" },
+                                    "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                    "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                    "width": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+                                    "height": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
+                                },
+                                "required": ["kind", "x", "y", "width", "height"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "apply_mode": {
+                        "type": "string",
+                        "enum": ["import_only", "replace_layer_asset", "add_layer_above"],
+                        "description": "How to apply the imported RGBA cutout asset (`import_only`, `replace_layer_asset`, or `add_layer_above`)."
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_AUDIO_SYNTH.to_string(),
+            description: "Synthesize voiceover audio from inline UTF-8 text or a Markdown Copy Doc (`docs/*.md`) via a configured local or BYOK `audio_synth` Media Tool, probe its exact duration in `zonda-time` ticks, import it non-destructively into `<project>/assets/` with provenance, and optionally place an audio Clip onto a timed Composition's audio Track inside an atomic Transaction.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": {
+                        "type": "string",
+                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "Bounded inline UTF-8 narration text (mutually exclusive with `copy_doc_path`)."
+                    },
+                    "copy_doc_path": {
+                        "type": "string",
+                        "description": "Canonical project-relative Copy Doc path under `docs/*.md` (mutually exclusive with `text`)."
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "Generic BCP-47 language tag (for example `en`, `es-419`, `ja`, `fr-CA`, or `pt-BR`)."
+                    },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional registered `audio_synth` Media Tool identifier; defaults to the first configured `audio_synth` tool."
+                    },
+                    "voice_id": {
+                        "type": "string",
+                        "description": "Optional provider-specific voice identifier."
+                    },
+                    "speed": {
+                        "type": "number",
+                        "minimum": 0.25,
+                        "maximum": 4.0,
+                        "description": "Optional finite speech speed multiplier within `[0.25, 4.0]`."
+                    },
+                    "deliverable_id": {
+                        "type": "string",
+                        "description": "Optional timed Deliverable identifier to place the generated audio Clip onto."
+                    },
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional target audio Track identifier (requires `deliverable_id`; created automatically if not present)."
+                    },
+                    "timeline_start_ticks": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional exact `zonda-time` integer start tick (705_600_000 ticks/sec; requires `deliverable_id`, defaults to `0`)."
+                    }
+                },
+                "required": ["language"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_VIDEO_GEN.to_string(),
+            description: "Start a tracked asynchronous AI video generation (`video_gen`) Media Job via a configured BYOK HTTPS/poll provider or local CLI tool, importing the probed video non-destructively into `<project>/assets/` with provenance and optionally placing an atomic undoable video Clip (plus linked AudioClip when audio is present) onto a timed Composition's Timeline at exact `zonda-time` ticks. Poll completion with `media_job_status`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional Media Tool plugin identifier (`kind: video_gen`)."
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Bounded UTF-8 text prompt describing the video to generate (1..=4096 bytes)."
+                    },
+                    "reference_image_asset_id": {
+                        "type": "string",
+                        "description": "Optional Smart Media image asset ID used read-only as start/reference frame."
+                    },
+                    "end_frame_asset_id": {
+                        "type": "string",
+                        "description": "Optional Smart Media image asset ID used read-only as end frame."
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "description": "Optional aspect ratio in `W:H` format (for example `16:9` or `9:16`)."
+                    },
+                    "duration_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "Optional target clip duration in whole seconds (1..=60)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional deterministic provider seed."
+                    },
+                    "deliverable_id": {
+                        "type": "string",
+                        "description": "Optional timed Deliverable ID to place the generated clip onto its Timeline."
+                    },
+                    "track_id": {
+                        "type": "string",
+                        "description": "Optional existing video Track ID on the Deliverable's Timeline."
+                    },
+                    "timeline_start_ticks": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional exact non-negative `zonda-time` start tick on the Timeline (705_600_000 ticks/sec)."
+                    }
+                },
+                "required": ["prompt"],
                 "additionalProperties": false
             }),
         },

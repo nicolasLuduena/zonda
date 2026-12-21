@@ -20,7 +20,6 @@ use crate::media_job::allocate_checked_cache_temp_path;
 pub const INPAINT_MASKS_CACHE_SUBDIR: &str = "inpaint_masks";
 
 /// Canonical placeholder / provenance parameter keys for `inpaint_edit` jobs.
-pub(crate) const PARAM_INPUT_IMAGE_PATH: &str = "input_image_path";
 pub(crate) const PARAM_MASK_PATH: &str = "mask_path";
 pub(crate) const PARAM_PROMPT: &str = "prompt";
 pub(crate) const PARAM_MODE: &str = "mode";

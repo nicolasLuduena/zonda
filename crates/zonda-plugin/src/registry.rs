@@ -15,9 +15,10 @@ use crate::brand_kit::{
     BRAND_KIT_MANIFEST_FILE_NAME, BrandKitManifest, check_optional_logo_within_root,
 };
 use crate::builtin::{
-    BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID, builtin_brand_kit_manifests,
-    builtin_caption_styles_manifest, builtin_platform_presets_manifest,
-    builtin_shader_pack_manifest, builtin_social_copy_manifest, builtin_starter_skills,
+    BUILTIN_BRAND_KITS_PLUGIN_ID, BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID, BUILTIN_WHISPER_PLUGIN_ID,
+    builtin_brand_kit_manifests, builtin_caption_styles_manifest,
+    builtin_platform_presets_manifest, builtin_shader_pack_manifest, builtin_social_copy_manifest,
+    builtin_starter_skills, builtin_video_gen_starter_manifest,
     builtin_whisper_media_tool_manifest,
 };
 use crate::caption_style::{
@@ -26,7 +27,7 @@ use crate::caption_style::{
 };
 use crate::error::PluginError;
 use crate::manifest::{PlatformPreset, PluginManifest, PluginParseLimits};
-use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolManifest};
+use crate::media_tool::{MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolKind, MediaToolManifest};
 use crate::media_tool_general::HttpEndpointPolicy;
 use crate::shader_pack::{
     ApplyClipTransitionOptions, ApplyShaderFilterOptions, SHADER_PACK_MANIFEST_FILE_NAME,
@@ -270,6 +271,14 @@ impl PluginRegistry {
             PluginSource::BuiltIn,
         );
 
+        let builtin_video_gen = builtin_video_gen_starter_manifest();
+        builtin_video_gen.validate()?;
+        registry.register_media_tool(
+            builtin_video_gen,
+            BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID.to_string(),
+            PluginSource::BuiltIn,
+        );
+
         for skill in builtin_starter_skills()? {
             registry.register_skill(skill, SkillSource::Builtin, None);
         }
@@ -353,12 +362,20 @@ impl PluginRegistry {
         self.brand_kits.get(id)
     }
 
-    /// Returns all active external-process Media Tools sorted deterministically by tool ID.
+    /// Returns all active Media Tools sorted deterministically by tool ID.
     pub fn media_tools(&self) -> Vec<&ResolvedMediaTool> {
         self.media_tools.values().collect()
     }
 
-    /// Looks up an active external-process Media Tool by ID.
+    /// Returns all active Media Tools matching `kind` sorted deterministically by tool ID.
+    pub fn media_tools_by_kind(&self, kind: MediaToolKind) -> Vec<&ResolvedMediaTool> {
+        self.media_tools
+            .values()
+            .filter(|resolved| resolved.tool.kind == kind)
+            .collect()
+    }
+
+    /// Looks up an active Media Tool by ID.
     pub fn media_tool(&self, id: &str) -> Option<&ResolvedMediaTool> {
         self.media_tools.get(id)
     }

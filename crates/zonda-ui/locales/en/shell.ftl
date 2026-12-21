@@ -767,6 +767,84 @@ media-job-progress-percent = { $percent }%
 media-job-active-indicator = Media Jobs ({ $count })
 media-jobs-action-failed = Media job action failed: { $reason }
 
+# AI Background Removal & Cutout (matte_segment)
+cmd-category-layer = Layer
+cmd-layer-remove-background-title = Remove Background
+inspector-remove-background-button = Remove Background
+matte-segment-setup-hint = Configure a matte_segment Media Tool plugin to enable background removal.
+matte-segment-running-hint = Removing background…
+matte-segment-select-image-hint = Select an Image layer to remove its background.
+matte-segment-replace-layer-label = Replace Layer Asset
+matte-segment-add-layer-above-label = Add Cutout Above
+matte-segment-import-only-label = Import Cutout Only
+
+# AI Image Generation (image_gen) drawer, Smart Media trigger, and Command Palette
+image-gen-open-button = Generate Image
+image-gen-drawer-title = Generate Image
+image-gen-drawer-close = Close
+image-gen-tool-label = Image generator
+image-gen-prompt-label = Prompt
+image-gen-prompt-placeholder = Describe the image to generate…
+image-gen-negative-prompt-label = Negative prompt (optional)
+image-gen-aspect-ratio-label = Aspect ratio
+image-gen-place-on-page-label = Place on active page
+image-gen-submit-button = Generate Image
+image-gen-setup-hint-title = No image generator configured
+image-gen-setup-hint-body = Add a local or bring-your-own-key image generator manifest in your plugins folder, then save your API key in Providers & Keys.
+image-gen-open-providers-button = Open Providers & Keys
+image-gen-started-notice = Image generation started. Watch progress in Media Jobs.
+image-gen-err-empty-prompt = Enter a prompt before generating an image.
+image-gen-err-prompt-too-long = Prompt exceeds the maximum supported length.
+image-gen-err-negative-prompt-too-long = Negative prompt exceeds the maximum supported length.
+image-gen-err-invalid-request = Check your prompt, aspect ratio, and target selection before generating.
+image-gen-err-no-tool = Configure an image generator before generating an image.
+image-gen-palette-subtitle-ready = Generate a raster image with a configured Media Tool
+image-gen-palette-subtitle-setup = Configure a BYOK or local image generator in Providers & Keys
+
+# AI Voiceover & TTS (audio_synth)
+cmd-category-media = Media
+cmd-audio-synth-generate-title = Generate Voiceover
+copy-doc-generate-voiceover-btn = Generate Voiceover
+copy-doc-generate-voiceover-tooltip = Synthesize voiceover audio from this Copy Doc
+audio-synth-completed-notice = Generated voiceover at { $path }.
+audio-synth-failed-notice = Voiceover synthesis failed: { $reason }
+copy-doc-err-invalid-voiceover-request = Voiceover parameters are invalid for this Copy Doc.
+
+# AI Video Generation (video_gen) UI
+cmd-media-generate-video-title = Generate Video
+video-gen-trigger-button = Generate Video
+video-gen-drawer-title = Generate Video
+video-gen-drawer-close = Close
+video-gen-prompt-label = Prompt
+video-gen-prompt-placeholder = Describe the video clip you want to generate…
+video-gen-aspect-ratio-label = Aspect ratio
+video-gen-aspect-ratio-placeholder = 16:9
+video-gen-duration-label = Duration (s)
+video-gen-duration-placeholder = 4
+video-gen-seed-label = Seed
+video-gen-seed-placeholder = 42
+video-gen-reference-image-label = Reference image asset ID
+video-gen-reference-image-placeholder = media-ref
+video-gen-end-frame-label = End frame asset ID
+video-gen-end-frame-placeholder = media-end
+video-gen-track-id-label = Target track ID (optional)
+video-gen-track-id-placeholder = track-v1
+video-gen-timeline-start-label = Start position (ticks): { $ticks }
+video-gen-place-on-timeline-label = Place on Timeline
+video-gen-submit-button = Generate Video
+video-gen-jobs-heading = Video generation jobs
+video-gen-jobs-empty = No video generation jobs in this project yet.
+video-gen-err-empty-prompt = Enter a prompt before generating a video.
+video-gen-err-prompt-too-long = Prompt exceeds the 4096-byte maximum length.
+video-gen-err-invalid-aspect-ratio = Aspect ratio must use positive W:H format (for example 16:9).
+video-gen-err-invalid-duration = Duration must be a whole number of seconds between 1 and 60.
+video-gen-err-invalid-seed = Seed must be a non-negative whole number.
+video-gen-err-negative-start-ticks = Timeline start position cannot be negative.
+video-gen-err-no-timed-deliverable = Select or create a timed Deliverable before placing a video clip on the Timeline.
+video-gen-err-invalid-field = One or more optional identifiers are invalid.
+video-gen-started-notice = Video generation job { $jobId } started.
+
+# AI Image Inpaint & Magic Erase (inpaint_edit) Mask Overlay Mode
 inpaint-mask-overlay-title = Mask Overlay Mode
 inpaint-mask-tool-rect = Box
 inpaint-mask-tool-brush = Brush
