@@ -350,14 +350,7 @@ impl TextEngine {
             return Ok(None);
         }
 
-        let layout_width = layer
-            .max_width
-            .map_or_else(
-                || layout.full_width().max(layout.width()),
-                |mw| mw.max(layout.full_width()),
-            )
-            .max(1.0);
-        let layout_height = layout.height().max(1.0);
+        let [layout_width, layout_height] = compute_text_layout_bounds(&layout, layer.max_width);
 
         if !layout_width.is_finite()
             || !layout_height.is_finite()

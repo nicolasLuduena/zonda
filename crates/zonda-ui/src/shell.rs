@@ -27,8 +27,9 @@ use crate::canvas_transform::{
     StaticTextMeasurements, TextSafeMarginStatus, ViewportEffectSiteMetrics,
     apply_preview_transform_to_scene, compute_layer_bounds,
     compute_selected_layer_overlay_with_size,
-    compute_text_safe_margin_overlays_from_measurements, hit_test_scale_handle, layer_natural_size,
-    measure_page_text_layers, text_overflow_badge_key, text_safe_margin_frame_key,
+    compute_text_safe_margin_overlays_from_measurements, hit_test_scale_handle,
+    layer_natural_size_for_page, measure_page_text_layers, text_overflow_badge_key,
+    text_safe_margin_frame_key,
 };
 use crate::chat::{
     BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatAttachmentBlockKind,
@@ -2937,7 +2938,8 @@ impl ShellState {
                                 if !layer.visible || layer.locked {
                                     return None;
                                 }
-                                let nat = layer_natural_size(proj, layer)?;
+                                let nat =
+                                    layer_natural_size_for_page(proj, Some(comp_id), &page.id, layer)?;
                                 let bounds = compute_layer_bounds(nat, layer.transform)?;
                                 let handle = hit_test_scale_handle(
                                     &bounds,
@@ -2994,7 +2996,9 @@ impl ShellState {
                 let Some(layer) = page.layers.iter().find(|l| l.id == sel_id) else {
                     return;
                 };
-                let Some(nat) = layer_natural_size(proj, layer) else {
+                let Some(nat) =
+                    layer_natural_size_for_page(proj, Some(comp_id), &page.id, layer)
+                else {
                     return;
                 };
                 let Some(bounds) = compute_layer_bounds(nat, layer.transform) else {
@@ -6541,7 +6545,6 @@ fn view_static_gpu_viewport(
                         .px(6.0)
                         .py(2.0)
                         .fill(t.status_error_soft)
-                        .border(1.0, t.status_error)
                         .child(
                             text(badge_text)
                                 .max_w(max_badge_w)

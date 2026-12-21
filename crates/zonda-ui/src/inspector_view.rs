@@ -629,7 +629,6 @@ fn view_layer_inspector(
                         .px(8.0)
                         .py(6.0)
                         .fill(t.status_error_soft)
-                        .border(1.0, t.status_error)
                         .gap(2.0)
                         .child(
                             text(badge_title)
@@ -644,8 +643,8 @@ fn view_layer_inspector(
                                 .w_full()
                                 .min_w(0.0)
                                 .truncate()
-                                .font(DirectionCTheme::mono_tabular(10.0, 500.0))
-                                .color(t.text_secondary),
+                                .font(DirectionCTheme::sans(11.0, 400.0))
+                                .color(t.text_primary),
                         ),
                 );
             }

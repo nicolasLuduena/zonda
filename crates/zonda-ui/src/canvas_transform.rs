@@ -500,7 +500,9 @@ impl CanvasManipulationState {
             self.selected_layer_id = None;
             return None;
         }
-        let Some(natural_size) = layer_natural_size(project, layer) else {
+        let Some(natural_size) =
+            layer_natural_size_for_page(project, Some(composition_id), &page.id, layer)
+        else {
             self.selected_layer_id = None;
             return None;
         };
@@ -541,7 +543,9 @@ impl CanvasManipulationState {
         if !layer.visible || layer.locked || layer.transform.validate().is_err() {
             return false;
         }
-        let Some(natural_size) = layer_natural_size(project, layer) else {
+        let Some(natural_size) =
+            layer_natural_size_for_page(project, Some(composition_id), &page.id, layer)
+        else {
             return false;
         };
 
@@ -821,24 +825,9 @@ fn resolve_text_layer_with_bindings(
     })
 }
 
-fn measure_resolved_text_natural_size(
-    text: &str,
-    language: &str,
-    style: &TextStyle,
-) -> Option<[f32; 2]> {
+fn estimate_text_natural_size_fallback(text: &str, style: &TextStyle) -> Option<[f32; 2]> {
     if !style.font_size.is_finite() || style.font_size <= 0.0 {
         return None;
-    }
-    if let Ok([w, h]) = zonda_render::measure_text_layout_bounds(text, language, style)
-        && w.is_finite()
-        && h.is_finite()
-        && w > 0.0
-        && h > 0.0
-    {
-        if text.trim().is_empty() {
-            return Some([w.max(1.0), h.max(1.0)]);
-        }
-        return Some([w, h]);
     }
     let font_size = style.font_size;
     let char_advance = font_size * 0.6;
@@ -883,7 +872,29 @@ fn measure_resolved_text_natural_size(
     Some([width, height])
 }
 
-fn layer_natural_size_for_page(
+fn measure_resolved_text_natural_size(
+    text: &str,
+    language: &str,
+    style: &TextStyle,
+) -> Option<[f32; 2]> {
+    if !style.font_size.is_finite() || style.font_size <= 0.0 {
+        return None;
+    }
+    if let Ok([w, h]) = zonda_render::measure_text_layout_bounds(text, language, style)
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+    {
+        if text.trim().is_empty() {
+            return Some([w.max(1.0), h.max(1.0)]);
+        }
+        return Some([w, h]);
+    }
+    estimate_text_natural_size_fallback(text, style)
+}
+
+pub(crate) fn layer_natural_size_for_page(
     project: &Project,
     composition_id: Option<&str>,
     page_id: &str,
@@ -953,11 +964,7 @@ pub(crate) fn evaluate_single_text_layer_overflow(
     let (natural_size, parley_ok) = match measured_result {
         Ok([w, h]) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => ([w, h], true),
         _ => (
-            measure_resolved_text_natural_size(
-                &resolved.text,
-                &resolved.language,
-                &resolved.style,
-            )?,
+            estimate_text_natural_size_fallback(&resolved.text, &resolved.style)?,
             false,
         ),
     };
@@ -1237,6 +1244,7 @@ pub fn hit_test_layer_at_canvas_point(
         return None;
     }
 
+    let comp_id = find_composition_id_for_page(project, page);
     for layer in page.layers.iter().rev() {
         if !layer.visible || layer.locked {
             continue;
@@ -1244,7 +1252,7 @@ pub fn hit_test_layer_at_canvas_point(
         if layer.transform.validate().is_err() {
             continue;
         }
-        let Some([nw, nh]) = layer_natural_size(project, layer) else {
+        let Some([nw, nh]) = layer_natural_size_for_page(project, comp_id, &page.id, layer) else {
             continue;
         };
         let Transform2D {
@@ -1865,5 +1873,189 @@ mod tests {
             None,
             "Inspector must suppress overflow on variable-bound 0-opacity layer"
         );
+    }
+
+    #[test]
+    fn variable_bound_text_layer_hit_test_and_corner_scaling_sync_with_rendered_overlay() {
+        use zonda_doc::{
+            ColorRgba, Composition, CompositionKind, LayerProperty, LayerVariableBinding,
+            TextAlignment, TextStyle, Variable, VariableId, VariableValue,
+        };
+
+        let mut project = Project::new("Variable HitTest & Scale Test", "2026-01-01T00:00:00Z")
+            .expect("valid project");
+
+        let var_text = VariableId::new("brand.wide_title").expect("var id");
+        let var_size = VariableId::new("brand.big_size").expect("var id");
+
+        project.variables.insert(
+            var_text.clone(),
+            Variable {
+                id: var_text.clone(),
+                name: Some("Wide Title".to_string()),
+                value: VariableValue::String("SUPERWIDE VARIABLE BOUND HEADLINE".to_string()),
+                ext: BTreeMap::new(),
+            },
+        );
+        project.variables.insert(
+            var_size.clone(),
+            Variable {
+                id: var_size.clone(),
+                name: Some("Big Size".to_string()),
+                value: VariableValue::Scalar(64.0),
+                ext: BTreeMap::new(),
+            },
+        );
+
+        let text_layer = Layer {
+            id: "layer-bound-text".to_string(),
+            name: "Bound Headline".to_string(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            transform: Transform2D {
+                x: 600.0,
+                y: 400.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            content: LayerKind::Text {
+                text: "Hi".to_string(),
+                language: "en".to_string(),
+                style: TextStyle {
+                    font_family: "Liberation Sans".to_string(),
+                    font_size: 24.0,
+                    font_weight: 700,
+                    color: ColorRgba::from_u8(255, 255, 255, 255),
+                    alignment: TextAlignment::Center,
+                    max_width: None,
+                },
+            },
+        };
+
+        project.compositions.insert(
+            "comp-var-drag".to_string(),
+            Composition {
+                id: "comp-var-drag".to_string(),
+                name: "Variable Drag Comp".to_string(),
+                body: CompositionKind::Static {
+                    pages: vec![Page {
+                        id: "page-1".to_string(),
+                        name: "Page 1".to_string(),
+                        width: 1200,
+                        height: 800,
+                        background: ColorRgba::from_u8(15, 20, 30, 255),
+                        layers: vec![text_layer],
+                    }],
+                },
+            },
+        );
+
+        project.variable_bindings = vec![
+            LayerVariableBinding {
+                composition_id: "comp-var-drag".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-bound-text".to_string(),
+                property: LayerProperty::TextContent,
+                variable_id: var_text,
+            },
+            LayerVariableBinding {
+                composition_id: "comp-var-drag".to_string(),
+                page_id: "page-1".to_string(),
+                layer_id: "layer-bound-text".to_string(),
+                property: LayerProperty::TextFontSize,
+                variable_id: var_size,
+            },
+        ];
+
+        let page = match &project.compositions["comp-var-drag"].body {
+            CompositionKind::Static { pages } => &pages[0],
+            CompositionKind::Timed { .. } => panic!("expected static"),
+        };
+        let layer = &page.layers[0];
+        let raw_size = layer_natural_size(&project, layer).expect("raw size");
+        let bound_size =
+            layer_natural_size_for_page(&project, Some("comp-var-drag"), &page.id, layer)
+                .expect("bound size");
+        assert!(
+            bound_size[0] > raw_size[0] * 4.0,
+            "bound text width ({}) must be much wider than raw text width ({})",
+            bound_size[0],
+            raw_size[0]
+        );
+
+        // Point well outside raw "Hi" bounds, but cleanly inside the variable-bound text box.
+        let probe_x = layer.transform.x + raw_size[0] * 0.5 + 80.0;
+        assert!(
+            probe_x < layer.transform.x + bound_size[0] * 0.5,
+            "probe_x ({probe_x}) must lie inside bound text bounds"
+        );
+        let probe_pt = [probe_x, layer.transform.y];
+
+        assert_eq!(
+            hit_test_layer_at_canvas_point(&project, page, probe_pt),
+            Some("layer-bound-text".to_string()),
+            "hit_test_layer_at_canvas_point must resolve variable-bound text dimensions"
+        );
+
+        let mut manip = CanvasManipulationState::new();
+        assert_eq!(
+            manip.pointer_down(&project, "comp-var-drag", page, probe_pt),
+            Some("layer-bound-text".to_string())
+        );
+        assert_eq!(
+            manip.active_drag().expect("active drag").natural_size,
+            bound_size,
+            "pointer_down must capture variable-bound natural size"
+        );
+        let _ = manip.cancel_drag();
+
+        // Rendered selection overlay corner handles must align with hit_test_scale_handle and scale drag.
+        let vp = CanvasViewportTransform::fit([0.0, 0.0, 1200.0, 800.0], 1200, 800).expect("vp");
+        let overlay =
+            compute_selected_layer_overlay(&project, page, "layer-bound-text", None, &vp)
+                .expect("rendered overlay");
+        let (_, br_slot_pt) = overlay
+            .handle_centers_slot_local
+            .iter()
+            .copied()
+            .find(|(h, _)| *h == ScaleHandle::BottomRight)
+            .expect("bottom-right handle");
+
+        let bound_bounds = compute_layer_bounds(bound_size, layer.transform).expect("bound bounds");
+        assert_eq!(
+            hit_test_scale_handle(&bound_bounds, &vp, br_slot_pt, DEFAULT_HANDLE_HIT_RADIUS),
+            Some(ScaleHandle::BottomRight),
+            "handle hit-test must match rendered selection overlay corner"
+        );
+
+        let br_canvas = bound_bounds.corners[ScaleHandle::BottomRight.corner_index()];
+        assert!(manip.begin_scale_handle_drag(
+            &project,
+            "comp-var-drag",
+            page,
+            "layer-bound-text",
+            ScaleHandle::BottomRight,
+            br_canvas,
+        ));
+
+        // Dragging bottom-right corner outward by 0.5 * bound_size must scale by 1.5x (not ~15x from raw "Hi").
+        let moved = manip
+            .pointer_move([
+                br_canvas[0] + bound_size[0] * 0.5,
+                br_canvas[1] + bound_size[1] * 0.5,
+            ])
+            .expect("scaled transform");
+        assert!(
+            (moved.scale_x - 1.5).abs() < 1e-3 && (moved.scale_y - 1.5).abs() < 1e-3,
+            "expected ~1.5x uniform scale using bound natural size, got ({}, {})",
+            moved.scale_x,
+            moved.scale_y
+        );
+        assert!(matches!(
+            manip.pointer_up("Scale bound text".to_string()),
+            DragCommitOutcome::Commit { .. }
+        ));
     }
 }
