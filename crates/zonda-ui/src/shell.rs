@@ -989,6 +989,7 @@ impl ShellState {
                 if let Some(snaps) = snapshots {
                     self.time_travel.set_snapshots(snaps);
                 }
+                self.bridge.send_async(BridgeCommand::ListSecrets);
             }
             BridgeEvent::Disconnected { reason } => {
                 self.chat_submit_pending = false;
@@ -4389,10 +4390,16 @@ impl ShellState {
         });
     }
 
+    pub(crate) fn has_open_drawer(&self) -> bool {
+        self.time_travel.is_open()
+            || self.export_drawer.is_open()
+            || self.providers_drawer.is_open()
+            || self.video_gen_drawer.is_open()
+    }
+
     pub(crate) fn handle_global_copy_doc_save_shortcut(&mut self, ev: &KeyEvent) -> bool {
         if !self.palette.is_open()
-            && !self.time_travel.is_open()
-            && !self.export_drawer.is_open()
+            && !self.has_open_drawer()
             && self.layout.selection().active_chat_tab == ChatPaneTab::CopyDoc
             && is_copy_doc_save_shortcut(ev)
         {
@@ -4640,91 +4647,117 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
     }
+    handle_non_palette_key(s, ev, Some(tx))
+}
+
+fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut Tx>) -> bool {
+    macro_rules! instant_tx {
+        () => {
+            if let Some(t) = tx.as_deref_mut() {
+                t.instant();
+            }
+        };
+    }
+
+    // Close any open right-side drawer on Escape before background find/canvas controls.
+    if !s.palette.is_open() && matches!(&ev.key, Key::Escape) {
+        if s.video_gen_drawer.is_open() {
+            instant_tx!();
+            s.close_video_gen_drawer();
+            return true;
+        }
+        if s.providers_drawer.is_open() {
+            instant_tx!();
+            s.close_providers_drawer();
+            return true;
+        }
+        if s.export_drawer.is_open() {
+            instant_tx!();
+            s.close_export_drawer();
+            return true;
+        }
+        if s.time_travel.is_open() {
+            instant_tx!();
+            s.time_travel.close();
+            return true;
+        }
+    }
     if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+        && !s.has_open_drawer()
         && s.transcript_find_open
         && matches!(&ev.key, Key::Escape)
     {
-        tx.instant();
+        instant_tx!();
         s.transcript_close_find();
         return true;
     }
     if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+        && !s.has_open_drawer()
         && s.layout.selection().active_chat_tab == ChatPaneTab::Transcript
         && !ev.mods.alt
         && !ev.mods.shift
         && (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
         && matches!(&ev.key, Key::Text(text) if text.eq_ignore_ascii_case("f"))
     {
-        tx.instant();
+        instant_tx!();
         s.transcript_find_open = true;
         s.transcript_find_active_match = None;
         return true;
     }
     if !s.palette.is_open() && is_time_travel_shortcut(ev) && s.active_mirror.is_some() {
-        tx.instant();
-        s.toggle_time_travel_drawer(tx);
-        return true;
-    }
-    if !s.palette.is_open() && s.time_travel.is_open() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.time_travel.close();
-        return true;
-    }
-    if s.providers_drawer.is_open() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.close_providers_drawer();
+        if let Some(t) = tx.as_deref_mut() {
+            t.instant();
+            s.toggle_time_travel_drawer(t);
+        } else if s.time_travel.is_open() {
+            s.time_travel.close();
+        } else {
+            s.open_time_travel_drawer(false, None);
+        }
         return true;
     }
     if !s.palette.is_open() && is_providers_shortcut(ev) {
-        tx.instant();
+        instant_tx!();
         s.toggle_providers_drawer();
         return true;
     }
-    if s.video_gen_drawer.is_open() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.close_video_gen_drawer();
-        return true;
-    }
     if !s.palette.is_open() && is_video_gen_shortcut(ev) && s.active_mirror.is_some() {
-        tx.instant();
+        instant_tx!();
         s.toggle_video_gen_drawer();
         return true;
     }
-    if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
-        s.close_export_drawer();
-        return true;
-    }
     if !s.palette.is_open() && is_export_shortcut(ev) {
-        tx.instant();
+        instant_tx!();
         s.toggle_export_drawer();
         return true;
     }
-    if !s.palette.is_open() && s.canvas_manipulation.is_dragging() && matches!(&ev.key, Key::Escape)
+    if !s.palette.is_open()
+        && !s.has_open_drawer()
+        && s.canvas_manipulation.is_dragging()
+        && matches!(&ev.key, Key::Escape)
     {
-        tx.instant();
+        instant_tx!();
         let _ = s.canvas_manipulation.cancel_drag();
         s.restore_committed_canvas_scene();
         return true;
     }
-    if !s.palette.is_open() && s.dragging_splitter.is_some() && matches!(&ev.key, Key::Escape) {
-        tx.instant();
+    if !s.palette.is_open()
+        && !s.has_open_drawer()
+        && s.dragging_splitter.is_some()
+        && matches!(&ev.key, Key::Escape)
+    {
+        instant_tx!();
         s.dragging_splitter = None;
         return true;
     }
     if s.handle_global_copy_doc_save_shortcut(ev) {
-        tx.instant();
+        instant_tx!();
         return true;
     }
     // `AppSpec::on_key` only sees keys unhandled by the focused control, so focused `text_input`
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
     if !s.palette.is_open()
-        && !s.export_drawer.is_open()
+        && !s.has_open_drawer()
         && let Some(cmd) = is_undo_or_redo_shortcut(ev)
     {
         let command_id = match cmd {
@@ -4733,7 +4766,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         };
         if s.is_daemon_command_enabled(command_id) {
-            tx.instant();
+            instant_tx!();
             match cmd {
                 BridgeCommand::Undo => s.trigger_undo_action(),
                 BridgeCommand::Redo => s.trigger_redo_action(),
@@ -4743,8 +4776,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+        && !s.has_open_drawer()
         && !s.chat_composer_ui.has_open_popover()
         && (s.active_static_canvas.is_some() || s.video_playback.is_some())
     {
@@ -4752,17 +4784,17 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if mod_held && !ev.mods.alt {
             match &ev.key {
                 Key::Text(k) if k == "=" || k == "+" => {
-                    tx.instant();
+                    instant_tx!();
                     s.zoom_canvas_by(1.25);
                     return true;
                 }
                 Key::Text(k) if k == "-" || k == "_" => {
-                    tx.instant();
+                    instant_tx!();
                     s.zoom_canvas_by(0.8);
                     return true;
                 }
                 Key::Text(k) if k == "0" => {
-                    tx.instant();
+                    instant_tx!();
                     s.reset_canvas_viewport();
                     return true;
                 }
@@ -4779,15 +4811,14 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 _ => None,
             };
             if let Some([dx, dy]) = delta {
-                tx.instant();
+                instant_tx!();
                 s.pan_canvas_by(dx, dy);
                 return true;
             }
         }
     }
     if !s.palette.is_open()
-        && !s.time_travel.is_open()
-        && !s.export_drawer.is_open()
+        && !s.has_open_drawer()
         && !s.chat_composer_ui.has_open_popover()
         && s.video_playback.is_some()
         && !ev.mods.cmd
@@ -4796,7 +4827,7 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !ev.mods.logo
         && matches!(&ev.key, Key::Text(text) if text == " ")
     {
-        tx.instant();
+        instant_tx!();
         s.toggle_video_playback();
         return true;
     }
@@ -10075,5 +10106,245 @@ mod tests {
         state.open_providers_drawer();
         assert!(state.providers_drawer.is_open());
         assert!(!state.palette.is_open());
+    }
+
+    #[test]
+    fn video_gen_drawer_mutual_exclusion_and_project_switch_clearing() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // Opening Generate Video closes Export, Time Travel, Providers, and Command Palette.
+        state.open_export_drawer();
+        assert!(state.export_drawer.is_open());
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.export_drawer.is_open());
+
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+
+        state.open_time_travel_drawer(false, None);
+        assert!(state.time_travel.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.time_travel.is_open());
+
+        state.open_palette_state();
+        assert!(state.palette.is_open());
+        assert!(!state.video_gen_drawer.is_open());
+
+        state.open_video_gen_drawer();
+        assert!(state.video_gen_drawer.is_open());
+        assert!(!state.palette.is_open());
+
+        // Populate project-scoped fields before switching projects.
+        state.video_gen_drawer.set_tool_id(Some("custom.video".to_string()));
+        state.video_gen_drawer.set_deliverable_id(Some("deliv-old".to_string()));
+        state.video_gen_drawer.set_place_on_timeline(true);
+        state.video_gen_ref_image_edit.text = "media-ref".to_string();
+        state.video_gen_end_frame_edit.text = "media-end".to_string();
+        state.video_gen_track_edit.text = "track-v1".to_string();
+        let _ = rec.drain_commands();
+
+        let other_dir = PathBuf::from("/tmp/video-gen-switch-other");
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&other_dir, "Other")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+
+        assert_eq!(state.video_gen_drawer.tool_id(), None);
+        assert_eq!(state.video_gen_drawer.deliverable_id(), None);
+        assert!(!state.video_gen_drawer.place_on_timeline());
+        assert!(state.video_gen_ref_image_edit.text.is_empty());
+        assert!(state.video_gen_end_frame_edit.text.is_empty());
+        assert!(state.video_gen_track_edit.text.is_empty());
+
+        let cmds = rec.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, BridgeCommand::ListMediaJobs)),
+            "switching projects while video_gen_drawer is open must refresh media jobs"
+        );
+    }
+
+    #[test]
+    fn video_gen_trigger_visibility_and_list_secrets_on_connect() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+
+        // Default project with only built-in plugins and no saved secrets hides triggers.
+        assert!(!state.has_configured_video_gen_trigger());
+
+        // BridgeEvent::Connected dispatches ListSecrets so relaunched BYOK users see triggers.
+        let proj_dir = PathBuf::from("/tmp/video-gen-connect-proj");
+        state.apply_bridge_event(BridgeEvent::Connected {
+            pid: 42,
+            port: 9101,
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&proj_dir, "Connect Proj")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        let cmds = rec.drain_commands();
+        assert!(
+            cmds.iter().any(|c| matches!(c, BridgeCommand::ListSecrets)),
+            "BridgeEvent::Connected must fetch user secrets metadata asynchronously"
+        );
+
+        // Applying SecretsLoaded with VIDEO_GEN_API_KEY enables triggers without opening Providers.
+        state.apply_bridge_event(BridgeEvent::SecretsLoaded {
+            secrets: vec![crate::daemon::SecretMetadata {
+                key: "VIDEO_GEN_API_KEY".to_string(),
+                present: true,
+                masked_preview: crate::providers::MASKED_SECRET_DISPLAY.to_string(),
+                updated_at: "2026-12-21T00:00:00Z".to_string(),
+            }],
+        });
+        assert!(state.has_configured_video_gen_trigger());
+
+        // Clearing secrets hides triggers unless a custom non-built-in VideoGen tool is loaded.
+        state.apply_bridge_event(BridgeEvent::SecretsLoaded {
+            secrets: Vec::new(),
+        });
+        assert!(!state.has_configured_video_gen_trigger());
+
+        let custom_cat = BrandPresetsCatalog::from_plugins_json(&serde_json::json!({
+            "brand_kits": [],
+            "platform_presets": [],
+            "media_tools": [{
+                "source": "project_local",
+                "tool": { "kind": "video_gen" }
+            }],
+            "warnings": []
+        }))
+        .expect("parse custom catalog");
+        state.plugins_catalog = Some(custom_cat);
+        assert!(state.has_configured_video_gen_trigger());
+    }
+
+    #[test]
+    fn on_key_isolates_background_shortcuts_while_video_gen_or_providers_drawer_open() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        state.command_registry = Some(crate::daemon::CommandRegistryResponse {
+            schema_version: 1,
+            active_project: Some("/tmp/copy-doc-proj".to_string()),
+            commands: vec![crate::daemon::CommandDescriptor {
+                id: "edit.undo".to_string(),
+                title_key: "cmd-edit-undo".to_string(),
+                category_key: "cmd-category-edit".to_string(),
+                keywords: Vec::new(),
+                shortcut: None,
+                enabled: true,
+                requires_project: true,
+                args: Vec::new(),
+            }],
+            projects: Vec::new(),
+        });
+        let initial_zoom = state.canvas_zoom;
+        let initial_pan = state.canvas_pan;
+
+        // Open transcript find + Copy Doc dirty draft behind Generate Video drawer.
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::Transcript;
+        state.transcript_find_open = true;
+        state.copy_doc_edit.text = "Dirty draft".to_string();
+        state.copy_doc_edit_pending_sync = true;
+        state.open_video_gen_drawer();
+        let _ = rec.drain_commands();
+
+        let ctrl_mod = Mods {
+            ctrl: true,
+            cmd: true,
+            shift: false,
+            alt: false,
+            logo: false,
+        };
+        let alt_mod = Mods {
+            ctrl: false,
+            cmd: false,
+            shift: false,
+            alt: true,
+            logo: false,
+        };
+
+        // Mod+Z, Mod+F, Mod+=, Mod+-, Alt+Left, Space, Mod+S must all be blocked while drawer open.
+        for ev in [
+            KeyEvent {
+                key: Key::Text("z".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Text("f".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Text("=".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Text("-".to_string()),
+                mods: ctrl_mod,
+            },
+            KeyEvent {
+                key: Key::Left,
+                mods: alt_mod,
+            },
+            KeyEvent {
+                key: Key::Text(" ".to_string()),
+                mods: Mods::default(),
+            },
+        ] {
+            assert!(
+                !handle_non_palette_key(&mut state, &ev, None),
+                "background shortcut {ev:?} must not fire while video_gen_drawer is open"
+            );
+        }
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::CopyDoc;
+        let mod_s = KeyEvent {
+            key: Key::Text("s".to_string()),
+            mods: ctrl_mod,
+        };
+        assert!(!handle_non_palette_key(&mut state, &mod_s, None));
+        assert!(rec.drain_commands().is_empty());
+        assert_eq!(state.canvas_zoom, initial_zoom);
+        assert_eq!(state.canvas_pan, initial_pan);
+
+        // Escape closes Generate Video drawer FIRST without closing transcript_find_open behind it.
+        let esc = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(handle_non_palette_key(&mut state, &esc, None));
+        assert!(!state.video_gen_drawer.is_open());
+        assert!(
+            state.transcript_find_open,
+            "Escape with video_gen_drawer open must not close transcript_find_open behind it"
+        );
+
+        // Same Escape priority holds for providers_drawer.
+        state.open_providers_drawer();
+        assert!(handle_non_palette_key(&mut state, &esc, None));
+        assert!(!state.providers_drawer.is_open());
+        assert!(state.transcript_find_open);
+
+        // Once all drawers are closed, Escape closes transcript_find_open.
+        assert!(handle_non_palette_key(&mut state, &esc, None));
+        assert!(!state.transcript_find_open);
     }
 }

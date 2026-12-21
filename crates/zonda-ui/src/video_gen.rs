@@ -298,11 +298,17 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
     let prompt_label = catalog.lookup("video-gen-prompt-label");
     let prompt_placeholder = catalog.lookup("video-gen-prompt-placeholder");
     let aspect_label = catalog.lookup("video-gen-aspect-ratio-label");
+    let aspect_placeholder = catalog.lookup("video-gen-aspect-ratio-placeholder");
     let duration_label = catalog.lookup("video-gen-duration-label");
+    let duration_placeholder = catalog.lookup("video-gen-duration-placeholder");
     let seed_label = catalog.lookup("video-gen-seed-label");
+    let seed_placeholder = catalog.lookup("video-gen-seed-placeholder");
     let ref_image_label = catalog.lookup("video-gen-reference-image-label");
+    let ref_image_placeholder = catalog.lookup("video-gen-reference-image-placeholder");
     let end_frame_label = catalog.lookup("video-gen-end-frame-label");
+    let end_frame_placeholder = catalog.lookup("video-gen-end-frame-placeholder");
     let track_id_label = catalog.lookup("video-gen-track-id-label");
+    let track_id_placeholder = catalog.lookup("video-gen-track-id-placeholder");
     let place_label = catalog.lookup("video-gen-place-on-timeline-label");
     let submit_label = catalog.lookup("video-gen-submit-button");
     let jobs_heading = catalog.lookup("video-gen-jobs-heading");
@@ -313,7 +319,6 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .key("video-gen-drawer-header")
         .w_full()
         .h(46.0)
-        .px(16.0)
         .items_center()
         .justify_between()
         .gap(8.0)
@@ -323,7 +328,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(DirectionCTheme::sans(14.0, 600.0))
+                .font(DirectionCTheme::sans(15.0, 600.0))
                 .color(t.text_primary),
         )
         .child(
@@ -341,7 +346,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .label(prompt_label.clone())
         .placeholder(prompt_placeholder)
         .text_style(DirectionCTheme::sans(12.0, 400.0))
-        .height(32.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_prompt_edit)
         .on_submit(|s: &mut ShellState, tx: &mut Tx| {
@@ -355,9 +360,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
 
     let aspect_field = TextInput::new(&s.video_gen_aspect_edit)
         .label(aspect_label.clone())
-        .placeholder("16:9".to_string())
+        .placeholder(aspect_placeholder)
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_aspect_edit)
         .build(kit)
@@ -367,9 +372,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
 
     let duration_field = TextInput::new(&s.video_gen_duration_edit)
         .label(duration_label.clone())
-        .placeholder("4".to_string())
+        .placeholder(duration_placeholder)
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_duration_edit)
         .build(kit)
@@ -379,9 +384,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
 
     let seed_field = TextInput::new(&s.video_gen_seed_edit)
         .label(seed_label.clone())
-        .placeholder("42".to_string())
+        .placeholder(seed_placeholder)
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_seed_edit)
         .build(kit)
@@ -391,9 +396,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
 
     let ref_image_field = TextInput::new(&s.video_gen_ref_image_edit)
         .label(ref_image_label.clone())
-        .placeholder("media-ref".to_string())
+        .placeholder(ref_image_placeholder)
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_ref_image_edit)
         .build(kit)
@@ -403,9 +408,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
 
     let end_frame_field = TextInput::new(&s.video_gen_end_frame_edit)
         .label(end_frame_label.clone())
-        .placeholder("media-end".to_string())
+        .placeholder(end_frame_placeholder)
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_end_frame_edit)
         .build(kit)
@@ -415,9 +420,9 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
 
     let track_field = TextInput::new(&s.video_gen_track_edit)
         .label(track_id_label.clone())
-        .placeholder("track-v1".to_string())
+        .placeholder(track_id_placeholder)
         .text_style(DirectionCTheme::mono_tabular(11.5, 400.0))
-        .height(30.0)
+        .height(28.0)
         .width(None)
         .on_edit(|s: &mut ShellState| &mut s.video_gen_track_edit)
         .build(kit)
@@ -425,11 +430,26 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .w_full()
         .min_w(0.0);
 
-    let place_toggle_btn = if s.video_gen_drawer.place_on_timeline() {
-        zonda_button_primary(place_label, kit)
+    let place_enabled = s.video_gen_drawer.place_on_timeline();
+    let place_label_text = place_label.clone();
+    let place_ink = if place_enabled {
+        t.accent_amber
     } else {
+        t.text_secondary
+    };
+    let place_toggle_btn = if place_enabled {
         zonda_button_secondary(place_label, kit)
+    } else {
+        zonda_button_quiet(place_label, kit)
     }
+    .label_with(move |font, _ink| {
+        text(place_label_text)
+            .min_w(0.0)
+            .truncate()
+            .font(font)
+            .color(place_ink)
+    })
+    .pressed(place_enabled)
     .control_size(ControlSize::Small)
     .on_press(|s: &mut ShellState, tx: &mut Tx| {
         tx.instant();
@@ -460,7 +480,6 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .key("video-gen-drawer-body")
         .w_full()
         .min_w(0.0)
-        .px(16.0)
         .py(12.0)
         .gap(16.0);
 
@@ -488,7 +507,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
         .gap(10.0)
         .child(
             text(prompt_label)
-                .font(DirectionCTheme::sans(11.0, 600.0))
+                .font(DirectionCTheme::sans(11.0, 500.0))
                 .color(t.text_muted),
         )
         .child(prompt_field)
@@ -504,7 +523,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                         .gap(4.0)
                         .child(
                             text(aspect_label)
-                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(t.text_muted),
                         )
                         .child(aspect_field),
@@ -516,7 +535,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                         .gap(4.0)
                         .child(
                             text(duration_label)
-                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(t.text_muted),
                         )
                         .child(duration_field),
@@ -528,7 +547,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                         .gap(4.0)
                         .child(
                             text(seed_label)
-                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(t.text_muted),
                         )
                         .child(seed_field),
@@ -546,7 +565,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                         .gap(4.0)
                         .child(
                             text(ref_image_label)
-                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(t.text_muted),
                         )
                         .child(ref_image_field),
@@ -558,7 +577,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                         .gap(4.0)
                         .child(
                             text(end_frame_label)
-                                .font(DirectionCTheme::sans(10.5, 500.0))
+                                .font(DirectionCTheme::sans(11.0, 500.0))
                                 .color(t.text_muted),
                         )
                         .child(end_frame_field),
@@ -578,7 +597,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
                     .gap(4.0)
                     .child(
                         text(track_id_label)
-                            .font(DirectionCTheme::sans(10.5, 500.0))
+                            .font(DirectionCTheme::sans(11.0, 500.0))
                             .color(t.text_muted),
                     )
                     .child(track_field),
@@ -586,7 +605,7 @@ pub(crate) fn view_video_gen_drawer_with_overlays(
             .child(
                 text(start_label)
                     .key("video-gen-timeline-start-ticks")
-                    .font(DirectionCTheme::mono_tabular(10.5, 500.0))
+                    .font(DirectionCTheme::mono_tabular(11.0, 500.0))
                     .color(t.text_secondary),
             )
     } else {

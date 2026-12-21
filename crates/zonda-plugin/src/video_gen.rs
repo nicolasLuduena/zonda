@@ -56,15 +56,13 @@ pub fn validate_video_gen_manifest(
     manifest: &MediaToolManifest,
     policy: HttpEndpointPolicy,
 ) -> Result<(), PluginError> {
-    manifest.validate_with_policy(policy)?;
-
     if manifest.kind != MediaToolKind::VideoGen {
         return Err(PluginError::InvalidField {
             field: "media_tool.kind",
             reason: "video_gen manifest must declare kind `video_gen`",
         });
     }
-    validate_video_gen_common_rules(manifest)?;
+    manifest.validate_with_policy(policy)?;
 
     match manifest.effective_backend() {
         MediaToolBackend::HttpAsync(cfg) => {

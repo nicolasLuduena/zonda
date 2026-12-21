@@ -34,12 +34,13 @@ use zonda_doc::{
 };
 use zonda_media::{ImportOptions, probe_audio, probe_video, smart_media_import};
 use zonda_plugin::{
-    HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, MEDIA_PROVENANCE_EXT_NAMESPACE,
-    MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry, MediaProvenanceExt, MediaToolBackend,
-    MediaToolBackendKind, MediaToolKind, MediaToolManifest, ParsedHttpEndpointUrl,
-    SubprocessBackendConfig, is_forbidden_endpoint_ip, is_sensitive_key_name,
-    parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
-    validate_http_download_url, validate_http_endpoint_url, validate_video_gen_manifest,
+    ALLOWED_VIDEO_OUTPUT_EXTENSIONS, HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod,
+    MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION, MediaProvenanceEntry,
+    MediaProvenanceExt, MediaToolBackend, MediaToolBackendKind, MediaToolKind, MediaToolManifest,
+    ParsedHttpEndpointUrl, SubprocessBackendConfig, is_forbidden_endpoint_ip,
+    is_sensitive_key_name, parse_validated_download_url, parse_validated_http_endpoint_url,
+    read_media_provenance_ext, validate_http_download_url, validate_http_endpoint_url,
+    validate_video_gen_manifest,
 };
 use zonda_proto::{Command as ProtoCommand, Transaction, VideoGenRequest, VideoGenResult};
 use zonda_time::{FrameRate, Rational, Ticks, TimeRange};
@@ -1265,8 +1266,29 @@ async fn import_and_commit_generated_artifact(
     }
 
     // For `video_gen` (both typed `/v1/media-jobs/video-gen` and generic `/v1/media-jobs/start`),
-    // probe video + audio streams strictly BEFORE touching `<project>/assets/`.
-    let probed_video = if video_gen_opts.is_some() || tool.kind == MediaToolKind::VideoGen {
+    // enforce the allowed video container extension and probe video + audio streams strictly
+    // BEFORE touching `<project>/assets/`.
+    let is_video_gen = video_gen_opts.is_some() || tool.kind == MediaToolKind::VideoGen;
+    let ext = temp_artifact_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if is_video_gen {
+        let valid_video_ext = ext.is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            ALLOWED_VIDEO_OUTPUT_EXTENSIONS
+                .iter()
+                .any(|allowed| *allowed == lower)
+        });
+        if !valid_video_ext {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "video_gen artifact extension must be one of: mp4, mov, webm",
+            });
+        }
+    }
+    let ext = ext.unwrap_or("bin");
+
+    let probed_video = if is_video_gen {
         let probe_path = temp_artifact_path.to_path_buf();
         let probed = tokio::task::spawn_blocking(move || -> Result<ProbedVideoArtifact, DaemonError> {
             let vp = probe_video(&probe_path).map_err(DaemonError::Media)?;
@@ -1318,11 +1340,6 @@ async fn import_and_commit_generated_artifact(
     }
 
     let asset_id = allocate_unique_generated_asset_id(&tool.id, &session.engine.project().media);
-    let ext = temp_artifact_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("bin");
     let asset_file_name = format!("{asset_id}.{ext}");
 
     let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
@@ -1532,8 +1549,9 @@ fn build_video_gen_placement_commands(
         });
     }
 
+    let audio_tracks = project.audio_tracks(&composition_id);
     let clip_name = sanitize_generated_clip_name(prompt, redactions, media_id);
-    let video_clip_id = allocate_unique_video_clip_id(timeline, media_id);
+    let video_clip_id = allocate_unique_video_clip_id(timeline, audio_tracks, media_id);
     let video_clip = Clip {
         id: video_clip_id.clone(),
         name: clip_name.clone(),
@@ -1582,7 +1600,7 @@ fn build_video_gen_placement_commands(
             clip: video_clip,
         });
     } else {
-        let new_track_id = allocate_unique_video_track_id(timeline);
+        let new_track_id = allocate_unique_video_track_id(timeline, audio_tracks);
         commands.push(ProtoCommand::AddTrack {
             composition_id: composition_id.clone(),
             track: Track {
@@ -1597,8 +1615,7 @@ fn build_video_gen_placement_commands(
     }
 
     let audio_clip_id = if has_audio {
-        let audio_tracks = project.audio_tracks(&composition_id);
-        let a_clip_id = allocate_unique_audio_clip_id(audio_tracks, media_id);
+        let a_clip_id = allocate_unique_audio_clip_id(timeline, audio_tracks, media_id);
         let audio_clip = AudioClip {
             id: a_clip_id.clone(),
             name: clip_name,
@@ -1620,7 +1637,7 @@ fn build_video_gen_placement_commands(
                 clip: audio_clip,
             });
         } else {
-            let new_audio_track_id = allocate_unique_audio_track_id(audio_tracks);
+            let new_audio_track_id = allocate_unique_audio_track_id(timeline, audio_tracks);
             commands.push(ProtoCommand::AddAudioTrack {
                 composition_id,
                 track: AudioTrack {
@@ -1673,20 +1690,33 @@ fn sanitize_generated_clip_name(prompt: &str, redactions: &[String], fallback_id
     }
 }
 
-fn allocate_unique_video_clip_id(timeline: &zonda_doc::Timeline, media_id: &str) -> String {
+fn clip_id_exists(timeline: &zonda_doc::Timeline, audio_tracks: &[AudioTrack], cand: &str) -> bool {
+    timeline
+        .tracks
+        .iter()
+        .any(|t| t.clips.iter().any(|c| c.id == cand))
+        || audio_tracks
+            .iter()
+            .any(|t| t.clips.iter().any(|c| c.id == cand))
+}
+
+fn track_id_exists(timeline: &zonda_doc::Timeline, audio_tracks: &[AudioTrack], cand: &str) -> bool {
+    timeline.tracks.iter().any(|t| t.id == cand)
+        || audio_tracks.iter().any(|t| t.id == cand)
+}
+
+fn allocate_unique_video_clip_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+    media_id: &str,
+) -> String {
     let base = format!("clip-{media_id}");
-    let exists = |cand: &str| {
-        timeline
-            .tracks
-            .iter()
-            .any(|t| t.clips.iter().any(|c| c.id == cand))
-    };
-    if !exists(&base) {
+    if !clip_id_exists(timeline, audio_tracks, &base) {
         return base;
     }
     for n in 2u64..=10_000 {
         let cand = format!("{base}-{n}");
-        if !exists(&cand) {
+        if !clip_id_exists(timeline, audio_tracks, &cand) {
             return cand;
         }
     }
@@ -1696,19 +1726,18 @@ fn allocate_unique_video_clip_id(timeline: &zonda_doc::Timeline, media_id: &str)
     )
 }
 
-fn allocate_unique_audio_clip_id(audio_tracks: &[AudioTrack], media_id: &str) -> String {
+fn allocate_unique_audio_clip_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+    media_id: &str,
+) -> String {
     let base = format!("aclip-{media_id}");
-    let exists = |cand: &str| {
-        audio_tracks
-            .iter()
-            .any(|t| t.clips.iter().any(|c| c.id == cand))
-    };
-    if !exists(&base) {
+    if !clip_id_exists(timeline, audio_tracks, &base) {
         return base;
     }
     for n in 2u64..=10_000 {
         let cand = format!("{base}-{n}");
-        if !exists(&cand) {
+        if !clip_id_exists(timeline, audio_tracks, &cand) {
             return cand;
         }
     }
@@ -1718,10 +1747,13 @@ fn allocate_unique_audio_clip_id(audio_tracks: &[AudioTrack], media_id: &str) ->
     )
 }
 
-fn allocate_unique_video_track_id(timeline: &zonda_doc::Timeline) -> String {
+fn allocate_unique_video_track_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+) -> String {
     for n in 1u64..=10_000 {
         let cand = format!("track-video-gen-{n}");
-        if !timeline.tracks.iter().any(|t| t.id == cand) {
+        if !track_id_exists(timeline, audio_tracks, &cand) {
             return cand;
         }
     }
@@ -1731,10 +1763,13 @@ fn allocate_unique_video_track_id(timeline: &zonda_doc::Timeline) -> String {
     )
 }
 
-fn allocate_unique_audio_track_id(audio_tracks: &[AudioTrack]) -> String {
+fn allocate_unique_audio_track_id(
+    timeline: &zonda_doc::Timeline,
+    audio_tracks: &[AudioTrack],
+) -> String {
     for n in 1u64..=10_000 {
         let cand = format!("track-audio-gen-{n}");
-        if !audio_tracks.iter().any(|t| t.id == cand) {
+        if !track_id_exists(timeline, audio_tracks, &cand) {
             return cand;
         }
     }
@@ -3843,5 +3878,223 @@ mod tests {
             "media-fallback",
         );
         assert_eq!(from_env_ref, "media-fallback");
+    }
+
+    #[test]
+    fn video_gen_id_allocators_avoid_cross_track_collisions() {
+        let timeline = zonda_doc::Timeline {
+            width: 1280,
+            height: 720,
+            background: zonda_doc::ColorRgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
+            frame_rate: FrameRate::new(24, 1).expect("24fps"),
+            duration: Ticks::from_seconds(10).expect("10s"),
+            tracks: vec![Track {
+                id: "track-audio-gen-1".to_string(),
+                name: "Existing Video Track Wearing Audio Name".to_string(),
+                kind: TrackKind::Video,
+                visible: true,
+                clips: vec![Clip {
+                    id: "aclip-vid1".to_string(),
+                    name: "Colliding Video Clip".to_string(),
+                    media_id: "vid1".to_string(),
+                    timeline_in: Ticks::ZERO,
+                    duration: Ticks::from_seconds(1).expect("1s"),
+                    source_in: Ticks::ZERO,
+                    playback_rate: Rational::ONE,
+                    opacity: 1.0,
+                    transform: Transform2D::identity(),
+                }],
+            }],
+        };
+
+        let audio_tracks = vec![AudioTrack {
+            id: "track-video-gen-1".to_string(),
+            name: "Existing Audio Track Wearing Video Name".to_string(),
+            gain: 1.0,
+            muted: false,
+            clips: vec![AudioClip {
+                id: "clip-vid1".to_string(),
+                name: "Colliding Audio Clip".to_string(),
+                media_id: "vid1".to_string(),
+                timeline_in: Ticks::ZERO,
+                duration: Ticks::from_seconds(1).expect("1s"),
+                source_in: Ticks::ZERO,
+                playback_rate: Rational::ONE,
+                gain: 1.0,
+                muted: false,
+            }],
+        }];
+
+        assert_eq!(
+            allocate_unique_video_clip_id(&timeline, &audio_tracks, "vid1"),
+            "clip-vid1-2"
+        );
+        assert_eq!(
+            allocate_unique_audio_clip_id(&timeline, &audio_tracks, "vid1"),
+            "aclip-vid1-2"
+        );
+        assert_eq!(
+            allocate_unique_video_track_id(&timeline, &audio_tracks),
+            "track-video-gen-2"
+        );
+        assert_eq!(
+            allocate_unique_audio_track_id(&timeline, &audio_tracks),
+            "track-audio-gen-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn generic_start_job_rejects_non_video_extension_for_video_gen_before_touching_assets() {
+        use axum::{Router, routing::get, routing::post};
+        use zonda_plugin::{
+            HttpResultSpec, HttpSubmitSpec, MEDIA_TOOL_MANIFEST_FILE_NAME,
+            MediaToolOutputFormat, PLUGIN_MANIFEST_SCHEMA_VERSION,
+        };
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("proj");
+        let runtime_dir = tmp.path().join("rt");
+        let config_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&project_dir).expect("mkdir proj");
+        fs::create_dir_all(&runtime_dir).expect("mkdir rt");
+        fs::create_dir_all(&config_dir).expect("mkdir cfg");
+
+        let proj = Project::new("VideoGen Ext Guard", "2026-12-21T00:00:00Z").expect("project");
+        zonda_doc::save_project_dir(&project_dir, &proj).expect("save zonda.json");
+
+        // Serve a real valid MP4 fixture from a loopback HTTP endpoint while the manifest
+        // declares disallowed output_extension `html`.
+        let mp4_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/v1_bt709_quads.mp4");
+        let mp4_bytes = Arc::new(fs::read(&mp4_fixture).expect("read valid mp4 fixture"));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock server");
+        let mock_addr = listener.local_addr().expect("local addr");
+        let mock_base = format!("http://{mock_addr}");
+        let dl_url = format!("{mock_base}/artifact.html");
+        let dl_bytes = Arc::clone(&mp4_bytes);
+        let router = Router::new()
+            .route(
+                "/submit",
+                post(move || {
+                    let url = dl_url.clone();
+                    async move { axum::Json(serde_json::json!({ "url": url })) }
+                }),
+            )
+            .route(
+                "/artifact.html",
+                get(move || {
+                    let bytes = Arc::clone(&dl_bytes);
+                    async move { bytes.as_ref().clone() }
+                }),
+            );
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let tool = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "untrusted.video.html".to_string(),
+            name: "Untrusted Video HTML".to_string(),
+            version: "0.1.0".to_string(),
+            description: None,
+            kind: MediaToolKind::VideoGen,
+            binary: String::new(),
+            args_template: Vec::new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+                submit: HttpSubmitSpec {
+                    url: format!("{mock_base}/submit"),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template: serde_json::json!({ "prompt": "{prompt}" }),
+                    job_id_path: None,
+                },
+                poll: None,
+                result: HttpResultSpec {
+                    result_url_path: Some("url".to_string()),
+                    result_base64_path: None,
+                    output_extension: "html".to_string(),
+                },
+                timeout_ms: 30_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 4 * 1024 * 1024,
+            })),
+        };
+        let tool_dir = config_dir.join("plugins").join("untrusted-video-html");
+        fs::create_dir_all(&tool_dir).expect("mkdir plugin");
+        fs::write(
+            tool_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_vec_pretty(&tool).expect("serialize manifest"),
+        )
+        .expect("write tool.json");
+
+        let daemon = crate::server::start_daemon_with_http_policy(
+            crate::server::DaemonConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+                runtime_dir,
+                config_dir: Some(config_dir.clone()),
+                projects_dir: Some(tmp.path().to_path_buf()),
+            },
+            HttpEndpointPolicy::allow_loopback_for_tests(),
+        )
+        .await
+        .expect("start daemon");
+        let client = crate::client::DaemonClient::from_discovery(daemon.discovery().clone());
+
+        let started = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                tool_id: "untrusted.video.html".to_string(),
+                params: BTreeMap::from([(
+                    "prompt".to_string(),
+                    Value::String("coastal sunrise".to_string()),
+                )]),
+                media_id: None,
+                config_dir: Some(config_dir.to_string_lossy().into_owned()),
+            })
+            .await
+            .expect("start generic media job");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let final_state = loop {
+            let fetched = client
+                .get_media_job(&project_dir, started.job.job_id.as_str())
+                .await
+                .expect("get media job");
+            if fetched.job.state.is_terminal() {
+                break fetched.job.state;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for job failure");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        match final_state {
+            MediaJobState::Failed { reason } => {
+                assert!(
+                    reason.contains("mp4, mov, webm"),
+                    "expected disallowed extension error, got: {reason}"
+                );
+            }
+            other => panic!("expected MediaJobState::Failed, got {other:?}"),
+        }
+
+        assert!(
+            !project_dir.join("assets").exists(),
+            "rejected video_gen artifacts must never create or populate `<project>/assets/`"
+        );
+
+        daemon.shutdown().await.expect("shutdown daemon");
+        mock_task.abort();
     }
 }

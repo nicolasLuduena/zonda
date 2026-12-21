@@ -1173,6 +1173,7 @@ struct MediaJobSingleEnvelope {
     #[allow(dead_code)]
     project_dir: String,
     job: MediaJobRecord,
+    // Retained for `#[serde(deny_unknown_fields)]` wire compatibility with `zondad`.
     #[serde(default)]
     #[allow(dead_code)]
     video_result: Option<VideoGenResult>,
