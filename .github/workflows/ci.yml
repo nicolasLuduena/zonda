@@ -18,11 +18,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  check-and-test:
-    name: Check, Test, Architecture, and Headless UI CI (Rust 1.99.1)
+  lint-and-core:
+    name: Lint, Architecture, and Core Tests (Rust 1.99.1)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     env:
       # Software Vulkan rasterizers (lavapipe) assert warnings == [], tree
       # structure, and snapshot goldens without gating on hardware 120Hz
@@ -36,16 +36,62 @@ jobs:
       - name: Setup Zonda CI toolchain, lavapipe, and SDKs
         uses: ./.github/actions/setup-zonda-ci
         with:
-          cache-key: check-and-test-v2
+          cache-key: lint-and-core-v3
           run-smoke-checks: "true"
 
       - name: Lint and typecheck (lint-and-types)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Workspace tests and architecture check (unit-tests, architecture-check)
-        # Executes all workspace unit/integration tests, including zonda-ui and
-        # acceptance_workspace_architecture, and produces target/debug/{zondad,zonda-ui}.
-        run: cargo test --workspace
+      - name: Core workspace tests and architecture check (unit-tests, architecture-check)
+        # Executes all non-UI workspace unit and integration tests, including
+        # acceptance_workspace_architecture and acceptance_ci_workflow.
+        run: |
+          set -euo pipefail
+          cargo nextest run --profile ci --workspace --exclude zonda-ui
+          cargo test --workspace --exclude zonda-ui --doc
+
+  ui-build:
+    name: Build UI Test Archive and Headless UI CI Smoke (Rust 1.99.1)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      ZONDA_UI_HEADLESS_TIER: ci
+      ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Zonda CI toolchain, lavapipe, and SDKs
+        uses: ./.github/actions/setup-zonda-ci
+        with:
+          cache-key: ui-build-v3
+          rust-components: ""
+          run-smoke-checks: "false"
+
+      - name: Build workspace helper binaries and archive zonda-ui tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Build non-UI helper binaries separately from zonda-ui so workspace
+          # feature unification does not trigger a duplicate rune/wgpu compile
+          # before `cargo nextest archive -p zonda-ui` builds zonda-ui,
+          # zonda-setup, and all zonda-ui test targets.
+          cargo build \
+            -p zondad --bin zondad \
+            -p zonda --bin zonda \
+            -p zonda-acp --bin zonda-mock-acp \
+            -p zonda-plugin --bin zonda-mock-whisper \
+            -p zonda-plugin --bin zonda-mock-media-tool
+          cargo nextest archive --profile ci -p zonda-ui --archive-file "${RUNNER_TEMP}/zonda-ui-tests.tar.zst"
+
+      - name: Upload zonda-ui nextest archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: zonda-ui-tests-archive
+          path: ${{ runner.temp }}/zonda-ui-tests.tar.zst
+          retention-days: 1
+          compression-level: 0
 
       - name: Headless UI CI smoke checks under lavapipe (ui-headless-ci)
         shell: bash
@@ -92,6 +138,48 @@ jobs:
           jq -e '.warnings == []' "${TMP_UI_CI}/editor_first.json"
           jq -e '([.elements[] | select(.key == "pane-slot-resources" or .key == "pane-slot-canvas" or .key == "pane-slot-chat") | {key, x: .rect[0]}] | sort_by(.x) | map(.key)) == ["pane-slot-resources", "pane-slot-canvas", "pane-slot-chat"]' "${TMP_UI_CI}/editor_first.json"
 
+  ui-tests:
+    name: UI Tests (Shard ${{ matrix.shard }}/4)
+    if: github.event_name != 'schedule'
+    needs: [ui-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      ZONDA_UI_HEADLESS_TIER: ci
+      ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
+      LP_NUM_THREADS: "2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup runtime-only lavapipe, FFmpeg 9.x, and cargo-nextest
+        uses: ./.github/actions/setup-zonda-ci
+        with:
+          install-rust: "false"
+          run-smoke-checks: "false"
+
+      - name: Download zonda-ui nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-ui-tests-archive
+          path: ${{ runner.temp }}
+
+      - name: Run sharded zonda-ui tests (shard ${{ matrix.shard }}/4)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo-nextest nextest run \
+            --profile ci \
+            --archive-file "${RUNNER_TEMP}/zonda-ui-tests.tar.zst" \
+            --extract-to . \
+            --extract-overwrite \
+            --workspace-remap . \
+            --partition "slice:${{ matrix.shard }}/4"
+
   verus-trust-gate:
     name: Verus Formal Verification and Trust Gate (Rust 1.99.1 + 1.100.0, Verus 0.2026.11.29.f823b28)
     if: github.event_name != 'schedule'
@@ -129,9 +217,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.pdd-kit/verus/targets
-          key: verus-targets-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-${{ hashFiles('Cargo.lock', 'crates/zonda-time/Cargo.toml', 'crates/zonda-doc/Cargo.toml') }}
+          key: verus-targets-v2-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-${{ hashFiles('Cargo.lock', 'crates/zonda-time/Cargo.toml', 'crates/zonda-doc/Cargo.toml') }}
           restore-keys: |
-            verus-targets-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-
+            verus-targets-v2-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-
 
       - name: Provision pinned Verus 0.2026.11.29.f823b28
         shell: bash
@@ -161,11 +249,11 @@ jobs:
           fi
 
           # trust-gate.mjs enforces private mode 0700 on ~/.pdd-kit/verus/targets
-          # and its checkout target dirs (and go-w on ancestor directories).
+          # and its per-crate pdd-kit-account target dirs (and go-w on ancestors).
           if [ -d "${HOME}/.pdd-kit/verus/targets" ]; then
             chmod go-w "${HOME}/.pdd-kit" "${HOME}/.pdd-kit/verus"
             chmod 700 "${HOME}/.pdd-kit/verus/targets"
-            find "${HOME}/.pdd-kit/verus/targets" -mindepth 1 -maxdepth 1 -type d -exec chmod 700 {} +
+            find "${HOME}/.pdd-kit/verus/targets" -mindepth 1 -maxdepth 3 -type d -exec chmod 700 {} +
           fi
 
           echo "${VERUS_DIR}/verus-x86-linux" >> "$GITHUB_PATH"
@@ -183,12 +271,13 @@ jobs:
           echo "=== cargo verus ==="
           cargo verus --help >/dev/null
 
-      - name: Run Verus trust gate on every [package.metadata.verus] crate
+      - name: Run Verus trust gate on every [package.metadata.verus] crate in parallel
         shell: bash
         run: |
           set -euo pipefail
           list="$(mktemp)"
-          trap 'rm -f "$list"' EXIT
+          log_dir="$(mktemp -d)"
+          trap 'rm -rf "$list" "$log_dir"' EXIT
           tracked() {
             git ls-files -z -- "$@" > "$list" || { printf '%s\n' "git couldn't list the files it tracks" >&2; exit 1; }
             tr -d '\n' < "$list" | cmp -s - "$list" || { printf '%s\n' "git tracks a file whose name holds a newline" >&2; exit 1; }
@@ -236,17 +325,52 @@ jobs:
             exit 1
           }
 
+          # Isolate each crate into its own private CARGO_TARGET_DIR under
+          # ~/.pdd-kit/verus/targets so concurrent trust-gate runs never contend on
+          # Cargo's target lock or interfere with each other's `cargo clean -p`.
+          mkdir -p -m 700 "${HOME}/.pdd-kit/verus/targets"
+          chmod go-w "${HOME}/.pdd-kit" "${HOME}/.pdd-kit/verus"
+          chmod 700 "${HOME}/.pdd-kit/verus/targets"
+
+          crate_list=()
+          pids=()
+          logs=()
+          idx=0
           while IFS= read -r crate; do
             [ -n "$crate" ] || continue
-            echo "== $crate"
-            if [ -s "$crate/trusted.txt" ]; then
-              node .github/pdd-kit/trust-gate.mjs verus --crate "$crate" --expect "$crate/trusted.txt"
-            else
-              node .github/pdd-kit/trust-gate.mjs verus --crate "$crate"
-            fi
+            slug="$(printf '%s' "$crate" | tr -c 'A-Za-z0-9._-' '_')"
+            crate_target="${HOME}/.pdd-kit/verus/targets/${slug}"
+            mkdir -p -m 700 "$crate_target"
+            chmod 700 "$crate_target"
+            log_file="${log_dir}/${idx}.log"
+            crate_list+=("$crate")
+            logs+=("$log_file")
+            (
+              export CARGO_TARGET_DIR="$crate_target"
+              if [ -s "$crate/trusted.txt" ]; then
+                node .github/pdd-kit/trust-gate.mjs verus --crate "$crate" --expect "$crate/trusted.txt"
+              else
+                node .github/pdd-kit/trust-gate.mjs verus --crate "$crate"
+              fi
+            ) >"$log_file" 2>&1 &
+            pids+=("$!")
+            idx=$((idx + 1))
           done <<EOF
           $crates
           EOF
+
+          status=0
+          for i in "${!pids[@]}"; do
+            crate="${crate_list[$i]}"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "== $crate (exit ${rc})"
+            cat "${logs[$i]}"
+            if [ "$rc" -ne 0 ]; then
+              status="$rc"
+            fi
+          done
+          exit "$status"
 
   release-and-e2e:
     name: Release Build and E2E Tests (release-and-e2e)

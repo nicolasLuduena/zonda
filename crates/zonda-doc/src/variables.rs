@@ -308,6 +308,10 @@ pub enum LayerProperty {
     TextContent,
     /// Layer opacity in `[0.0, 1.0]` (any [`LayerKind`], requires [`VariableType::Scalar`]).
     Opacity,
+    /// Shape fill color (`LayerKind::Shape`, requires [`VariableType::Color`]).
+    ShapeFillColor,
+    /// Shape stroke color (`LayerKind::Shape`, requires [`VariableType::Color`]).
+    ShapeStrokeColor,
 }
 
 impl LayerProperty {
@@ -319,6 +323,8 @@ impl LayerProperty {
             Self::TextFontSize => VariableType::Scalar,
             Self::TextContent => VariableType::String,
             Self::Opacity => VariableType::Scalar,
+            Self::ShapeFillColor => VariableType::Color,
+            Self::ShapeStrokeColor => VariableType::Color,
         }
     }
 
@@ -335,11 +341,25 @@ impl LayerProperty {
             ) => Ok(()),
             (
                 Self::TextColor | Self::TextFontFamily | Self::TextFontSize | Self::TextContent,
-                LayerKind::Image { media_id: _ },
+                LayerKind::Image { media_id: _ } | LayerKind::Shape(_),
             ) => Err(DocError::UnsupportedBindingTarget {
                 layer_id: layer.id.clone(),
                 property: self,
                 reason: "text property binding requires a text layer",
+            }),
+            (Self::ShapeFillColor | Self::ShapeStrokeColor, LayerKind::Shape(_)) => Ok(()),
+            (
+                Self::ShapeFillColor | Self::ShapeStrokeColor,
+                LayerKind::Image { media_id: _ }
+                | LayerKind::Text {
+                    text: _,
+                    language: _,
+                    style: _,
+                },
+            ) => Err(DocError::UnsupportedBindingTarget {
+                layer_id: layer.id.clone(),
+                property: self,
+                reason: "shape color property binding requires a shape layer",
             }),
             (
                 Self::Opacity,
@@ -348,7 +368,8 @@ impl LayerProperty {
                     text: _,
                     language: _,
                     style: _,
-                },
+                }
+                | LayerKind::Shape(_),
             ) => Ok(()),
         }
     }
@@ -375,7 +396,7 @@ impl LayerProperty {
         self.validate_target_layer(layer)?;
 
         match self {
-            Self::TextColor => match value {
+            Self::TextColor | Self::ShapeFillColor | Self::ShapeStrokeColor => match value {
                 VariableValue::Color(color) => color.validate(),
                 VariableValue::String(_) | VariableValue::Scalar(_) | VariableValue::Font(_) => {
                     Err(DocError::VariableTypeMismatch {
@@ -467,6 +488,8 @@ impl fmt::Display for LayerProperty {
             Self::TextFontSize => f.write_str("text_font_size"),
             Self::TextContent => f.write_str("text_content"),
             Self::Opacity => f.write_str("opacity"),
+            Self::ShapeFillColor => f.write_str("shape_fill_color"),
+            Self::ShapeStrokeColor => f.write_str("shape_stroke_color"),
         }
     }
 }
@@ -511,7 +534,9 @@ impl LayerVariableBinding {
             | LayerProperty::TextFontFamily
             | LayerProperty::TextFontSize
             | LayerProperty::TextContent
-            | LayerProperty::Opacity => {}
+            | LayerProperty::Opacity
+            | LayerProperty::ShapeFillColor
+            | LayerProperty::ShapeStrokeColor => {}
         }
         variable_id.validate("binding.variable_id")?;
         Ok(())

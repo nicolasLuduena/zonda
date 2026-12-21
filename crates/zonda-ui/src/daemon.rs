@@ -23,15 +23,18 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
-    AudioClip, AudioTrack, CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES, MissingMedia,
-    Page, ParseLimits, Project, SmartMedia, Timeline, TranscriptDocument, read_bounded_file,
-    sha256_bytes, validate_bcp47_language_tag, validate_identifier, validate_json_depth,
-    validate_no_traversal, verify_existing_child_within_root,
+    AudioClip, AudioTrack, CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES,
+    MAX_TIMED_SHAPES_PER_COMPOSITION, MissingMedia, Page, ParseLimits, Project, SmartMedia,
+    Timeline, TranscriptDocument, read_bounded_file, sha256_bytes, validate_bcp47_language_tag,
+    validate_identifier, validate_json_depth, validate_no_traversal,
+    verify_existing_child_within_root,
 };
 use zonda_media::{ConsolidateEntry, ExportJobProgress, RelinkOutcome};
 use zonda_proto::{
-    CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH, DiffOp, DocumentDiff, Transaction,
-    TurnDiffSummary, TurnSnapshotLink, apply_audio_track_clips_delta, apply_track_clips_delta,
+    AudioSynthRequest, AudioSynthResult, CompositionDimensions, DEFAULT_MAX_PROTO_JSON_DEPTH,
+    DiffOp, DocumentDiff, Transaction, TurnDiffSummary, TurnSnapshotLink, VideoGenRequest,
+    VideoGenResult, apply_audio_track_clips_delta, apply_timed_shape_transitions,
+    apply_track_clips_delta,
     apply_transcript_words_delta,
 };
 use zonda_render::decode_png_bytes;
@@ -44,6 +47,7 @@ use crate::chat::{
     ChatSessionConfigState, ChatThread, ChatThreadPreferences, ChatThreadSummary,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
+use crate::external_mcp::ExternalMcpServerEntry;
 use crate::skills::{SkillToggleScope, SkillsCatalog, validate_skill_id};
 
 pub const DAEMON_PROTOCOL_VERSION: u32 = 1;
@@ -627,6 +631,53 @@ struct ChatPermissionAnswerWireResponse {
     answered: bool,
 }
 
+/// Response returned by `GET /v1/external-mcp` (all header and env values redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpListResponse {
+    pub servers: Vec<ExternalMcpServerEntry>,
+}
+
+/// Response returned by `POST /v1/external-mcp/upsert` and `POST /v1/external-mcp/toggle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpServerResponse {
+    pub server: ExternalMcpServerEntry,
+    pub servers: Vec<ExternalMcpServerEntry>,
+}
+
+/// Response returned by `POST /v1/external-mcp/delete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalMcpDeleteResponse {
+    pub deleted: String,
+    pub servers: Vec<ExternalMcpServerEntry>,
+}
+
+#[derive(Serialize)]
+struct ExternalMcpUpsertBody<'a> {
+    server: &'a ExternalMcpServerEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    preserve_existing_secrets: bool,
+}
+
+#[derive(Serialize)]
+struct ExternalMcpToggleBody<'a> {
+    name: &'a str,
+    enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ExternalMcpDeleteBody<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
 /// Live workspace selection and playhead context forwarded to `zondad` with a chat prompt.
 ///
 /// Kept local to `zonda-ui` (which must not depend on `zonda-acp`) while
@@ -739,6 +790,11 @@ pub enum WsEvent {
         sequence: u64,
         job: ExportJobRecord,
     },
+    MediaJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: MediaJobRecord,
+    },
     /// Daemon requested the UI to switch its active Project to `project_dir`.
     SwitchProjectRequested {
         project_dir: String,
@@ -796,6 +852,11 @@ enum WsEventWire {
         project_dir: String,
         sequence: u64,
         job: ExportJobRecord,
+    },
+    MediaJobEvent {
+        project_dir: String,
+        sequence: u64,
+        job: MediaJobRecord,
     },
     SwitchProjectRequested {
         project_dir: String,
@@ -883,6 +944,15 @@ impl<'de> Deserialize<'de> for WsEvent {
                 sequence,
                 job,
             } => Ok(Self::ExportJobEvent {
+                project_dir,
+                sequence,
+                job,
+            }),
+            WsEventWire::MediaJobEvent {
+                project_dir,
+                sequence,
+                job,
+            } => Ok(Self::MediaJobEvent {
                 project_dir,
                 sequence,
                 job,
@@ -1043,6 +1113,293 @@ struct ExportCancelEnvelope {
     #[allow(dead_code)]
     cancelled: bool,
     job: ExportJobRecord,
+}
+
+/// Redacted wrapper around a user-entered secret value sent to `zondad`.
+/// Always prints `[REDACTED]` in [`fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretInput(String);
+
+impl SecretInput {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretInput([REDACTED])")
+    }
+}
+
+/// Masked metadata describing a stored user secret returned by `zondad`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretMetadata {
+    pub key: String,
+    pub present: bool,
+    pub masked_preview: String,
+    pub updated_at: String,
+}
+
+/// Lifecycle state of a tracked asynchronous Media Job streamed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaJobState {
+    Queued,
+    Running {
+        progress: f32,
+    },
+    Succeeded {
+        asset_id: String,
+        relative_path: String,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled,
+}
+
+impl MediaJobState {
+    pub const fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded { .. } | Self::Failed { .. } | Self::Cancelled
+        )
+    }
+}
+
+/// Wire snapshot of a tracked asynchronous Media Job streamed by `zondad`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaJobRecord {
+    pub job_id: String,
+    pub project_dir: String,
+    pub tool_id: String,
+    pub tool_kind: String,
+    pub backend_kind: String,
+    pub state: MediaJobState,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Read-only summary of a discovered declarative Media Tool plugin returned by `GET /v1/plugins`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaToolSummary {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub backend_kind: String,
+}
+
+#[derive(Serialize)]
+struct ImageGenJobStartBody<'a> {
+    project_dir: String,
+    request: &'a zonda_proto::ImageGenRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+    // Retained for `#[serde(deny_unknown_fields)]` wire compatibility with `zondad`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    video_result: Option<VideoGenResult>,
+}
+
+fn parse_media_tools_from_plugins_json(raw: &serde_json::Value) -> Vec<MediaToolSummary> {
+    let Some(items) = raw.get("media_tools").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let Some(tool) = entry.get("tool") else {
+            continue;
+        };
+        let Some(id) = tool.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let Some(kind) = tool.get("kind").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let backend_kind = tool
+            .get("backend")
+            .and_then(|b| b.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("subprocess");
+        out.push(MediaToolSummary {
+            id: id.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            backend_kind: backend_kind.to_string(),
+        });
+    }
+    out
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretsListEnvelope {
+    secrets: Vec<SecretMetadata>,
+}
+
+#[derive(Serialize)]
+struct SetSecretBody {
+    key: String,
+    value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSecretEnvelope {
+    #[allow(dead_code)]
+    secret: SecretMetadata,
+    secrets: Vec<SecretMetadata>,
+}
+
+#[derive(Serialize)]
+struct SecretKeyBody {
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretPresenceEnvelope {
+    #[allow(dead_code)]
+    key: String,
+    present: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSecretEnvelope {
+    #[allow(dead_code)]
+    key: String,
+    deleted: bool,
+    secrets: Vec<SecretMetadata>,
+}
+
+#[derive(Debug, Serialize)]
+struct MediaJobRefBody {
+    project_dir: String,
+    job_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct InpaintMediaJobBody<'a> {
+    project_dir: String,
+    request: &'a zonda_proto::InpaintEditRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VideoGenStartBody<'a> {
+    project_dir: String,
+    #[serde(flatten)]
+    request: &'a VideoGenRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct MatteSegmentJobStartBody {
+    project_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    composition_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    layer_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    foreground_hint: Option<zonda_proto::MatteForegroundHint>,
+    apply_mode: zonda_proto::MatteApplyMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobSingleEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+    // Retained for `#[serde(deny_unknown_fields)]` wire compatibility with `zondad`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    video_result: Option<VideoGenResult>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobResponseEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+    // Retained for `#[serde(deny_unknown_fields)]` wire compatibility with `zondad`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    video_result: Option<VideoGenResult>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobListEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    jobs: Vec<MediaJobRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobCancelEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    #[allow(dead_code)]
+    job_id: String,
+    #[allow(dead_code)]
+    cancelled: bool,
+    job: MediaJobRecord,
+}
+
+#[derive(Debug, Serialize)]
+struct AudioSynthBody {
+    project_dir: String,
+    request: AudioSynthRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioSynthResponse {
+    pub project_dir: String,
+    pub result: AudioSynthResult,
+    pub base_revision: u64,
+    pub revision: u64,
+    pub diff: DocumentDiff,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1699,6 +2056,102 @@ impl DaemonConnection {
         Ok((brand_presets, social_copy, skills))
     }
 
+    /// Lists user-scoped External MCP Servers via `GET /v1/external-mcp` (values redacted).
+    pub async fn list_external_mcp_servers(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpListResponse, DaemonError> {
+        let uri = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/external-mcp?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/external-mcp".to_string(),
+        };
+        self.request_no_body(Method::GET, &uri).await
+    }
+
+    /// Registers or updates an External MCP Server via `POST /v1/external-mcp/upsert`.
+    pub async fn upsert_external_mcp_server(
+        &self,
+        server: &ExternalMcpServerEntry,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        self.upsert_external_mcp_server_with_options(server, config_dir, false)
+            .await
+    }
+
+    /// Registers or updates an External MCP Server via `POST /v1/external-mcp/upsert`, optionally
+    /// preserving existing redacted headers/env entries when editing an existing server.
+    pub async fn upsert_external_mcp_server_with_options(
+        &self,
+        server: &ExternalMcpServerEntry,
+        config_dir: Option<&Path>,
+        preserve_existing_secrets: bool,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let body = ExternalMcpUpsertBody {
+            server,
+            config_dir: cfg_str,
+            preserve_existing_secrets,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/upsert", &body)
+            .await
+    }
+
+    /// Toggles an External MCP Server's enabled state via `POST /v1/external-mcp/toggle`.
+    pub async fn toggle_external_mcp_server(
+        &self,
+        name: &str,
+        enabled: bool,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpServerResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let body = ExternalMcpToggleBody {
+            name,
+            enabled,
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/toggle", &body)
+            .await
+    }
+
+    /// Deletes an External MCP Server via `POST /v1/external-mcp/delete`.
+    pub async fn delete_external_mcp_server(
+        &self,
+        name: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<ExternalMcpDeleteResponse, DaemonError> {
+        let cfg_str = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                Some(dir.to_string_lossy().into_owned())
+            }
+            None => None,
+        };
+        let body = ExternalMcpDeleteBody {
+            name,
+            config_dir: cfg_str,
+        };
+        self.request_json(Method::POST, "/v1/external-mcp/delete", &body)
+            .await
+    }
+
     /// Discovers built-in, global, and project-local Markdown Skills via `GET /v1/skills`.
     pub async fn list_skills(
         &self,
@@ -2068,6 +2521,260 @@ impl DaemonConnection {
         };
         let env: ExportCancelEnvelope = self
             .request_json(Method::POST, "/v1/exports/cancel", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Lists masked metadata for all stored user secrets (`GET /v1/secrets`).
+    pub async fn list_secrets(
+        &self,
+        config_dir: Option<&Path>,
+    ) -> Result<Vec<SecretMetadata>, DaemonError> {
+        let path = match config_dir {
+            Some(dir) => {
+                validate_no_traversal(dir)?;
+                format!(
+                    "/v1/secrets?config_dir={}",
+                    percent_encode_query_value(&dir.to_string_lossy())
+                )
+            }
+            None => "/v1/secrets".to_string(),
+        };
+        let env: SecretsListEnvelope = self.request_no_body(Method::GET, &path).await?;
+        Ok(env.secrets)
+    }
+
+    /// Saves or updates a named user secret (`POST /v1/secrets/set`) and returns masked metadata.
+    pub async fn set_secret(
+        &self,
+        key: &str,
+        value: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<Vec<SecretMetadata>, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SetSecretBody {
+            key: key.to_string(),
+            value: value.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: SetSecretEnvelope = self
+            .request_json(Method::POST, "/v1/secrets/set", &body)
+            .await?;
+        Ok(env.secrets)
+    }
+
+    /// Checks whether a named user secret is present (`POST /v1/secrets/check`).
+    pub async fn check_secret(
+        &self,
+        key: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<bool, DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SecretKeyBody {
+            key: key.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: SecretPresenceEnvelope = self
+            .request_json(Method::POST, "/v1/secrets/check", &body)
+            .await?;
+        Ok(env.present)
+    }
+
+    /// Deletes a named user secret (`POST /v1/secrets/delete`), returning `(deleted, updated_list)`.
+    pub async fn delete_secret(
+        &self,
+        key: &str,
+        config_dir: Option<&Path>,
+    ) -> Result<(bool, Vec<SecretMetadata>), DaemonError> {
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        let body = SecretKeyBody {
+            key: key.to_string(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: DeleteSecretEnvelope = self
+            .request_json(Method::POST, "/v1/secrets/delete", &body)
+            .await?;
+        Ok((env.deleted, env.secrets))
+    }
+
+    /// Lists all tracked Media Jobs for `project_dir` (`POST /v1/media-jobs/list`).
+    pub async fn list_media_jobs(
+        &self,
+        project_dir: &Path,
+    ) -> Result<Vec<MediaJobRecord>, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = ProjectDirBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+        };
+        let env: MediaJobListEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/list", &body)
+            .await?;
+        Ok(env.jobs)
+    }
+
+    /// Starts a tracked asynchronous `inpaint_edit` Media Job (`POST /v1/media-jobs/inpaint`).
+    pub async fn start_inpaint_job(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::InpaintEditRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        let body = InpaintMediaJobBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request,
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/inpaint", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Cancels an active Media Job (`POST /v1/media-jobs/cancel`).
+    pub async fn cancel_media_job(
+        &self,
+        project_dir: &Path,
+        job_id: &str,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        let body = MediaJobRefBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            job_id: job_id.to_string(),
+        };
+        let env: MediaJobCancelEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/cancel", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Synthesizes voiceover audio via a configured `audio_synth` Media Tool
+    /// (`POST /v1/media-tools/audio-synth`).
+    pub async fn audio_synth(
+        &self,
+        project_dir: &Path,
+        request: &AudioSynthRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<AudioSynthResponse, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        request.validate().map_err(|err| DaemonError::MirrorApply {
+            reason: err.to_string(),
+        })?;
+        let body = AudioSynthBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request: request.clone(),
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        self.request_json(Method::POST, "/v1/media-tools/audio-synth", &body)
+            .await
+    }
+
+    /// Starts a tracked asynchronous `matte_segment` background removal Media Job
+    /// (`POST /v1/media-jobs/matte-segment`).
+    pub async fn start_matte_segment_job(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::MatteSegmentRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        request
+            .validate()
+            .map_err(|err| DaemonError::MirrorApply {
+                reason: err.to_string(),
+            })?;
+        let body = MatteSegmentJobStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            asset_id: request.asset_id.clone(),
+            composition_id: request.composition_id.clone(),
+            page_id: request.page_id.clone(),
+            layer_id: request.layer_id.clone(),
+            tool_id: request.tool_id.clone(),
+            foreground_hint: request.foreground_hint,
+            apply_mode: request.apply_mode,
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobResponseEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/matte-segment", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Lists discovered declarative Media Tools via `GET /v1/plugins`.
+    pub async fn list_media_tools(
+        &self,
+        project_dir: Option<&Path>,
+        config_dir: Option<&Path>,
+    ) -> Result<Vec<MediaToolSummary>, DaemonError> {
+        let raw = self.fetch_plugins_raw(project_dir, config_dir).await?;
+        Ok(parse_media_tools_from_plugins_json(&raw))
+    }
+
+    /// Starts a tracked asynchronous `image_gen` Media Job (`POST /v1/media-jobs/image-gen`).
+    pub async fn start_image_gen(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::ImageGenRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(dir) = config_dir {
+            validate_no_traversal(dir)?;
+        }
+        request
+            .validate()
+            .map_err(|err| DaemonError::HttpStatus {
+                status: 400,
+                message: err.to_string(),
+            })?;
+        let body = ImageGenJobStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request,
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/image-gen", &body)
+            .await?;
+        Ok(env.job)
+    }
+
+    /// Starts a tracked asynchronous AI video generation (`video_gen`) Media Job
+    /// (`POST /v1/media-jobs/video-gen`).
+    pub async fn start_video_gen(
+        &self,
+        project_dir: &Path,
+        request: &VideoGenRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        request.validate().map_err(|err| DaemonError::Transport {
+            reason: err.to_string(),
+        })?;
+        let body = VideoGenStartBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request,
+            config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobSingleEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/video-gen", &body)
             .await?;
         Ok(env.job)
     }
@@ -2702,6 +3409,7 @@ impl ReadOnlyMirror {
             | WsEvent::PermissionRequest { .. }
             | WsEvent::ChatSessionConfigUpdated { .. }
             | WsEvent::ExportJobEvent { .. }
+            | WsEvent::MediaJobEvent { .. }
             | WsEvent::SwitchProjectRequested { .. }
             | WsEvent::ProjectsListUpdated
             | WsEvent::TurnReceiptUpdated { .. } => Ok(None),
@@ -3089,6 +3797,7 @@ fn apply_diff_ops(
                     });
                 }
                 let _ = project.audio_tracks.remove(composition_id);
+                let _ = project.timed_shapes.remove(composition_id);
                 project
                     .variable_bindings
                     .retain(|binding| binding.composition_id != *composition_id);
@@ -3506,6 +4215,16 @@ fn apply_diff_ops(
                 project
                     .variable_bindings
                     .retain(|binding| binding.variable_id != *variable_id);
+                for shapes in project.timed_shapes.values_mut() {
+                    for shape in shapes {
+                        if shape.fill_variable.as_ref() == Some(variable_id) {
+                            shape.fill_variable = None;
+                        }
+                        if shape.stroke_variable.as_ref() == Some(variable_id) {
+                            shape.stroke_variable = None;
+                        }
+                    }
+                }
             }
             DiffOp::VariableUpdated {
                 variable_id,
@@ -3819,8 +4538,9 @@ fn apply_diff_ops(
                 removed_range: _,
                 track_transitions,
                 audio_track_transitions,
+                timed_shape_transitions,
             } => {
-                // Pre-validate timeline and audio track targets before mutating the mirror.
+                // Pre-validate timeline, audio track, and timed shape targets before mutating the mirror.
                 let mut track_indices = Vec::with_capacity(track_transitions.len());
                 {
                     let timeline = find_timeline_mut(project, composition_id)?;
@@ -3882,6 +4602,23 @@ fn apply_diff_ops(
                     }
                 }
 
+                let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+                    None
+                } else {
+                    Some(
+                        apply_timed_shape_transitions(
+                            project.timed_shapes(composition_id),
+                            timed_shape_transitions,
+                            false,
+                        )
+                        .map_err(|err| DaemonError::MirrorApply {
+                            reason: format!(
+                                "timed shapes diverged in mirror during ripple: {err}"
+                            ),
+                        })?,
+                    )
+                };
+
                 {
                     let timeline = find_timeline_mut(project, composition_id)?;
                     for (track_idx, transition) in
@@ -3916,6 +4653,16 @@ fn apply_diff_ops(
                         audio_track.clips = transition.new_clips.clone();
                     }
                 }
+
+                if let Some(next_shapes) = staged_timed_shapes {
+                    if next_shapes.is_empty() {
+                        let _ = project.timed_shapes.remove(composition_id);
+                    } else {
+                        project
+                            .timed_shapes
+                            .insert(composition_id.clone(), next_shapes);
+                    }
+                }
             }
             DiffOp::TranscriptCutApplied {
                 composition_id,
@@ -3926,6 +4673,7 @@ fn apply_diff_ops(
                 new_timeline_duration,
                 track_deltas,
                 audio_track_deltas,
+                timed_shape_transitions,
                 old_transcript_asset,
                 new_transcript_asset,
                 removed_words,
@@ -4058,6 +4806,23 @@ fn apply_diff_ops(
                     }
                 }
 
+                let staged_timed_shapes = if timed_shape_transitions.is_empty() {
+                    None
+                } else {
+                    Some(
+                        apply_timed_shape_transitions(
+                            project.timed_shapes(composition_id),
+                            timed_shape_transitions,
+                            *reverted,
+                        )
+                        .map_err(|err| DaemonError::MirrorApply {
+                            reason: format!(
+                                "timed shapes diverged in mirror during transcript cut: {err}"
+                            ),
+                        })?,
+                    )
+                };
+
                 {
                     let timeline = find_timeline_mut(project, composition_id)?;
                     timeline.duration = *new_timeline_duration;
@@ -4088,6 +4853,16 @@ fn apply_diff_ops(
                             }
                         })?;
                         audio_track.clips = next_clips;
+                    }
+                }
+
+                if let Some(next_shapes) = staged_timed_shapes {
+                    if next_shapes.is_empty() {
+                        let _ = project.timed_shapes.remove(composition_id);
+                    } else {
+                        project
+                            .timed_shapes
+                            .insert(composition_id.clone(), next_shapes);
                     }
                 }
 
@@ -4651,6 +5426,111 @@ fn apply_diff_ops(
                 }
                 *deliverable = new_deliverable.clone();
             }
+            DiffOp::TimedShapeAdded {
+                composition_id,
+                index,
+                shape_layer,
+            } => {
+                validate_mirror_op(op)?;
+                let timeline_duration = timed_timeline(project, composition_id)?.duration;
+                let _ = shape_layer
+                    .validate(timeline_duration, &project.variables)
+                    .map_err(|err| DaemonError::MirrorApply {
+                        reason: err.to_string(),
+                    })?;
+                let existing = project.timed_shapes(composition_id);
+                if existing.len() >= MAX_TIMED_SHAPES_PER_COMPOSITION {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "composition `{composition_id}` exceeds maximum timed shapes ({MAX_TIMED_SHAPES_PER_COMPOSITION})"
+                        ),
+                    });
+                }
+                if existing.iter().any(|s| s.id == shape_layer.id) {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!(
+                            "timed shape `{}` already exists in composition `{composition_id}`",
+                            shape_layer.id
+                        ),
+                    });
+                }
+                if *index > existing.len() {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("timed shape insert index {index} out of bounds"),
+                    });
+                }
+                project
+                    .timed_shapes
+                    .entry(composition_id.clone())
+                    .or_default()
+                    .insert(*index, shape_layer.clone());
+            }
+            DiffOp::TimedShapeUpdated {
+                composition_id,
+                shape_id,
+                old_shape,
+                new_shape,
+            } => {
+                validate_mirror_op(op)?;
+                let timeline_duration = timed_timeline(project, composition_id)?.duration;
+                let _ = new_shape
+                    .validate(timeline_duration, &project.variables)
+                    .map_err(|err| DaemonError::MirrorApply {
+                        reason: err.to_string(),
+                    })?;
+                let shapes = project.timed_shapes.get_mut(composition_id).ok_or_else(|| {
+                    DaemonError::MirrorApply {
+                        reason: format!(
+                            "timed shape `{shape_id}` not found in composition `{composition_id}`"
+                        ),
+                    }
+                })?;
+                let target = shapes
+                    .iter_mut()
+                    .find(|s| s.id == *shape_id)
+                    .ok_or_else(|| DaemonError::MirrorApply {
+                        reason: format!(
+                            "timed shape `{shape_id}` not found in composition `{composition_id}`"
+                        ),
+                    })?;
+                if target != old_shape {
+                    return Err(DaemonError::MirrorApply {
+                        reason: format!("timed shape `{shape_id}` state diverged in mirror"),
+                    });
+                }
+                *target = new_shape.clone();
+            }
+            DiffOp::TimedShapeRemoved {
+                composition_id,
+                index,
+                shape_layer,
+            } => {
+                validate_mirror_op(op)?;
+                let became_empty = {
+                    let shapes = project.timed_shapes.get_mut(composition_id).ok_or_else(|| {
+                        DaemonError::MirrorApply {
+                            reason: format!(
+                                "timed shapes for composition `{composition_id}` not found"
+                            ),
+                        }
+                    })?;
+                    let Some(existing) = shapes.get(*index) else {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!("timed shape remove index {index} out of bounds"),
+                        });
+                    };
+                    if existing != shape_layer {
+                        return Err(DaemonError::MirrorApply {
+                            reason: format!("timed shape at index {index} diverged in mirror"),
+                        });
+                    }
+                    let _ = shapes.remove(*index);
+                    shapes.is_empty()
+                };
+                if became_empty {
+                    let _ = project.timed_shapes.remove(composition_id);
+                }
+            }
         }
     }
     Ok(())
@@ -4794,6 +5674,51 @@ pub enum BridgeCommand {
     ConsolidateMedia {
         media_ids: Vec<String>,
     },
+    FetchExternalMcpServers,
+    UpsertExternalMcpServer {
+        server: ExternalMcpServerEntry,
+        preserve_existing_secrets: bool,
+    },
+    ToggleExternalMcpServer {
+        name: String,
+        enabled: bool,
+    },
+    DeleteExternalMcpServer {
+        name: String,
+    },
+    ListSecrets,
+    SetSecret {
+        key: String,
+        value: SecretInput,
+    },
+    DeleteSecret {
+        key: String,
+    },
+    ListMediaJobs,
+    CancelMediaJob {
+        job_id: String,
+    },
+    AudioSynth {
+        request: AudioSynthRequest,
+    },
+    AudioSynthTracked {
+        project_dir: PathBuf,
+        request_id: u64,
+        request: AudioSynthRequest,
+    },
+    StartMatteSegmentJob {
+        request: zonda_proto::MatteSegmentRequest,
+    },
+    ListMediaTools,
+    StartImageGen {
+        request: zonda_proto::ImageGenRequest,
+    },
+    StartVideoGen {
+        request: VideoGenRequest,
+    },
+    StartInpaintEdit {
+        request: zonda_proto::InpaintEditRequest,
+    },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -4877,6 +5802,45 @@ pub enum BridgeEvent {
     },
     ExportJobUpdated {
         job: ExportJobRecord,
+    },
+    SecretsLoaded {
+        secrets: Vec<SecretMetadata>,
+    },
+    SecretSaved {
+        key: String,
+        secrets: Vec<SecretMetadata>,
+    },
+    SecretDeleted {
+        key: String,
+        deleted: bool,
+        secrets: Vec<SecretMetadata>,
+    },
+    MediaJobsLoaded {
+        jobs: Vec<MediaJobRecord>,
+    },
+    MediaJobUpdated {
+        job: MediaJobRecord,
+    },
+    AudioSynthCompleted {
+        mirror: ReadOnlyMirror,
+        ws_live: bool,
+        command_registry: Option<CommandRegistryResponse>,
+        result: AudioSynthResult,
+        request_id: Option<u64>,
+    },
+    AudioSynthFailed {
+        project_dir: PathBuf,
+        request_id: u64,
+        reason: String,
+    },
+    MediaToolsLoaded {
+        tools: Vec<MediaToolSummary>,
+    },
+    ImageGenStarted {
+        job: MediaJobRecord,
+    },
+    VideoGenStarted {
+        job: MediaJobRecord,
     },
     ChatStateLoaded {
         project_dir: PathBuf,
@@ -4992,6 +5956,21 @@ pub enum BridgeEvent {
         consolidated_count: usize,
         already_local_count: usize,
     },
+    ExternalMcpServersLoaded {
+        servers: Vec<ExternalMcpServerEntry>,
+    },
+    ExternalMcpServerUpserted {
+        server: ExternalMcpServerEntry,
+        servers: Vec<ExternalMcpServerEntry>,
+    },
+    ExternalMcpServerToggled {
+        server: ExternalMcpServerEntry,
+        servers: Vec<ExternalMcpServerEntry>,
+    },
+    ExternalMcpServerDeleted {
+        deleted: String,
+        servers: Vec<ExternalMcpServerEntry>,
+    },
     ActionError {
         kind: BridgeActionErrorKind,
         reason: String,
@@ -5023,6 +6002,10 @@ pub enum BridgeActionErrorKind {
     ImportMedia,
     RelinkMedia,
     ConsolidateMedia,
+    ExternalMcp,
+    Secrets,
+    MediaJob,
+    ListMediaTools,
 }
 
 struct BridgeRequest {
@@ -5204,10 +6187,53 @@ impl DaemonBridge {
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
 
+                    let (audio_synth_done_tx, mut audio_synth_done_rx) =
+                        tokio_mpsc::unbounded_channel::<AudioSynthTaskCompletion>();
+
                     loop {
                         tokio::select! {
+                            maybe_done = audio_synth_done_rx.recv() => {
+                                let Some(done) = maybe_done else {
+                                    continue;
+                                };
+                                let has_reply = done.reply.is_some();
+                                let (maybe_response_ev, transport_lost) = finalize_audio_synth_task(
+                                    &mut conn,
+                                    &paths,
+                                    done.project_dir,
+                                    done.tracked_id,
+                                    has_reply,
+                                    done.outcome,
+                                    &mut active_mirror,
+                                    &mut ws_stream,
+                                    &mut recent_local_tx_echoes,
+                                )
+                                .await;
+                                if let Some(disconnected_reason) = transport_lost {
+                                    push_event(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        BridgeEvent::Disconnected {
+                                            reason: disconnected_reason,
+                                        },
+                                    );
+                                }
+                                if let Some(response_ev) = maybe_response_ev {
+                                    if let Some(reply_tx) = done.reply {
+                                        match reply_tx.try_send(response_ev) {
+                                            Ok(()) => {}
+                                            Err(mpsc::TrySendError::Full(unsent))
+                                            | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                                                push_event(&inbox_bg, &waker_bg, unsent);
+                                            }
+                                        }
+                                    } else {
+                                        push_event(&inbox_bg, &waker_bg, response_ev);
+                                    }
+                                }
+                            }
                             maybe_req = rx.recv() => {
-                                let Some(req) = maybe_req else {
+                                let Some(mut req) = maybe_req else {
                                     break;
                                 };
                                 if conn.is_none()
@@ -5283,26 +6309,82 @@ impl DaemonBridge {
                                     );
                                     continue;
                                 }
-                                if let BridgeCommand::RenderSnapshotFrame {
-                                    snapshot_id,
-                                    deliverable_id,
-                                    target,
-                                } = req.cmd
-                                {
-                                    spawn_render_snapshot_frame_task(
-                                        &mut snapshot_render_limiter,
-                                        conn.clone(),
-                                        active_mirror
-                                            .as_ref()
-                                            .map(|m| m.project_dir().to_path_buf()),
+                                match req.cmd {
+                                    BridgeCommand::RenderSnapshotFrame {
                                         snapshot_id,
                                         deliverable_id,
                                         target,
-                                        Arc::clone(&inbox_bg),
-                                        Arc::clone(&waker_bg),
-                                        req.reply,
-                                    );
-                                    continue;
+                                    } => {
+                                        spawn_render_snapshot_frame_task(
+                                            &mut snapshot_render_limiter,
+                                            conn.clone(),
+                                            active_mirror
+                                                .as_ref()
+                                                .map(|m| m.project_dir().to_path_buf()),
+                                            snapshot_id,
+                                            deliverable_id,
+                                            target,
+                                            Arc::clone(&inbox_bg),
+                                            Arc::clone(&waker_bg),
+                                            req.reply,
+                                        );
+                                        continue;
+                                    }
+                                    BridgeCommand::AudioSynth { request } => {
+                                        spawn_audio_synth_task(
+                                            conn.clone(),
+                                            active_mirror
+                                                .as_ref()
+                                                .map(|m| m.project_dir().to_path_buf()),
+                                            None,
+                                            paths.config_dir.clone(),
+                                            request,
+                                            audio_synth_done_tx.clone(),
+                                            req.reply,
+                                        );
+                                        continue;
+                                    }
+                                    BridgeCommand::AudioSynthTracked {
+                                        project_dir,
+                                        request_id,
+                                        request,
+                                    } => {
+                                        let matches_active = active_mirror
+                                            .as_ref()
+                                            .is_some_and(|m| m.project_dir() == project_dir.as_path());
+                                        if !matches_active {
+                                            let stale_ev = BridgeEvent::AudioSynthFailed {
+                                                project_dir,
+                                                request_id,
+                                                reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                                            };
+                                            if let Some(reply_tx) = req.reply {
+                                                match reply_tx.try_send(stale_ev) {
+                                                    Ok(()) => {}
+                                                    Err(mpsc::TrySendError::Full(unsent))
+                                                    | Err(mpsc::TrySendError::Disconnected(unsent)) => {
+                                                        push_event(&inbox_bg, &waker_bg, unsent);
+                                                    }
+                                                }
+                                            } else {
+                                                push_event(&inbox_bg, &waker_bg, stale_ev);
+                                            }
+                                            continue;
+                                        }
+                                        spawn_audio_synth_task(
+                                            conn.clone(),
+                                            Some(project_dir),
+                                            Some(request_id),
+                                            paths.config_dir.clone(),
+                                            request,
+                                            audio_synth_done_tx.clone(),
+                                            req.reply,
+                                        );
+                                        continue;
+                                    }
+                                    other_cmd => {
+                                        req.cmd = other_cmd;
+                                    }
                                 }
                                 let prev_project_dir = active_mirror
                                     .as_ref()
@@ -5481,6 +6563,24 @@ impl DaemonBridge {
                                                     &inbox_bg,
                                                     &waker_bg,
                                                     BridgeEvent::ExportJobUpdated { job },
+                                                );
+                                            }
+                                        } else if let WsEvent::MediaJobEvent {
+                                            project_dir,
+                                            sequence: _,
+                                            job,
+                                        } = ws_ev
+                                        {
+                                            let matches_active = active_mirror.as_ref().is_some_and(
+                                                |mirror| {
+                                                    Path::new(&project_dir) == mirror.project_dir()
+                                                },
+                                            );
+                                            if matches_active {
+                                                push_event(
+                                                    &inbox_bg,
+                                                    &waker_bg,
+                                                    BridgeEvent::MediaJobUpdated { job },
                                                 );
                                             }
                                         } else if let (Some(c), Some(mirror)) =
@@ -5778,6 +6878,7 @@ fn ws_event_touches_media(ev: &WsEvent) -> bool {
         | WsEvent::PermissionRequest { .. }
         | WsEvent::ChatSessionConfigUpdated { .. }
         | WsEvent::ExportJobEvent { .. }
+        | WsEvent::MediaJobEvent { .. }
         | WsEvent::SwitchProjectRequested { .. }
         | WsEvent::ProjectsListUpdated
         | WsEvent::TurnReceiptUpdated { .. } => false,
@@ -6110,6 +7211,80 @@ async fn handle_bridge_command(
                 ),
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ToggleSkill, err)
+                }
+            }
+        }
+        BridgeCommand::FetchExternalMcpServers => {
+            match c
+                .list_external_mcp_servers(Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServersLoaded {
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
+                }
+            }
+        }
+        BridgeCommand::UpsertExternalMcpServer {
+            server,
+            preserve_existing_secrets,
+        } => {
+            match c
+                .upsert_external_mcp_server_with_options(
+                    &server,
+                    Some(&paths.config_dir),
+                    preserve_existing_secrets,
+                )
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServerUpserted {
+                        server: resp.server,
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
+                }
+            }
+        }
+        BridgeCommand::ToggleExternalMcpServer { name, enabled } => {
+            match c
+                .toggle_external_mcp_server(&name, enabled, Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServerToggled {
+                        server: resp.server,
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
+                }
+            }
+        }
+        BridgeCommand::DeleteExternalMcpServer { name } => {
+            match c
+                .delete_external_mcp_server(&name, Some(&paths.config_dir))
+                .await
+            {
+                Ok(resp) => (
+                    BridgeEvent::ExternalMcpServerDeleted {
+                        deleted: resp.deleted,
+                        servers: resp.servers,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::ExternalMcp, err)
                 }
             }
         }
@@ -7332,6 +8507,409 @@ async fn handle_bridge_command(
                     err,
                 ),
             }
+        }
+        BridgeCommand::ListSecrets => match c.list_secrets(Some(&paths.config_dir)).await {
+            Ok(secrets) => (BridgeEvent::SecretsLoaded { secrets }, None),
+            Err(err) => bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Secrets, err),
+        },
+        BridgeCommand::SetSecret { key, value } => {
+            match c
+                .set_secret(&key, value.as_str(), Some(&paths.config_dir))
+                .await
+            {
+                Ok(secrets) => (BridgeEvent::SecretSaved { key, secrets }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Secrets, err)
+                }
+            }
+        }
+        BridgeCommand::DeleteSecret { key } => {
+            match c.delete_secret(&key, Some(&paths.config_dir)).await {
+                Ok((deleted, secrets)) => (
+                    BridgeEvent::SecretDeleted {
+                        key,
+                        deleted,
+                        secrets,
+                    },
+                    None,
+                ),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Secrets, err)
+                }
+            }
+        }
+        BridgeCommand::ListMediaJobs => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.list_media_jobs(&project_dir).await {
+                Ok(jobs) => (BridgeEvent::MediaJobsLoaded { jobs }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::CancelMediaJob { job_id } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c.cancel_media_job(&project_dir, &job_id).await {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartMatteSegmentJob { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            if let Err(err) = request.validate() {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: err.to_string(),
+                    },
+                    None,
+                );
+            }
+            match c
+                .start_matte_segment_job(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::ListMediaTools => {
+            let project_dir = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf());
+            match c
+                .list_media_tools(project_dir.as_deref(), Some(&paths.config_dir))
+                .await
+            {
+                Ok(tools) => (BridgeEvent::MediaToolsLoaded { tools }, None),
+                Err(err) => bridge_action_error(
+                    conn,
+                    ws_stream,
+                    BridgeActionErrorKind::ListMediaTools,
+                    err,
+                ),
+            }
+        }
+        BridgeCommand::StartImageGen { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_image_gen(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::ImageGenStarted { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartInpaintEdit { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_inpaint_job(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartVideoGen { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_video_gen(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
+                Ok(job) => (BridgeEvent::VideoGenStarted { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::AudioSynth { .. } | BridgeCommand::AudioSynthTracked { .. } => {
+            // Handled asynchronously via `spawn_audio_synth_task` in the bridge select loop so
+            // long-running TTS synthesis never stalls WebSocket progress events or `CancelMediaJob`.
+            (
+                BridgeEvent::ActionError {
+                    kind: BridgeActionErrorKind::MediaJob,
+                    reason: "audio_synth command must execute on background task".to_string(),
+                },
+                None,
+            )
+        }
+    }
+}
+
+struct AudioSynthTaskCompletion {
+    project_dir: Option<PathBuf>,
+    tracked_id: Option<u64>,
+    outcome: Result<AudioSynthResponse, DaemonError>,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+}
+
+/// Runs `POST /v1/media-tools/audio-synth` on its own background Tokio task so the single-task
+/// bridge loop stays responsive to WebSocket `MediaJobEvent` progress updates and `CancelMediaJob`.
+fn spawn_audio_synth_task(
+    conn: Option<DaemonConnection>,
+    project_dir: Option<PathBuf>,
+    tracked_id: Option<u64>,
+    config_dir: PathBuf,
+    request: AudioSynthRequest,
+    done_tx: tokio_mpsc::UnboundedSender<AudioSynthTaskCompletion>,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+) {
+    tokio::spawn(async move {
+        let outcome = match (conn, project_dir.as_deref()) {
+            (Some(c), Some(dir)) => c.audio_synth(dir, &request, Some(&config_dir)).await,
+            (None, _) => Err(DaemonError::MirrorApply {
+                reason: "skills-err-disconnected".to_string(),
+            }),
+            (_, None) => Err(DaemonError::MirrorApply {
+                reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+            }),
+        };
+        let _ = done_tx.send(AudioSynthTaskCompletion {
+            project_dir,
+            tracked_id,
+            outcome,
+            reply,
+        });
+    });
+}
+
+fn scope_audio_synth_error(
+    ev: BridgeEvent,
+    project_dir: Option<&Path>,
+    tracked_id: Option<u64>,
+) -> BridgeEvent {
+    match (ev, tracked_id, project_dir) {
+        (BridgeEvent::ActionError { reason, .. }, Some(request_id), Some(dir)) => {
+            BridgeEvent::AudioSynthFailed {
+                project_dir: dir.to_path_buf(),
+                request_id,
+                reason,
+            }
+        }
+        (other, _, _) => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_audio_synth_task(
+    conn: &mut Option<DaemonConnection>,
+    paths: &DaemonPaths,
+    project_dir: Option<PathBuf>,
+    tracked_id: Option<u64>,
+    has_reply: bool,
+    outcome: Result<AudioSynthResponse, DaemonError>,
+    active_mirror: &mut Option<ReadOnlyMirror>,
+    ws_stream: &mut Option<WsEventStream>,
+    recent_local_tx_echoes: &mut VecDeque<LocalTxEcho>,
+) -> (Option<BridgeEvent>, Option<String>) {
+    let is_still_active = project_dir.as_deref().is_some_and(|dir| {
+        active_mirror
+            .as_ref()
+            .is_some_and(|m| m.project_dir() == dir)
+    });
+    match outcome {
+        Ok(resp) => {
+            let Some(project_dir) = project_dir else {
+                return (
+                    Some(BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    }),
+                    None,
+                );
+            };
+            // Skip stale baseline/command fetches when the user already switched projects and no
+            // blocking caller is awaiting a direct reply, preventing wasted I/O or connection churn.
+            if !is_still_active && !has_reply {
+                return (None, None);
+            }
+            let Some(c) = conn.as_ref() else {
+                let ev = scope_audio_synth_error(
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: "skills-err-disconnected".to_string(),
+                    },
+                    Some(project_dir.as_path()),
+                    tracked_id,
+                );
+                return (Some(ev), None);
+            };
+            let tx = TxResult {
+                project_dir: resp.project_dir.clone(),
+                base_revision: resp.base_revision,
+                revision: resp.revision,
+                diff: resp.diff,
+            };
+            let synced_mirror = if is_still_active {
+                match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
+                    Ok(fresh) => fresh,
+                    Err(baseline_err) => {
+                        let (ev, lost) = bridge_action_error(
+                            conn,
+                            ws_stream,
+                            BridgeActionErrorKind::MediaJob,
+                            baseline_err,
+                        );
+                        return (
+                            Some(scope_audio_synth_error(
+                                ev,
+                                Some(project_dir.as_path()),
+                                tracked_id,
+                            )),
+                            lost,
+                        );
+                    }
+                }
+            } else {
+                match ReadOnlyMirror::baseline(c, &project_dir).await {
+                    Ok(fresh) => fresh,
+                    Err(baseline_err) => {
+                        let (ev, lost) = bridge_action_error(
+                            conn,
+                            ws_stream,
+                            BridgeActionErrorKind::MediaJob,
+                            baseline_err,
+                        );
+                        return (
+                            Some(scope_audio_synth_error(
+                                ev,
+                                Some(project_dir.as_path()),
+                                tracked_id,
+                            )),
+                            lost,
+                        );
+                    }
+                }
+            };
+            record_local_tx_echo(
+                recent_local_tx_echoes,
+                (project_dir.clone(), tx.base_revision, tx.revision),
+            );
+            let command_registry = c
+                .list_commands(Some(&project_dir), Some(&paths.config_dir))
+                .await
+                .ok();
+            (
+                Some(BridgeEvent::AudioSynthCompleted {
+                    mirror: synced_mirror,
+                    ws_live: ws_stream.is_some(),
+                    command_registry,
+                    result: resp.result,
+                    request_id: tracked_id,
+                }),
+                None,
+            )
+        }
+        Err(err) => {
+            let clean_reason = match &err {
+                DaemonError::MirrorApply { reason } => reason.clone(),
+                _ => err.to_string(),
+            };
+            if !is_still_active && !has_reply {
+                let maybe_ev = match (tracked_id, project_dir) {
+                    (Some(request_id), Some(dir)) => Some(BridgeEvent::AudioSynthFailed {
+                        project_dir: dir,
+                        request_id,
+                        reason: clean_reason,
+                    }),
+                    _ => None,
+                };
+                return (maybe_ev, None);
+            }
+            let (ev, lost) = match err {
+                DaemonError::MirrorApply { reason } => (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason,
+                    },
+                    None,
+                ),
+                other => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, other)
+                }
+            };
+            (
+                Some(scope_audio_synth_error(
+                    ev,
+                    project_dir.as_deref(),
+                    tracked_id,
+                )),
+                lost,
+            )
         }
     }
 }
@@ -8687,6 +10265,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn audio_synth_client_validation_error_preserves_daemon_connection() {
+        let conn = DaemonConnection::from_discovery(DiscoveryRecord {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            pid: 1,
+            port: 1,
+            token: "a".repeat(64),
+        });
+        let invalid_req = AudioSynthRequest {
+            text: None,
+            copy_doc_path: None,
+            language: "en".to_string(),
+            tool_id: None,
+            voice_id: None,
+            speed: None,
+            deliverable_id: None,
+            track_id: None,
+            timeline_start_ticks: None,
+        };
+        let err = conn
+            .audio_synth(Path::new("/tmp/zonda-proj"), &invalid_req, None)
+            .await
+            .expect_err("invalid AudioSynthRequest must fail client-side");
+        assert!(
+            matches!(err, DaemonError::MirrorApply { .. }),
+            "client-side validation must return MirrorApply (not Transport), got {err:?}"
+        );
+
+        let mut conn_slot = Some(conn);
+        let mut ws_slot = None;
+        let (ev, transport_lost) = bridge_action_error(
+            &mut conn_slot,
+            &mut ws_slot,
+            BridgeActionErrorKind::MediaJob,
+            err,
+        );
+        assert!(matches!(
+            ev,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::MediaJob,
+                ..
+            }
+        ));
+        assert!(
+            transport_lost.is_none(),
+            "client-side validation error must not signal transport loss"
+        );
+        assert!(
+            conn_slot.is_some(),
+            "client-side validation error must not tear down healthy DaemonConnection"
+        );
+    }
+
+    #[tokio::test]
     async fn snapshot_render_limiter_bounds_concurrency_to_two_and_cancels_superseded_renders() {
         let mut limiter = SnapshotRenderLimiter::new();
         let scope_p0 = SnapshotRenderScope {
@@ -8749,5 +10380,107 @@ mod tests {
         limiter.track(scope_p1, "snap-000001".to_string(), cancel3, h3);
         limiter.abort_all();
         assert!(guard3.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn finalize_audio_synth_task_skips_stale_project_fetches_and_preserves_connection() {
+        let proj_a = PathBuf::from("/tmp/zonda-stale-proj-a");
+        let proj_b = PathBuf::from("/tmp/zonda-active-proj-b");
+        let project_b = Project::new("Active B", "en").expect("project");
+        let mut active_mirror = Some(ReadOnlyMirror::from_parts_with_copy_docs(
+            proj_b.clone(),
+            1,
+            project_b,
+            BTreeMap::new(),
+        ));
+        // Port 1 is unreachable, so any accidental `ReadOnlyMirror::baseline` or `list_commands`
+        // HTTP fetch for stale `proj_a` would fail with a transport error and clear `conn_slot`.
+        let mut conn_slot = Some(DaemonConnection::from_discovery(DiscoveryRecord {
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            pid: 1,
+            port: 1,
+            token: "a".repeat(64),
+        }));
+        let mut ws_slot = None;
+        let mut echoes = VecDeque::new();
+        let paths = DaemonPaths {
+            runtime_dir: PathBuf::from("/tmp/zonda-rt"),
+            config_dir: PathBuf::from("/tmp/zonda-cfg"),
+            projects_dir: PathBuf::from("/tmp/zonda-projs"),
+            daemon_bin_override: None,
+        };
+        let stale_resp = AudioSynthResponse {
+            project_dir: proj_a.to_string_lossy().into_owned(),
+            base_revision: 1,
+            revision: 2,
+            diff: zonda_proto::DocumentDiff {
+                base_revision: 1,
+                revision: 2,
+                kind: zonda_proto::DiffKind::Commit,
+                label: "audio_synth".to_string(),
+                ops: Vec::new(),
+            },
+            result: AudioSynthResult {
+                job_id: "job-1".to_string(),
+                tool_id: "mock.tts".to_string(),
+                asset_id: "media-1".to_string(),
+                relative_path: "assets/generated/vo.wav".to_string(),
+                duration_ticks: zonda_time::Ticks::from_millis(400).expect("400ms"),
+                deliverable_id: None,
+                composition_id: None,
+                track_id: None,
+                clip_id: None,
+            },
+        };
+
+        let (ev_ok, lost_ok) = finalize_audio_synth_task(
+            &mut conn_slot,
+            &paths,
+            Some(proj_a.clone()),
+            Some(42),
+            false,
+            Ok(stale_resp),
+            &mut active_mirror,
+            &mut ws_slot,
+            &mut echoes,
+        )
+        .await;
+        assert!(
+            ev_ok.is_none(),
+            "stale async AudioSynth Ok must be skipped without fetching baseline"
+        );
+        assert!(lost_ok.is_none());
+        assert!(
+            conn_slot.is_some(),
+            "stale project completion must never disrupt newly active project's DaemonConnection"
+        );
+
+        let (ev_err, lost_err) = finalize_audio_synth_task(
+            &mut conn_slot,
+            &paths,
+            Some(proj_a.clone()),
+            Some(42),
+            false,
+            Err(DaemonError::Transport {
+                reason: "stale transport hiccup".to_string(),
+            }),
+            &mut active_mirror,
+            &mut ws_slot,
+            &mut echoes,
+        )
+        .await;
+        assert!(matches!(
+            ev_err,
+            Some(BridgeEvent::AudioSynthFailed {
+                project_dir,
+                request_id: 42,
+                ..
+            }) if project_dir == proj_a
+        ));
+        assert!(lost_err.is_none());
+        assert!(
+            conn_slot.is_some(),
+            "stale project error must never tear down newly active project's DaemonConnection"
+        );
     }
 }

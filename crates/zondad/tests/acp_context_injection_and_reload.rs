@@ -17,8 +17,8 @@ use zonda_doc::{VariableId, VariableValue, init_project_in_dir};
 use zonda_plugin::{
     BRAND_KIT_MANIFEST_FILE_NAME, BRAND_KIT_VOICE_NOTES_VARIABLE_ID, BUILTIN_BRAND_KIT_COBALT_ID,
     BUILTIN_BRAND_KIT_STUDIO_ID, PLUGIN_MANIFEST_SCHEMA_VERSION, PLUGINS_DIR_NAME,
-    SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_HOOK_WRITER, SKILL_ID_REPURPOSER,
-    SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME, SkillStateScope,
+    SKILL_ID_AD_VARIANT_MATRIX, SKILL_ID_DESIGN_CHEAT_SHEET, SKILL_ID_HOOK_WRITER,
+    SKILL_ID_REPURPOSER, SKILL_ID_VISUAL_BRAND_QA, SKILLS_DIR_NAME, SkillStateScope,
 };
 use zonda_proto::{Command as ProtoCommand, Transaction};
 use zondad::{
@@ -320,9 +320,20 @@ async fn acp_session_injects_active_skills_brand_kit_and_locale_for_en_and_es_pr
     assert!(!en_text.contains(SKILL_ID_REPURPOSER));
     assert!(!en_text.contains(SKILL_ID_AD_VARIANT_MATRIX));
 
-    // (b) Project-local override replaced built-in `hook-writer`; global override replaced `visual-brand-qa`.
-    assert_eq!(en_skill_ids, vec![SKILL_ID_HOOK_WRITER, SKILL_ID_VISUAL_BRAND_QA]);
-    let en_hw = &en_skills[0];
+    // (b) Project-local override replaced built-in `hook-writer`; global override replaced `visual-brand-qa`;
+    //     built-in `design-cheat-sheet` remains enabled by default.
+    assert_eq!(
+        en_skill_ids,
+        vec![
+            SKILL_ID_DESIGN_CHEAT_SHEET,
+            SKILL_ID_HOOK_WRITER,
+            SKILL_ID_VISUAL_BRAND_QA
+        ]
+    );
+    let en_hw = en_skills
+        .iter()
+        .find(|s| s["id"].as_str() == Some(SKILL_ID_HOOK_WRITER))
+        .expect("EN hook-writer");
     assert_eq!(en_hw["source"].as_str(), Some("project"));
     assert!(
         en_hw["body"]
@@ -335,7 +346,10 @@ async fn acp_session_injects_active_skills_brand_kit_and_locale_for_en_and_es_pr
         !en_text.contains("Generate 5 Distinct Hook Angles"),
         "built-in hook-writer body must be replaced by project override"
     );
-    let en_qa = &en_skills[1];
+    let en_qa = en_skills
+        .iter()
+        .find(|s| s["id"].as_str() == Some(SKILL_ID_VISUAL_BRAND_QA))
+        .expect("EN visual-brand-qa");
     assert_eq!(en_qa["source"].as_str(), Some("global"));
     assert!(en_text.contains("GLOBAL-QA-MARKER"));
 

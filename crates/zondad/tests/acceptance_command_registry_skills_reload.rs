@@ -162,7 +162,7 @@ async fn daemon_commands_endpoint_advertises_plugins_reload_and_live_skill_reloa
         .list_skills(Some(&proj_path), Some(&config_dir), false, None)
         .await
         .expect("list initial skills");
-    assert_eq!(initial_skills.skills.len(), 4);
+    assert_eq!(initial_skills.skills.len(), 5);
 
     let toggled = client
         .set_skill_enabled(

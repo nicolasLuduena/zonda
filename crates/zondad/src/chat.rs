@@ -11,13 +11,14 @@ use zonda_acp::{
     AGENT_INSTALL_TIMEOUT, AcpError, AcpSession, AgentEvent, AgentInstallError, AgentProfile,
     AgentProfileKind, AttachmentSourceKind, ChatAttachmentRecord, ChatStore, ChatThread,
     ChatThreadPreferences, ChatTurn, DEFAULT_MAX_ACP_MESSAGE_BYTES, DEFAULT_MAX_CHAT_FILE_BYTES,
-    FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, PermissionDecision, PermissionOptionKind,
-    PermissionRequest, PromptContentBlock, RenderedSessionContext, SessionConfigCategory,
+    ExternalMcpRegistry, FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, McpServerConfig,
+    PermissionDecision, PermissionOptionKind, PermissionRequest, PromptContentBlock,
+    REDACTED_VALUE, RenderedSessionContext, SecretRefKind, SessionConfigCategory,
     SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnDiffSummary, TurnItem,
-    TurnSnapshotContext, TurnSnapshotLink, TurnStatus,
-    build_zonda_mcp_server_config, encode_attachment_from_path, encode_text_attachment,
-    estimate_file_attachment_wire_bytes, estimate_text_attachment_wire_bytes, generate_thread_id,
-    install_managed_agent, managed_agent_package, path_to_file_uri, validate_thread_id,
+    TurnSnapshotContext, TurnSnapshotLink, TurnStatus, build_zonda_mcp_server_config,
+    encode_attachment_from_path, encode_text_attachment, estimate_file_attachment_wire_bytes,
+    estimate_text_attachment_wire_bytes, generate_thread_id, install_managed_agent,
+    load_optional_user_secret_store, managed_agent_package, path_to_file_uri, validate_thread_id,
 };
 use zonda_doc::{
     Project, load_project_dir, read_copy_docs, resolve_copy_doc_path, resolve_smart_media_path,
@@ -91,6 +92,8 @@ struct ActiveThreadRuntime {
     turn_start_lock: Mutex<()>,
     profile: Mutex<Option<AgentProfile>>,
     acp: Mutex<Option<Arc<AcpSession>>>,
+    last_external_mcp_configs: Mutex<Option<Vec<McpServerConfig>>>,
+    active_external_mcp_secrets: Mutex<Vec<String>>,
     in_flight: Mutex<Option<InFlightTurn>>,
     turn_mutation: Mutex<Option<TurnMutationState>>,
     store_lock: Mutex<()>,
@@ -102,6 +105,8 @@ impl ActiveThreadRuntime {
             turn_start_lock: Mutex::new(()),
             profile: Mutex::new(profile),
             acp: Mutex::new(None),
+            last_external_mcp_configs: Mutex::new(None),
+            active_external_mcp_secrets: Mutex::new(Vec::new()),
             in_flight: Mutex::new(None),
             turn_mutation: Mutex::new(None),
             store_lock: Mutex::new(()),
@@ -119,6 +124,8 @@ pub struct ChatManager {
     /// so an active-turn check + snapshot restore cannot race a concurrently starting prompt.
     project_turn_gates: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
     mcp_security: Option<SecurityState>,
+    /// User-scoped config directory (`~/.config/zonda/`) holding `external-mcp.json`.
+    config_dir: Option<PathBuf>,
     /// Where Zonda installs agents; `None` means it neither installs nor looks for its own.
     agents_dir: Option<PathBuf>,
     /// Overrides the `npm` found on `PATH` when installing an agent.
@@ -136,6 +143,49 @@ impl ChatManager {
         Self {
             mcp_security: Some(security),
             ..Self::default()
+        }
+    }
+
+    /// Sets the user-scoped config directory used to load External MCP Servers for ACP `session/new`.
+    pub fn with_config_dir(mut self, config_dir: PathBuf) -> Self {
+        self.config_dir = Some(config_dir);
+        self
+    }
+
+    /// Shuts down cached idle ACP sessions (without interrupting active turns) so updated
+    /// External MCP Server configurations apply cleanly on the next prompt.
+    pub async fn invalidate_idle_sessions(&self) {
+        let entries: Vec<((PathBuf, String), Arc<ActiveThreadRuntime>)> = {
+            let map = self.threads.lock().await;
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        for ((canonical_project, thread_id), runtime) in entries {
+            let Ok(_start_guard) = runtime.turn_start_lock.try_lock() else {
+                continue;
+            };
+            if has_active_turn(&runtime).await {
+                continue;
+            }
+            let cached = {
+                let mut guard = runtime.acp.lock().await;
+                guard.take()
+            };
+            {
+                let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
+                *cfg_guard = None;
+            }
+            {
+                let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
+                sec_guard.clear();
+            }
+            if let Some(session) = cached {
+                if let Some(sec) = &self.mcp_security {
+                    sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
+                }
+                let _ = session.shutdown().await;
+            }
         }
     }
 
@@ -532,6 +582,15 @@ impl ChatManager {
             return Err(DaemonError::Acp(AcpError::TurnInProgress));
         }
 
+        let (external_mcp_configs, external_mcp_secrets) =
+            resolve_external_mcp_for_session(self.config_dir.as_deref())?;
+        let scrub_secrets = active_and_resolved_secrets(&runtime, &external_mcp_secrets).await;
+        let external_mcp_changed = {
+            let guard = runtime.last_external_mcp_configs.lock().await;
+            guard.as_ref() != Some(&external_mcp_configs)
+        };
+        let force_respawn = force_respawn || (external_mcp_changed && !has_active_turn(&runtime).await);
+
         // Replays saved preferences when this call has to spawn (or respawn) the live session.
         let outcome: Result<(Arc<AcpSession>, SessionConfigState, ChatThreadPreferences), DaemonError> =
             async {
@@ -541,6 +600,8 @@ impl ChatManager {
                     canonical_project,
                     &req.thread_id,
                     self.mcp_security.as_ref(),
+                    &external_mcp_configs,
+                    &external_mcp_secrets,
                     None,
                     &thread.preferences,
                     force_respawn,
@@ -554,6 +615,8 @@ impl ChatManager {
                         canonical_project,
                         &req.thread_id,
                         self.mcp_security.as_ref(),
+                        &external_mcp_configs,
+                        &external_mcp_secrets,
                         None,
                         &thread.preferences,
                         true,
@@ -578,6 +641,8 @@ impl ChatManager {
                                 canonical_project,
                                 &req.thread_id,
                                 self.mcp_security.as_ref(),
+                                &external_mcp_configs,
+                                &external_mcp_secrets,
                                 None,
                                 &thread.preferences,
                                 true,
@@ -637,7 +702,7 @@ impl ChatManager {
             }
             .await;
 
-        let (session, session_config, preferences) = match outcome {
+        let (session, mut session_config, preferences) = match outcome {
             Ok(triple) => triple,
             Err(err) => {
                 rollback_respawned_session(
@@ -648,9 +713,11 @@ impl ChatManager {
                     force_respawn,
                 )
                 .await;
-                return Err(err);
+                return Err(scrub_daemon_error_secrets(err, &scrub_secrets));
             }
         };
+        let scrub_secrets = active_and_resolved_secrets(&runtime, &scrub_secrets).await;
+        scrub_session_config_secrets(&mut session_config, &scrub_secrets);
 
         // Commit the candidate profile only after active-turn and persistence checks succeeded.
         {
@@ -784,6 +851,16 @@ impl ChatManager {
             store.load_thread(&req.thread_id)?
         };
 
+        // Resolve user-scoped External MCP Servers strictly in memory BEFORE saving the Running
+        // turn so missing secrets fail cleanly without mutating the thread or crashing zondad.
+        let (external_mcp_configs, external_mcp_secrets) =
+            resolve_external_mcp_for_session(self.config_dir.as_deref())?;
+        let scrub_secrets = active_and_resolved_secrets(&runtime, &external_mcp_secrets).await;
+        let external_mcp_changed = {
+            let guard = runtime.last_external_mcp_configs.lock().await;
+            guard.as_ref() != Some(&external_mcp_configs)
+        };
+
         // Resolve effective ACP profile and determine whether a fresh subprocess is needed.
         let (effective_profile, force_respawn, previous_profile) = {
             let profile_guard = runtime.profile.lock().await;
@@ -807,7 +884,7 @@ impl ChatManager {
                     resolve_profile(thread.profile, None, None, self.agents_dir.as_deref())?;
                 (resolved, false)
             };
-            (resolved, changed, previous)
+            (resolved, changed || external_mcp_changed, previous)
         };
 
         // Build and persist the Running turn BEFORE starting the ACP subprocess or writing
@@ -881,6 +958,8 @@ impl ChatManager {
                 canonical_project,
                 &req.thread_id,
                 self.mcp_security.as_ref(),
+                &external_mcp_configs,
+                &external_mcp_secrets,
                 session_context.as_ref(),
                 &thread.preferences,
                 force_respawn,
@@ -901,6 +980,8 @@ impl ChatManager {
                         canonical_project,
                         &req.thread_id,
                         self.mcp_security.as_ref(),
+                        &external_mcp_configs,
+                        &external_mcp_secrets,
                         session_context.as_ref(),
                         &thread.preferences,
                         true,
@@ -939,9 +1020,10 @@ impl ChatManager {
                 let _ = store.save_thread(&previous_thread);
                 let mut profile_guard = runtime.profile.lock().await;
                 *profile_guard = previous_profile;
-                return Err(err);
+                return Err(scrub_daemon_error_secrets(err, &scrub_secrets));
             }
         };
+        let turn_secrets = active_and_resolved_secrets(&runtime, &external_mcp_secrets).await;
         let mut initial_turn = initial_turn;
         turn_byte_budget =
             turn_byte_budget.saturating_sub(json_pretty_byte_cost(&attachment_records));
@@ -973,6 +1055,7 @@ impl ChatManager {
                     turn_handle,
                     ws_tx,
                     mcp_security_bg,
+                    turn_secrets,
                     post_turn_snapshot,
                 )
                 .await;
@@ -1014,7 +1097,10 @@ impl ChatManager {
                     .map(|t| Arc::clone(&t.session))
             };
             if let Some(session) = active_session {
-                session.cancel().await?;
+                if let Err(err) = session.cancel().await {
+                    let secrets = runtime.active_external_mcp_secrets.lock().await.clone();
+                    return Err(scrub_daemon_error_secrets(DaemonError::Acp(err), &secrets));
+                }
                 return Ok(ChatCancelResponse {
                     project_dir: project_str,
                     thread_id: thread_id.to_string(),
@@ -1071,7 +1157,15 @@ impl ChatManager {
                     Err(AcpError::UnknownPermissionRequest { .. } | AcpError::SessionClosed) => {
                         false
                     }
-                    Err(err) => return Err(DaemonError::Acp(err)),
+                    Err(err) => {
+                        let secrets = match &runtime_opt {
+                            Some(runtime) => {
+                                runtime.active_external_mcp_secrets.lock().await.clone()
+                            }
+                            None => Vec::new(),
+                        };
+                        return Err(scrub_daemon_error_secrets(DaemonError::Acp(err), &secrets));
+                    }
                 }
             }
             None => {
@@ -1248,6 +1342,8 @@ async fn rollback_respawned_session(
         if let Some(stale) = runtime.acp.lock().await.take() {
             let _ = stale.shutdown().await;
         }
+        *runtime.last_external_mcp_configs.lock().await = None;
+        runtime.active_external_mcp_secrets.lock().await.clear();
         if let Some(sec) = mcp_security {
             sec.revoke_mcp_session_tokens(canonical_project, thread_id);
         }
@@ -1261,6 +1357,8 @@ async fn ensure_live_session(
     canonical_project: &Path,
     thread_id: &str,
     mcp_security: Option<&SecurityState>,
+    external_mcp_configs: &[McpServerConfig],
+    external_mcp_secrets: &[String],
     initial_context: Option<&RenderedSessionContext>,
     preferences: &ChatThreadPreferences,
     force_respawn: bool,
@@ -1273,11 +1371,17 @@ async fn ensure_live_session(
         guard.take()
     };
 
+    let prior_secrets = {
+        let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
+        std::mem::take(&mut *sec_guard)
+    };
+    *runtime.last_external_mcp_configs.lock().await = None;
+
     if let Some(old) = old_session {
         let _ = old.shutdown().await;
     }
 
-    let mcp_servers = match mcp_security {
+    let mut mcp_servers = match mcp_security {
         Some(sec) => {
             let session_token =
                 sec.issue_mcp_session_token(canonical_project.to_path_buf(), thread_id.to_string())?;
@@ -1291,6 +1395,7 @@ async fn ensure_live_session(
         }
         None => Vec::new(),
     };
+    mcp_servers.extend(external_mcp_configs.iter().cloned());
 
     let spawned =
         match AcpSession::spawn_with_context(profile, canonical_project, mcp_servers, initial_context)
@@ -1301,7 +1406,8 @@ async fn ensure_live_session(
             if let Some(sec) = mcp_security {
                 sec.revoke_mcp_session_tokens(canonical_project, thread_id);
             }
-            return Err(DaemonError::Acp(err));
+            let scrub = merge_secret_lists(&prior_secrets, external_mcp_secrets);
+            return Err(DaemonError::Acp(scrub_acp_error_secrets(err, &scrub)));
         }
     };
     replay_saved_preferences(&spawned, preferences).await;
@@ -1310,9 +1416,340 @@ async fn ensure_live_session(
     {
         sec.revoke_mcp_session_tokens(canonical_project, thread_id);
     }
+    {
+        let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
+        *cfg_guard = Some(external_mcp_configs.to_vec());
+    }
+    {
+        let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
+        *sec_guard = external_mcp_secrets.to_vec();
+    }
     let mut guard = runtime.acp.lock().await;
     *guard = Some(Arc::clone(&spawned));
     Ok(spawned)
+}
+
+fn merge_secret_lists(primary: &[String], extra: &[String]) -> Vec<String> {
+    if extra.is_empty() {
+        return primary.to_vec();
+    }
+    if primary.is_empty() {
+        return extra.to_vec();
+    }
+    let mut merged = Vec::with_capacity(primary.len().saturating_add(extra.len()));
+    merged.extend(primary.iter().filter(|s| !s.is_empty()).cloned());
+    merged.extend(extra.iter().filter(|s| !s.is_empty()).cloned());
+    merged.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    merged.dedup();
+    merged
+}
+
+async fn active_and_resolved_secrets(
+    runtime: &ActiveThreadRuntime,
+    resolved: &[String],
+) -> Vec<String> {
+    let active = runtime.active_external_mcp_secrets.lock().await.clone();
+    merge_secret_lists(&active, resolved)
+}
+
+fn resolve_external_mcp_for_session(
+    config_dir: Option<&Path>,
+) -> Result<(Vec<McpServerConfig>, Vec<String>), DaemonError> {
+    let Some(cfg_dir) = config_dir else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let registry = ExternalMcpRegistry::load(cfg_dir)?;
+    if registry.servers.iter().all(|s| !s.enabled) {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let user_secrets = load_optional_user_secret_store(cfg_dir);
+    let (configs, mut sensitive_values) =
+        registry.resolve_enabled_servers_with_secrets(|kind, key| match kind {
+            SecretRefKind::Env => std::env::var(key).ok().filter(|v| !v.is_empty()),
+            SecretRefKind::Secret => user_secrets.get(key).cloned().filter(|v| !v.is_empty()),
+        })?;
+    sensitive_values.retain(|s| !s.is_empty());
+    sensitive_values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sensitive_values.dedup();
+    Ok((configs, sensitive_values))
+}
+
+fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
+    if secrets.is_empty() || text.is_empty() {
+        return;
+    }
+
+    // Cache the next byte offset for each secret that occurs in `text` and prune absent secrets
+    // immediately so scrubbing stays O(|text| * |secrets|) rather than re-scanning quadratically.
+    let mut active: Vec<(&str, usize)> = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
+        if let Some(pos) = text.find(secret.as_str()) {
+            active.push((secret.as_str(), pos));
+        }
+    }
+    if active.is_empty() {
+        return;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+
+    while !active.is_empty() && cursor < text.len() {
+        let mut best_pos = usize::MAX;
+        let mut best_len = 0usize;
+        for &(secret, pos) in &active {
+            if pos < best_pos || (pos == best_pos && secret.len() > best_len) {
+                best_pos = pos;
+                best_len = secret.len();
+            }
+        }
+        if best_pos == usize::MAX {
+            break;
+        }
+
+        if let Some(before) = text.get(cursor..best_pos) {
+            out.push_str(before);
+        }
+        out.push_str(REDACTED_VALUE);
+        cursor = best_pos.saturating_add(best_len);
+
+        let tail = text.get(cursor..).unwrap_or("");
+        active.retain_mut(|(secret, next_pos)| {
+            if *next_pos >= cursor {
+                return true;
+            }
+            if let Some(rel) = tail.find(*secret) {
+                *next_pos = cursor.saturating_add(rel);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    if let Some(rest) = text.get(cursor..) {
+        out.push_str(rest);
+    }
+    *text = out;
+}
+
+fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
+    match value {
+        serde_json::Value::String(s) => scrub_string_secrets(s, secrets),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_json_value_secrets(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (mut k, mut v) in old {
+                scrub_string_secrets(&mut k, secrets);
+                scrub_json_value_secrets(&mut v, secrets);
+                map.insert(k, v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    scrub_string_secrets(&mut turn.assistant_text, secrets);
+    if let Some(thought) = turn.thought_text.as_mut() {
+        scrub_string_secrets(thought, secrets);
+    }
+    if let Some(err) = turn.error.as_mut() {
+        scrub_string_secrets(err, secrets);
+    }
+    for step in &mut turn.steps {
+        scrub_string_secrets(&mut step.tool_call_id, secrets);
+        scrub_string_secrets(&mut step.title, secrets);
+        if let Some(kind) = step.kind.as_mut() {
+            scrub_string_secrets(kind, secrets);
+        }
+        if let Some(raw_in) = step.raw_input.as_mut() {
+            scrub_json_value_secrets(raw_in, secrets);
+        }
+        if let Some(raw_out) = step.raw_output.as_mut() {
+            scrub_json_value_secrets(raw_out, secrets);
+        }
+    }
+}
+
+fn scrub_permission_request_secrets(
+    request: &mut zonda_acp::PermissionRequest,
+    secrets: &[String],
+) {
+    if secrets.is_empty() {
+        return;
+    }
+    scrub_string_secrets(&mut request.tool_call_id, secrets);
+    if let Some(title) = request.title.as_mut() {
+        scrub_string_secrets(title, secrets);
+    }
+    if let Some(kind) = request.kind.as_mut() {
+        scrub_string_secrets(kind, secrets);
+    }
+    for opt in &mut request.options {
+        scrub_string_secrets(&mut opt.name, secrets);
+    }
+}
+
+fn scrub_acp_error_secrets(err: AcpError, secrets: &[String]) -> AcpError {
+    if secrets.is_empty() {
+        return err;
+    }
+    match err {
+        AcpError::RpcError { code, mut message } => {
+            scrub_string_secrets(&mut message, secrets);
+            AcpError::RpcError { code, message }
+        }
+        AcpError::AgentExited {
+            program,
+            mut detail,
+        } => {
+            scrub_string_secrets(&mut detail, secrets);
+            AcpError::AgentExited { program, detail }
+        }
+        AcpError::Protocol { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::Protocol { reason }
+        }
+        AcpError::HostNotFound { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::HostNotFound { reason }
+        }
+        AcpError::HostRejected { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::HostRejected { reason }
+        }
+        AcpError::InvalidConfigOption { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::InvalidConfigOption { reason }
+        }
+        AcpError::UnknownPermissionRequest { mut request_id } => {
+            scrub_string_secrets(&mut request_id, secrets);
+            AcpError::UnknownPermissionRequest { request_id }
+        }
+        AcpError::PermissionOptionNotOffered { mut option_id } => {
+            scrub_string_secrets(&mut option_id, secrets);
+            AcpError::PermissionOptionNotOffered { option_id }
+        }
+        AcpError::AttachmentRejected { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::AttachmentRejected { reason }
+        }
+        other @ (AcpError::InvalidProfile { .. }
+        | AcpError::InvalidExternalMcp { .. }
+        | AcpError::TooManyExternalMcpServers { .. }
+        | AcpError::MissingExternalMcpSecret { .. }
+        | AcpError::ExternalMcpNotFound { .. }
+        | AcpError::InvalidContext { .. }
+        | AcpError::InvalidThreadId { .. }
+        | AcpError::PathTraversal { .. }
+        | AcpError::NotAFile { .. }
+        | AcpError::NotADirectory { .. }
+        | AcpError::FileTooLarge { .. }
+        | AcpError::MessageTooLarge { .. }
+        | AcpError::NestingTooDeep { .. }
+        | AcpError::TooManyTurns { .. }
+        | AcpError::UnsupportedSchemaVersion { .. }
+        | AcpError::ThreadIdMismatch { .. }
+        | AcpError::ThreadNotFound { .. }
+        | AcpError::InvalidUtf8 { .. }
+        | AcpError::MalformedJson { .. }
+        | AcpError::TurnInProgress
+        | AcpError::SessionClosed
+        | AcpError::MockBinaryNotFound
+        | AcpError::RandomFailure { .. }
+        | AcpError::Io { .. }) => other,
+    }
+}
+
+fn scrub_daemon_error_secrets(err: DaemonError, secrets: &[String]) -> DaemonError {
+    if secrets.is_empty() {
+        return err;
+    }
+    match err {
+        DaemonError::Acp(acp_err) => DaemonError::Acp(scrub_acp_error_secrets(acp_err, secrets)),
+        other => other,
+    }
+}
+
+fn scrub_session_config_secrets(config: &mut SessionConfigState, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    for option in &mut config.options {
+        scrub_string_secrets(&mut option.id, secrets);
+        scrub_string_secrets(&mut option.name, secrets);
+        if let Some(description) = option.description.as_mut() {
+            scrub_string_secrets(description, secrets);
+        }
+        scrub_string_secrets(&mut option.current_value, secrets);
+        for choice in &mut option.options {
+            scrub_string_secrets(&mut choice.value, secrets);
+            scrub_string_secrets(&mut choice.name, secrets);
+            if let Some(description) = choice.description.as_mut() {
+                scrub_string_secrets(description, secrets);
+            }
+            if let Some(group) = choice.group.as_mut() {
+                scrub_string_secrets(group, secrets);
+            }
+        }
+    }
+}
+
+fn scrub_non_message_agent_event(event: AgentEvent, secrets: &[String]) -> AgentEvent {
+    if secrets.is_empty() {
+        return event;
+    }
+    match event {
+        AgentEvent::ThoughtChunk { mut text } => {
+            scrub_string_secrets(&mut text, secrets);
+            AgentEvent::ThoughtChunk { text }
+        }
+        AgentEvent::ToolCall(mut step) => {
+            scrub_string_secrets(&mut step.tool_call_id, secrets);
+            scrub_string_secrets(&mut step.title, secrets);
+            if let Some(kind) = step.kind.as_mut() {
+                scrub_string_secrets(kind, secrets);
+            }
+            if let Some(raw_in) = step.raw_input.as_mut() {
+                scrub_json_value_secrets(raw_in, secrets);
+            }
+            AgentEvent::ToolCall(step)
+        }
+        AgentEvent::ToolCallUpdate(mut upd) => {
+            scrub_string_secrets(&mut upd.tool_call_id, secrets);
+            if let Some(title) = upd.title.as_mut() {
+                scrub_string_secrets(title, secrets);
+            }
+            if let Some(raw_out) = upd.raw_output.as_mut() {
+                scrub_json_value_secrets(raw_out, secrets);
+            }
+            AgentEvent::ToolCallUpdate(upd)
+        }
+        AgentEvent::ConfigOptionsUpdated { mut config } => {
+            scrub_session_config_secrets(&mut config, secrets);
+            AgentEvent::ConfigOptionsUpdated { config }
+        }
+        AgentEvent::CurrentModeUpdated { mut mode_id } => {
+            scrub_string_secrets(&mut mode_id, secrets);
+            AgentEvent::CurrentModeUpdated { mode_id }
+        }
+        AgentEvent::TurnFailed { mut error } => {
+            scrub_string_secrets(&mut error, secrets);
+            AgentEvent::TurnFailed { error }
+        }
+        other @ (AgentEvent::MessageChunk { .. } | AgentEvent::TurnCompleted { .. }) => other,
+    }
 }
 
 /// Replays persisted thread preferences onto a freshly spawned ACP session in the exact order
@@ -1690,6 +2127,8 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
         let mut guard = runtime.acp.lock().await;
         guard.take()
     };
+    *runtime.last_external_mcp_configs.lock().await = None;
+    runtime.active_external_mcp_secrets.lock().await.clear();
     if let Some(session) = cached_session {
         let _ = session.shutdown().await;
     }
@@ -1709,6 +2148,7 @@ async fn drive_turn_stream(
     mut handle: zonda_acp::PromptTurnHandle,
     ws_tx: broadcast::Sender<WsServerMessage>,
     mcp_security: Option<SecurityState>,
+    external_mcp_secrets: Vec<String>,
     post_turn_snapshot: Option<PostTurnSnapshotCallback>,
 ) {
     let mut sequence: u64 = 0;
@@ -1750,6 +2190,7 @@ async fn drive_turn_stream(
                     }
                     AutoApproveOutcome::Ask => {}
                 }
+                scrub_permission_request_secrets(&mut request, &external_mcp_secrets);
                 let _ = ws_tx.send(WsServerMessage::PermissionRequest {
                     project_dir: project_dir.clone(),
                     thread_id: thread_id.clone(),
@@ -1814,7 +2255,7 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event,
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                 }
                 AgentEvent::ToolCall(step) => {
@@ -1860,7 +2301,7 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event,
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                 }
                 AgentEvent::ToolCallUpdate(upd) => {
@@ -1944,11 +2385,12 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event,
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                 }
                 AgentEvent::ConfigOptionsUpdated { .. } | AgentEvent::CurrentModeUpdated { .. } => {
-                    let session_config = session.session_config().await;
+                    let mut session_config = session.session_config().await;
+                    scrub_session_config_secrets(&mut session_config, &external_mcp_secrets);
                     let preferences = sync_preferences_from_session_config(
                         &runtime,
                         &store,
@@ -1964,7 +2406,7 @@ async fn drive_turn_stream(
                         thread_id: thread_id.clone(),
                         turn_id: turn_id.clone(),
                         sequence,
-                        event: event.clone(),
+                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
                     });
                     let _ = ws_tx.send(WsServerMessage::ChatSessionConfigUpdated {
                         project_dir: project_dir.clone(),
@@ -2052,7 +2494,7 @@ async fn drive_turn_stream(
     // thread never remains stuck with a permanent `Running` turn on disk.
     let persist_error: Option<String> = {
         let _store_guard = runtime.store_lock.lock().await;
-        persist_terminal_turn(&store, &thread_id, turn)
+        persist_terminal_turn(&store, &thread_id, turn, &external_mcp_secrets)
     };
 
     if let Some(err_msg) = persist_error {
@@ -2074,6 +2516,8 @@ async fn drive_turn_stream(
             }
         };
         if let Some(broken) = should_shutdown {
+            *runtime.last_external_mcp_configs.lock().await = None;
+            runtime.active_external_mcp_secrets.lock().await.clear();
             if let Some(sec) = &mcp_security {
                 sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
             }
@@ -2106,7 +2550,7 @@ async fn drive_turn_stream(
             thread_id,
             turn_id,
             sequence,
-            event: final_ev,
+            event: scrub_non_message_agent_event(final_ev, &external_mcp_secrets),
         });
     }
 }
@@ -2123,10 +2567,16 @@ async fn runtime_has_active_turn(runtime: &ActiveThreadRuntime) -> bool {
     guard.as_ref().is_some_and(|t| !t.task.is_finished())
 }
 
-fn persist_terminal_turn(store: &ChatStore, thread_id: &str, turn: ChatTurn) -> Option<String> {
+fn persist_terminal_turn(
+    store: &ChatStore,
+    thread_id: &str,
+    turn: ChatTurn,
+    external_mcp_secrets: &[String],
+) -> Option<String> {
     match store.load_thread(thread_id) {
         Ok(mut persisted) => {
             let mut turn_to_save = turn;
+            scrub_turn_secrets(&mut turn_to_save, external_mcp_secrets);
             upsert_turn(&mut persisted, turn_to_save.clone());
             persisted.updated_at = now_rfc3339();
 
@@ -2255,6 +2705,7 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use zonda_acp::{ChatParseLimits, EntityDiffIds};
 
     #[test]
@@ -2310,7 +2761,7 @@ mod tests {
             ..TurnDiffSummary::default()
         });
 
-        let persist_err = persist_terminal_turn(&store, "thread-fallback", oversized_turn);
+        let persist_err = persist_terminal_turn(&store, "thread-fallback", oversized_turn, &[]);
         assert!(
             persist_err.is_some(),
             "oversized turn must report persist_error so TurnReceiptUpdated is suppressed"
@@ -2407,7 +2858,8 @@ mod tests {
             ..TurnDiffSummary::default()
         });
 
-        let persist_err = persist_terminal_turn(&store, "thread-tight-ceiling", completed_turn);
+        let persist_err =
+            persist_terminal_turn(&store, "thread-tight-ceiling", completed_turn, &[]);
         assert!(
             persist_err.is_some(),
             "oversized turn must report persist_error"
@@ -2424,6 +2876,142 @@ mod tests {
         assert_eq!(
             saved.error.as_deref(),
             Some("turn output exceeded chat file size limit")
+        );
+    }
+
+    #[test]
+    fn scrub_string_secrets_is_single_pass_and_never_corrupts_redacted_marker() {
+        let secrets = vec![
+            "super-secret-token".to_string(),
+            "ED".to_string(),
+            "ACT".to_string(),
+            "E".to_string(),
+        ];
+        let mut text = "header=super-secret-token tail=ED-ok".to_string();
+        scrub_string_secrets(&mut text, &secrets);
+        assert_eq!(text, "header=[REDACTED] tail=[REDACTED]-ok");
+    }
+
+    #[test]
+    fn scrub_json_value_secrets_redacts_object_keys_and_nested_values() {
+        let secrets = vec!["tok-999".to_string()];
+        let mut val = json!({
+            "key-tok-999": ["ok", "bearer tok-999"],
+            "nested": {
+                "tok-999": "clean"
+            }
+        });
+        scrub_json_value_secrets(&mut val, &secrets);
+        let serialized = serde_json::to_string(&val).expect("serialize");
+        assert!(!serialized.contains("tok-999"));
+        assert!(val.get("key-[REDACTED]").is_some());
+        assert!(val["nested"].get("[REDACTED]").is_some());
+    }
+
+    #[test]
+    fn scrub_turn_and_non_message_events_redact_tool_metadata_and_errors() {
+        let secrets = vec!["api-secret-xyz".to_string()];
+        let mut turn = ChatTurn {
+            turn_id: "t1".to_string(),
+            turn_index: 0,
+            prompt: "hello".to_string(),
+            attachments: Vec::new(),
+            assistant_text: "echo api-secret-xyz".to_string(),
+            thought_text: Some("thinking api-secret-xyz".to_string()),
+            status: TurnStatus::Failed,
+            stop_reason: Some(StopReason::Error),
+            error: Some("failed with api-secret-xyz".to_string()),
+            steps: vec![ToolCallRecord {
+                tool_call_id: "call-api-secret-xyz".to_string(),
+                title: "title api-secret-xyz".to_string(),
+                kind: Some("kind-api-secret-xyz".to_string()),
+                status: ToolCallStatus::Failed,
+                raw_input: Some(json!({"api-secret-xyz": "api-secret-xyz"})),
+                raw_output: Some(json!({"out": "api-secret-xyz"})),
+            }],
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: Some("2026-12-20T00:00:01Z".to_string()),
+            snapshot_link: None,
+            diff_summary: None,
+        };
+        scrub_turn_secrets(&mut turn, &secrets);
+        let dumped = serde_json::to_string(&turn).expect("serialize turn");
+        assert!(!dumped.contains("api-secret-xyz"));
+        assert_eq!(turn.steps[0].tool_call_id, "call-[REDACTED]");
+        assert_eq!(turn.steps[0].kind.as_deref(), Some("kind-[REDACTED]"));
+
+        let failed = scrub_non_message_agent_event(
+            AgentEvent::TurnFailed {
+                error: "err api-secret-xyz".to_string(),
+            },
+            &secrets,
+        );
+        match failed {
+            AgentEvent::TurnFailed { error } => assert_eq!(error, "err [REDACTED]"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scrub_permission_request_secrets_redacts_metadata_while_preserving_ids() {
+        let secrets = vec!["api-secret-xyz".to_string()];
+        let mut request = zonda_acp::PermissionRequest {
+            request_id: "req-api-secret-xyz".to_string(),
+            tool_call_id: "call-api-secret-xyz".to_string(),
+            title: Some("Fetch https://api.example?token=api-secret-xyz".to_string()),
+            kind: Some("http-api-secret-xyz".to_string()),
+            options: vec![
+                zonda_acp::PermissionOption {
+                    option_id: "opt-allow-api-secret-xyz".to_string(),
+                    name: "Allow once for api-secret-xyz".to_string(),
+                    kind: zonda_acp::PermissionOptionKind::AllowOnce,
+                },
+                zonda_acp::PermissionOption {
+                    option_id: "opt-reject".to_string(),
+                    name: "Reject".to_string(),
+                    kind: zonda_acp::PermissionOptionKind::RejectOnce,
+                },
+            ],
+        };
+
+        scrub_permission_request_secrets(&mut request, &secrets);
+
+        assert_eq!(request.request_id, "req-api-secret-xyz");
+        assert_eq!(request.tool_call_id, "call-[REDACTED]");
+        assert_eq!(
+            request.title.as_deref(),
+            Some("Fetch https://api.example?token=[REDACTED]")
+        );
+        assert_eq!(request.kind.as_deref(), Some("http-[REDACTED]"));
+        assert_eq!(request.options[0].option_id, "opt-allow-api-secret-xyz");
+        assert_eq!(request.options[0].name, "Allow once for [REDACTED]");
+        assert_eq!(request.options[1].option_id, "opt-reject");
+        assert_eq!(request.options[1].name, "Reject");
+    }
+
+    #[test]
+    fn scrub_string_secrets_handles_large_repeated_input_with_many_secrets_linearly() {
+        let mut secrets: Vec<String> = (0..48)
+            .map(|i| format!("absent-secret-token-{i:02}-xxxxxxxx"))
+            .collect();
+        secrets.push("secret-alpha-1234".to_string());
+        secrets.push("secret-alpha-1234-extended".to_string());
+        secrets.push("secret-beta-5678".to_string());
+
+        let chunk = "prefix secret-alpha-1234-extended mid secret-alpha-1234 tail secret-beta-5678\n";
+        let expected_chunk = "prefix [REDACTED] mid [REDACTED] tail [REDACTED]\n";
+        let repeats = 4_000usize;
+        let mut text = chunk.repeat(repeats);
+        let expected = expected_chunk.repeat(repeats);
+
+        let started = std::time::Instant::now();
+        scrub_string_secrets(&mut text, &secrets);
+        let elapsed = started.elapsed();
+
+        assert_eq!(text, expected);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "scrub_string_secrets should finish near-linearly, took {elapsed:?}"
         );
     }
 
@@ -2622,7 +3210,7 @@ mod tests {
             post_revision: 2,
         });
 
-        let persist_err = persist_terminal_turn(&store, "thread-4mib-edge", oversized_turn);
+        let persist_err = persist_terminal_turn(&store, "thread-4mib-edge", oversized_turn, &[]);
         assert!(
             persist_err.is_some(),
             "overflowing turn must report persist_error"
@@ -2720,7 +3308,7 @@ mod tests {
         completed_turn.assistant_text = "done".to_string();
         completed_turn.completed_at = Some("2026-12-20T00:00:05Z".to_string());
 
-        let persist_err = persist_terminal_turn(&store, "thread-rofs", completed_turn);
+        let persist_err = persist_terminal_turn(&store, "thread-rofs", completed_turn, &[]);
 
         // Restore writable permissions immediately so TempDir cleans up cleanly.
         std::fs::set_permissions(&chats_dir, std::fs::Permissions::from_mode(0o755))
@@ -2768,5 +3356,301 @@ mod tests {
             manager.project_turn_gates.lock().await.is_empty(),
             "shutdown_all must clear project_turn_gates"
         );
+    }
+
+    #[tokio::test]
+    async fn scrub_acp_error_secrets_redacts_startup_rpc_and_protocol_errors_in_api_responses() {
+        let secret = "ext-mcp-super-secret-9412";
+        let secrets = vec![secret.to_string()];
+
+        let cases = vec![
+            AcpError::RpcError {
+                code: -32000,
+                message: format!("session/new rejected header Authorization: Bearer {secret}"),
+            },
+            AcpError::AgentExited {
+                program: PathBuf::from("mock-agent"),
+                detail: format!("stderr leaked token={secret} while starting mcpServers"),
+            },
+            AcpError::Protocol {
+                reason: format!("unexpected frame echoing {secret}"),
+            },
+        ];
+
+        for raw_err in cases {
+            let scrubbed = scrub_daemon_error_secrets(DaemonError::Acp(raw_err), &secrets);
+            let display = scrubbed.to_string();
+            assert!(
+                !display.contains(secret),
+                "scrubbed DaemonError must not contain secret: {display}"
+            );
+            assert!(
+                display.contains(REDACTED_VALUE),
+                "scrubbed DaemonError must contain redaction marker: {display}"
+            );
+
+            let response = axum::response::IntoResponse::into_response(
+                crate::server::ApiError::from(scrubbed),
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read ApiError response body");
+            let json_body = String::from_utf8(bytes.to_vec()).expect("utf8 ApiError body");
+            assert!(
+                !json_body.contains(secret),
+                "HTTP ApiError body must not leak External MCP secret: {json_body}"
+            );
+            assert!(
+                json_body.contains(REDACTED_VALUE),
+                "HTTP ApiError body must include redaction marker: {json_body}"
+            );
+        }
+    }
+
+    fn ensure_mock_acp_binary() -> PathBuf {
+        static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        BIN.get_or_init(|| {
+            if let Ok(found) = zonda_acp::find_mock_acp_binary() {
+                return found;
+            }
+            let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let root = manifest_dir
+                .parent()
+                .and_then(Path::parent)
+                .expect("crates/zondad sits two levels below workspace root");
+            let status = std::process::Command::new("cargo")
+                .args(["build", "--package", "zonda-acp", "--bin", "zonda-mock-acp"])
+                .current_dir(root)
+                .status()
+                .expect("build zonda-mock-acp");
+            assert!(status.success(), "failed to build zonda-mock-acp");
+            zonda_acp::find_mock_acp_binary().expect("find zonda-mock-acp")
+        })
+        .clone()
+    }
+
+    #[test]
+    fn scrub_config_options_updated_and_session_config_redact_all_string_fields() {
+        let secret = "figd_config_leak_7777";
+        let secrets = vec![secret.to_string()];
+        let config = SessionConfigState {
+            options: vec![zonda_acp::SessionConfigOption {
+                id: format!("opt-{secret}"),
+                name: format!("Model {secret}"),
+                description: Some(format!("Uses token {secret}")),
+                category: SessionConfigCategory::Model,
+                mechanism: zonda_acp::SessionConfigMechanism::ConfigOption,
+                current_value: format!("val-{secret}"),
+                options: vec![zonda_acp::SessionConfigChoice {
+                    value: format!("val-{secret}"),
+                    name: format!("Choice {secret}"),
+                    description: Some(format!("Choice desc {secret}")),
+                    group: Some(format!("Group {secret}")),
+                }],
+            }],
+        };
+
+        let scrubbed_event = scrub_non_message_agent_event(
+            AgentEvent::ConfigOptionsUpdated {
+                config: config.clone(),
+            },
+            &secrets,
+        );
+        let serialized_event = serde_json::to_string(&scrubbed_event).expect("serialize event");
+        assert!(
+            !serialized_event.contains(secret),
+            "ConfigOptionsUpdated must scrub secret from all fields: {serialized_event}"
+        );
+        assert!(serialized_event.contains(REDACTED_VALUE));
+
+        let scrubbed_mode = scrub_non_message_agent_event(
+            AgentEvent::CurrentModeUpdated {
+                mode_id: format!("mode-{secret}"),
+            },
+            &secrets,
+        );
+        match scrubbed_mode {
+            AgentEvent::CurrentModeUpdated { mode_id } => {
+                assert_eq!(mode_id, "mode-[REDACTED]");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let mut direct_config = config;
+        scrub_session_config_secrets(&mut direct_config, &secrets);
+        let serialized_cfg = serde_json::to_string(&direct_config).expect("serialize config");
+        assert!(
+            !serialized_cfg.contains(secret),
+            "SessionConfigState must scrub secret from all fields: {serialized_cfg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_config_mid_turn_scrubs_active_session_secret_after_disable_and_rotation() {
+        let mock_bin = ensure_mock_acp_binary();
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join("cfg");
+        let project_dir = tmp.path().join("proj");
+        let (canonical_project, _) = zonda_doc::init_project_in_dir(
+            &project_dir,
+            "Mid-Turn Scrub Test",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+        let canonical_project = std::fs::canonicalize(&canonical_project).expect("canonicalize");
+        let project_str = canonical_project.to_string_lossy().into_owned();
+
+        let s1 = "figd_active_session_secret_1111";
+        let s2 = "figd_rotated_session_secret_2222";
+
+        let save_figma_server = |secret: &str, enabled: bool| {
+            let mut reg = ExternalMcpRegistry::empty();
+            let mut headers = BTreeMap::new();
+            headers.insert("X-Figma-Pat".to_string(), secret.to_string());
+            reg.upsert(zonda_acp::ExternalMcpServer {
+                name: "figma".to_string(),
+                enabled,
+                transport: zonda_acp::McpTransport::Http {
+                    url: "https://mcp.figma.example/v1".to_string(),
+                    headers,
+                },
+                allow_insecure_loopback: false,
+            })
+            .expect("upsert figma");
+            reg.save(&config_dir).expect("save registry");
+        };
+
+        save_figma_server(s1, true);
+
+        let manager = ChatManager::new().with_config_dir(config_dir.clone());
+        let (ws_tx, _ws_rx) = broadcast::channel(64);
+
+        manager
+            .start_thread(
+                &canonical_project,
+                &ChatStartRequest {
+                    project_dir: project_str.clone(),
+                    profile: AgentProfileKind::Mock,
+                    thread_id: Some("thread-mid-turn".to_string()),
+                    title: Some("Mid-turn scrub".to_string()),
+                    program: Some(mock_bin.to_string_lossy().into_owned()),
+                    args: Some(vec!["--config-mode".to_string(), "full".to_string()]),
+                },
+            )
+            .await
+            .expect("start thread");
+
+        // Spawn live ACP session carrying S1.
+        manager
+            .set_config(
+                &canonical_project,
+                &ChatSetConfigRequest {
+                    project_dir: project_str.clone(),
+                    thread_id: "thread-mid-turn".to_string(),
+                    config_id: None,
+                    value: None,
+                    fallback_permission_policy: None,
+                    profile: None,
+                    program: None,
+                    args: None,
+                },
+                ws_tx.clone(),
+            )
+            .await
+            .expect("initial set_config spawns S1 session");
+
+        // Mark an active turn in flight on the live S1 session so invalidate_idle_sessions and
+        // set_config keep the S1 session running.
+        let runtime = manager
+            .get_or_insert_runtime(&canonical_project, "thread-mid-turn", None)
+            .await;
+        let live_session = runtime
+            .acp
+            .lock()
+            .await
+            .clone()
+            .expect("live session must be cached");
+        {
+            let mut in_flight = runtime.in_flight.lock().await;
+            *in_flight = Some(InFlightTurn {
+                turn_id: "turn-active".to_string(),
+                session: Arc::clone(&live_session),
+                task: tokio::spawn(std::future::pending::<()>()),
+            });
+        }
+
+        // Case 1: User disables "figma" mid-turn -> newly resolved secrets are empty, yet
+        // set_config error echoing S1 from the still-live S1 session MUST still scrub S1.
+        save_figma_server(s1, false);
+        manager.invalidate_idle_sessions().await;
+
+        let err_after_disable = manager
+            .set_config(
+                &canonical_project,
+                &ChatSetConfigRequest {
+                    project_dir: project_str.clone(),
+                    thread_id: "thread-mid-turn".to_string(),
+                    config_id: Some("model".to_string()),
+                    value: Some(format!("bad-{s1}")),
+                    fallback_permission_policy: None,
+                    profile: None,
+                    program: None,
+                    args: None,
+                },
+                ws_tx.clone(),
+            )
+            .await
+            .expect_err("invalid model must fail with RpcError");
+        let msg_after_disable = err_after_disable.to_string();
+        assert!(
+            !msg_after_disable.contains(s1),
+            "S1 must remain scrubbed after disabling server mid-turn: {msg_after_disable}"
+        );
+        assert!(
+            msg_after_disable.contains(REDACTED_VALUE),
+            "scrubbed error must include redaction marker: {msg_after_disable}"
+        );
+
+        // Case 2: User rotates "figma" secret S1 -> S2 mid-turn -> both active S1 and newly
+        // resolved S2 MUST be scrubbed if echoed in a set_config error.
+        save_figma_server(s2, true);
+        manager.invalidate_idle_sessions().await;
+
+        let err_after_rotate = manager
+            .set_config(
+                &canonical_project,
+                &ChatSetConfigRequest {
+                    project_dir: project_str.clone(),
+                    thread_id: "thread-mid-turn".to_string(),
+                    config_id: Some("model".to_string()),
+                    value: Some(format!("bad-{s1}-and-{s2}")),
+                    fallback_permission_policy: None,
+                    profile: None,
+                    program: None,
+                    args: None,
+                },
+                ws_tx,
+            )
+            .await
+            .expect_err("invalid model must fail with RpcError");
+        let msg_after_rotate = err_after_rotate.to_string();
+        assert!(
+            !msg_after_rotate.contains(s1),
+            "S1 must remain scrubbed after rotating S1 -> S2 mid-turn: {msg_after_rotate}"
+        );
+        assert!(
+            !msg_after_rotate.contains(s2),
+            "S2 must also be scrubbed after rotating S1 -> S2 mid-turn: {msg_after_rotate}"
+        );
+        assert!(
+            msg_after_rotate.contains(REDACTED_VALUE),
+            "scrubbed error must include redaction marker: {msg_after_rotate}"
+        );
+
+        if let Some(active) = runtime.in_flight.lock().await.take() {
+            active.task.abort();
+            let _ = active.task.await;
+        }
+        manager.shutdown_all().await;
     }
 }

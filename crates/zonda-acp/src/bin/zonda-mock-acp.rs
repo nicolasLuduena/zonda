@@ -2261,6 +2261,7 @@ fn execute_mcp_script(
     }
 
     let mut rpc_id: u64 = 10;
+    let mut last_job_id: Option<String> = None;
     for (idx, step) in steps.iter().enumerate() {
         let step_id = step
             .get("id")
@@ -2280,11 +2281,21 @@ fn execute_mcp_script(
             .get("tool")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("script step `{step_id}` missing `tool` string"))?;
+        let poll_until_terminal = step
+            .get("poll_until_terminal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let mut arguments = step.get("arguments").cloned().unwrap_or_else(|| json!({}));
-        if let Some(obj) = arguments.as_object_mut()
-            && obj.get("project_dir").and_then(Value::as_str) == Some("$CWD")
-        {
-            obj.insert("project_dir".to_string(), Value::String(ctx.cwd.to_string()));
+        if let Some(obj) = arguments.as_object_mut() {
+            if obj.get("project_dir").and_then(Value::as_str) == Some("$CWD") {
+                obj.insert("project_dir".to_string(), Value::String(ctx.cwd.to_string()));
+            }
+            if obj.get("job_id").and_then(Value::as_str) == Some("$LAST_JOB_ID") {
+                let job_id = last_job_id.clone().ok_or_else(|| {
+                    format!("script step `{step_id}` referenced $LAST_JOB_ID before any job was started")
+                })?;
+                obj.insert("job_id".to_string(), Value::String(job_id));
+            }
         }
 
         let _ = write_json(
@@ -2305,11 +2316,47 @@ fn execute_mcp_script(
             }),
         );
 
-        let result = call_mcp_tool(mcp, rpc_id, tool_name, arguments);
-        rpc_id = rpc_id.saturating_add(1);
+        let result = if poll_until_terminal {
+            let mut terminal_res: Option<Result<Value, String>> = None;
+            for _attempt in 0..400u32 {
+                let call_res = call_mcp_tool(mcp, rpc_id, tool_name, arguments.clone());
+                rpc_id = rpc_id.saturating_add(1);
+                match call_res {
+                    Ok(tool_res) => {
+                        let state = tool_res
+                            .pointer("/structuredContent/job/state/state")
+                            .and_then(Value::as_str);
+                        if matches!(state, Some("succeeded" | "failed" | "cancelled")) {
+                            terminal_res = Some(Ok(tool_res));
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(err) => {
+                        terminal_res = Some(Err(err));
+                        break;
+                    }
+                }
+            }
+            terminal_res.unwrap_or_else(|| {
+                Err(format!(
+                    "script step `{step_id}` timed out polling `{tool_name}` for terminal state"
+                ))
+            })
+        } else {
+            let r = call_mcp_tool(mcp, rpc_id, tool_name, arguments);
+            rpc_id = rpc_id.saturating_add(1);
+            r
+        };
 
         match result {
             Ok(tool_res) => {
+                if let Some(job_id) = tool_res
+                    .pointer("/structuredContent/job/job_id")
+                    .and_then(Value::as_str)
+                {
+                    last_job_id = Some(job_id.to_string());
+                }
                 let raw_output = if tool_name == "render_frame" {
                     let summary = summarize_render_tool_result(&tool_res)?;
                     json!({ "renders": [summary] })

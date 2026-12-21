@@ -53,12 +53,16 @@ pub const SKILL_ID_AD_VARIANT_MATRIX: &str = "ad-variant-matrix";
 /// Canonical Starter Skill ID for Visual Brand QA.
 pub const SKILL_ID_VISUAL_BRAND_QA: &str = "visual-brand-qa";
 
-/// Canonical list of all four bundled Starter Skill IDs.
-pub const BUILTIN_STARTER_SKILL_IDS: [&str; 4] = [
+/// Canonical Starter Skill ID for Excalidraw-style Design Cheat Sheet layout & typography guidance.
+pub const SKILL_ID_DESIGN_CHEAT_SHEET: &str = "design-cheat-sheet";
+
+/// Canonical list of all five bundled Starter Skill IDs.
+pub const BUILTIN_STARTER_SKILL_IDS: [&str; 5] = [
     SKILL_ID_HOOK_WRITER,
     SKILL_ID_REPURPOSER,
     SKILL_ID_AD_VARIANT_MATRIX,
     SKILL_ID_VISUAL_BRAND_QA,
+    SKILL_ID_DESIGN_CHEAT_SHEET,
 ];
 
 const MAX_SKILL_DESCRIPTION_BYTES: usize = 2048;

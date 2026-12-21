@@ -346,7 +346,7 @@ async fn project_skill_overrides_stay_fresh_across_undo_redo_snapshot_restore_an
         .list_skills(Some(&project_dir), Some(&config_dir), true, None)
         .await
         .expect("list active after snapshot restore");
-    assert_eq!(active_after_restore.skills.len(), 4);
+    assert_eq!(active_after_restore.skills.len(), 5);
     assert_eq!(
         active_after_restore
             .skills

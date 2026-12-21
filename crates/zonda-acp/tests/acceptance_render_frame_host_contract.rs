@@ -109,6 +109,7 @@ impl AgentHost for RenderStubHost {
                 png_bytes: 8,
                 sha256: "0".repeat(64),
                 png_base64: Some("iVBORw0KGgo=".to_string()),
+                diagnostics: Vec::new(),
             })
         })
     }
@@ -134,6 +135,7 @@ async fn agent_host_render_frame_supports_static_page_and_timed_tick_targets() {
     assert!(page_res.show_safe_zones);
     assert_eq!(page_res.mime_type, "image/png");
     assert!(page_res.relative_path.starts_with(".zonda/cache/qa/"));
+    assert!(page_res.diagnostics.is_empty());
 
     let tick_req = RenderFrameRequest {
         deliverable_id: "deliv-video".to_string(),

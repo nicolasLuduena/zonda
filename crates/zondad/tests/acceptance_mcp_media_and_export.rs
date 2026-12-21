@@ -481,6 +481,7 @@ fn seed_media_project(tmp: &TempDir, source_video: &Path) -> (PathBuf, PathBuf) 
             max_output_bytes: 1024 * 1024,
             output_format: MediaToolOutputFormat::WhisperJson,
             default_model_path: None,
+            backend: None,
         },
     );
     (canonical_dir, relocated)
