@@ -96,8 +96,8 @@ fn ensure_bin(package: &str, bin_name: &str) -> PathBuf {
 
 fn make_solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&rgba);
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        *chunk = rgba;
     }
     let buf = RgbaImageBuffer::new(width, height, pixels).expect("solid buffer");
     encode_png_bytes(&buf).expect("encode solid png")
@@ -477,7 +477,7 @@ fn inpaint_mask_overlay_state_validates_target_maps_uv_draws_rects_brushes_and_b
     );
 
     let mut es_catalog = I18nCatalog::bundled().expect("es catalog");
-    es_catalog.set_locale("es");
+    es_catalog.set_locale("es").expect("set es locale");
     let es_items = build_palette_items(&es_catalog, None, &[], None);
     let es_inpaint = es_items
         .iter()

@@ -53,10 +53,12 @@ fn valid_stroke() -> InpaintBrushStroke {
 
 #[test]
 fn inpaint_enums_constants_and_serde_roundtrip_contract() {
-    assert_eq!(MAX_INPAINT_PROMPT_BYTES, 4_096);
-    assert!(MAX_INPAINT_MASK_RECTS >= 16);
-    assert!(MAX_INPAINT_BRUSH_STROKES >= 64);
-    assert!(MAX_INPAINT_STROKE_POINTS >= 256);
+    const {
+        assert!(MAX_INPAINT_PROMPT_BYTES == 4_096);
+        assert!(MAX_INPAINT_MASK_RECTS >= 16);
+        assert!(MAX_INPAINT_BRUSH_STROKES >= 64);
+        assert!(MAX_INPAINT_STROKE_POINTS >= 256);
+    }
 
     assert_eq!(InpaintMode::Erase.as_str(), "erase");
     assert_eq!(InpaintMode::Inpaint.as_str(), "inpaint");

@@ -64,8 +64,8 @@ fn repo_root() -> PathBuf {
 
 fn make_solid_png_bytes(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&rgba);
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        *chunk = rgba;
     }
     let buf = RgbaImageBuffer::new(width, height, pixels).expect("solid rgba buffer");
     encode_png_bytes(&buf).expect("encode solid png")
@@ -744,7 +744,7 @@ async fn e2e_inpaint_edit_erase_inpaint_mcp_undo_and_adversarial_guards() {
                             visible: true,
                             locked: true,
                             opacity: 1.0,
-                            transform: Transform2D::default(),
+                            transform: Transform2D::identity(),
                             content: LayerKind::Image {
                                 media_id: "media-hero".to_string(),
                             },
