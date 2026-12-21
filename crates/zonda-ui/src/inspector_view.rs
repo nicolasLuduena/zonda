@@ -2,7 +2,7 @@ use rune::{El, Spring, Tx, col, el, row, text};
 use zonda_doc::{ColorRgba, CompositionKind, Layer, LayerKind, Page, Project, TextStyle, Transform2D};
 use zonda_proto::{Command, Transaction};
 
-use crate::canvas_transform::evaluate_single_text_layer_overflow;
+use crate::canvas_transform::{StaticTextMeasurements, evaluate_single_text_layer_overflow};
 use crate::daemon::ReadOnlyMirror;
 use crate::i18n::FluentArgs;
 use crate::playback::{format_frame_rate, format_timecode};
@@ -21,15 +21,16 @@ pub struct TextOverflowSummary {
 }
 
 /// Evaluates whether `layer` (with `effective_transform`) currently triggers a `TextOverflow`
-/// diagnostic on `page`.
+/// diagnostic on `page`, resolving any bound `Project` Variables.
 pub fn detect_text_layer_overflow(
-    _project: &Project,
+    project: &Project,
     page: &Page,
     layer: &Layer,
     effective_transform: Transform2D,
 ) -> Option<TextOverflowSummary> {
-    let (overflow_x_px, overflow_y_px) =
-        evaluate_single_text_layer_overflow(page, layer, effective_transform)?;
+    let measured =
+        evaluate_single_text_layer_overflow(project, None, page, layer, effective_transform)?;
+    let (overflow_x_px, overflow_y_px) = measured.overflow?;
     Some(TextOverflowSummary {
         overflow_x_px,
         overflow_y_px,
@@ -193,7 +194,11 @@ fn format_hex_rgba(c: ColorRgba) -> String {
 
 /// Renders the selection-driven Inspector pane, preserving the canonical `active-project-card`
 /// summary below the contextual Layer / Clip / Page inspector.
-pub(crate) fn view_inspector_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El {
+pub(crate) fn view_inspector_pane(
+    s: &ShellState,
+    mirror: &ReadOnlyMirror,
+    text_metrics: &StaticTextMeasurements,
+) -> El {
     let t = s.theme;
     let proj = mirror.project();
 
@@ -204,7 +209,14 @@ pub(crate) fn view_inspector_pane(s: &ShellState, mirror: &ReadOnlyMirror) -> El
         .gap(14.0);
 
     if let Some((comp_id, page, layer)) = resolve_selected_static_layer(s) {
-        root = root.child(view_layer_inspector(s, proj, comp_id, page, layer));
+        root = root.child(view_layer_inspector(
+            s,
+            proj,
+            comp_id,
+            page,
+            layer,
+            text_metrics,
+        ));
     } else if let Some(clip_panel) = view_selected_clip_inspector(s, proj) {
         root = root.child(clip_panel);
     } else if let Some(ctx_panel) = view_active_context_inspector(s, proj) {
@@ -278,6 +290,7 @@ fn view_layer_inspector(
     comp_id: &str,
     page: &Page,
     layer: &Layer,
+    text_metrics: &StaticTextMeasurements,
 ) -> El {
     let t = s.theme;
     let editable = !layer.locked;
@@ -580,8 +593,13 @@ fn view_layer_inspector(
             let fs_dec = (style.font_size - STEP_FONT_SIZE_PT).max(MIN_FONT_SIZE);
             let fs_inc = (style.font_size + STEP_FONT_SIZE_PT).min(MAX_FONT_SIZE);
             let swatch_color = doc_color_to_rune(style.color);
-            let overflow_summary =
-                detect_text_layer_overflow(proj, page, layer, effective_transform);
+            let overflow_summary = text_metrics
+                .get(&layer.id)
+                .and_then(|measured| measured.overflow)
+                .map(|(overflow_x_px, overflow_y_px)| TextOverflowSummary {
+                    overflow_x_px,
+                    overflow_y_px,
+                });
 
             let mut text_group = col()
                 .key("inspector-text-group")

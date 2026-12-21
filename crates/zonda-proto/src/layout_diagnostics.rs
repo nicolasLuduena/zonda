@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene,
     EvaluatedTextLayer, EvaluatedVideoLayer, EvaluatedVisualSource, MAX_CANVAS_DIMENSION,
-    TextStyle, Transform2D, validate_identifier,
+    MAX_FONT_SIZE, MIN_FONT_SIZE, TextStyle, Transform2D, validate_identifier,
 };
 
 use crate::error::ProtoError;
@@ -21,6 +21,8 @@ const ZONE_EPSILON: f32 = 1e-4;
 const DIAGNOSTIC_PIXEL_EPSILON: f32 = 1e-3;
 const FULL_BLEED_AREA_RATIO: f64 = 0.95;
 const MIN_COLLISION_AREA_PX: f64 = 1.0;
+const DIRECT_COLLISION_THRESHOLD: usize = 256;
+const MAX_COLLISION_PAIR_CHECKS: usize = 65_536;
 
 /// Canvas boundary edge exceeded by an [`LayoutDiagnostic::OutOfBounds`] layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -386,17 +388,46 @@ impl LayoutDiagnosticsConfig {
 pub fn evaluate_scene_layout_diagnostics<F>(
     scene: &EvaluatedScene,
     config: &LayoutDiagnosticsConfig,
-    measure_text: F,
+    mut measure_text: F,
 ) -> Result<LayoutDiagnosticReport, ProtoError>
 where
     F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
 {
+    let mut measurers = LayoutMeasurers {
+        measure_text: &mut measure_text,
+        measure_caption: None,
+    };
     evaluate_layers_layout_diagnostics(
         scene.canvas_width,
         scene.canvas_height,
         &scene.layers,
         config,
-        measure_text,
+        &mut measurers,
+    )
+}
+
+/// Purely evaluates deterministic layout diagnostics for a static [`EvaluatedScene`] using
+/// dedicated `measure_text` and `measure_caption` callbacks.
+pub fn evaluate_scene_layout_diagnostics_with_captions<FT, FC>(
+    scene: &EvaluatedScene,
+    config: &LayoutDiagnosticsConfig,
+    mut measure_text: FT,
+    mut measure_caption: FC,
+) -> Result<LayoutDiagnosticReport, ProtoError>
+where
+    FT: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
+    FC: FnMut(&EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError>,
+{
+    let mut measurers = LayoutMeasurers {
+        measure_text: &mut measure_text,
+        measure_caption: Some(&mut measure_caption),
+    };
+    evaluate_layers_layout_diagnostics(
+        scene.canvas_width,
+        scene.canvas_height,
+        &scene.layers,
+        config,
+        &mut measurers,
     )
 }
 
@@ -405,18 +436,75 @@ where
 pub fn evaluate_frame_layout_diagnostics<F>(
     frame: &EvaluatedFrame,
     config: &LayoutDiagnosticsConfig,
-    measure_text: F,
+    mut measure_text: F,
 ) -> Result<LayoutDiagnosticReport, ProtoError>
 where
     F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
 {
+    let mut measurers = LayoutMeasurers {
+        measure_text: &mut measure_text,
+        measure_caption: None,
+    };
     evaluate_layers_layout_diagnostics(
         frame.canvas_width,
         frame.canvas_height,
         &frame.layers,
         config,
-        measure_text,
+        &mut measurers,
     )
+}
+
+/// Purely evaluates deterministic layout diagnostics for a static or timed [`EvaluatedFrame`]
+/// using dedicated `measure_text` and `measure_caption` callbacks so per-word animated caption
+/// `scale` and `font_weight` shaping matches the renderer exactly.
+pub fn evaluate_frame_layout_diagnostics_with_captions<FT, FC>(
+    frame: &EvaluatedFrame,
+    config: &LayoutDiagnosticsConfig,
+    mut measure_text: FT,
+    mut measure_caption: FC,
+) -> Result<LayoutDiagnosticReport, ProtoError>
+where
+    FT: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
+    FC: FnMut(&EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError>,
+{
+    let mut measurers = LayoutMeasurers {
+        measure_text: &mut measure_text,
+        measure_caption: Some(&mut measure_caption),
+    };
+    evaluate_layers_layout_diagnostics(
+        frame.canvas_width,
+        frame.canvas_height,
+        &frame.layers,
+        config,
+        &mut measurers,
+    )
+}
+
+type TextMeasureCallback<'a> = dyn FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError> + 'a;
+type CaptionMeasureCallback<'a> =
+    dyn FnMut(&EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError> + 'a;
+
+struct LayoutMeasurers<'a> {
+    measure_text: &'a mut TextMeasureCallback<'a>,
+    measure_caption: Option<&'a mut CaptionMeasureCallback<'a>>,
+}
+
+impl LayoutMeasurers<'_> {
+    fn measure_text(
+        &mut self,
+        text: &str,
+        language: &str,
+        style: &TextStyle,
+    ) -> Result<[f32; 2], ProtoError> {
+        (self.measure_text)(text, language, style)
+    }
+
+    fn measure_caption(&mut self, cap: &EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError> {
+        match self.measure_caption.as_mut() {
+            Some(caption_measurer) => caption_measurer(cap),
+            None => measure_caption_via_text_callback(cap, self.measure_text),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -444,18 +532,43 @@ impl Aabb {
 struct MeasuredTextBox {
     layer_id: String,
     aabb: Aabb,
+    transition_group: Option<usize>,
 }
 
-fn evaluate_layers_layout_diagnostics<F>(
+struct DiagnosticCollector {
+    diagnostics: Vec<LayoutDiagnostic>,
+    max_diagnostics: usize,
+    total_count: usize,
+}
+
+impl DiagnosticCollector {
+    fn new(max_diagnostics: usize) -> Self {
+        Self {
+            diagnostics: Vec::with_capacity(max_diagnostics.min(MAX_LAYOUT_DIAGNOSTICS)),
+            max_diagnostics,
+            total_count: 0,
+        }
+    }
+
+    fn push(&mut self, diag: LayoutDiagnostic) {
+        self.total_count = self.total_count.saturating_add(1);
+        if self.diagnostics.len() < self.max_diagnostics {
+            self.diagnostics.push(diag);
+        }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.total_count > self.max_diagnostics
+    }
+}
+
+fn evaluate_layers_layout_diagnostics(
     canvas_width: u32,
     canvas_height: u32,
     layers: &[EvaluatedLayer],
     config: &LayoutDiagnosticsConfig,
-    mut measure_text: F,
-) -> Result<LayoutDiagnosticReport, ProtoError>
-where
-    F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
-{
+    measurers: &mut LayoutMeasurers<'_>,
+) -> Result<LayoutDiagnosticReport, ProtoError> {
     config.validate()?;
     if canvas_width == 0
         || canvas_height == 0
@@ -470,17 +583,18 @@ where
 
     let canvas_w = f64::from(canvas_width);
     let canvas_h = f64::from(canvas_height);
-    let mut diagnostics = Vec::new();
+    let mut collector = DiagnosticCollector::new(config.max_diagnostics);
     let mut text_boxes: Vec<MeasuredTextBox> = Vec::new();
+    let mut next_transition_group: usize = 0;
 
     for layer in layers {
         match layer {
             EvaluatedLayer::Audio(_) => {}
             EvaluatedLayer::Image(img) => {
-                evaluate_image_layer(img, canvas_w, canvas_h, config, &mut diagnostics)?;
+                evaluate_image_layer(img, canvas_w, canvas_h, config, &mut collector)?;
             }
             EvaluatedLayer::Video(vid) => {
-                evaluate_video_layer(vid, canvas_w, canvas_h, config, &mut diagnostics)?;
+                evaluate_video_layer(vid, canvas_w, canvas_h, config, &mut collector)?;
             }
             EvaluatedLayer::Text(txt) => {
                 evaluate_text_layer(
@@ -488,9 +602,10 @@ where
                     canvas_w,
                     canvas_h,
                     config,
-                    &mut measure_text,
-                    &mut diagnostics,
+                    measurers,
+                    &mut collector,
                     &mut text_boxes,
+                    None,
                 )?;
             }
             EvaluatedLayer::Caption(cap) => {
@@ -499,9 +614,10 @@ where
                     canvas_w,
                     canvas_h,
                     config,
-                    &mut measure_text,
-                    &mut diagnostics,
+                    measurers,
+                    &mut collector,
                     &mut text_boxes,
+                    None,
                 )?;
             }
             EvaluatedLayer::Filtered(filtered) => {
@@ -510,80 +626,48 @@ where
                     canvas_w,
                     canvas_h,
                     config,
-                    &mut measure_text,
-                    &mut diagnostics,
+                    measurers,
+                    &mut collector,
                     &mut text_boxes,
+                    None,
                 )?;
             }
             EvaluatedLayer::Transition(tr) => {
+                let group = next_transition_group;
+                next_transition_group = next_transition_group.saturating_add(1);
                 evaluate_visual_source(
                     &tr.from.source,
                     canvas_w,
                     canvas_h,
                     config,
-                    &mut measure_text,
-                    &mut diagnostics,
+                    measurers,
+                    &mut collector,
                     &mut text_boxes,
+                    Some(group),
                 )?;
                 evaluate_visual_source(
                     &tr.to.source,
                     canvas_w,
                     canvas_h,
                     config,
-                    &mut measure_text,
-                    &mut diagnostics,
+                    measurers,
+                    &mut collector,
                     &mut text_boxes,
+                    Some(group),
                 )?;
             }
         }
     }
 
-    // Pairwise text-vs-text substantial overlap heuristic.
-    for (i, a) in text_boxes.iter().enumerate() {
-        let Some(rest) = text_boxes.get(i.saturating_add(1)..) else {
-            continue;
-        };
-        for b in rest {
-            if a.layer_id == b.layer_id {
-                continue;
-            }
-            let ix0 = a.aabb.min_x.max(b.aabb.min_x);
-            let iy0 = a.aabb.min_y.max(b.aabb.min_y);
-            let ix1 = a.aabb.max_x.min(b.aabb.max_x);
-            let iy1 = a.aabb.max_y.min(b.aabb.max_y);
-            let iw = (ix1 - ix0).max(0.0);
-            let ih = (iy1 - iy0).max(0.0);
-            let overlap_area = iw * ih;
-            let min_area = a.aabb.area().min(b.aabb.area());
-            if overlap_area <= MIN_COLLISION_AREA_PX || min_area <= 0.0 {
-                continue;
-            }
-            let ratio = (overlap_area / min_area).clamp(0.0, 1.0);
-            if ratio + 1e-6 >= f64::from(config.collision_overlap_ratio) {
-                let area_f32 = overlap_area as f32;
-                let ratio_f32 = (ratio as f32).clamp(f32::MIN_POSITIVE, 1.0);
-                if area_f32.is_finite() && ratio_f32.is_finite() {
-                    diagnostics.push(LayoutDiagnostic::TextShapeCollision {
-                        layer_id: a.layer_id.clone(),
-                        other_layer_id: b.layer_id.clone(),
-                        overlap_area_px: area_f32,
-                        overlap_ratio: ratio_f32,
-                    });
-                }
-            }
-        }
-    }
+    // Bounded pairwise text-vs-text substantial overlap heuristic.
+    detect_text_shape_collisions(&text_boxes, config, &mut collector);
 
-    let total_count = diagnostics.len();
-    let truncated = total_count > config.max_diagnostics;
-    if truncated {
-        diagnostics.truncate(config.max_diagnostics);
-    }
-
+    let truncated = collector.is_truncated();
+    let total_count = collector.total_count;
     let report = LayoutDiagnosticReport {
         canvas_width,
         canvas_height,
-        diagnostics,
+        diagnostics: collector.diagnostics,
         truncated,
         total_count,
     };
@@ -591,31 +675,165 @@ where
     Ok(report)
 }
 
-fn evaluate_visual_source<F>(
+fn check_text_box_pair_collision(
+    first: &MeasuredTextBox,
+    second: &MeasuredTextBox,
+    config: &LayoutDiagnosticsConfig,
+    collector: &mut DiagnosticCollector,
+) {
+    if first.layer_id == second.layer_id {
+        return;
+    }
+    if let (Some(ga), Some(gb)) = (first.transition_group, second.transition_group)
+        && ga == gb
+    {
+        return;
+    }
+    let ix0 = first.aabb.min_x.max(second.aabb.min_x);
+    let iy0 = first.aabb.min_y.max(second.aabb.min_y);
+    let ix1 = first.aabb.max_x.min(second.aabb.max_x);
+    let iy1 = first.aabb.max_y.min(second.aabb.max_y);
+    let iw = (ix1 - ix0).max(0.0);
+    let ih = (iy1 - iy0).max(0.0);
+    let overlap_area = iw * ih;
+    let min_area = first.aabb.area().min(second.aabb.area());
+    if overlap_area <= MIN_COLLISION_AREA_PX || min_area <= 0.0 {
+        return;
+    }
+    let ratio = (overlap_area / min_area).clamp(0.0, 1.0);
+    if ratio + 1e-6 >= f64::from(config.collision_overlap_ratio) {
+        let area_f32 = clean_positive(overlap_area);
+        let ratio_f32 = (ratio as f32).clamp(f32::MIN_POSITIVE, 1.0);
+        if area_f32 > 0.0 && ratio_f32.is_finite() {
+            collector.push(LayoutDiagnostic::TextShapeCollision {
+                layer_id: first.layer_id.clone(),
+                other_layer_id: second.layer_id.clone(),
+                overlap_area_px: area_f32,
+                overlap_ratio: ratio_f32,
+            });
+        }
+    }
+}
+
+fn detect_text_shape_collisions(
+    text_boxes: &[MeasuredTextBox],
+    config: &LayoutDiagnosticsConfig,
+    collector: &mut DiagnosticCollector,
+) {
+    if text_boxes.len() < 2 || collector.is_truncated() {
+        return;
+    }
+
+    if text_boxes.len() <= DIRECT_COLLISION_THRESHOLD {
+        'direct: for (i, a) in text_boxes.iter().enumerate() {
+            let Some(rest) = text_boxes.get(i.saturating_add(1)..) else {
+                continue;
+            };
+            for b in rest {
+                check_text_box_pair_collision(a, b, config, collector);
+                if collector.is_truncated() {
+                    break 'direct;
+                }
+            }
+        }
+        return;
+    }
+
+    // For large untrusted scenes, sweep-and-prune along the axis with lower average normalized
+    // box density and enforce a hard pairwise check budget so crafted inputs cannot cause O(N^2)
+    // CPU blowups.
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut sum_w, mut sum_h) = (0.0_f64, 0.0_f64);
+    for b in text_boxes {
+        min_x = min_x.min(b.aabb.min_x);
+        max_x = max_x.max(b.aabb.max_x);
+        min_y = min_y.min(b.aabb.min_y);
+        max_y = max_y.max(b.aabb.max_y);
+        sum_w += b.aabb.width();
+        sum_h += b.aabb.height();
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let sweep_y = (sum_h / span_y) < (sum_w / span_x);
+
+    let mut order: Vec<usize> = (0..text_boxes.len()).collect();
+    order.sort_by(|&ia, &ib| {
+        let key = |idx: usize| -> f64 {
+            text_boxes.get(idx).map_or(0.0, |b| {
+                if sweep_y { b.aabb.min_y } else { b.aabb.min_x }
+            })
+        };
+        key(ia)
+            .total_cmp(&key(ib))
+            .then_with(|| ia.cmp(&ib))
+    });
+
+    let mut pair_checks: usize = 0;
+    'sweep: for (pos, &idx_a) in order.iter().enumerate() {
+        let Some(a) = text_boxes.get(idx_a) else {
+            continue;
+        };
+        let a_end = if sweep_y { a.aabb.max_y } else { a.aabb.max_x };
+        let Some(rest) = order.get(pos.saturating_add(1)..) else {
+            continue;
+        };
+        for &idx_b in rest {
+            let Some(b) = text_boxes.get(idx_b) else {
+                continue;
+            };
+            let b_start = if sweep_y { b.aabb.min_y } else { b.aabb.min_x };
+            if b_start >= a_end {
+                break;
+            }
+            pair_checks = pair_checks.saturating_add(1);
+            let (first, second) = if idx_a < idx_b { (a, b) } else { (b, a) };
+            check_text_box_pair_collision(first, second, config, collector);
+            if collector.is_truncated() || pair_checks >= MAX_COLLISION_PAIR_CHECKS {
+                break 'sweep;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_visual_source(
     source: &EvaluatedVisualSource,
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    measure_text: &mut F,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    measurers: &mut LayoutMeasurers<'_>,
+    collector: &mut DiagnosticCollector,
     text_boxes: &mut Vec<MeasuredTextBox>,
-) -> Result<(), ProtoError>
-where
-    F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
-{
+    transition_group: Option<usize>,
+) -> Result<(), ProtoError> {
     match source {
         EvaluatedVisualSource::Image(img) => {
-            evaluate_image_layer(img, canvas_w, canvas_h, config, diagnostics)
+            evaluate_image_layer(img, canvas_w, canvas_h, config, collector)
         }
         EvaluatedVisualSource::Video(vid) => {
-            evaluate_video_layer(vid, canvas_w, canvas_h, config, diagnostics)
+            evaluate_video_layer(vid, canvas_w, canvas_h, config, collector)
         }
-        EvaluatedVisualSource::Text(txt) => {
-            evaluate_text_layer(txt, canvas_w, canvas_h, config, measure_text, diagnostics, text_boxes)
-        }
-        EvaluatedVisualSource::Caption(cap) => {
-            evaluate_caption_layer(cap, canvas_w, canvas_h, config, measure_text, diagnostics, text_boxes)
-        }
+        EvaluatedVisualSource::Text(txt) => evaluate_text_layer(
+            txt,
+            canvas_w,
+            canvas_h,
+            config,
+            measurers,
+            collector,
+            text_boxes,
+            transition_group,
+        ),
+        EvaluatedVisualSource::Caption(cap) => evaluate_caption_layer(
+            cap,
+            canvas_w,
+            canvas_h,
+            config,
+            measurers,
+            collector,
+            text_boxes,
+            transition_group,
+        ),
     }
 }
 
@@ -624,7 +842,7 @@ fn evaluate_image_layer(
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    collector: &mut DiagnosticCollector,
 ) -> Result<(), ProtoError> {
     if !is_visible_opacity(img.opacity)? {
         return Ok(());
@@ -640,8 +858,8 @@ fn evaluate_image_layer(
         [img.source_width as f32, img.source_height as f32],
         img.transform,
     )?;
-    push_out_of_bounds(&img.layer_id, aabb, canvas_w, canvas_h, diagnostics);
-    push_foreground_safe_zone(&img.layer_id, aabb, canvas_w, canvas_h, config, diagnostics);
+    push_out_of_bounds(&img.layer_id, aabb, canvas_w, canvas_h, collector);
+    push_foreground_safe_zone(&img.layer_id, aabb, canvas_w, canvas_h, config, collector);
     Ok(())
 }
 
@@ -650,7 +868,7 @@ fn evaluate_video_layer(
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    collector: &mut DiagnosticCollector,
 ) -> Result<(), ProtoError> {
     if !is_visible_opacity(vid.opacity)? {
         return Ok(());
@@ -666,23 +884,22 @@ fn evaluate_video_layer(
         [vid.source_width as f32, vid.source_height as f32],
         vid.transform,
     )?;
-    push_out_of_bounds(&vid.clip_id, aabb, canvas_w, canvas_h, diagnostics);
-    push_foreground_safe_zone(&vid.clip_id, aabb, canvas_w, canvas_h, config, diagnostics);
+    push_out_of_bounds(&vid.clip_id, aabb, canvas_w, canvas_h, collector);
+    push_foreground_safe_zone(&vid.clip_id, aabb, canvas_w, canvas_h, config, collector);
     Ok(())
 }
 
-fn evaluate_text_layer<F>(
+#[allow(clippy::too_many_arguments)]
+fn evaluate_text_layer(
     txt: &EvaluatedTextLayer,
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    measure_text: &mut F,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    measurers: &mut LayoutMeasurers<'_>,
+    collector: &mut DiagnosticCollector,
     text_boxes: &mut Vec<MeasuredTextBox>,
-) -> Result<(), ProtoError>
-where
-    F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
-{
+    transition_group: Option<usize>,
+) -> Result<(), ProtoError> {
     if !is_visible_opacity(txt.opacity)? {
         return Ok(());
     }
@@ -690,7 +907,7 @@ where
         return Ok(());
     }
     validate_diag_layer_id(&txt.layer_id, "text_layer.layer_id")?;
-    let [mw, mh] = measure_text(&txt.text, &txt.language, &txt.style)?;
+    let [mw, mh] = measurers.measure_text(&txt.text, &txt.language, &txt.style)?;
     validate_measured_size([mw, mh])?;
     let aabb = compute_layer_aabb([mw, mh], txt.transform)?;
 
@@ -703,29 +920,29 @@ where
         canvas_w,
         canvas_h,
         config,
-        diagnostics,
+        collector,
     );
-    push_out_of_bounds(&txt.layer_id, aabb, canvas_w, canvas_h, diagnostics);
-    push_title_safe_zone(&txt.layer_id, aabb, canvas_w, canvas_h, config, diagnostics);
+    push_out_of_bounds(&txt.layer_id, aabb, canvas_w, canvas_h, collector);
+    push_title_safe_zone(&txt.layer_id, aabb, canvas_w, canvas_h, config, collector);
     text_boxes.push(MeasuredTextBox {
         layer_id: txt.layer_id.clone(),
         aabb,
+        transition_group,
     });
     Ok(())
 }
 
-fn evaluate_caption_layer<F>(
+#[allow(clippy::too_many_arguments)]
+fn evaluate_caption_layer(
     cap: &EvaluatedCaptionLayer,
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    measure_text: &mut F,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    measurers: &mut LayoutMeasurers<'_>,
+    collector: &mut DiagnosticCollector,
     text_boxes: &mut Vec<MeasuredTextBox>,
-) -> Result<(), ProtoError>
-where
-    F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
-{
+    transition_group: Option<usize>,
+) -> Result<(), ProtoError> {
     if !is_visible_opacity(cap.opacity)? {
         return Ok(());
     }
@@ -735,16 +952,7 @@ where
     let layer_id = cap.active_clip_id.as_deref().unwrap_or(&cap.track_id);
     validate_diag_layer_id(layer_id, "caption_layer.layer_id")?;
 
-    let font_weight = cap.words.first().map_or(700, |w| w.font_weight);
-    let style = TextStyle {
-        font_family: cap.font_family.clone(),
-        font_size: cap.font_size,
-        font_weight,
-        color: cap.base_color,
-        alignment: cap.alignment,
-        max_width: cap.max_width,
-    };
-    let [mw, mh] = measure_text(&cap.full_text, &cap.language, &style)?;
+    let [mw, mh] = measurers.measure_caption(cap)?;
     validate_measured_size([mw, mh])?;
     let aabb = compute_layer_aabb([mw, mh], cap.transform)?;
 
@@ -757,15 +965,142 @@ where
         canvas_w,
         canvas_h,
         config,
-        diagnostics,
+        collector,
     );
-    push_out_of_bounds(layer_id, aabb, canvas_w, canvas_h, diagnostics);
-    push_title_safe_zone(layer_id, aabb, canvas_w, canvas_h, config, diagnostics);
+    push_out_of_bounds(layer_id, aabb, canvas_w, canvas_h, collector);
+    push_title_safe_zone(layer_id, aabb, canvas_w, canvas_h, config, collector);
     text_boxes.push(MeasuredTextBox {
         layer_id: layer_id.to_string(),
         aabb,
+        transition_group,
     });
     Ok(())
+}
+
+fn measure_caption_via_text_callback(
+    cap: &EvaluatedCaptionLayer,
+    measure_text: &mut TextMeasureCallback<'_>,
+) -> Result<[f32; 2], ProtoError> {
+    let default_weight = cap.words.first().map_or(700, |w| w.font_weight);
+    let mut has_per_word_overrides = false;
+    let mut prev_end: usize = 0;
+
+    for word in &cap.words {
+        if !word.scale.is_finite() || word.scale <= 0.0 {
+            return Err(ProtoError::InvalidField {
+                field: "caption_layer.word.scale",
+                reason: "caption word scale must be finite and strictly positive",
+            });
+        }
+        if word.byte_start > word.byte_end
+            || word.byte_end > cap.full_text.len()
+            || !cap.full_text.is_char_boundary(word.byte_start)
+            || !cap.full_text.is_char_boundary(word.byte_end)
+            || word.byte_start < prev_end
+        {
+            return Err(ProtoError::InvalidField {
+                field: "caption_layer.word.range",
+                reason: "caption word byte ranges must be valid, sorted, and non-overlapping",
+            });
+        }
+        prev_end = word.byte_end;
+        if (word.scale - 1.0).abs() > 1e-6 || word.font_weight != default_weight {
+            has_per_word_overrides = true;
+        }
+    }
+
+    if !has_per_word_overrides {
+        let style = TextStyle {
+            font_family: cap.font_family.clone(),
+            font_size: cap.font_size,
+            font_weight: default_weight,
+            color: cap.base_color,
+            alignment: cap.alignment,
+            max_width: cap.max_width,
+        };
+        return measure_text(&cap.full_text, &cap.language, &style);
+    }
+
+    let max_line_limit = cap
+        .max_width
+        .filter(|mw| mw.is_finite() && *mw > 0.0);
+
+    let mut max_line_w: f32 = 0.0;
+    let mut total_h: f32 = 0.0;
+    let mut cur_line_w: f32 = 0.0;
+    let mut cur_line_h: f32 = 0.0;
+    let mut cursor: usize = 0;
+
+    let mut push_span = |slice: &str,
+                         font_size: f32,
+                         font_weight: u16,
+                         is_word: bool|
+     -> Result<(), ProtoError> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let span_style = TextStyle {
+            font_family: cap.font_family.clone(),
+            font_size,
+            font_weight,
+            color: cap.base_color,
+            alignment: cap.alignment,
+            max_width: None,
+        };
+        for (line_idx, segment) in slice.split('\n').enumerate() {
+            if line_idx > 0 {
+                max_line_w = max_line_w.max(cur_line_w);
+                total_h += cur_line_h;
+                cur_line_w = 0.0;
+                cur_line_h = 0.0;
+            }
+            if segment.is_empty() {
+                continue;
+            }
+            let [sw, sh] = measure_text(segment, &cap.language, &span_style)?;
+            validate_measured_size([sw, sh])?;
+            if is_word
+                && cur_line_w > 0.0
+                && max_line_limit.is_some_and(|limit| cur_line_w + sw > limit)
+            {
+                max_line_w = max_line_w.max(cur_line_w);
+                total_h += cur_line_h;
+                cur_line_w = sw;
+                cur_line_h = sh;
+            } else {
+                cur_line_w += sw;
+                cur_line_h = cur_line_h.max(sh);
+            }
+        }
+        Ok(())
+    };
+
+    for word in &cap.words {
+        if word.byte_start > cursor
+            && let Some(gap) = cap.full_text.get(cursor..word.byte_start)
+        {
+            push_span(gap, cap.font_size, default_weight, false)?;
+        }
+        if let Some(word_slice) = cap.full_text.get(word.byte_start..word.byte_end) {
+            let word_size = (cap.font_size * word.scale).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            push_span(word_slice, word_size, word.font_weight, true)?;
+        }
+        cursor = word.byte_end;
+    }
+    if cursor < cap.full_text.len()
+        && let Some(tail) = cap.full_text.get(cursor..)
+    {
+        push_span(tail, cap.font_size, default_weight, false)?;
+    }
+
+    max_line_w = max_line_w.max(cur_line_w);
+    total_h += cur_line_h;
+
+    let final_w = max_line_limit
+        .map_or(max_line_w, |mw| mw.max(max_line_w))
+        .max(1.0);
+    let final_h = total_h.max(1.0);
+    Ok([final_w, final_h])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -778,7 +1113,7 @@ fn push_text_overflow(
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    collector: &mut DiagnosticCollector,
 ) {
     let [mw, _mh] = measured;
     let box_overflow_x = match max_width {
@@ -803,7 +1138,7 @@ fn push_text_overflow(
     let overflow_y_px = clean_positive(margin_overflow_y);
 
     if overflow_x_px > 0.0 || overflow_y_px > 0.0 {
-        diagnostics.push(LayoutDiagnostic::TextOverflow {
+        collector.push(LayoutDiagnostic::TextOverflow {
             layer_id: layer_id.to_string(),
             overflow_x_px,
             overflow_y_px,
@@ -816,7 +1151,7 @@ fn push_out_of_bounds(
     aabb: Aabb,
     canvas_w: f64,
     canvas_h: f64,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    collector: &mut DiagnosticCollector,
 ) {
     let edges = [
         (CanvasEdge::Left, -aabb.min_x),
@@ -827,7 +1162,7 @@ fn push_out_of_bounds(
     for (edge, raw_overshoot) in edges {
         let overshoot_px = clean_positive(raw_overshoot);
         if overshoot_px > 0.0 {
-            diagnostics.push(LayoutDiagnostic::OutOfBounds {
+            collector.push(LayoutDiagnostic::OutOfBounds {
                 layer_id: layer_id.to_string(),
                 edge,
                 overshoot_px,
@@ -842,14 +1177,14 @@ fn push_title_safe_zone(
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    collector: &mut DiagnosticCollector,
 ) {
     let Some(zones) = config.safe_zones else {
         return;
     };
     let overlap_px = zone_protrusion_px(aabb, zones.title_safe, canvas_w, canvas_h);
     if overlap_px > 0.0 {
-        diagnostics.push(LayoutDiagnostic::SafeZoneViolation {
+        collector.push(LayoutDiagnostic::SafeZoneViolation {
             layer_id: layer_id.to_string(),
             zone_kind: SafeZoneKind::TitleSafe,
             overlap_px,
@@ -863,7 +1198,7 @@ fn push_foreground_safe_zone(
     canvas_w: f64,
     canvas_h: f64,
     config: &LayoutDiagnosticsConfig,
-    diagnostics: &mut Vec<LayoutDiagnostic>,
+    collector: &mut DiagnosticCollector,
 ) {
     let Some(zones) = config.safe_zones else {
         return;
@@ -874,7 +1209,7 @@ fn push_foreground_safe_zone(
     }
     let overlap_px = zone_protrusion_px(aabb, zones.action_safe, canvas_w, canvas_h);
     if overlap_px > 0.0 {
-        diagnostics.push(LayoutDiagnostic::SafeZoneViolation {
+        collector.push(LayoutDiagnostic::SafeZoneViolation {
             layer_id: layer_id.to_string(),
             zone_kind: SafeZoneKind::ActionSafe,
             overlap_px,
@@ -899,12 +1234,14 @@ fn zone_protrusion_px(aabb: Aabb, zone: NormalizedZoneRect, canvas_w: f64, canva
 fn clean_positive(value: f64) -> f32 {
     if !value.is_finite() || value <= f64::from(DIAGNOSTIC_PIXEL_EPSILON) {
         0.0
+    } else if value >= f64::from(f32::MAX) {
+        f32::MAX
     } else {
         let out = value as f32;
         if out.is_finite() && out > 0.0 {
             out
         } else {
-            0.0
+            f32::MAX
         }
     }
 }
@@ -931,20 +1268,10 @@ fn validate_measured_size(size: [f32; 2]) -> Result<(), ProtoError> {
 }
 
 fn validate_diag_layer_id(id: &str, field: &'static str) -> Result<(), ProtoError> {
-    if id.is_empty()
-        || id.len() > 128
-        || id.contains('\0')
-        || id.contains("..")
-        || id.contains('/')
-        || id.contains('\\')
-        || id.starts_with('.')
-        || id.ends_with('.')
-        || id.chars().any(|c| c.is_whitespace() || c.is_control())
-        || validate_identifier(id, field).is_err()
-    {
+    if id.contains("..") || validate_identifier(id, field).is_err() {
         return Err(ProtoError::InvalidField {
             field,
-            reason: "layer_id must be a valid identifier without path traversal or whitespace",
+            reason: "layer_id must be a valid identifier without path traversal",
         });
     }
     Ok(())
@@ -1035,5 +1362,530 @@ fn exact_sin_cos_deg(deg: f64) -> (f64, f64) {
         (-1.0, 0.0)
     } else {
         rem.to_radians().sin_cos()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zonda_doc::{
+        CaptionAnimationMode, CaptionWordState, ColorRgba, EvaluatedCaptionLayer,
+        EvaluatedCaptionWord, EvaluatedFilteredLayer, EvaluatedFrame, EvaluatedImageLayer,
+        EvaluatedLayer, EvaluatedScene, EvaluatedShaderPass, EvaluatedTextLayer,
+        EvaluatedTransitionInput, EvaluatedTransitionLayer, EvaluatedVisualSource, ShaderKind,
+        ShaderSource, TextAlignment, TextStyle, Transform2D,
+    };
+    use zonda_time::Ticks;
+
+    use super::*;
+
+    fn sample_style(font_size: f32, max_width: Option<f32>) -> TextStyle {
+        TextStyle {
+            font_family: "Liberation Sans".to_string(),
+            font_size,
+            font_weight: 700,
+            color: ColorRgba::from_u8(255, 255, 255, 255),
+            alignment: TextAlignment::Center,
+            max_width,
+        }
+    }
+
+    fn sample_text(id: &str, text: &str, x: f32, y: f32, max_width: Option<f32>) -> EvaluatedTextLayer {
+        EvaluatedTextLayer {
+            layer_id: id.to_string(),
+            text: text.to_string(),
+            language: "en".to_string(),
+            style: sample_style(24.0, max_width),
+            transform: Transform2D {
+                x,
+                y,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+        }
+    }
+
+    fn sample_scene(width: u32, height: u32, layers: Vec<EvaluatedLayer>) -> EvaluatedScene {
+        EvaluatedScene {
+            time_ticks: 0,
+            composition_id: "comp-reg".to_string(),
+            page_id: "page-1".to_string(),
+            canvas_width: width,
+            canvas_height: height,
+            output_width: width,
+            output_height: height,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers,
+        }
+    }
+
+    fn dummy_shader(id: &str, kind: ShaderKind) -> EvaluatedShaderPass {
+        EvaluatedShaderPass {
+            binding_id: format!("bind-{id}"),
+            shader_id: id.to_string(),
+            kind,
+            source: ShaderSource::AssetFile {
+                path: format!("plugins/{id}.wgsl"),
+            },
+            expected_sha256: None,
+            uniform_params: [[0.0; 4]; 4],
+        }
+    }
+
+    #[test]
+    fn bounded_collision_cap_handles_thousands_of_overlapping_and_disjoint_text_layers() {
+        let config = LayoutDiagnosticsConfig::default();
+
+        // 2,000 overlapping text layers would generate ~2,000,000 pairs if unbounded.
+        let overlapping: Vec<EvaluatedLayer> = (0..2_000)
+            .map(|i| {
+                EvaluatedLayer::Text(sample_text(
+                    &format!("overlap-{i:04}"),
+                    "Stacked",
+                    540.0,
+                    540.0,
+                    Some(200.0),
+                ))
+            })
+            .collect();
+        let report = evaluate_scene_layout_diagnostics(
+            &sample_scene(1080, 1080, overlapping),
+            &config,
+            |_, _, _| Ok([180.0, 40.0]),
+        )
+        .expect("bounded overlapping evaluation succeeds");
+        report.validate().expect("bounded report valid");
+        assert_eq!(report.diagnostics.len(), MAX_LAYOUT_DIAGNOSTICS);
+        assert!(report.truncated);
+        assert!(report.total_count > MAX_LAYOUT_DIAGNOSTICS);
+
+        // 1,000 vertically stacked full-width disjoint layers + 1 colliding pair must still find
+        // the exact collision quickly without hitting O(N^2) X-axis overlap blowup.
+        let mut stacked: Vec<EvaluatedLayer> = (0..1_000)
+            .map(|i| {
+                EvaluatedLayer::Text(sample_text(
+                    &format!("row-{i:04}"),
+                    "Row",
+                    540.0,
+                    100.0 + (i as f32) * 10.0,
+                    Some(800.0),
+                ))
+            })
+            .collect();
+        stacked.push(EvaluatedLayer::Text(sample_text(
+            "row-collider",
+            "Collider",
+            540.0,
+            100.0 + 500.0 * 10.0,
+            Some(800.0),
+        )));
+        let tall_cfg = LayoutDiagnosticsConfig {
+            text_safe_margin_ratio: 0.0,
+            ..LayoutDiagnosticsConfig::default()
+        };
+        let stacked_report = evaluate_scene_layout_diagnostics(
+            &sample_scene(1080, 12_000, stacked),
+            &tall_cfg,
+            |_, _, _| Ok([800.0, 6.0]),
+        )
+        .expect("disjoint stacked evaluation succeeds");
+        stacked_report.validate().expect("stacked report valid");
+        assert!(
+            stacked_report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::TextShapeCollision {
+                    layer_id,
+                    other_layer_id,
+                    ..
+                } if layer_id == "row-0500" && other_layer_id == "row-collider"
+            )),
+            "expected collision with row-0500, got: {:?}",
+            stacked_report.diagnostics
+        );
+    }
+
+    #[test]
+    fn f64_to_f32_overflow_clamps_to_f32_max_instead_of_silently_suppressing() {
+        let config = LayoutDiagnosticsConfig {
+            safe_zones: Some(SafeZoneBounds::standard_90_80()),
+            ..LayoutDiagnosticsConfig::default()
+        };
+        let mut huge_a = sample_text("huge-a", "EXTREME", 540.0, 540.0, Some(100.0));
+        huge_a.transform.scale_x = 1e38;
+        huge_a.transform.scale_y = 1e38;
+        let mut huge_b = sample_text("huge-b", "EXTREME", 540.0, 540.0, Some(100.0));
+        huge_b.transform.scale_x = 1e38;
+        huge_b.transform.scale_y = 1e38;
+
+        let report = evaluate_scene_layout_diagnostics(
+            &sample_scene(
+                1080,
+                1080,
+                vec![EvaluatedLayer::Text(huge_a), EvaluatedLayer::Text(huge_b)],
+            ),
+            &config,
+            |_, _, _| Ok([250.0, 80.0]),
+        )
+        .expect("extreme scale must evaluate without silent suppression");
+        report.validate().expect("clamped report must validate");
+
+        assert!(
+            report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::TextOverflow {
+                    layer_id,
+                    overflow_x_px,
+                    overflow_y_px,
+                } if layer_id == "huge-a" && *overflow_x_px == f32::MAX && *overflow_y_px == f32::MAX
+            )),
+            "expected clamped TextOverflow, got: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::OutOfBounds {
+                    layer_id,
+                    overshoot_px,
+                    ..
+                } if layer_id == "huge-a" && *overshoot_px == f32::MAX
+            )),
+            "expected clamped OutOfBounds, got: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::SafeZoneViolation {
+                    layer_id,
+                    zone_kind: SafeZoneKind::TitleSafe,
+                    overlap_px,
+                } if layer_id == "huge-a" && *overlap_px == f32::MAX
+            )),
+            "expected clamped SafeZoneViolation, got: {:?}",
+            report.diagnostics
+        );
+        assert!(
+            report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::TextShapeCollision {
+                    layer_id,
+                    other_layer_id,
+                    overlap_area_px,
+                    ..
+                } if layer_id == "huge-a" && other_layer_id == "huge-b" && *overlap_area_px == f32::MAX
+            )),
+            "expected clamped TextShapeCollision, got: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn valid_zonda_doc_layer_ids_with_spaces_dots_and_long_names_are_accepted() {
+        let long_id = "L".repeat(200);
+        let config = LayoutDiagnosticsConfig::default();
+        let scene = sample_scene(
+            1080,
+            1080,
+            vec![
+                EvaluatedLayer::Text(sample_text("Hero Title", "OVERFLOW", 540.0, 200.0, Some(100.0))),
+                EvaluatedLayer::Text(sample_text(".dotted.id.", "OVERFLOW", 540.0, 500.0, Some(100.0))),
+                EvaluatedLayer::Text(sample_text(&long_id, "OVERFLOW", 540.0, 800.0, Some(100.0))),
+            ],
+        );
+        let report = evaluate_scene_layout_diagnostics(&scene, &config, |_, _, _| Ok([300.0, 40.0]))
+            .expect("valid zonda-doc layer IDs must succeed");
+        report.validate().expect("report with valid IDs must validate");
+
+        for expected_id in ["Hero Title", ".dotted.id.", long_id.as_str()] {
+            assert!(
+                report.diagnostics.iter().any(|d| matches!(
+                    d,
+                    LayoutDiagnostic::TextOverflow { layer_id, .. } if layer_id == expected_id
+                )),
+                "expected TextOverflow for valid layer_id `{expected_id}`, got: {:?}",
+                report.diagnostics
+            );
+        }
+
+        for bad_id in ["", "   ", "../escape", "a..b", "dir/file", "dir\\file", "bad\0id"] {
+            let err = evaluate_scene_layout_diagnostics(
+                &sample_scene(
+                    1080,
+                    1080,
+                    vec![EvaluatedLayer::Text(sample_text(bad_id, "Hi", 540.0, 540.0, None))],
+                ),
+                &config,
+                |_, _, _| Ok([80.0, 24.0]),
+            )
+            .expect_err("invalid or traversal layer_id must error");
+            assert!(matches!(err, ProtoError::InvalidField { .. }));
+        }
+    }
+
+    #[test]
+    fn filtered_and_transition_layers_emit_diagnostics_without_same_transition_false_collision() {
+        let config = LayoutDiagnosticsConfig {
+            safe_zones: Some(SafeZoneBounds::standard_90_80()),
+            ..LayoutDiagnosticsConfig::default()
+        };
+
+        let filtered_img = EvaluatedLayer::Filtered(Box::new(EvaluatedFilteredLayer {
+            source: EvaluatedVisualSource::Image(EvaluatedImageLayer {
+                layer_id: "filtered-badge".to_string(),
+                media_id: "media-1".to_string(),
+                asset_path: "assets/badge.png".to_string(),
+                source_width: 120,
+                source_height: 120,
+                transform: Transform2D {
+                    x: 10.0,
+                    y: 540.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            }),
+            filters: vec![dummy_shader("glow", ShaderKind::Filter)],
+        }));
+        let filtered_txt = EvaluatedLayer::Filtered(Box::new(EvaluatedFilteredLayer {
+            source: EvaluatedVisualSource::Text(sample_text(
+                "filtered-title",
+                "Overflowing filtered title",
+                540.0,
+                300.0,
+                Some(120.0),
+            )),
+            filters: vec![dummy_shader("blur", ShaderKind::Filter)],
+        }));
+
+        let tr_layer = EvaluatedLayer::Transition(Box::new(EvaluatedTransitionLayer {
+            transition_id: "tr-1".to_string(),
+            from: EvaluatedTransitionInput {
+                source: EvaluatedVisualSource::Text(sample_text(
+                    "tr-from",
+                    "From Title",
+                    540.0,
+                    700.0,
+                    Some(240.0),
+                )),
+                filters: Vec::new(),
+            },
+            to: EvaluatedTransitionInput {
+                source: EvaluatedVisualSource::Text(sample_text(
+                    "tr-to",
+                    "To Title",
+                    540.0,
+                    700.0,
+                    Some(240.0),
+                )),
+                filters: Vec::new(),
+            },
+            shader: dummy_shader("crossfade", ShaderKind::Transition),
+            overlap_start: Ticks::ZERO,
+            overlap_duration: Ticks::new(100),
+            elapsed_ticks: Ticks::new(50),
+            progress_bps: 5_000,
+            progress: 0.5,
+        }));
+
+        let unrelated_collider = EvaluatedLayer::Text(sample_text(
+            "unrelated-overlay",
+            "Overlapping Third Text",
+            540.0,
+            700.0,
+            Some(240.0),
+        ));
+
+        let report = evaluate_scene_layout_diagnostics(
+            &sample_scene(
+                1080,
+                1080,
+                vec![filtered_img, filtered_txt, tr_layer, unrelated_collider],
+            ),
+            &config,
+            |_, _, _| Ok([220.0, 50.0]),
+        )
+        .expect("filtered and transition evaluation succeeds");
+        report.validate().expect("report valid");
+
+        // Filtered image OOB + Filtered text overflow detected.
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            LayoutDiagnostic::OutOfBounds {
+                layer_id,
+                edge: CanvasEdge::Left,
+                ..
+            } if layer_id == "filtered-badge"
+        )));
+        assert!(report.diagnostics.iter().any(|d| matches!(
+            d,
+            LayoutDiagnostic::TextOverflow { layer_id, .. } if layer_id == "filtered-title"
+        )));
+
+        // Transition inputs must NOT false-positive collide with each other...
+        assert!(
+            !report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::TextShapeCollision {
+                    layer_id,
+                    other_layer_id,
+                    ..
+                } if (layer_id == "tr-from" && other_layer_id == "tr-to")
+                    || (layer_id == "tr-to" && other_layer_id == "tr-from")
+            )),
+            "same-transition clips must not trigger false TextShapeCollision: {:?}",
+            report.diagnostics
+        );
+        // ...but MUST still collide with an unrelated overlapping text layer.
+        assert!(
+            report.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::TextShapeCollision {
+                    layer_id,
+                    other_layer_id,
+                    ..
+                } if (layer_id == "tr-from" || layer_id == "tr-to")
+                    && other_layer_id == "unrelated-overlay"
+            )),
+            "transitioning clip must still collide with unrelated overlapping layer: {:?}",
+            report.diagnostics
+        );
+    }
+
+    #[test]
+    fn animated_caption_per_word_scale_and_weight_affect_overflow_diagnostics() {
+        let make_word = |idx: usize, text: &str, start: usize, end: usize, scale: f32, weight: u16| {
+            EvaluatedCaptionWord {
+                clip_id: format!("w-{idx}"),
+                word_index: idx,
+                text: text.to_string(),
+                byte_start: start,
+                byte_end: end,
+                state: if scale > 1.0 {
+                    CaptionWordState::Active
+                } else {
+                    CaptionWordState::Upcoming
+                },
+                timeline_in: Ticks::ZERO,
+                duration: Ticks::new(100),
+                elapsed_ticks: Ticks::new(50),
+                progress_bps: 5_000,
+                progress: 0.5,
+                scale,
+                color: ColorRgba::from_u8(255, 255, 255, 255),
+                font_weight: weight,
+            }
+        };
+
+        let make_caption_frame = |active_scale: f32, active_weight: u16| EvaluatedFrame {
+            time: Ticks::new(50),
+            composition_id: "comp-cap".to_string(),
+            page_id: None,
+            canvas_width: 1080,
+            canvas_height: 1920,
+            output_width: 1080,
+            output_height: 1920,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+                track_id: "track-cap".to_string(),
+                active_clip_id: Some("clip-cap".to_string()),
+                active_word_index: Some(1),
+                full_text: "Go BIG".to_string(),
+                language: "en".to_string(),
+                mode: CaptionAnimationMode::Pop,
+                font_family: "Liberation Sans".to_string(),
+                font_size: 40.0,
+                alignment: TextAlignment::Center,
+                max_width: Some(165.0),
+                base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                active_color: ColorRgba::from_u8(255, 220, 0, 255),
+                spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+                background_pill: None,
+                outline: None,
+                shadow: None,
+                words: vec![
+                    make_word(0, "Go", 0, 2, 1.0, 400),
+                    make_word(1, "BIG", 3, 6, active_scale, active_weight),
+                ],
+                transform: Transform2D {
+                    x: 540.0,
+                    y: 960.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            })],
+        };
+
+        let config = LayoutDiagnosticsConfig::default();
+        // Width scales with font_size and weight so uniform 40pt fits inside max_width=180,
+        // while active word scaled 2.0x (80pt, 900 weight) overflows 180px!
+        let proportional_measure = |text: &str, _lang: &str, style: &TextStyle| {
+            let weight_factor = if style.font_weight >= 700 { 1.15 } else { 1.0 };
+            let w = (text.chars().count().max(1) as f32) * style.font_size * 0.65 * weight_factor;
+            Ok([w, style.font_size * 1.2])
+        };
+
+        let unscaled = evaluate_frame_layout_diagnostics(
+            &make_caption_frame(1.0, 400),
+            &config,
+            proportional_measure,
+        )
+        .expect("unscaled caption eval");
+        assert!(
+            !unscaled
+                .diagnostics
+                .iter()
+                .any(|d| matches!(d, LayoutDiagnostic::TextOverflow { .. })),
+            "unscaled caption should fit inside max_width=180: {:?}",
+            unscaled.diagnostics
+        );
+
+        let scaled = evaluate_frame_layout_diagnostics(
+            &make_caption_frame(2.0, 900),
+            &config,
+            proportional_measure,
+        )
+        .expect("scaled caption eval");
+        assert!(
+            scaled.diagnostics.iter().any(|d| matches!(
+                d,
+                LayoutDiagnostic::TextOverflow {
+                    layer_id,
+                    overflow_x_px,
+                    ..
+                } if layer_id == "clip-cap" && *overflow_x_px > 0.0
+            )),
+            "per-word 2x scaled caption must detect TextOverflow: {:?}",
+            scaled.diagnostics
+        );
+
+        // Dedicated caption callback path receives the full EvaluatedCaptionLayer with per-word scales.
+        let mut saw_scaled_word = false;
+        let with_cb = evaluate_frame_layout_diagnostics_with_captions(
+            &make_caption_frame(2.0, 900),
+            &config,
+            proportional_measure,
+            |cap| {
+                saw_scaled_word = cap
+                    .words
+                    .iter()
+                    .any(|w| (w.scale - 2.0).abs() < 1e-6 && w.font_weight == 900);
+                Ok([240.0, 96.0])
+            },
+        )
+        .expect("dedicated caption callback eval");
+        assert!(saw_scaled_word);
+        assert!(with_cb.diagnostics.iter().any(|d| matches!(
+            d,
+            LayoutDiagnostic::TextOverflow {
+                layer_id,
+                overflow_x_px,
+                ..
+            } if layer_id == "clip-cap" && (*overflow_x_px - 75.0).abs() <= 0.1
+        )));
     }
 }

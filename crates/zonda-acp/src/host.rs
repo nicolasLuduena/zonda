@@ -859,60 +859,11 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RENDER_FRAME.to_string(),
-            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_dir": {
-                        "type": "string",
-                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
-                    },
-                    "deliverable_id": {
-                        "type": "string",
-                        "description": "Deliverable identifier to render."
-                    },
-                    "target": {
-                        "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": { "type": "string", "const": "page" },
-                                    "page_index": { "type": "integer", "minimum": 0 }
-                                },
-                                "required": ["page_index"],
-                                "additionalProperties": false
-                            },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": { "type": "string", "const": "tick" },
-                                    "ticks": { "type": "integer", "minimum": 0 }
-                                },
-                                "required": ["ticks"],
-                                "additionalProperties": false
-                            }
-                        ]
-                    },
-                    "page_index": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
-                    },
-                    "ticks": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
-                    },
-                    "show_safe_zones": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
-                    }
-                },
-                "required": ["deliverable_id"],
-                "additionalProperties": false
-            }),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`) alongside the rendered image.".to_string(),
+            input_schema: render_frame_target_input_schema(
+                "Deliverable identifier to render.",
+                true,
+            ),
         },
         McpToolDescriptor {
             name: MCP_TOOL_DESCRIBE_COMMANDS.to_string(),
@@ -1421,56 +1372,94 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         McpToolDescriptor {
             name: MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS.to_string(),
             description: "Fast, render-free layout and text-overflow diagnostics check for a static Deliverable Page (`page_index`) or timed Deliverable frame (`ticks`). Returns deterministic `text_overflow`, `out_of_bounds`, `safe_zone_violation`, and `text_shape_collision` findings identical to `render_frame` without invoking GPU rendering.".to_string(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_dir": {
-                        "type": "string",
-                        "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
-                    },
-                    "deliverable_id": {
-                        "type": "string",
-                        "description": "Deliverable identifier to inspect."
-                    },
-                    "target": {
-                        "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
-                        "oneOf": [
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": { "type": "string", "const": "page" },
-                                    "page_index": { "type": "integer", "minimum": 0 }
-                                },
-                                "required": ["page_index"],
-                                "additionalProperties": false
-                            },
-                            {
-                                "type": "object",
-                                "properties": {
-                                    "kind": { "type": "string", "const": "tick" },
-                                    "ticks": { "type": "integer", "minimum": 0 }
-                                },
-                                "required": ["ticks"],
-                                "additionalProperties": false
-                            }
-                        ]
-                    },
-                    "page_index": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
-                    },
-                    "ticks": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
-                    }
-                },
-                "required": ["deliverable_id"],
-                "additionalProperties": false
-            }),
+            input_schema: render_frame_target_input_schema(
+                "Deliverable identifier to inspect.",
+                false,
+            ),
         },
     ]
+}
+
+fn render_frame_target_schema_props() -> serde_json::Map<String, Value> {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "target".to_string(),
+        json!({
+            "description": "Explicit frame target: either `{ \"kind\": \"page\", \"page_index\": <u64> }` for static Compositions or `{ \"kind\": \"tick\", \"ticks\": <i64> }` for timed Compositions.",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "const": "page" },
+                        "page_index": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["page_index"],
+                    "additionalProperties": false
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "kind": { "type": "string", "const": "tick" },
+                        "ticks": { "type": "integer", "minimum": 0 }
+                    },
+                    "required": ["ticks"],
+                    "additionalProperties": false
+                }
+            ]
+        }),
+    );
+    props.insert(
+        "page_index".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shorthand 0-based static Page index (mutually exclusive with `target` and `ticks`)."
+        }),
+    );
+    props.insert(
+        "ticks".to_string(),
+        json!({
+            "type": "integer",
+            "minimum": 0,
+            "description": "Shorthand exact `zonda-time` integer tick (705_600_000 ticks/sec; mutually exclusive with `target` and `page_index`)."
+        }),
+    );
+    props
+}
+
+fn render_frame_target_input_schema(deliverable_description: &str, include_safe_zones: bool) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "project_dir".to_string(),
+        json!({
+            "type": "string",
+            "description": "Canonical project directory path (optional when using a session-scoped MCP token)."
+        }),
+    );
+    props.insert(
+        "deliverable_id".to_string(),
+        json!({
+            "type": "string",
+            "description": deliverable_description
+        }),
+    );
+    props.extend(render_frame_target_schema_props());
+    if include_safe_zones {
+        props.insert(
+            "show_safe_zones".to_string(),
+            json!({
+                "type": "boolean",
+                "default": false,
+                "description": "When true, draws action-safe and title-safe overlays from the applied Platform Preset (or standard 90%/80% guides)."
+            }),
+        );
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": ["deliverable_id"],
+        "additionalProperties": false
+    })
 }
 
 /// Constructs and validates the standard loopback HTTP [`McpServerConfig`] entry for Zonda's
@@ -1632,4 +1621,37 @@ fn parse_nonzero_port(raw: &str) -> bool {
     !raw.is_empty()
         && raw.bytes().all(|b| b.is_ascii_digit())
         && raw.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_frame_and_inspect_layout_diagnostics_share_target_schema_and_document_diagnostics() {
+        let descriptors = zonda_mcp_tool_descriptors();
+        let render = descriptors
+            .iter()
+            .find(|d| d.name == MCP_TOOL_RENDER_FRAME)
+            .expect("render_frame descriptor");
+        let inspect = descriptors
+            .iter()
+            .find(|d| d.name == MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS)
+            .expect("inspect_layout_diagnostics descriptor");
+
+        assert!(
+            render.description.contains("diagnostics"),
+            "render_frame description must document automatic diagnostics: {}",
+            render.description
+        );
+        for key in ["target", "page_index", "ticks"] {
+            assert_eq!(
+                render.input_schema["properties"][key],
+                inspect.input_schema["properties"][key],
+                "shared target schema property `{key}` must match across render_frame and inspect_layout_diagnostics"
+            );
+        }
+        assert!(render.input_schema["properties"]["show_safe_zones"].is_object());
+        assert!(inspect.input_schema["properties"]["show_safe_zones"].is_null());
+    }
 }

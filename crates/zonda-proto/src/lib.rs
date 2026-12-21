@@ -34,7 +34,8 @@ pub use layout_diagnostics::{
     CanvasEdge, DEFAULT_COLLISION_OVERLAP_RATIO, DEFAULT_TEXT_SAFE_MARGIN_RATIO, LayoutDiagnostic,
     LayoutDiagnosticReport, LayoutDiagnosticsConfig, MAX_LAYOUT_DIAGNOSTICS, NormalizedZoneRect,
     SafeZoneBounds, SafeZoneKind, evaluate_frame_layout_diagnostics,
-    evaluate_scene_layout_diagnostics,
+    evaluate_frame_layout_diagnostics_with_captions, evaluate_scene_layout_diagnostics,
+    evaluate_scene_layout_diagnostics_with_captions,
 };
 pub use schema::command_json_schema;
 pub use transcript_delta::{

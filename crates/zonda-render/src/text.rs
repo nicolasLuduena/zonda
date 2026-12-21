@@ -310,6 +310,20 @@ impl TextEngine {
         Ok([layout_width, layout_height])
     }
 
+    pub(crate) fn measure_caption_layout_bounds(
+        &mut self,
+        layer: &EvaluatedCaptionLayer,
+    ) -> Result<[f32; 2], RenderError> {
+        let (layout, _metrics) = self.shape_caption_layout_inner(layer)?;
+        let [layout_width, layout_height] = compute_text_layout_bounds(&layout, layer.max_width);
+        if !layout_width.is_finite() || !layout_height.is_finite() {
+            return Err(RenderError::InvalidTextLayer {
+                reason: "Parley produced non-finite caption layout dimensions".to_string(),
+            });
+        }
+        Ok([layout_width, layout_height])
+    }
+
     pub(crate) fn shape_caption_layer(
         &mut self,
         layer: &EvaluatedCaptionLayer,
@@ -1235,6 +1249,18 @@ pub fn measure_text_layout_bounds(
     })
 }
 
+/// Measures the exact Parley/HarfRust layout box `[width, height]` in canvas pixels for an
+/// evaluated animated caption layer, preserving per-word `scale` and `font_weight` shaping
+/// to match the quad extents used when rasterizing a caption layer.
+pub fn measure_caption_layout_bounds(
+    layer: &EvaluatedCaptionLayer,
+) -> Result<[f32; 2], RenderError> {
+    TEXT_MEASURE_ENGINE.with(|engine| match engine.try_borrow_mut() {
+        Ok(mut engine) => engine.measure_caption_layout_bounds(layer),
+        Err(_) => TextEngine::new().measure_caption_layout_bounds(layer),
+    })
+}
+
 fn compute_text_layout_bounds(layout: &Layout<[u8; 4]>, max_width: Option<f32>) -> [f32; 2] {
     let layout_width = max_width
         .map_or_else(
@@ -2080,5 +2106,90 @@ mod tests {
                 .expect_err("invalid font_size must error");
             assert!(matches!(err, RenderError::InvalidTextLayer { .. }));
         }
+    }
+
+    #[test]
+    fn measure_caption_layout_bounds_respects_per_word_scale_and_weight_with_raster_parity() {
+        use zonda_doc::{CaptionAnimationMode, CaptionWordState, EvaluatedCaptionWord};
+        use zonda_time::Ticks;
+
+        let make_caption = |active_scale: f32, active_weight: u16| EvaluatedCaptionLayer {
+            track_id: "track-cap".to_string(),
+            active_clip_id: Some("clip-cap".to_string()),
+            active_word_index: Some(1),
+            full_text: "Go BIGWORD".to_string(),
+            language: "en".to_string(),
+            mode: CaptionAnimationMode::Pop,
+            font_family: "Liberation Sans".to_string(),
+            font_size: 32.0,
+            alignment: TextAlignment::Center,
+            max_width: Some(180.0),
+            base_color: ColorRgba::from_u8(255, 255, 255, 255),
+            active_color: ColorRgba::from_u8(255, 220, 0, 255),
+            spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+            background_pill: None,
+            outline: None,
+            shadow: None,
+            words: vec![
+                EvaluatedCaptionWord {
+                    clip_id: "w-0".to_string(),
+                    word_index: 0,
+                    text: "Go".to_string(),
+                    byte_start: 0,
+                    byte_end: 2,
+                    state: CaptionWordState::Spoken,
+                    timeline_in: Ticks::ZERO,
+                    duration: Ticks::new(100),
+                    elapsed_ticks: Ticks::new(100),
+                    progress_bps: 10_000,
+                    progress: 1.0,
+                    scale: 1.0,
+                    color: ColorRgba::from_u8(255, 240, 120, 255),
+                    font_weight: 400,
+                },
+                EvaluatedCaptionWord {
+                    clip_id: "w-1".to_string(),
+                    word_index: 1,
+                    text: "BIGWORD".to_string(),
+                    byte_start: 3,
+                    byte_end: 10,
+                    state: CaptionWordState::Active,
+                    timeline_in: Ticks::new(100),
+                    duration: Ticks::new(100),
+                    elapsed_ticks: Ticks::new(50),
+                    progress_bps: 5_000,
+                    progress: 0.5,
+                    scale: active_scale,
+                    color: ColorRgba::from_u8(255, 220, 0, 255),
+                    font_weight: active_weight,
+                },
+            ],
+            transform: Transform2D {
+                x: 540.0,
+                y: 960.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+        };
+
+        let base = make_caption(1.0, 400);
+        let popped = make_caption(2.0, 900);
+
+        let base_bounds = measure_caption_layout_bounds(&base).expect("measure base caption");
+        let popped_bounds = measure_caption_layout_bounds(&popped).expect("measure popped caption");
+        assert!(
+            popped_bounds[0] > base_bounds[0] && popped_bounds[1] > base_bounds[1],
+            "per-word 2x scaled heavy caption ({popped_bounds:?}) must measure strictly larger than base ({base_bounds:?})"
+        );
+
+        let mut engine = TextEngine::new();
+        let rasterized = engine
+            .rasterize_caption_layer(&popped, 2048)
+            .expect("rasterize popped caption")
+            .expect("non-empty popped caption");
+        assert_eq!(popped_bounds[0], rasterized.layout_width);
+        assert_eq!(popped_bounds[1], rasterized.layout_height);
     }
 }

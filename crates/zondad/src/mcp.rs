@@ -48,12 +48,13 @@ use zonda_plugin::{
 };
 use zonda_proto::{
     DocumentDiff, LayoutDiagnosticReport, LayoutDiagnosticsConfig, NormalizedZoneRect, ProtoError,
-    SafeZoneBounds, Transaction, evaluate_frame_layout_diagnostics,
-    evaluate_scene_layout_diagnostics,
+    SafeZoneBounds, Transaction, evaluate_frame_layout_diagnostics_with_captions,
+    evaluate_scene_layout_diagnostics_with_captions,
 };
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
-    YuvColorSpace, encode_png_bytes, measure_text_layout_bounds, yuv_layer_cache_key,
+    YuvColorSpace, encode_png_bytes, measure_caption_layout_bounds, measure_text_layout_bounds,
+    yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 
@@ -956,14 +957,13 @@ impl AgentHost for DaemonAgentHost {
             tokio::task::spawn_blocking(move || {
                 let report =
                     compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
-                let (width, height) = eval_target.output_dimensions();
                 Ok(InspectLayoutDiagnosticsResult {
                     project_dir: canonical_dir.to_string_lossy().into_owned(),
                     deliverable_id,
                     composition_id,
                     target,
-                    width,
-                    height,
+                    width: report.canvas_width,
+                    height: report.canvas_height,
                     diagnostics: report.diagnostics,
                     truncated: report.truncated,
                     total_count: report.total_count,
@@ -1177,15 +1177,6 @@ enum EvaluatedRenderTarget {
     TimedFrame(EvaluatedFrame),
 }
 
-impl EvaluatedRenderTarget {
-    fn output_dimensions(&self) -> (u32, u32) {
-        match self {
-            Self::StaticScene(scene) => (scene.output_width, scene.output_height),
-            Self::TimedFrame(frame) => (frame.output_width, frame.output_height),
-        }
-    }
-}
-
 fn evaluate_deliverable_render_target(
     project: &zonda_doc::Project,
     deliverable_id: &str,
@@ -1296,19 +1287,35 @@ fn compute_target_layout_diagnostics(
         ..LayoutDiagnosticsConfig::default()
     };
 
-    let measure = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
+    let measure_text = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
         measure_text_layout_bounds(text, language, style).map_err(|_| ProtoError::InvalidField {
             field: "text.measured_size",
             reason: "Parley text layout measurement failed",
         })
     };
+    let measure_caption = |caption: &zonda_doc::EvaluatedCaptionLayer| {
+        measure_caption_layout_bounds(caption).map_err(|_| ProtoError::InvalidField {
+            field: "caption.measured_size",
+            reason: "Parley caption layout measurement failed",
+        })
+    };
 
     match eval_target {
         EvaluatedRenderTarget::StaticScene(scene) => {
-            evaluate_scene_layout_diagnostics(scene, &config, measure)
+            evaluate_scene_layout_diagnostics_with_captions(
+                scene,
+                &config,
+                measure_text,
+                measure_caption,
+            )
         }
         EvaluatedRenderTarget::TimedFrame(frame) => {
-            evaluate_frame_layout_diagnostics(frame, &config, measure)
+            evaluate_frame_layout_diagnostics_with_captions(
+                frame,
+                &config,
+                measure_text,
+                measure_caption,
+            )
         }
     }
     .map_err(|err| AcpError::HostRejected {
@@ -1515,6 +1522,7 @@ fn parse_exact_ticks(val: &Value, field: &str) -> Result<i64, McpCallFailure> {
 }
 
 fn parse_render_frame_target(
+    tool_name: &str,
     args_obj: &serde_json::Map<String, Value>,
 ) -> Result<RenderFrameTarget, McpCallFailure> {
     let target_val = args_obj.get("target").filter(|v| !v.is_null());
@@ -1607,9 +1615,9 @@ fn parse_render_frame_target(
             ticks: parse_exact_ticks(v, "ticks")?,
         })
     } else {
-        Err(McpCallFailure::ToolError(
-            "render_frame requires `target`, `page_index`, or `ticks`".to_string(),
-        ))
+        Err(McpCallFailure::ToolError(format!(
+            "{tool_name} requires `target`, `page_index`, or `ticks`"
+        )))
     }
 }
 
@@ -1997,7 +2005,7 @@ async fn dispatch_mcp_tool_call(
             )?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
-            let target = parse_render_frame_target(&args_obj)?;
+            let target = parse_render_frame_target(MCP_TOOL_RENDER_FRAME, &args_obj)?;
             let show_safe_zones = optional_bool_arg(&args_obj, "show_safe_zones")?.unwrap_or(false);
             let req = RenderFrameRequest {
                 deliverable_id,
@@ -2504,7 +2512,7 @@ async fn dispatch_mcp_tool_call(
             )?;
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let deliverable_id = required_str_arg(&args_obj, "deliverable_id")?.to_string();
-            let target = parse_render_frame_target(&args_obj)?;
+            let target = parse_render_frame_target(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS, &args_obj)?;
             let req = InspectLayoutDiagnosticsRequest {
                 deliverable_id,
                 target,
@@ -3013,39 +3021,57 @@ mod tests {
     fn parse_render_frame_target_validates_strictly() {
         let obj = json!({ "target": { "kind": "page", "page_index": 2 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 2 })
         );
 
         let obj = json!({ "target": { "kind": "tick", "ticks": 352_800_000_i64 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 352_800_000 })
         );
 
         let obj = json!({ "target": { "page_index": 0 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 0 })
         );
 
         let obj = json!({ "target": { "ticks": 0 } });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 0 })
         );
 
         let obj = json!({ "page_index": 1 });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Page { page_index: 1 })
         );
 
         let obj = json!({ "ticks": 705_600_000_i64 });
         assert_eq!(
-            parse_render_frame_target(obj.as_object().expect("obj")).ok(),
+            parse_render_frame_target(MCP_TOOL_RENDER_FRAME, obj.as_object().expect("obj")).ok(),
             Some(RenderFrameTarget::Tick { ticks: 705_600_000 })
         );
+
+        // Missing target must name the specific MCP tool in the error message.
+        let empty = json!({});
+        let err = parse_render_frame_target(
+            MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS,
+            empty.as_object().expect("obj"),
+        )
+        .expect_err("missing target must fail");
+        match err {
+            McpCallFailure::ToolError(msg) => {
+                assert!(
+                    msg.contains(MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS)
+                        && !msg.contains(MCP_TOOL_RENDER_FRAME),
+                    "expected tool-specific error message, got: {msg}"
+                );
+            }
+            _ => panic!("expected ToolError"),
+        }
 
         // Reject floats, negatives, conflicts, unknown keys, missing targets.
         for bad in [
@@ -3060,7 +3086,8 @@ mod tests {
             json!({ "target": "page:0" }),
         ] {
             assert!(
-                parse_render_frame_target(bad.as_object().expect("obj")).is_err(),
+                parse_render_frame_target(MCP_TOOL_RENDER_FRAME, bad.as_object().expect("obj"))
+                    .is_err(),
                 "expected error for `{bad}`"
             );
         }
