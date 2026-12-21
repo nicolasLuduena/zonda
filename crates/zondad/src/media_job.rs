@@ -27,8 +27,9 @@ use tokio::process::Command;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, SmartMedia,
-    resolve_smart_media_path, validate_identifier, validate_json_depth, validate_no_traversal,
+    CompositionKind, DocError, INTERNALS_DIR_NAME, Layer, LayerKind, MediaStorage,
+    PROJECT_FILE_NAME, SmartMedia, resolve_smart_media_path, validate_identifier,
+    validate_json_depth, validate_no_traversal,
 };
 use zonda_media::{ImportOptions, smart_media_import};
 use zonda_plugin::{
@@ -39,9 +40,10 @@ use zonda_plugin::{
     parse_validated_download_url, parse_validated_http_endpoint_url, read_media_provenance_ext,
     validate_http_download_url, validate_http_endpoint_url,
 };
-use zonda_proto::{Command as ProtoCommand, Transaction};
+use zonda_proto::{Command as ProtoCommand, InpaintApplyMode, Transaction};
 
 use crate::error::DaemonError;
+use crate::inpaint::{InpaintJobContext, validate_inpaint_output_image};
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
     MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse, MediaJobStartRequest,
@@ -239,6 +241,28 @@ impl MediaJobManager {
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
+        self.start_job_with_inpaint(
+            state,
+            canonical_dir,
+            cfg_dir,
+            tool,
+            req.params.clone(),
+            input_media_path,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_job_with_inpaint(
+        &self,
+        state: AppState,
+        canonical_dir: PathBuf,
+        cfg_dir: PathBuf,
+        tool: MediaToolManifest,
+        params: BTreeMap<String, Value>,
+        input_media_path: Option<PathBuf>,
+        inpaint_ctx: Option<InpaintJobContext>,
+    ) -> Result<MediaJobResponse, DaemonError> {
         let http_policy = state.http_policy;
         tool.validate_with_policy(http_policy)?;
 
@@ -264,7 +288,6 @@ impl MediaJobManager {
         };
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        let params = req.params.clone();
 
         let store_bg = Arc::clone(&self.store);
         let ws_seq_bg = Arc::clone(&self.ws_sequence);
@@ -293,7 +316,7 @@ impl MediaJobManager {
                     job_id: job_id_bg,
                     cancel_rx,
                 };
-                run_media_job_worker(ctx, tool, params, input_media_path).await;
+                run_media_job_worker(ctx, tool, params, input_media_path, inpaint_ctx).await;
             });
 
             store.insert_job(
@@ -538,8 +561,10 @@ async fn run_media_job_worker(
     tool: MediaToolManifest,
     params: BTreeMap<String, Value>,
     input_media_path: Option<PathBuf>,
+    inpaint_ctx: Option<InpaintJobContext>,
 ) {
     if ctx.is_cancelled() {
+        drop(inpaint_ctx);
         ctx.finish_terminal(MediaJobState::Cancelled);
         return;
     }
@@ -547,6 +572,7 @@ async fn run_media_job_worker(
     let secret_store = match UserSecretStore::load_from_config_dir(&ctx.cfg_dir) {
         Ok(store) => store,
         Err(err) => {
+            drop(inpaint_ctx);
             ctx.finish_terminal(MediaJobState::Failed {
                 reason: err.to_string(),
             });
@@ -556,6 +582,7 @@ async fn run_media_job_worker(
     let mut redactions = secret_store.all_secret_values_for_redaction();
 
     if !ctx.set_running(0.0) {
+        drop(inpaint_ctx);
         ctx.finish_terminal(MediaJobState::Cancelled);
         return;
     }
@@ -583,10 +610,12 @@ async fn run_media_job_worker(
     let artifact_guard = match exec_result {
         Ok(ExecutionOutcome::Artifact(guard)) => guard,
         Ok(ExecutionOutcome::Cancelled) => {
+            drop(inpaint_ctx);
             ctx.finish_terminal(MediaJobState::Cancelled);
             return;
         }
         Err(err) => {
+            drop(inpaint_ctx);
             if ctx.is_cancelled() {
                 ctx.finish_terminal(MediaJobState::Cancelled);
             } else {
@@ -599,8 +628,27 @@ async fn run_media_job_worker(
 
     if ctx.is_cancelled() {
         drop(artifact_guard);
+        drop(inpaint_ctx);
         ctx.finish_terminal(MediaJobState::Cancelled);
         return;
+    }
+
+    if inpaint_ctx.is_some() {
+        let out_path = artifact_guard.path().to_path_buf();
+        let validation_res =
+            tokio::task::spawn_blocking(move || validate_inpaint_output_image(&out_path))
+                .await
+                .map_err(|err| DaemonError::Transport {
+                    reason: format!("inpaint output validation task failed: {err}"),
+                })
+                .and_then(|inner| inner);
+        if let Err(err) = validation_res {
+            drop(artifact_guard);
+            drop(inpaint_ctx);
+            let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
+            ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
+            return;
+        }
     }
 
     match import_and_commit_generated_artifact(
@@ -610,11 +658,13 @@ async fn run_media_job_worker(
         &params,
         &redactions,
         artifact_guard.path(),
+        inpaint_ctx.as_ref(),
     )
     .await
     {
         Ok((asset_id, relative_path)) => {
             drop(artifact_guard);
+            drop(inpaint_ctx);
             ctx.finish_terminal(MediaJobState::Succeeded {
                 asset_id,
                 relative_path,
@@ -622,6 +672,7 @@ async fn run_media_job_worker(
         }
         Err(err) => {
             drop(artifact_guard);
+            drop(inpaint_ctx);
             let sanitized = redact_secrets_in_text(&err.to_string(), &redactions);
             ctx.finish_terminal(MediaJobState::Failed { reason: sanitized });
         }
@@ -1099,6 +1150,7 @@ async fn import_and_commit_generated_artifact(
     params: &BTreeMap<String, Value>,
     redactions: &[String],
     temp_artifact_path: &Path,
+    inpaint_ctx: Option<&InpaintJobContext>,
 ) -> Result<(String, String), DaemonError> {
     let raw_dir = ctx.canonical_dir.to_string_lossy();
     let (canonical_dir, session_lock) = ctx.state.get_or_open_session(&raw_dir).await?;
@@ -1156,7 +1208,31 @@ async fn import_and_commit_generated_artifact(
                 entries: BTreeMap::new(),
             });
 
-        let sanitized_params = sanitize_provenance_params(params, redactions);
+        let sanitized_params = if let Some(inp) = inpaint_ctx {
+            let mut map = BTreeMap::new();
+            map.insert("mode".to_string(), Value::String(inp.mode.as_str().to_string()));
+            map.insert(
+                "source_asset_id".to_string(),
+                Value::String(inp.source_asset_id.clone()),
+            );
+            map.insert(
+                "apply_mode".to_string(),
+                Value::String(inp.apply_mode.as_str().to_string()),
+            );
+            map.insert("mask_kind".to_string(), Value::String(inp.mask_kind.to_string()));
+            let prompt_val = match inp.sanitized_prompt.as_deref() {
+                Some(p) => sanitize_json_value(&Value::String(p.to_string()), redactions, 0),
+                None => Value::String(String::new()),
+            };
+            map.insert("prompt".to_string(), prompt_val);
+            if let Some(seed) = inp.seed {
+                map.insert("seed".to_string(), Value::Number(seed.into()));
+            }
+            map
+        } else {
+            sanitize_provenance_params(params, redactions)
+        };
+
         let entry = MediaProvenanceEntry {
             asset_id: imported.id.clone(),
             relative_path: imported.asset_path.clone(),
@@ -1173,19 +1249,106 @@ async fn import_and_commit_generated_artifact(
         let prov_value = serde_json::to_value(&provenance)
             .map_err(|source| DaemonError::MalformedJson { source })?;
 
-        Transaction::new(
-            format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id),
-            vec![
-                ProtoCommand::AddSmartMedia {
-                    media: imported.clone(),
-                },
-                ProtoCommand::SetProjectExt {
-                    namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
-                    value: Some(prov_value),
-                },
-            ],
-        )
-        .map_err(DaemonError::Proto)
+        let mut commands = vec![
+            ProtoCommand::AddSmartMedia {
+                media: imported.clone(),
+            },
+            ProtoCommand::SetProjectExt {
+                namespace: MEDIA_PROVENANCE_EXT_NAMESPACE.to_string(),
+                value: Some(prov_value),
+            },
+        ];
+
+        if let Some(inp) = inpaint_ctx {
+            match inp.apply_mode {
+                InpaintApplyMode::ImportOnly => {}
+                InpaintApplyMode::ReplaceLayerAsset => {
+                    let target = inp.layer_target.as_ref().ok_or(
+                        DaemonError::InvalidMediaToolRequest {
+                            reason: "replace_layer_asset requires a resolved target Image Layer",
+                        },
+                    )?;
+                    let layer = find_static_layer(
+                        session.engine.project(),
+                        &target.composition_id,
+                        &target.page_id,
+                        &target.layer_id,
+                    )
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "target Image Layer no longer exists in Project",
+                    })?;
+                    if layer.locked {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "cannot replace_layer_asset on a locked Image Layer",
+                        });
+                    }
+                    if !matches!(layer.content, LayerKind::Image { .. }) {
+                        return Err(DaemonError::InvalidMediaToolRequest {
+                            reason: "target layer is no longer an Image Layer",
+                        });
+                    }
+                    commands.push(ProtoCommand::UpdateLayer {
+                        composition_id: target.composition_id.clone(),
+                        page_id: target.page_id.clone(),
+                        layer_id: target.layer_id.clone(),
+                        name: None,
+                        opacity: None,
+                        transform: None,
+                        content: Some(LayerKind::Image {
+                            media_id: imported.id.clone(),
+                        }),
+                    });
+                }
+                InpaintApplyMode::AddLayerAbove => {
+                    let target = inp.layer_target.as_ref().ok_or(
+                        DaemonError::InvalidMediaToolRequest {
+                            reason: "add_layer_above requires a resolved target Image Layer",
+                        },
+                    )?;
+                    let (target_idx, existing_layers, target_layer) = find_static_layer_with_index(
+                        session.engine.project(),
+                        &target.composition_id,
+                        &target.page_id,
+                        &target.layer_id,
+                    )
+                    .ok_or(DaemonError::InvalidMediaToolRequest {
+                        reason: "target Image Layer no longer exists in Project",
+                    })?;
+                    let new_layer_id =
+                        allocate_unique_inpaint_layer_id(&target.layer_id, existing_layers);
+                    let new_layer = Layer {
+                        id: new_layer_id,
+                        name: format!("{} ({})", target_layer.name, inp.mode.as_str()),
+                        visible: true,
+                        locked: false,
+                        opacity: target_layer.opacity,
+                        transform: target_layer.transform,
+                        content: LayerKind::Image {
+                            media_id: imported.id.clone(),
+                        },
+                    };
+                    commands.push(ProtoCommand::AddLayer {
+                        composition_id: target.composition_id.clone(),
+                        page_id: target.page_id.clone(),
+                        layer: new_layer,
+                        index: Some(target_idx.saturating_add(1)),
+                    });
+                }
+            }
+        }
+
+        let label = if let Some(inp) = inpaint_ctx {
+            format!(
+                "Inpaint ({}) Smart Media `{}` via `{}`",
+                inp.mode.as_str(),
+                imported.id,
+                tool.id
+            )
+        } else {
+            format!("Generate Smart Media `{}` via `{}`", imported.id, tool.id)
+        };
+
+        Transaction::new(label, commands).map_err(DaemonError::Proto)
     };
 
     let tx = match build_tx() {
@@ -1198,8 +1361,9 @@ async fn import_and_commit_generated_artifact(
         }
     };
 
+    let turn_context = inpaint_ctx.and_then(|inp| inp.turn_context.as_ref());
     if let Err(err) =
-        commit_with_turn_context(&ctx.state, &canonical_dir, &mut session, tx, None).await
+        commit_with_turn_context(&ctx.state, &canonical_dir, &mut session, tx, turn_context).await
     {
         if let Some(created) = newly_created_asset.as_deref() {
             rollback_imported_asset_file(&canonical_dir, created);
@@ -1208,6 +1372,55 @@ async fn import_and_commit_generated_artifact(
     }
 
     Ok((imported.id, imported.asset_path))
+}
+
+fn find_static_layer<'a>(
+    project: &'a zonda_doc::Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+) -> Option<&'a Layer> {
+    let comp = project.compositions.get(composition_id)?;
+    let CompositionKind::Static { pages } = &comp.body else {
+        return None;
+    };
+    let page = pages.iter().find(|p| p.id == page_id)?;
+    page.layers.iter().find(|l| l.id == layer_id)
+}
+
+fn find_static_layer_with_index<'a>(
+    project: &'a zonda_doc::Project,
+    composition_id: &str,
+    page_id: &str,
+    layer_id: &str,
+) -> Option<(usize, &'a [Layer], &'a Layer)> {
+    let comp = project.compositions.get(composition_id)?;
+    let CompositionKind::Static { pages } = &comp.body else {
+        return None;
+    };
+    let page = pages.iter().find(|p| p.id == page_id)?;
+    let (idx, layer) = page
+        .layers
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.id == layer_id)?;
+    Some((idx, page.layers.as_slice(), layer))
+}
+
+fn allocate_unique_inpaint_layer_id(base_layer_id: &str, existing: &[Layer]) -> String {
+    for attempt in 1u64..=10_000 {
+        let mut nonce = [0u8; 4];
+        let _ = getrandom::fill(&mut nonce);
+        let hex = u32::from_le_bytes(nonce);
+        let candidate = format!("{base_layer_id}-inpaint-{attempt}-{hex:08x}");
+        if !existing.iter().any(|l| l.id == candidate) {
+            return candidate;
+        }
+    }
+    format!(
+        "{base_layer_id}-inpaint-{}",
+        TEMP_ARTIFACT_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 fn allocate_unique_generated_asset_id(
@@ -1458,7 +1671,7 @@ fn render_general_subprocess_argv(
             rendered.push(arg);
             continue;
         }
-        if entry == "{input_path}" || entry == "{media_path}" {
+        if entry == "{input_path}" || entry == "{media_path}" || entry == "{input_image_path}" {
             let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
                 reason: "tool args_template requires {input_path} but no media_id was provided",
             })?;
@@ -1510,7 +1723,7 @@ fn render_general_subprocess_argv(
                     &mut arg_budget,
                     &mut total_budget,
                 )?,
-                "input_path" | "media_path" => {
+                "input_path" | "media_path" | "input_image_path" => {
                     let inp = input_media_path.ok_or(DaemonError::InvalidMediaToolRequest {
                         reason: "tool args_template requires {input_path} but no media_id was provided",
                     })?;

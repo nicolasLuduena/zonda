@@ -58,6 +58,9 @@ use crate::export::{
     view_export_drawer_with_overlays, view_export_trigger_button,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::inpaint_mask::{
+    InpaintMaskOverlayError, InpaintMaskOverlayState, append_inpaint_mask_overlay_children,
+};
 use crate::inspector_view::{
     build_inspector_clip_opacity_tx, build_inspector_layer_opacity_tx,
     build_inspector_text_font_size_tx, build_inspector_transform_tx, view_inspector_pane,
@@ -394,6 +397,8 @@ pub(crate) struct ShellState {
     pub(crate) providers_key_edit: TextEdit,
     pub(crate) providers_value_edit: TextEdit,
     pub(crate) media_jobs: MediaJobsState,
+    pub(crate) inpaint_mask: InpaintMaskOverlayState,
+    pub(crate) inpaint_prompt_edit: TextEdit,
     next_untitled_index: u32,
     error_banner: Option<String>,
     pub(crate) headless: bool,
@@ -646,6 +651,8 @@ impl ShellState {
             providers_key_edit: TextEdit::default(),
             providers_value_edit: TextEdit::default().secure(),
             media_jobs: MediaJobsState::new(),
+            inpaint_mask: InpaintMaskOverlayState::new(),
+            inpaint_prompt_edit: TextEdit::default(),
             next_untitled_index: 1,
             error_banner: None,
             headless,
@@ -930,6 +937,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.cancel_inpaint_mask_overlay();
                     self.chat.reset_for_project();
                     self.chat_composer_ui = ChatComposerUiState::default();
                     if prev_dir.is_some() {
@@ -1051,6 +1059,7 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
+                    self.cancel_inpaint_mask_overlay();
                     if self.providers_drawer.is_open()
                         && self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
@@ -2981,6 +2990,10 @@ impl ShellState {
             let [sx, sy, _, _] = self.static_viewport_rect.unwrap_or([0.0, 0.0, d.w, d.h]);
             self.static_viewport_rect = Some([sx, sy, d.w, d.h]);
         }
+        if self.inpaint_mask.is_active() {
+            self.handle_inpaint_mask_drag(d);
+            return;
+        }
         match d.phase {
             Phase::Down => {
                 if self.pending_layer_preview.is_some() {
@@ -3041,6 +3054,107 @@ impl ShellState {
             }
             Phase::Up => {
                 self.finish_canvas_drag([d.dx, d.dy], d.cancelled());
+            }
+        }
+    }
+
+    pub(crate) fn enter_inpaint_mask_overlay(&mut self) {
+        let Some(sel_id) = self.selected_static_layer_id().map(str::to_string) else {
+            self.error_banner = Some(
+                self.catalog
+                    .lookup(InpaintMaskOverlayError::NoSelectedLayer.message_key()),
+            );
+            return;
+        };
+        let Some((proj, active, page)) = resolve_active_static_page(
+            self.active_mirror.as_ref(),
+            self.active_static_canvas.as_ref(),
+            self.layout.selection().selected_deliverable_id.as_deref(),
+        ) else {
+            self.error_banner = Some(
+                self.catalog
+                    .lookup(InpaintMaskOverlayError::NoSelectedLayer.message_key()),
+            );
+            return;
+        };
+        let comp_id = active.composition_id.clone();
+        let page_id = page.id.clone();
+        match self
+            .inpaint_mask
+            .enter_for_selected_layer(proj, &comp_id, &page_id, &sel_id)
+        {
+            Ok(()) => {
+                self.inpaint_prompt_edit.clear();
+                self.error_banner = None;
+                let _ = self.canvas_manipulation.cancel_drag();
+            }
+            Err(err) => {
+                self.error_banner = Some(self.catalog.lookup(err.message_key()));
+            }
+        }
+    }
+
+    pub(crate) fn cancel_inpaint_mask_overlay(&mut self) {
+        self.inpaint_mask.cancel();
+        self.inpaint_prompt_edit.clear();
+    }
+
+    pub(crate) fn submit_inpaint_mask_edit(&mut self, use_prompt: bool) {
+        self.inpaint_mask
+            .set_prompt(self.inpaint_prompt_edit.text.clone());
+        let built = if use_prompt {
+            self.inpaint_mask.build_fill_request(None)
+        } else {
+            self.inpaint_mask.build_erase_request(None)
+        };
+        match built {
+            Ok(request) => {
+                self.bridge
+                    .send_async(BridgeCommand::StartInpaintEdit { request });
+                self.cancel_inpaint_mask_overlay();
+                self.error_banner = None;
+            }
+            Err(err) => {
+                self.error_banner = Some(self.catalog.lookup(err.message_key()));
+            }
+        }
+    }
+
+    fn handle_inpaint_mask_drag(&mut self, d: &Drag) {
+        let Some(vp) = self.static_viewport_transform() else {
+            return;
+        };
+        let local_pt = match d.phase {
+            Phase::Down => [d.start_x, d.start_y],
+            Phase::Move | Phase::Up => [d.start_x + d.dx, d.start_y + d.dy],
+        };
+        let Some(canvas_pt) = vp.slot_local_to_canvas(local_pt) else {
+            return;
+        };
+        let uv = {
+            let Some((proj, active, page)) = resolve_active_static_page(
+                self.active_mirror.as_ref(),
+                self.active_static_canvas.as_ref(),
+                self.layout.selection().selected_deliverable_id.as_deref(),
+            ) else {
+                return;
+            };
+            self.inpaint_mask
+                .canvas_point_to_layer_uv(proj, &active.composition_id, &page.id, canvas_pt)
+        };
+        let Some(uv) = uv else {
+            return;
+        };
+        match d.phase {
+            Phase::Down => self.inpaint_mask.begin_drag(uv),
+            Phase::Move => self.inpaint_mask.update_drag(uv),
+            Phase::Up => {
+                if d.cancelled() {
+                    self.inpaint_mask.set_tool(self.inpaint_mask.tool());
+                } else {
+                    self.inpaint_mask.update_drag(uv);
+                    self.inpaint_mask.end_drag();
+                }
             }
         }
     }
@@ -4323,6 +4437,9 @@ impl ShellState {
             PaletteAction::OpenProviders => {
                 self.open_providers_drawer();
             }
+            PaletteAction::EnterInpaintMaskOverlay => {
+                self.enter_inpaint_mask_overlay();
+            }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();
                 args.set("id", id);
@@ -4446,6 +4563,15 @@ fn is_providers_shortcut(ev: &KeyEvent) -> bool {
             && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("k")))
 }
 
+fn is_inpaint_mask_overlay_shortcut(ev: &KeyEvent) -> bool {
+    if ev.mods.alt || !ev.mods.shift {
+        return false;
+    }
+    ev.is_command('m')
+        || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("m")))
+}
+
 fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if handle_palette_key(s, ev, tx) {
         return true;
@@ -4492,6 +4618,20 @@ fn on_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.palette.is_open() && is_providers_shortcut(ev) {
         tx.instant();
         s.toggle_providers_drawer();
+        return true;
+    }
+    if s.inpaint_mask.is_active() && matches!(&ev.key, Key::Escape) {
+        tx.instant();
+        s.cancel_inpaint_mask_overlay();
+        return true;
+    }
+    if !s.palette.is_open() && is_inpaint_mask_overlay_shortcut(ev) {
+        tx.instant();
+        if s.inpaint_mask.is_active() {
+            s.cancel_inpaint_mask_overlay();
+        } else {
+            s.enter_inpaint_mask_overlay();
+        }
         return true;
     }
     if s.export_drawer.is_open() && matches!(&ev.key, Key::Escape) {
@@ -6639,7 +6779,19 @@ fn view_static_gpu_viewport(
             }),
     );
 
-    if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
+    if s.inpaint_mask.is_active()
+        && let Some((proj, active_canvas, page)) = s.active_static_page()
+        && let Some(vp) = s.static_viewport_transform()
+    {
+        viewport_layer = append_inpaint_mask_overlay_children(
+            viewport_layer,
+            s,
+            proj,
+            &active_canvas.composition_id,
+            &page.id,
+            &vp,
+        );
+    } else if let Some(sel_id) = s.canvas_manipulation.selected_layer_id()
         && let Some((proj, _, page)) = s.active_static_page()
         && let Some(vp) = s.static_viewport_transform()
         && let Some(overlay) = compute_selected_layer_overlay(

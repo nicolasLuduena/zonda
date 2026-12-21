@@ -21,6 +21,11 @@ pub mod protocol;
 pub mod session_config;
 pub mod store;
 
+pub use zonda_proto::{
+    InpaintApplyMode, InpaintBrushStroke, InpaintEditRequest, InpaintEditResult, InpaintMask,
+    InpaintMode, NormalizedMaskPoint, NormalizedMaskRect,
+};
+
 pub use attachment::{
     AttachmentBlockKind, AttachmentSourceKind, ChatAttachmentRecord, PromptContentBlock,
     detect_mime_type, encode_attachment_from_path, encode_text_attachment,
@@ -57,7 +62,8 @@ pub use host::{
     MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
     MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE,
+    MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
     MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,

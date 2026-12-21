@@ -1157,6 +1157,22 @@ struct MediaJobRefBody {
     job_id: String,
 }
 
+#[derive(Debug, Serialize)]
+struct InpaintMediaJobBody<'a> {
+    project_dir: String,
+    request: &'a zonda_proto::InpaintEditRequest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaJobEnvelope {
+    #[allow(dead_code)]
+    project_dir: String,
+    job: MediaJobRecord,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MediaJobListEnvelope {
@@ -2142,6 +2158,28 @@ impl DaemonConnection {
             .request_json(Method::POST, "/v1/media-jobs/list", &body)
             .await?;
         Ok(env.jobs)
+    }
+
+    /// Starts a tracked asynchronous `inpaint_edit` Media Job (`POST /v1/media-jobs/inpaint`).
+    pub async fn start_inpaint_job(
+        &self,
+        project_dir: &Path,
+        request: &zonda_proto::InpaintEditRequest,
+        config_dir: Option<&Path>,
+    ) -> Result<MediaJobRecord, DaemonError> {
+        validate_no_traversal(project_dir)?;
+        if let Some(cfg) = config_dir {
+            validate_no_traversal(cfg)?;
+        }
+        let body = InpaintMediaJobBody {
+            project_dir: project_dir.to_string_lossy().into_owned(),
+            request,
+            config_dir: config_dir.map(|d| d.to_string_lossy().into_owned()),
+        };
+        let env: MediaJobEnvelope = self
+            .request_json(Method::POST, "/v1/media-jobs/inpaint", &body)
+            .await?;
+        Ok(env.job)
     }
 
     /// Cancels an active Media Job (`POST /v1/media-jobs/cancel`).
@@ -4885,6 +4923,9 @@ pub enum BridgeCommand {
     CancelMediaJob {
         job_id: String,
     },
+    StartInpaintEdit {
+        request: zonda_proto::InpaintEditRequest,
+    },
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -7361,6 +7402,29 @@ async fn handle_bridge_command(
                 );
             };
             match c.cancel_media_job(&project_dir, &job_id).await {
+                Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
+                Err(err) => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)
+                }
+            }
+        }
+        BridgeCommand::StartInpaintEdit { request } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+                    },
+                    None,
+                );
+            };
+            match c
+                .start_inpaint_job(&project_dir, &request, Some(&paths.config_dir))
+                .await
+            {
                 Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
                 Err(err) => {
                     bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err)

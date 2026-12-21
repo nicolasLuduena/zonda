@@ -22,7 +22,8 @@ use zonda_acp::{
     MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
     MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
+    MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE,
+    MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
     MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
     MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
@@ -46,7 +47,7 @@ use zonda_plugin::{
     MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, SafeZoneGuides,
     ShaderFilterTarget, read_applied_platform_preset,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
     YuvColorSpace, encode_png_bytes, yuv_layer_cache_key,
@@ -54,9 +55,12 @@ use zonda_render::{
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
-use crate::protocol::MediaJobStartRequest;
+use crate::protocol::{InpaintMediaJobRequest, MediaJobStartRequest};
 use crate::security::RequestAuth;
-use crate::server::{ApiError, AppState, read_bounded_body_json, start_media_job_for_state};
+use crate::server::{
+    ApiError, AppState, read_bounded_body_json, start_inpaint_job_for_state,
+    start_media_job_for_state,
+};
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
 pub const MCP_ENDPOINT_PATH: &str = "/v1/mcp";
@@ -1006,6 +1010,25 @@ impl AgentHost for DaemonAgentHost {
                 .state
                 .media_jobs
                 .cancel_job(&canonical_dir, job_id, &self.state.ws_tx)
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn inpaint_edit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InpaintEditRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let req = InpaintMediaJobRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                request,
+                config_dir: None,
+            };
+            let resp = start_inpaint_job_for_state(&self.state, &req, turn_context)
+                .await
                 .map_err(map_daemon_error)?;
             serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
         })
@@ -2328,6 +2351,33 @@ async fn dispatch_mcp_tool_call(
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let job_id = required_str_arg(&args_obj, "job_id")?;
             host.media_job_cancel(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_INPAINT_EDIT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "asset_id",
+                    "composition_id",
+                    "page_id",
+                    "layer_id",
+                    "tool_id",
+                    "mask",
+                    "prompt",
+                    "seed",
+                    "apply_mode",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_map = args_obj.clone();
+            let _ = req_map.remove("project_dir");
+            let request: InpaintEditRequest = serde_json::from_value(Value::Object(req_map))
+                .map_err(|err| McpCallFailure::ToolError(format!("invalid inpaint_edit request: {err}")))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.inpaint_edit(&project_dir, request, turn_ctx)
                 .await
                 .map(McpToolPayload::Structured)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))

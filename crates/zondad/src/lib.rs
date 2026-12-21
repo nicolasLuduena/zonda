@@ -15,6 +15,7 @@ pub mod context;
 pub mod discovery;
 pub mod error;
 pub mod export;
+pub mod inpaint;
 pub mod mcp;
 pub mod mcp_history;
 pub mod mcp_media_export;
@@ -65,8 +66,9 @@ pub use protocol::{
     EvaluateCopyGuideRequest, EvaluateCopyGuideResponse, ExportCancelResponse,
     ExportJobListResponse, ExportJobRecord, ExportJobRefRequest, ExportJobResponse,
     ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
-    InstantiateCopyTemplateRequest, MediaJobCancelResponse, MediaJobListResponse,
-    MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest, MediaStatusResponse,
+    InpaintMediaJobRequest, InstantiateCopyTemplateRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse,
     PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
     ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
     RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,

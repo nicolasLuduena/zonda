@@ -31,9 +31,9 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    GlobalSkillsState, HttpEndpointPolicy, PluginError, PluginParseLimits, PluginRegistry,
-    ProjectSkillsExt, SkillStateScope, build_set_project_skill_enabled_transaction,
-    read_project_skills_ext, validate_skill_id,
+    GlobalSkillsState, HttpEndpointPolicy, MediaToolKind, PluginError, PluginParseLimits,
+    PluginRegistry, ProjectSkillsExt, SkillStateScope,
+    build_set_project_skill_enabled_transaction, read_project_skills_ext, validate_skill_id,
 };
 use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
 use zonda_render::{OffscreenGpu, RenderError};
@@ -49,6 +49,7 @@ use crate::discovery::{
 };
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
+use crate::inpaint::{InpaintJobContext, prepare_inpaint_mask_file, resolve_inpaint_target};
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
 use crate::media_job::{MediaJobManager, resolve_optional_input_media};
 use crate::protocol::{
@@ -62,8 +63,9 @@ use crate::protocol::{
     DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
     ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
     ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
-    InstantiateCopyTemplateRequest, MediaJobCancelResponse, MediaJobListResponse,
-    MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest, MediaStatusResponse,
+    InpaintMediaJobRequest, InstantiateCopyTemplateRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse,
     PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
     ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
     RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
@@ -876,6 +878,7 @@ pub async fn start_daemon_with_http_policy(
                     .route("/v1/secrets/check", post(handle_check_secret))
                     .route("/v1/secrets/delete", post(handle_delete_secret))
                     .route("/v1/media-jobs/start", post(handle_media_job_start))
+                    .route("/v1/media-jobs/inpaint", post(handle_media_job_inpaint))
                     .route("/v1/media-jobs/list", post(handle_media_job_list))
                     .route("/v1/media-jobs/get", post(handle_media_job_get))
                     .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
@@ -2641,6 +2644,128 @@ async fn handle_media_job_start(
 ) -> Result<Json<MediaJobResponse>, ApiError> {
     let req: MediaJobStartRequest = read_bounded_body_json(body).await?;
     let resp = start_media_job_for_state(&state, &req).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_inpaint_job_for_state(
+    state: &AppState,
+    req: &InpaintMediaJobRequest,
+    turn_context: Option<zonda_acp::TurnSnapshotContext>,
+) -> Result<MediaJobResponse, DaemonError> {
+    req.request.validate()?;
+    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // verifying active-job guards before trashing a project directory are atomic.
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let resolved_tool = match req.request.tool_id.as_deref() {
+        Some(tool_id) => {
+            let found = registry
+                .media_tool(tool_id)
+                .cloned()
+                .ok_or_else(|| PluginError::ToolNotFound {
+                    tool_id: tool_id.to_string(),
+                })?;
+            match found.tool.kind {
+                MediaToolKind::InpaintEdit => found,
+                MediaToolKind::Transcribe
+                | MediaToolKind::ImageGen
+                | MediaToolKind::MatteSegment
+                | MediaToolKind::AudioSynth
+                | MediaToolKind::VideoGen => {
+                    return Err(DaemonError::InvalidMediaToolRequest {
+                        reason: "selected media tool is not an inpaint_edit tool",
+                    });
+                }
+            }
+        }
+        None => registry
+            .media_tools()
+            .into_iter()
+            .find(|t| matches!(t.tool.kind, MediaToolKind::InpaintEdit))
+            .cloned()
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "no inpaint_edit media tool plugin is registered",
+            })?,
+    };
+
+    let target = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        resolve_inpaint_target(&canonical_dir, session.engine.project(), &req.request)?
+    };
+
+    let mask_clone = req.request.mask.clone();
+    let dir_for_mask = canonical_dir.clone();
+    let width = target.source_width;
+    let height = target.source_height;
+    let mask_guard = tokio::task::spawn_blocking(move || {
+        prepare_inpaint_mask_file(&mask_clone, width, height, &dir_for_mask)
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("inpaint mask rasterization task failed: {err}"),
+    })??;
+
+    let mode = req.request.effective_mode();
+    let prompt_str = req.request.normalized_prompt().unwrap_or("").to_string();
+
+    let mut params = BTreeMap::new();
+    params.insert(
+        "input_image_path".to_string(),
+        serde_json::Value::String(target.source_image_path.to_string_lossy().into_owned()),
+    );
+    params.insert(
+        "mask_path".to_string(),
+        serde_json::Value::String(mask_guard.path().to_string_lossy().into_owned()),
+    );
+    params.insert("prompt".to_string(), serde_json::Value::String(prompt_str));
+    params.insert(
+        "mode".to_string(),
+        serde_json::Value::String(mode.as_str().to_string()),
+    );
+    if let Some(seed) = req.request.seed {
+        params.insert("seed".to_string(), serde_json::Value::Number(seed.into()));
+    } else {
+        params.insert("seed".to_string(), serde_json::Value::Null);
+    }
+
+    let inpaint_ctx = InpaintJobContext {
+        mode,
+        apply_mode: req.request.apply_mode,
+        source_asset_id: target.source_asset_id,
+        sanitized_prompt: req.request.normalized_prompt().map(ToOwned::to_owned),
+        seed: req.request.seed,
+        mask_kind: req.request.mask.kind_str(),
+        _mask_guard: mask_guard,
+        layer_target: target.layer_target,
+        turn_context,
+    };
+
+    state.media_jobs.start_job_with_inpaint(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        resolved_tool.tool,
+        params,
+        Some(target.source_image_path),
+        Some(inpaint_ctx),
+    )
+}
+
+async fn handle_media_job_inpaint(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: InpaintMediaJobRequest = read_bounded_body_json(body).await?;
+    let resp = start_inpaint_job_for_state(&state, &req, None).await?;
     Ok(Json(resp))
 }
 

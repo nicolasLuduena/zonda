@@ -12,6 +12,7 @@ mod bounds;
 mod command;
 mod diff;
 mod error;
+mod inpaint;
 mod schema;
 mod transcript_delta;
 
@@ -29,6 +30,11 @@ pub use diff::{
     TrackClipsTransition,
 };
 pub use error::ProtoError;
+pub use inpaint::{
+    InpaintApplyMode, InpaintBrushStroke, InpaintEditRequest, InpaintEditResult, InpaintMask,
+    InpaintMode, MAX_INPAINT_BRUSH_STROKES, MAX_INPAINT_MASK_RECTS, MAX_INPAINT_PROMPT_BYTES,
+    MAX_INPAINT_STROKE_POINTS, NormalizedMaskPoint, NormalizedMaskRect,
+};
 pub use schema::command_json_schema;
 pub use transcript_delta::{
     TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,

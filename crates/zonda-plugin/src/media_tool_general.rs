@@ -45,6 +45,16 @@ pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
 /// Current schema version for [`MediaProvenanceExt`].
 pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 
+/// Canonical manifest placeholders supported by `MediaToolKind::InpaintEdit` plugins.
+pub const INPAINT_EDIT_PLACEHOLDERS: &[&str] = &[
+    "{input_image_path}",
+    "{mask_path}",
+    "{prompt}",
+    "{mode}",
+    "{seed}",
+    "{output_path}",
+];
+
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
 const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;
