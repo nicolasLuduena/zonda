@@ -144,6 +144,7 @@ async fn whisper_cpp_json_mode_defaults_temp_cleanup_and_request_validation() {
         max_output_bytes: 256 * 1024,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     };
     let tool_path = project_dir
         .join(PLUGINS_DIR_NAME)
@@ -410,6 +411,7 @@ async fn whisper_output_file_modes_builtin_template_bounds_and_cleanup() {
         max_output_bytes: 256 * 1024,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     };
     register_tool("output-path-mock", &output_path_tool);
 
@@ -436,6 +438,7 @@ async fn whisper_output_file_modes_builtin_template_bounds_and_cleanup() {
         max_output_bytes: 1024,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     };
     register_tool("oversized-file-mock", &oversized_file_tool);
 
@@ -462,6 +465,7 @@ async fn whisper_output_file_modes_builtin_template_bounds_and_cleanup() {
         max_output_bytes: 65_536,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     };
     register_tool("malformed-file-mock", &malformed_file_tool);
 

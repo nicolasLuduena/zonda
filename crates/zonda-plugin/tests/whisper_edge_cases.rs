@@ -21,6 +21,7 @@ fn manifest_with_args(args: Vec<&str>, default_model: Option<&str>) -> MediaTool
         max_output_bytes: 65_536,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: default_model.map(str::to_string),
+        backend: None,
     }
 }
 

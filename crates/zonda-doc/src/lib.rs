@@ -22,6 +22,7 @@ mod media;
 mod paths;
 mod project;
 mod shader;
+mod shape;
 mod transcript;
 mod variables;
 
@@ -91,6 +92,11 @@ pub use shader::{
     ShaderKind, ShaderParamSpec, ShaderParamValue, ShaderSource, read_bounded_wgsl_file,
     read_shader_effects_ext, resolve_project_shader_path, validate_relative_shader_path,
     validate_wgsl_text_bounds, write_shader_effects_ext,
+};
+pub use shape::{
+    EvaluatedShapeLayer, GradientStop, MAX_GRADIENT_STOPS, MAX_SHAPE_DIMENSION,
+    MAX_SHAPE_STROKE_WIDTH, MAX_TIMED_SHAPES_PER_COMPOSITION, ShapeFill, ShapeGeometry, ShapeLayer,
+    ShapeStroke, TimedShapeLayer,
 };
 pub use transcript::{
     MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_WORD_BYTES, MAX_TRANSCRIPT_WORDS,

@@ -17,6 +17,10 @@ use crate::manifest::{
     DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH, PLUGIN_MANIFEST_SCHEMA_VERSION, PluginParseLimits,
     validate_plugin_identifier,
 };
+use crate::media_tool_general::{
+    HttpEndpointPolicy, MediaToolBackend, MediaToolBackendKind, SubprocessBackendConfig,
+    is_supported_audio_synth_extension,
+};
 
 /// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
 pub const MEDIA_TOOL_MANIFEST_FILE_NAME: &str = "tool.json";
@@ -55,26 +59,42 @@ const FORBIDDEN_SHELL_BINARIES: &[&str] = &[
     "pwsh.exe",
 ];
 
-/// Capability classification of an external-process Media Tool plugin (ADR-0003).
+/// Capability classification of a declarative Media Tool plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaToolKind {
     Transcribe,
+    ImageGen,
+    MatteSegment,
+    AudioSynth,
+    VideoGen,
+    InpaintEdit,
 }
 
-/// Structured stdout JSON schema expected from an external-process Media Tool plugin.
+/// Structured output schema expected from a Media Tool plugin.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaToolOutputFormat {
     /// Accepts either Zonda's canonical word-timing JSON or `whisper.cpp` `whisper-cli -ojf` JSON.
     #[default]
     WhisperJson,
+    /// Binary media artifact (image, audio, video, matte) imported via Smart Media Import.
+    BinaryArtifact,
 }
 
-/// Declarative external-process Media Tool plugin manifest (ADR-0003).
+fn default_manifest_timeout_ms() -> u64 {
+    DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+}
+
+fn default_manifest_max_output_bytes() -> usize {
+    DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+}
+
+/// Declarative Media Tool plugin manifest supporting local external processes and
+/// declarative HTTPS/async-poll BYOK backends.
 ///
-/// Declares the executable name/path, explicit OS argv template (never invoked via a shell),
-/// bounded execution timeout, and bounded stdout/JSON output byte limit.
+/// Legacy Whisper manifests without a `backend` field remain 100% backward-compatible and resolve
+/// to [`MediaToolBackend::Subprocess`] via [`Self::effective_backend`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaToolManifest {
@@ -85,26 +105,37 @@ pub struct MediaToolManifest {
     #[serde(default)]
     pub description: Option<String>,
     pub kind: MediaToolKind,
-    /// Executable name (e.g. `"whisper-cli"`) or explicit binary path (validated against traversal
-    /// and shell interpreters).
+    /// Legacy subprocess executable name (e.g. `"whisper-cli"`) or explicit binary path.
+    #[serde(default)]
     pub binary: String,
-    /// Explicit OS argv template entries passed directly to `Command::new(binary).args(...)`.
-    /// Supported placeholders: `{audio_path}`, `{language}`, `{language_primary}`, `{model_path}`,
-    /// `{output_prefix}`, `{output_path}`.
+    /// Legacy OS argv template entries passed directly to `Command::new(binary).args(...)`.
+    #[serde(default)]
     pub args_template: Vec<String>,
     /// Bounded subprocess execution timeout in milliseconds (`1..=MAX_MEDIA_TOOL_TIMEOUT_MS`).
+    #[serde(default = "default_manifest_timeout_ms")]
     pub timeout_ms: u64,
     /// Bounded stdout/JSON output byte limit (`1..=MAX_MEDIA_TOOL_OUTPUT_BYTES`).
+    #[serde(default = "default_manifest_max_output_bytes")]
     pub max_output_bytes: usize,
     #[serde(default)]
     pub output_format: MediaToolOutputFormat,
     #[serde(default)]
     pub default_model_path: Option<String>,
+    /// Generalized declarative backend (`Subprocess` or `HttpAsync`). Omitted for
+    /// backward-compatible legacy Whisper manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<MediaToolBackend>,
 }
 
 impl MediaToolManifest {
-    /// Validates all manifest fields, bounds, binary safety, and argv template placeholders.
+    /// Validates all manifest fields, bounds, binary safety, and backend rules under the strict
+    /// default [`HttpEndpointPolicy::strict`] policy.
     pub fn validate(&self) -> Result<(), PluginError> {
+        self.validate_with_policy(HttpEndpointPolicy::strict())
+    }
+
+    /// Validates all manifest fields, bounds, binary safety, and backend rules under `policy`.
+    pub fn validate_with_policy(&self, policy: HttpEndpointPolicy) -> Result<(), PluginError> {
         let Self {
             schema_version,
             id,
@@ -118,6 +149,7 @@ impl MediaToolManifest {
             max_output_bytes,
             output_format,
             default_model_path,
+            backend,
         } = self;
 
         if *schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
@@ -138,43 +170,174 @@ impl MediaToolManifest {
             });
         }
         match kind {
-            MediaToolKind::Transcribe => {}
+            MediaToolKind::Transcribe
+            | MediaToolKind::ImageGen
+            | MediaToolKind::MatteSegment
+            | MediaToolKind::AudioSynth
+            | MediaToolKind::VideoGen
+            | MediaToolKind::InpaintEdit => {}
         }
         match output_format {
-            MediaToolOutputFormat::WhisperJson => {}
+            MediaToolOutputFormat::WhisperJson | MediaToolOutputFormat::BinaryArtifact => {}
         }
 
-        validate_tool_binary(binary)?;
-        validate_args_template(args_template)?;
-
-        if *timeout_ms == 0 || *timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
-            return Err(PluginError::InvalidField {
-                field: "media_tool.timeout_ms",
-                reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
-            });
-        }
-        if *max_output_bytes == 0 || *max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
-            return Err(PluginError::InvalidField {
-                field: "media_tool.max_output_bytes",
-                reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
-            });
-        }
         if let Some(model_path) = default_model_path {
             validate_model_path_str(model_path, "media_tool.default_model_path")?;
+        }
+
+        match backend {
+            Some(explicit_backend) => {
+                explicit_backend.validate(policy)?;
+            }
+            None => {
+                validate_tool_binary(binary)?;
+                validate_args_template(args_template)?;
+
+                if *timeout_ms == 0 || *timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.timeout_ms",
+                        reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+                    });
+                }
+                if *max_output_bytes == 0 || *max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.max_output_bytes",
+                        reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+                    });
+                }
+            }
+        }
+
+        match kind {
+            MediaToolKind::ImageGen => {
+                match output_format {
+                    MediaToolOutputFormat::BinaryArtifact => {}
+                    MediaToolOutputFormat::WhisperJson => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.output_format",
+                            reason: "image_gen media tools require binary_artifact output_format",
+                        });
+                    }
+                }
+                match backend {
+                    Some(MediaToolBackend::HttpAsync(cfg)) => {
+                        if !crate::media_tool_general::is_supported_image_gen_extension(
+                            &cfg.result.output_extension,
+                        ) {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.result.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !crate::media_tool_general::is_supported_image_gen_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            });
+                        }
+                    }
+                    None => {}
+                }
+            }
+            MediaToolKind::AudioSynth => {
+                if *output_format != MediaToolOutputFormat::BinaryArtifact {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.output_format",
+                        reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
+                    });
+                }
+                match backend {
+                    Some(MediaToolBackend::Subprocess(cfg)) => {
+                        if let Some(ext) = &cfg.output_extension
+                            && !is_supported_audio_synth_extension(ext)
+                        {
+                            return Err(PluginError::InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                            });
+                        }
+                    }
+                    Some(MediaToolBackend::HttpAsync(cfg))
+                        if !is_supported_audio_synth_extension(&cfg.result.output_extension) =>
+                    {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend.result.output_extension",
+                            reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
+                        });
+                    }
+                    Some(MediaToolBackend::HttpAsync(_)) => {}
+                    None => {
+                        return Err(PluginError::InvalidField {
+                            field: "media_tool.backend",
+                            reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
+                        });
+                    }
+                }
+            }
+            MediaToolKind::VideoGen => {
+                crate::video_gen::validate_video_gen_common_rules(self)?;
+            }
+            MediaToolKind::Transcribe
+            | MediaToolKind::MatteSegment
+            | MediaToolKind::InpaintEdit => {}
         }
 
         Ok(())
     }
 
-    /// Parses and validates an untrusted Media Tool manifest byte slice using [`PluginParseLimits::default`].
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, PluginError> {
-        Self::from_json_bytes_with_limits(bytes, PluginParseLimits::default())
+    /// Returns the effective [`MediaToolBackend`] for this manifest, resolving legacy flat
+    /// manifests (`backend: None`) to [`MediaToolBackend::Subprocess`].
+    pub fn effective_backend(&self) -> MediaToolBackend {
+        match &self.backend {
+            Some(explicit) => explicit.clone(),
+            None => MediaToolBackend::Subprocess(SubprocessBackendConfig {
+                binary: self.binary.clone(),
+                args_template: self.args_template.clone(),
+                env: std::collections::BTreeMap::new(),
+                timeout_ms: self.timeout_ms,
+                max_output_bytes: self.max_output_bytes,
+                output_extension: None,
+            }),
+        }
     }
 
-    /// Parses and validates an untrusted Media Tool manifest byte slice with explicit pre-decode bounds.
+    /// Returns the coarse [`MediaToolBackendKind`] for this manifest.
+    pub fn backend_kind(&self) -> MediaToolBackendKind {
+        match &self.backend {
+            Some(explicit) => explicit.kind(),
+            None => MediaToolBackendKind::Subprocess,
+        }
+    }
+
+    /// Parses and validates an untrusted Media Tool manifest byte slice using
+    /// [`PluginParseLimits::default`] and [`HttpEndpointPolicy::strict`].
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, PluginError> {
+        Self::from_json_bytes_with_policy(
+            bytes,
+            PluginParseLimits::default(),
+            HttpEndpointPolicy::strict(),
+        )
+    }
+
+    /// Parses and validates an untrusted Media Tool manifest byte slice with explicit pre-decode
+    /// bounds and [`HttpEndpointPolicy::strict`].
     pub fn from_json_bytes_with_limits(
         bytes: &[u8],
         limits: PluginParseLimits,
+    ) -> Result<Self, PluginError> {
+        Self::from_json_bytes_with_policy(bytes, limits, HttpEndpointPolicy::strict())
+    }
+
+    /// Parses and validates an untrusted Media Tool manifest byte slice with explicit pre-decode
+    /// bounds and host [`HttpEndpointPolicy`].
+    pub fn from_json_bytes_with_policy(
+        bytes: &[u8],
+        limits: PluginParseLimits,
+        policy: HttpEndpointPolicy,
     ) -> Result<Self, PluginError> {
         if bytes.len() > limits.max_bytes {
             return Err(PluginError::ManifestTooLarge {
@@ -194,7 +357,7 @@ impl MediaToolManifest {
             std::str::from_utf8(bytes).map_err(|source| PluginError::InvalidUtf8 { source })?;
         let manifest: Self =
             serde_json::from_str(text).map_err(|source| PluginError::MalformedJson { source })?;
-        manifest.validate()?;
+        manifest.validate_with_policy(policy)?;
         Ok(manifest)
     }
 
@@ -207,9 +370,13 @@ impl MediaToolManifest {
     /// `{output_prefix}` (e.g., `whisper-cli -of {output_prefix}` writing `<prefix>.json`)
     /// or `{output_path}` rather than stdout.
     pub fn uses_output_file(&self) -> bool {
-        self.args_template
-            .iter()
-            .any(|arg| arg.contains("{output_prefix}") || arg.contains("{output_path}"))
+        match self.effective_backend() {
+            MediaToolBackend::Subprocess(cfg) => cfg
+                .args_template
+                .iter()
+                .any(|arg| arg.contains("{output_prefix}") || arg.contains("{output_path}")),
+            MediaToolBackend::HttpAsync(_) => false,
+        }
     }
 
     /// Renders direct OS argv values from [`Self::args_template`] with zero shell interpolation.
@@ -267,8 +434,18 @@ impl MediaToolManifest {
             s
         });
 
-        let mut rendered = Vec::with_capacity(self.args_template.len());
-        for template in &self.args_template {
+        let effective_args: Vec<String> = match self.effective_backend() {
+            MediaToolBackend::Subprocess(cfg) => cfg.args_template,
+            MediaToolBackend::HttpAsync(_) => {
+                return Err(PluginError::InvalidField {
+                    field: "media_tool.backend",
+                    reason: "HttpAsync Media Tools cannot render subprocess argv",
+                });
+            }
+        };
+
+        let mut rendered = Vec::with_capacity(effective_args.len());
+        for template in &effective_args {
             if template == "{audio_path}" {
                 rendered.push(audio_path.as_os_str().to_os_string());
                 continue;
@@ -1046,7 +1223,7 @@ fn assemble_whisper_cpp_words(
     Ok(out)
 }
 
-fn validate_tool_binary(binary: &str) -> Result<(), PluginError> {
+pub(crate) fn validate_tool_binary(binary: &str) -> Result<(), PluginError> {
     if binary.trim().is_empty() {
         return Err(PluginError::InvalidField {
             field: "media_tool.binary",
@@ -1187,4 +1364,58 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_synth_rejects_legacy_flat_manifest_without_explicit_backend() {
+        let flat_audio_synth = MediaToolManifest {
+            schema_version: crate::PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.tts.legacy-flat".to_string(),
+            name: "Flat AudioSynth".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            kind: MediaToolKind::AudioSynth,
+            binary: "piper-tts".to_string(),
+            args_template: vec!["{audio_path}".to_string(), "{output_path}".to_string()],
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: None,
+        };
+        let err = flat_audio_synth
+            .validate()
+            .expect_err("flat AudioSynth manifest with backend: None must be rejected");
+        assert!(matches!(
+            err,
+            PluginError::InvalidField {
+                field: "media_tool.backend",
+                ..
+            }
+        ));
+
+        // Legacy flat Transcribe manifests continue to validate cleanly.
+        let flat_transcribe = MediaToolManifest {
+            schema_version: crate::PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.whisper.legacy-flat".to_string(),
+            name: "Flat Whisper".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            kind: MediaToolKind::Transcribe,
+            binary: "whisper-cli".to_string(),
+            args_template: vec!["-f".to_string(), "{audio_path}".to_string()],
+            output_format: MediaToolOutputFormat::WhisperJson,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: None,
+        };
+        flat_transcribe
+            .validate()
+            .expect("legacy flat Transcribe manifest must remain valid");
+    }
 }

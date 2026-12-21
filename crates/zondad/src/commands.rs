@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use zonda_plugin::PluginRegistry;
+use zonda_plugin::{MediaToolKind, PluginRegistry};
 
 use crate::error::DaemonError;
 
@@ -424,6 +424,28 @@ impl CommandRegistry {
                 requires_project: false,
                 args: Vec::new(),
             },
+            CommandDescriptor {
+                id: "layer.remove_background".to_string(),
+                title_key: "cmd-layer-remove-background-title".to_string(),
+                category_key: "cmd-category-layer".to_string(),
+                keywords: vec![
+                    "remove".to_string(),
+                    "background".to_string(),
+                    "cutout".to_string(),
+                    "matte".to_string(),
+                    "segment".to_string(),
+                    "transparent".to_string(),
+                    "alpha".to_string(),
+                    "quitar".to_string(),
+                    "fondo".to_string(),
+                    "recorte".to_string(),
+                    "transparente".to_string(),
+                ],
+                shortcut: None,
+                enabled: false,
+                requires_project: true,
+                args: Vec::new(),
+            },
         ];
 
         for desc in builtins {
@@ -494,6 +516,12 @@ impl CommandRegistry {
                 "project.switch" => has_projects,
                 "brand_kit.apply" => has_active,
                 "platform_preset.apply" => has_active && has_composition,
+                "layer.remove_background" => {
+                    has_active
+                        && plugin_registry.is_some_and(|p| {
+                            !p.media_tools_by_kind(MediaToolKind::MatteSegment).is_empty()
+                        })
+                }
                 _ => desc.enabled && (!desc.requires_project || has_active),
             };
             merged.insert(desc.id.clone(), desc);

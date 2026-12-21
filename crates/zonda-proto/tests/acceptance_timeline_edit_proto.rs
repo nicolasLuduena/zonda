@@ -126,6 +126,7 @@ fn timeline_edit_commands_and_diffs_roundtrip_with_exact_ticks_and_ranges() {
                     new_clips: Vec::new(),
                 }],
                 audio_track_transitions: Vec::new(),
+                timed_shape_transitions: Vec::new(),
             },
         ],
     };

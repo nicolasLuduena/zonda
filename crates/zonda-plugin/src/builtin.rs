@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     CaptionAnimationMode, CaptionEasing, CaptionOutlineStyle, CaptionPillScope, CaptionPillStyle,
-    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat, ShaderKind,
-    ShaderParamSpec, ShaderParamValue, TextAlignment,
+    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat,
+    MAX_COPY_IMPORT_BYTES, ShaderKind, ShaderParamSpec, ShaderParamValue, TextAlignment,
 };
 use zonda_time::FrameRate;
 
@@ -16,6 +16,12 @@ use crate::manifest::{
 use crate::media_tool::{
     DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES, DEFAULT_MEDIA_TOOL_TIMEOUT_MS, MediaToolKind,
     MediaToolManifest, MediaToolOutputFormat,
+};
+use crate::media_tool_general::{
+    DEFAULT_HTTP_MAX_DOWNLOAD_BYTES, DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
+    DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_POLL_INTERVAL_MS, HttpAsyncBackendConfig,
+    HttpMethod, HttpPollSpec, HttpResultSpec, HttpSubmitSpec, MediaToolBackend,
+    SubprocessBackendConfig,
 };
 use crate::shader_pack::{ShaderPackEntry, ShaderPackManifest};
 use crate::skill::{
@@ -41,8 +47,25 @@ pub const BUILTIN_BRAND_KIT_COBALT_ID: &str = "zonda.brand.cobalt-signal";
 /// Canonical plugin ID for Zonda's built-in Whisper Media Tool pack.
 pub const BUILTIN_WHISPER_PLUGIN_ID: &str = "zonda.builtin.whisper";
 
-/// Canonical Media Tool ID for Zonda's built-in local Whisper transcription tool (ADR-0003).
+/// Canonical Media Tool ID for Zonda's built-in local Whisper transcription tool.
 pub const BUILTIN_WHISPER_TOOL_ID: &str = "zonda.tool.whisper";
+
+/// Canonical plugin ID for Zonda's built-in BYOK AI video generation starter template.
+pub const BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID: &str = "zonda.builtin.video-gen-byok";
+
+/// Canonical Media Tool ID for Zonda's built-in BYOK AI video generation starter template.
+pub const BUILTIN_VIDEO_GEN_STARTER_TOOL_ID: &str = "zonda.tool.video-gen-byok";
+
+/// Default named user secret key referenced by Zonda's built-in BYOK video generation template.
+pub const BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY: &str = "VIDEO_GEN_API_KEY";
+
+/// Canonical starter template ID for a declarative BYOK HTTPS `image_gen` Media Tool
+/// (disabled/unconfigured until installed by the user with a secret key).
+pub const STARTER_IMAGE_GEN_BYOK_TOOL_ID: &str = "zonda.starter.image-gen-byok";
+
+/// Canonical starter template ID for a declarative local subprocess `image_gen` Media Tool
+/// (disabled/unconfigured until installed by the user with a local binary).
+pub const STARTER_IMAGE_GEN_LOCAL_TOOL_ID: &str = "zonda.starter.image-gen-local";
 
 /// Canonical plugin ID for Zonda's built-in Social Copy Helpers pack.
 pub const BUILTIN_SOCIAL_COPY_PLUGIN_ID: &str = "zonda.builtin.social-copy";
@@ -220,9 +243,199 @@ pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
         max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
         output_format: MediaToolOutputFormat::WhisperJson,
         default_model_path: None,
+        backend: None,
     }
 }
 
+/// Constructs Zonda's built-in declarative BYOK `video_gen` starter manifest template.
+///
+/// Remains unconfigured until the user stores [`BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY`] in the
+/// user-scoped secret store or overrides the tool ID via Global/ProjectLocal `plugins/`.
+pub fn builtin_video_gen_starter_manifest() -> MediaToolManifest {
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        format!("Bearer ${{secret:{BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY}}}"),
+    );
+
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_VIDEO_GEN_STARTER_TOOL_ID.to_string(),
+        name: "BYOK Cloud Video Generator".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Example declarative BYOK HTTPS submit/poll video generation manifest template. Save VIDEO_GEN_API_KEY in Providers & Keys or override with your preferred video API."
+                .to_string(),
+        ),
+        kind: MediaToolKind::VideoGen,
+        binary: String::new(),
+        args_template: Vec::new(),
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: MediaToolOutputFormat::BinaryArtifact,
+        default_model_path: None,
+        backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+            submit: HttpSubmitSpec {
+                url: "https://api.provider.example/v1/video/generations".to_string(),
+                method: HttpMethod::Post,
+                headers: headers.clone(),
+                body_template: serde_json::json!({
+                    "prompt": "{prompt}",
+                    "reference_image_path": "{reference_image_path}",
+                    "end_frame_path": "{end_frame_path}",
+                    "aspect_ratio": "{aspect_ratio}",
+                    "duration_secs": "{duration_secs}",
+                    "seed": "{seed}"
+                }),
+                job_id_path: Some("job_id".to_string()),
+            },
+            poll: Some(HttpPollSpec {
+                url_template: "https://api.provider.example/v1/video/generations/{job_id}"
+                    .to_string(),
+                method: HttpMethod::Get,
+                headers,
+                interval_ms: DEFAULT_HTTP_POLL_INTERVAL_MS,
+                max_attempts: DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
+                status_path: "status".to_string(),
+                progress_path: Some("progress".to_string()),
+                succeeded_values: vec!["succeeded".to_string(), "completed".to_string()],
+                failed_values: vec!["failed".to_string(), "error".to_string()],
+                error_path: Some("error".to_string()),
+            }),
+            result: HttpResultSpec {
+                result_url_path: Some("output.url".to_string()),
+                result_base64_path: None,
+                output_extension: "mp4".to_string(),
+            },
+            timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+            max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_download_bytes: DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+        })),
+    }
+}
+
+/// Constructs an example declarative BYOK HTTPS `image_gen` Media Tool manifest template.
+///
+/// This template is NOT auto-registered by [`crate::PluginRegistry::discover`]; users install it
+/// under their global or project `plugins/` directory and store `IMAGE_GEN_API_KEY` in the user
+/// secret store.
+pub fn starter_image_gen_byok_manifest() -> MediaToolManifest {
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer ${secret:IMAGE_GEN_API_KEY}".to_string(),
+    );
+
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: STARTER_IMAGE_GEN_BYOK_TOOL_ID.to_string(),
+        name: "BYOK HTTPS Image Generator (Template)".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Example declarative HTTPS async-poll BYOK image_gen manifest template referencing ${secret:IMAGE_GEN_API_KEY}."
+                .to_string(),
+        ),
+        kind: MediaToolKind::ImageGen,
+        binary: String::new(),
+        args_template: Vec::new(),
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: MediaToolOutputFormat::BinaryArtifact,
+        default_model_path: None,
+        backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+            submit: HttpSubmitSpec {
+                url: "https://api.example.com/v1/images/generations".to_string(),
+                method: HttpMethod::Post,
+                headers: headers.clone(),
+                body_template: serde_json::json!({
+                    "prompt": "{prompt}",
+                    "negative_prompt": "{negative_prompt}",
+                    "width": "{width}",
+                    "height": "{height}",
+                    "aspect_ratio": "{aspect_ratio}",
+                    "seed": "{seed}"
+                }),
+                job_id_path: Some("job_id".to_string()),
+            },
+            poll: Some(HttpPollSpec {
+                url_template: "https://api.example.com/v1/images/jobs/{job_id}".to_string(),
+                method: HttpMethod::Get,
+                headers,
+                interval_ms: DEFAULT_HTTP_POLL_INTERVAL_MS,
+                max_attempts: DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
+                status_path: "status".to_string(),
+                progress_path: Some("progress".to_string()),
+                succeeded_values: vec!["succeeded".to_string(), "completed".to_string()],
+                failed_values: vec!["failed".to_string(), "error".to_string()],
+                error_path: Some("error".to_string()),
+            }),
+            result: HttpResultSpec {
+                result_url_path: Some("output.url".to_string()),
+                result_base64_path: Some("output.b64_json".to_string()),
+                output_extension: "png".to_string(),
+            },
+            timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+            max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            max_download_bytes: MAX_COPY_IMPORT_BYTES as usize,
+        })),
+    }
+}
+
+/// Constructs an example declarative local external-process `image_gen` Media Tool manifest
+/// template invoking an open-weight CLI binary directly via OS argv arrays (never via a shell).
+///
+/// This template is NOT auto-registered by [`crate::PluginRegistry::discover`].
+pub fn starter_image_gen_local_manifest() -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: STARTER_IMAGE_GEN_LOCAL_TOOL_ID.to_string(),
+        name: "Local CLI Image Generator (Template)".to_string(),
+        version: "0.1.0".to_string(),
+        description: Some(
+            "Example declarative local subprocess image_gen manifest template for open-weight CLIs."
+                .to_string(),
+        ),
+        kind: MediaToolKind::ImageGen,
+        binary: String::new(),
+        args_template: Vec::new(),
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: MediaToolOutputFormat::BinaryArtifact,
+        default_model_path: None,
+        backend: Some(MediaToolBackend::Subprocess(SubprocessBackendConfig {
+            binary: "sd-cli".to_string(),
+            args_template: vec![
+                "--prompt".to_string(),
+                "{prompt}".to_string(),
+                "--negative-prompt".to_string(),
+                "{negative_prompt}".to_string(),
+                "--width".to_string(),
+                "{width}".to_string(),
+                "--height".to_string(),
+                "{height}".to_string(),
+                "--aspect-ratio".to_string(),
+                "{aspect_ratio}".to_string(),
+                "--seed".to_string(),
+                "{seed}".to_string(),
+                "--output".to_string(),
+                "{output_path}".to_string(),
+            ],
+            env: BTreeMap::new(),
+            timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+            max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+            output_extension: Some("png".to_string()),
+        })),
+    }
+}
+
+/// Returns all built-in declarative `image_gen` starter manifest templates (BYOK HTTPS and local
+/// subprocess). These are example templates and are never auto-registered by plugin discovery.
+pub fn builtin_image_gen_starter_templates() -> Vec<MediaToolManifest> {
+    vec![
+        starter_image_gen_byok_manifest(),
+        starter_image_gen_local_manifest(),
+    ]
+}
 /// Constructs the built-in starter Brand Kit manifests (`zonda.brand.studio-ember` and
 /// `zonda.brand.cobalt-signal`), kept strictly inside `zonda-plugin` (ADR-0001).
 pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> {
