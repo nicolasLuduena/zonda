@@ -357,13 +357,15 @@ mod acp_http_headers {
     {
         let list = Vec::<HeaderOwned>::deserialize(deserializer)?;
         let mut map = BTreeMap::new();
+        let mut seen_lower = std::collections::BTreeSet::new();
         for header in list {
-            if map.insert(header.name.clone(), header.value).is_some() {
+            if !seen_lower.insert(header.name.to_ascii_lowercase()) {
                 return Err(D::Error::custom(format!(
                     "duplicate HTTP header `{}` in External MCP server config",
                     header.name
                 )));
             }
+            map.insert(header.name, header.value);
         }
         Ok(map)
     }
@@ -393,5 +395,20 @@ mod tests {
         );
         assert_eq!(external_mcp_row_key("my.server"), "external-mcp-row-my.server");
         assert_eq!(external_mcp_row_key("my-server"), "external-mcp-row-my-server");
+    }
+
+    #[test]
+    fn acp_http_headers_rejects_case_insensitive_duplicates() {
+        let raw = r#"{
+            "type": "http",
+            "url": "https://mcp.example.com/v1",
+            "headers": [
+                {"name": "Authorization", "value": "Bearer A"},
+                {"name": "authorization", "value": "Bearer B"}
+            ]
+        }"#;
+        let err = serde_json::from_str::<ExternalMcpTransport>(raw)
+            .expect_err("case-insensitive duplicate HTTP headers must be rejected");
+        assert!(err.to_string().contains("duplicate HTTP header"));
     }
 }

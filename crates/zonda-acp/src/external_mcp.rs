@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv6Addr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -145,6 +145,7 @@ impl ExternalMcpServer {
                         ),
                     });
                 }
+                let mut seen_headers = BTreeSet::new();
                 for (k, v) in headers {
                     if k.trim().is_empty()
                         || k.chars()
@@ -153,6 +154,12 @@ impl ExternalMcpServer {
                         return Err(AcpError::InvalidExternalMcp {
                             field: "headers",
                             reason: "HTTP header name is invalid".to_string(),
+                        });
+                    }
+                    if !seen_headers.insert(k.to_ascii_lowercase()) {
+                        return Err(AcpError::InvalidExternalMcp {
+                            field: "headers",
+                            reason: format!("duplicate HTTP header `{k}`"),
                         });
                     }
                     if v.chars().any(char::is_control) {
@@ -309,7 +316,7 @@ impl ExternalMcpServer {
             McpTransport::Http { url, headers } => {
                 let mut resolved_headers = BTreeMap::new();
                 for (k, raw_v) in headers {
-                    let (resolved, had_refs) = resolve_secret_references(
+                    let (resolved, _had_refs) = resolve_secret_references(
                         &self.name,
                         raw_v,
                         "headers",
@@ -323,9 +330,9 @@ impl ExternalMcpServer {
                                 .to_string(),
                         });
                     }
-                    if should_collect_resolved_value(k, &resolved, had_refs) {
-                        sensitive_values.insert(resolved.clone());
-                    }
+                    // Consistent with `ExternalMcpServer::redacted()`, every HTTP header value of
+                    // length >= MIN_SCRUBBED_SECRET_BYTES is treated as secret material.
+                    collect_http_header_secrets(&resolved, &mut sensitive_values);
                     resolved_headers.insert(k.clone(), resolved);
                 }
                 McpTransport::Http {
@@ -349,8 +356,13 @@ impl ExternalMcpServer {
                             reason: "resolved stdio env value cannot contain NUL bytes".to_string(),
                         });
                     }
-                    if should_collect_resolved_value(k, &resolved, had_refs) {
-                        sensitive_values.insert(resolved.clone());
+                    let had_uri_creds =
+                        collect_uri_userinfo_credentials(&resolved, &mut sensitive_values);
+                    if had_uri_creds || should_collect_resolved_value(k, &resolved, had_refs) {
+                        if resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
+                            sensitive_values.insert(resolved.clone());
+                        }
+                        collect_auth_scheme_tail(&resolved, &mut sensitive_values);
                     }
                     resolved_env.insert(k.clone(), resolved);
                 }
@@ -371,6 +383,87 @@ impl ExternalMcpServer {
     }
 }
 
+fn collect_http_header_secrets(resolved: &str, sensitive_values: &mut BTreeSet<String>) {
+    if resolved.len() >= MIN_SCRUBBED_SECRET_BYTES {
+        sensitive_values.insert(resolved.to_string());
+    }
+    collect_auth_scheme_tail(resolved, sensitive_values);
+    let _ = collect_uri_userinfo_credentials(resolved, sensitive_values);
+}
+
+fn collect_auth_scheme_tail(resolved: &str, sensitive_values: &mut BTreeSet<String>) {
+    let trimmed = resolved.trim();
+    let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return;
+    };
+    if matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "bearer" | "basic" | "token"
+    ) {
+        let token = rest.trim();
+        if token.len() >= MIN_SCRUBBED_SECRET_BYTES {
+            sensitive_values.insert(token.to_string());
+        }
+    }
+}
+
+fn collect_uri_userinfo_credentials(
+    value: &str,
+    sensitive_values: &mut BTreeSet<String>,
+) -> bool {
+    let mut found = false;
+    let mut search_from = 0usize;
+    while let Some(rel) = value.get(search_from..).and_then(|s| s.find("://")) {
+        let sep = search_from.saturating_add(rel);
+        let scheme_start = value
+            .get(..sep)
+            .and_then(|prefix| {
+                prefix.rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            })
+            .map_or(0, |idx| idx.saturating_add(1));
+        let scheme = value.get(scheme_start..sep).unwrap_or("");
+        let valid_scheme = scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic);
+        let after_scheme = sep.saturating_add(3);
+        search_from = after_scheme;
+        if !valid_scheme {
+            continue;
+        }
+        let rest = value.get(after_scheme..).unwrap_or("");
+        let authority_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let authority = rest.get(..authority_end).unwrap_or("");
+        let Some(at_pos) = authority.rfind('@') else {
+            continue;
+        };
+        let userinfo = authority.get(..at_pos).unwrap_or("");
+        let host = authority.get(at_pos.saturating_add(1)..).unwrap_or("");
+        if userinfo.is_empty() || host.is_empty() {
+            continue;
+        }
+        if let Some((_user, pass)) = userinfo.split_once(':') {
+            if !pass.is_empty() {
+                found = true;
+                if userinfo.len() >= MIN_SCRUBBED_SECRET_BYTES {
+                    sensitive_values.insert(userinfo.to_string());
+                }
+                if pass.len() >= MIN_SCRUBBED_SECRET_BYTES {
+                    sensitive_values.insert(pass.to_string());
+                }
+            }
+        } else if looks_like_credential_literal(userinfo) {
+            found = true;
+            if userinfo.len() >= MIN_SCRUBBED_SECRET_BYTES {
+                sensitive_values.insert(userinfo.to_string());
+            }
+        }
+    }
+    found
+}
+
 fn should_collect_resolved_value(field_key: &str, resolved: &str, had_refs: bool) -> bool {
     if resolved.len() < MIN_SCRUBBED_SECRET_BYTES {
         return false;
@@ -383,7 +476,7 @@ fn should_collect_resolved_value(field_key: &str, resolved: &str, had_refs: bool
 
 fn is_sensitive_field_name(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    [
+    let substring_match = [
         "auth",
         "token",
         "secret",
@@ -392,6 +485,10 @@ fn is_sensitive_field_name(key: &str) -> bool {
         "pwd",
         "cred",
         "cookie",
+        "session",
+        "dsn",
+        "conn",
+        "database_url",
         "private",
         "bearer",
         "jwt",
@@ -400,7 +497,13 @@ fn is_sensitive_field_name(key: &str) -> bool {
         "sig",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| lower.contains(needle));
+    if substring_match {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|segment| segment == "pat")
 }
 
 fn looks_like_credential_literal(value: &str) -> bool {
@@ -409,11 +512,28 @@ fn looks_like_credential_literal(value: &str) -> bool {
     lower.starts_with("bearer ")
         || lower.starts_with("basic ")
         || lower.starts_with("token ")
-        || trimmed.starts_with("sk-")
-        || trimmed.starts_with("ghp_")
-        || trimmed.starts_with("gho_")
-        || trimmed.starts_with("glpat-")
-        || trimmed.starts_with("xox")
+        || [
+            "sk-",
+            "sk_",
+            "pk_",
+            "rk_",
+            "figd_",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "glpat-",
+            "xoxb-",
+            "xoxp-",
+            "xox",
+            "npm_",
+            "hf_",
+            "r8_",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
 }
 
 /// User-scoped registry of External MCP Servers persisted atomically with `0600` permissions
@@ -874,11 +994,7 @@ impl ExternalMcpRegistry {
 /// and stripping trailing `.` segments so POSIX `lstat` cannot silently follow a symlink via
 /// trailing `/` or `/.`.
 fn normalize_symlink_check_path(path: &Path) -> Result<PathBuf, AcpError> {
-    let mut components: Vec<Component<'_>> = path.components().collect();
-    while components.len() > 1 && matches!(components.last(), Some(Component::CurDir)) {
-        components.pop();
-    }
-    let normalized: PathBuf = components.into_iter().collect();
+    let normalized: PathBuf = path.components().collect();
     if normalized.as_os_str().is_empty() {
         return Err(AcpError::PathTraversal {
             path: path.to_path_buf(),
@@ -1984,5 +2100,197 @@ mod tests {
             }
             other => panic!("expected Http transport, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn case_insensitive_duplicate_http_headers_are_rejected_across_parse_validate_and_upsert() {
+        // 1. JSON deserialization via acp_http_headers rejects case-insensitive duplicates.
+        let dup_json = r#"{
+            "name": "figma",
+            "enabled": true,
+            "transport": {
+                "type": "http",
+                "url": "https://mcp.figma.example/v1",
+                "headers": [
+                    {"name": "Authorization", "value": "Bearer A"},
+                    {"name": "authorization", "value": "Bearer B"}
+                ]
+            },
+            "allow_insecure_loopback": false
+        }"#;
+        let parse_err = serde_json::from_str::<ExternalMcpServer>(dup_json)
+            .expect_err("case-insensitive duplicate headers must fail deserialization");
+        assert!(parse_err.to_string().contains("duplicate HTTP header"));
+
+        // 2. Direct Rust-constructed BTreeMap with case-insensitive duplicates fails validate,
+        //    validate_mcp_server_config, upsert, and upsert_preserving_secrets.
+        let mut dup_headers = BTreeMap::new();
+        dup_headers.insert("Authorization".to_string(), "Bearer A".to_string());
+        dup_headers.insert("authorization".to_string(), "Bearer B".to_string());
+        let dup_server = ExternalMcpServer {
+            name: "figma".to_string(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers: dup_headers.clone(),
+            },
+            allow_insecure_loopback: false,
+        };
+        assert!(matches!(
+            dup_server.validate(),
+            Err(AcpError::InvalidExternalMcp {
+                field: "headers",
+                ..
+            })
+        ));
+
+        let dup_cfg = McpServerConfig {
+            name: "figma".to_string(),
+            transport: McpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers: dup_headers,
+            },
+        };
+        assert!(matches!(
+            validate_mcp_server_config(&dup_cfg),
+            Err(AcpError::InvalidProfile {
+                field: "mcp_server.headers",
+                ..
+            })
+        ));
+
+        let mut reg = ExternalMcpRegistry::empty();
+        assert!(matches!(
+            reg.upsert(dup_server.clone()),
+            Err(AcpError::InvalidExternalMcp {
+                field: "headers",
+                ..
+            })
+        ));
+
+        // Seed a valid server, then ensure upsert_preserving_secrets rejects case-insensitive
+        // duplicate incoming headers without corrupting existing state.
+        let mut clean_headers = BTreeMap::new();
+        clean_headers.insert("Authorization".to_string(), "Bearer original".to_string());
+        reg.upsert(ExternalMcpServer {
+            name: "figma".to_string(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers: clean_headers,
+            },
+            allow_insecure_loopback: false,
+        })
+        .expect("seed valid server");
+
+        assert!(matches!(
+            reg.upsert_preserving_secrets(dup_server),
+            Err(AcpError::InvalidExternalMcp {
+                field: "headers",
+                ..
+            })
+        ));
+        let preserved = reg.get("figma").expect("original server intact");
+        match &preserved.transport {
+            McpTransport::Http { headers, .. } => {
+                assert_eq!(headers.len(), 1);
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer original")
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn literal_http_headers_and_stdio_uri_or_pat_credentials_are_collected_for_scrubbing() {
+        // 1. Literal HTTP headers (including custom names like X-Figma-Pat and opaque names) are collected.
+        let mut http_headers = BTreeMap::new();
+        http_headers.insert("X-Figma-Pat".to_string(), "figd_secret_987654".to_string());
+        http_headers.insert(
+            "X-Custom-Opaque".to_string(),
+            "opaque-header-cred-4321".to_string(),
+        );
+        http_headers.insert(
+            "Authorization".to_string(),
+            "Bearer bare-token-5555".to_string(),
+        );
+        let http_srv = ExternalMcpServer {
+            name: "figma".to_string(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://mcp.figma.example/v1".to_string(),
+                headers: http_headers,
+            },
+            allow_insecure_loopback: false,
+        };
+        let (_cfg, http_secrets) = http_srv
+            .resolve_to_mcp_config_with_secrets(|_, _| None)
+            .expect("resolve http");
+        assert!(http_secrets.iter().any(|s| s == "figd_secret_987654"));
+        assert!(http_secrets.iter().any(|s| s == "opaque-header-cred-4321"));
+        assert!(http_secrets.iter().any(|s| s == "Bearer bare-token-5555"));
+        assert!(http_secrets.iter().any(|s| s == "bare-token-5555"));
+
+        // 2. Literal Stdio env vars with URI credentials, broadened sensitive names, and PAT
+        //    prefixes are collected while benign env vars (including PATH) are NOT.
+        let mut stdio_env = BTreeMap::new();
+        stdio_env.insert(
+            "DATABASE_URL".to_string(),
+            "postgres://user:supersecret@host/db".to_string(),
+        );
+        stdio_env.insert(
+            "ENDPOINT_URI".to_string(),
+            "redis://:redispass99@127.0.0.1:6379/0".to_string(),
+        );
+        stdio_env.insert("FIGMA_PAT".to_string(), "plain-pat-value-123".to_string());
+        stdio_env.insert("MISC_VAL".to_string(), "figd_secret_987654".to_string());
+        stdio_env.insert("SLACK_BOT".to_string(), "xoxb-slack-token-123".to_string());
+        stdio_env.insert("HF_VAL".to_string(), "hf_tokenvalue1234".to_string());
+        stdio_env.insert("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string());
+        stdio_env.insert("SSH_REPO".to_string(), "ssh://git@github.com/org/repo".to_string());
+
+        let stdio_srv = ExternalMcpServer {
+            name: "db-tool".to_string(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "zonda-helper".to_string(),
+                args: Vec::new(),
+                env: stdio_env,
+            },
+            allow_insecure_loopback: false,
+        };
+        let (_cfg, stdio_secrets) = stdio_srv
+            .resolve_to_mcp_config_with_secrets(|_, _| None)
+            .expect("resolve stdio");
+
+        for expected in [
+            "postgres://user:supersecret@host/db",
+            "user:supersecret",
+            "supersecret",
+            "redis://:redispass99@127.0.0.1:6379/0",
+            ":redispass99",
+            "redispass99",
+            "plain-pat-value-123",
+            "figd_secret_987654",
+            "xoxb-slack-token-123",
+            "hf_tokenvalue1234",
+        ] {
+            assert!(
+                stdio_secrets.iter().any(|s| s == expected),
+                "expected `{expected}` to be collected in {stdio_secrets:?}"
+            );
+        }
+        assert!(
+            !stdio_secrets.iter().any(|s| s == "/usr/local/bin:/usr/bin"),
+            "PATH must not be falsely matched by `pat`: {stdio_secrets:?}"
+        );
+        assert!(
+            !stdio_secrets
+                .iter()
+                .any(|s| s == "ssh://git@github.com/org/repo" || s == "git"),
+            "passwordless ssh://git@host URI must not be falsely scrubbed: {stdio_secrets:?}"
+        );
     }
 }

@@ -1446,6 +1446,7 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
                     reason: "MCP HTTP URL must use `https://` or loopback `http://`",
                 });
             }
+            let mut seen_headers = std::collections::BTreeSet::new();
             for (k, v) in headers {
                 if k.trim().is_empty()
                     || k.chars()
@@ -1454,6 +1455,12 @@ pub fn validate_mcp_server_config(cfg: &McpServerConfig) -> Result<(), AcpError>
                     return Err(AcpError::InvalidProfile {
                         field: "mcp_server.headers",
                         reason: "HTTP header name is invalid",
+                    });
+                }
+                if !seen_headers.insert(k.to_ascii_lowercase()) {
+                    return Err(AcpError::InvalidProfile {
+                        field: "mcp_server.headers",
+                        reason: "duplicate HTTP header name",
                     });
                 }
                 if v.chars().any(char::is_control) {

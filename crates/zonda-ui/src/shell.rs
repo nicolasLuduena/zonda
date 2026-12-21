@@ -3925,7 +3925,9 @@ impl ShellState {
         let existing_key_on_same_transport = existing_server.is_some_and(|srv| {
             match (self.external_mcp.transport_kind(), &srv.transport) {
                 (ExternalMcpTransportKind::Http, ExternalMcpTransport::Http { headers, .. }) => {
-                    headers.contains_key(&secret_key)
+                    headers
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(&secret_key))
                 }
                 (ExternalMcpTransportKind::Stdio, ExternalMcpTransport::Stdio { env, .. }) => {
                     env.contains_key(&secret_key)

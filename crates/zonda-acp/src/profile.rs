@@ -376,13 +376,15 @@ mod acp_http_headers {
     {
         let list = Vec::<HeaderOwned>::deserialize(deserializer)?;
         let mut map = BTreeMap::new();
+        let mut seen_lower = std::collections::BTreeSet::new();
         for header in list {
-            if map.insert(header.name.clone(), header.value).is_some() {
+            if !seen_lower.insert(header.name.to_ascii_lowercase()) {
                 return Err(D::Error::custom(format!(
                     "duplicate HTTP header `{}` in MCP server config",
                     header.name
                 )));
             }
+            map.insert(header.name, header.value);
         }
         Ok(map)
     }
