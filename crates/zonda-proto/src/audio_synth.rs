@@ -216,7 +216,7 @@ fn validate_voice_id(voice_id: &str) -> Result<(), ProtoError> {
             reason: "voice_id cannot contain NUL or control characters",
         });
     }
-    if voice_id == "."
+    if voice_id.trim() == "."
         || voice_id.contains('/')
         || voice_id.contains('\\')
         || voice_id.contains("..")
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn voice_id_rejects_single_dot_and_template_refs() {
-        for bad in [".", "..", "a/b", "${secret:tts_key}"] {
+        for bad in [".", " . ", "..", "a/b", "${secret:tts_key}"] {
             let req = AudioSynthRequest {
                 text: Some("Hello world".to_string()),
                 copy_doc_path: None,

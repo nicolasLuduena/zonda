@@ -7710,19 +7710,33 @@ async fn finalize_audio_synth_task(
             )
         }
         Err(err) => {
+            let clean_reason = match &err {
+                DaemonError::MirrorApply { reason } => reason.clone(),
+                _ => err.to_string(),
+            };
             if !is_still_active && !has_reply {
                 let maybe_ev = match (tracked_id, project_dir) {
                     (Some(request_id), Some(dir)) => Some(BridgeEvent::AudioSynthFailed {
                         project_dir: dir,
                         request_id,
-                        reason: err.to_string(),
+                        reason: clean_reason,
                     }),
                     _ => None,
                 };
                 return (maybe_ev, None);
             }
-            let (ev, lost) =
-                bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, err);
+            let (ev, lost) = match err {
+                DaemonError::MirrorApply { reason } => (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::MediaJob,
+                        reason,
+                    },
+                    None,
+                ),
+                other => {
+                    bridge_action_error(conn, ws_stream, BridgeActionErrorKind::MediaJob, other)
+                }
+            };
             (
                 Some(scope_audio_synth_error(
                     ev,

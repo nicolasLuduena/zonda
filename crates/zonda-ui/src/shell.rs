@@ -1505,9 +1505,9 @@ impl ShellState {
                     .is_none_or(|cur| mirror.revision() >= cur.revision());
                 if should_update_mirror {
                     self.active_mirror = Some(mirror);
+                    self.ws_live = ws_live;
+                    self.command_registry = command_registry;
                 }
-                self.ws_live = ws_live;
-                self.command_registry = command_registry;
                 if apply_ui_completion {
                     self.error_banner = None;
                     self.copy_doc_editor.set_error_message(None);
@@ -10300,24 +10300,39 @@ mod tests {
             "older AudioSynthCompleted revision must not regress active_mirror"
         );
 
-        // Disconnected AudioSynthFailed localizes cleanly into Spanish with zero English leak.
-        state.trigger_generate_voiceover();
-        let (req_2, _) = state
-            .pending_audio_synth
-            .clone()
-            .expect("req_2 must be pending");
-        state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
-            project_dir: proj_a,
-            request_id: req_2,
-            reason: "skills-err-disconnected".to_string(),
-        });
-        let err = state
-            .copy_doc_editor
-            .error_message()
-            .expect("localized disconnect error");
-        assert!(
-            err.contains("Zonda no está conectado") && !err.contains("skills-err-disconnected"),
-            "disconnect reason must localize via Fluent in ES, got: {err}"
-        );
+        // Disconnected and no-active-project DaemonError::MirrorApply Display strings both localize
+        // cleanly into Spanish with zero raw Display prefix or raw Fluent key leak.
+        for (sentinel, expected_es) in [
+            ("skills-err-disconnected", "Zonda no está conectado"),
+            (
+                "time-travel-err-no-active-project",
+                "No hay ningún proyecto activo",
+            ),
+        ] {
+            state.trigger_generate_voiceover();
+            let (req_id, _) = state
+                .pending_audio_synth
+                .clone()
+                .expect("voiceover request must be pending");
+            let formatted_err = crate::daemon::DaemonError::MirrorApply {
+                reason: sentinel.to_string(),
+            }
+            .to_string();
+            state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+                project_dir: proj_a.clone(),
+                request_id: req_id,
+                reason: formatted_err,
+            });
+            let err = state
+                .copy_doc_editor
+                .error_message()
+                .expect("localized AudioSynthFailed error");
+            assert!(
+                err.contains(expected_es)
+                    && !err.contains("mirror diff application error")
+                    && !err.contains(sentinel),
+                "MirrorApply sentinel `{sentinel}` must localize cleanly in ES, got: {err}"
+            );
+        }
     }
 }

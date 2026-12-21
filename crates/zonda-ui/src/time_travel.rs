@@ -274,7 +274,8 @@ pub fn validate_snapshot_id(raw: &str) -> Result<&str, &'static str> {
 pub fn localize_client_error_reason(catalog: &I18nCatalog, reason: &str) -> String {
     let trimmed = reason.trim();
     let stripped = trimmed
-        .strip_prefix("mirror diff apply failed:")
+        .strip_prefix("mirror diff application error:")
+        .or_else(|| trimmed.strip_prefix("mirror diff apply failed:"))
         .map(str::trim)
         .unwrap_or(trimmed);
     let key = match stripped {
