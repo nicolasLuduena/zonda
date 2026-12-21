@@ -624,6 +624,17 @@ impl Drop for TempArtifactGuard {
     }
 }
 
+fn effective_max_artifact_bytes(tool_kind: MediaToolKind, configured_limit: usize) -> usize {
+    match tool_kind {
+        MediaToolKind::ImageGen => configured_limit.min(MAX_COPY_IMPORT_BYTES as usize),
+        MediaToolKind::Transcribe
+        | MediaToolKind::MatteSegment
+        | MediaToolKind::AudioSynth
+        | MediaToolKind::VideoGen
+        | MediaToolKind::InpaintEdit => configured_limit,
+    }
+}
+
 struct MediaJobExecutionSpec {
     tool: MediaToolManifest,
     template_params: BTreeMap<String, Value>,
@@ -668,12 +679,16 @@ async fn run_media_job_worker(
 
     let backend = spec.tool.effective_backend();
     let backend_kind = backend.kind();
-    let max_artifact_bytes = match &backend {
-        MediaToolBackend::Subprocess(cfg) => cfg.max_output_bytes,
-        MediaToolBackend::HttpAsync(cfg) => cfg.max_download_bytes,
-    };
+    let max_artifact_bytes = effective_max_artifact_bytes(
+        spec.tool.kind,
+        match &backend {
+            MediaToolBackend::Subprocess(cfg) => cfg.max_output_bytes,
+            MediaToolBackend::HttpAsync(cfg) => cfg.max_download_bytes,
+        },
+    );
     let exec_result = match backend {
-        MediaToolBackend::Subprocess(cfg) => {
+        MediaToolBackend::Subprocess(mut cfg) => {
+            cfg.max_output_bytes = max_artifact_bytes;
             execute_subprocess_job(
                 &ctx,
                 &spec.tool.id,
@@ -688,6 +703,7 @@ async fn run_media_job_worker(
         MediaToolBackend::HttpAsync(cfg) => {
             execute_http_async_job(
                 &ctx,
+                spec.tool.kind,
                 &cfg,
                 &spec.template_params,
                 &secret_store,
@@ -1019,13 +1035,59 @@ async fn execute_subprocess_job(
 
 async fn execute_http_async_job(
     ctx: &MediaJobRunContext,
+    tool_kind: MediaToolKind,
     cfg: &HttpAsyncBackendConfig,
     params: &BTreeMap<String, Value>,
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
+    let mut env = HttpAsyncExecEnv {
+        canonical_dir: &ctx.canonical_dir,
+        http_policy: ctx.state.http_policy,
+        cancel_rx: ctx.cancel_watcher(),
+        on_progress: |p| ctx.set_running(p),
+    };
+    execute_http_async_job_with_env(&mut env, tool_kind, cfg, params, secret_store, redactions)
+        .await
+}
+
+struct HttpAsyncExecEnv<'a, F>
+where
+    F: FnMut(f32) -> bool,
+{
+    canonical_dir: &'a Path,
+    http_policy: HttpEndpointPolicy,
+    cancel_rx: watch::Receiver<bool>,
+    on_progress: F,
+}
+
+impl<F> HttpAsyncExecEnv<'_, F>
+where
+    F: FnMut(f32) -> bool,
+{
+    fn is_cancelled(&self) -> bool {
+        *self.cancel_rx.borrow()
+    }
+
+    fn cancel_watcher(&self) -> watch::Receiver<bool> {
+        self.cancel_rx.clone()
+    }
+}
+
+async fn execute_http_async_job_with_env<F>(
+    env: &mut HttpAsyncExecEnv<'_, F>,
+    tool_kind: MediaToolKind,
+    cfg: &HttpAsyncBackendConfig,
+    params: &BTreeMap<String, Value>,
+    secret_store: &UserSecretStore,
+    redactions: &mut Vec<String>,
+) -> Result<ExecutionOutcome, DaemonError>
+where
+    F: FnMut(f32) -> bool,
+{
     let deadline = Instant::now() + Duration::from_millis(cfg.timeout_ms);
-    let http_policy = ctx.state.http_policy;
+    let http_policy = env.http_policy;
+    let effective_max_download_bytes = effective_max_artifact_bytes(tool_kind, cfg.max_download_bytes);
 
     let submit_headers = resolve_headers(&cfg.submit.headers, secret_store, redactions)?;
     let submit_body = render_body_template(&cfg.submit.body_template, params, secret_store, redactions)?;
@@ -1043,7 +1105,7 @@ async fn execute_http_async_job(
         }
     };
 
-    if ctx.is_cancelled() {
+    if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
@@ -1056,7 +1118,7 @@ async fn execute_http_async_job(
         remaining_until(deadline)?,
         cfg.max_response_bytes,
         http_policy,
-        ctx.cancel_watcher(),
+        env.cancel_watcher(),
     )
     .await?
     {
@@ -1088,7 +1150,7 @@ async fn execute_http_async_job(
 
         let mut settled_json: Option<Value> = None;
         for attempt in 1..=poll_spec.max_attempts {
-            if ctx.is_cancelled() {
+            if env.is_cancelled() {
                 return Ok(ExecutionOutcome::Cancelled);
             }
             let poll_bytes = match send_bounded_http_request(
@@ -1100,7 +1162,7 @@ async fn execute_http_async_job(
                 remaining_until(deadline)?,
                 cfg.max_response_bytes,
                 http_policy,
-                ctx.cancel_watcher(),
+                env.cancel_watcher(),
             )
             .await?
             {
@@ -1117,7 +1179,7 @@ async fn execute_http_async_job(
                 } else {
                     raw_progress
                 };
-                if !ctx.set_running(normalized) {
+                if !(env.on_progress)(normalized) {
                     return Ok(ExecutionOutcome::Cancelled);
                 }
             }
@@ -1150,7 +1212,7 @@ async fn execute_http_async_job(
             }
 
             let sleep_dur = Duration::from_millis(poll_spec.interval_ms).min(remaining_until(deadline)?);
-            let mut cancel_rx = ctx.cancel_watcher();
+            let mut cancel_rx = env.cancel_watcher();
             tokio::select! {
                 biased;
                 () = wait_for_cancel(&mut cancel_rx) => {
@@ -1167,7 +1229,7 @@ async fn execute_http_async_job(
         submit_json
     };
 
-    if ctx.is_cancelled() {
+    if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
@@ -1182,9 +1244,9 @@ async fn execute_http_async_job(
             &[],
             None,
             remaining_until(deadline)?,
-            cfg.max_download_bytes,
+            effective_max_download_bytes,
             http_policy,
-            ctx.cancel_watcher(),
+            env.cancel_watcher(),
         )
         .await?
         {
@@ -1194,7 +1256,7 @@ async fn execute_http_async_job(
     } else if let Some(b64_path) = &cfg.result.result_base64_path
         && let Some(raw_b64) = extract_json_string(&final_json, b64_path)
     {
-        decode_base64_bounded(&raw_b64, cfg.max_download_bytes)?
+        decode_base64_bounded(&raw_b64, effective_max_download_bytes)?
     } else {
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "provider result missing configured result_url_path / result_base64_path",
@@ -1207,11 +1269,11 @@ async fn execute_http_async_job(
         });
     }
 
-    if ctx.is_cancelled() {
+    if env.is_cancelled() {
         return Ok(ExecutionOutcome::Cancelled);
     }
 
-    let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, &cfg.result.output_extension)?;
+    let artifact_guard = allocate_temp_artifact_path(env.canonical_dir, &cfg.result.output_extension)?;
     let out_path = artifact_guard.path().to_path_buf();
     tokio::task::spawn_blocking(move || {
         fs::write(&out_path, &artifact_bytes).map_err(|source| DaemonError::Io {
@@ -3884,6 +3946,134 @@ mod tests {
                 "--output".to_string(),
                 out_path.to_string_lossy().into_owned(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn http_async_image_gen_aborts_download_over_25_mib_before_writing_temp_file() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("proj");
+        fs::create_dir_all(&project_dir).expect("mkdir proj");
+        fs::write(project_dir.join(PROJECT_FILE_NAME), "{}").expect("write zonda.json");
+
+        // Local HTTP server: POST /submit returns a download URL whose GET response streams 26 MiB.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
+        let addr = listener.local_addr().expect("local addr");
+        let submit_url = format!("http://{addr}/submit");
+        let download_url = format!("http://{addr}/oversized.png");
+        let download_url_for_srv = download_url.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut req_buf = Vec::new();
+                let mut tmp_buf = [0u8; 1024];
+                while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut tmp_buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    req_buf.extend_from_slice(&tmp_buf[..n]);
+                }
+                let head = String::from_utf8_lossy(&req_buf);
+                if head.starts_with("POST /submit") {
+                    let body = serde_json::json!({
+                        "output": { "url": download_url_for_srv }
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                } else {
+                    let total_bytes: usize = 26 * 1024 * 1024;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {total_bytes}\r\nConnection: close\r\n\r\n"
+                    );
+                    if stream.write_all(header.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk = vec![0x42u8; 64 * 1024];
+                    let mut sent = 0usize;
+                    while sent < total_bytes {
+                        let to_send = (total_bytes - sent).min(chunk.len());
+                        if stream.write_all(&chunk[..to_send]).await.is_err() {
+                            break;
+                        }
+                        sent += to_send;
+                    }
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        // Manifest explicitly requests a 64 MiB download limit, but ImageGen must clamp to 25 MiB
+        // BEFORE reading the HTTP response body or creating any temporary file on disk.
+        let cfg = zonda_plugin::HttpAsyncBackendConfig {
+            submit: zonda_plugin::HttpSubmitSpec {
+                url: submit_url,
+                method: HttpMethod::Post,
+                headers: BTreeMap::new(),
+                body_template: serde_json::json!({ "prompt": "{prompt}" }),
+                job_id_path: None,
+            },
+            poll: None,
+            result: zonda_plugin::HttpResultSpec {
+                result_url_path: Some("output.url".to_string()),
+                result_base64_path: None,
+                output_extension: "png".to_string(),
+            },
+            timeout_ms: 15_000,
+            max_response_bytes: 1024 * 1024,
+            max_download_bytes: 64 * 1024 * 1024,
+        };
+
+        let mut params = BTreeMap::new();
+        params.insert("prompt".to_string(), serde_json::json!("giant test"));
+        let store = UserSecretStore::new();
+        let mut redactions = Vec::new();
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let mut env = HttpAsyncExecEnv {
+            canonical_dir: &project_dir,
+            http_policy: HttpEndpointPolicy::allow_loopback_for_tests(),
+            cancel_rx,
+            on_progress: |_| true,
+        };
+
+        let outcome = execute_http_async_job_with_env(
+            &mut env,
+            MediaToolKind::ImageGen,
+            &cfg,
+            &params,
+            &store,
+            &mut redactions,
+        )
+        .await;
+        let _ = srv.await;
+
+        let err = outcome.err();
+        assert!(
+            matches!(
+                err,
+                Some(DaemonError::PayloadTooLarge { max, .. }) if max == MAX_COPY_IMPORT_BYTES as usize
+            ),
+            "ImageGen HTTP download > 25 MiB must abort mid-stream with PayloadTooLarge(25 MiB), got: {err:?}"
+        );
+
+        let cache_dir = project_dir
+            .join(INTERNALS_DIR_NAME)
+            .join(CACHE_DIR_NAME)
+            .join(MEDIA_JOBS_CACHE_DIR_NAME);
+        assert!(
+            !cache_dir.exists(),
+            "aborted oversized HTTP download must never create or write temporary files in .zonda/cache/media_jobs"
         );
     }
 }

@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     CaptionAnimationMode, CaptionEasing, CaptionOutlineStyle, CaptionPillScope, CaptionPillStyle,
-    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat, ShaderKind,
-    ShaderParamSpec, ShaderParamValue, TextAlignment,
+    CaptionScaleCurve, CaptionShadowStyle, CaptionStyle, ColorRgba, ExportFormat,
+    MAX_COPY_IMPORT_BYTES, ShaderKind, ShaderParamSpec, ShaderParamValue, TextAlignment,
 };
 use zonda_time::FrameRate;
 
@@ -18,10 +18,9 @@ use crate::media_tool::{
     MediaToolManifest, MediaToolOutputFormat,
 };
 use crate::media_tool_general::{
-    DEFAULT_HTTP_MAX_DOWNLOAD_BYTES, DEFAULT_HTTP_MAX_POLL_ATTEMPTS,
-    DEFAULT_HTTP_MAX_RESPONSE_BYTES, DEFAULT_HTTP_POLL_INTERVAL_MS, HttpAsyncBackendConfig,
-    HttpMethod, HttpPollSpec, HttpResultSpec, HttpSubmitSpec, MediaToolBackend,
-    SubprocessBackendConfig,
+    DEFAULT_HTTP_MAX_POLL_ATTEMPTS, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+    DEFAULT_HTTP_POLL_INTERVAL_MS, HttpAsyncBackendConfig, HttpMethod, HttpPollSpec,
+    HttpResultSpec, HttpSubmitSpec, MediaToolBackend, SubprocessBackendConfig,
 };
 use crate::shader_pack::{ShaderPackEntry, ShaderPackManifest};
 use crate::skill::{
@@ -300,7 +299,7 @@ pub fn starter_image_gen_byok_manifest() -> MediaToolManifest {
             },
             timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
             max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
-            max_download_bytes: DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+            max_download_bytes: MAX_COPY_IMPORT_BYTES as usize,
         })),
     }
 }

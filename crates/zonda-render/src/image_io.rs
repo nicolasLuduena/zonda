@@ -194,17 +194,7 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     decode_image_bytes_bounded(bytes)
 }
 
-/// Validates and fully decodes bounded raster bytes strictly as PNG, JPEG, or WebP with pre-decode
-/// dimension and allocation limits, returning `(width, height, canonical_extension)`.
-///
-/// Full pixel decoding guarantees that malformed bitstreams (for example header-only JPEGs without
-/// scan data, truncated WebP payloads, or PNGs with corrupt IDAT chunks) are rejected before import.
-pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str), RenderError> {
-    if bytes.is_empty() {
-        return Err(RenderError::ImageDecode {
-            message: "raster image payload is empty".to_string(),
-        });
-    }
+fn bounded_image_reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>, RenderError> {
     if (bytes.len() as u64) > MAX_COPY_IMPORT_BYTES {
         return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
             actual: bytes.len() as u64,
@@ -217,6 +207,27 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
         .map_err(|err| RenderError::ImageDecode {
             message: err.to_string(),
         })?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CANVAS_DIMENSION);
+    limits.max_image_height = Some(MAX_CANVAS_DIMENSION);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader)
+}
+
+/// Validates and fully decodes bounded raster bytes strictly as PNG, JPEG, or WebP with pre-decode
+/// dimension and allocation limits, returning `(width, height, canonical_extension)`.
+///
+/// Full pixel decoding guarantees that malformed bitstreams (for example header-only JPEGs without
+/// scan data, truncated WebP payloads, or PNGs with corrupt IDAT chunks) are rejected before import.
+pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static str), RenderError> {
+    if bytes.is_empty() {
+        return Err(RenderError::ImageDecode {
+            message: "raster image payload is empty".to_string(),
+        });
+    }
+
+    let reader = bounded_image_reader(bytes)?;
     let canonical_ext = match reader.format() {
         Some(ImageFormat::Png) => "png",
         Some(ImageFormat::Jpeg) => "jpg",
@@ -227,12 +238,6 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
             });
         }
     };
-
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_CANVAS_DIMENSION);
-    limits.max_image_height = Some(MAX_CANVAS_DIMENSION);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
 
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
         message: err.to_string(),
@@ -288,24 +293,7 @@ pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, 
 }
 
 fn decode_image_bytes_bounded(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
-    if (bytes.len() as u64) > MAX_COPY_IMPORT_BYTES {
-        return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
-            actual: bytes.len() as u64,
-            max: MAX_COPY_IMPORT_BYTES,
-        }));
-    }
-
-    let mut reader = ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| RenderError::ImageDecode {
-            message: err.to_string(),
-        })?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_CANVAS_DIMENSION);
-    limits.max_image_height = Some(MAX_CANVAS_DIMENSION);
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    reader.limits(limits);
-
+    let reader = bounded_image_reader(bytes)?;
     let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
         message: err.to_string(),
     })?;

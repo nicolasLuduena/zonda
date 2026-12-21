@@ -980,7 +980,9 @@ impl ShellState {
                 }
             }
             BridgeEvent::Disconnected { reason } => {
-                self.image_gen_drawer.set_tools(Vec::new());
+                self.image_gen_drawer.clear_for_project_switch();
+                self.image_gen_prompt_edit = TextEdit::default();
+                self.image_gen_negative_edit = TextEdit::default();
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
                 self.chat_pending_attachments.clear();
@@ -1062,7 +1064,9 @@ impl ShellState {
                     self.export_drawer.clear_for_project_switch();
                     self.export_starts_pending = 0;
                     self.media_jobs.clear_for_project_switch();
-                    self.image_gen_drawer.set_tools(Vec::new());
+                    self.image_gen_drawer.clear_for_project_switch();
+                    self.image_gen_prompt_edit = TextEdit::default();
+                    self.image_gen_negative_edit = TextEdit::default();
                     if self.active_mirror.is_some()
                         && matches!(self.status, DaemonStatus::Connected { .. })
                     {
@@ -1931,16 +1935,13 @@ impl ShellState {
                     BridgeActionErrorKind::MediaJob => "media-jobs-action-failed",
                 };
                 let msg = self.catalog.lookup_args(key, &args);
-                if matches!(
-                    kind,
-                    BridgeActionErrorKind::Secrets | BridgeActionErrorKind::MediaJob
-                ) {
+                if kind == BridgeActionErrorKind::Secrets
+                    || (kind == BridgeActionErrorKind::MediaJob && self.providers_drawer.is_open())
+                {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
                 }
-                if matches!(kind, BridgeActionErrorKind::MediaJob)
-                    && self.image_gen_drawer.is_open()
-                {
+                if kind == BridgeActionErrorKind::MediaJob && self.image_gen_drawer.is_open() {
                     self.image_gen_drawer.set_status_message(None);
                     self.image_gen_drawer.set_error_message(Some(msg.clone()));
                 }
@@ -3524,6 +3525,8 @@ impl ShellState {
         if self.image_gen_drawer.is_open() {
             self.close_image_gen_drawer();
         }
+        self.providers_drawer.set_status_message(None);
+        self.providers_drawer.set_error_message(None);
         self.providers_drawer.open();
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             self.bridge.send_async(BridgeCommand::ListSecrets);
@@ -3591,6 +3594,8 @@ impl ShellState {
         if self.providers_drawer.is_open() {
             self.close_providers_drawer();
         }
+        self.image_gen_drawer.set_status_message(None);
+        self.image_gen_drawer.set_error_message(None);
         self.image_gen_drawer.open();
         if matches!(self.status, DaemonStatus::Connected { .. }) {
             self.bridge.send_async(BridgeCommand::ListMediaTools);
@@ -10029,5 +10034,53 @@ mod tests {
         state.open_providers_drawer();
         assert!(state.providers_drawer.is_open());
         assert!(!state.palette.is_open());
+    }
+
+    #[test]
+    fn image_gen_errors_do_not_leak_into_providers_drawer_and_clear_on_switch_or_disconnect() {
+        let mirror = build_test_mirror(1, "Alpha", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror);
+
+        // 1. A MediaJob error while Generate Image drawer is open must NOT leak into Providers & Keys.
+        state.open_image_gen_drawer();
+        assert!(state.image_gen_drawer.is_open());
+        assert!(!state.providers_drawer.is_open());
+        state.apply_bridge_event(BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::MediaJob,
+            reason: "tool rejected prompt".to_string(),
+        });
+        assert!(state.image_gen_drawer.error_message().is_some());
+        assert_eq!(
+            state.providers_drawer.error_message(),
+            None,
+            "MediaJob failure while Generate Image is open must not leak into Providers & Keys"
+        );
+
+        // Switching to Providers & Keys clears any stale banners cleanly.
+        state.open_providers_drawer();
+        assert!(state.providers_drawer.is_open());
+        assert_eq!(state.providers_drawer.error_message(), None);
+
+        // 2. Disconnecting wipes Generate Image drawer tools, drafts, and banners.
+        state.open_image_gen_drawer();
+        state.image_gen_drawer.set_tools(vec![crate::daemon::MediaToolSummary {
+            id: "mock.img".to_string(),
+            name: "Mock Image".to_string(),
+            kind: "image_gen".to_string(),
+            backend_kind: "subprocess".to_string(),
+        }]);
+        state.image_gen_prompt_edit.text = "draft prompt".to_string();
+        state.image_gen_negative_edit.text = "draft negative".to_string();
+        state.image_gen_drawer.set_status_message(Some("Started".to_string()));
+        state.image_gen_drawer.set_error_message(Some("Error".to_string()));
+
+        state.apply_bridge_event(BridgeEvent::Disconnected {
+            reason: "daemon stopped".to_string(),
+        });
+        assert!(!state.image_gen_drawer.has_configured_tools());
+        assert!(state.image_gen_prompt_edit.text.is_empty());
+        assert!(state.image_gen_negative_edit.text.is_empty());
+        assert_eq!(state.image_gen_drawer.status_message(), None);
+        assert_eq!(state.image_gen_drawer.error_message(), None);
     }
 }

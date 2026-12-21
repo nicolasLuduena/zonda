@@ -254,7 +254,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
     if s.image_gen_drawer.has_configured_tools() {
         let gen_label = s.catalog.lookup("image-gen-open-button");
         let btn_generate = ellipsize_button(
-            zonda_button_primary(gen_label.clone(), &s.kit).control_size(ControlSize::Large),
+            zonda_button_secondary(gen_label.clone(), &s.kit).control_size(ControlSize::Large),
             gen_label,
         )
         .on_press(|s: &mut ShellState, tx: &mut Tx| {

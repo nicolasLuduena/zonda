@@ -501,21 +501,19 @@ impl AgentHost for DaemonAgentHost {
                         .map_err(|source| AcpError::MalformedJson { source })
                 }
                 "image_gen" => {
-                    let request: ImageGenRequest = serde_json::from_value(if args.is_null() {
-                        json!({})
-                    } else {
-                        args
-                    })
-                    .map_err(|err| AcpError::HostRejected {
-                        reason: format!("invalid image_gen args: {err}"),
-                    })?;
+                    if !args.is_object() {
+                        return Err(AcpError::HostRejected {
+                            reason: "image_gen args must be a JSON object".to_string(),
+                        });
+                    }
+                    let request: ImageGenRequest =
+                        serde_json::from_value(args).map_err(|err| AcpError::HostRejected {
+                            reason: format!("invalid image_gen args: {err}"),
+                        })?;
                     request.validate().map_err(|err| AcpError::HostRejected {
                         reason: err.to_string(),
                     })?;
-                    let res =
-                        run_image_gen_for_state(&self.state, &canonical_dir, request, None, None)
-                            .await
-                            .map_err(map_daemon_error)?;
+                    let res = self.generate_image(project_dir, request, None).await?;
                     serde_json::to_value(res).map_err(|source| AcpError::MalformedJson { source })
                 }
                 other => Err(AcpError::HostRejected {
@@ -1675,20 +1673,7 @@ fn parse_transcribe_args(
 fn parse_image_gen_args(
     args_obj: &serde_json::Map<String, Value>,
 ) -> Result<ImageGenRequest, McpCallFailure> {
-    reject_unknown_arg_keys(
-        args_obj,
-        &[
-            "tool_id",
-            "prompt",
-            "negative_prompt",
-            "width",
-            "height",
-            "aspect_ratio",
-            "seed",
-            "reference_asset_ids",
-            "placement",
-        ],
-    )?;
+    // `ImageGenRequest` carries `#[serde(deny_unknown_fields)]`, so serde rejects unknown keys.
     let request: ImageGenRequest = serde_json::from_value(Value::Object(args_obj.clone()))
         .map_err(|err| {
             McpCallFailure::ToolError(format!("invalid generate_image arguments: {err}"))
