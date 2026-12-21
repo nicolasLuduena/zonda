@@ -144,7 +144,7 @@ fn seed_ui_project(project_path: &Path, mock_tool_bin: Option<&Path>) -> PathBuf
         let manifest_path = canonical
             .join("plugins")
             .join("mock-ui-image")
-            .join("media-tool.json");
+            .join("tool.json");
         fs::create_dir_all(manifest_path.parent().expect("parent")).expect("mkdir plugin dir");
         let manifest = json!({
             "schema_version": 1,

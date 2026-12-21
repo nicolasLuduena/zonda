@@ -727,7 +727,7 @@ async fn e2e_image_gen_http_endpoint_runs_subprocess_and_http_async_with_provena
         .await
         .expect("start subprocess image_gen job");
     assert_eq!(sub_resp.job.tool_id, "mock.image.sub");
-    assert_eq!(sub_resp.job.tool_kind, "image_gen");
+    assert_eq!(sub_resp.job.tool_kind, MediaToolKind::ImageGen);
 
     let (sub_events, sub_saw_diff) = collect_media_job_events_until_terminal(
         &mut ws,
@@ -760,8 +760,8 @@ async fn e2e_image_gen_http_endpoint_runs_subprocess_and_http_async_with_provena
         .get(&sub_asset_id)
         .expect("Smart Media entry created");
     assert_eq!(sub_media.storage, MediaStorage::CopiedAsset);
-    assert_eq!(sub_media.width, 4);
-    assert_eq!(sub_media.height, 4);
+    assert_eq!(sub_media.width, 32);
+    assert_eq!(sub_media.height, 32);
     assert_eq!(sub_media.sha256, fixture_sha);
 
     assert!(proj_after_sub.ext.contains_key(MEDIA_PROVENANCE_EXT_NAMESPACE));
@@ -1125,8 +1125,8 @@ async fn e2e_connected_mock_acp_agent_discovers_generates_places_and_renders_fra
     assert_eq!(gen_result.tool_id, "mock.acp.image");
     assert!(!gen_result.asset_id.is_empty());
     assert!(gen_result.relative_path.starts_with(&format!("{ASSETS_DIR_NAME}/")));
-    assert_eq!(gen_result.width, 4);
-    assert_eq!(gen_result.height, 4);
+    assert_eq!(gen_result.width, 32);
+    assert_eq!(gen_result.height, 32);
     assert_eq!(gen_result.sha256, fixture_sha);
     let placed_layer_id = gen_result
         .layer_id
