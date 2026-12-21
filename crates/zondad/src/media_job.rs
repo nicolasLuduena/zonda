@@ -27,8 +27,8 @@ use tokio::process::Command;
 use tokio::sync::{Semaphore, broadcast, watch};
 use tokio::task::JoinHandle;
 use zonda_doc::{
-    DocError, INTERNALS_DIR_NAME, MediaStorage, SmartMedia, resolve_smart_media_path,
-    validate_identifier, validate_json_depth, validate_no_traversal,
+    DocError, INTERNALS_DIR_NAME, MediaStorage, PROJECT_FILE_NAME, SmartMedia,
+    resolve_smart_media_path, validate_identifier, validate_json_depth, validate_no_traversal,
 };
 use zonda_media::{ImportOptions, smart_media_import};
 use zonda_plugin::{
@@ -449,7 +449,7 @@ fn update_running_progress(
     canonical_dir: &Path,
     job_id: &str,
     progress: f32,
-) {
+) -> bool {
     let clamped = if progress.is_finite() {
         progress.clamp(0.0, 1.0)
     } else {
@@ -457,19 +457,20 @@ fn update_running_progress(
     };
     let mut store = lock_store(store);
     let Some(entry) = store.find_mut(canonical_dir, job_id) else {
-        return;
+        return false;
     };
     if entry.record.state.is_terminal() {
-        return;
+        return false;
     }
     if let MediaJobState::Running { progress: prev } = entry.record.state
         && clamped < prev
     {
-        return;
+        return true;
     }
     entry.record.state = MediaJobState::Running { progress: clamped };
     entry.record.updated_at = now_rfc3339();
     emit_media_job_ws(ws_tx, ws_sequence, &entry.record);
+    true
 }
 
 impl MediaJobRunContext {
@@ -481,7 +482,12 @@ impl MediaJobRunContext {
         self.cancel_rx.clone()
     }
 
-    fn set_running(&self, progress: f32) {
+    /// Transitions the job into `Running` (or updates progress) atomically under the job store
+    /// lock. Returns `false` if the job was already cancelled, removed, or otherwise terminal.
+    fn set_running(&self, progress: f32) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
         update_running_progress(
             &self.store,
             &self.ws_tx,
@@ -489,7 +495,7 @@ impl MediaJobRunContext {
             &self.canonical_dir,
             self.job_id.as_str(),
             progress,
-        );
+        )
     }
 
     fn finish_terminal(&self, state: MediaJobState) {
@@ -549,7 +555,10 @@ async fn run_media_job_worker(
     };
     let mut redactions = secret_store.all_secret_values_for_redaction();
 
-    ctx.set_running(0.0);
+    if !ctx.set_running(0.0) {
+        ctx.finish_terminal(MediaJobState::Cancelled);
+        return;
+    }
 
     let backend = tool.effective_backend();
     let backend_kind = backend.kind();
@@ -628,6 +637,10 @@ async fn execute_subprocess_job(
     secret_store: &UserSecretStore,
     redactions: &mut Vec<String>,
 ) -> Result<ExecutionOutcome, DaemonError> {
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
+    }
+
     let ext = cfg.output_extension.as_deref().unwrap_or("bin");
     let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, ext)?;
     let uses_output_file = cfg
@@ -640,7 +653,6 @@ async fn execute_subprocess_job(
         params,
         input_media_path,
         artifact_guard.path(),
-        redactions,
     )?;
 
     let mut resolved_env: Vec<(String, String)> = Vec::with_capacity(cfg.env.len());
@@ -648,7 +660,7 @@ async fn execute_subprocess_job(
     for (k, raw_val) in &cfg.env {
         let (resolved, secrets) =
             secret_store.resolve_template_tracking(raw_val, &mut env_lookup)?;
-        redactions.extend(secrets);
+        push_unique_redactions(redactions, secrets);
         resolved_env.push((k.clone(), resolved));
     }
 
@@ -697,7 +709,7 @@ async fn execute_subprocess_job(
                 && let Ok(val) = rest.trim().parse::<f32>()
                 && val.is_finite()
             {
-                update_running_progress(
+                let _ = update_running_progress(
                     &store_progress,
                     &ws_tx_progress,
                     &ws_seq_progress,
@@ -970,7 +982,9 @@ async fn execute_http_async_job(
                 } else {
                     raw_progress
                 };
-                ctx.set_running(normalized);
+                if !ctx.set_running(normalized) {
+                    return Ok(ExecutionOutcome::Cancelled);
+                }
             }
 
             let status_str = extract_json_string(&poll_json, &poll_spec.status_path).ok_or(
@@ -1056,6 +1070,10 @@ async fn execute_http_async_job(
         return Err(DaemonError::InvalidMediaToolRequest {
             reason: "downloaded media artifact is empty",
         });
+    }
+
+    if ctx.is_cancelled() {
+        return Ok(ExecutionOutcome::Cancelled);
     }
 
     let artifact_guard = allocate_temp_artifact_path(&ctx.canonical_dir, &cfg.result.output_extension)?;
@@ -1267,6 +1285,27 @@ fn sanitize_json_value(value: &Value, redactions: &[String], depth: usize) -> Va
     }
 }
 
+fn push_unique_redactions(redactions: &mut Vec<String>, secrets: Vec<String>) {
+    for secret in secrets {
+        if !redactions.contains(&secret) {
+            redactions.push(secret);
+        }
+    }
+}
+
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut total = 0usize;
+    for b in s.bytes() {
+        let escaped = match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+        total = total.saturating_add(escaped);
+    }
+    total
+}
+
 fn consume_byte_budget(
     budget: &mut usize,
     bytes: usize,
@@ -1294,7 +1333,9 @@ fn account_json_value_bytes(
         Value::Null => consume_byte_budget(budget, 4, reason),
         Value::Bool(b) => consume_byte_budget(budget, if *b { 4 } else { 5 }, reason),
         Value::Number(n) => consume_byte_budget(budget, n.to_string().len(), reason),
-        Value::String(s) => consume_byte_budget(budget, s.len().saturating_add(2), reason),
+        Value::String(s) => {
+            consume_byte_budget(budget, json_escaped_str_len(s).saturating_add(2), reason)
+        }
         Value::Array(items) => {
             consume_byte_budget(budget, items.len().saturating_add(2), reason)?;
             for item in items {
@@ -1305,7 +1346,7 @@ fn account_json_value_bytes(
         Value::Object(map) => {
             consume_byte_budget(budget, 2, reason)?;
             for (k, v) in map {
-                consume_byte_budget(budget, k.len().saturating_add(4), reason)?;
+                consume_byte_budget(budget, json_escaped_str_len(k).saturating_add(4), reason)?;
                 account_json_value_bytes(v, budget, depth + 1, reason)?;
             }
             Ok(())
@@ -1379,7 +1420,6 @@ fn render_general_subprocess_argv(
     params: &BTreeMap<String, Value>,
     input_media_path: Option<&Path>,
     output_path: &Path,
-    _redactions: &mut Vec<String>,
 ) -> Result<Vec<OsString>, DaemonError> {
     validate_no_traversal(output_path)?;
     if let Some(inp) = input_media_path {
@@ -1531,7 +1571,7 @@ fn resolve_headers(
                 reason: "resolved HTTP header value contains forbidden CR/LF/NUL characters",
             });
         }
-        redactions.extend(secrets);
+        push_unique_redactions(redactions, secrets);
         out.push((k.clone(), resolved));
     }
     Ok(out)
@@ -1589,7 +1629,7 @@ fn render_body_template_inner(
                 let is_dollar_ref = open > 0 && rest.as_bytes().get(open - 1) == Some(&b'$');
                 let prefix_end = if is_dollar_ref { open - 1 } else { open };
                 if let Some(prefix) = rest.get(..prefix_end) {
-                    consume_byte_budget(budget, prefix.len(), BODY_LIMIT_ERR)?;
+                    consume_byte_budget(budget, json_escaped_str_len(prefix), BODY_LIMIT_ERR)?;
                     out.push_str(prefix);
                 }
                 let after = rest.get(open + 1..).unwrap_or("");
@@ -1609,17 +1649,30 @@ fn render_body_template_inner(
                     let raw_ref = format!("${{{key}}}");
                     let (resolved, secrets) =
                         secret_store.resolve_template_tracking(&raw_ref, &mut env_lookup)?;
-                    redactions.extend(secrets);
-                    consume_byte_budget(budget, resolved.len(), BODY_LIMIT_ERR)?;
+                    push_unique_redactions(redactions, secrets);
+                    consume_byte_budget(budget, json_escaped_str_len(&resolved), BODY_LIMIT_ERR)?;
                     out.push_str(&resolved);
                 } else if let Some(val) = params.get(key) {
-                    let formatted = format_json_scalar_bounded(val, *budget, BODY_LIMIT_ERR)?;
-                    consume_byte_budget(budget, formatted.len(), BODY_LIMIT_ERR)?;
-                    out.push_str(&formatted);
+                    if let Value::String(param_str) = val {
+                        consume_byte_budget(
+                            budget,
+                            json_escaped_str_len(param_str),
+                            BODY_LIMIT_ERR,
+                        )?;
+                        out.push_str(param_str);
+                    } else {
+                        let formatted = format_json_scalar_bounded(val, *budget, BODY_LIMIT_ERR)?;
+                        consume_byte_budget(
+                            budget,
+                            json_escaped_str_len(&formatted),
+                            BODY_LIMIT_ERR,
+                        )?;
+                        out.push_str(&formatted);
+                    }
                 }
                 rest = after.get(close + 1..).unwrap_or("");
             }
-            consume_byte_budget(budget, rest.len(), BODY_LIMIT_ERR)?;
+            consume_byte_budget(budget, json_escaped_str_len(rest), BODY_LIMIT_ERR)?;
             out.push_str(rest);
             Ok(Value::String(out))
         }
@@ -1642,7 +1695,11 @@ fn render_body_template_inner(
             consume_byte_budget(budget, 2, BODY_LIMIT_ERR)?;
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                consume_byte_budget(budget, k.len().saturating_add(4), BODY_LIMIT_ERR)?;
+                consume_byte_budget(
+                    budget,
+                    json_escaped_str_len(k).saturating_add(4),
+                    BODY_LIMIT_ERR,
+                )?;
                 out.insert(
                     k.clone(),
                     render_body_template_inner(
@@ -2333,6 +2390,39 @@ fn allocate_temp_artifact_path(
     canonical_project_dir: &Path,
     ext: &str,
 ) -> Result<TempArtifactGuard, DaemonError> {
+    // Verify the project directory and its `zonda.json` still exist on disk before creating
+    // `.zonda/cache/media_jobs`, so a cancelled or racing job can never recreate a ghost project
+    // directory after `delete_project`.
+    let dir_meta = fs::symlink_metadata(canonical_project_dir).map_err(|source| DaemonError::Io {
+        path: canonical_project_dir.to_path_buf(),
+        source,
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: canonical_project_dir.to_path_buf(),
+        }));
+    }
+    if !dir_meta.is_dir() {
+        return Err(DaemonError::Doc(DocError::NotADirectory {
+            path: canonical_project_dir.to_path_buf(),
+        }));
+    }
+    let manifest_path = canonical_project_dir.join(PROJECT_FILE_NAME);
+    let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|source| DaemonError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    if manifest_meta.file_type().is_symlink() {
+        return Err(DaemonError::Doc(DocError::PathTraversal {
+            path: manifest_path,
+        }));
+    }
+    if !manifest_meta.is_file() {
+        return Err(DaemonError::NotAFile {
+            path: manifest_path,
+        });
+    }
+
     let internals = ensure_checked_subdir(canonical_project_dir, INTERNALS_DIR_NAME)?;
     let cache_dir = ensure_checked_subdir(&internals, CACHE_DIR_NAME)?;
     let jobs_dir = ensure_checked_subdir(&cache_dir, MEDIA_JOBS_CACHE_DIR_NAME)?;
@@ -2865,18 +2955,58 @@ mod tests {
             err2,
             Err(DaemonError::InvalidMediaToolRequest { .. })
         ));
+
+        // Control characters like `\x01` escape to 6 bytes (`\u0001`) in JSON and must be counted
+        // by escaped length against `MAX_HTTP_BODY_BYTES` before `serde_json::to_vec`.
+        let ctrl_count = (MAX_HTTP_BODY_BYTES / 6) + 128; // ~175 KiB raw, > 1 MiB JSON-escaped
+        let ctrl_str = "\x01".repeat(ctrl_count);
+        assert!(ctrl_str.len() < MAX_HTTP_BODY_BYTES);
+        let mut ctrl_params = BTreeMap::new();
+        ctrl_params.insert("ctrl".to_string(), json!(ctrl_str));
+
+        let err_ctrl_standalone = render_body_template(
+            &json!({ "data": "{ctrl}" }),
+            &ctrl_params,
+            &store,
+            &mut redactions,
+        );
+        assert!(
+            matches!(
+                err_ctrl_standalone,
+                Err(DaemonError::InvalidMediaToolRequest { .. })
+            ),
+            "standalone control-char param exceeding JSON-escaped cap must fail, got {err_ctrl_standalone:?}"
+        );
+
+        let err_ctrl_interp = render_body_template(
+            &json!({ "data": "prefix-{ctrl}" }),
+            &ctrl_params,
+            &store,
+            &mut redactions,
+        );
+        assert!(
+            matches!(
+                err_ctrl_interp,
+                Err(DaemonError::InvalidMediaToolRequest { .. })
+            ),
+            "interpolated control-char param exceeding JSON-escaped cap must fail, got {err_ctrl_interp:?}"
+        );
+
+        // Verify `json_escaped_str_len` matches `serde_json` escaping exactly.
+        let sample = "a\"b\\c\n\r\t\x08\x0c\x01\x1f\u{00e9}";
+        let serialized = serde_json::to_string(sample).expect("serialize sample");
+        assert_eq!(json_escaped_str_len(sample) + 2, serialized.len());
     }
 
     #[test]
     fn render_general_subprocess_argv_rejects_amplification_and_env_refs() {
         let out_path = Path::new("/tmp/zonda-out.png");
-        let mut redactions = Vec::new();
 
         // 1. Rejects `${env:...}` and `${secret:...}` defensively at render time.
         let empty_params = BTreeMap::new();
         for forbidden in ["${env:SECRET_TOKEN}", "--token=${env:API_KEY}", "${secret:K}"] {
             let tpl = vec![forbidden.to_string()];
-            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path, &mut redactions);
+            let err = render_general_subprocess_argv(&tpl, &empty_params, None, out_path);
             assert!(
                 matches!(err, Err(DaemonError::InvalidMediaToolRequest { .. })),
                 "subprocess argv render must reject `{forbidden}`, got {err:?}"
@@ -2887,8 +3017,7 @@ mod tests {
         let mut params = BTreeMap::new();
         params.insert("p".to_string(), json!("X".repeat(2048)));
         let single_arg_amp = vec!["{p}".repeat(40)];
-        let err_arg =
-            render_general_subprocess_argv(&single_arg_amp, &params, None, out_path, &mut redactions);
+        let err_arg = render_general_subprocess_argv(&single_arg_amp, &params, None, out_path);
         assert!(matches!(
             err_arg,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -2898,13 +3027,8 @@ mod tests {
         let mut params_total = BTreeMap::new();
         params_total.insert("chunk".to_string(), json!("Y".repeat(32 * 1024)));
         let multi_arg_amp = vec!["{chunk}".to_string(); 10];
-        let err_total = render_general_subprocess_argv(
-            &multi_arg_amp,
-            &params_total,
-            None,
-            out_path,
-            &mut redactions,
-        );
+        let err_total =
+            render_general_subprocess_argv(&multi_arg_amp, &params_total, None, out_path);
         assert!(matches!(
             err_total,
             Err(DaemonError::InvalidMediaToolRequest { .. })
@@ -2954,5 +3078,118 @@ mod tests {
             );
         }
         assert!(validate_remote_job_id("job_123.abc-456").is_ok());
+    }
+
+    #[test]
+    fn cancelled_queued_job_never_transitions_running_or_creates_ghost_project_dir() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let project_dir = tmp.path().join("project-to-delete");
+        fs::create_dir_all(&project_dir).expect("mkdir project");
+        fs::write(project_dir.join(PROJECT_FILE_NAME), "{}").expect("write zonda.json");
+
+        let manager = MediaJobManager::new();
+        let (ws_tx, _ws_rx) = broadcast::channel(16);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let now = now_rfc3339();
+        let job_id = MediaJobId("media-job-queued-1".to_string());
+
+        {
+            let mut store = lock_store(&manager.store);
+            store.insert_job(
+                project_dir.clone(),
+                TrackedMediaJobEntry {
+                    record: MediaJobRecord {
+                        job_id: job_id.clone(),
+                        project_dir: project_dir.to_string_lossy().into_owned(),
+                        tool_id: "user.test.tool".to_string(),
+                        tool_kind: MediaToolKind::ImageGen,
+                        backend_kind: MediaToolBackendKind::Subprocess,
+                        state: MediaJobState::Queued,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    },
+                    cancel_tx,
+                    task_handle: None,
+                },
+            );
+        }
+
+        // Cancel while Queued: transitions to Cancelled immediately and signals cancel_rx.
+        let cancel_resp = manager
+            .cancel_job(&project_dir, job_id.as_str(), &ws_tx)
+            .expect("cancel queued job");
+        assert!(cancel_resp.cancelled);
+        assert!(matches!(cancel_resp.job.state, MediaJobState::Cancelled));
+        assert!(*cancel_rx.borrow());
+        assert!(!manager.has_active_job_for_project(&project_dir));
+
+        // A racing worker calling `update_running_progress(0.0)` must observe `false` and abort
+        // before touching the project directory.
+        assert!(
+            !update_running_progress(
+                &manager.store,
+                &ws_tx,
+                &manager.ws_sequence,
+                &project_dir,
+                job_id.as_str(),
+                0.0,
+            ),
+            "cancelled queued job must reject transition to Running"
+        );
+        assert!(matches!(
+            manager
+                .get_job(&project_dir, job_id.as_str())
+                .expect("get cancelled job")
+                .job
+                .state,
+            MediaJobState::Cancelled
+        ));
+
+        // Simulate `delete_project_tool`: remove project dir and clear terminal job records.
+        fs::remove_dir_all(&project_dir).expect("remove deleted project dir");
+        manager.clear_terminal_jobs_for_project(&project_dir);
+
+        assert!(
+            !update_running_progress(
+                &manager.store,
+                &ws_tx,
+                &manager.ws_sequence,
+                &project_dir,
+                job_id.as_str(),
+                0.0,
+            ),
+            "cleared job must also reject transition to Running"
+        );
+
+        // Even if `allocate_temp_artifact_path` were invoked directly after deletion (or on a dir
+        // lacking `zonda.json`), it must fail without creating `.zonda/cache/media_jobs` or a
+        // ghost project directory.
+        assert!(
+            allocate_temp_artifact_path(&project_dir, "png").is_err(),
+            "allocate_temp_artifact_path must fail for deleted project dir"
+        );
+        assert!(
+            !project_dir.exists(),
+            "deleted project dir must never be recreated as a ghost directory"
+        );
+        assert!(
+            !project_dir
+                .join(INTERNALS_DIR_NAME)
+                .join(CACHE_DIR_NAME)
+                .join(MEDIA_JOBS_CACHE_DIR_NAME)
+                .exists(),
+            ".zonda/cache/media_jobs must never be created"
+        );
+
+        let empty_dir = tmp.path().join("not-a-project");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty_dir");
+        assert!(
+            allocate_temp_artifact_path(&empty_dir, "png").is_err(),
+            "allocate_temp_artifact_path must require existing zonda.json"
+        );
+        assert!(
+            !empty_dir.join(INTERNALS_DIR_NAME).exists(),
+            ".zonda must not be created when zonda.json is missing"
+        );
     }
 }

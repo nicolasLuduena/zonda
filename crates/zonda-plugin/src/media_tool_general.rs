@@ -47,6 +47,7 @@ pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
+const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;
 const MAX_HTTP_HEADERS: usize = 32;
 const MAX_HTTP_HEADER_VALUE_BYTES: usize = 2048;
 const MAX_POLL_STATUS_VALUES: usize = 16;
@@ -727,52 +728,36 @@ fn is_forbidden_ipv4(ip: Ipv4Addr, policy: HttpEndpointPolicy) -> bool {
 }
 
 fn is_forbidden_ipv6(ip: Ipv6Addr, policy: HttpEndpointPolicy) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_forbidden_ipv4(v4, policy);
-    }
     if ip.is_loopback() {
         return !policy.allows_loopback_for_tests();
     }
-    let [s0, s1, s2, s3, s4, s5, s6, s7] = ip.segments();
-    let is_unique_local = (s0 & 0xfe00) == 0xfc00;
-    let is_unicast_link_local = (s0 & 0xffc0) == 0xfe80;
-    let is_site_local = (s0 & 0xffc0) == 0xfec0;
-    let is_doc = s0 == 0x2001 && s1 == 0x0db8;
-    // Block IPv4-in-IPv6 transition/translation encodings (NAT64, IPv4-compatible, SIIT, 6to4,
-    // Teredo) and also check any embedded IPv4 address against `is_forbidden_ipv4`.
-    let is_nat64_well_known = s0 == 0x0064 && s1 == 0xff9b && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0;
-    let is_nat64_local = s0 == 0x0064 && s1 == 0xff9b && s2 == 0x0001;
-    let is_ipv4_compatible = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0 && s5 == 0 && (s6 != 0 || s7 != 0);
-    let is_siit_translated = s0 == 0 && s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0xffff && s5 == 0;
-    let is_6to4 = s0 == 0x2002;
+    let [s0, s1, s2, _s3, s4, s5, _s6, _s7] = ip.segments();
+    // Strictly allowlist Global Unicast (`2000::/3`) only; everything outside `2000::/3`
+    // (unspecified, loopback, IPv4-mapped, IPv4-compatible, SIIT, NAT64 `64:ff9b::/96` &
+    // `64:ff9b:1::/48`, Discard `100::/64`, ULA, link-local, site-local, multicast, and
+    // unassigned space) is rejected unconditionally.
+    if (s0 & 0xe000) != 0x2000 {
+        return true;
+    }
     let is_teredo = s0 == 0x2001 && s1 == 0x0000;
-    let has_forbidden_embedded_v4 = if is_nat64_well_known || is_ipv4_compatible || is_siit_translated {
-        let embedded = Ipv4Addr::new((s6 >> 8) as u8, s6 as u8, (s7 >> 8) as u8, s7 as u8);
-        is_forbidden_ipv4(embedded, policy)
-    } else if is_6to4 {
-        let embedded = Ipv4Addr::new((s1 >> 8) as u8, s1 as u8, (s2 >> 8) as u8, s2 as u8);
-        is_forbidden_ipv4(embedded, policy)
-    } else if is_teredo {
-        let inv6 = !s6;
-        let inv7 = !s7;
-        let embedded = Ipv4Addr::new((inv6 >> 8) as u8, inv6 as u8, (inv7 >> 8) as u8, inv7 as u8);
-        is_forbidden_ipv4(embedded, policy)
-    } else {
-        false
-    };
-    ip.is_unspecified()
-        || ip.is_multicast()
-        || is_unique_local
-        || is_unicast_link_local
-        || is_site_local
-        || is_doc
-        || is_nat64_well_known
-        || is_nat64_local
-        || is_ipv4_compatible
-        || is_siit_translated
+    let is_benchmarking = s0 == 0x2001 && s1 == 0x0002 && s2 == 0x0000;
+    let is_orchid = s0 == 0x2001 && (s1 & 0xfff0) == 0x0010;
+    let is_orchid_v2 = s0 == 0x2001 && (s1 & 0xfff0) == 0x0020;
+    let is_doc_rfc3849 = s0 == 0x2001 && s1 == 0x0db8;
+    let is_doc_rfc9637 = s0 == 0x3fff && (s1 & 0xf000) == 0x0000;
+    let is_6to4 = s0 == 0x2002;
+    // Reject all ISATAP interface identifiers unconditionally (`0000:5efe:...`, `0200:5efe:...`,
+    // etc.) to prevent embedded IPv4 SSRF over global IPv6 prefixes.
+    let is_isatap = (s4 & 0xfcff) == 0 && s5 == 0x5efe;
+
+    is_teredo
+        || is_benchmarking
+        || is_orchid
+        || is_orchid_v2
+        || is_doc_rfc3849
+        || is_doc_rfc9637
         || is_6to4
-        || is_teredo
-        || has_forbidden_embedded_v4
+        || is_isatap
 }
 
 fn is_loopback_host(host_lower: &str) -> bool {
@@ -782,7 +767,7 @@ fn is_loopback_host(host_lower: &str) -> bool {
     if let Ok(ip) = host_lower.parse::<IpAddr>() {
         return match ip {
             IpAddr::V4(v4) => v4.is_loopback(),
-            IpAddr::V6(v6) => v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()),
+            IpAddr::V6(v6) => v6.is_loopback(),
         };
     }
     false
@@ -1050,6 +1035,12 @@ fn validate_subprocess_env(env: &BTreeMap<String, String>) -> Result<(), PluginE
     }
     for (key, val) in env {
         validate_env_var_name(key, "media_tool.backend.env")?;
+        if val.len() > MAX_SUBPROCESS_ENV_VALUE_BYTES {
+            return Err(PluginError::InvalidField {
+                field: "media_tool.backend.env",
+                reason: "subprocess env value exceeds maximum allowed byte length (4096 bytes)",
+            });
+        }
         if val.contains('\0') {
             return Err(PluginError::InvalidField {
                 field: "media_tool.backend.env",
@@ -1462,29 +1453,79 @@ mod tests {
     }
 
     #[test]
+    fn rejects_oversized_subprocess_env_values() {
+        let mut env = BTreeMap::new();
+        env.insert("SAFE_VAR".to_string(), "A".repeat(MAX_SUBPROCESS_ENV_VALUE_BYTES + 1));
+        let cfg = SubprocessBackendConfig {
+            binary: "tool-bin".to_string(),
+            args_template: vec!["--out".to_string(), "{output_path}".to_string()],
+            env,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            output_extension: Some("png".to_string()),
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "subprocess env value exceeding 4096 bytes must be rejected"
+        );
+
+        let mut ok_env = BTreeMap::new();
+        ok_env.insert("SAFE_VAR".to_string(), "A".repeat(MAX_SUBPROCESS_ENV_VALUE_BYTES));
+        let ok_cfg = SubprocessBackendConfig {
+            env: ok_env,
+            ..cfg
+        };
+        assert!(ok_cfg.validate().is_ok());
+    }
+
+    #[test]
     fn rejects_non_mapped_ipv4_in_ipv6_ssrf_encodings() {
         let forbidden_ips = [
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::10.0.0.1",
             "::127.0.0.1",
             "::ffff:0:10.0.0.1",
+            "::ffff:169.254.169.254",
             "2002:0a00:0001::1",
             "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2606:4700::5efe:169.254.169.254",
+            "2606:4700::200:5efe:10.0.0.1",
+            "3fff::1",
+            "100::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
         ];
         for raw_ip in forbidden_ips {
             let ip: IpAddr = raw_ip.parse().expect("valid IPv6 literal");
             assert!(
                 is_forbidden_endpoint_ip(ip, HttpEndpointPolicy::strict()),
-                "IPv6 transition/embedded IP must be forbidden: {raw_ip}"
+                "IPv6 transition/embedded/special-use IP must be forbidden: {raw_ip}"
             );
             assert!(
                 is_forbidden_endpoint_ip(ip, HttpEndpointPolicy::allow_loopback_for_tests()),
-                "IPv6 transition/embedded IP must stay forbidden under loopback test policy: {raw_ip}"
+                "IPv6 transition/embedded/special-use IP must stay forbidden under loopback test policy: {raw_ip}"
             );
             let url = format!("https://[{raw_ip}]/v1/submit");
             assert!(
                 validate_http_endpoint_url(&url, HttpEndpointPolicy::strict()).is_err(),
                 "URL with forbidden IPv6 literal must be rejected: {url}"
+            );
+        }
+
+        // Exact ISATAP and special-use URL forms also rejected directly.
+        for bad_url in [
+            "https://[2606:4700::5efe:169.254.169.254]/latest/meta-data",
+            "https://[2606:4700::200:5efe:10.0.0.1]/",
+            "https://[3fff::1]/",
+            "https://[100::1]/",
+            "https://[2001:2::1]/",
+            "https://[2001:10::1]/",
+            "https://[2001:20::1]/",
+        ] {
+            assert!(
+                validate_http_endpoint_url(bad_url, HttpEndpointPolicy::strict()).is_err(),
+                "special-use/ISATAP IPv6 URL must be rejected: {bad_url}"
             );
         }
 
@@ -1494,6 +1535,13 @@ mod tests {
             public_v6,
             HttpEndpointPolicy::strict()
         ));
+        assert!(
+            validate_http_endpoint_url(
+                "https://[2606:4700:4700::1111]/",
+                HttpEndpointPolicy::strict()
+            )
+            .is_ok()
+        );
         assert!(
             validate_http_endpoint_url(
                 "https://[2606:4700:4700::1111]/v1/submit",

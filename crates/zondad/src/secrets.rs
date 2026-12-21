@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -26,6 +26,8 @@ const MAX_SECRETS_FILE_BYTES: usize = 256 * 1024;
 const MAX_SECRETS_JSON_DEPTH: usize = 16;
 const MAX_STORED_SECRETS: usize = 256;
 const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024;
+const MAX_TEMPLATE_SECRET_REFS: usize = 8;
+const MAX_RESOLVED_TEMPLATE_BYTES: usize = 32 * 1024;
 
 /// Masked metadata describing a stored user secret (NEVER includes raw secret value).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,8 +316,8 @@ impl UserSecretStore {
         Ok(resolved)
     }
 
-    /// Resolves `${secret:KEY}` and `${env:VAR}` references and also returns the list of resolved
-    /// secret strings so callers can redact them from error diagnostics and provenance.
+    /// Resolves `${secret:KEY}` and `${env:VAR}` references and also returns the deduplicated list
+    /// of resolved secret strings so callers can redact them from error diagnostics and provenance.
     pub(crate) fn resolve_template_tracking<F>(
         &self,
         template: &str,
@@ -324,13 +326,24 @@ impl UserSecretStore {
     where
         F: FnMut(&str) -> Option<String>,
     {
-        let mut out = String::with_capacity(template.len());
-        let mut resolved_secrets = Vec::new();
+        let mut out = String::with_capacity(template.len().min(MAX_RESOLVED_TEMPLATE_BYTES));
+        let mut resolved_secrets: BTreeSet<String> = BTreeSet::new();
+        let mut ref_count: usize = 0;
         let mut rest = template;
+
+        let push_bounded = |buf: &mut String, chunk: &str| -> Result<(), DaemonError> {
+            if buf.len().saturating_add(chunk.len()) > MAX_RESOLVED_TEMPLATE_BYTES {
+                return Err(DaemonError::InvalidSecretRequest {
+                    reason: "resolved secret/env template exceeds maximum allowed byte length (32 KiB)",
+                });
+            }
+            buf.push_str(chunk);
+            Ok(())
+        };
 
         while let Some(start) = rest.find("${") {
             if let Some(prefix) = rest.get(..start) {
-                out.push_str(prefix);
+                push_bounded(&mut out, prefix)?;
             }
             let after = rest.get(start + 2..).unwrap_or("");
             let Some(end) = after.find('}') else {
@@ -338,6 +351,12 @@ impl UserSecretStore {
                     reason: "unclosed `${...}` secret/env reference",
                 });
             };
+            ref_count = ref_count.saturating_add(1);
+            if ref_count > MAX_TEMPLATE_SECRET_REFS {
+                return Err(DaemonError::InvalidSecretRequest {
+                    reason: "template exceeds maximum allowed secret/env references (8)",
+                });
+            }
             let inner = after.get(..end).unwrap_or("");
             if let Some(secret_key) = inner.strip_prefix("secret:") {
                 validate_secret_key_name(secret_key)?;
@@ -346,8 +365,10 @@ impl UserSecretStore {
                         reference: format!("secret:{secret_key}"),
                     });
                 };
-                out.push_str(&entry.value);
-                resolved_secrets.push(entry.value.clone());
+                push_bounded(&mut out, &entry.value)?;
+                if !resolved_secrets.contains(&entry.value) {
+                    resolved_secrets.insert(entry.value.clone());
+                }
             } else if let Some(env_name) = inner.strip_prefix("env:") {
                 validate_env_ref_name(env_name)?;
                 let Some(env_val) = env_lookup(env_name) else {
@@ -360,8 +381,8 @@ impl UserSecretStore {
                         reference: format!("env:{env_name}"),
                     });
                 }
-                out.push_str(&env_val);
-                resolved_secrets.push(env_val);
+                push_bounded(&mut out, &env_val)?;
+                resolved_secrets.insert(env_val);
             } else {
                 return Err(DaemonError::InvalidSecretRequest {
                     reason: "unsupported `${...}` reference scheme (expected `${secret:...}` or `${env:...}`)",
@@ -369,8 +390,8 @@ impl UserSecretStore {
             }
             rest = after.get(end + 1..).unwrap_or("");
         }
-        out.push_str(rest);
-        Ok((out, resolved_secrets))
+        push_bounded(&mut out, rest)?;
+        Ok((out, resolved_secrets.into_iter().collect()))
     }
 
     /// Returns all raw secret values currently stored, solely for redacting diagnostics/logs.
@@ -486,5 +507,63 @@ mod tests {
         assert_eq!(redacted, "error auth=[REDACTED] and short=[REDACTED]");
         assert!(!redacted.contains("def-9999"));
         assert!(!redacted.contains("sk-abc"));
+    }
+
+    #[test]
+    fn resolve_template_tracking_rejects_amplification_and_deduplicates_redactions() {
+        let mut store = UserSecretStore::new();
+        let max_secret = "S".repeat(MAX_SECRET_VALUE_BYTES);
+        store
+            .set_secret("BIG_KEY", &max_secret)
+            .expect("set 16 KiB secret");
+        store
+            .set_secret("SMALL_KEY", "sk-short-token")
+            .expect("set small secret");
+
+        let mut no_env = |_: &str| None;
+
+        // Single 16 KiB secret plus surrounding header text fits cleanly within 32 KiB cap.
+        let (single, single_secrets) = store
+            .resolve_template_tracking("Bearer ${secret:BIG_KEY}", &mut no_env)
+            .expect("single 16 KiB secret must resolve");
+        assert_eq!(single.len(), "Bearer ".len() + MAX_SECRET_VALUE_BYTES);
+        assert_eq!(single_secrets.len(), 1);
+
+        // Repeating a 16 KiB secret 3 times exceeds 32 KiB resolved output cap before allocating.
+        let byte_amp = "${secret:BIG_KEY}".repeat(3);
+        let err_bytes = store
+            .resolve_template_tracking(&byte_amp, &mut no_env)
+            .expect_err("byte-amplified secret template must be rejected");
+        assert!(matches!(err_bytes, DaemonError::InvalidSecretRequest { .. }));
+
+        // Repeating even a short secret past MAX_TEMPLATE_SECRET_REFS (8) is rejected.
+        let ref_amp = "${secret:SMALL_KEY}".repeat(MAX_TEMPLATE_SECRET_REFS + 1);
+        let err_refs = store
+            .resolve_template_tracking(&ref_amp, &mut no_env)
+            .expect_err("template with >8 secret refs must be rejected");
+        assert!(matches!(err_refs, DaemonError::InvalidSecretRequest { .. }));
+
+        // Repeating within limits deduplicates `resolved_secrets` so it is never cloned N times.
+        let repeated_ok = "${secret:SMALL_KEY}-${secret:SMALL_KEY}-${secret:SMALL_KEY}";
+        let (resolved_ok, dedup_secrets) = store
+            .resolve_template_tracking(repeated_ok, &mut no_env)
+            .expect("3 small secret refs must resolve");
+        assert_eq!(resolved_ok, "sk-short-token-sk-short-token-sk-short-token");
+        assert_eq!(dedup_secrets, vec!["sk-short-token".to_string()]);
+
+        // Repeated `${env:...}` amplification exceeding 32 KiB is also rejected.
+        let big_env_val = "E".repeat(MAX_SECRET_VALUE_BYTES);
+        let mut big_env = |name: &str| {
+            if name == "HUGE_ENV" {
+                Some(big_env_val.clone())
+            } else {
+                None
+            }
+        };
+        let env_amp = "${env:HUGE_ENV}".repeat(3);
+        let err_env = store
+            .resolve_template_tracking(&env_amp, &mut big_env)
+            .expect_err("amplified env template must be rejected");
+        assert!(matches!(err_env, DaemonError::InvalidSecretRequest { .. }));
     }
 }

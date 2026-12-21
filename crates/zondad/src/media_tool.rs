@@ -260,7 +260,11 @@ pub(crate) async fn run_media_tool_subprocess_with_secrets(
         let mut env_lookup = |name: &str| std::env::var(name).ok();
         for (k, raw_val) in &sub_cfg.env {
             let (resolved, secrets) = store.resolve_template_tracking(raw_val, &mut env_lookup)?;
-            redactions.extend(secrets);
+            for secret in secrets {
+                if !redactions.contains(&secret) {
+                    redactions.push(secret);
+                }
+            }
             resolved_env.push((k.clone(), resolved));
         }
     }
