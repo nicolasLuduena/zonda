@@ -69,7 +69,7 @@ const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
 const STDOUT_READ_CHUNK_BYTES: usize = 8 * 1024;
 const MAX_JSON_RESPONSE_DEPTH: usize = 64;
 const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
-const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = 64 * 1024;
+const MAX_RENDERED_SUBPROCESS_ARG_BYTES: usize = zonda_proto::MAX_AUDIO_SYNTH_TEXT_BYTES + 4 * 1024;
 const MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES: usize = 256 * 1024;
 const CACHE_DIR_NAME: &str = "cache";
 const MEDIA_JOBS_CACHE_DIR_NAME: &str = "media_jobs";
@@ -258,6 +258,11 @@ impl MediaJobManager {
         req: &MediaJobStartRequest,
         input_media_path: Option<PathBuf>,
     ) -> Result<MediaJobResponse, DaemonError> {
+        if tool.kind == MediaToolKind::AudioSynth {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "AudioSynth Media Tools must be invoked via audio_synth rather than generic media-jobs/start",
+            });
+        }
         self.start_job_inner(
             state,
             canonical_dir,
@@ -1076,12 +1081,9 @@ async fn execute_http_async_job(
     };
 
     let submit_url = if cfg.submit.url.contains("{voice_id}") {
-        let raw_voice = params
-            .get("voice_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        validate_remote_job_id(raw_voice)?;
-        let expanded = cfg.submit.url.replace("{voice_id}", raw_voice);
+        let encoded_voice =
+            validate_url_path_voice_id(params.get("voice_id").and_then(Value::as_str))?;
+        let expanded = cfg.submit.url.replace("{voice_id}", &encoded_voice);
         validate_http_endpoint_url(&expanded, http_policy)?;
         expanded
     } else {
@@ -1743,30 +1745,12 @@ async fn import_and_commit_audio_synth_artifact(
 
     let build_tx = || -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
         let project = session.engine.project();
-        let mut sanitized_params = BTreeMap::new();
-        sanitized_params.insert(
-            "language".to_string(),
-            sanitize_json_value(&Value::String(spec.request.language.clone()), redactions, 0),
+        let sanitized_params = build_audio_synth_provenance_params(
+            &spec.request,
+            spec.source_copy_doc_path.as_deref(),
+            duration_ticks,
+            redactions,
         );
-        sanitized_params.insert(
-            "duration_ticks".to_string(),
-            Value::Number(duration_ticks.as_i64().into()),
-        );
-        if let Some(voice_id) = &spec.request.voice_id {
-            sanitized_params.insert(
-                "voice_id".to_string(),
-                sanitize_json_value(&Value::String(voice_id.clone()), redactions, 0),
-            );
-        }
-        if let Some(speed) = spec.request.speed {
-            sanitized_params.insert("speed".to_string(), clean_f32_json_value(speed));
-        }
-        if let Some(copy_doc_path) = &spec.source_copy_doc_path {
-            sanitized_params.insert(
-                "source_copy_doc_path".to_string(),
-                Value::String(copy_doc_path.clone()),
-            );
-        }
 
         let prov_cmd = build_provenance_ext_command(
             project,
@@ -3054,6 +3038,76 @@ fn validate_remote_job_id(id: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
+/// Validates and percent-encodes an optional `voice_id` before substituting `{voice_id}` into an
+/// `HttpAsync` `submit.url` path segment. Rejects missing/empty values and URL structure or
+/// injection characters while safely percent-encoding non-delimiter characters such as `:` or `+`.
+fn validate_url_path_voice_id(raw_voice: Option<&str>) -> Result<String, DaemonError> {
+    let voice = match raw_voice {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "HttpAsync submit.url contains {voice_id} placeholder but request.voice_id was not provided",
+            });
+        }
+    };
+    if voice.len() > zonda_proto::MAX_AUDIO_SYNTH_VOICE_ID_BYTES
+        || voice.contains("..")
+        || voice.contains("${")
+        || voice.bytes().any(|b| {
+            !b.is_ascii()
+                || b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b'@' | b'{' | b'}')
+        })
+    {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+        });
+    }
+    let mut encoded = String::with_capacity(voice.len());
+    for b in voice.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-') {
+            encoded.push(char::from(b));
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut encoded, format_args!("%{b:02X}"));
+        }
+    }
+    Ok(encoded)
+}
+
+fn build_audio_synth_provenance_params(
+    request: &AudioSynthRequest,
+    source_copy_doc_path: Option<&str>,
+    duration_ticks: Ticks,
+    redactions: &[String],
+) -> BTreeMap<String, Value> {
+    let mut sanitized_params = BTreeMap::new();
+    sanitized_params.insert(
+        "language".to_string(),
+        sanitize_json_value(&Value::String(request.language.clone()), redactions, 0),
+    );
+    sanitized_params.insert(
+        "duration_ticks".to_string(),
+        Value::Number(duration_ticks.as_i64().into()),
+    );
+    if let Some(voice_id) = &request.voice_id {
+        sanitized_params.insert(
+            "voice_id".to_string(),
+            sanitize_json_value(&Value::String(voice_id.clone()), redactions, 0),
+        );
+    }
+    if let Some(speed) = request.speed {
+        sanitized_params.insert("speed".to_string(), clean_f32_json_value(speed));
+    }
+    if let Some(copy_doc_path) = source_copy_doc_path {
+        sanitized_params.insert(
+            "source_copy_doc_path".to_string(),
+            sanitize_json_value(&Value::String(copy_doc_path.to_string()), redactions, 0),
+        );
+    }
+    sanitized_params
+}
+
 
 fn remaining_until(deadline: Instant) -> Result<Duration, DaemonError> {
     let now = Instant::now();
@@ -3954,5 +4008,338 @@ mod tests {
             !empty_dir.join(INTERNALS_DIR_NAME).exists(),
             ".zonda must not be created when zonda.json is missing"
         );
+    }
+
+    #[test]
+    fn validate_url_path_voice_id_rejects_missing_or_unsafe_and_encodes_non_delimiters() {
+        let missing = validate_url_path_voice_id(None).expect_err("missing voice_id must fail");
+        assert!(
+            matches!(missing, DaemonError::InvalidMediaToolRequest { reason } if reason.contains("not provided")),
+            "expected clear missing voice_id reason, got {missing:?}"
+        );
+        let empty = validate_url_path_voice_id(Some("")).expect_err("empty voice_id must fail");
+        assert!(matches!(
+            empty,
+            DaemonError::InvalidMediaToolRequest { .. }
+        ));
+
+        for bad in [
+            "..",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "v?foo=bar",
+            "v#frag",
+            "v%2fescape",
+            "evil@host",
+            "${secret:k}",
+            "voice{x}",
+            "has space",
+            "ctrl\nchar",
+            "café",
+        ] {
+            assert!(
+                matches!(
+                    validate_url_path_voice_id(Some(bad)),
+                    Err(DaemonError::InvalidMediaToolRequest { .. })
+                ),
+                "unsafe voice_id must be rejected: {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_url_path_voice_id(Some("21m00Tcm4TlvDq8ikWAM")).expect("plain"),
+            "21m00Tcm4TlvDq8ikWAM"
+        );
+        assert_eq!(
+            validate_url_path_voice_id(Some("provider:voice+v2")).expect("encoded"),
+            "provider%3Avoice%2Bv2"
+        );
+    }
+
+    #[test]
+    fn render_general_subprocess_argv_accepts_max_audio_synth_text_with_flag_prefix() {
+        let out_path = Path::new("/tmp/zonda-out.wav");
+        let max_text = "A".repeat(zonda_proto::MAX_AUDIO_SYNTH_TEXT_BYTES);
+        let mut params = BTreeMap::new();
+        params.insert("text".to_string(), Value::String(max_text.clone()));
+        let tpl = vec!["--text={text}".to_string(), "{output_path}".to_string()];
+        let rendered = render_general_subprocess_argv(&tpl, &params, None, None, out_path)
+            .expect("64 KiB text inside --text={text} must render within arg budget");
+        assert_eq!(rendered.len(), 2);
+        assert_eq!(rendered[0], OsString::from(format!("--text={max_text}")));
+    }
+
+    #[test]
+    fn build_audio_synth_provenance_params_sanitizes_source_copy_doc_path_and_secrets() {
+        let req = AudioSynthRequest {
+            text: None,
+            copy_doc_path: Some("docs/voiceover.md".to_string()),
+            language: "en-US".to_string(),
+            tool_id: Some("user.tts.http".to_string()),
+            voice_id: Some("voice-sk-live-secret-123".to_string()),
+            speed: Some(1.1),
+            deliverable_id: None,
+            track_id: None,
+            timeline_start_ticks: None,
+        };
+        let redactions = vec!["sk-live-secret-123".to_string()];
+        let params = build_audio_synth_provenance_params(
+            &req,
+            Some("docs/${secret:tts_key}-sk-live-secret-123.md"),
+            Ticks::from_millis(500).expect("500ms"),
+            &redactions,
+        );
+        let copy_path_val = params
+            .get("source_copy_doc_path")
+            .and_then(Value::as_str)
+            .expect("source_copy_doc_path present");
+        assert!(
+            !copy_path_val.contains("${secret:") && !copy_path_val.contains("sk-live-secret-123"),
+            "source_copy_doc_path must never persist secret templates or secret values, got: {copy_path_val:?}"
+        );
+        let voice_val = params
+            .get("voice_id")
+            .and_then(Value::as_str)
+            .expect("voice_id present");
+        assert!(
+            !voice_val.contains("sk-live-secret-123"),
+            "voice_id must redact stored secret substrings, got: {voice_val:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_async_voice_id_in_submit_url_executes_and_generic_start_rejects_audio_synth() {
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        use zonda_plugin::{
+            HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod, HttpResultSpec, HttpSubmitSpec,
+            MEDIA_TOOL_MANIFEST_FILE_NAME, MediaToolBackend, MediaToolManifest,
+            MediaToolOutputFormat, PLUGIN_MANIFEST_SCHEMA_VERSION,
+        };
+
+        use crate::client::DaemonClient;
+        use crate::server::{DaemonConfig, start_daemon_with_http_policy};
+
+        fn encode_base64_std(bytes: &[u8]) -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = u32::from(chunk.get(1).copied().unwrap_or(0));
+                let b2 = u32::from(chunk.get(2).copied().unwrap_or(0));
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(char::from(TABLE[((n >> 18) & 0x3f) as usize]));
+                out.push(char::from(TABLE[((n >> 12) & 0x3f) as usize]));
+                if chunk.len() > 1 {
+                    out.push(char::from(TABLE[((n >> 6) & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+                if chunk.len() > 2 {
+                    out.push(char::from(TABLE[(n & 0x3f) as usize]));
+                } else {
+                    out.push('=');
+                }
+            }
+            out
+        }
+
+        // Build a minimal valid 16-bit PCM mono 16kHz 250ms WAV payload.
+        let sample_rate: u32 = 16_000;
+        let num_samples: u32 = sample_rate / 4;
+        let data_bytes: u32 = num_samples * 2;
+        let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        let wav_b64 = encode_base64_std(&wav);
+
+        // Start a minimal mock TTS HTTP server capturing the exact request path.
+        let seen_paths: StdArc<StdMutex<Vec<String>>> = StdArc::new(StdMutex::new(Vec::new()));
+        let seen_paths_srv = StdArc::clone(&seen_paths);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock tts server");
+        let port = listener.local_addr().expect("local addr").port();
+        let response_json = serde_json::to_string(&json!({ "audio_base64": wav_b64 }))
+            .expect("encode mock json");
+        let server_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&buf[..n]);
+                if let Some(path) = req_text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                {
+                    seen_paths_srv
+                        .lock()
+                        .expect("lock seen_paths")
+                        .push(path.to_string());
+                }
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_json.len(),
+                    response_json
+                );
+                let _ = stream.write_all(http_resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let rt_dir = tmp.path().join("rt");
+        let cfg_dir = tmp.path().join("cfg");
+        let projects_dir = tmp.path().join("projects");
+        let plugin_dir = cfg_dir.join("plugins").join("mock-voice-url-tts");
+        fs::create_dir_all(&plugin_dir).expect("mkdir plugin");
+
+        let tool_manifest = MediaToolManifest {
+            schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.voice-url-tts.synth".to_string(),
+            name: "Voice URL Synth".to_string(),
+            version: "0.1.0".to_string(),
+            description: Some("Mock HTTP TTS using {voice_id} in submit.url".to_string()),
+            kind: MediaToolKind::AudioSynth,
+            binary: String::new(),
+            args_template: Vec::new(),
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: Some(MediaToolBackend::HttpAsync(HttpAsyncBackendConfig {
+                submit: HttpSubmitSpec {
+                    url: format!("http://127.0.0.1:{port}/v1/tts/{{voice_id}}"),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template: json!({ "text": "{text}", "language": "{language}" }),
+                    job_id_path: None,
+                },
+                poll: None,
+                result: HttpResultSpec {
+                    result_url_path: None,
+                    result_base64_path: Some("audio_base64".to_string()),
+                    output_extension: "wav".to_string(),
+                },
+                timeout_ms: 10_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 2 * 1024 * 1024,
+            })),
+        };
+        fs::write(
+            plugin_dir.join(MEDIA_TOOL_MANIFEST_FILE_NAME),
+            serde_json::to_string_pretty(&tool_manifest).expect("serialize tool manifest"),
+        )
+        .expect("write media_tool.json");
+
+        let daemon = start_daemon_with_http_policy(
+            DaemonConfig {
+                bind_addr: "127.0.0.1:0".parse().expect("addr"),
+                runtime_dir: rt_dir,
+                config_dir: Some(cfg_dir.clone()),
+                projects_dir: Some(projects_dir.clone()),
+            },
+            HttpEndpointPolicy::allow_loopback_for_tests(),
+        )
+        .await
+        .expect("start daemon");
+        let client = DaemonClient::from_discovery(daemon.discovery().clone());
+        let project_dir = projects_dir.join("voice-url-proj");
+        let _ = client
+            .new_project(
+                "Voice URL Project",
+                Some(&project_dir),
+                Some(&cfg_dir),
+                Some(&projects_dir),
+            )
+            .await
+            .expect("create project");
+
+        // 1. Generic POST /v1/media-jobs/start must reject MediaToolKind::AudioSynth.
+        let generic_err = client
+            .start_media_job(&MediaJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                tool_id: "user.voice-url-tts.synth".to_string(),
+                media_id: None,
+                params: BTreeMap::from([("text".to_string(), json!("hello"))]),
+                config_dir: Some(cfg_dir.to_string_lossy().into_owned()),
+            })
+            .await
+            .expect_err("generic start_media_job must reject AudioSynth tools");
+        assert!(
+            generic_err.to_string().contains("audio_synth")
+                || generic_err.to_string().contains("audio-synth"),
+            "unexpected generic start rejection error: {generic_err}"
+        );
+
+        // 2. Missing voice_id when submit.url contains {voice_id} fails with clear error.
+        let missing_voice_err = client
+            .audio_synth(
+                &project_dir,
+                &AudioSynthRequest {
+                    text: Some("No voice id".to_string()),
+                    copy_doc_path: None,
+                    language: "en".to_string(),
+                    tool_id: Some("user.voice-url-tts.synth".to_string()),
+                    voice_id: None,
+                    speed: None,
+                    deliverable_id: None,
+                    track_id: None,
+                    timeline_start_ticks: None,
+                },
+                Some(&cfg_dir),
+            )
+            .await
+            .expect_err("missing voice_id for {voice_id} submit.url must fail");
+        assert!(
+            missing_voice_err.to_string().contains("voice_id"),
+            "expected clear missing voice_id error, got: {missing_voice_err}"
+        );
+
+        // 3. Valid voice_id with `:` and `+` is percent-encoded cleanly into submit.url path.
+        let ok_resp = client
+            .audio_synth(
+                &project_dir,
+                &AudioSynthRequest {
+                    text: Some("Voice in URL path".to_string()),
+                    copy_doc_path: None,
+                    language: "en".to_string(),
+                    tool_id: Some("user.voice-url-tts.synth".to_string()),
+                    voice_id: Some("provider:voice+v2".to_string()),
+                    speed: None,
+                    deliverable_id: None,
+                    track_id: None,
+                    timeline_start_ticks: None,
+                },
+                Some(&cfg_dir),
+            )
+            .await
+            .expect("audio_synth with {voice_id} in submit.url must succeed");
+        assert_eq!(
+            ok_resp.result.duration_ticks,
+            Ticks::from_millis(250).expect("250ms")
+        );
+        let paths = seen_paths.lock().expect("lock seen_paths").clone();
+        assert_eq!(paths, vec!["/v1/tts/provider%3Avoice%2Bv2".to_string()]);
+
+        daemon.shutdown().await.expect("shutdown daemon");
+        server_task.abort();
     }
 }

@@ -1707,7 +1707,7 @@ pub(crate) fn view_copy_doc_editor_pane(
         let vo_label = catalog.lookup("copy-doc-generate-voiceover-btn");
         let vo_tooltip = catalog.lookup("copy-doc-generate-voiceover-tooltip");
         let vo_visible = vo_label.clone();
-        let can_synth = has_active_doc && !s.audio_synth_in_flight;
+        let can_synth = has_active_doc && !s.is_audio_synth_in_flight();
         let mut vo_btn = if can_synth {
             zonda_button_secondary(vo_label, &s.kit)
         } else {

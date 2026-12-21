@@ -234,7 +234,13 @@ impl MediaToolManifest {
                         reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
                     });
                 }
-                Some(MediaToolBackend::HttpAsync(_)) | None => {}
+                Some(MediaToolBackend::HttpAsync(_)) => {}
+                None => {
+                    return Err(PluginError::InvalidField {
+                        field: "media_tool.backend",
+                        reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
+                    });
+                }
             }
         }
 
@@ -1316,4 +1322,58 @@ fn validate_args_template(args_template: &[String]) -> Result<(), PluginError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_synth_rejects_legacy_flat_manifest_without_explicit_backend() {
+        let flat_audio_synth = MediaToolManifest {
+            schema_version: crate::PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.tts.legacy-flat".to_string(),
+            name: "Flat AudioSynth".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            kind: MediaToolKind::AudioSynth,
+            binary: "piper-tts".to_string(),
+            args_template: vec!["{audio_path}".to_string(), "{output_path}".to_string()],
+            output_format: MediaToolOutputFormat::BinaryArtifact,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: None,
+        };
+        let err = flat_audio_synth
+            .validate()
+            .expect_err("flat AudioSynth manifest with backend: None must be rejected");
+        assert!(matches!(
+            err,
+            PluginError::InvalidField {
+                field: "media_tool.backend",
+                ..
+            }
+        ));
+
+        // Legacy flat Transcribe manifests continue to validate cleanly.
+        let flat_transcribe = MediaToolManifest {
+            schema_version: crate::PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "user.whisper.legacy-flat".to_string(),
+            name: "Flat Whisper".to_string(),
+            version: "1.0.0".to_string(),
+            description: None,
+            kind: MediaToolKind::Transcribe,
+            binary: "whisper-cli".to_string(),
+            args_template: vec!["-f".to_string(), "{audio_path}".to_string()],
+            output_format: MediaToolOutputFormat::WhisperJson,
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            default_model_path: None,
+            backend: None,
+        };
+        flat_transcribe
+            .validate()
+            .expect("legacy flat Transcribe manifest must remain valid");
+    }
 }

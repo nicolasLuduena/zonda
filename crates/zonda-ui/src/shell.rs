@@ -368,7 +368,8 @@ pub(crate) struct ShellState {
     pending_select_copy_doc_id: Option<String>,
     pending_copy_notice: Option<PendingCopyNotice>,
     copy_doc_tx_in_flight: bool,
-    pub(crate) audio_synth_in_flight: bool,
+    next_audio_synth_request_id: u64,
+    pub(crate) pending_audio_synth: Option<(u64, PathBuf)>,
     switcher_expanded: bool,
     new_project_input: TextEdit,
     open_folder_input: TextEdit,
@@ -621,7 +622,8 @@ impl ShellState {
             pending_select_copy_doc_id: None,
             pending_copy_notice: None,
             copy_doc_tx_in_flight: false,
-            audio_synth_in_flight: false,
+            next_audio_synth_request_id: 1,
+            pending_audio_synth: None,
             switcher_expanded: true,
             new_project_input,
             open_folder_input,
@@ -912,7 +914,7 @@ impl ShellState {
                 self.pending_transcript_cut = None;
                 self.transcript_undo_pending = false;
                 self.copy_doc_tx_in_flight = false;
-                self.audio_synth_in_flight = false;
+                self.pending_audio_synth = None;
                 let new_dir = self
                     .active_mirror
                     .as_ref()
@@ -1003,7 +1005,7 @@ impl ShellState {
                 self.pending_select_copy_doc_id = None;
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
-                self.audio_synth_in_flight = false;
+                self.pending_audio_synth = None;
                 self.restore_in_flight = false;
                 self.force_sync_copy_doc_draft_from_input();
             }
@@ -1086,7 +1088,7 @@ impl ShellState {
                     self.pending_select_copy_doc_id = None;
                     self.pending_copy_notice = None;
                     self.copy_doc_tx_in_flight = false;
-                    self.audio_synth_in_flight = false;
+                    self.pending_audio_synth = None;
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
                     self.layout.selection_mut().selected_layer_id = None;
@@ -1266,7 +1268,6 @@ impl ShellState {
                 }
                 self.transcript_undo_pending = false;
                 self.copy_doc_tx_in_flight = false;
-                self.audio_synth_in_flight = false;
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -1395,7 +1396,6 @@ impl ShellState {
                 self.time_travel.set_notice(Some(notice));
                 self.pending_copy_notice = None;
                 self.copy_doc_tx_in_flight = false;
-                self.audio_synth_in_flight = false;
                 self.restore_in_flight = false;
                 force_copy_sync = true;
             }
@@ -1480,14 +1480,25 @@ impl ShellState {
                 ws_live,
                 command_registry,
                 result,
+                request_id,
             } => {
-                self.audio_synth_in_flight = false;
-                let is_stale = self
+                let is_active_project = self
                     .active_mirror
                     .as_ref()
-                    .is_none_or(|m| m.project_dir() != mirror.project_dir());
-                if is_stale {
+                    .is_some_and(|m| m.project_dir() == mirror.project_dir());
+                if !is_active_project {
                     return;
+                }
+                if let Some(req_id) = request_id {
+                    let matches_pending = self.pending_audio_synth.as_ref().is_some_and(
+                        |(pending_id, pending_dir)| {
+                            *pending_id == req_id && pending_dir.as_path() == mirror.project_dir()
+                        },
+                    );
+                    if !matches_pending {
+                        return;
+                    }
+                    self.pending_audio_synth = None;
                 }
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
@@ -1501,6 +1512,33 @@ impl ShellState {
                     .lookup_args("audio-synth-completed-notice", &args);
                 self.copy_doc_editor.set_status_notice(Some(notice));
                 self.bridge.send_async(BridgeCommand::ListMediaJobs);
+            }
+            BridgeEvent::AudioSynthFailed {
+                project_dir,
+                request_id,
+                reason,
+            } => {
+                let matches_pending = self.pending_audio_synth.as_ref().is_some_and(
+                    |(pending_id, pending_dir)| {
+                        *pending_id == request_id
+                            && pending_dir.as_path() == project_dir.as_path()
+                            && self
+                                .active_mirror
+                                .as_ref()
+                                .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                    },
+                );
+                if matches_pending {
+                    self.pending_audio_synth = None;
+                    let localized_reason = localize_client_error_reason(&self.catalog, &reason);
+                    let mut args = FluentArgs::new();
+                    args.set("reason", localized_reason);
+                    let msg = self.catalog.lookup_args("audio-synth-failed-notice", &args);
+                    self.copy_doc_editor.set_status_notice(None);
+                    self.copy_doc_editor.set_error_message(Some(msg.clone()));
+                    self.error_banner = Some(msg);
+                }
+                return;
             }
             BridgeEvent::ChatStateLoaded {
                 project_dir,
@@ -1838,16 +1876,12 @@ impl ShellState {
                     self.restore_in_flight = false;
                 }
                 let was_copy_doc_tx_in_flight = self.copy_doc_tx_in_flight;
-                let was_audio_synth_in_flight = self.audio_synth_in_flight;
                 if matches!(
                     kind,
                     BridgeActionErrorKind::Transaction
                         | BridgeActionErrorKind::InstantiateCopyTemplate
                 ) {
                     self.copy_doc_tx_in_flight = false;
-                }
-                if kind == BridgeActionErrorKind::MediaJob {
-                    self.audio_synth_in_flight = false;
                 }
                 let localized_reason = if matches!(
                     kind,
@@ -1936,16 +1970,7 @@ impl ShellState {
                     self.providers_drawer.set_status_message(None);
                     self.providers_drawer.set_error_message(Some(msg.clone()));
                 }
-                if kind == BridgeActionErrorKind::MediaJob && was_audio_synth_in_flight {
-                    let vo_msg = self
-                        .catalog
-                        .lookup_args("audio-synth-failed-notice", &args);
-                    self.copy_doc_editor.set_status_notice(None);
-                    self.copy_doc_editor.set_error_message(Some(vo_msg.clone()));
-                    self.error_banner = Some(vo_msg);
-                } else {
-                    self.error_banner = Some(msg.clone());
-                }
+                self.error_banner = Some(msg.clone());
                 self.time_travel.set_notice(None);
                 if matches!(
                     kind,
@@ -4179,14 +4204,19 @@ impl ShellState {
         self.trigger_redo_action();
     }
 
+    pub(crate) fn is_audio_synth_in_flight(&self) -> bool {
+        self.pending_audio_synth.is_some()
+    }
+
     pub(crate) fn trigger_generate_voiceover(&mut self) {
-        if self.audio_synth_in_flight {
+        if self.pending_audio_synth.is_some() {
             return;
         }
         self.force_sync_copy_doc_draft_from_input();
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let default_tool_id = self
             .social_copy_catalog
             .as_ref()
@@ -4205,9 +4235,15 @@ impl ShellState {
                 self.error_banner = None;
                 self.copy_doc_editor.set_error_message(None);
                 self.copy_doc_editor.set_status_notice(None);
-                self.audio_synth_in_flight = true;
-                self.bridge
-                    .send_async(BridgeCommand::AudioSynth { request });
+                let request_id = self.next_audio_synth_request_id;
+                self.next_audio_synth_request_id =
+                    self.next_audio_synth_request_id.wrapping_add(1).max(1);
+                self.pending_audio_synth = Some((request_id, project_dir.clone()));
+                self.bridge.send_async(BridgeCommand::AudioSynthTracked {
+                    project_dir,
+                    request_id,
+                    request,
+                });
             }
             Err(err_key) => {
                 let localized_reason = self.localize_copy_doc_error(&err_key);
@@ -9956,40 +9992,195 @@ mod tests {
     }
 
     #[test]
-    fn audio_synth_in_flight_blocks_double_trigger_localizes_es_errors_and_routes_daemon_errors() {
-        let mirror = build_test_mirror(1, "Initial voiceover line", "Script", false);
-        let (mut state, mut rec) = build_test_shell("es", mirror);
+    fn audio_synth_scoped_guard_survives_mirror_sync_blocks_stale_cross_project_and_unrelated_errors() {
+        let proj_a = PathBuf::from("/tmp/zonda-shell-unit-test");
+        let proj_b = PathBuf::from("/tmp/zonda-shell-unit-test-b");
+        let mirror_a = build_test_mirror(1, "Initial voiceover line", "Script", false);
+        let mirror_b = ReadOnlyMirror::from_parts_with_copy_docs(
+            proj_b.clone(),
+            1,
+            mirror_a.project().clone(),
+            BTreeMap::from([("docs/caption.md".to_string(), "Project B caption".to_string())]),
+        );
+        let (mut state, mut rec) = build_test_shell("es", mirror_a.clone());
         let _ = rec.drain_commands();
 
-        // 1. Triggering Generate Voiceover sets in-flight flag and blocks immediate double-click.
+        // 1. Triggering Generate Voiceover allocates a scoped `(request_id, project_dir)` and
+        //    blocks immediate double-clicks.
         state.trigger_generate_voiceover();
-        assert!(state.audio_synth_in_flight);
-        assert_eq!(rec.drain_commands().len(), 1);
+        let (req_1, dir_1) = state
+            .pending_audio_synth
+            .clone()
+            .expect("pending_audio_synth must be set");
+        assert_eq!(dir_1, proj_a);
+        let cmds = rec.drain_commands();
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(
+            &cmds[0],
+            BridgeCommand::AudioSynthTracked {
+                project_dir,
+                request_id,
+                ..
+            } if *project_dir == proj_a && *request_id == req_1
+        ));
         state.trigger_generate_voiceover();
         assert!(
             rec.drain_commands().is_empty(),
-            "second trigger while audio_synth_in_flight must be ignored"
+            "second trigger while pending_audio_synth is set must be ignored"
         );
 
-        // 2. Daemon MediaJob ActionError clears in-flight and routes localized message into Copy Doc editor.
+        // 2. Unrelated MirrorSynced and SnapshotRestored mid-synthesis must preserve the guard.
+        let mirror_a_rev2 = build_test_mirror(2, "Initial voiceover line", "Script", false);
+        state.apply_bridge_event(BridgeEvent::MirrorSynced {
+            mirror: mirror_a_rev2.clone(),
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync: false,
+            transcript_cut_request_id: None,
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_1, proj_a.clone())),
+            "unrelated MirrorSynced must not clear pending_audio_synth"
+        );
+        state.apply_bridge_event(BridgeEvent::SnapshotRestored {
+            mirror: mirror_a_rev2.clone(),
+            ws_live: true,
+            command_registry: None,
+            snapshot_id: "snap-1".to_string(),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_1, proj_a.clone())),
+            "SnapshotRestored must not clear pending_audio_synth"
+        );
+        state.trigger_generate_voiceover();
+        assert!(
+            rec.drain_commands().is_empty(),
+            "double-trigger must remain blocked after unrelated MirrorSynced/SnapshotRestored"
+        );
+
+        // 3. Unrelated MediaJob ActionError (e.g. ListMediaJobs/CancelMediaJob) must NOT clear
+        //    pending_audio_synth or overwrite the Copy Doc editor error banner.
         state.apply_bridge_event(BridgeEvent::ActionError {
             kind: BridgeActionErrorKind::MediaJob,
+            reason: "cancel failed".to_string(),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_1, proj_a.clone())),
+            "unrelated ActionError(MediaJob) must not clear pending_audio_synth"
+        );
+        assert!(
+            state.copy_doc_editor.error_message().is_none(),
+            "unrelated ActionError(MediaJob) must not overwrite Copy Doc editor error banner"
+        );
+
+        // 4. Scoped AudioSynthFailed for the matching request clears guard and localizes in ES.
+        state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+            project_dir: proj_a.clone(),
+            request_id: req_1,
             reason: "provider timeout".to_string(),
         });
-        assert!(!state.audio_synth_in_flight);
+        assert!(state.pending_audio_synth.is_none());
         let err = state
             .copy_doc_editor
             .error_message()
-            .expect("Copy Doc editor must receive voiceover error");
+            .expect("Copy Doc editor must receive scoped voiceover error");
         assert!(
             err.contains("Error al generar la locución") && err.contains("provider timeout"),
             "expected Spanish audio-synth-failed-notice, got: {err}"
         );
 
-        // 3. Pre-validation error with no active Copy Doc stays 100% Spanish (zero hardcoded English).
+        // 5. Switch to Project B, start a new voiceover request, and verify stale Project A
+        //    completion/failure (and stale request_id on Project B) do NOT clear Project B's guard
+        //    or leak into Project B's Copy Doc editor.
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(mirror_b.clone()),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        let _ = rec.drain_commands();
+        state.trigger_generate_voiceover();
+        let (req_2, dir_2) = state
+            .pending_audio_synth
+            .clone()
+            .expect("Project B pending_audio_synth must be set");
+        assert_eq!(dir_2, proj_b);
+        assert_ne!(req_2, req_1);
+
+        let dummy_result = zonda_proto::AudioSynthResult {
+            job_id: "job-stale-1".to_string(),
+            tool_id: "mock.tts".to_string(),
+            asset_id: "media-stale-1".to_string(),
+            relative_path: "assets/generated/stale.wav".to_string(),
+            duration_ticks: zonda_time::Ticks::from_millis(400).expect("400ms"),
+            deliverable_id: None,
+            composition_id: None,
+            track_id: None,
+            clip_id: None,
+        };
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_a_rev2,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result.clone(),
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_2, proj_b.clone())),
+            "stale cross-project AudioSynthCompleted must not clear Project B guard"
+        );
+        assert!(state.copy_doc_editor.status_notice().is_none());
+
+        state.apply_bridge_event(BridgeEvent::AudioSynthFailed {
+            project_dir: proj_a.clone(),
+            request_id: req_1,
+            reason: "stale proj-a failure".to_string(),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_2, proj_b.clone())),
+            "stale cross-project AudioSynthFailed must not clear Project B guard"
+        );
+        assert!(state.copy_doc_editor.error_message().is_none());
+
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_b.clone(),
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result.clone(),
+            request_id: Some(req_1),
+        });
+        assert_eq!(
+            state.pending_audio_synth,
+            Some((req_2, proj_b.clone())),
+            "mismatched request_id on active project must not clear newer pending_audio_synth"
+        );
+        assert!(state.copy_doc_editor.status_notice().is_none());
+
+        // Matching completion clears guard and shows localized status notice.
+        state.apply_bridge_event(BridgeEvent::AudioSynthCompleted {
+            mirror: mirror_b,
+            ws_live: true,
+            command_registry: None,
+            result: dummy_result,
+            request_id: Some(req_2),
+        });
+        assert!(state.pending_audio_synth.is_none());
+        assert!(state.copy_doc_editor.status_notice().is_some());
+
+        // 6. Pre-validation error with no active Copy Doc stays 100% Spanish (zero hardcoded English).
         state.copy_doc_editor.clear_for_project_switch();
         state.trigger_generate_voiceover();
-        assert!(!state.audio_synth_in_flight);
+        assert!(state.pending_audio_synth.is_none());
         let no_doc_err = state
             .copy_doc_editor
             .error_message()

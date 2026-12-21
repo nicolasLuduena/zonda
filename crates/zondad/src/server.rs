@@ -2616,6 +2616,11 @@ pub(crate) async fn start_media_job_for_state(
         .ok_or_else(|| PluginError::ToolNotFound {
             tool_id: req.tool_id.clone(),
         })?;
+    if resolved.tool.kind == zonda_plugin::MediaToolKind::AudioSynth {
+        return Err(DaemonError::InvalidMediaToolRequest {
+            reason: "AudioSynth Media Tools must be invoked via /v1/media-tools/audio-synth (or MCP audio_synth)",
+        });
+    }
 
     let input_media_path = {
         let mut session = session_lock.lock().await;
