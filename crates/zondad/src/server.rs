@@ -2456,12 +2456,13 @@ fn ensure_external_mcp_config_dir_not_project(cfg_dir: &Path) -> Result<(), Daem
                 .to_string(),
         })
     };
-    let effective = if cfg_dir.is_absolute() {
-        cfg_dir.to_path_buf()
+    let normalized: PathBuf = cfg_dir.components().collect();
+    let effective = if normalized.is_absolute() {
+        normalized
     } else if let Ok(cwd) = std::env::current_dir() {
-        cwd.join(cfg_dir)
+        cwd.join(&normalized)
     } else {
-        cfg_dir.to_path_buf()
+        normalized
     };
     if has_project_file_in_ancestors(&effective) {
         return Err(err());

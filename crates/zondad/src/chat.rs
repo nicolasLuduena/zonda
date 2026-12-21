@@ -552,7 +552,7 @@ impl ChatManager {
             return Err(DaemonError::Acp(AcpError::TurnInProgress));
         }
 
-        let (external_mcp_configs, _external_mcp_secrets) =
+        let (external_mcp_configs, external_mcp_secrets) =
             resolve_external_mcp_for_session(self.config_dir.as_deref())?;
         let external_mcp_changed = {
             let guard = runtime.last_external_mcp_configs.lock().await;
@@ -570,6 +570,7 @@ impl ChatManager {
                     &req.thread_id,
                     self.mcp_security.as_ref(),
                     &external_mcp_configs,
+                    &external_mcp_secrets,
                     None,
                     &thread.preferences,
                     force_respawn,
@@ -584,6 +585,7 @@ impl ChatManager {
                         &req.thread_id,
                         self.mcp_security.as_ref(),
                         &external_mcp_configs,
+                        &external_mcp_secrets,
                         None,
                         &thread.preferences,
                         true,
@@ -609,6 +611,7 @@ impl ChatManager {
                                 &req.thread_id,
                                 self.mcp_security.as_ref(),
                                 &external_mcp_configs,
+                                &external_mcp_secrets,
                                 None,
                                 &thread.preferences,
                                 true,
@@ -679,7 +682,7 @@ impl ChatManager {
                     force_respawn,
                 )
                 .await;
-                return Err(err);
+                return Err(scrub_daemon_error_secrets(err, &external_mcp_secrets));
             }
         };
 
@@ -908,6 +911,7 @@ impl ChatManager {
                 &req.thread_id,
                 self.mcp_security.as_ref(),
                 &external_mcp_configs,
+                &external_mcp_secrets,
                 session_context.as_ref(),
                 &thread.preferences,
                 force_respawn,
@@ -929,6 +933,7 @@ impl ChatManager {
                         &req.thread_id,
                         self.mcp_security.as_ref(),
                         &external_mcp_configs,
+                        &external_mcp_secrets,
                         session_context.as_ref(),
                         &thread.preferences,
                         true,
@@ -967,7 +972,7 @@ impl ChatManager {
                 let _ = store.save_thread(&previous_thread);
                 let mut profile_guard = runtime.profile.lock().await;
                 *profile_guard = previous_profile;
-                return Err(err);
+                return Err(scrub_daemon_error_secrets(err, &external_mcp_secrets));
             }
         };
         let mut initial_turn = initial_turn;
@@ -1270,6 +1275,7 @@ async fn ensure_live_session(
     thread_id: &str,
     mcp_security: Option<&SecurityState>,
     external_mcp_configs: &[McpServerConfig],
+    external_mcp_secrets: &[String],
     initial_context: Option<&RenderedSessionContext>,
     preferences: &ChatThreadPreferences,
     force_respawn: bool,
@@ -1311,7 +1317,10 @@ async fn ensure_live_session(
             if let Some(sec) = mcp_security {
                 sec.revoke_mcp_session_tokens(canonical_project, thread_id);
             }
-            return Err(DaemonError::Acp(err));
+            return Err(DaemonError::Acp(scrub_acp_error_secrets(
+                err,
+                external_mcp_secrets,
+            )));
         }
     };
     replay_saved_preferences(&spawned, preferences).await;
@@ -1478,6 +1487,87 @@ fn scrub_permission_request_secrets(
     }
 }
 
+fn scrub_acp_error_secrets(err: AcpError, secrets: &[String]) -> AcpError {
+    if secrets.is_empty() {
+        return err;
+    }
+    match err {
+        AcpError::RpcError { code, mut message } => {
+            scrub_string_secrets(&mut message, secrets);
+            AcpError::RpcError { code, message }
+        }
+        AcpError::AgentExited {
+            program,
+            mut detail,
+        } => {
+            scrub_string_secrets(&mut detail, secrets);
+            AcpError::AgentExited { program, detail }
+        }
+        AcpError::Protocol { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::Protocol { reason }
+        }
+        AcpError::HostNotFound { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::HostNotFound { reason }
+        }
+        AcpError::HostRejected { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::HostRejected { reason }
+        }
+        AcpError::InvalidConfigOption { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::InvalidConfigOption { reason }
+        }
+        AcpError::UnknownPermissionRequest { mut request_id } => {
+            scrub_string_secrets(&mut request_id, secrets);
+            AcpError::UnknownPermissionRequest { request_id }
+        }
+        AcpError::PermissionOptionNotOffered { mut option_id } => {
+            scrub_string_secrets(&mut option_id, secrets);
+            AcpError::PermissionOptionNotOffered { option_id }
+        }
+        AcpError::AttachmentRejected { mut reason } => {
+            scrub_string_secrets(&mut reason, secrets);
+            AcpError::AttachmentRejected { reason }
+        }
+        other @ (AcpError::InvalidProfile { .. }
+        | AcpError::InvalidExternalMcp { .. }
+        | AcpError::TooManyExternalMcpServers { .. }
+        | AcpError::MissingExternalMcpSecret { .. }
+        | AcpError::ExternalMcpNotFound { .. }
+        | AcpError::InvalidContext { .. }
+        | AcpError::InvalidThreadId { .. }
+        | AcpError::PathTraversal { .. }
+        | AcpError::NotAFile { .. }
+        | AcpError::NotADirectory { .. }
+        | AcpError::FileTooLarge { .. }
+        | AcpError::MessageTooLarge { .. }
+        | AcpError::NestingTooDeep { .. }
+        | AcpError::TooManyTurns { .. }
+        | AcpError::UnsupportedSchemaVersion { .. }
+        | AcpError::ThreadIdMismatch { .. }
+        | AcpError::ThreadNotFound { .. }
+        | AcpError::InvalidUtf8 { .. }
+        | AcpError::MalformedJson { .. }
+        | AcpError::TurnInProgress
+        | AcpError::SessionClosed
+        | AcpError::MockBinaryNotFound
+        | AcpError::RandomFailure { .. }
+        | AcpError::Io { .. }) => other,
+    }
+}
+
+fn scrub_daemon_error_secrets(err: DaemonError, secrets: &[String]) -> DaemonError {
+    if secrets.is_empty() {
+        return err;
+    }
+    match err {
+        DaemonError::Acp(acp_err) => DaemonError::Acp(scrub_acp_error_secrets(acp_err, secrets)),
+        other => other,
+    }
+}
+
 fn scrub_non_message_agent_event(event: AgentEvent, secrets: &[String]) -> AgentEvent {
     if secrets.is_empty() {
         return event;
@@ -1512,7 +1602,10 @@ fn scrub_non_message_agent_event(event: AgentEvent, secrets: &[String]) -> Agent
             scrub_string_secrets(&mut error, secrets);
             AgentEvent::TurnFailed { error }
         }
-        other => other,
+        other @ (AgentEvent::MessageChunk { .. }
+        | AgentEvent::ConfigOptionsUpdated { .. }
+        | AgentEvent::CurrentModeUpdated { .. }
+        | AgentEvent::TurnCompleted { .. }) => other,
     }
 }
 
@@ -2498,5 +2591,54 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "scrub_string_secrets should finish near-linearly, took {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn scrub_acp_error_secrets_redacts_startup_rpc_and_protocol_errors_in_api_responses() {
+        let secret = "ext-mcp-super-secret-9412";
+        let secrets = vec![secret.to_string()];
+
+        let cases = vec![
+            AcpError::RpcError {
+                code: -32000,
+                message: format!("session/new rejected header Authorization: Bearer {secret}"),
+            },
+            AcpError::AgentExited {
+                program: PathBuf::from("mock-agent"),
+                detail: format!("stderr leaked token={secret} while starting mcpServers"),
+            },
+            AcpError::Protocol {
+                reason: format!("unexpected frame echoing {secret}"),
+            },
+        ];
+
+        for raw_err in cases {
+            let scrubbed = scrub_daemon_error_secrets(DaemonError::Acp(raw_err), &secrets);
+            let display = scrubbed.to_string();
+            assert!(
+                !display.contains(secret),
+                "scrubbed DaemonError must not contain secret: {display}"
+            );
+            assert!(
+                display.contains(REDACTED_VALUE),
+                "scrubbed DaemonError must contain redaction marker: {display}"
+            );
+
+            let response = axum::response::IntoResponse::into_response(
+                crate::server::ApiError::from(scrubbed),
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .expect("read ApiError response body");
+            let json_body = String::from_utf8(bytes.to_vec()).expect("utf8 ApiError body");
+            assert!(
+                !json_body.contains(secret),
+                "HTTP ApiError body must not leak External MCP secret: {json_body}"
+            );
+            assert!(
+                json_body.contains(REDACTED_VALUE),
+                "HTTP ApiError body must include redaction marker: {json_body}"
+            );
+        }
     }
 }

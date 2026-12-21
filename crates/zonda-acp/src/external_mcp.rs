@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::Ipv6Addr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -498,20 +498,21 @@ impl ExternalMcpRegistry {
         limits: ExternalMcpLimits,
     ) -> Result<Self, AcpError> {
         validate_no_traversal(config_dir)?;
-        if let Ok(meta) = fs::symlink_metadata(config_dir)
+        let normalized_cfg = normalize_symlink_check_path(config_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(&normalized_cfg)
             && meta.file_type().is_symlink()
         {
             return Err(AcpError::PathTraversal {
-                path: config_dir.to_path_buf(),
+                path: normalized_cfg,
             });
         }
 
-        if !config_dir.exists() {
+        if !normalized_cfg.exists() {
             return Ok(Self::empty());
         }
 
-        let canonical_cfg = fs::canonicalize(config_dir).map_err(|source| AcpError::Io {
-            path: config_dir.to_path_buf(),
+        let canonical_cfg = fs::canonicalize(&normalized_cfg).map_err(|source| AcpError::Io {
+            path: normalized_cfg.clone(),
             source,
         })?;
         if !canonical_cfg.is_dir() {
@@ -563,36 +564,39 @@ impl ExternalMcpRegistry {
         validate_no_traversal(config_dir)?;
         self.validate()?;
 
-        if let Ok(meta) = fs::symlink_metadata(config_dir)
+        let normalized_cfg = normalize_symlink_check_path(config_dir)?;
+        if let Ok(meta) = fs::symlink_metadata(&normalized_cfg)
             && meta.file_type().is_symlink()
         {
             return Err(AcpError::PathTraversal {
-                path: config_dir.to_path_buf(),
+                path: normalized_cfg,
             });
         }
 
-        if !config_dir.exists() {
+        if !normalized_cfg.exists() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;
                 let mut builder = fs::DirBuilder::new();
                 builder.recursive(true).mode(0o700);
-                builder.create(config_dir).map_err(|source| AcpError::Io {
-                    path: config_dir.to_path_buf(),
-                    source,
-                })?;
+                builder
+                    .create(&normalized_cfg)
+                    .map_err(|source| AcpError::Io {
+                        path: normalized_cfg.clone(),
+                        source,
+                    })?;
             }
             #[cfg(not(unix))]
             {
-                fs::create_dir_all(config_dir).map_err(|source| AcpError::Io {
-                    path: config_dir.to_path_buf(),
+                fs::create_dir_all(&normalized_cfg).map_err(|source| AcpError::Io {
+                    path: normalized_cfg.clone(),
                     source,
                 })?;
             }
         }
 
-        let canonical_cfg = fs::canonicalize(config_dir).map_err(|source| AcpError::Io {
-            path: config_dir.to_path_buf(),
+        let canonical_cfg = fs::canonicalize(&normalized_cfg).map_err(|source| AcpError::Io {
+            path: normalized_cfg.clone(),
             source,
         })?;
         if !canonical_cfg.is_dir() {
@@ -742,9 +746,13 @@ impl ExternalMcpRegistry {
                     ) => {
                         let mut merged = existing_headers.clone();
                         for (k, v) in std::mem::take(headers) {
-                            if v.is_empty() && merged.contains_key(&k) {
+                            let has_existing = merged
+                                .keys()
+                                .any(|existing_k| existing_k.eq_ignore_ascii_case(&k));
+                            if v.is_empty() && has_existing {
                                 continue;
                             }
+                            merged.retain(|existing_k, _| !existing_k.eq_ignore_ascii_case(&k));
                             merged.insert(k, v);
                         }
                         *headers = merged;
@@ -862,6 +870,23 @@ impl ExternalMcpRegistry {
     }
 }
 
+/// Normalizes `path` before `fs::symlink_metadata` (`lstat`) by collapsing redundant separators
+/// and stripping trailing `.` segments so POSIX `lstat` cannot silently follow a symlink via
+/// trailing `/` or `/.`.
+fn normalize_symlink_check_path(path: &Path) -> Result<PathBuf, AcpError> {
+    let mut components: Vec<Component<'_>> = path.components().collect();
+    while components.len() > 1 && matches!(components.last(), Some(Component::CurDir)) {
+        components.pop();
+    }
+    let normalized: PathBuf = components.into_iter().collect();
+    if normalized.as_os_str().is_empty() {
+        return Err(AcpError::PathTraversal {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(normalized)
+}
+
 /// Reads an optional user-scoped secret store map (`<config_dir>/secrets.json`) when present,
 /// enforcing traversal, symlink (both `config_dir` and `secrets.json`), size, and depth bounds
 /// (and `0600` mode check on Unix).
@@ -871,12 +896,15 @@ pub fn load_optional_user_secret_store(config_dir: &Path) -> BTreeMap<String, St
     if validate_no_traversal(config_dir).is_err() {
         return BTreeMap::new();
     }
-    if let Ok(cfg_meta) = fs::symlink_metadata(config_dir)
+    let Ok(normalized_cfg) = normalize_symlink_check_path(config_dir) else {
+        return BTreeMap::new();
+    };
+    if let Ok(cfg_meta) = fs::symlink_metadata(&normalized_cfg)
         && cfg_meta.file_type().is_symlink()
     {
         return BTreeMap::new();
     }
-    let Ok(canonical_cfg) = fs::canonicalize(config_dir) else {
+    let Ok(canonical_cfg) = fs::canonicalize(&normalized_cfg) else {
         return BTreeMap::new();
     };
     if !canonical_cfg.is_dir() {
@@ -1819,6 +1847,142 @@ mod tests {
                 );
             }
             other => panic!("expected Stdio transport, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_dir_with_trailing_slash_or_dot_is_rejected() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = TempDir::new().expect("tempdir");
+        let real_cfg = tmp.path().join("real-cfg");
+        fs::create_dir_all(&real_cfg).expect("mkdir real-cfg");
+        ExternalMcpRegistry::empty()
+            .save(&real_cfg)
+            .expect("seed real external-mcp.json");
+        let secret_file = real_cfg.join(USER_SECRET_STORE_FILE_NAME);
+        fs::write(&secret_file, r#"{"api_key": "secret-val"}"#).expect("write secrets.json");
+        fs::set_permissions(&secret_file, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        let sym_cfg = tmp.path().join("sym-cfg");
+        symlink(&real_cfg, &sym_cfg).expect("symlink sym-cfg");
+
+        let with_trailing_slash = PathBuf::from(format!("{}/", sym_cfg.display()));
+        let with_trailing_dot = PathBuf::from(format!("{}/.", sym_cfg.display()));
+        let with_nested_dots = PathBuf::from(format!("{}/./.", sym_cfg.display()));
+
+        for candidate in [&with_trailing_slash, &with_trailing_dot, &with_nested_dots] {
+            let load_err = ExternalMcpRegistry::load_with_limits(
+                candidate,
+                ExternalMcpLimits::default(),
+            )
+            .expect_err("load_with_limits must reject symlinked config_dir");
+            assert!(
+                matches!(load_err, AcpError::PathTraversal { .. }),
+                "expected PathTraversal from load_with_limits for {}, got {load_err:?}",
+                candidate.display()
+            );
+
+            let save_err = ExternalMcpRegistry::empty()
+                .save(candidate)
+                .expect_err("save must reject symlinked config_dir");
+            assert!(
+                matches!(save_err, AcpError::PathTraversal { .. }),
+                "expected PathTraversal from save for {}, got {save_err:?}",
+                candidate.display()
+            );
+
+            assert!(
+                load_optional_user_secret_store(candidate).is_empty(),
+                "load_optional_user_secret_store must reject symlinked config_dir {}",
+                candidate.display()
+            );
+        }
+    }
+
+    #[test]
+    fn upsert_preserving_secrets_rotates_and_preserves_http_headers_case_insensitively() {
+        let mut reg = ExternalMcpRegistry::empty();
+        let mut initial_headers = BTreeMap::new();
+        initial_headers.insert(
+            "Authorization".to_string(),
+            "Bearer old-secret-111".to_string(),
+        );
+        initial_headers.insert("X-Team-Secret".to_string(), "team-secret-222".to_string());
+
+        reg.upsert(ExternalMcpServer {
+            name: "case-headers".to_string(),
+            enabled: true,
+            transport: McpTransport::Http {
+                url: "https://mcp.example.com/v1".to_string(),
+                headers: initial_headers,
+            },
+            allow_insecure_loopback: false,
+        })
+        .expect("initial upsert");
+
+        // Blank lowercase header retains existing mixed-case secret without adding a duplicate key.
+        let mut blank_lower = BTreeMap::new();
+        blank_lower.insert("authorization".to_string(), String::new());
+        let preserved = reg
+            .upsert_preserving_secrets(ExternalMcpServer {
+                name: "case-headers".to_string(),
+                enabled: true,
+                transport: McpTransport::Http {
+                    url: "https://mcp.example.com/v1".to_string(),
+                    headers: blank_lower,
+                },
+                allow_insecure_loopback: false,
+            })
+            .expect("preserve blank lowercase header");
+        match &preserved.transport {
+            McpTransport::Http { headers, .. } => {
+                assert_eq!(headers.len(), 2);
+                assert_eq!(
+                    headers.get("Authorization").map(String::as_str),
+                    Some("Bearer old-secret-111")
+                );
+                assert!(!headers.contains_key("authorization"));
+            }
+            other => panic!("expected Http transport, got {other:?}"),
+        }
+
+        // Rotating via lowercase key evicts the old mixed-case secret instead of keeping both.
+        let mut rotated_lower = BTreeMap::new();
+        rotated_lower.insert(
+            "authorization".to_string(),
+            "Bearer new-secret-333".to_string(),
+        );
+        let rotated = reg
+            .upsert_preserving_secrets(ExternalMcpServer {
+                name: "case-headers".to_string(),
+                enabled: true,
+                transport: McpTransport::Http {
+                    url: "https://mcp.example.com/v1".to_string(),
+                    headers: rotated_lower,
+                },
+                allow_insecure_loopback: false,
+            })
+            .expect("rotate lowercase header");
+        match &rotated.transport {
+            McpTransport::Http { headers, .. } => {
+                assert_eq!(headers.len(), 2);
+                assert!(!headers.contains_key("Authorization"));
+                assert_eq!(
+                    headers.get("authorization").map(String::as_str),
+                    Some("Bearer new-secret-333")
+                );
+                assert_eq!(
+                    headers.get("X-Team-Secret").map(String::as_str),
+                    Some("team-secret-222")
+                );
+                assert!(
+                    !headers.values().any(|v| v.contains("old-secret-111")),
+                    "old rotated secret must be evicted"
+                );
+            }
+            other => panic!("expected Http transport, got {other:?}"),
         }
     }
 }
