@@ -241,6 +241,7 @@ fn persist_prior_chat_thread(project_dir: &Path) {
                 status: ChatToolCallStatus::Completed,
                 raw_input: Some(json!({ "turn": 1 })),
                 raw_output: Some(json!({ "ok": true })),
+                text_offset: None,
             }],
             attachments: Vec::new(),
             status: ChatTurnStatus::Completed,
