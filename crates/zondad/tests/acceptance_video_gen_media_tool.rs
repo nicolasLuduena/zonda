@@ -1859,7 +1859,7 @@ async fn connected_mock_acp_agent_runs_video_gen_polls_status_and_renders_placed
     }
     assert_eq!(MCP_TOOL_VIDEO_GEN, "video_gen");
     let _host_method_sig: for<'a> fn(
-        &'a dyn AgentHost,
+        &'a (dyn AgentHost + 'static),
         &'a Path,
         VideoGenRequest,
         Option<TurnSnapshotContext>,
