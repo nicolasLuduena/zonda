@@ -12,6 +12,7 @@ mod bounds;
 mod command;
 mod diff;
 mod error;
+mod matte;
 mod schema;
 mod transcript_delta;
 
@@ -29,6 +30,9 @@ pub use diff::{
     TrackClipsTransition,
 };
 pub use error::ProtoError;
+pub use matte::{
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult,
+};
 pub use schema::command_json_schema;
 pub use transcript_delta::{
     TranscriptDocDelta, TranscriptWordHunk, apply_audio_track_clips_delta, apply_track_clips_delta,

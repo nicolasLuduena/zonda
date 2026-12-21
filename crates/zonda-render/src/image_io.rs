@@ -194,6 +194,130 @@ pub fn decode_png_bytes(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     decode_image_bytes_bounded(bytes)
 }
 
+/// Validates that `path` points to a non-empty, bounded RGBA PNG file (PNG color type 6 with alpha
+/// channel) whose dimensions are within `1..=MAX_CANVAS_DIMENSION` and whose full PNG stream
+/// decodes cleanly without corruption or decompression-bomb overflow.
+///
+/// Opens `path` strictly read-only and never mutates it on disk.
+pub fn validate_rgba_png_file(path: &Path, max_bytes: u64) -> Result<(u32, u32), RenderError> {
+    let limit = max_bytes.min(MAX_COPY_IMPORT_BYTES);
+    let file = File::open(path).map_err(|source| RenderError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| RenderError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(RenderError::ImageDecode {
+            message: format!("expected regular PNG file at {}", path.display()),
+        });
+    }
+    if meta.len() == 0 {
+        return Err(RenderError::ImageDecode {
+            message: "matte_segment output PNG file is empty".to_string(),
+        });
+    }
+    if meta.len() > limit {
+        return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
+            actual: meta.len(),
+            max: limit,
+        }));
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|source| RenderError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.is_empty() {
+        return Err(RenderError::ImageDecode {
+            message: "matte_segment output PNG file is empty".to_string(),
+        });
+    }
+    if (bytes.len() as u64) > limit {
+        return Err(RenderError::Doc(zonda_doc::DocError::AssetTooLarge {
+            actual: bytes.len() as u64,
+            max: limit,
+        }));
+    }
+
+    // Strict PNG signature + IHDR chunk pre-check before invoking full decoder.
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    let Some(header) = bytes.get(..33) else {
+        return Err(RenderError::ImageDecode {
+            message: "matte_segment output is truncated or not a valid PNG".to_string(),
+        });
+    };
+    if header.get(0..8) != Some(PNG_SIG.as_slice()) {
+        return Err(RenderError::ImageDecode {
+            message: "matte_segment output is not a PNG file".to_string(),
+        });
+    }
+    let ihdr_len = u32::from_be_bytes([
+        header.get(8).copied().unwrap_or(0),
+        header.get(9).copied().unwrap_or(0),
+        header.get(10).copied().unwrap_or(0),
+        header.get(11).copied().unwrap_or(0),
+    ]);
+    if ihdr_len != 13 || header.get(12..16) != Some(b"IHDR".as_slice()) {
+        return Err(RenderError::ImageDecode {
+            message: "matte_segment PNG missing valid IHDR header chunk".to_string(),
+        });
+    }
+    let width = u32::from_be_bytes([
+        header.get(16).copied().unwrap_or(0),
+        header.get(17).copied().unwrap_or(0),
+        header.get(18).copied().unwrap_or(0),
+        header.get(19).copied().unwrap_or(0),
+    ]);
+    let height = u32::from_be_bytes([
+        header.get(20).copied().unwrap_or(0),
+        header.get(21).copied().unwrap_or(0),
+        header.get(22).copied().unwrap_or(0),
+        header.get(23).copied().unwrap_or(0),
+    ]);
+    if width == 0 || height == 0 || width > MAX_CANVAS_DIMENSION || height > MAX_CANVAS_DIMENSION {
+        return Err(RenderError::InvalidDimensions { width, height });
+    }
+    let color_type = header.get(25).copied().unwrap_or(0);
+    if color_type != 6 {
+        return Err(RenderError::ImageDecode {
+            message: format!(
+                "matte_segment output PNG must be RGBA with alpha channel (color type 6), found color type {color_type}"
+            ),
+        });
+    }
+
+    // Full bounded PNG decode to reject truncated IDAT streams, bad CRCs, or decompression bombs.
+    let mut reader = ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Png);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_CANVAS_DIMENSION);
+    limits.max_image_height = Some(MAX_CANVAS_DIMENSION);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+
+    let decoded = reader.decode().map_err(|err| RenderError::ImageDecode {
+        message: format!("matte_segment output PNG failed to decode: {err}"),
+    })?;
+    if !decoded.color().has_alpha() {
+        return Err(RenderError::ImageDecode {
+            message: "matte_segment decoded PNG does not contain an alpha channel".to_string(),
+        });
+    }
+    if decoded.width() != width || decoded.height() != height {
+        return Err(RenderError::ImageDimensionMismatch {
+            left: (width, height),
+            right: (decoded.width(), decoded.height()),
+        });
+    }
+
+    Ok((width, height))
+}
+
 /// Reads and decodes a bounded image file (`<= 25 MiB`) from disk into straight RGBA8 pixels.
 pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, RenderError> {
     let file = File::open(path).map_err(|source| RenderError::Io {

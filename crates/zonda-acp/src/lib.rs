@@ -59,15 +59,19 @@ pub use host::{
     MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
     MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_JOB_CANCEL,
-    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
-    MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor, OpenProjectHostRequest,
-    RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult, RenderFrameTarget,
-    RestoreSnapshotHostRequest, SwitchProjectHostRequest, TranscribeMediaHostRequest,
+    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT,
+    MCP_TOOL_MEDIA_JOB_CANCEL, MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS,
+    MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS,
+    MCP_TOOL_RENDER_FRAME, MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL,
+    MCP_TOOL_SWITCH_PROJECT, MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, McpToolDescriptor,
+    OpenProjectHostRequest, RelinkMediaHostRequest, RenderFrameRequest, RenderFrameResult,
+    RenderFrameTarget, RestoreSnapshotHostRequest, SwitchProjectHostRequest,
+    TranscribeMediaHostRequest,
     TurnSnapshotContext, ZONDA_MCP_SERVER_NAME, ZONDA_MCP_TOOL_NAMES,
     build_zonda_mcp_server_config, validate_mcp_server_config, zonda_mcp_tool_descriptors,
+};
+pub use zonda_proto::{
+    MatteApplyMode, MatteForegroundHint, MatteSegmentRequest, MatteSegmentResult,
 };
 pub use managed::{
     AGENT_INSTALL_TIMEOUT, AgentInstallError, ManagedAgentPackage, install_managed_agent,

@@ -28,6 +28,9 @@ fn main() -> ExitCode {
 fn run() -> Result<(), (u8, String)> {
     let mut args = env::args_os().skip(1);
     let mut out_path: Option<PathBuf> = None;
+    let mut input_image_path: Option<PathBuf> = None;
+    let mut hint_json: Option<String> = None;
+    let mut write_hint_to: Option<PathBuf> = None;
     let mut fixture_path: Option<PathBuf> = None;
     let mut sleep_ms: u64 = 0;
     let mut emit_progress = false;
@@ -46,6 +49,24 @@ fn run() -> Result<(), (u8, String)> {
                     .next()
                     .ok_or_else(|| (2, format!("missing value for {flag}")))?;
                 out_path = Some(PathBuf::from(value));
+            }
+            "--input-image" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --input-image".to_string()))?;
+                input_image_path = Some(PathBuf::from(value));
+            }
+            "--hint-json" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --hint-json".to_string()))?;
+                hint_json = Some(value.to_string_lossy().into_owned());
+            }
+            "--write-hint-to" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| (2, "missing value for --write-hint-to".to_string()))?;
+                write_hint_to = Some(PathBuf::from(value));
             }
             "--fixture" => {
                 let value = args
@@ -125,6 +146,34 @@ fn run() -> Result<(), (u8, String)> {
                 format!("env `{key}` SHA-256 did not match expected digest"),
             ));
         }
+    }
+
+    if let Some(input_path) = &input_image_path {
+        let file = fs::File::open(input_path).map_err(|e| {
+            (
+                3,
+                format!("failed to open input image {}: {e}", input_path.display()),
+            )
+        })?;
+        let meta = file.metadata().map_err(|e| {
+            (
+                3,
+                format!("failed to stat input image {}: {e}", input_path.display()),
+            )
+        })?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err((3, "input image must be a non-empty regular file".to_string()));
+        }
+    }
+
+    if let Some(hint_out) = &write_hint_to {
+        let payload = hint_json.as_deref().unwrap_or("null");
+        fs::write(hint_out, payload).map_err(|e| {
+            (
+                1,
+                format!("failed to write hint to {}: {e}", hint_out.display()),
+            )
+        })?;
     }
 
     if emit_progress {

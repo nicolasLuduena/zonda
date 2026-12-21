@@ -45,6 +45,9 @@ pub const MEDIA_PROVENANCE_EXT_NAMESPACE: &str = "zonda.media_provenance";
 /// Current schema version for [`MediaProvenanceExt`].
 pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1;
 
+/// Canonical `sanitized_params` key linking a derived cutout/edited asset back to its source asset ID.
+pub const MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY: &str = "source_asset_id";
+
 const MAX_SECRET_KEY_BYTES: usize = 64;
 const MAX_SUBPROCESS_ENV_ENTRIES: usize = 32;
 const MAX_SUBPROCESS_ENV_VALUE_BYTES: usize = 4096;
@@ -397,6 +400,13 @@ pub struct MediaProvenanceEntry {
 }
 
 impl MediaProvenanceEntry {
+    /// Returns the recorded `source_asset_id` string from `sanitized_params` when present.
+    pub fn source_asset_id(&self) -> Option<&str> {
+        self.sanitized_params
+            .get(MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY)
+            .and_then(Value::as_str)
+    }
+
     pub fn validate(&self) -> Result<(), PluginError> {
         validate_identifier(&self.asset_id, "media_provenance.asset_id")?;
         if self.relative_path.trim().is_empty() || self.relative_path.contains('\0') {

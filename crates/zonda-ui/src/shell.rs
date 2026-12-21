@@ -60,7 +60,8 @@ use crate::export::{
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::inspector_view::{
     build_inspector_clip_opacity_tx, build_inspector_layer_opacity_tx,
-    build_inspector_text_font_size_tx, build_inspector_transform_tx, view_inspector_pane,
+    build_inspector_matte_segment_request, build_inspector_text_font_size_tx,
+    build_inspector_transform_tx, view_inspector_pane,
 };
 use crate::layers::{
     LayerReorderDirection, LayerTreeActionError, LayersPanelState,
@@ -75,8 +76,8 @@ use crate::layout::{
 use crate::media::{SmartMediaPanelState, media_kind_label_key, validate_media_input_path};
 use crate::media_view::view_smart_media_sidebar_panel;
 use crate::palette::{
-    PaletteAction, PaletteMatch, PaletteState, build_palette_items_with_snapshots,
-    format_shortcut_display,
+    PALETTE_CMD_REMOVE_BACKGROUND_ID, PaletteAction, PaletteMatch, PaletteState,
+    build_palette_items_with_snapshots, format_shortcut_display,
 };
 use crate::palette_view::{PaletteHost, view_command_palette_overlay};
 use crate::playback::{
@@ -3526,6 +3527,48 @@ impl ShellState {
             .send_async(BridgeCommand::CancelMediaJob { job_id });
     }
 
+    pub(crate) fn has_matte_segment_tool(&self) -> bool {
+        self.command_registry.as_ref().is_some_and(|reg| {
+            reg.commands
+                .iter()
+                .any(|c| c.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && c.enabled)
+        })
+    }
+
+    pub(crate) fn has_active_matte_segment_job(&self) -> bool {
+        self.media_jobs
+            .active_jobs()
+            .iter()
+            .any(|job| job.tool_kind == "matte_segment")
+    }
+
+    pub(crate) fn trigger_start_matte_segment(&mut self, request: zonda_proto::MatteSegmentRequest) {
+        self.error_banner = None;
+        self.bridge
+            .send_async(BridgeCommand::StartMatteSegmentJob { request });
+    }
+
+    fn trigger_remove_background_for_selected_layer(&mut self) {
+        if !self.has_matte_segment_tool() {
+            self.error_banner = Some(self.catalog.lookup("matte-segment-setup-hint"));
+            return;
+        }
+        let req = self.selected_static_layer_id().and_then(|sel_id| {
+            let (_, active, page) = self.active_static_page_ref()?;
+            let layer = page.layers.iter().find(|l| l.id == sel_id)?;
+            build_inspector_matte_segment_request(
+                &active.composition_id,
+                &page.id,
+                layer,
+                zonda_proto::MatteApplyMode::ReplaceLayerAsset,
+                None,
+            )
+        });
+        if let Some(request) = req {
+            self.trigger_start_matte_segment(request);
+        }
+    }
+
     fn trigger_start_planned_exports(&mut self) {
         let Some(mirror) = &self.active_mirror else {
             return;
@@ -4322,6 +4365,9 @@ impl ShellState {
             }
             PaletteAction::OpenProviders => {
                 self.open_providers_drawer();
+            }
+            PaletteAction::RemoveBackground => {
+                self.trigger_remove_background_for_selected_layer();
             }
             PaletteAction::DaemonCommand { id } => {
                 let mut args = FluentArgs::new();

@@ -5,7 +5,7 @@ use std::pin::Pin;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, MatteSegmentRequest, MatteSegmentResult, Transaction};
 
 use crate::bounds::validate_no_traversal;
 use crate::error::AcpError;
@@ -102,9 +102,11 @@ pub const MCP_TOOL_DELETE_PROJECT: &str = "delete_project";
 pub const MCP_TOOL_MEDIA_JOB_STATUS: &str = "media_job_status";
 /// Canonical MCP tool name for cancelling a tracked asynchronous Media Job.
 pub const MCP_TOOL_MEDIA_JOB_CANCEL: &str = "media_job_cancel";
+/// Canonical MCP tool name for non-destructive AI background removal / RGBA PNG cutout.
+pub const MCP_TOOL_MATTE_SEGMENT: &str = "matte_segment";
 
 /// Ordered list of all canonical Zonda MCP tool names.
-pub const ZONDA_MCP_TOOL_NAMES: [&str; 38] = [
+pub const ZONDA_MCP_TOOL_NAMES: [&str; 39] = [
     MCP_TOOL_INSPECT_PROJECT,
     MCP_TOOL_INSPECT_DELIVERABLE,
     MCP_TOOL_INSPECT_COPY_DOCS,
@@ -143,6 +145,7 @@ pub const ZONDA_MCP_TOOL_NAMES: [&str; 38] = [
     MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_MEDIA_JOB_STATUS,
     MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_MATTE_SEGMENT,
 ];
 
 /// Standard MCP tool descriptor returned by `tools/list`.
@@ -733,9 +736,20 @@ pub trait AgentHost: Send + Sync {
     ) -> HostFuture<'a, Value> {
         capability_not_implemented()
     }
+
+    /// Runs a configured `matte_segment` Media Tool to produce an RGBA PNG cutout non-destructively,
+    /// importing it into `<project>/assets/` with provenance and optionally swapping or layering it.
+    fn matte_segment<'a>(
+        &'a self,
+        _project_dir: &'a Path,
+        _request: MatteSegmentRequest,
+        _turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, MatteSegmentResult> {
+        capability_not_implemented()
+    }
 }
 
-/// Returns the canonical MCP `tools/list` descriptors for all 38 Zonda MCP tools.
+/// Returns the canonical MCP `tools/list` descriptors for all 39 Zonda MCP tools.
 pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
     vec![
         McpToolDescriptor {
@@ -1437,6 +1451,71 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     }
                 },
                 "required": ["job_id"],
+                "additionalProperties": false
+            }),
+        },
+        McpToolDescriptor {
+            name: MCP_TOOL_MATTE_SEGMENT.to_string(),
+            description: "Remove the background from an image Smart Media asset or Image Layer non-destructively via a configured `matte_segment` Media Tool, importing an RGBA PNG cutout into `<project>/assets/` with provenance and optionally applying `replace_layer_asset` or `add_layer_above` atomically while preserving `Transform2D`.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_dir": { "type": "string" },
+                    "asset_id": {
+                        "type": "string",
+                        "description": "Source image Smart Media asset ID (optional when `layer_id` targets an Image Layer)."
+                    },
+                    "composition_id": {
+                        "type": "string",
+                        "description": "Optional static Composition ID containing the target Image Layer."
+                    },
+                    "page_id": {
+                        "type": "string",
+                        "description": "Optional static Page ID containing the target Image Layer."
+                    },
+                    "layer_id": {
+                        "type": "string",
+                        "description": "Target Image Layer ID (required for `replace_layer_asset` and `add_layer_above`)."
+                    },
+                    "tool_id": {
+                        "type": "string",
+                        "description": "Optional configured `matte_segment` Media Tool ID; omit to auto-select the configured tool."
+                    },
+                    "foreground_hint": {
+                        "type": "object",
+                        "description": "Optional normalized foreground subject hint (`point` or `box` in [0.0, 1.0]).",
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "point" },
+                                    "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                    "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                                },
+                                "required": ["kind", "x", "y"],
+                                "additionalProperties": false
+                            },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "kind": { "const": "box" },
+                                    "x": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                    "y": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                                    "width": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+                                    "height": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 }
+                                },
+                                "required": ["kind", "x", "y", "width", "height"],
+                                "additionalProperties": false
+                            }
+                        ]
+                    },
+                    "apply_mode": {
+                        "type": "string",
+                        "enum": ["import_only", "replace_layer_asset", "add_layer_above"],
+                        "description": "How to apply the imported RGBA cutout asset (`import_only`, `replace_layer_asset`, or `add_layer_above`)."
+                    }
+                },
+                "required": [],
                 "additionalProperties": false
             }),
         },

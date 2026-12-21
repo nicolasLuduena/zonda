@@ -31,8 +31,8 @@ use zonda_media::{
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
-    GlobalSkillsState, HttpEndpointPolicy, PluginError, PluginParseLimits, PluginRegistry,
-    ProjectSkillsExt, SkillStateScope, build_set_project_skill_enabled_transaction,
+    GlobalSkillsState, HttpEndpointPolicy, MediaToolKind, PluginError, PluginParseLimits,
+    PluginRegistry, ProjectSkillsExt, SkillStateScope, build_set_project_skill_enabled_transaction,
     read_project_skills_ext, validate_skill_id,
 };
 use zonda_proto::{Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, Transaction};
@@ -50,7 +50,9 @@ use crate::discovery::{
 use crate::error::DaemonError;
 use crate::export::ExportJobManager;
 use crate::mcp::{MCP_ENDPOINT_PATH, handle_mcp};
-use crate::media_job::{MediaJobManager, resolve_optional_input_media};
+use crate::media_job::{
+    MediaJobManager, resolve_matte_segment_target, resolve_optional_input_media,
+};
 use crate::protocol::{
     ApplyBrandKitRequest, ApplyCaptionStyleRequest, ApplyClipTransitionRequest,
     ApplyPlatformPresetRequest, ApplyShaderFilterRequest, ChatAgentInstallRequest,
@@ -62,8 +64,9 @@ use crate::protocol::{
     DeleteSecretResponse, ErrorResponse, EvaluateCopyGuideRequest, EvaluateCopyGuideResponse,
     ExportCancelResponse, ExportJobListResponse, ExportJobRefRequest, ExportJobResponse,
     ExportStartRequest, HealthResponse, ImportMediaRequest, ImportMediaResponse,
-    InstantiateCopyTemplateRequest, MediaJobCancelResponse, MediaJobListResponse,
-    MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest, MediaStatusResponse,
+    InstantiateCopyTemplateRequest, MatteSegmentJobStartRequest, MediaJobCancelResponse,
+    MediaJobListResponse, MediaJobRefRequest, MediaJobResponse, MediaJobStartRequest,
+    MediaStatusResponse,
     PluginReloadRequest, PluginsResponse, ProjectDirRequest, ProjectInfoResponse,
     ProjectNewRequest, ProjectOpenRequest, ProjectSnapshot, RelinkMediaRequest,
     RelinkMediaResponse, SecretKeyRequest, SecretPresenceResponse, SecretsListResponse,
@@ -876,6 +879,10 @@ pub async fn start_daemon_with_http_policy(
                     .route("/v1/secrets/check", post(handle_check_secret))
                     .route("/v1/secrets/delete", post(handle_delete_secret))
                     .route("/v1/media-jobs/start", post(handle_media_job_start))
+                    .route(
+                        "/v1/media-jobs/matte-segment",
+                        post(handle_matte_segment_job_start),
+                    )
                     .route("/v1/media-jobs/list", post(handle_media_job_list))
                     .route("/v1/media-jobs/get", post(handle_media_job_get))
                     .route("/v1/media-jobs/cancel", post(handle_media_job_cancel))
@@ -2641,6 +2648,99 @@ async fn handle_media_job_start(
 ) -> Result<Json<MediaJobResponse>, ApiError> {
     let req: MediaJobStartRequest = read_bounded_body_json(body).await?;
     let resp = start_media_job_for_state(&state, &req).await?;
+    Ok(Json(resp))
+}
+
+pub(crate) async fn start_matte_segment_job_for_state(
+    state: &AppState,
+    req: &MatteSegmentJobStartRequest,
+    turn_context: Option<zonda_acp::TurnSnapshotContext>,
+) -> Result<
+    (
+        MediaJobResponse,
+        tokio::sync::oneshot::Receiver<Result<zonda_proto::MatteSegmentResult, DaemonError>>,
+    ),
+    DaemonError,
+> {
+    let proto_req = req.to_proto_request();
+    proto_req.validate()?;
+
+    let _reg_guard = state.registry_lock.lock().await;
+    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
+    let cfg_dir = match req.config_dir.as_deref() {
+        Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
+        None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
+    };
+    let registry = state
+        .get_or_load_plugins(&cfg_dir, Some(&canonical_dir))
+        .await?;
+
+    let tool = if let Some(tid) = proto_req.tool_id.as_deref() {
+        let resolved = registry
+            .media_tool(tid)
+            .cloned()
+            .ok_or_else(|| PluginError::ToolNotFound {
+                tool_id: tid.to_string(),
+            })?;
+        if resolved.tool.kind != MediaToolKind::MatteSegment {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "selected media tool does not support matte_segment",
+            });
+        }
+        resolved.tool
+    } else {
+        let matte_tools = registry.media_tools_by_kind(MediaToolKind::MatteSegment);
+        matte_tools
+            .first()
+            .map(|resolved| resolved.tool.clone())
+            .ok_or(DaemonError::InvalidMediaToolRequest {
+                reason: "no matte_segment media tool is configured",
+            })?
+    };
+
+    let (source_asset_id, source_path, layer_target) = {
+        let mut session = session_lock.lock().await;
+        state.reload_session_and_notify(&canonical_dir, &mut session)?;
+        resolve_matte_segment_target(&canonical_dir, session.engine.project(), &proto_req)?
+    };
+
+    let mut params = BTreeMap::new();
+    let hint_json = match proto_req.foreground_hint {
+        Some(hint) => {
+            serde_json::to_string(&hint).map_err(|source| DaemonError::MalformedJson { source })?
+        }
+        None => "null".to_string(),
+    };
+    params.insert("hint_json".to_string(), serde_json::Value::String(hint_json));
+    if let Ok(mode_val) = serde_json::to_value(proto_req.apply_mode) {
+        params.insert("apply_mode".to_string(), mode_val);
+    }
+    if let Some(hint) = proto_req.foreground_hint
+        && let Ok(hint_val) = serde_json::to_value(hint)
+    {
+        params.insert("foreground_hint".to_string(), hint_val);
+    }
+
+    state.media_jobs.start_matte_segment_job(
+        state.clone(),
+        canonical_dir,
+        cfg_dir,
+        tool,
+        params,
+        source_asset_id,
+        source_path,
+        proto_req.apply_mode,
+        layer_target,
+        turn_context,
+    )
+}
+
+async fn handle_matte_segment_job_start(
+    State(state): State<AppState>,
+    body: Body,
+) -> Result<Json<MediaJobResponse>, ApiError> {
+    let req: MatteSegmentJobStartRequest = read_bounded_body_json(body).await?;
+    let (resp, _completion_rx) = start_matte_segment_job_for_state(&state, &req, None).await?;
     Ok(Json(resp))
 }
 
