@@ -6,6 +6,7 @@ use crate::daemon::{
     TimeTravelSnapshotKind,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
+use crate::inpaint_mask::PALETTE_CMD_INPAINT_MASK_OVERLAY_ID;
 use crate::layers::QuickShapePreset;
 use crate::safe_zones::PALETTE_CMD_TOGGLE_SAFE_ZONES_ID;
 use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
@@ -13,6 +14,21 @@ use crate::skills::PALETTE_CMD_RELOAD_PLUGINS_ID;
 /// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
 /// filtering stays well within the 120Hz frame budget even near `MAX_SNAPSHOTS`.
 pub const MAX_PALETTE_SNAPSHOT_ITEMS: usize = 64;
+
+/// Command Palette item ID for opening the Providers & API Keys drawer.
+pub const PALETTE_CMD_OPEN_PROVIDERS_ID: &str = "providers.open";
+
+/// Command Palette item ID for opening the Generate Image (`image_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_IMAGE_ID: &str = "media.generate_image";
+
+/// Command Palette item ID for opening the Generate Video (`video_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_VIDEO_ID: &str = "media.generate_video";
+
+/// Command Palette item ID for running `matte_segment` background removal on the selected Image Layer.
+pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: &str = "layer.remove_background";
+
+/// Command Palette item ID for synthesizing voiceover audio from text or a Copy Doc.
+pub const PALETTE_CMD_GENERATE_VOICEOVER_ID: &str = "audio_synth.generate";
 
 /// Executable action represented by a Command Palette item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +46,12 @@ pub enum PaletteAction {
     ReloadPlugins,
     ToggleSafeZones,
     InsertShape { preset: QuickShapePreset },
+    OpenProviders,
+    OpenImageGen,
+    GenerateVideo,
+    RemoveBackground,
+    GenerateVoiceover,
+    EnterInpaintMaskOverlay,
     /// Extensible hook for daemon commands registered by later slices.
     DaemonCommand { id: String },
 }
@@ -73,6 +95,27 @@ pub fn build_palette_items_with_snapshots(
     recent_projects: &[RegistryEntry],
     active_project_dir: Option<&Path>,
     snapshots: &[TimeTravelSnapshot],
+) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(
+        catalog,
+        registry,
+        recent_projects,
+        active_project_dir,
+        snapshots,
+        false,
+    )
+}
+
+/// Merges `zondad`'s advertised command registry, searchable Projects, Time Travel Snapshots, and
+/// local BCP-47 UI actions into localized Command Palette entries, adapting the Generate Image
+/// subtitle to whether at least one `image_gen` Media Tool is configured.
+pub fn build_palette_items_for_workspace(
+    catalog: &I18nCatalog,
+    registry: Option<&CommandRegistryResponse>,
+    recent_projects: &[RegistryEntry],
+    active_project_dir: Option<&Path>,
+    snapshots: &[TimeTravelSnapshot],
+    has_image_gen_tools: bool,
 ) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let active_dir_str = active_project_dir.map(|p| p.to_string_lossy().into_owned());
@@ -151,6 +194,12 @@ pub fn build_palette_items_with_snapshots(
                 continue;
             }
 
+            if desc.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && !has_active_project {
+                // Workspace-scoped layer action: omitted in the empty-workspace palette when
+                // connected to zondad with no active Project.
+                continue;
+            }
+
             let action = match desc.id.as_str() {
                 "project.create" => PaletteAction::CreateProject {
                     suggested_name: None,
@@ -161,6 +210,7 @@ pub fn build_palette_items_with_snapshots(
                 "snapshot.create" => PaletteAction::CreateTimeTravelSnapshot,
                 PALETTE_CMD_RELOAD_PLUGINS_ID => PaletteAction::ReloadPlugins,
                 PALETTE_CMD_TOGGLE_SAFE_ZONES_ID => PaletteAction::ToggleSafeZones,
+                PALETTE_CMD_REMOVE_BACKGROUND_ID => PaletteAction::RemoveBackground,
                 other => PaletteAction::DaemonCommand {
                     id: other.to_string(),
                 },
@@ -169,12 +219,17 @@ pub fn build_palette_items_with_snapshots(
             let title = catalog.lookup(&desc.title_key);
             let category = catalog.lookup(&desc.category_key);
             let shortcut = desc.shortcut.as_deref().map(format_shortcut_display);
+            let subtitle = if desc.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && !desc.enabled {
+                Some(catalog.lookup("matte-segment-setup-hint"))
+            } else {
+                None
+            };
 
             items.push(PaletteItem {
                 id: desc.id.clone(),
                 title,
                 category,
-                subtitle: None,
+                subtitle,
                 shortcut,
                 keywords: desc.keywords.clone(),
                 enabled: desc.enabled,
@@ -276,16 +331,34 @@ pub fn build_palette_items_with_snapshots(
             enabled: false,
             action: PaletteAction::ReloadPlugins,
         });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_REMOVE_BACKGROUND_ID.to_string(),
+            title: catalog.lookup("cmd-layer-remove-background-title"),
+            category: catalog.lookup("cmd-category-layer"),
+            subtitle: Some(catalog.lookup("matte-segment-setup-hint")),
+            shortcut: None,
+            keywords: vec![
+                "remove".to_string(),
+                "background".to_string(),
+                "cutout".to_string(),
+                "matte".to_string(),
+                "quitar".to_string(),
+                "fondo".to_string(),
+                "recorte".to_string(),
+            ],
+            enabled: false,
+            action: PaletteAction::RemoveBackground,
+        });
     }
 
     // Core local UI viewport overlay action: Toggle Platform Preset Safe-Zone Guides (U4e).
     // Placed with core studio commands before dynamic per-pack rows; omitted when connected to
     // zondad with no active project so the empty-workspace palette stays clean.
-    let include_safe_zone_toggle = match registry {
+    let include_workspace_actions = match registry {
         Some(reg) => active_project_dir.is_some() || reg.active_project.is_some(),
         None => true,
     };
-    if include_safe_zone_toggle
+    if include_workspace_actions
         && !items
             .iter()
             .any(|item| item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID)
@@ -504,6 +577,122 @@ pub fn build_palette_items_with_snapshots(
             keywords,
             enabled: true,
             action: PaletteAction::SwitchLocale { tag },
+        });
+    }
+
+    // 5. Local studio drawer action: Providers & API Keys. Included offline and whenever a
+    // Project is open (omitted only when connected with no active project so the empty-workspace
+    // palette snapshot remains clean; Mod+Shift+K still opens the drawer in all states).
+    if include_workspace_actions {
+        items.push(PaletteItem {
+            id: PALETTE_CMD_OPEN_PROVIDERS_ID.to_string(),
+            title: catalog.lookup("providers-open-button"),
+            category: catalog.lookup("cmd-category-plugins"),
+            subtitle: Some(catalog.lookup("providers-drawer-title")),
+            shortcut: Some(format_shortcut_display("Mod+Shift+K")),
+            keywords: vec![
+                "providers".to_string(),
+                "keys".to_string(),
+                "api".to_string(),
+                "secret".to_string(),
+                "secrets".to_string(),
+                "byok".to_string(),
+                "media".to_string(),
+                "jobs".to_string(),
+                "proveedores".to_string(),
+                "claves".to_string(),
+                "secretos".to_string(),
+                "trabajos".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::OpenProviders,
+        });
+        let image_gen_subtitle_key = if has_image_gen_tools {
+            "image-gen-palette-subtitle-ready"
+        } else {
+            "image-gen-palette-subtitle-setup"
+        };
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_IMAGE_ID.to_string(),
+            title: catalog.lookup("image-gen-open-button"),
+            category: catalog.lookup("cmd-category-plugins"),
+            subtitle: Some(catalog.lookup(image_gen_subtitle_key)),
+            shortcut: Some(format_shortcut_display("Mod+Shift+G")),
+            keywords: vec![
+                "generate".to_string(),
+                "image".to_string(),
+                "ai".to_string(),
+                "image_gen".to_string(),
+                "picture".to_string(),
+                "media".to_string(),
+                "generar".to_string(),
+                "imagen".to_string(),
+                "ia".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::OpenImageGen,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VIDEO_ID.to_string(),
+            title: catalog.lookup("cmd-media-generate-video-title"),
+            category: catalog.lookup("cmd-category-media"),
+            subtitle: None,
+            shortcut: Some(format_shortcut_display("Mod+Shift+V")),
+            keywords: vec![
+                "generate".to_string(),
+                "video".to_string(),
+                "ai".to_string(),
+                "clip".to_string(),
+                "video_gen".to_string(),
+                "timeline".to_string(),
+                "generar".to_string(),
+                "ia".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::GenerateVideo,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VOICEOVER_ID.to_string(),
+            title: catalog.lookup("cmd-audio-synth-generate-title"),
+            category: catalog.lookup("cmd-category-media"),
+            subtitle: Some(catalog.lookup("copy-doc-generate-voiceover-tooltip")),
+            shortcut: None,
+            keywords: vec![
+                "voiceover".to_string(),
+                "tts".to_string(),
+                "audio".to_string(),
+                "synth".to_string(),
+                "speech".to_string(),
+                "narration".to_string(),
+                "generate".to_string(),
+                "locución".to_string(),
+                "locucion".to_string(),
+                "voz".to_string(),
+                "generar".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::GenerateVoiceover,
+        });
+        items.push(PaletteItem {
+            id: PALETTE_CMD_INPAINT_MASK_OVERLAY_ID.to_string(),
+            title: catalog.lookup("palette-cmd-inpaint-mask-overlay"),
+            category: catalog.lookup("cmd-category-edit"),
+            subtitle: Some(catalog.lookup("inpaint-mask-overlay-title")),
+            shortcut: Some(format_shortcut_display("Mod+Shift+M")),
+            keywords: vec![
+                "inpaint".to_string(),
+                "erase".to_string(),
+                "magic".to_string(),
+                "fill".to_string(),
+                "mask".to_string(),
+                "brush".to_string(),
+                "borrar".to_string(),
+                "rellenar".to_string(),
+                "mascara".to_string(),
+                "pincel".to_string(),
+            ],
+            enabled: registry.is_some(),
+            action: PaletteAction::EnterInpaintMaskOverlay,
         });
     }
 

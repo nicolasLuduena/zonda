@@ -164,6 +164,7 @@ impl DocumentMirror {
             | WsServerMessage::PermissionRequest { .. }
             | WsServerMessage::ChatSessionConfigUpdated { .. }
             | WsServerMessage::ExportJobEvent { .. }
+            | WsServerMessage::MediaJobEvent { .. }
             | WsServerMessage::SwitchProjectRequested { .. }
             | WsServerMessage::ProjectsListUpdated => Ok(None),
             WsServerMessage::Diff {

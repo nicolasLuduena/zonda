@@ -97,6 +97,7 @@ pub struct PlatformPresetItem {
 pub struct BrandPresetsCatalog {
     pub brand_kits: Vec<BrandKitItem>,
     pub platform_presets: Vec<PlatformPresetItem>,
+    pub has_custom_video_gen_tool: bool,
     pub warning_count: usize,
 }
 
@@ -151,9 +152,25 @@ impl BrandPresetsCatalog {
             rank_a.cmp(&rank_b).then_with(|| a.id.cmp(&b.id))
         });
 
+        let has_custom_video_gen_tool = root
+            .get("media_tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools.iter().take(MAX_RAW_CATALOG_SCAN).any(|entry| {
+                    let source = parse_source(entry.get("source"));
+                    let is_video_gen = entry
+                        .get("tool")
+                        .and_then(|t| t.get("kind"))
+                        .and_then(Value::as_str)
+                        == Some("video_gen");
+                    is_video_gen && source != PluginPackSource::BuiltIn
+                })
+            });
+
         Ok(Self {
             brand_kits,
             platform_presets,
+            has_custom_video_gen_tool,
             warning_count,
         })
     }

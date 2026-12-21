@@ -13,23 +13,27 @@ use serde_json::{Value, json};
 use zonda_acp::{
     AcpError, AgentHost, ApplyBrandKitHostRequest, ApplyCaptionStyleHostRequest,
     ApplyClipTransitionHostRequest, ApplyPlatformPresetHostRequest, ApplyShaderFilterHostRequest,
-    ConsolidateMediaHostRequest, CreateBrandKitHostRequest, CreateProjectHostRequest,
-    CreateSnapshotHostRequest, DeleteProjectHostRequest, DescribeCommandsRequest,
-    EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture, ImportMediaHostRequest,
-    InstantiateCopyTemplateHostRequest, ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT,
-    MCP_TOOL_APPLY_CAPTION_STYLE, MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET,
-    MCP_TOOL_APPLY_SHADER_FILTER, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
+    AudioSynthRequest, AudioSynthResult, ConsolidateMediaHostRequest, CreateBrandKitHostRequest,
+    CreateProjectHostRequest, CreateSnapshotHostRequest, DeleteProjectHostRequest,
+    DescribeCommandsRequest, EvaluateCopyGuideHostRequest, ExportStartHostRequest, HostFuture,
+    ImageGenRequest, ImageGenResult, ImportMediaHostRequest, InstantiateCopyTemplateHostRequest,
+    ListPluginsRequest, MCP_TOOL_APPLY_BRAND_KIT, MCP_TOOL_APPLY_CAPTION_STYLE,
+    MCP_TOOL_APPLY_CLIP_TRANSITION, MCP_TOOL_APPLY_PLATFORM_PRESET, MCP_TOOL_APPLY_SHADER_FILTER,
+    MCP_TOOL_AUDIO_SYNTH, MCP_TOOL_CONSOLIDATE_MEDIA, MCP_TOOL_CREATE_BRAND_KIT,
     MCP_TOOL_CREATE_PROJECT, MCP_TOOL_CREATE_SNAPSHOT, MCP_TOOL_DELETE_PROJECT,
     MCP_TOOL_DESCRIBE_COMMANDS, MCP_TOOL_DISPATCH_TRANSACTION, MCP_TOOL_EVALUATE_COPY_GUIDE,
-    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_IMPORT_MEDIA,
-    MCP_TOOL_INSPECT_COPY_DOCS, MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT,
-    MCP_TOOL_INSPECT_TRANSCRIPT, MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS,
-    MCP_TOOL_LIST_PROJECTS, MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT,
-    MCP_TOOL_REDO, MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
+    MCP_TOOL_EXPORT_CANCEL, MCP_TOOL_EXPORT_START, MCP_TOOL_EXPORT_STATUS, MCP_TOOL_GENERATE_IMAGE,
+    MCP_TOOL_IMPORT_MEDIA, MCP_TOOL_INPAINT_EDIT, MCP_TOOL_INSPECT_COPY_DOCS,
+    MCP_TOOL_INSPECT_DELIVERABLE, MCP_TOOL_INSPECT_PROJECT, MCP_TOOL_INSPECT_TRANSCRIPT,
+    MCP_TOOL_INSTANTIATE_COPY_TEMPLATE, MCP_TOOL_LIST_PLUGINS, MCP_TOOL_LIST_PROJECTS,
+    MCP_TOOL_LIST_SNAPSHOTS, MCP_TOOL_MATTE_SEGMENT, MCP_TOOL_MEDIA_JOB_CANCEL,
+    MCP_TOOL_MEDIA_JOB_STATUS, MCP_TOOL_MEDIA_STATUS, MCP_TOOL_OPEN_PROJECT, MCP_TOOL_REDO,
+    MCP_TOOL_RELINK_MEDIA, MCP_TOOL_RELOAD_PLUGINS, MCP_TOOL_RENDER_FRAME,
     MCP_TOOL_RESTORE_SNAPSHOT, MCP_TOOL_RUN_MEDIA_TOOL, MCP_TOOL_SWITCH_PROJECT,
-    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, OpenProjectHostRequest, RelinkMediaHostRequest,
+    MCP_TOOL_TRANSCRIBE_MEDIA, MCP_TOOL_UNDO, MCP_TOOL_VIDEO_GEN, MatteSegmentRequest,
+    MatteSegmentResult, OpenProjectHostRequest, RelinkMediaHostRequest,
     RenderFrameRequest, RenderFrameResult, RenderFrameTarget, RestoreSnapshotHostRequest,
-    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext,
+    SwitchProjectHostRequest, TranscribeMediaHostRequest, TurnSnapshotContext, VideoGenRequest,
     zonda_mcp_tool_descriptors,
 };
 use zonda_doc::{
@@ -45,7 +49,7 @@ use zonda_plugin::{
     MAX_BRAND_KIT_FONTS, MAX_BRAND_LOGO_PATH_BYTES, MAX_BRAND_VOICE_NOTES_BYTES, SafeZoneGuides,
     ShaderFilterTarget, read_applied_platform_preset,
 };
-use zonda_proto::{DocumentDiff, Transaction};
+use zonda_proto::{DocumentDiff, InpaintEditRequest, Transaction};
 use zonda_render::{
     GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
     YuvColorSpace, encode_png_bytes, yuv_layer_cache_key,
@@ -53,8 +57,17 @@ use zonda_render::{
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
+use crate::media_job::run_audio_synth_for_state;
+use crate::protocol::{
+    InpaintMediaJobRequest, MatteSegmentJobStartRequest, MediaJobStartRequest,
+    VideoGenStartRequest,
+};
 use crate::security::RequestAuth;
-use crate::server::{ApiError, AppState, read_bounded_body_json};
+use crate::server::{
+    ApiError, AppState, read_bounded_body_json, run_image_gen_for_state,
+    start_inpaint_job_for_state, start_matte_segment_job_for_state, start_media_job_for_state,
+    start_video_gen_for_state,
+};
 
 /// Loopback HTTP path serving Zonda's token-gated Streamable HTTP MCP server.
 pub const MCP_ENDPOINT_PATH: &str = "/v1/mcp";
@@ -458,9 +471,62 @@ impl AgentHost for DaemonAgentHost {
                     .await
                     .map_err(map_daemon_error)
                 }
+                "start_media_job" => {
+                    let tool_id = args
+                        .get("tool_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| AcpError::HostRejected {
+                            reason: "start_media_job requires string `args.tool_id`".to_string(),
+                        })?
+                        .to_string();
+                    let params: BTreeMap<String, Value> = match args.get("params") {
+                        None | Some(Value::Null) => BTreeMap::new(),
+                        Some(Value::Object(map)) => {
+                            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        Some(_) => {
+                            return Err(AcpError::HostRejected {
+                                reason: "start_media_job `args.params` must be a JSON object"
+                                    .to_string(),
+                            });
+                        }
+                    };
+                    let media_id = args
+                        .get("media_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let req = MediaJobStartRequest {
+                        project_dir: canonical_dir.to_string_lossy().into_owned(),
+                        tool_id,
+                        params,
+                        media_id,
+                        config_dir: None,
+                    };
+                    let resp = start_media_job_for_state(&self.state, &req)
+                        .await
+                        .map_err(map_daemon_error)?;
+                    serde_json::to_value(resp)
+                        .map_err(|source| AcpError::MalformedJson { source })
+                }
+                "image_gen" => {
+                    if !args.is_object() {
+                        return Err(AcpError::HostRejected {
+                            reason: "image_gen args must be a JSON object".to_string(),
+                        });
+                    }
+                    let request: ImageGenRequest =
+                        serde_json::from_value(args).map_err(|err| AcpError::HostRejected {
+                            reason: format!("invalid image_gen args: {err}"),
+                        })?;
+                    request.validate().map_err(|err| AcpError::HostRejected {
+                        reason: err.to_string(),
+                    })?;
+                    let res = self.generate_image(project_dir, request, None).await?;
+                    serde_json::to_value(res).map_err(|source| AcpError::MalformedJson { source })
+                }
                 other => Err(AcpError::HostRejected {
                     reason: format!(
-                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, or transcribe_media)"
+                        "unsupported media tool `{other}` (expected list_media, verify_media, probe_media, transcribe_media, start_media_job, or image_gen)"
                     ),
                 }),
             }
@@ -919,6 +985,157 @@ impl AgentHost for DaemonAgentHost {
             )
             .await
             .map_err(map_daemon_error)
+        })
+    }
+
+    fn media_job_status<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        job_id: Option<&'a str>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let (canonical_dir, _) = self
+                .state
+                .get_or_open_session(&raw)
+                .await
+                .map_err(map_daemon_error)?;
+            match job_id {
+                Some(id) => {
+                    let resp = self
+                        .state
+                        .media_jobs
+                        .get_job(&canonical_dir, id)
+                        .map_err(map_daemon_error)?;
+                    serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+                }
+                None => {
+                    let resp = self.state.media_jobs.list_jobs(&canonical_dir);
+                    serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+                }
+            }
+        })
+    }
+
+    fn media_job_cancel<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        job_id: &'a str,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let (canonical_dir, _) = self
+                .state
+                .get_or_open_session(&raw)
+                .await
+                .map_err(map_daemon_error)?;
+            let resp = self
+                .state
+                .media_jobs
+                .cancel_job(&canonical_dir, job_id, &self.state.ws_tx)
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn generate_image<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: ImageGenRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, ImageGenResult> {
+        Box::pin(async move {
+            request.validate().map_err(|err| AcpError::HostRejected {
+                reason: err.to_string(),
+            })?;
+            run_image_gen_for_state(&self.state, project_dir, request, turn_context, None)
+                .await
+                .map_err(map_daemon_error)
+        })
+    }
+
+    fn matte_segment<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: MatteSegmentRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, MatteSegmentResult> {
+        Box::pin(async move {
+            request.validate().map_err(|err| AcpError::HostRejected {
+                reason: err.to_string(),
+            })?;
+            let daemon_req = MatteSegmentJobStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                asset_id: request.asset_id,
+                composition_id: request.composition_id,
+                page_id: request.page_id,
+                layer_id: request.layer_id,
+                tool_id: request.tool_id,
+                foreground_hint: request.foreground_hint,
+                apply_mode: request.apply_mode,
+                config_dir: None,
+            };
+            let (_started, completion_rx) =
+                start_matte_segment_job_for_state(&self.state, &daemon_req, turn_context)
+                    .await
+                    .map_err(map_daemon_error)?;
+            let outcome = completion_rx.await.map_err(|_| AcpError::HostRejected {
+                reason: "matte_segment worker terminated before returning a result".to_string(),
+            })?;
+            outcome.map_err(map_daemon_error)
+        })
+    }
+
+    fn audio_synth<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: AudioSynthRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, AudioSynthResult> {
+        Box::pin(async move {
+            let raw = project_dir.to_string_lossy();
+            let resp = run_audio_synth_for_state(&self.state, &raw, request, None, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            Ok(resp.result)
+        })
+    }
+
+    fn video_gen<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: VideoGenRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let req = VideoGenStartRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                request,
+                config_dir: None,
+            };
+            let resp = start_video_gen_for_state(&self.state, &req, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
+        })
+    }
+
+    fn inpaint_edit<'a>(
+        &'a self,
+        project_dir: &'a Path,
+        request: InpaintEditRequest,
+        turn_context: Option<TurnSnapshotContext>,
+    ) -> HostFuture<'a, Value> {
+        Box::pin(async move {
+            let req = InpaintMediaJobRequest {
+                project_dir: project_dir.to_string_lossy().into_owned(),
+                request,
+                config_dir: None,
+            };
+            let resp = start_inpaint_job_for_state(&self.state, &req, turn_context)
+                .await
+                .map_err(map_daemon_error)?;
+            serde_json::to_value(resp).map_err(|source| AcpError::MalformedJson { source })
         })
     }
 
@@ -1546,6 +1763,20 @@ fn parse_transcribe_args(
     })
 }
 
+fn parse_image_gen_args(
+    args_obj: &serde_json::Map<String, Value>,
+) -> Result<ImageGenRequest, McpCallFailure> {
+    // `ImageGenRequest` carries `#[serde(deny_unknown_fields)]`, so serde rejects unknown keys.
+    let request: ImageGenRequest = serde_json::from_value(Value::Object(args_obj.clone()))
+        .map_err(|err| {
+            McpCallFailure::ToolError(format!("invalid generate_image arguments: {err}"))
+        })?;
+    request
+        .validate()
+        .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+    Ok(request)
+}
+
 fn parse_create_brand_kit_args(
     args_obj: &serde_json::Map<String, Value>,
 ) -> Result<CreateBrandKitHostRequest, McpCallFailure> {
@@ -1826,6 +2057,22 @@ async fn dispatch_mcp_tool_call(
                     .await
                     .map(McpToolPayload::Structured)
                     .map_err(|e| McpCallFailure::ToolError(e.to_string()));
+            }
+            if media_tool_name == "image_gen" {
+                let Value::Object(nested) = &tool_args else {
+                    return Err(McpCallFailure::ToolError(
+                        "image_gen args must be a JSON object".to_string(),
+                    ));
+                };
+                let request = parse_image_gen_args(nested)?;
+                let turn_ctx = active_turn_context_for(state, auth).await;
+                let result = host
+                    .generate_image(&project_dir, request, turn_ctx)
+                    .await
+                    .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+                return serde_json::to_value(result)
+                    .map(McpToolPayload::Structured)
+                    .map_err(|err| McpCallFailure::ToolError(err.to_string()));
             }
             host.run_media_tool(&project_dir, media_tool_name, tool_args)
                 .await
@@ -2221,6 +2468,182 @@ async fn dispatch_mcp_tool_call(
             let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
             let job_id = required_str_arg(&args_obj, "job_id")?;
             host.export_cancel(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_MEDIA_JOB_STATUS => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "job_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let job_id = optional_str_arg(&args_obj, "job_id")?;
+            host.media_job_status(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_MEDIA_JOB_CANCEL => {
+            reject_unknown_arg_keys(&args_obj, &["project_dir", "job_id"])?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let job_id = required_str_arg(&args_obj, "job_id")?;
+            host.media_job_cancel(&project_dir, job_id)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_GENERATE_IMAGE => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "tool_id",
+                    "prompt",
+                    "negative_prompt",
+                    "width",
+                    "height",
+                    "aspect_ratio",
+                    "seed",
+                    "reference_asset_ids",
+                    "placement",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request = parse_image_gen_args(&req_obj)?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .generate_image(&project_dir, request, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            serde_json::to_value(result)
+                .map(McpToolPayload::Structured)
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))
+        }
+        MCP_TOOL_MATTE_SEGMENT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "asset_id",
+                    "composition_id",
+                    "page_id",
+                    "layer_id",
+                    "tool_id",
+                    "foreground_hint",
+                    "apply_mode",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut stripped = args_obj.clone();
+            let _ = stripped.remove("project_dir");
+            let req: MatteSegmentRequest = serde_json::from_value(Value::Object(stripped))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid matte_segment arguments: {err}"))
+                })?;
+            req.validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .matte_segment(&project_dir, req, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let structured = serde_json::to_value(result)
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            Ok(McpToolPayload::Structured(structured))
+        }
+        MCP_TOOL_AUDIO_SYNTH => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "text",
+                    "copy_doc_path",
+                    "language",
+                    "tool_id",
+                    "voice_id",
+                    "speed",
+                    "deliverable_id",
+                    "track_id",
+                    "timeline_start_ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: AudioSynthRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|e| {
+                    McpCallFailure::ToolError(format!("invalid audio_synth arguments: {e}"))
+                })?;
+            request
+                .validate()
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            let result = host
+                .audio_synth(&project_dir, request, turn_ctx)
+                .await
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            let structured = serde_json::to_value(&result)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))?;
+            Ok(McpToolPayload::Structured(structured))
+        }
+        MCP_TOOL_VIDEO_GEN => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "tool_id",
+                    "prompt",
+                    "reference_image_asset_id",
+                    "end_frame_asset_id",
+                    "aspect_ratio",
+                    "duration_secs",
+                    "seed",
+                    "deliverable_id",
+                    "track_id",
+                    "timeline_start_ticks",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_obj = args_obj.clone();
+            let _ = req_obj.remove("project_dir");
+            let request: VideoGenRequest = serde_json::from_value(Value::Object(req_obj))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid video_gen arguments: {err}"))
+                })?;
+            request
+                .validate()
+                .map_err(|err| McpCallFailure::ToolError(err.to_string()))?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.video_gen(&project_dir, request, turn_ctx)
+                .await
+                .map(McpToolPayload::Structured)
+                .map_err(|e| McpCallFailure::ToolError(e.to_string()))
+        }
+        MCP_TOOL_INPAINT_EDIT => {
+            reject_unknown_arg_keys(
+                &args_obj,
+                &[
+                    "project_dir",
+                    "asset_id",
+                    "composition_id",
+                    "page_id",
+                    "layer_id",
+                    "tool_id",
+                    "mask",
+                    "prompt",
+                    "seed",
+                    "apply_mode",
+                ],
+            )?;
+            let project_dir = resolve_authorized_project_dir(auth, raw_project_dir)?;
+            let mut req_map = args_obj.clone();
+            let _ = req_map.remove("project_dir");
+            let request: InpaintEditRequest = serde_json::from_value(Value::Object(req_map))
+                .map_err(|err| {
+                    McpCallFailure::ToolError(format!("invalid inpaint_edit request: {err}"))
+                })?;
+            let turn_ctx = active_turn_context_for(state, auth).await;
+            host.inpaint_edit(&project_dir, request, turn_ctx)
                 .await
                 .map(McpToolPayload::Structured)
                 .map_err(|e| McpCallFailure::ToolError(e.to_string()))
@@ -2764,7 +3187,7 @@ fn build_qa_png_filename(
 
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-fn encode_base64_standard(input: &[u8]) -> String {
+pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     let (chunks, rem) = input.as_chunks::<3>();
     for &[a, b, c] in chunks {
