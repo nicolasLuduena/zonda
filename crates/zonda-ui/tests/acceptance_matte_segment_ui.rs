@@ -601,7 +601,10 @@ async fn daemon_connection_and_bridge_matte_segment_end_to_end() {
         apply_mode: MatteApplyMode::ImportOnly,
     };
     let bad_ev = bridge.send_blocking(
-        BridgeCommand::StartMatteSegmentJob { request: bad_req },
+        BridgeCommand::StartMatteSegmentJob {
+            project_dir: proj_dir.canonicalize().expect("canonical project"),
+            request: bad_req,
+        },
         Duration::from_secs(3),
     );
     assert!(
@@ -616,7 +619,10 @@ async fn daemon_connection_and_bridge_matte_segment_end_to_end() {
     );
 
     let started_ev = bridge.send_blocking(
-        BridgeCommand::StartMatteSegmentJob { request: req },
+        BridgeCommand::StartMatteSegmentJob {
+            project_dir: proj_dir.canonicalize().expect("canonical project"),
+            request: req,
+        },
         Duration::from_secs(5),
     );
     let job_id = match started_ev {

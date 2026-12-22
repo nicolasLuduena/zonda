@@ -1139,6 +1139,7 @@ async fn daemon_connection_mirror_and_bridge_media_import_relink_consolidate_liv
     let imp_ev = bridge
         .send_blocking(
             BridgeCommand::ImportMedia {
+                project_dir: fix_b.project_dir.clone(),
                 source_path: fix_b.import_image.clone(),
             },
             Duration::from_secs(5),
@@ -1156,6 +1157,7 @@ async fn daemon_connection_mirror_and_bridge_media_import_relink_consolidate_liv
     let relink_ev = bridge
         .send_blocking(
             BridgeCommand::RelinkMissingMedia {
+                project_dir: fix_b.project_dir.clone(),
                 search_dir: fix_b.relocated_dir.clone(),
                 require_checksum_match: true,
             },
@@ -1179,6 +1181,7 @@ async fn daemon_connection_mirror_and_bridge_media_import_relink_consolidate_liv
     let cons_ev = bridge
         .send_blocking(
             BridgeCommand::ConsolidateMedia {
+                project_dir: fix_b.project_dir.clone(),
                 media_ids: Vec::new(),
             },
             Duration::from_secs(5),

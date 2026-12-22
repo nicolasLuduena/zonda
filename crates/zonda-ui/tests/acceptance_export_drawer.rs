@@ -860,6 +860,7 @@ async fn daemon_bridge_and_connection_drive_live_export_jobs_ws_updates_and_canc
     // Mismatched format returns structured BridgeEvent::ActionError { kind: ExportJob, .. }
     let bad_ev = bridge.send_blocking(
         BridgeCommand::StartExportJob {
+            project_dir: proj_dir.clone(),
             deliverable_id: "deliv-hero".to_string(),
             format: ExportFormat::Mp4,
             output_name: None,
@@ -880,6 +881,7 @@ async fn daemon_bridge_and_connection_drive_live_export_jobs_ws_updates_and_canc
     // Start valid PNG export and observe completion streamed via WebSocket ExportJobUpdated
     let start_ev = bridge.send_blocking(
         BridgeCommand::StartExportJob {
+            project_dir: proj_dir.clone(),
             deliverable_id: "deliv-hero".to_string(),
             format: ExportFormat::Png,
             output_name: None,
@@ -935,6 +937,7 @@ async fn daemon_bridge_and_connection_drive_live_export_jobs_ws_updates_and_canc
     // Cancel an active long MP4 job via BridgeCommand::CancelExportJob
     let long_ev = bridge.send_blocking(
         BridgeCommand::StartExportJob {
+            project_dir: proj_dir.clone(),
             deliverable_id: "deliv-long".to_string(),
             format: ExportFormat::Mp4,
             output_name: Some("bridge-cancel.mp4".to_string()),
@@ -949,6 +952,7 @@ async fn daemon_bridge_and_connection_drive_live_export_jobs_ws_updates_and_canc
 
     let cancel_ev = bridge.send_blocking(
         BridgeCommand::CancelExportJob {
+            project_dir: proj_dir.clone(),
             job_id: long_job_id.clone(),
         },
         Duration::from_secs(5),

@@ -1276,6 +1276,7 @@ async fn daemon_connection_and_bridge_list_toggle_and_reload_skills_live() {
 
     let toggle_ev = bridge.send_blocking(
         BridgeCommand::ToggleSkill {
+            project_dir: Some(proj_dir.clone()),
             skill_id: "hook-writer".to_string(),
             enabled: false,
             scope: SkillToggleScope::Global,
@@ -1342,6 +1343,7 @@ async fn daemon_connection_and_bridge_list_toggle_and_reload_skills_live() {
     // Adversarial ToggleSkill returns BridgeEvent::ActionError with BridgeActionErrorKind::ToggleSkill
     let bad_toggle_ev = bridge.send_blocking(
         BridgeCommand::ToggleSkill {
+            project_dir: Some(proj_dir.clone()),
             skill_id: "../escape".to_string(),
             enabled: false,
             scope: SkillToggleScope::Global,

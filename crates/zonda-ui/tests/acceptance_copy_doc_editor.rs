@@ -1386,6 +1386,7 @@ async fn daemon_live_ws_sync_copy_doc_edits_templates_time_travel_restore_and_ad
 
     let tpl_ev = bridge.send_blocking(
         BridgeCommand::InstantiateCopyTemplate {
+            project_dir: proj_dir.clone(),
             deliverable_id: "deliv-social".to_string(),
             template_id: "reels-caption".to_string(),
             copy_doc_id: None,
@@ -1408,6 +1409,7 @@ async fn daemon_live_ws_sync_copy_doc_edits_templates_time_travel_restore_and_ad
 
     let bad_tpl_ev = bridge.send_blocking(
         BridgeCommand::InstantiateCopyTemplate {
+            project_dir: proj_dir.clone(),
             deliverable_id: "deliv-social".to_string(),
             template_id: "nonexistent-template-id".to_string(),
             copy_doc_id: None,

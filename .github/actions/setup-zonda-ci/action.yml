@@ -10,6 +10,10 @@ inputs:
     description: Install Rust toolchain, libclang, pkg-config, mold, and Cargo cache (set false for runtime-only nextest shards)
     required: false
     default: "true"
+  install-vulkan:
+    description: Install the Mesa lavapipe Vulkan ICD and vulkan-tools (set false for jobs that build but never render)
+    required: false
+    default: "true"
   rust-version:
     description: Expected Rust toolchain channel matching rust-toolchain.toml
     required: false
@@ -22,6 +26,10 @@ inputs:
     description: Shared key suffix for Swatinem/rust-cache isolation across jobs
     required: false
     default: "check-and-test-v3"
+  save-rust-cache:
+    description: Save the Cargo cache after the job. CI saves only from main, because a pull request's cache is invisible to other branches and evicts shared ones from the 10 GB quota.
+    required: false
+    default: "true"
   dev-debuginfo:
     description: CARGO_PROFILE_DEV_DEBUG setting for dev/test profiles (0 cuts DWARF link and cache overhead)
     required: false
@@ -82,46 +90,122 @@ runs:
         toolchain: ${{ inputs.rust-version }}
         components: ${{ inputs.rust-components }}
 
-    - name: Install Mesa lavapipe Vulkan ICD and build dependencies
+    - name: Select apt packages
+      id: apt
       shell: bash
       env:
         INSTALL_RUST: ${{ inputs.install-rust }}
+        INSTALL_VULKAN: ${{ inputs.install-vulkan }}
+      run: |
+        set -euo pipefail
+        PACKAGES=()
+        if [ "$INSTALL_RUST" = "true" ]; then
+          PACKAGES+=(pkg-config libclang-dev mold)
+        fi
+        if [ "$INSTALL_VULKAN" = "true" ]; then
+          PACKAGES+=(libvulkan1 mesa-vulkan-drivers vulkan-tools)
+        fi
+        # The runner image decides which dependencies are already installed, so
+        # cached packages are only reused on the image that downloaded them.
+        PACKAGES_HASH="$(printf '%s\n' "${PACKAGES[@]}" | sha256sum | cut -c1-16)"
+        {
+          echo "packages=${PACKAGES[*]}"
+          echo "cache-key=apt-${ImageOS:-unknown}-${ImageVersion:-unknown}-${PACKAGES_HASH}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Cache apt packages
+      id: cache-apt
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.local/share/zonda-ci/apt
+        key: ${{ steps.apt.outputs.cache-key }}
+
+    - name: Install apt packages
+      shell: bash
+      env:
+        APT_PACKAGES: ${{ steps.apt.outputs.packages }}
+        CACHE_HIT: ${{ steps.cache-apt.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        APT_CACHE="${HOME}/.local/share/zonda-ci/apt"
+        read -r -a PACKAGES <<< "$APT_PACKAGES"
+
+        install_cached() {
+          [ "$CACHE_HIT" = "true" ] || return 1
+          compgen -G "${APT_CACHE}/*.deb" > /dev/null || return 1
+          # Use dpkg, not apt: given a local file, apt still downloads the package when
+          # the runner image's package lists offer the same version.
+          sudo -E dpkg --install "${APT_CACHE}"/*.deb && return 0
+          echo "::warning::installing the cached apt packages failed; downloading them instead"
+          # Remove half-installed packages, which would make apt refuse to continue.
+          local deb
+          for deb in "${APT_CACHE}"/*.deb; do
+            sudo dpkg --remove --force-depends "$(dpkg-deb --field "$deb" Package)" || true
+          done
+          return 1
+        }
+
+        # A stalled mirror still trickles data, so apt's own timeouts never fire.
+        # Limit the whole download, then retry without the Azure mirror. Only
+        # downloads are limited: interrupting dpkg could leave it half configured.
+        download() {
+          local limit
+          for limit in 30 120 300; do
+            # shellcheck disable=SC2016 # "$@" expands in the inner shell
+            if sudo -E timeout --kill-after=5 "$limit" bash -c '
+              apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=15 &&
+                apt-get install -y --no-install-recommends --download-only \
+                  -o Acquire::Retries=3 -o Acquire::http::Timeout=15 "$@"
+            ' bash "${PACKAGES[@]}"; then
+              return 0
+            fi
+            echo "::warning::apt download failed or passed ${limit}s"
+            if grep -qsv 'azure\.archive\.ubuntu\.com' /etc/apt/apt-mirrors.txt; then
+              sudo sed -i '/azure\.archive\.ubuntu\.com/d' /etc/apt/apt-mirrors.txt
+            fi
+          done
+          return 1
+        }
+
+        if ! install_cached; then
+          sudo apt-get clean
+          download
+          rm -rf "$APT_CACHE"
+          mkdir -p "$APT_CACHE"
+          find /var/cache/apt/archives -maxdepth 1 -name '*.deb' -exec cp -t "$APT_CACHE" {} +
+          sudo -E apt-get install -y --no-install-recommends --no-download "${PACKAGES[@]}"
+        fi
+
+    - name: Configure libclang and Cargo build flags
+      if: inputs.install-rust == 'true'
+      shell: bash
+      env:
         DEV_DEBUGINFO: ${{ inputs.dev-debuginfo }}
       run: | # zizmor: ignore[github-env] Fixed apt-installed system paths and build flags only
         set -euo pipefail
-        sudo apt-get update -o Acquire::Retries=3
-        if [ "$INSTALL_RUST" = "true" ]; then
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-            pkg-config \
-            libclang-dev \
-            libvulkan1 \
-            mesa-vulkan-drivers \
-            vulkan-tools \
-            mold
+        LIBCLANG_FILE="$(find /usr/lib/llvm-* /usr/lib/x86_64-linux-gnu -maxdepth 3 \( -name 'libclang.so' -o -name 'libclang-*.so' \) 2>/dev/null | head -n 1 || true)"
+        if [ -z "$LIBCLANG_FILE" ] || [ ! -e "$LIBCLANG_FILE" ]; then
+          echo "ERROR: libclang shared library not found after installing libclang-dev" >&2
+          exit 1
+        fi
+        echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
 
-          LIBCLANG_FILE="$(find /usr/lib/llvm-* /usr/lib/x86_64-linux-gnu -maxdepth 3 \( -name 'libclang.so' -o -name 'libclang-*.so' \) 2>/dev/null | head -n 1 || true)"
-          if [ -z "$LIBCLANG_FILE" ] || [ ! -e "$LIBCLANG_FILE" ]; then
-            echo "ERROR: libclang shared library not found after installing libclang-dev" >&2
-            exit 1
-          fi
-          echo "LIBCLANG_PATH=$(dirname "$LIBCLANG_FILE")" >> "$GITHUB_ENV"
-
-          # Configure lean CI Cargo build flags before rust-cache so the cache key
-          # reflects the exact linker and debuginfo settings.
-          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
-          if [ -n "$DEV_DEBUGINFO" ]; then
-            echo "CARGO_PROFILE_DEV_DEBUG=${DEV_DEBUGINFO}" >> "$GITHUB_ENV"
-          fi
-          if command -v mold >/dev/null 2>&1; then
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
-          fi
-        else
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-            libvulkan1 \
-            mesa-vulkan-drivers \
-            vulkan-tools
+        # Configure lean CI Cargo build flags before rust-cache so the cache key
+        # reflects the exact linker and debuginfo settings.
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        if [ -n "$DEV_DEBUGINFO" ]; then
+          echo "CARGO_PROFILE_DEV_DEBUG=${DEV_DEBUGINFO}" >> "$GITHUB_ENV"
+        fi
+        if command -v mold >/dev/null 2>&1; then
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
         fi
 
+    - name: Configure Mesa lavapipe Vulkan ICD
+      if: inputs.install-vulkan == 'true'
+      shell: bash
+      run: | # zizmor: ignore[github-env] Fixed apt-installed system paths only
+        set -euo pipefail
         LVP_ICD="$(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' 2>/dev/null | sort | head -n 1 || true)"
         if [ -z "$LVP_ICD" ] || [ ! -f "$LVP_ICD" ]; then
           echo "ERROR: Mesa lavapipe Vulkan ICD manifest not found under /usr/share/vulkan/icd.d/" >&2
@@ -142,6 +226,7 @@ runs:
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         shared-key: ${{ inputs.cache-key }}
+        save-if: ${{ inputs.save-rust-cache }}
 
     - name: Cache pinned cargo-nextest
       id: cache-nextest
@@ -222,6 +307,7 @@ runs:
       shell: bash
       env:
         INSTALL_RUST: ${{ inputs.install-rust }}
+        INSTALL_VULKAN: ${{ inputs.install-vulkan }}
         RUST_COMPONENTS: ${{ inputs.rust-components }}
         EXPECTED_RUST_VERSION: ${{ inputs.rust-version }}
       run: |
@@ -265,11 +351,13 @@ runs:
           ls -la "${LIBCLANG_PATH}"/libclang*.so*
         fi
 
-        echo "=== Software Vulkan (lavapipe) ==="
-        echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES}"
-        echo "VK_DRIVER_FILES=${VK_DRIVER_FILES}"
-        echo "MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR}"
-        VULKAN_SUMMARY="$(env -u DISPLAY -u WAYLAND_DISPLAY vulkaninfo --summary)"
-        echo "$VULKAN_SUMMARY"
-        echo "$VULKAN_SUMMARY" | grep -qiE 'llvmpipe|lavapipe'
-        echo "$VULKAN_SUMMARY" | grep -Fq 'PHYSICAL_DEVICE_TYPE_CPU'
+        if [ "$INSTALL_VULKAN" = "true" ]; then
+          echo "=== Software Vulkan (lavapipe) ==="
+          echo "VK_ICD_FILENAMES=${VK_ICD_FILENAMES}"
+          echo "VK_DRIVER_FILES=${VK_DRIVER_FILES}"
+          echo "MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR}"
+          VULKAN_SUMMARY="$(env -u DISPLAY -u WAYLAND_DISPLAY vulkaninfo --summary)"
+          echo "$VULKAN_SUMMARY"
+          echo "$VULKAN_SUMMARY" | grep -qiE 'llvmpipe|lavapipe'
+          echo "$VULKAN_SUMMARY" | grep -Fq 'PHYSICAL_DEVICE_TYPE_CPU'
+        fi
