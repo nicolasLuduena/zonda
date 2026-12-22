@@ -6862,12 +6862,18 @@ impl DaemonBridge {
     }
 
     /// The kinds of the requests, oldest first, whose answer has not been delivered yet. A request
-    /// that starts longer work, such as an Export Job, is answered when the work has started.
+    /// that starts longer work, such as an Export Job, is answered when the work has started; a
+    /// voiceover or an agent check only when it is done.
     pub(crate) fn unanswered_requests(&self) -> Vec<String> {
         self.unanswered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_event_for_test(&self, ev: BridgeEvent) {
+        push_event(&self.inbox, &self.waker, ev);
     }
 
     /// Whether [`Self::drain_events`] has something to return.

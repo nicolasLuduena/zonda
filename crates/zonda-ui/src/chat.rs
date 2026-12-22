@@ -2976,7 +2976,6 @@ impl<V> BoundedPreviewCache<V> {
         self.failed.len()
     }
 
-    #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
         self.in_flight.len()
     }

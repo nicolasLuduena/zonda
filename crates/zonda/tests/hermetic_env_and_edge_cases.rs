@@ -21,7 +21,9 @@ fn cli_works_without_home_env_when_config_dir_and_explicit_paths_are_given() {
             .env_remove("USERPROFILE")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("ZONDA_CONFIG_DIR")
-            .env("ZONDA_RUNTIME_DIR", tmp.path().join("runtime"))
+            // The runtime directory then falls back to the config directory.
+            .env_remove("ZONDA_RUNTIME_DIR")
+            .env_remove("XDG_RUNTIME_DIR")
             .env_remove("ZONDA_PROJECTS_DIR")
             .output()
             .expect("run zonda without HOME")

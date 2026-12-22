@@ -4531,7 +4531,7 @@ impl ShellState {
         self.media_requests_in_flight = self.media_requests_in_flight.saturating_add(1);
         self.sync_media_busy();
         if cfg!(debug_assertions) && self.headless {
-            if let Some(ev) = self.bridge.send_blocking(cmd, Duration::from_secs(5)) {
+            if let Some(ev) = self.bridge.send_blocking(cmd, HEADLESS_ACTION_TIMEOUT) {
                 self.apply_bridge_event(ev);
             } else {
                 self.media_requests_in_flight = self.media_requests_in_flight.saturating_sub(1);
@@ -5843,9 +5843,10 @@ impl ShellState {
         true
     }
 
-    /// What a headless `--settle` capture still waits for: requests `zondad` has not answered, and
-    /// answers the view does not show yet. Work that an answered request started, such as an
-    /// Export Job or a chat turn, is not included.
+    /// What a headless `--settle` capture still waits for: requests `zondad` has not answered,
+    /// answers the view does not show yet, and the timeline thumbnails and chat previews drawn for
+    /// them. Not included: work that an answered request started, such as an Export Job or a chat
+    /// turn, and video frames that are still being decoded.
     fn unsettled(&self) -> Vec<String> {
         // An answer reaches the inbox before its request leaves this list, so look here first.
         let mut waiting_for = self.bridge.unanswered_requests();
@@ -5855,6 +5856,9 @@ impl ShellState {
         if !self.pending_timeline_cache_jobs.is_empty() || !self.timeline_cache_in_flight.is_empty()
         {
             waiting_for.push("timeline thumbnails".to_string());
+        }
+        if self.chat_preview_cache.in_flight_len() > 0 {
+            waiting_for.push("chat previews".to_string());
         }
         waiting_for
     }
@@ -12496,11 +12500,37 @@ mod tests {
         rec.drain_commands();
         assert_eq!(state.unsettled(), Vec::<String>::new());
 
+        // An answer that has arrived still has to be applied and drawn.
+        state.bridge.push_event_for_test(BridgeEvent::ChatEventsMissed);
+        assert_eq!(state.unsettled(), ["view update"]);
+        state.bridge.drain_events();
         state.pending_canvas_refresh = true;
         assert_eq!(state.unsettled(), ["view update"]);
+        state.pending_canvas_refresh = false;
+
+        let project_dir = PathBuf::from("/tmp/test-proj");
+        let clip = TimelineCacheContentKey {
+            project_dir: project_dir.clone(),
+            media_id: "m1".to_string(),
+            media_sha256: "a".repeat(64),
+            kind: crate::timeline_cache::ClipVisualKind::VideoFilmstrip,
+            source_in: Ticks::ZERO,
+            source_duration: Ticks::ZERO,
+        };
+        state.timeline_cache_in_flight.insert(clip);
+        assert_eq!(state.unsettled(), ["timeline thumbnails"]);
+        state.timeline_cache_in_flight.clear();
+        let preview = crate::chat::ChatPreviewKey {
+            project_dir,
+            path_key: "frame.png".to_string(),
+            sha256: None,
+        };
+        state.chat_preview_cache.mark_in_flight(preview);
+        assert_eq!(state.unsettled(), ["chat previews"]);
+        state.chat_preview_cache.clear_in_flight();
+        assert_eq!(state.unsettled(), Vec::<String>::new());
 
         // Nothing waits for a bridge that cannot answer.
-        state.pending_canvas_refresh = false;
         state.bridge = DaemonBridge::disconnected();
         state.trigger_undo_action();
         assert_eq!(state.unsettled(), Vec::<String>::new());

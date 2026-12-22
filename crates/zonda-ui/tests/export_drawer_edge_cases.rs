@@ -442,8 +442,9 @@ fn headless_export_drawer_renders_cancel_error_multipage_outputs_and_modal_isola
             "--settle",
             "--fps",
             "60",
+            // Long enough for the job to end: the answer to the cancel only says that it will.
             "--at",
-            "1.85",
+            "2.60",
             "--",
             "--runtime-dir",
             runtime_dir.to_str().expect("rt str"),
