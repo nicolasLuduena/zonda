@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, Tx, col, row, text};
 use rune_kit_core::{
@@ -19,7 +20,7 @@ use crate::daemon::ReadOnlyMirror;
 use crate::i18n::{FluentArgs, I18nCatalog};
 use crate::kit::{
     zonda_button_primary, zonda_button_quiet, zonda_button_secondary, zonda_callout_banner,
-    zonda_markdown_style, zonda_scroll_bar_style,
+    zonda_markdown_style, zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::palette::format_shortcut_display;
 use crate::shell::ShellState;
@@ -33,6 +34,8 @@ pub const COPY_DOC_EDITOR_INPUT_KEY: &str = "copy-doc-editor-input";
 pub const COPY_DOC_SAVE_BTN_KEY: &str = "copy-doc-save-btn";
 /// Element key for the Revert unsaved edits button.
 pub const COPY_DOC_REVERT_BTN_KEY: &str = "copy-doc-revert-btn";
+/// Element key for the list of unsaved drafts that have no Copy Doc to open.
+pub const COPY_DOC_RECOVERABLE_PANEL_KEY: &str = "copy-doc-recoverable-panel";
 /// Element key for the project Undo button in the Copy Doc toolbar.
 pub const COPY_DOC_UNDO_BTN_KEY: &str = "copy-doc-undo-btn";
 /// Element key for the project Redo button in the Copy Doc toolbar.
@@ -395,18 +398,59 @@ pub struct LiveCopyGuideMetrics {
     pub missing_cta: bool,
 }
 
-/// Maximum number of per-document unsaved drafts retained in memory when switching docs/deliverables.
-const MAX_STASHED_DRAFTS: usize = 64;
+/// Unsaved text the user cannot reach by opening its Copy Doc: the doc (or its Deliverable) was
+/// removed, its Project is not open, or an Undo/Redo/restore/template insertion replaced the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoverableDraft {
+    pub id: u64,
+    pub project_title: String,
+    pub copy_doc_title: String,
+    pub copy_doc_path: String,
+    pub text: String,
+}
+
+/// An unsaved draft that is not on screen. The visible draft is never in this list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeptDraft {
+    id: u64,
+    project_dir: PathBuf,
+    project_title: String,
+    deliverable_id: String,
+    copy_doc_id: String,
+    copy_doc_title: String,
+    copy_doc_path: String,
+    text: String,
+    /// Committed content the user last saw under this draft.
+    seen_committed: String,
+    external_update: bool,
+    /// The Copy Doc was not in its Project at that Project's last sync.
+    copy_doc_missing: bool,
+    /// A forced sync replaced this text, so it never becomes its Copy Doc's draft again.
+    replaced: bool,
+}
+
+impl KeptDraft {
+    /// Whether opening its Copy Doc in `open_project` brings the draft back on screen.
+    fn is_reachable(&self, open_project: Option<&Path>) -> bool {
+        !self.replaced
+            && !self.copy_doc_missing
+            && open_project == Some(self.project_dir.as_path())
+    }
+}
 
 /// Pure, deterministic state machine for the tabbed Markdown Copy Doc editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyDocEditorState {
+    project_dir: Option<PathBuf>,
+    project_title: String,
     active_deliverable_id: Option<String>,
     active_copy_doc_id: Option<String>,
+    active_copy_doc_title: String,
     active_copy_doc_path: Option<String>,
     committed_content: String,
     draft_content: String,
-    stashed_drafts: BTreeMap<(String, String), String>,
+    kept_drafts: Vec<KeptDraft>,
+    next_draft_id: u64,
     dirty: bool,
     external_update: bool,
     selected_platform_id: String,
@@ -425,12 +469,16 @@ impl CopyDocEditorState {
     /// Creates an empty Copy Doc editor state targeting the default platform guide (`"tiktok"`).
     pub fn new() -> Self {
         Self {
+            project_dir: None,
+            project_title: String::new(),
             active_deliverable_id: None,
             active_copy_doc_id: None,
+            active_copy_doc_title: String::new(),
             active_copy_doc_path: None,
             committed_content: String::new(),
             draft_content: String::new(),
-            stashed_drafts: BTreeMap::new(),
+            kept_drafts: Vec::new(),
+            next_draft_id: 0,
             dirty: false,
             external_update: false,
             selected_platform_id: DEFAULT_SELECTED_PLATFORM_ID.to_string(),
@@ -464,45 +512,170 @@ impl CopyDocEditorState {
         self.dirty
     }
 
-    /// Returns true if either the active Copy Doc or any stashed Copy Doc has unsaved edits.
+    /// Returns whether unsaved text exists anywhere: on screen, on another Copy Doc, or as a
+    /// recoverable draft. Quitting would lose all of it.
     pub fn has_any_dirty_draft(&self) -> bool {
-        self.dirty || !self.stashed_drafts.is_empty()
+        self.dirty || !self.kept_drafts.is_empty()
     }
 
-    fn stash_active_draft(&mut self) {
-        let (Some(deliv_id), Some(doc_id)) = (
-            self.active_deliverable_id.as_ref(),
-            self.active_copy_doc_id.as_ref(),
+    /// Returns whether a Copy Doc that exists in the open Project has an unsaved draft. Time
+    /// Travel Restore and Turn Undo would change the content under it; recoverable drafts and
+    /// other Projects' drafts are out of their reach.
+    pub fn has_unsaved_draft_in_current_project(&self) -> bool {
+        self.dirty || self.first_reachable_kept_draft().is_some()
+    }
+
+    /// `(deliverable_id, copy_doc_id)` of an unsaved draft that is one click away but not on screen.
+    pub(crate) fn first_reachable_kept_draft(&self) -> Option<(&str, &str)> {
+        self.kept_drafts
+            .iter()
+            .find(|draft| draft.is_reachable(self.project_dir.as_deref()))
+            .map(|draft| (draft.deliverable_id.as_str(), draft.copy_doc_id.as_str()))
+    }
+
+    pub(crate) fn recoverable_draft_text(&self, id: u64) -> Option<&str> {
+        self.recoverable_kept_drafts()
+            .find(|draft| draft.id == id)
+            .map(|draft| draft.text.as_str())
+    }
+
+    fn recoverable_kept_drafts(&self) -> impl Iterator<Item = &KeptDraft> {
+        self.kept_drafts
+            .iter()
+            .filter(|draft| !draft.is_reachable(self.project_dir.as_deref()))
+    }
+
+    /// Lists the unsaved text that opening a Copy Doc cannot bring back, oldest first.
+    pub fn recoverable_drafts(&self) -> Vec<RecoverableDraft> {
+        self.recoverable_kept_drafts()
+            .map(|draft| RecoverableDraft {
+                id: draft.id,
+                project_title: draft.project_title.clone(),
+                copy_doc_title: draft.copy_doc_title.clone(),
+                copy_doc_path: draft.copy_doc_path.clone(),
+                text: draft.text.clone(),
+            })
+            .collect()
+    }
+
+    /// Drops a recoverable draft for good. Returns `false` when `id` is not (or no longer) one.
+    pub fn discard_recoverable_draft(&mut self, id: u64) -> bool {
+        if !self.recoverable_kept_drafts().any(|draft| draft.id == id) {
+            return false;
+        }
+        self.kept_drafts.retain(|draft| draft.id != id);
+        true
+    }
+
+    /// Paths of removed Copy Docs of the open Project whose drafts are still kept, so a new Copy
+    /// Doc does not take over the identity (and the draft) of a removed one.
+    pub(crate) fn removed_copy_doc_paths(&self) -> impl Iterator<Item = &str> {
+        self.kept_drafts
+            .iter()
+            .filter(|draft| {
+                draft.copy_doc_missing && self.project_dir.as_ref() == Some(&draft.project_dir)
+            })
+            .map(|draft| draft.copy_doc_path.as_str())
+    }
+
+    /// Moves the visible draft, if it is unsaved, to the kept drafts.
+    fn keep_active_draft(&mut self, replaced: bool) {
+        if !self.dirty {
+            return;
+        }
+        let (Some(project_dir), Some(deliverable_id), Some(copy_doc_id), Some(copy_doc_path)) = (
+            self.project_dir.clone(),
+            self.active_deliverable_id.clone(),
+            self.active_copy_doc_id.clone(),
+            self.active_copy_doc_path.clone(),
         ) else {
             return;
         };
-        let key = (deliv_id.clone(), doc_id.clone());
-        if self.dirty && self.draft_content != self.committed_content {
-            if self.stashed_drafts.len() >= MAX_STASHED_DRAFTS
-                && !self.stashed_drafts.contains_key(&key)
-                && let Some(oldest) = self.stashed_drafts.keys().next().cloned()
-            {
-                self.stashed_drafts.remove(&oldest);
-            }
-            self.stashed_drafts.insert(key, self.draft_content.clone());
-        } else {
-            self.stashed_drafts.remove(&key);
-        }
+        let id = self.next_draft_id;
+        self.next_draft_id = self.next_draft_id.wrapping_add(1);
+        self.kept_drafts.push(KeptDraft {
+            id,
+            project_dir,
+            project_title: self.project_title.clone(),
+            deliverable_id,
+            copy_doc_id,
+            copy_doc_title: self.active_copy_doc_title.clone(),
+            copy_doc_path,
+            text: std::mem::take(&mut self.draft_content),
+            seen_committed: self.committed_content.clone(),
+            external_update: self.external_update,
+            copy_doc_missing: false,
+            replaced,
+        });
+        self.dirty = false;
     }
 
-    fn restore_draft_or_committed(
-        &mut self,
-        deliverable_id: &str,
-        copy_doc_id: &str,
-        committed: &str,
-    ) -> (String, bool) {
-        let key = (deliverable_id.to_string(), copy_doc_id.to_string());
-        if let Some(stashed) = self.stashed_drafts.remove(&key)
-            && stashed != committed
-        {
-            return (stashed, true);
+    /// Keeps the visible draft and leaves the editor without an active Copy Doc.
+    fn close_active_copy_doc(&mut self) {
+        self.keep_active_draft(false);
+        self.active_copy_doc_id = None;
+        self.active_copy_doc_path = None;
+        self.active_copy_doc_title.clear();
+        self.committed_content.clear();
+        self.draft_content.clear();
+        self.dirty = false;
+        self.external_update = false;
+    }
+
+    /// Shows `doc`, with its kept draft when it has one, and returns the text now on screen.
+    fn open_copy_doc(&mut self, deliverable_id: &str, doc: &CopyDoc, committed: String) -> String {
+        self.close_active_copy_doc();
+        let kept = self
+            .kept_drafts
+            .iter()
+            .position(|draft| {
+                !draft.replaced
+                    && self.project_dir.as_ref() == Some(&draft.project_dir)
+                    && draft.deliverable_id == deliverable_id
+                    && draft.copy_doc_id == doc.id
+            })
+            .map(|idx| self.kept_drafts.remove(idx))
+            .filter(|draft| draft.text != committed);
+        match kept {
+            Some(draft) => {
+                self.external_update = draft.external_update || draft.seen_committed != committed;
+                self.draft_content = draft.text;
+                self.dirty = true;
+            }
+            None => self.draft_content.clone_from(&committed),
         }
-        (committed.to_string(), false)
+        self.active_deliverable_id = Some(deliverable_id.to_string());
+        self.active_copy_doc_id = Some(doc.id.clone());
+        self.active_copy_doc_path = Some(doc.path.clone());
+        self.active_copy_doc_title.clone_from(&doc.title);
+        self.committed_content = committed;
+        self.draft_content.clone()
+    }
+
+    /// Makes `mirror`'s Project the open one, putting another Project's visible draft away first.
+    fn open_project(&mut self, mirror: &ReadOnlyMirror) {
+        if self.project_dir.as_deref() != Some(mirror.project_dir()) {
+            self.clear_for_project_switch();
+            self.project_dir = Some(mirror.project_dir().to_path_buf());
+        }
+        self.project_title.clone_from(&mirror.project().title);
+    }
+
+    /// Notes which kept drafts of the open Project lost their Copy Doc, and drops those whose
+    /// text is already committed (a save that landed after the user moved on).
+    fn refresh_kept_drafts(&mut self, mirror: &ReadOnlyMirror) {
+        self.kept_drafts.retain_mut(|draft| {
+            if draft.project_dir != mirror.project_dir() {
+                return true;
+            }
+            let doc = mirror
+                .project()
+                .deliverables
+                .get(&draft.deliverable_id)
+                .and_then(|d| d.copy_docs.iter().find(|doc| doc.id == draft.copy_doc_id));
+            draft.copy_doc_missing = doc.is_none();
+            doc.and_then(|doc| mirror.copy_docs().get(&doc.path)) != Some(&draft.text)
+        });
     }
 
     pub fn has_external_update(&self) -> bool {
@@ -547,16 +720,13 @@ impl CopyDocEditorState {
         self.error_message = error;
     }
 
-    /// Clears document-bound editor state when switching or closing a Project.
+    /// Clears document-bound editor state when switching or closing a Project. Unsaved text stays
+    /// with its Project: it comes back when that Project opens again, and is recoverable until then.
     pub fn clear_for_project_switch(&mut self) {
+        self.close_active_copy_doc();
+        self.project_dir = None;
+        self.project_title.clear();
         self.active_deliverable_id = None;
-        self.active_copy_doc_id = None;
-        self.active_copy_doc_path = None;
-        self.committed_content.clear();
-        self.draft_content.clear();
-        self.stashed_drafts.clear();
-        self.dirty = false;
-        self.external_update = false;
         self.status_notice = None;
         self.error_message = None;
         self.preview_open = false;
@@ -602,52 +772,50 @@ impl CopyDocEditorState {
     /// Reconciles editor state against the latest `ReadOnlyMirror` snapshot or WS diff.
     ///
     /// Returns `Some(new_text)` whenever the caller should replace the UI `TextEdit` buffer
-    /// (on initial load, Copy Doc/Deliverable switch, clean external update, or forced reload
-    /// after Undo/Redo/Time Travel restore). Preserves unsaved local drafts when an external
-    /// update arrives while `dirty == true` and `force_replace_draft == false`, setting
-    /// `has_external_update() == true` instead.
+    /// (on initial load, Copy Doc/Deliverable switch, clean external update, or a forced reload
+    /// after Undo/Redo/Time Travel restore/template insertion). An update that arrives while
+    /// `dirty == true` leaves the draft alone and sets `has_external_update() == true`, unless
+    /// `force_replace_draft` is set: then the new content is shown and the replaced text is kept as
+    /// a recoverable draft. No sync ever drops unsaved text.
     pub fn sync_with_mirror(
         &mut self,
         mirror: &ReadOnlyMirror,
         selected_deliverable_id: Option<&str>,
         force_replace_draft: bool,
     ) -> Option<String> {
+        let had_target = self.active_copy_doc_id.is_some() || !self.draft_content.is_empty();
+        self.open_project(mirror);
+
         let project = mirror.project();
-        let Some(deliverable_id) = resolve_active_deliverable_id(project, selected_deliverable_id)
-        else {
-            let had_target = self.active_deliverable_id.is_some()
-                || self.active_copy_doc_id.is_some()
-                || !self.draft_content.is_empty();
-            self.active_deliverable_id = None;
-            self.active_copy_doc_id = None;
-            self.active_copy_doc_path = None;
-            self.committed_content.clear();
-            self.draft_content.clear();
-            self.dirty = false;
-            self.external_update = false;
-            return had_target.then(String::new);
+        let deliverable = resolve_active_deliverable_id(project, selected_deliverable_id)
+            .and_then(|id| project.deliverables.get(id));
+        let resolved = deliverable.and_then(|deliverable| {
+            let doc = self
+                .active_copy_doc_id
+                .as_deref()
+                .and_then(|id| deliverable.copy_docs.iter().find(|d| d.id == id))
+                .or_else(|| deliverable.copy_docs.first())?;
+            Some((deliverable, doc))
+        });
+
+        let new_text = if let Some((deliverable, doc)) = resolved {
+            self.sync_with_copy_doc(mirror, &deliverable.id, doc, force_replace_draft)
+        } else {
+            self.close_active_copy_doc();
+            self.active_deliverable_id = deliverable.map(|d| d.id.clone());
+            had_target.then(String::new)
         };
+        self.refresh_kept_drafts(mirror);
+        new_text
+    }
 
-        let deliverable = project.deliverables.get(deliverable_id)?;
-
-        let resolved_doc = self
-            .active_copy_doc_id
-            .as_deref()
-            .and_then(|id| deliverable.copy_docs.iter().find(|d| d.id == id))
-            .or_else(|| deliverable.copy_docs.first());
-
-        let Some(doc) = resolved_doc else {
-            let had_doc = self.active_copy_doc_id.is_some() || !self.draft_content.is_empty();
-            self.active_deliverable_id = Some(deliverable_id.to_string());
-            self.active_copy_doc_id = None;
-            self.active_copy_doc_path = None;
-            self.committed_content.clear();
-            self.draft_content.clear();
-            self.dirty = false;
-            self.external_update = false;
-            return had_doc.then(String::new);
-        };
-
+    fn sync_with_copy_doc(
+        &mut self,
+        mirror: &ReadOnlyMirror,
+        deliverable_id: &str,
+        doc: &CopyDoc,
+        force_replace_draft: bool,
+    ) -> Option<String> {
         let next_committed = mirror
             .copy_docs()
             .get(&doc.path)
@@ -657,53 +825,30 @@ impl CopyDocEditorState {
         let target_changed = self.active_deliverable_id.as_deref() != Some(deliverable_id)
             || self.active_copy_doc_id.as_deref() != Some(doc.id.as_str())
             || self.active_copy_doc_path.as_deref() != Some(doc.path.as_str());
-
         if target_changed {
-            if force_replace_draft {
-                self.stashed_drafts.clear();
-            } else {
-                self.stash_active_draft();
-            }
-            let (draft, dirty) = if force_replace_draft {
-                (next_committed.clone(), false)
-            } else {
-                self.restore_draft_or_committed(deliverable_id, &doc.id, &next_committed)
-            };
-            self.active_deliverable_id = Some(deliverable_id.to_string());
-            self.active_copy_doc_id = Some(doc.id.clone());
-            self.active_copy_doc_path = Some(doc.path.clone());
-            self.committed_content = next_committed;
-            self.draft_content = draft.clone();
-            self.dirty = dirty;
-            self.external_update = false;
-            return Some(draft);
+            return Some(self.open_copy_doc(deliverable_id, doc, next_committed));
         }
 
-        let committed_changed = self.committed_content != next_committed;
-        if !committed_changed {
-            if force_replace_draft && self.draft_content != next_committed {
-                self.draft_content = next_committed.clone();
-                self.dirty = false;
-                self.external_update = false;
-                return Some(next_committed);
-            }
+        self.active_copy_doc_title.clone_from(&doc.title);
+        if self.committed_content == next_committed {
             return None;
         }
-
-        self.committed_content = next_committed.clone();
-        if force_replace_draft || !self.dirty {
-            self.draft_content = next_committed.clone();
+        if self.draft_content == next_committed {
+            self.committed_content = next_committed;
             self.dirty = false;
             self.external_update = false;
-            Some(next_committed)
-        } else if self.draft_content == next_committed {
-            self.dirty = false;
-            self.external_update = false;
-            None
-        } else {
-            self.external_update = true;
-            None
+            return None;
         }
+        if self.dirty && !force_replace_draft {
+            self.committed_content = next_committed;
+            self.external_update = true;
+            return None;
+        }
+        self.keep_active_draft(true);
+        self.committed_content.clone_from(&next_committed);
+        self.draft_content.clone_from(&next_committed);
+        self.external_update = false;
+        Some(next_committed)
     }
 
     /// Switches the active attached Copy Doc tab on the active Deliverable, returning its
@@ -720,7 +865,8 @@ impl CopyDocEditorState {
         let deliverable = project.deliverables.get(deliverable_id)?;
         let doc = deliverable.copy_docs.iter().find(|d| d.id == copy_doc_id)?;
 
-        if self.active_deliverable_id.as_deref() == Some(deliverable_id)
+        if self.project_dir.as_deref() == Some(mirror.project_dir())
+            && self.active_deliverable_id.as_deref() == Some(deliverable_id)
             && self.active_copy_doc_id.as_deref() == Some(doc.id.as_str())
         {
             return None;
@@ -732,15 +878,9 @@ impl CopyDocEditorState {
             .cloned()
             .unwrap_or_default();
 
-        self.stash_active_draft();
-        let (draft, dirty) = self.restore_draft_or_committed(deliverable_id, &doc.id, &committed);
-        self.active_deliverable_id = Some(deliverable_id.to_string());
-        self.active_copy_doc_id = Some(doc.id.clone());
-        self.active_copy_doc_path = Some(doc.path.clone());
-        self.committed_content = committed;
-        self.draft_content = draft.clone();
-        self.dirty = dirty;
-        self.external_update = false;
+        self.open_project(mirror);
+        let draft = self.open_copy_doc(deliverable_id, doc, committed);
+        self.refresh_kept_drafts(mirror);
         self.status_notice = None;
         self.error_message = None;
         Some(draft)
@@ -1329,6 +1469,7 @@ pub(crate) fn view_copy_doc_editor_pane(
 
     header_row = header_row.child(header_actions);
     panel = panel.child(header_row);
+    panel = panel.children(view_recoverable_drafts(s));
 
     // No Deliverable fallback
     let Some(deliverable) = active_deliverable else {
@@ -1664,6 +1805,8 @@ pub(crate) fn view_copy_doc_editor_pane(
             .rows(3)
             .max_height(92.0)
             .return_inserts_newline(true)
+            // Without a Copy Doc there is nowhere to keep or save what is typed.
+            .read_only(!has_active_doc)
             .label(editor_aria)
             .placeholder(editor_placeholder)
             .caret_color(t.accent_amber)
@@ -1756,6 +1899,126 @@ pub(crate) fn view_copy_doc_editor_pane(
     ));
 
     panel
+}
+
+/// Lists the unsaved text that opening a Copy Doc cannot bring back, each with its own way out:
+/// copy the text, or discard it. `None` when there is none.
+pub(crate) fn view_recoverable_drafts(s: &ShellState) -> Option<El> {
+    let ids: Vec<u64> = s
+        .copy_doc_editor
+        .recoverable_kept_drafts()
+        .map(|draft| draft.id)
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    // A kept draft never changes, so its id stands for its text.
+    let memo_key = (ids, s.catalog.active_locale());
+    Some(rune::memo(COPY_DOC_RECOVERABLE_PANEL_KEY, memo_key, || {
+        let t = s.theme;
+        let catalog = &s.catalog;
+        let mut panel = col()
+            .key(COPY_DOC_RECOVERABLE_PANEL_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                text(catalog.lookup("copy-doc-recoverable-heading"))
+                    .w_full()
+                    .min_w(0.0)
+                    .truncate()
+                    .font(DirectionCTheme::sans(11.0, 600.0))
+                    .color(t.accent_amber),
+            )
+            .child(
+                text(catalog.lookup("copy-doc-recoverable-hint"))
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
+                    .color(t.text_secondary),
+            );
+        for (idx, draft) in s.copy_doc_editor.recoverable_kept_drafts().enumerate() {
+            panel = panel.child(view_recoverable_draft(s, idx, draft));
+        }
+        panel
+    }))
+}
+
+fn view_recoverable_draft(s: &ShellState, idx: usize, draft: &KeptDraft) -> El {
+    let t = s.theme;
+    let catalog = &s.catalog;
+    let id = draft.id;
+
+    let mut source_args = FluentArgs::new();
+    source_args.set("title", draft.copy_doc_title.clone());
+    source_args.set("path", draft.copy_doc_path.clone());
+    source_args.set("project", draft.project_title.clone());
+
+    let copy_btn = zonda_button_secondary(catalog.lookup("copy-doc-recoverable-copy-btn"), &s.kit)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.copy_recoverable_draft(id, tx);
+        })
+        .build(&s.kit)
+        .key(format!("copy-doc-recoverable-copy-{idx}"))
+        .shrink()
+        .min_w(0.0);
+    let discard_btn = zonda_button_quiet(catalog.lookup("copy-doc-recoverable-discard-btn"), &s.kit)
+        .on_press(move |s: &mut ShellState, tx: &mut Tx| {
+            tx.instant();
+            s.copy_doc_editor.discard_recoverable_draft(id);
+        })
+        .build(&s.kit)
+        .key(format!("copy-doc-recoverable-discard-{idx}"))
+        .shrink()
+        .min_w(0.0);
+
+    col()
+        .key(format!("copy-doc-recoverable-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text(catalog.lookup_args("copy-doc-recoverable-source", &source_args))
+                .key(format!("copy-doc-recoverable-source-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .font(DirectionCTheme::sans(11.5, 500.0).lh(16.0))
+                .color(t.text_primary),
+        )
+        .child(
+            col()
+                .key(format!("copy-doc-recoverable-well-{idx}"))
+                .w_full()
+                .min_w(0.0)
+                .max_h(92.0)
+                .px(10.0)
+                .py(8.0)
+                .fill(t.bg_surface)
+                .scroll(ScrollSpec::default())
+                .child(zonda_selectable(
+                    text(draft.text.clone())
+                        .key(format!("copy-doc-recoverable-text-{idx}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .wrap_anywhere()
+                        .font(DirectionCTheme::sans(12.0, 400.0).lh(17.0))
+                        .color(t.text_primary),
+                    &s.kit,
+                ))
+                .scroll_bar_styled(zonda_scroll_bar_style(&s.kit, &t)),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .justify_end()
+                .gap(4.0)
+                .child(discard_btn)
+                .child(copy_btn),
+        )
 }
 
 /// A quiet toolbar button on the editor's `bg_canvas` background.
@@ -2715,7 +2978,9 @@ mod tests {
         assert!(editor.is_dirty());
         assert_eq!(editor.draft_content(), "Unsaved hook draft");
 
+        // Closing the Project puts the draft away without losing it.
         editor.clear_for_project_switch();
-        assert!(!editor.has_any_dirty_draft());
+        assert!(!editor.has_unsaved_draft_in_current_project());
+        assert_eq!(editor.recoverable_drafts()[0].text, "Unsaved hook draft");
     }
 }
