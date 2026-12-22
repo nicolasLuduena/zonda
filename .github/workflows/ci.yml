@@ -5,6 +5,20 @@ on:
     branches:
       - main
   pull_request:
+    # No test or build reads these files.
+    paths-ignore:
+      - docs/**
+      - .changesets/**
+      - CHANGELOG.md
+      - GLOSSARY.md
+      - README.md
+  # full-ci.yml calls this workflow when a pull request gets the `full-ci` label.
+  workflow_call:
+    inputs:
+      slow-ui-only:
+        description: Run only the slow UI tests and the build they need
+        type: boolean
+        default: false
   schedule:
     # Nightly full release build and E2E test suite (06:00 UTC daily).
     - cron: "0 6 * * *"
@@ -17,12 +31,40 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  # UI tests that launch the app and render it headlessly. They take about 97% of
+  # the UI test time, so pull requests skip them unless labelled `full-ci`. They
+  # always run on main. A new test with `headless` in its name joins them.
+  SLOW_UI_TESTS: >-
+    kind(test) & (
+    test(/headless/)
+    | binary(=acceptance_chat_long_turn_layout)
+    | binary(=acceptance_chat_resync_headless)
+    | binary(=canvas_manipulation_edge_cases)
+    | binary(=copy_doc_unsaved_marks)
+    | test(=viewport_compositor_honors_origin_scissor_srgb_blend_device_key_release_gpu_and_idle)
+    | test(=importing_a_font_in_the_app_shows_its_family_and_marks_it_when_another_comes_first)
+    )
+
 jobs:
   lint-and-core:
-    name: Lint, Architecture, and Core Tests (Rust 1.99.1)
-    if: github.event_name != 'schedule'
+    name: ${{ matrix.name }} (Rust 1.99.1)
+    if: github.event_name != 'schedule' && !inputs.slow-ui-only
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Lint
+            suite: lint
+            install-vulkan: "false"
+          - name: Core and Architecture Tests
+            suite: core-tests
+            install-vulkan: "true"
+          - name: Daemon, ACP, and Plugin Tests
+            suite: daemon-tests
+            install-vulkan: "true"
     env:
       # Software Vulkan rasterizers (lavapipe) assert warnings == [], tree
       # structure, and snapshot goldens without gating on hardware 120Hz
@@ -38,23 +80,44 @@ jobs:
       - name: Setup Zonda CI toolchain, lavapipe, and SDKs
         uses: ./.github/actions/setup-zonda-ci
         with:
-          cache-key: lint-and-core-v3
+          cache-key: ${{ matrix.suite }}-v1
           save-rust-cache: ${{ github.ref == 'refs/heads/main' }}
-          run-smoke-checks: "true"
+          install-vulkan: ${{ matrix.install-vulkan }}
+          run-smoke-checks: ${{ matrix.suite == 'core-tests' }}
 
       - name: Verify Cargo.lock is up to date
+        if: matrix.suite == 'lint'
         run: cargo metadata --locked --format-version 1 > /dev/null
 
       - name: Lint and typecheck (lint-and-types)
+        if: matrix.suite == 'lint'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Core workspace tests and architecture check (unit-tests, architecture-check)
-        # Executes all non-UI workspace unit and integration tests, including
+        # Every crate that the daemon and UI jobs do not test, including
         # acceptance_workspace_architecture and acceptance_ci_workflow.
+        if: matrix.suite == 'core-tests'
         run: |
           set -euo pipefail
-          cargo nextest run --profile ci --workspace --exclude zonda-ui --locked
-          cargo test --workspace --exclude zonda-ui --doc --locked
+          EXCLUDE=(--exclude zondad --exclude zonda-acp --exclude zonda-plugin)
+          # The zonda CLI tests start this binary, which their own build leaves out.
+          cargo build --locked -p zondad --bin zondad
+          cargo nextest run --profile ci --workspace --exclude zonda-ui "${EXCLUDE[@]}" --locked
+          cargo test --workspace --exclude zonda-ui "${EXCLUDE[@]}" --doc --locked
+
+      - name: Daemon, ACP, and plugin tests (unit-tests)
+        # These crates stay together because zondad's tests run the mock binaries
+        # of zonda-acp and zonda-plugin.
+        if: matrix.suite == 'daemon-tests'
+        run: |
+          set -euo pipefail
+          PACKAGES=(-p zondad -p zonda-acp -p zonda-plugin)
+          cargo nextest run --profile ci "${PACKAGES[@]}" --locked
+          # Building zondad again for doc tests takes about 20 seconds, and these
+          # crates have none yet, so pull requests leave the check to main.
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            cargo test "${PACKAGES[@]}" --doc --locked
+          fi
 
   ui-build:
     name: Build UI Test Archive (Rust 1.99.1)
@@ -102,7 +165,7 @@ jobs:
 
   ui-smoke:
     name: Headless UI CI Smoke
-    if: github.event_name != 'schedule'
+    if: github.event_name != 'schedule' && !inputs.slow-ui-only
     needs: [ui-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -176,8 +239,50 @@ jobs:
           jq -e '([.elements[] | select(.key == "pane-slot-resources" or .key == "pane-slot-canvas" or .key == "pane-slot-chat") | {key, x: .rect[0]}] | sort_by(.x) | map(.key)) == ["pane-slot-resources", "pane-slot-canvas", "pane-slot-chat"]' "${TMP_UI_CI}/editor_first.json"
 
   ui-tests:
-    name: UI Tests (${{ matrix.name }})
-    if: github.event_name != 'schedule'
+    name: UI Tests
+    if: github.event_name != 'schedule' && !inputs.slow-ui-only
+    needs: [ui-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ZONDA_UI_HEADLESS_TIER: ci
+      ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
+      LP_NUM_THREADS: "2"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup runtime-only lavapipe, FFmpeg 9.x, and cargo-nextest
+        uses: ./.github/actions/setup-zonda-ci
+        with:
+          install-rust: "false"
+          run-smoke-checks: "false"
+
+      - name: Download zonda-ui nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-ui-tests-archive
+          path: ${{ runner.temp }}
+
+      - name: Run zonda-ui tests except the slow ones
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo-nextest nextest run \
+            --profile ci \
+            --archive-file "${RUNNER_TEMP}/zonda-ui-tests.tar.zst" \
+            --extract-to . \
+            --extract-overwrite \
+            --workspace-remap . \
+            --filterset "not (${SLOW_UI_TESTS})"
+
+  ui-tests-slow:
+    name: Slow UI Tests (${{ matrix.name }})
+    if: >-
+      github.event_name != 'schedule' &&
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'full-ci'))
     needs: [ui-build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -185,7 +290,7 @@ jobs:
       fail-fast: false
       matrix:
         # The campaign pack test alone takes as long as a whole shard, so it gets
-        # its own runner. The other shards split every remaining test.
+        # its own runner. The other shards split every other slow test.
         include:
           - name: Campaign Pack
             filter: binary(=acceptance_campaign_pack_ui_e2e)
@@ -227,7 +332,7 @@ jobs:
           name: zonda-ui-tests-archive
           path: ${{ runner.temp }}
 
-      - name: Run zonda-ui tests (${{ matrix.name }})
+      - name: Run slow zonda-ui tests (${{ matrix.name }})
         shell: bash
         env:
           TEST_FILTER: ${{ matrix.filter }}
@@ -240,12 +345,57 @@ jobs:
             --extract-to . \
             --extract-overwrite \
             --workspace-remap . \
-            --filterset "$TEST_FILTER" \
+            --filterset "(${SLOW_UI_TESTS}) & (${TEST_FILTER})" \
             --partition "$TEST_PARTITION"
+
+  verus-changes:
+    name: Detect Verus Changes
+    if: github.event_name != 'schedule' && !inputs.slow-ui-only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      verus: ${{ steps.detect.outputs.verus }}
+    steps:
+      - name: Checkout merge commit and its parents
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Check whether the pull request can affect a Verus proof
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "verus=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # HEAD is the pull request's merge commit; its first parent is the base.
+          changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
+          manifests="$(git grep -lF '[package.metadata.verus]' -- 'Cargo.toml' '*/Cargo.toml')"
+          verus=false
+          while IFS= read -r file; do
+            case "$file" in
+              Cargo.lock | Cargo.toml | */Cargo.toml | rust-toolchain.toml | .cargo/* | .github/pdd-kit/* | .github/workflows/ci.yml)
+                verus=true
+                ;;
+              *.rs)
+                # The gate also rejects Verus code outside a verified crate.
+                if [ -f "$file" ] && grep -Eq -e 'verus!|vstd::' -- "$file"; then verus=true; fi
+                ;;
+            esac
+            while IFS= read -r manifest; do
+              case "$file" in "$(dirname -- "$manifest")"/*) verus=true ;; esac
+            done <<< "$manifests"
+          done <<< "$changed"
+          echo "verus=${verus}" | tee -a "$GITHUB_OUTPUT"
 
   verus-trust-gate:
     name: Verus Formal Verification and Trust Gate (Rust 1.99.1 + 1.100.0, Verus 0.2026.11.29.f823b28)
-    if: github.event_name != 'schedule'
+    needs: [verus-changes]
+    if: needs.verus-changes.outputs.verus == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
