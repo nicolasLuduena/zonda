@@ -12,6 +12,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use zonda_doc::{
@@ -24,10 +26,12 @@ use zonda_doc::{
 use zonda_media::decode_frame_at;
 use zonda_render::{RgbaImageBuffer, compare_rgba_images, decode_png_bytes};
 use zonda_time::{FrameRate, Rational, Ticks};
+use zondad::DISCOVERY_FILE_NAME;
 
 const BLOCK_FAMILY: &str = "Zonda Fixture Block";
 const SLAB_FAMILY: &str = "Zonda Fixture Slab";
 const FONT_SIZE: f32 = 100.0;
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn font_fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -40,7 +44,10 @@ fn font_fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// One simulated machine: its own home, config, and font directories.
+/// One simulated machine: its own home, config, font, and daemon runtime directories.
+///
+/// Dropping it stops the `zondad` its commands started, also when an assertion failed. Create it
+/// after the `TempDir` that holds it, so that it is dropped first.
 struct Machine {
     home: PathBuf,
 }
@@ -50,6 +57,10 @@ impl Machine {
         let home = tmp.path().join(name);
         fs::create_dir_all(&home).expect("mkdir home");
         Self { home }
+    }
+
+    fn runtime_dir(&self) -> PathBuf {
+        self.home.join("runtime")
     }
 
     /// Installs a font the way a desktop user would, in every per-user font directory.
@@ -71,6 +82,7 @@ impl Machine {
             .env("XDG_CACHE_HOME", self.home.join(".cache"))
             .env("ZONDA_CONFIG_DIR", self.home.join("zonda-cfg"))
             .env("ZONDA_PROJECTS_DIR", self.home.join("projects"))
+            .env("ZONDA_RUNTIME_DIR", self.runtime_dir())
             .output()
             .expect("execute zonda binary")
     }
@@ -107,6 +119,35 @@ impl Machine {
             &out,
         ]);
         read_png(&dir.join(EXPORTS_DIR_NAME).join(out))
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // Only commands that need a daemon create the runtime directory.
+        if !self.runtime_dir().exists() {
+            return;
+        }
+        let discovery = self.runtime_dir().join(DISCOVERY_FILE_NAME);
+        let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+        // A command that failed early may leave a daemon that has not published itself yet.
+        while !discovery.exists() && Instant::now() < deadline {
+            sleep(Duration::from_millis(20));
+        }
+        // `zonda daemon stop` never starts a daemon. No panic here: it would abort an unwinding test.
+        let stop = Command::new(env!("CARGO_BIN_EXE_zonda"))
+            .args(["daemon", "stop"])
+            .env("HOME", &self.home)
+            .env("ZONDA_CONFIG_DIR", self.home.join("zonda-cfg"))
+            .env("ZONDA_RUNTIME_DIR", self.runtime_dir())
+            .output();
+        // The daemon removes its discovery file when it has shut down.
+        while discovery.exists() && Instant::now() < deadline {
+            sleep(Duration::from_millis(20));
+        }
+        if discovery.exists() {
+            eprintln!("the test daemon in {discovery:?} did not stop: {stop:?}");
+        }
     }
 }
 

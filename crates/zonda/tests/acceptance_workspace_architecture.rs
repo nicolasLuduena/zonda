@@ -248,6 +248,11 @@ fn matches_banned_package(name: &str, banned: &[&str]) -> bool {
         .any(|candidate| normalized_package_name(candidate) == normalized)
 }
 
+/// The only `[patch.crates-io]` entry allowed besides the Rune lockstep pins: harfrust with a
+/// shaping budget, because upstream has only fixed limits, which callers cannot lower for untrusted
+/// Project fonts (#169).
+const VENDORED_HARFRUST_PATCH: &str = r#"harfrust = { path = "vendor/harfrust" }"#;
+
 #[test]
 fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
     let root = repo_root();
@@ -276,6 +281,7 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| *line != VENDORED_HARFRUST_PATCH)
         .map(|line| {
             let (key, value) = line
                 .split_once('=')
@@ -300,6 +306,25 @@ fn workspace_pins_rustc_1_99_1_and_registers_only_active_crates() {
         ],
         "root Cargo.toml [patch.crates-io] must contain all 5 Rune lockstep overrides (wgpu, wgpu-hal, naga, winit, parley_engine) in U1"
     );
+
+    if patch_section
+        .lines()
+        .any(|line| line.trim() == VENDORED_HARFRUST_PATCH)
+    {
+        let license = fs::read_to_string(root.join("vendor/harfrust/LICENSE"))
+            .expect("vendored harfrust must keep its upstream LICENSE");
+        assert!(
+            license.contains("Permission is hereby granted, free of charge")
+                && license.contains("HarfBuzz developers"),
+            "vendor/harfrust/LICENSE must be the upstream MIT license, got:\n{license}"
+        );
+        let changes = fs::read_to_string(root.join("vendor/harfrust.patch"))
+            .expect("vendor/harfrust.patch must record the changes made to upstream harfrust");
+        assert!(
+            changes.lines().any(|line| line.starts_with("+++ ")),
+            "vendor/harfrust.patch must be a unified diff against upstream harfrust"
+        );
+    }
 
     for crate_name in WORKSPACE_CRATES {
         let member = format!("crates/{crate_name}");
