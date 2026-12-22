@@ -751,8 +751,9 @@ fn load_or_generate_video_filmstrip_for_media(
         })?;
     let thumbs_dir = ensure_project_cache_subdir(project_dir, THUMBNAILS_DIR_NAME)?;
     let sha_prefix = safe_sha_prefix(&media.sha256)?;
+    // `v2`: tiles drawn before keep the coded orientation and stretch the picture.
     let file_name = format!(
-        "filmstrip_{sha_prefix}_{}x{}x{}_{}_{}.png",
+        "filmstrip_v2_{sha_prefix}_{}x{}x{}_{}_{}.png",
         tile_count,
         tile_width,
         tile_height,
@@ -1213,6 +1214,8 @@ fn downsample_rgba_nearest(src: &RgbaImageBuffer, dst_w: u32, dst_h: u32) -> Vec
     out
 }
 
+/// Draws `frame` into one tile of the strip, scaled to fill it. What does not fit the shape of the
+/// tile is cut off evenly on both sides.
 fn blit_yuv420p_tile_into_strip(
     frame: &VideoFrame,
     strip_rgba: &mut [u8],
@@ -1227,6 +1230,10 @@ fn blit_yuv420p_tile_into_strip(
     let th = tile_h as usize;
     let sw = strip_w as usize;
     let x_off = tile_x_offset as usize;
+    let crop_w = (fh.saturating_mul(tw) / th.max(1)).clamp(1, fw);
+    let crop_h = (fw.saturating_mul(th) / tw.max(1)).clamp(1, fh);
+    let crop_x = (fw - crop_w) / 2;
+    let crop_y = (fh - crop_h) / 2;
     let y_stride = frame.y_stride as usize;
     let uv_stride = frame.uv_stride as usize;
 
@@ -1237,10 +1244,10 @@ fn blit_yuv420p_tile_into_strip(
     let kg = 1.0 - kr - kb;
 
     for ty in 0..th {
-        let sy = (ty.saturating_mul(fh)) / th;
+        let sy = crop_y + ty.saturating_mul(crop_h) / th;
         let uv_y = sy / 2;
         for tx in 0..tw {
-            let sx = (tx.saturating_mul(fw)) / tw;
+            let sx = crop_x + tx.saturating_mul(crop_w) / tw;
             let uv_x = sx / 2;
             let y_val = frame
                 .y_plane
@@ -1301,6 +1308,36 @@ mod tests {
         assert_eq!(peaks.len(), 2);
         assert!((peaks[0] - 1.0).abs() < 1e-4);
         assert!((peaks[1] - 0.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn filmstrip_tiles_crop_the_frame_instead_of_stretching_it() {
+        // White only in the centred part that has the shape of the tile.
+        let frame = |width: u32, height: u32, white: fn(usize, usize) -> bool| {
+            let (w, h) = (width as usize, height as usize);
+            let mut frame = VideoFrame::empty();
+            frame.width = width;
+            frame.height = height;
+            frame.y_stride = width;
+            frame.uv_stride = width / 2;
+            frame.y_plane = (0..w * h)
+                .map(|at| if white(at % w, at / w) { 235 } else { 16 })
+                .collect();
+            frame.u_plane = vec![128; w * h / 4];
+            frame.v_plane = vec![128; w * h / 4];
+            frame
+        };
+        for (label, frame) in [
+            ("portrait", frame(16, 64, |_, y| (28..36).contains(&y))),
+            ("wide", frame(64, 8, |x, _| (24..40).contains(&x))),
+        ] {
+            let mut strip = vec![0u8; 32 * 8 * 4];
+            blit_yuv420p_tile_into_strip(&frame, &mut strip, 32, 16, 16, 8);
+            for (at, pixel) in strip.as_chunks::<4>().0.iter().enumerate() {
+                let expected = if at % 32 < 16 { [0; 4] } else { [255; 4] };
+                assert_eq!(*pixel, expected, "{label}: pixel {at}");
+            }
+        }
     }
 
     #[test]
