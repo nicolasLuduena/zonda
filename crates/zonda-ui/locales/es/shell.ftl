@@ -412,6 +412,7 @@ chat-send-tooltip = Enviar al agente
 chat-cancel = Cancelar
 chat-cancel-tooltip = Detener al agente
 chat-action-failed = Error en el chat: { $reason }
+chat-turn-interrupted = Zonda se detuvo antes de que terminara este turno.
 chat-unreadable-notice = { $count ->
     [one] No se pudo cargar 1 hilo: { $names }. Su archivo no se modificó.
    *[other] No se pudieron cargar { $count } hilos: { $names }. Sus archivos no se modificaron.

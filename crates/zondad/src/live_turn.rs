@@ -13,8 +13,8 @@ use zonda_acp::{
 };
 
 use crate::chat::{
-    json_pretty_byte_cost, json_value_byte_cost, persist_terminal_turn,
-    scrub_non_message_agent_event, scrub_turn_secrets,
+    hold_back_partial_secret, json_pretty_byte_cost, json_value_byte_cost, persist_terminal_turn,
+    scrub_non_message_agent_event, scrub_turn_secrets, upsert_turn,
 };
 use crate::protocol::WsServerMessage;
 use crate::time::now_rfc3339;
@@ -22,6 +22,7 @@ use crate::time::now_rfc3339;
 const MAX_STEPS_PER_TURN: usize = 512;
 
 /// The error of a turn whose daemon went away before the turn ended.
+/// The UI knows this text and shows it translated.
 const INTERRUPTED: &str = "Zonda stopped before this turn finished";
 
 /// Which turn of which chat a stream belongs to, where it is saved and who hears of it.
@@ -160,9 +161,22 @@ impl LiveTurn {
         } = self;
         let end = agent_end.unwrap_or(end);
         end.apply_to(&mut turn);
-        let save_error = persist_terminal_turn(&stream.store, &stream.thread_id, turn, &secrets);
+        let save_error =
+            persist_terminal_turn(&stream.store, &stream.thread_id, turn.clone(), &secrets);
+        let unsaved = save_error.as_ref().and_then(|reason| {
+            // A turn that was only too large is in the file already, as failed.
+            let thread = stream.store.load_thread(&stream.thread_id).ok();
+            let is_ended = thread.is_some_and(|thread| {
+                thread
+                    .turns
+                    .iter()
+                    .any(|t| t.turn_id == turn.turn_id && t.status != TurnStatus::Running)
+            });
+            (!is_ended).then(|| UnsavedTurn::new(turn, reason.clone(), &secrets))
+        });
         EndedTurn {
             is_saved: save_error.is_none(),
+            unsaved,
             end: save_error.map_or(end, TurnEnd::failed),
             sequence,
             secrets,
@@ -286,6 +300,8 @@ pub(crate) struct EndedTurn {
     pub(crate) end: TurnEnd,
     /// Whether the turn was saved whole.
     pub(crate) is_saved: bool,
+    /// Set when the chat file still has the turn as running.
+    pub(crate) unsaved: Option<UnsavedTurn>,
     sequence: u64,
     secrets: Vec<String>,
     stream: TurnStream,
@@ -295,6 +311,43 @@ impl EndedTurn {
     pub(crate) fn announce(self) {
         let event = scrub_non_message_agent_event(self.end.into_event(), &self.secrets);
         self.stream.send(self.sequence.saturating_add(1), event);
+    }
+}
+
+/// A turn that ended while its chat file could not be written, without secrets.
+pub(crate) struct UnsavedTurn {
+    turn: ChatTurn,
+    /// Why it could not be saved.
+    reason: String,
+}
+
+impl UnsavedTurn {
+    fn new(mut turn: ChatTurn, reason: String, secrets: &[String]) -> Self {
+        scrub_turn_secrets(&mut turn, secrets);
+        // Clients were told that the turn failed, without a Turn Receipt.
+        turn.snapshot_link = None;
+        turn.diff_summary = None;
+        Self { turn, reason }
+    }
+
+    /// Puts the turn into `thread` and tries to save that. Returns the turn when it could not be
+    /// saved again; `thread` then has it as failed. The caller holds the thread's store lock.
+    pub(crate) fn save_into(self, store: &ChatStore, thread: &mut ChatThread) -> Option<Self> {
+        upsert_turn(thread, self.turn.clone());
+        if let Some(completed_at) = &self.turn.completed_at
+            && *completed_at > thread.updated_at
+        {
+            thread.updated_at.clone_from(completed_at);
+        }
+        if store.save_thread(thread).is_ok() {
+            return None;
+        }
+        let mut failed = self.turn.clone();
+        failed.status = TurnStatus::Failed;
+        failed.stop_reason = Some(StopReason::Error);
+        failed.error = Some(self.reason.clone());
+        upsert_turn(thread, failed);
+        Some(self)
     }
 }
 
@@ -335,6 +388,22 @@ impl LiveTurnSlot {
             .map(|live| (live.turn.clone(), live.sequence, live.secrets.clone()))?;
         scrub_turn_secrets(&mut turn, &secrets);
         Some((turn, sequence))
+    }
+
+    /// The running turn as it may be written to disk: also without the part of a secret that the
+    /// agent has streamed so far.
+    pub(crate) fn checkpoint(&self) -> Option<ChatTurn> {
+        let (mut turn, _) = self.snapshot()?;
+        let secrets = self.lock().as_ref()?.secrets.clone();
+        hold_back_partial_secret(&mut turn.assistant_text, &secrets);
+        if let Some(thought) = turn.thought_text.as_mut() {
+            hold_back_partial_secret(thought, &secrets);
+        }
+        let end = turn.assistant_text.len() as u64;
+        for offset in turn.steps.iter_mut().filter_map(|s| s.text_offset.as_mut()) {
+            *offset = end.min(*offset);
+        }
+        Some(turn)
     }
 }
 

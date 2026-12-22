@@ -25,6 +25,8 @@ const INTERNALS_DIR_NAME: &str = ".zonda";
 /// Schema version for persisted `.zonda/chats/<thread-id>.json` files.
 pub const CHAT_SCHEMA_VERSION: u32 = 1;
 
+const MAX_UNREADABLE_REASON_CHARS: usize = 300;
+
 /// Persisted record of a tool-call step within a [`ChatTurn`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -443,9 +445,10 @@ impl ChatStore {
                 Ok(thread) => scan.threads.push(thread.summary()),
                 // Deleted since the folder was read.
                 Err(AcpError::ThreadNotFound { .. }) => {}
+                // The error can quote the file, so it can be as long as that.
                 Err(err) => scan.unreadable.push(UnreadableChat {
                     id: stem.to_string(),
-                    reason: err.to_string(),
+                    reason: err.to_string().chars().take(MAX_UNREADABLE_REASON_CHARS).collect(),
                 }),
             }
         }

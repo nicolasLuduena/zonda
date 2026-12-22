@@ -412,6 +412,7 @@ chat-send-tooltip = Send to the agent
 chat-cancel = Cancel
 chat-cancel-tooltip = Stop the agent
 chat-action-failed = Chat request failed: { $reason }
+chat-turn-interrupted = Zonda stopped before this turn finished.
 chat-unreadable-notice = { $count ->
     [one] 1 thread could not be loaded: { $names }. Its file was left as it is.
    *[other] { $count } threads could not be loaded: { $names }. Their files were left as they are.

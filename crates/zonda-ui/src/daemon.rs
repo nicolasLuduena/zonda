@@ -43,8 +43,9 @@ use zonda_time::Ticks;
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
 use crate::chat::{
     ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatAgentStatus,
-    ChatFallbackPermissionPolicy, ChatPermissionRequest, ChatPromptCapabilities,
-    ChatSessionConfigState, ChatListing, ChatThread, ChatThreadPreferences, ChatThreadSnapshot, ChatThreadSummary, UnreadableChat,
+    ChatFallbackPermissionPolicy, ChatListing, ChatPermissionRequest, ChatPromptCapabilities,
+    ChatSessionConfigState, ChatThread, ChatThreadPreferences, ChatThreadSnapshot,
+    ChatThreadSummary, UnreadableChat,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
 use crate::external_mcp::ExternalMcpServerEntry;
