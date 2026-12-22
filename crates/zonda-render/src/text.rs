@@ -554,12 +554,20 @@ impl TextEngine {
         };
         // Decorations follow the drawn glyphs, not the layout box, so the glyphs have to be placed.
         if layer.has_decorations() {
-            let glyphs = self.place_glyphs(
+            let glyphs = match self.place_glyphs(
                 &layout,
                 metrics.glyph_count,
                 MAX_TEXT_TEXTURE_DIMENSION,
                 "caption",
-            )?;
+            ) {
+                Ok(glyphs) => glyphs,
+                // Too much text to draw. Its size is still known, and worth a diagnostic.
+                Err(RenderError::TextLayoutExceededLimits { .. }) => {
+                    measured.visual_bounds = layer.estimate_visual_bounds(measured.size);
+                    return Ok(measured);
+                }
+                Err(err) => return Err(err),
+            };
             if let Some(ink) = CaptionInk::new(layer, &glyphs) {
                 let [left, top, right, bottom] = layer
                     .cover_decorations(ink.phrase, ink.phrase, ink.active_word(layer))
@@ -700,12 +708,8 @@ impl TextEngine {
         }
 
         // Build union alpha coverage mask once when shadow or outline is active.
-        let need_shadow = layer.shadow.is_some_and(|s| s.color.a > 0.0);
-        let need_outline = layer
-            .outline
-            .is_some_and(|o| o.width_px > 0.0 && o.color.a > 0.0);
-
-        if need_shadow || need_outline {
+        let (shadow, outline) = (layer.painted_shadow(), layer.painted_outline());
+        if shadow.is_some() || outline.is_some() {
             let mut glyph_mask = vec![0u8; pixel_count];
             for glyph in &placed {
                 let dst_x0 = glyph.left.saturating_sub(origin_min_x);
@@ -745,9 +749,7 @@ impl TextEngine {
             }
 
             // Pass 2: Drop shadow.
-            if let Some(shadow) = layer.shadow
-                && shadow.color.a > 0.0
-            {
+            if let Some(shadow) = shadow {
                 composite_drop_shadow(
                     &mut rgba8,
                     &glyph_mask,
@@ -758,10 +760,7 @@ impl TextEngine {
             }
 
             // Pass 3: Glyph outline / stroke.
-            if let Some(outline) = layer.outline
-                && outline.width_px > 0.0
-                && outline.color.a > 0.0
-            {
+            if let Some(outline) = outline {
                 composite_glyph_outline(
                     &mut rgba8,
                     &glyph_mask,
@@ -2319,6 +2318,54 @@ mod tests {
                 .expect_err("invalid font_size must error");
             assert!(matches!(err, RenderError::InvalidTextLayer { .. }));
         }
+    }
+
+    #[test]
+    fn a_caption_too_large_to_draw_can_still_be_measured_with_its_pill() {
+        let caption = EvaluatedCaptionLayer {
+            track_id: "track-cap".to_string(),
+            active_clip_id: None,
+            active_word_index: None,
+            full_text: "W".repeat(190),
+            language: "en".to_string(),
+            mode: zonda_doc::CaptionAnimationMode::Pop,
+            font_family: "Liberation Sans".to_string(),
+            font_size: 1024.0,
+            alignment: TextAlignment::Center,
+            max_width: None,
+            base_color: ColorRgba::from_u8(255, 255, 255, 255),
+            active_color: ColorRgba::from_u8(255, 220, 0, 255),
+            spoken_color: ColorRgba::from_u8(255, 240, 120, 255),
+            background_pill: Some(zonda_doc::CaptionPillStyle {
+                color: ColorRgba::from_u8(0, 0, 0, 255),
+                corner_radius: 0.0,
+                padding_x: 40.0,
+                padding_y: 20.0,
+                scope: zonda_doc::CaptionPillScope::Phrase,
+            }),
+            outline: None,
+            shadow: None,
+            words: Vec::new(),
+            transform: Transform2D {
+                x: 0.0,
+                y: 0.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+        };
+        let mut engine = TextEngine::new();
+        let drawn = engine.rasterize_caption_layer(&caption, MAX_TEXT_TEXTURE_DIMENSION);
+        assert!(drawn.is_err(), "this caption is too large to draw");
+
+        let measured = engine.measure_caption(&caption).expect("measure");
+        let [width, height] = measured.size.map(f32::ceil);
+        assert!(width > MAX_TEXT_TEXTURE_DIMENSION as f32);
+        assert_eq!(
+            measured.visual_bounds,
+            [-40.0, -20.0, width + 40.0, height + 20.0]
+        );
     }
 
     #[test]

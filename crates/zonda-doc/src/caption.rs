@@ -775,6 +775,21 @@ impl EvaluatedCaptionLayer {
             })
     }
 
+    /// Estimates [`TextMeasurement::visual_bounds`](crate::TextMeasurement::visual_bounds) from the
+    /// size of the layout box alone, for when the boxes of the drawn words are not known.
+    ///
+    /// Takes the whole layout box for the words, so a decoration usually comes out too large.
+    pub fn estimate_visual_bounds(&self, size: [f32; 2]) -> [f32; 4] {
+        let [width, height] = size;
+        if !self.has_decorations() {
+            return [0.0, 0.0, width, height];
+        }
+        let layout_box = [0, 0, width.ceil() as i32, height.ceil() as i32];
+        let active_word = self.active_word_index.map(|_| layout_box);
+        self.cover_decorations(layout_box, layout_box, active_word)
+            .map(|edge| edge as f32)
+    }
+
     /// Whether anything is painted around the words: a pill, an outline or a shadow.
     pub fn has_decorations(&self) -> bool {
         self.pill_rect([0; 4], Some([0; 4])).is_some()
@@ -782,12 +797,14 @@ impl EvaluatedCaptionLayer {
             || self.painted_shadow().is_some()
     }
 
-    fn painted_outline(&self) -> Option<CaptionOutlineStyle> {
+    /// The outline, unless it is too thin or too transparent to be seen.
+    pub fn painted_outline(&self) -> Option<CaptionOutlineStyle> {
         self.outline
             .filter(|outline| outline.width_px > 0.0 && outline.color.a > 0.0)
     }
 
-    fn painted_shadow(&self) -> Option<CaptionShadowStyle> {
+    /// The shadow, unless it is fully transparent.
+    pub fn painted_shadow(&self) -> Option<CaptionShadowStyle> {
         self.shadow.filter(|shadow| shadow.color.a > 0.0)
     }
 }

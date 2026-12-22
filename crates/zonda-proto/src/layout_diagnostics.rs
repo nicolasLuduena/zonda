@@ -554,11 +554,10 @@ impl LayoutMeasurers<'_> {
                     (self.measure_text)(text, language, style).map(|measured| measured.size)
                 };
                 let size = measure_caption_via_text_callback(cap, &mut measure_size)?;
-                let mut measured = TextMeasurement::from(size);
-                if cap.has_decorations() {
-                    measured.visual_bounds = estimate_caption_visual_bounds(cap, size);
-                }
-                Ok(measured)
+                Ok(TextMeasurement {
+                    visual_bounds: cap.estimate_visual_bounds(size),
+                    ..TextMeasurement::from(size)
+                })
             }
         }
     }
@@ -1093,18 +1092,6 @@ fn validate_caption_bounds(cap: &EvaluatedCaptionLayer) -> Result<(), ProtoError
         });
     }
     Ok(())
-}
-
-/// Caption decorations drawn around the whole layout box.
-///
-/// A text-only callback cannot tell where the glyphs of a word are, so this can report more than
-/// what is drawn, never less.
-fn estimate_caption_visual_bounds(cap: &EvaluatedCaptionLayer, size: [f32; 2]) -> [f32; 4] {
-    let [width, height] = size.map(|side| side.ceil() as i32);
-    let layout_box = [0, 0, width, height];
-    let active_word = cap.active_word_index.map(|_| layout_box);
-    cap.cover_decorations(layout_box, layout_box, active_word)
-        .map(|edge| edge as f32)
 }
 
 fn measure_caption_via_text_callback(

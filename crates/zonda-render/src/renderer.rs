@@ -385,6 +385,8 @@ struct GpuState {
     yuv_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     shape_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     straight_alpha_pipeline: Option<wgpu::RenderPipeline>,
+    /// Pre-pass targets of the frame being prepared, by size. See [`Self::premultiplied_target`].
+    premultiplied_targets: HashMap<(u32, u32), (wgpu::TextureView, wgpu::BindGroup)>,
     runtime_modules: HashMap<RuntimeShaderKey, wgpu::ShaderModule>,
     runtime_pipelines: HashMap<RuntimePipelineKey, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
@@ -961,6 +963,7 @@ impl SceneRenderer {
         let gpu = self.gpu.as_mut().ok_or(RenderError::DeviceNotInitialized)?;
         gpu.prepared_filtered.clear();
         gpu.prepared_transitions.clear();
+        gpu.premultiplied_targets.clear();
 
         let has_runtime_effects = frame.layers.iter().any(|l| {
             matches!(
@@ -1368,6 +1371,7 @@ impl SceneRenderer {
         if recorded_prepass {
             queue.submit(Some(pre_encoder.finish()));
         }
+        gpu.premultiplied_targets.clear();
 
         Ok(())
     }
@@ -1406,7 +1410,26 @@ impl SceneRenderer {
             return Ok(());
         }
 
-        let decoded = decode_image_file_bounded(&resolved)?;
+        let decoded = match decode_image_file_bounded(&resolved) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                // Most likely another program is still writing the file. Keep the last good picture,
+                // and read the file again only when it changes.
+                let cached = self
+                    .gpu
+                    .as_mut()
+                    .and_then(|state| state.textures.get_mut(&layer.media_id))
+                    .and_then(|tex| tex.source.as_mut())
+                    .filter(|cached| cached.path == resolved);
+                return match (cached, source) {
+                    (Some(cached), Some(source)) => {
+                        *cached = source;
+                        Ok(())
+                    }
+                    _ => Err(err),
+                };
+            }
+        };
         self.upload_image_with_source(
             device,
             queue,
@@ -2733,6 +2756,7 @@ impl GpuState {
             yuv_pipelines: HashMap::new(),
             shape_pipelines: HashMap::new(),
             straight_alpha_pipeline: None,
+            premultiplied_targets: HashMap::new(),
             runtime_modules: HashMap::new(),
             runtime_pipelines: HashMap::new(),
             sampler,
@@ -2761,6 +2785,34 @@ impl GpuState {
             prepared_filtered: HashMap::new(),
             prepared_transitions: HashMap::new(),
         }
+    }
+
+    /// Returns the texture that pre-passes of this size draw into.
+    ///
+    /// All of them share it: each one clears it, and its result is copied out by
+    /// [`convert_to_straight_alpha`] before the next one starts. Textures live until the whole frame
+    /// is submitted, so one per pass would double the memory that long filter chains need.
+    fn premultiplied_target(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::TextureView, wgpu::BindGroup) {
+        let (texture_bgl, sampler) = (&self.texture_bgl, &self.sampler);
+        self.premultiplied_targets
+            .entry((width, height))
+            .or_insert_with(|| {
+                let (_, view, bind_group) = create_intermediate_rgba8_target(
+                    device,
+                    texture_bgl,
+                    sampler,
+                    "zonda-render premultiplied prepass target",
+                    width,
+                    height,
+                );
+                (view, bind_group)
+            })
+            .clone()
     }
 
     fn ensure_uniform_slots(
@@ -3287,24 +3339,6 @@ fn render_source_tight_to_rgba8(
     source: &EvaluatedVisualSource,
     max_dim: u32,
 ) -> Result<Option<TightSourceRender>, RenderError> {
-    let Some((_, premultiplied, w, h, text_box, transform, opacity)) =
-        draw_source_tight_premultiplied(gpu, device, queue, encoder, frame, source, max_dim)?
-    else {
-        return Ok(None);
-    };
-    let (tex, bg) = convert_to_straight_alpha(gpu, device, encoder, &premultiplied, w, h);
-    Ok(Some((tex, bg, w, h, text_box, transform, opacity)))
-}
-
-fn draw_source_tight_premultiplied(
-    gpu: &mut GpuState,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    encoder: &mut wgpu::CommandEncoder,
-    frame: &EvaluatedFrame,
-    source: &EvaluatedVisualSource,
-    max_dim: u32,
-) -> Result<Option<TightSourceRender>, RenderError> {
     let full_quad: [[f32; 4]; 4] = [
         [-1.0, 1.0, 0.0, 0.0],
         [1.0, 1.0, 1.0, 0.0],
@@ -3331,14 +3365,8 @@ fn draw_source_tight_premultiplied(
                 });
             }
             gpu.ensure_rgba_pipeline(device, target_fmt);
-            let (tex, view, bg) = create_intermediate_rgba8_target(
-                device,
-                &gpu.texture_bgl,
-                &gpu.sampler,
-                "zonda-render filtered image intermediate",
-                img.source_width,
-                img.source_height,
-            );
+            let (view, premultiplied) =
+                gpu.premultiplied_target(device, img.source_width, img.source_height);
             let uniform = LayerUniforms {
                 corners: full_quad,
                 tint: [1.0, 1.0, 1.0, 1.0],
@@ -3346,22 +3374,8 @@ fn draw_source_tight_premultiplied(
             };
             let offset = gpu.write_uniform_slot(queue, &uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render filtered image prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render filtered image prepass");
                 if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -3376,6 +3390,14 @@ fn draw_source_tight_premultiplied(
                 pass.set_bind_group(1, src_bg, &[]);
                 pass.draw(0..6, 0..1);
             }
+            let (tex, bg) = convert_to_straight_alpha(
+                gpu,
+                device,
+                encoder,
+                &premultiplied,
+                img.source_width,
+                img.source_height,
+            );
             Ok(Some((
                 tex,
                 bg,
@@ -3415,6 +3437,7 @@ fn draw_source_tight_premultiplied(
                 (sf, rf)
             };
             gpu.ensure_yuv_pipeline(device, target_fmt);
+            // Drawn opaque, so its premultiplied color is also its straight color.
             let (tex, view, bg) = create_intermediate_rgba8_target(
                 device,
                 &gpu.texture_bgl,
@@ -3430,22 +3453,8 @@ fn draw_source_tight_premultiplied(
             };
             let offset = gpu.write_uniform_slot(queue, &uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render filtered video yuv->rgba prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render filtered video yuv->rgba prepass");
                 if let Some(pipeline) = gpu.yuv_pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -3498,14 +3507,7 @@ fn draw_source_tight_premultiplied(
                 )
             };
             gpu.ensure_rgba_pipeline(device, target_fmt);
-            let (tex, view, bg) = create_intermediate_rgba8_target(
-                device,
-                &gpu.texture_bgl,
-                &gpu.sampler,
-                "zonda-render filtered text intermediate",
-                w,
-                h,
-            );
+            let (view, premultiplied) = gpu.premultiplied_target(device, w, h);
             let uniform = LayerUniforms {
                 corners: full_quad,
                 tint,
@@ -3513,22 +3515,8 @@ fn draw_source_tight_premultiplied(
             };
             let offset = gpu.write_uniform_slot(queue, &uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render filtered text prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render filtered text prepass");
                 if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -3541,6 +3529,7 @@ fn draw_source_tight_premultiplied(
                 pass.set_bind_group(1, &cached.bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
+            let (tex, bg) = convert_to_straight_alpha(gpu, device, encoder, &premultiplied, w, h);
             Ok(Some((
                 tex,
                 bg,
@@ -3573,14 +3562,7 @@ fn draw_source_tight_premultiplied(
                 )
             };
             gpu.ensure_rgba_pipeline(device, target_fmt);
-            let (tex, view, bg) = create_intermediate_rgba8_target(
-                device,
-                &gpu.texture_bgl,
-                &gpu.sampler,
-                "zonda-render filtered caption intermediate",
-                w,
-                h,
-            );
+            let (view, premultiplied) = gpu.premultiplied_target(device, w, h);
             let uniform = LayerUniforms {
                 corners: full_quad,
                 tint: [1.0, 1.0, 1.0, 1.0],
@@ -3588,22 +3570,8 @@ fn draw_source_tight_premultiplied(
             };
             let offset = gpu.write_uniform_slot(queue, &uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render filtered caption prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render filtered caption prepass");
                 if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -3616,6 +3584,7 @@ fn draw_source_tight_premultiplied(
                 pass.set_bind_group(1, &cached.bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
+            let (tex, bg) = convert_to_straight_alpha(gpu, device, encoder, &premultiplied, w, h);
             Ok(Some((
                 tex,
                 bg,
@@ -3639,14 +3608,7 @@ fn draw_source_tight_premultiplied(
             let w = width.saturating_add(SHAPE_AA_MARGIN).min(max_dim);
             let h = height.saturating_add(SHAPE_AA_MARGIN).min(max_dim);
             gpu.ensure_shape_pipeline(device, target_fmt);
-            let (tex, view, bg) = create_intermediate_rgba8_target(
-                device,
-                &gpu.texture_bgl,
-                &gpu.sampler,
-                "zonda-render filtered shape intermediate",
-                w,
-                h,
-            );
+            let (view, premultiplied) = gpu.premultiplied_target(device, w, h);
             let centered_shape = EvaluatedShapeLayer {
                 layer_id: shape_layer.layer_id.clone(),
                 shape: shape_layer.shape.clone(),
@@ -3664,28 +3626,15 @@ fn draw_source_tight_premultiplied(
                 build_shape_uniforms(&centered_shape, w, h, &tight_params, 1.0, 1.0)?;
             let offset = gpu.write_shape_uniform_slot(queue, &shape_uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render filtered shape prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render filtered shape prepass");
                 if let Some(pipeline) = gpu.shape_pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
                 pass.set_bind_group(0, &gpu.shape_uniform_bind_group, &[offset]);
                 pass.draw(0..6, 0..1);
             }
+            let (tex, bg) = convert_to_straight_alpha(gpu, device, encoder, &premultiplied, w, h);
             Ok(Some((
                 tex,
                 bg,
@@ -3714,14 +3663,7 @@ fn run_intermediate_filter_pass(
 ) -> Result<(wgpu::Texture, wgpu::BindGroup), RenderError> {
     let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
     gpu.ensure_runtime_pipeline(device, shader_hash, ShaderKind::Filter, target_fmt)?;
-    let (_, out_view, out_bg) = create_intermediate_rgba8_target(
-        device,
-        &gpu.texture_bgl,
-        &gpu.sampler,
-        "zonda-render chained filter intermediate",
-        width,
-        height,
-    );
+    let (out_view, out_bg) = gpu.premultiplied_target(device, width, height);
     let full_quad: [[f32; 4]; 4] = [
         [-1.0, 1.0, 0.0, 0.0],
         [1.0, 1.0, 1.0, 0.0],
@@ -3746,22 +3688,7 @@ fn run_intermediate_filter_pass(
         format: target_fmt,
     };
     {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("zonda-render chained filter prepass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &out_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+        let mut pass = begin_clear_pass(encoder, &out_view, "zonda-render chained filter prepass");
         let Some(pipeline) = gpu.runtime_pipelines.get(&pipe_key) else {
             return Err(RenderError::MissingPreparedShaderEffect {
                 key: format!("intermediate_filter[{shader_hash}]"),
@@ -3892,14 +3819,7 @@ fn render_transition_input_to_canvas_rgba8(
     let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
     let canvas_params = ViewportDrawParams::full_target(cw, ch, target_fmt, true);
 
-    let (_, view, premultiplied) = create_intermediate_rgba8_target(
-        device,
-        &gpu.texture_bgl,
-        &gpu.sampler,
-        "zonda-render transition input canvas target",
-        cw,
-        ch,
-    );
+    let (view, premultiplied) = gpu.premultiplied_target(device, cw, ch);
 
     match &input.source {
         EvaluatedVisualSource::Image(img) => {
@@ -3924,22 +3844,8 @@ fn render_transition_input_to_canvas_rgba8(
             };
             let offset = gpu.write_uniform_slot(queue, &uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render transition image input prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render transition image input prepass");
                 if let Some(pipeline) = gpu.pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -3989,22 +3895,8 @@ fn render_transition_input_to_canvas_rgba8(
             };
             let offset = gpu.write_uniform_slot(queue, &uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render transition video input prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render transition video input prepass");
                 if let Some(pipeline) = gpu.yuv_pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -4027,22 +3919,8 @@ fn render_transition_input_to_canvas_rgba8(
                 build_shape_uniforms(shape_layer, cw, ch, &canvas_params, 1.0, 1.0)?;
             let offset = gpu.write_shape_uniform_slot(queue, &shape_uniform);
             {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("zonda-render transition shape input prepass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
+                let mut pass =
+                    begin_clear_pass(encoder, &view, "zonda-render transition shape input prepass");
                 if let Some(pipeline) = gpu.shape_pipelines.get(&target_fmt) {
                     pass.set_pipeline(pipeline);
                 }
@@ -4840,6 +4718,37 @@ mod tests {
         assert!(renderer.image_files_changed(&[EvaluatedLayer::Image(image.clone())]));
         let second = prepare(&mut renderer, &gpu, project.path(), &image);
         assert!(first != second, "the replaced image was not read");
+    }
+
+    #[test]
+    fn a_half_written_image_keeps_the_last_picture_and_is_read_once() {
+        let (project, gpu, mut renderer, image) = prepared_image();
+        let first = prepare(&mut renderer, &gpu, project.path(), &image);
+        let path = project.path().join("assets/a.png");
+        let layers = [EvaluatedLayer::Image(image.clone())];
+
+        let png = std::fs::read(&path).expect("read image");
+        std::fs::write(&path, &png[..40]).expect("write half an image");
+        assert!(renderer.image_files_changed(&layers));
+        assert!(prepare(&mut renderer, &gpu, project.path(), &image) == first);
+        assert!(!renderer.image_files_changed(&layers));
+
+        std::fs::write(&path, &png).expect("write the whole image");
+        assert!(renderer.image_files_changed(&layers));
+        assert!(prepare(&mut renderer, &gpu, project.path(), &image) != first);
+    }
+
+    #[test]
+    fn a_broken_image_that_was_never_drawn_is_an_error() {
+        let (project, gpu, mut renderer, image) = prepared_image();
+        std::fs::write(project.path().join("assets/b.png"), b"not an image").expect("write");
+        let broken = EvaluatedImageLayer {
+            asset_path: "assets/b.png".to_string(),
+            ..image
+        };
+        renderer
+            .prepare_single_image_layer(gpu.device(), gpu.queue(), project.path(), &broken, 4096)
+            .expect_err("the picture of another file must not stand in for it");
     }
 
     #[test]
