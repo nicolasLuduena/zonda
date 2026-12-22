@@ -448,6 +448,12 @@ fn should_enforce_120hz_frame_budget() -> bool {
     !skip_gate && !is_ci_tier && !cfg!(debug_assertions)
 }
 
+/// A capture's `--settle` wait counts as frame time, so a run that checks the frame budget goes
+/// without it.
+fn settle_flag() -> Option<&'static str> {
+    (!should_enforce_120hz_frame_budget()).then_some("--settle")
+}
+
 fn should_update_goldens() -> bool {
     std::env::var("ZONDA_UPDATE_GOLDENS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1985,6 +1991,7 @@ fn headless_rune_layers_tree_toggles_reorder_undo_redo_and_goldens() {
     let ops_tree_base = tmp.path().join("u3b_layers_ops_tree.json");
     let ops_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             ops_script.to_str().expect("ops script"),
@@ -1994,7 +2001,6 @@ fn headless_rune_layers_tree_toggles_reorder_undo_redo_and_goldens() {
             ops_tree_base.to_str().expect("ops tree"),
             "--tree-at",
             "0.25,0.45,0.73",
-            "--settle",
             "--fps",
             "120",
             "--at",
@@ -2110,12 +2116,12 @@ fn headless_rune_layers_tree_toggles_reorder_undo_redo_and_goldens() {
     let undo_tree_path = tmp.path().join("u3b_layers_undone.json");
     let undo_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             undo_script.to_str().expect("undo script"),
             "--tree",
             undo_tree_path.to_str().expect("undo tree"),
-            "--settle",
             "--fps",
             "120",
             "--at",
@@ -2190,12 +2196,12 @@ fn headless_rune_layers_tree_toggles_reorder_undo_redo_and_goldens() {
     let redo_tree_path = tmp.path().join("u3b_layers_redone.json");
     let redo_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             redo_script.to_str().expect("redo script"),
             "--tree",
             redo_tree_path.to_str().expect("redo tree"),
-            "--settle",
             "--fps",
             "120",
             "--at",

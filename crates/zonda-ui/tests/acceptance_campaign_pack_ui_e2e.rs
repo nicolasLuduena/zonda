@@ -162,6 +162,12 @@ fn should_enforce_120hz_frame_budget() -> bool {
     !skip_gate && !is_ci_tier && !cfg!(debug_assertions)
 }
 
+/// A capture's `--settle` wait counts as frame time, so a run that checks the frame budget goes
+/// without it.
+fn settle_flag() -> Option<&'static str> {
+    (!should_enforce_120hz_frame_budget()).then_some("--settle")
+}
+
 fn parse_over_budget_frames(stderr: &str) -> Option<(usize, usize)> {
     for line in stderr.lines() {
         if let Some(rest) = line.split("over budget ").nth(1) {
@@ -1204,6 +1210,7 @@ fn verify_headless_ui_campaign_for_locale(
     let reel_tree_base = scratch.join(format!("i1_reel_tree_{locale}.json"));
     let reel_out = Command::new(ui_bin)
         .env("ZONDA_DAEMON_BIN", zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             reel_script_path.to_str().expect("reel script"),
@@ -1213,7 +1220,6 @@ fn verify_headless_ui_campaign_for_locale(
             reel_tree_base.to_str().expect("reel tree"),
             "--tree-at",
             "0.03,0.11,0.30,0.42,0.68,0.94",
-            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1536,6 +1542,7 @@ fn verify_headless_ui_campaign_for_locale(
     let restore_tree_path = scratch.join(format!("i1_tt_restore_tree_{locale}.json"));
     let restore_out = Command::new(ui_bin)
         .env("ZONDA_DAEMON_BIN", zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             restore_script.to_str().expect("restore script"),
@@ -1543,7 +1550,6 @@ fn verify_headless_ui_campaign_for_locale(
             restore_tree_path.to_str().expect("restore tree"),
             "--tree-at",
             "0.36",
-            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1620,6 +1626,7 @@ fn verify_headless_ui_campaign_for_locale(
     let reapply_tree_path = scratch.join(format!("i1_tt_reapply_tree_{locale}.json"));
     let reapply_out = Command::new(ui_bin)
         .env("ZONDA_DAEMON_BIN", zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             reapply_script.to_str().expect("reapply script"),
@@ -1627,7 +1634,6 @@ fn verify_headless_ui_campaign_for_locale(
             reapply_tree_path.to_str().expect("reapply tree"),
             "--tree-at",
             "0.26,0.40",
-            "--settle",
             "--fps",
             "120",
             "--at",

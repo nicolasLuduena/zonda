@@ -365,6 +365,12 @@ fn should_enforce_120hz_frame_budget() -> bool {
     !skip_gate && !is_ci_tier && !cfg!(debug_assertions)
 }
 
+/// A capture's `--settle` wait counts as frame time, so a run that checks the frame budget goes
+/// without it.
+fn settle_flag() -> Option<&'static str> {
+    (!should_enforce_120hz_frame_budget()).then_some("--settle")
+}
+
 fn shutdown_test_daemon(runtime_dir: &Path) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1679,7 +1685,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         Some(&dragged_snap_path),
         &dragged_tree_path,
         "0.36",
-        &["--settle"],
+        settle_flag().as_slice(),
     );
 
     let dragged_bounds_rect = element_rect(&dragged_tree, "canvas-selection-bounds");
@@ -1756,7 +1762,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
     .expect("write scale script");
     let scaled_tree_path = tmp.path().join("u4b_scaled.json");
     let (scaled_tree, scaled_stderr) =
-        run_ui(Some(&scale_script), None, &scaled_tree_path, "0.42", &["--settle"]);
+        run_ui(Some(&scale_script), None, &scaled_tree_path, "0.42", settle_flag().as_slice());
 
     let scaled_bounds_rect = element_rect(&scaled_tree, "canvas-selection-bounds");
     assert!(
@@ -1848,7 +1854,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         Some(&undone_snap_path),
         &undone_tree_path,
         "0.32",
-        &["--settle"],
+        settle_flag().as_slice(),
     );
 
     rt.block_on(async {

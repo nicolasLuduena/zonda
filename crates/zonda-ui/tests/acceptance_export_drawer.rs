@@ -325,6 +325,12 @@ fn should_enforce_120hz_frame_budget() -> bool {
     !skip_gate && !is_ci_tier && !cfg!(debug_assertions)
 }
 
+/// A capture's `--settle` wait counts as frame time, so a run that checks the frame budget goes
+/// without it.
+fn settle_flag() -> Option<&'static str> {
+    (!should_enforce_120hz_frame_budget()).then_some("--settle")
+}
+
 fn should_update_goldens() -> bool {
     std::env::var("ZONDA_UPDATE_GOLDENS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1222,6 +1228,7 @@ fn headless_export_drawer_profiles_es_i18n_live_export_reveal_and_goldens() {
     let completed_tree_base = tmp.path().join("u5e_export_drawer_completed.json");
     let export_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             export_script.to_str().expect("export script str"),
@@ -1231,7 +1238,6 @@ fn headless_export_drawer_profiles_es_i18n_live_export_reveal_and_goldens() {
             completed_tree_base.to_str().expect("completed tree str"),
             "--tree-at",
             "0.34,0.95",
-            "--settle",
             "--fps",
             "120",
             "--at",

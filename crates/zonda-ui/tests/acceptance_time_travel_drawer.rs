@@ -534,6 +534,12 @@ fn should_enforce_120hz_frame_budget() -> bool {
     !skip_gate && !is_ci_tier && !cfg!(debug_assertions)
 }
 
+/// A capture's `--settle` wait counts as frame time, so a run that checks the frame budget goes
+/// without it.
+fn settle_flag() -> Option<&'static str> {
+    (!should_enforce_120hz_frame_budget()).then_some("--settle")
+}
+
 fn should_update_goldens() -> bool {
     std::env::var("ZONDA_UPDATE_GOLDENS")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -1389,6 +1395,7 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
     let en_tree_path = tmp.path().join("u5d_time_travel_drawer_en.json");
     let en_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             create_script.to_str().expect("create script"),
@@ -1398,7 +1405,6 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
             en_tree_path.to_str().expect("en tree"),
             "--tree-at",
             "0.12,0.50",
-            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1500,6 +1506,7 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
     let es_tree_path = tmp.path().join("u5d_time_travel_drawer_es.json");
     let es_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             open_es_script.to_str().expect("es script"),
@@ -1507,7 +1514,6 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
             es_snap.to_str().expect("es snap"),
             "--tree",
             es_tree_path.to_str().expect("es tree"),
-            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1625,6 +1631,7 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
     let flow_tree_base = tmp.path().join("u5d_flow.json");
     let flow_out = Command::new(&ui_bin)
         .env("ZONDA_DAEMON_BIN", &zondad_bin)
+        .args(settle_flag())
         .args([
             "--script",
             flow_script.to_str().expect("flow script"),
@@ -1632,7 +1639,6 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
             flow_tree_base.to_str().expect("flow tree"),
             "--tree-at",
             "0.24,0.40,0.62,0.96,1.10",
-            "--settle",
             "--fps",
             "120",
             "--at",
