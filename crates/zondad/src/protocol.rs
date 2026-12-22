@@ -897,6 +897,9 @@ pub struct ChatThreadListResponse {
     /// Chat files that could not be read. They stay on disk as they are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<UnreadableChat>,
+    /// How many unreadable files there are besides those in `unreadable`, which has a limit.
+    #[serde(default)]
+    pub more_unreadable: usize,
 }
 
 /// Response returned by `POST /v1/chats/prompt`.

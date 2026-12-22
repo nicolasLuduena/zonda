@@ -1006,9 +1006,9 @@ impl ShellState {
         }
     }
 
-    fn show_chat_error(&mut self, reason: String) {
+    fn show_chat_error(&mut self, reason: &str) {
         let mut args = FluentArgs::new();
-        args.set("reason", reason);
+        args.set("reason", localize_client_error_reason(&self.catalog, reason));
         self.chat
             .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
     }
@@ -1335,6 +1335,9 @@ impl ShellState {
                     self.transcript_undo_pending = false;
                     self.transcript_panel.set_error(None);
                     self.transcript_panel.set_notice(None);
+                    // Opening the open Project again replaces the WebSocket, and what the agent
+                    // streamed in between is not sent again.
+                    self.request_chat_refresh();
                 }
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
@@ -1904,7 +1907,7 @@ impl ShellState {
                             .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
                     }
                     if let Some(reason) = error {
-                        self.show_chat_error(reason);
+                        self.show_chat_error(&reason);
                     }
                     self.sync_chat_previews(false);
                     self.request_chat_agent_check(false);
@@ -1983,6 +1986,7 @@ impl ShellState {
             }
             BridgeEvent::ChatThreadRefreshed {
                 project_dir,
+                thread_id,
                 result,
             } => {
                 if self
@@ -1990,14 +1994,21 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    self.chat_refresh_pending = None;
+                    if self.chat_refresh_pending.as_ref() == Some(&thread_id) {
+                        self.chat_refresh_pending = None;
+                    }
+                    let is_open = self
+                        .chat
+                        .active_thread()
+                        .is_some_and(|active| active.id == thread_id);
                     match result {
                         Ok(snapshot) => {
                             if self.chat.refresh_active_thread(snapshot) {
                                 self.sync_chat_previews(false);
                             }
                         }
-                        Err(reason) => self.show_chat_error(reason),
+                        Err(reason) if is_open => self.show_chat_error(&reason),
+                        Err(_) => {}
                     }
                 }
                 return;
@@ -2415,8 +2426,7 @@ impl ShellState {
                     return;
                 }
                 if kind == BridgeActionErrorKind::ChatConfig {
-                    self.chat
-                        .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
+                    self.show_chat_error(&reason);
                     return;
                 }
                 if kind == BridgeActionErrorKind::Chat {
@@ -2435,8 +2445,7 @@ impl ShellState {
                         .restore_pending_attachments(pending_attachments);
                     self.chat_pending_attachments.clear();
                     self.chat.set_cancel_requested(false);
-                    self.chat
-                        .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
+                    self.show_chat_error(&reason);
                     return;
                 }
                 if kind == BridgeActionErrorKind::ListMediaTools {
@@ -10980,12 +10989,70 @@ mod tests {
 
         state.apply_bridge_event(BridgeEvent::ChatThreadRefreshed {
             project_dir: dir.clone(),
+            thread_id: "thread-a".to_string(),
             result: Err("busy".to_string()),
         });
         assert!(state.chat.is_turn_running(), "a failed read takes nothing away");
+        assert!(state.chat.chat_error().is_some_and(|error| error.contains("busy")));
         let stop_reason = ChatStopReason::EndTurn;
         stream_event(&mut state, &dir, 31, ChatAgentEvent::TurnCompleted { stop_reason });
         assert_eq!(refreshed_threads(&mut recorder), ["thread-a"]);
+    }
+
+    /// It comes over a new WebSocket, and the turn may have ended in between.
+    #[test]
+    fn the_open_chat_is_read_again_when_its_project_is_opened_again() {
+        let dir = PathBuf::from("/tmp/zonda-test-reopen");
+        let (mut state, mut recorder) = make_streaming_shell(&dir);
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&dir, "Streaming")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a"]);
+        assert!(state.chat.is_turn_running(), "nothing is known until the answer");
+    }
+
+    #[test]
+    fn known_reasons_of_chat_errors_are_translated() {
+        let dir = PathBuf::from("/tmp/zonda-test-chat-error");
+        for kind in [BridgeActionErrorKind::Chat, BridgeActionErrorKind::ChatConfig] {
+            let (mut state, _recorder) = make_streaming_shell(&dir);
+            let reason = "no active project".to_string();
+            state.apply_bridge_event(BridgeEvent::ActionError { kind, reason });
+            let known = state.catalog.lookup("time-travel-err-no-active-project");
+            let shown = state.chat.chat_error().unwrap_or_default();
+            assert!(shown.contains(&known), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_one_chat_says_nothing_about_another() {
+        let dir = PathBuf::from("/tmp/zonda-test-refresh-error");
+        let (mut state, mut recorder) = make_streaming_shell(&dir);
+        let failed = || BridgeEvent::ChatThreadRefreshed {
+            project_dir: dir.clone(),
+            thread_id: "thread-a".to_string(),
+            result: Err("busy".to_string()),
+        };
+        state.apply_bridge_event(BridgeEvent::ChatEventsMissed);
+        let other = make_test_thread(&dir, "thread-b", ChatAgentProfile::Mock);
+        state.chat.select_loaded_thread(other);
+        state.apply_bridge_event(BridgeEvent::ChatEventsMissed);
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a", "thread-b"]);
+
+        state.apply_bridge_event(failed());
+        assert_eq!(state.chat.chat_error(), None);
+        state.apply_bridge_event(BridgeEvent::ChatEventsMissed);
+        assert!(
+            refreshed_threads(&mut recorder).is_empty(),
+            "the open chat is still being read"
+        );
     }
 
     #[test]

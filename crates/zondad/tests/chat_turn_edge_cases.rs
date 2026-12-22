@@ -10,10 +10,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
-use zonda_acp::{AgentEvent, ChatThread, TurnStatus};
-use zondad::ChatAttachmentInput;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use zonda_acp::{AgentEvent, ChatThread, FallbackPermissionPolicy, TurnStatus};
+use zondad::{ChatAttachmentInput, ChatPromptRequest, ChatSetConfigRequest};
 
-use chat_support::{PATIENCE, ScriptedAgent, Studio, assert_interrupted, call, say, shown, turn};
+use chat_support::{
+    Chats, PATIENCE, ScriptedAgent, Studio, assert_interrupted, call, say, shown, turn,
+};
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, Permissions::from_mode(mode)).expect("chmod");
@@ -37,6 +40,121 @@ fn hold_start(dir: &Path) {
 
 fn let_start(dir: &Path) {
     fs::write(dir.join("start"), "").expect("let agent start");
+}
+
+/// Replaces `from` in the script of the agent in `dir`.
+fn adapt(dir: &Path, from: &str, to: &str) {
+    let program = dir.join("agent.sh");
+    let script = fs::read_to_string(&program).expect("read agent");
+    assert!(script.contains(from), "the agent has no `{from}`");
+    fs::write(&program, script.replace(from, to)).expect("write agent");
+}
+
+/// Makes the agent in `dir` take HTTP tool servers and keep all it is sent in `dir/received`.
+fn log_tools(dir: &Path) {
+    adapt(
+        dir,
+        r#""agentCapabilities":{}"#,
+        r#""agentCapabilities":{"mcpCapabilities":{"http":true}}"#,
+    );
+    adapt(
+        dir,
+        "  id=${line#",
+        "  printf '%s\\n' \"$line\" >> \"$dir/received\"\n  id=${line#",
+    );
+}
+
+/// Zonda's own tool server as one agent was told to reach it.
+struct Tools {
+    address: String,
+    token: String,
+}
+
+impl Tools {
+    /// Waits until the agent in `dir` was given its tools.
+    async fn given_to(dir: &Path) -> Self {
+        let file = dir.join("received");
+        let given = async {
+            loop {
+                let received = fs::read_to_string(&file).unwrap_or_default();
+                let after = |start: &str| {
+                    let (_, rest) = received.split_once(start)?;
+                    let end = rest.find(['"', '/'])?;
+                    rest.get(..end).map(str::to_string)
+                };
+                if let (Some(address), Some(token)) = (after("http://"), after("Bearer ")) {
+                    return Self { address, token };
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, given)
+            .await
+            .expect("the agent was never given Zonda's tools")
+    }
+
+    /// Whether Zonda still lets the agent in.
+    async fn answer(&self) -> bool {
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let request = format!(
+            "POST /v1/mcp HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.address,
+            self.token,
+            body.len()
+        );
+        let mut stream = tokio::net::TcpStream::connect(&self.address)
+            .await
+            .expect("connect to zondad");
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("ask for the tools");
+        let mut answer = String::new();
+        stream
+            .read_to_string(&mut answer)
+            .await
+            .expect("read the answer");
+        match answer.split_whitespace().nth(1) {
+            Some("200") => true,
+            Some("401") => false,
+            _ => panic!("unexpected answer: {answer}"),
+        }
+    }
+}
+
+/// Sends `request` until the daemon takes it.
+async fn prompt_until_taken(chats: &Chats, request: &ChatPromptRequest) -> String {
+    let taken = async {
+        loop {
+            match chats.client.send_chat_prompt(request).await {
+                Ok(started) => return started.turn_id,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, taken)
+        .await
+        .expect("the chat never took a prompt again")
+}
+
+/// Waits until the chat, which has a running turn, is being closed.
+async fn close_has_begun(chats: &Chats, thread_id: &str, agent: &ScriptedAgent) {
+    let request = chats.prompt_request(thread_id, agent);
+    loop {
+        let refused = chats.client.send_chat_prompt(&request).await;
+        let reason = refused.expect_err("the chat is busy").to_string();
+        if !reason.contains("in progress") {
+            return;
+        }
+    }
+}
+
+fn has_ended(thread: &ChatThread) -> bool {
+    thread
+        .turns
+        .iter()
+        .all(|turn| turn.status != TurnStatus::Running)
 }
 
 async fn wait_for_file(path: PathBuf) {
@@ -151,13 +269,7 @@ async fn a_client_that_hangs_up_while_the_agent_starts_leaves_no_running_turn() 
             () = wait_for_file(dir.join("started")) => {}
         }
     }
-    let is_ended = |thread: &ChatThread| {
-        thread
-            .turns
-            .iter()
-            .all(|turn| turn.status != TurnStatus::Running)
-    };
-    let read = chats.get_until("slow", "the turn's end", is_ended).await;
+    let read = chats.get_until("slow", "the turn's end", has_ended).await;
     read.turns.iter().for_each(assert_interrupted);
     chats
         .run_turn("slow", studio.agent_dir("next"), "Free again.")
@@ -197,6 +309,211 @@ async fn a_chat_closed_while_its_agent_starts_starts_no_turn() {
     studio.stop().await;
 }
 
+/// Stopping this agent takes seconds, and the client is gone by then.
+#[tokio::test]
+async fn a_chat_is_closed_even_if_the_client_hangs_up_meanwhile() {
+    let studio = Studio::start().await;
+    let chats = &studio.chats;
+    let agent =
+        ScriptedAgent::held_open(studio.agent_dir("closing"), &[vec![say("One."), call("a")]]);
+    chats.start("closing", &agent).await;
+    let mut events = chats.listen().await;
+    let turn_id = chats.prompt("closing", &agent).await;
+    events.until_step(&turn_id, "a").await;
+
+    tokio::select! {
+        closed = chats.client.close_chat_thread(&chats.project_dir, "closing") => {
+            panic!("closed before the client could hang up: {closed:?}");
+        }
+        () = close_has_begun(chats, "closing", &agent) => {}
+    }
+
+    let read = chats.get_until("closing", "the turn's end", has_ended).await;
+    assert_interrupted(turn(&read, &turn_id));
+    assert_eq!(shown(turn(&read, &turn_id)), ["One.", "#a"]);
+    let next = ScriptedAgent::finishing(studio.agent_dir("next"), &[vec![say("Open again.")]]);
+    let request = chats.prompt_request("closing", &next);
+    let turn_id = prompt_until_taken(chats, &request).await;
+    events.until_end(&turn_id).await;
+    let read = chats.get("closing").await;
+    assert_eq!(shown(turn(&read, &turn_id)), ["Open again."]);
+    studio.stop().await;
+}
+
+/// The client that hung up may come back and close the chat again.
+#[tokio::test]
+async fn closing_a_chat_that_is_being_closed_waits_until_its_agent_is_gone() {
+    let studio = Studio::start().await;
+    let chats = &studio.chats;
+    let dir = studio.agent_dir("closing");
+    let agent = ScriptedAgent::held_open(dir.clone(), &[vec![call("a")]]);
+    adapt(
+        &dir,
+        "trap '' TERM",
+        &format!("trap '' TERM\necho $$ > '{}/pid'", dir.to_string_lossy()),
+    );
+    chats.start("closing", &agent).await;
+    let mut events = chats.listen().await;
+    let turn_id = chats.prompt("closing", &agent).await;
+    events.until_step(&turn_id, "a").await;
+    let pid = fs::read_to_string(dir.join("pid")).expect("read pid");
+    let is_alive = || {
+        let probe = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status();
+        probe.expect("run kill").success()
+    };
+
+    tokio::select! {
+        closed = chats.client.close_chat_thread(&chats.project_dir, "closing") => {
+            panic!("closed before the client could hang up: {closed:?}");
+        }
+        () = close_has_begun(chats, "closing", &agent) => {}
+    }
+    assert!(is_alive(), "nothing left to wait for");
+    chats
+        .client
+        .close_chat_thread(&chats.project_dir, "closing")
+        .await
+        .expect("close again");
+    assert!(!is_alive(), "the agent still runs");
+    studio.stop().await;
+}
+
+#[tokio::test]
+async fn a_chat_setting_is_saved_even_if_the_client_hangs_up_meanwhile() {
+    let studio = Studio::start().await;
+    let chats = &studio.chats;
+    let dir = studio.agent_dir("slow");
+    let agent = ScriptedAgent::held_open(dir.clone(), &[vec![]]);
+    hold_start(&dir);
+    chats.start("setting", &agent).await;
+    let policy = FallbackPermissionPolicy::AutoApprove;
+    assert_ne!(
+        chats
+            .saved("setting")
+            .preferences
+            .fallback_permission_policy,
+        policy
+    );
+    let request = ChatSetConfigRequest {
+        project_dir: chats.project_dir.to_string_lossy().into_owned(),
+        thread_id: "setting".to_string(),
+        config_id: None,
+        value: None,
+        fallback_permission_policy: Some(policy),
+        profile: None,
+        program: None,
+        args: None,
+    };
+    tokio::select! {
+        set = chats.client.set_chat_config(&request) => {
+            panic!("set before the agent started: {set:?}");
+        }
+        () = wait_for_file(dir.join("started")) => {}
+    }
+    let_start(&dir);
+    chats
+        .saved_until("setting", "the new setting", |thread| {
+            thread.preferences.fallback_permission_policy == policy
+        })
+        .await;
+    studio.stop().await;
+}
+
+/// This agent takes its time to read its prompt, so that the client hangs up with half of it
+/// written.
+#[tokio::test]
+async fn a_client_that_hangs_up_while_its_prompt_is_sent_leaves_a_working_chat() {
+    let studio = Studio::start().await;
+    let chats = &studio.chats;
+    let dir = studio.agent_dir("busy");
+    let agent = ScriptedAgent::finishing(dir.clone(), &[vec![say("Heard.")]]);
+    adapt(
+        &dir,
+        r#""result":{"sessionId":"sess-174"}}\n' "$id" ;;"#,
+        r#""result":{"sessionId":"sess-174"}}\n' "$id"
+      : > "$dir/busy"
+      wait_for "$dir/read" ;;"#,
+    );
+    chats.start("busy", &agent).await;
+    let mut request = chats.prompt_request("busy", &agent);
+    request.prompt = "long ".repeat(100_000);
+    tokio::select! {
+        sent = chats.client.send_chat_prompt(&request) => {
+            panic!("sent, but nobody read it: {sent:?}");
+        }
+        () = async {
+            wait_for_file(dir.join("busy")).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        } => {}
+    }
+    fs::write(dir.join("read"), "").expect("let agent read");
+    let read = chats.get_until("busy", "the turn's end", has_ended).await;
+    read.turns.iter().for_each(assert_interrupted);
+
+    let mut events = chats.listen().await;
+    let request = chats.prompt_request("busy", &agent);
+    let turn_id = prompt_until_taken(chats, &request).await;
+    events.until_end(&turn_id).await;
+    let read = chats.get("busy").await;
+    assert_eq!(turn(&read, &turn_id).status, TurnStatus::Completed);
+    assert_eq!(shown(turn(&read, &turn_id)), ["Heard."]);
+    studio.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_that_starts_too_late_leaves_the_next_one_its_tools() {
+    let studio = Studio::start().await;
+    let chats = &studio.chats;
+    let late_dir = studio.agent_dir("late");
+    let late = ScriptedAgent::held_open(late_dir.clone(), &[vec![say("Never.")]]);
+    log_tools(&late_dir);
+    hold_start(&late_dir);
+    let next_dir = studio.agent_dir("next");
+    let next = ScriptedAgent::held_open(next_dir.clone(), &[vec![call("a")]]);
+    log_tools(&next_dir);
+    chats.start("tools", &late).await;
+
+    let late_request = chats.prompt_request("tools", &late);
+    let late_prompt = chats.client.send_chat_prompt(&late_request);
+    let meanwhile = async {
+        wait_for_file(late_dir.join("started")).await;
+        chats
+            .client
+            .close_chat_thread(&chats.project_dir, "tools")
+            .await
+            .expect("close chat");
+        chats.prompt("tools", &next).await;
+        let tools = Tools::given_to(&next_dir).await;
+        assert!(tools.answer().await);
+        let_start(&late_dir);
+        tools
+    };
+    let (late_prompted, tools) = tokio::join!(late_prompt, meanwhile);
+    assert!(late_prompted.is_err(), "{late_prompted:?}");
+    assert!(
+        tools.answer().await,
+        "the late agent took the tools away from the next one"
+    );
+    let late_tools = Tools::given_to(&late_dir).await;
+    assert!(!late_tools.answer().await, "a closed chat's agent got in");
+    let received = fs::read_to_string(late_dir.join("received")).expect("read agent log");
+    assert!(
+        !received.contains("session/prompt"),
+        "a closed chat sent its prompt"
+    );
+
+    chats
+        .client
+        .close_chat_thread(&chats.project_dir, "tools")
+        .await
+        .expect("close chat");
+    assert!(!tools.answer().await, "a closed chat's agent got in");
+    studio.stop().await;
+}
+
 /// The rest of a secret can be a long time coming, and the daemon may die before it does.
 #[tokio::test]
 async fn the_start_of_a_secret_is_not_saved_before_the_rest_arrives() {
@@ -228,6 +545,84 @@ async fn the_start_of_a_secret_is_not_saved_before_the_rest_arrives() {
     let saved = chats.saved("partial");
     let text = &turn(&saved, &turn_id).assistant_text;
     assert_eq!(text, "The key is [REDACTED] ✓.");
+    studio.stop().await;
+}
+
+/// What a step puts out arrives in pieces as well.
+#[tokio::test]
+async fn the_start_of_a_secret_in_a_step_is_not_saved_before_the_rest_arrives() {
+    let secret = "zonda-test-174-partial-0123456789";
+    let (head, _) = secret.split_at(20);
+    let output = |text: &str| {
+        json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "a",
+            "title": format!("Read {text}"), "rawOutput": { "lines": [format!("key={text}")] }
+        })
+    };
+    let studio = Studio::start().await;
+    studio.register_secrets(&[secret]).await;
+    let chats = &studio.chats;
+    let agent = ScriptedAgent::held_open(
+        studio.agent_dir("step"),
+        &[vec![call("a"), output(head)], vec![output(secret)]],
+    );
+    chats.start("step", &agent).await;
+    let mut events = chats.listen().await;
+    let turn_id = chats.prompt("step", &agent).await;
+    let saved = chats
+        .saved_until("step", "the step's output", |thread| {
+            let steps = &turn(thread, &turn_id).steps;
+            steps.first().is_some_and(|step| step.raw_output.is_some())
+        })
+        .await;
+    let step = &turn(&saved, &turn_id).steps[0];
+    assert_eq!(step.raw_output, Some(json!({ "lines": ["key="] })));
+    assert_eq!(step.title, "Read ");
+    assert_eq!(step.raw_input, Some(json!({ "command": "a" })));
+
+    agent.open_gate(2);
+    agent.open_gate(3);
+    events.until_end(&turn_id).await;
+    let saved = chats.saved("step");
+    let step = &turn(&saved, &turn_id).steps[0];
+    assert_eq!(
+        step.raw_output,
+        Some(json!({ "lines": ["key=[REDACTED]"] }))
+    );
+    studio.stop().await;
+}
+
+/// The user name alone is a secret too, so it would be replaced and the rest left standing.
+#[tokio::test]
+async fn the_start_of_a_secret_that_contains_another_is_not_saved() {
+    let studio = Studio::start().await;
+    studio
+        .register_secrets(&["svc-user", "svc-user:hunter2-very-long-pass"])
+        .await;
+    let chats = &studio.chats;
+    let agent = ScriptedAgent::held_open(
+        studio.agent_dir("login"),
+        &[
+            vec![say("Login svc-user:hunter2-very-lo"), call("a")],
+            vec![say("ng-pass works.")],
+        ],
+    );
+    chats.start("login", &agent).await;
+    let mut events = chats.listen().await;
+    let turn_id = chats.prompt("login", &agent).await;
+    let saved = chats
+        .saved_until("login", "the first part", |thread| {
+            !turn(thread, &turn_id).steps.is_empty()
+        })
+        .await;
+    assert_eq!(shown(turn(&saved, &turn_id)), ["Login ", "#a"]);
+
+    agent.open_gate(2);
+    agent.open_gate(3);
+    events.until_end(&turn_id).await;
+    let saved = chats.saved("login");
+    let text = &turn(&saved, &turn_id).assistant_text;
+    assert_eq!(text, "Login [REDACTED] works.");
     studio.stop().await;
 }
 

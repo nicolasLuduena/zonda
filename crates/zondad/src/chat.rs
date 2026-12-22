@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, broadcast};
@@ -15,7 +15,7 @@ use zonda_acp::{
     ExternalMcpRegistry, FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, McpServerConfig,
     PermissionDecision, PermissionOptionKind, PermissionRequest, PromptContentBlock,
     REDACTED_VALUE, RenderedSessionContext, SecretRefKind, SessionConfigCategory,
-    SessionConfigState, StopReason, TurnDiffSummary, TurnItem,
+    SessionConfigState, StopReason, ToolCallRecord, TurnDiffSummary, TurnItem,
     TurnSnapshotContext, TurnSnapshotLink, TurnStatus, build_zonda_mcp_server_config,
     encode_attachment_from_path, encode_text_attachment, estimate_file_attachment_wire_bytes,
     estimate_text_attachment_wire_bytes, generate_thread_id, install_managed_agent,
@@ -39,7 +39,7 @@ use crate::protocol::{
     ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadResponse,
     WsServerMessage,
 };
-use crate::security::SecurityState;
+use crate::security::{McpSessionToken, SecurityState};
 use crate::time::now_rfc3339;
 
 const CLOSE_TASK_GRACE: Duration = Duration::from_secs(2);
@@ -102,7 +102,9 @@ struct InFlightTurn {
 struct ActiveThreadRuntime {
     turn_start_lock: Mutex<()>,
     profile: Mutex<Option<AgentProfile>>,
-    acp: Mutex<Option<Arc<AcpSession>>>,
+    acp: StdMutex<Option<Arc<AcpSession>>>,
+    /// Lets the agent in `acp`, or the one being started, use Zonda's tools.
+    mcp_token: StdMutex<Option<McpSessionToken>>,
     last_external_mcp_configs: Mutex<Option<Vec<McpServerConfig>>>,
     active_external_mcp_secrets: Mutex<Vec<String>>,
     in_flight: Mutex<Option<InFlightTurn>>,
@@ -118,6 +120,8 @@ struct ActiveThreadRuntime {
     /// Set for good when the chat is closed: the runtime starts nothing any more, and the chat's
     /// next use gets a new one.
     is_closing: AtomicBool,
+    /// Held while the runtime is torn down, so that whoever closes the chat as well waits.
+    teardown_lock: Mutex<()>,
 }
 
 impl ActiveThreadRuntime {
@@ -125,7 +129,8 @@ impl ActiveThreadRuntime {
         Self {
             turn_start_lock: Mutex::new(()),
             profile: Mutex::new(profile),
-            acp: Mutex::new(None),
+            acp: StdMutex::new(None),
+            mcp_token: StdMutex::new(None),
             last_external_mcp_configs: Mutex::new(None),
             active_external_mcp_secrets: Mutex::new(Vec::new()),
             in_flight: Mutex::new(None),
@@ -134,7 +139,28 @@ impl ActiveThreadRuntime {
             live_turn: LiveTurnSlot::default(),
             unsaved_turn: Mutex::new(None),
             is_closing: AtomicBool::new(false),
+            teardown_lock: Mutex::new(()),
         }
+    }
+
+    fn acp(&self) -> StdMutexGuard<'_, Option<Arc<AcpSession>>> {
+        self.acp.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_mcp_token(&self, token: Option<McpSessionToken>) {
+        *self
+            .mcp_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
+    /// Forgets the agent session and what belongs to it. The caller shuts it down.
+    async fn take_session(&self) -> Option<Arc<AcpSession>> {
+        let session = self.acp().take();
+        self.set_mcp_token(None);
+        *self.last_external_mcp_configs.lock().await = None;
+        self.active_external_mcp_secrets.lock().await.clear();
+        session
     }
 
     fn ensure_open(&self) -> Result<(), DaemonError> {
@@ -147,7 +173,7 @@ impl ActiveThreadRuntime {
 
 /// Forgets the running turn when the task that starts or drives it goes away without ending it
 /// (the client hung up on a slow start, or a panic). The next read then finds a turn nobody runs
-/// and ends it.
+/// and ends it. The agent goes as well: it may have the prompt, or half of it.
 struct AbandonedTurnGuard {
     runtime: Arc<ActiveThreadRuntime>,
     turn_id: String,
@@ -155,8 +181,12 @@ struct AbandonedTurnGuard {
 
 impl Drop for AbandonedTurnGuard {
     fn drop(&mut self) {
-        if self.runtime.live_turn.take(&self.turn_id).is_some()
-            && let Ok(mut mutation) = self.runtime.turn_mutation.try_lock()
+        if self.runtime.live_turn.take(&self.turn_id).is_none() {
+            return;
+        }
+        drop(self.runtime.acp().take());
+        self.runtime.set_mcp_token(None);
+        if let Ok(mut mutation) = self.runtime.turn_mutation.try_lock()
             && mutation
                 .as_ref()
                 .is_some_and(|m| m.turn_id == self.turn_id)
@@ -207,35 +237,18 @@ impl ChatManager {
     /// Shuts down cached idle ACP sessions (without interrupting active turns) so updated
     /// External MCP Server configurations apply cleanly on the next prompt.
     pub async fn invalidate_idle_sessions(&self) {
-        let entries: Vec<((PathBuf, String), Arc<ActiveThreadRuntime>)> = {
+        let runtimes: Vec<Arc<ActiveThreadRuntime>> = {
             let map = self.threads.lock().await;
-            map.iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
+            map.values().cloned().collect()
         };
-        for ((canonical_project, thread_id), runtime) in entries {
+        for runtime in runtimes {
             let Ok(_start_guard) = runtime.turn_start_lock.try_lock() else {
                 continue;
             };
             if has_active_turn(&runtime).await {
                 continue;
             }
-            let cached = {
-                let mut guard = runtime.acp.lock().await;
-                guard.take()
-            };
-            {
-                let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
-                *cfg_guard = None;
-            }
-            {
-                let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
-                sec_guard.clear();
-            }
-            if let Some(session) = cached {
-                if let Some(sec) = &self.mcp_security {
-                    sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
-                }
+            if let Some(session) = runtime.take_session().await {
                 let _ = session.shutdown().await;
             }
         }
@@ -549,6 +562,7 @@ impl ChatManager {
             project_dir: canonical_project.to_string_lossy().into_owned(),
             threads: scan.threads,
             unreadable: scan.unreadable,
+            more_unreadable: scan.more_unreadable,
         })
     }
 
@@ -786,14 +800,7 @@ impl ChatManager {
         let (session, mut session_config, preferences) = match outcome {
             Ok(triple) => triple,
             Err(err) => {
-                rollback_respawned_session(
-                    &runtime,
-                    self.mcp_security.as_ref(),
-                    canonical_project,
-                    &req.thread_id,
-                    force_respawn,
-                )
-                .await;
+                rollback_respawned_session(&runtime, force_respawn).await;
                 return Err(scrub_daemon_error_secrets(err, &scrub_secrets));
             }
         };
@@ -1107,14 +1114,7 @@ impl ChatManager {
                         *mut_guard = None;
                     }
                 }
-                rollback_respawned_session(
-                    &runtime,
-                    self.mcp_security.as_ref(),
-                    canonical_project,
-                    &req.thread_id,
-                    force_respawn,
-                )
-                .await;
+                rollback_respawned_session(&runtime, force_respawn).await;
                 let _store_guard = runtime.store_lock.lock().await;
                 // A turn that is no longer there was closed meanwhile and is saved as ended.
                 if runtime.live_turn.take(&turn_id).is_some() {
@@ -1139,9 +1139,6 @@ impl ChatManager {
         if !is_wanted {
             // The chat was closed while the agent was starting.
             drop(turn_handle);
-            if let Some(sec) = &self.mcp_security {
-                sec.revoke_mcp_session_tokens(canonical_project, &req.thread_id);
-            }
             teardown_runtime(&runtime).await;
             return Err(DaemonError::Acp(AcpError::SessionClosed));
         }
@@ -1149,7 +1146,6 @@ impl ChatManager {
         let runtime_bg = Arc::clone(&runtime);
         let session_bg = Arc::clone(&session);
         let project_path_bg = canonical_project.to_path_buf();
-        let mcp_security_bg = self.mcp_security.clone();
 
         // Hold `in_flight` across `tokio::spawn` (non-blocking) so a fast-completing turn task
         // cannot clear `in_flight` before this slot is populated.
@@ -1164,7 +1160,6 @@ impl ChatManager {
                     project_path_bg,
                     progress_pause(saved_bytes as u64),
                     turn_handle,
-                    mcp_security_bg,
                     turn_secrets,
                     post_turn_snapshot,
                 )
@@ -1295,6 +1290,7 @@ impl ChatManager {
         })
     }
 
+    /// Has to run to its end: a chat that is only half closed starts nothing any more.
     pub async fn close_thread(
         &self,
         canonical_project: &Path,
@@ -1313,9 +1309,6 @@ impl ChatManager {
 
         let project_str = canonical_project.to_string_lossy().into_owned();
         if let Some(runtime) = runtime_opt {
-            if let Some(sec) = &self.mcp_security {
-                sec.revoke_mcp_session_tokens(canonical_project, thread_id);
-            }
             teardown_runtime(&runtime).await;
             let unsaved_turn = runtime.unsaved_turn.lock().await.take();
             {
@@ -1377,7 +1370,7 @@ impl ChatManager {
             if runtime_has_active_turn(&runtime).await {
                 return true;
             }
-            if runtime.acp.lock().await.is_some() {
+            if runtime.acp().is_some() {
                 return true;
             }
         }
@@ -1397,7 +1390,7 @@ impl ChatManager {
         let mut removable = Vec::new();
         for (key, runtime) in candidates {
             let has_active_turn = runtime_has_active_turn(&runtime).await;
-            let has_acp = runtime.acp.lock().await.is_some();
+            let has_acp = runtime.acp().is_some();
             let has_unsaved_turn = runtime.unsaved_turn.lock().await.is_some();
             if !has_active_turn && !has_acp && !has_unsaved_turn {
                 removable.push(key);
@@ -1464,22 +1457,9 @@ fn resolve_profile(
     Ok(profile)
 }
 
-async fn rollback_respawned_session(
-    runtime: &ActiveThreadRuntime,
-    mcp_security: Option<&SecurityState>,
-    canonical_project: &Path,
-    thread_id: &str,
-    force_respawn: bool,
-) {
-    if force_respawn {
-        if let Some(stale) = runtime.acp.lock().await.take() {
-            let _ = stale.shutdown().await;
-        }
-        *runtime.last_external_mcp_configs.lock().await = None;
-        runtime.active_external_mcp_secrets.lock().await.clear();
-        if let Some(sec) = mcp_security {
-            sec.revoke_mcp_session_tokens(canonical_project, thread_id);
-        }
+async fn rollback_respawned_session(runtime: &ActiveThreadRuntime, force_respawn: bool) {
+    if force_respawn && let Some(stale) = runtime.take_session().await {
+        let _ = stale.shutdown().await;
     }
 }
 
@@ -1497,7 +1477,7 @@ async fn ensure_live_session(
     force_respawn: bool,
 ) -> Result<Arc<AcpSession>, DaemonError> {
     let old_session = {
-        let mut guard = runtime.acp.lock().await;
+        let mut guard = runtime.acp();
         if !force_respawn && let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
@@ -1518,12 +1498,16 @@ async fn ensure_live_session(
         Some(sec) => {
             let session_token =
                 sec.issue_mcp_session_token(canonical_project.to_path_buf(), thread_id.to_string())?;
+            let server_token = session_token.as_str().to_string();
+            runtime.set_mcp_token(Some(session_token));
+            // Closing revokes the token it finds; it may have looked before there was one.
+            runtime.ensure_open().inspect_err(|_| runtime.set_mcp_token(None))?;
             let url = format!(
                 "http://127.0.0.1:{}{}",
                 sec.expected_port(),
                 MCP_ENDPOINT_PATH
             );
-            let cfg = build_zonda_mcp_server_config(&url, &session_token)?;
+            let cfg = build_zonda_mcp_server_config(&url, &server_token)?;
             vec![cfg]
         }
         None => Vec::new(),
@@ -1536,18 +1520,14 @@ async fn ensure_live_session(
         {
         Ok(session) => Arc::new(session),
         Err(err) => {
-            if let Some(sec) = mcp_security {
-                sec.revoke_mcp_session_tokens(canonical_project, thread_id);
-            }
+            runtime.set_mcp_token(None);
             let scrub = merge_secret_lists(&prior_secrets, external_mcp_secrets);
             return Err(DaemonError::Acp(scrub_acp_error_secrets(err, &scrub)));
         }
     };
     replay_saved_preferences(&spawned, preferences).await;
-    if !spawned.initialize_result().supports_mcp_http
-        && let Some(sec) = mcp_security
-    {
-        sec.revoke_mcp_session_tokens(canonical_project, thread_id);
+    if !spawned.initialize_result().supports_mcp_http {
+        runtime.set_mcp_token(None);
     }
     {
         let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
@@ -1557,8 +1537,13 @@ async fn ensure_live_session(
         let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
         *sec_guard = external_mcp_secrets.to_vec();
     }
-    let mut guard = runtime.acp.lock().await;
-    *guard = Some(Arc::clone(&spawned));
+    *runtime.acp() = Some(Arc::clone(&spawned));
+    if let Err(closed) = runtime.ensure_open() {
+        // Closing may have looked for a session before there was one.
+        let _ = runtime.take_session().await;
+        let _ = spawned.shutdown().await;
+        return Err(closed);
+    }
     Ok(spawned)
 }
 
@@ -1630,20 +1615,62 @@ fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
     redact_string_secrets(text, secrets);
 }
 
+/// How much of a secret has to be at the end of a text to be taken for its start: this many
+/// bytes, or half of a short secret. Less gives nothing away, and most texts end in the first
+/// letter of some secret.
+const MIN_PARTIAL_SECRET_BYTES: usize = 4;
+
 /// Cuts the start of a secret off the end of `text`: the agent may still be streaming the rest.
-pub(crate) fn hold_back_partial_secret(text: &mut String, secrets: &[String]) {
+/// This has to happen before secrets are redacted. The start of one may be the whole of another,
+/// and with a marker in its place nobody would recognise what follows.
+fn hold_back_partial_secret(text: &mut String, secrets: &[String]) {
     let is_partial = |start: usize| {
         let tail = text.get(start..).unwrap_or("");
-        secrets
-            .iter()
-            .any(|secret| secret.len() > tail.len() && secret.starts_with(tail))
+        secrets.iter().any(|secret| {
+            secret.len() > tail.len()
+                && tail.len() >= MIN_PARTIAL_SECRET_BYTES.min(secret.len().div_ceil(2))
+                && secret.starts_with(tail)
+        })
     };
     let longest = secrets.iter().map(String::len).max().unwrap_or(0);
     let from = text.len().saturating_sub(longest);
-    let start = (from..text.len()).find(|&i| text.is_char_boundary(i) && is_partial(i));
-    if let Some(start) = start {
-        text.truncate(start);
+    let Some(mut cut) = (from..text.len()).find(|&start| is_partial(start)) else {
+        return;
+    };
+    // A whole secret that ends in the start of another one must not be cut in two: what is left
+    // would not be recognised either.
+    let whole_secret_across = |cut: usize| {
+        (cut.saturating_sub(longest)..cut).find(|&start| {
+            let rest = text.get(start..).unwrap_or("");
+            secrets.iter().any(|secret| {
+                start.saturating_add(secret.len()) > cut && rest.starts_with(secret.as_str())
+            })
+        })
+    };
+    while let Some(start) = whole_secret_across(cut) {
+        cut = start;
     }
+    text.truncate(cut);
+}
+
+/// Prepares a running turn for the disk: without secrets, and without the start of one that is
+/// still arriving.
+pub(crate) fn scrub_unfinished_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    hold_back_partial_secret(&mut turn.assistant_text, secrets);
+    if let Some(thought) = turn.thought_text.as_mut() {
+        hold_back_partial_secret(thought, secrets);
+    }
+    let end = turn.assistant_text.len() as u64;
+    for step in &mut turn.steps {
+        if let Some(offset) = step.text_offset.as_mut() {
+            *offset = end.min(*offset);
+        }
+        for_each_step_text(step, &mut |text| hold_back_partial_secret(text, secrets));
+    }
+    scrub_turn_secrets(turn, secrets);
 }
 
 /// Replaces every secret in `text` and returns what was replaced, in text order.
@@ -1716,22 +1743,39 @@ fn redact_string_secrets(text: &mut String, secrets: &[String]) -> Vec<Redaction
 }
 
 fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
+    for_each_json_text(value, &mut |text| scrub_string_secrets(text, secrets));
+}
+
+/// Changes every string in `value`, object keys included.
+fn for_each_json_text(value: &mut serde_json::Value, change: &mut impl FnMut(&mut String)) {
     match value {
-        serde_json::Value::String(s) => scrub_string_secrets(s, secrets),
+        serde_json::Value::String(s) => change(s),
         serde_json::Value::Array(arr) => {
             for item in arr {
-                scrub_json_value_secrets(item, secrets);
+                for_each_json_text(item, change);
             }
         }
         serde_json::Value::Object(map) => {
             let old = std::mem::take(map);
             for (mut k, mut v) in old {
-                scrub_string_secrets(&mut k, secrets);
-                scrub_json_value_secrets(&mut v, secrets);
+                change(&mut k);
+                for_each_json_text(&mut v, change);
                 map.insert(k, v);
             }
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// Changes every text in `step` but its id, which later updates of the step refer to.
+fn for_each_step_text(step: &mut ToolCallRecord, change: &mut impl FnMut(&mut String)) {
+    change(&mut step.title);
+    if let Some(kind) = step.kind.as_mut() {
+        change(kind);
+    }
+    let payloads = [step.raw_input.as_mut(), step.raw_output.as_mut()];
+    for payload in payloads.into_iter().flatten() {
+        for_each_json_text(payload, change);
     }
 }
 
@@ -1753,16 +1797,7 @@ pub(crate) fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
     }
     for step in &mut turn.steps {
         scrub_string_secrets(&mut step.tool_call_id, secrets);
-        scrub_string_secrets(&mut step.title, secrets);
-        if let Some(kind) = step.kind.as_mut() {
-            scrub_string_secrets(kind, secrets);
-        }
-        if let Some(raw_in) = step.raw_input.as_mut() {
-            scrub_json_value_secrets(raw_in, secrets);
-        }
-        if let Some(raw_out) = step.raw_output.as_mut() {
-            scrub_json_value_secrets(raw_out, secrets);
-        }
+        for_each_step_text(step, &mut |text| scrub_string_secrets(text, secrets));
     }
 }
 
@@ -2374,26 +2409,24 @@ async fn save_progress(
     }
 }
 
-/// Ends the running turn `turn_id` and saves it, as `end` unless the agent had already ended it.
-/// `None` means somebody else did so first.
+/// Ends the running turn that `take` takes and saves it, as `end` unless the agent had already
+/// ended it. `None` means somebody else did so first.
 async fn end_live_turn(
     runtime: &ActiveThreadRuntime,
-    turn_id: &str,
+    take: impl FnOnce(&LiveTurnSlot) -> Option<LiveTurn>,
     end: TurnEnd,
 ) -> Option<EndedTurn> {
     let _store_guard = runtime.store_lock.lock().await;
-    let mut ended = runtime.live_turn.take(turn_id)?.save_ended(end);
-    keep_unsaved_turn(runtime, &mut ended).await;
-    Some(ended)
-}
-
-async fn keep_unsaved_turn(runtime: &ActiveThreadRuntime, ended: &mut EndedTurn) {
+    let mut ended = take(&runtime.live_turn)?.save_ended(end);
     if let Some(turn) = ended.unsaved.take() {
         *runtime.unsaved_turn.lock().await = Some(turn);
     }
+    Some(ended)
 }
 
 async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
+    let _teardown_guard = runtime.teardown_lock.lock().await;
+    runtime.set_mcp_token(None);
     let in_flight = {
         let mut guard = runtime.in_flight.lock().await;
         guard.take()
@@ -2412,18 +2445,8 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
     }
     // Still there when the turn did not stop in time or had not really started. Nobody else will
     // save it now.
-    let ended = {
-        let _store_guard = runtime.store_lock.lock().await;
-        match runtime.live_turn.take_any() {
-            Some(live) => {
-                let mut ended = live.save_ended(TurnEnd::stopped(StopReason::Cancelled));
-                keep_unsaved_turn(runtime, &mut ended).await;
-                Some(ended)
-            }
-            None => None,
-        }
-    };
-    if let Some(ended) = ended {
+    let cancelled = TurnEnd::stopped(StopReason::Cancelled);
+    if let Some(ended) = end_live_turn(runtime, LiveTurnSlot::take_any, cancelled).await {
         ended.announce();
     }
     if let Some(task) = unfinished {
@@ -2436,13 +2459,7 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
         *mut_guard = None;
     }
 
-    let cached_session = {
-        let mut guard = runtime.acp.lock().await;
-        guard.take()
-    };
-    *runtime.last_external_mcp_configs.lock().await = None;
-    runtime.active_external_mcp_secrets.lock().await.clear();
-    if let Some(session) = cached_session {
+    if let Some(session) = runtime.take_session().await {
         let _ = session.shutdown().await;
     }
 }
@@ -2455,7 +2472,6 @@ async fn drive_turn_stream(
     canonical_project: PathBuf,
     mut save_pause: Duration,
     mut handle: zonda_acp::PromptTurnHandle,
-    mcp_security: Option<SecurityState>,
     external_mcp_secrets: Vec<String>,
     post_turn_snapshot: Option<PostTurnSnapshotCallback>,
 ) {
@@ -2615,7 +2631,7 @@ async fn drive_turn_stream(
     // WebSocket event so subscribers observe durable `.zonda/chats/` state immediately.
     // Never silently drop a save error: fall back to a compact truncated Failed turn so the
     // thread never remains stuck with a permanent `Running` turn on disk.
-    let Some(ended) = end_live_turn(&runtime, turn_id, end).await else {
+    let Some(ended) = end_live_turn(&runtime, |slot| slot.take(turn_id), end).await else {
         return;
     };
     if !ended.is_saved {
@@ -2623,23 +2639,11 @@ async fn drive_turn_stream(
     }
 
     if ended.end.is_failure() {
-        let should_shutdown = {
-            let mut guard = runtime.acp.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|existing| Arc::ptr_eq(existing, &session))
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(broken) = should_shutdown {
-            *runtime.last_external_mcp_configs.lock().await = None;
-            runtime.active_external_mcp_secrets.lock().await.clear();
-            if let Some(sec) = &mcp_security {
-                sec.revoke_mcp_session_tokens(&canonical_project, thread_id);
-            }
+        let is_current = runtime
+            .acp()
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &session));
+        if is_current && let Some(broken) = runtime.take_session().await {
             let _ = broken.shutdown().await;
         }
     }
@@ -2791,7 +2795,7 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zonda_acp::{ToolCallRecord, ToolCallStatus};
+    use zonda_acp::ToolCallStatus;
     use serde_json::json;
     use zonda_acp::{ChatParseLimits, EntityDiffIds};
 
@@ -3035,6 +3039,25 @@ mod tests {
         let mut text = "header=super-secret-token tail=ED-ok".to_string();
         scrub_string_secrets(&mut text, &secrets);
         assert_eq!(text, "header=[REDACTED] tail=[REDACTED]-ok");
+    }
+
+    #[test]
+    fn only_what_may_become_a_secret_is_held_back() {
+        let secrets = ["token-abcd", "abcd-more-of-it", "k9"].map(str::to_string);
+        for (text, kept) in [
+            ("The token-ab", "The "),
+            // Half of a short secret counts, the first letters of a long one do not.
+            ("Press k", "Press "),
+            ("Not yet abc", "Not yet abc"),
+            ("The token-abx", "The token-abx"),
+            // The whole of one secret and the start of the next.
+            ("The token-abcd", "The "),
+            ("é", "é"),
+        ] {
+            let mut held = text.to_string();
+            hold_back_partial_secret(&mut held, &secrets);
+            assert_eq!(held, kept, "{text}");
+        }
     }
 
     #[test]
@@ -3711,9 +3734,7 @@ mod tests {
             .get_or_insert_runtime(&canonical_project, "thread-mid-turn", None)
             .await;
         let live_session = runtime
-            .acp
-            .lock()
-            .await
+            .acp()
             .clone()
             .expect("live session must be cached");
         {

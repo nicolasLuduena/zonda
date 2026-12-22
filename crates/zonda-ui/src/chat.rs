@@ -830,6 +830,8 @@ pub struct UnreadableChat {
 pub struct ChatListing {
     pub threads: Vec<ChatThreadSummary>,
     pub unreadable: Vec<UnreadableChat>,
+    /// How many unreadable chats there are besides those in `unreadable`.
+    pub more_unreadable: usize,
 }
 
 /// A thread as the daemon has it. While a turn runs, `live_sequence` is the sequence of the last
@@ -1569,6 +1571,7 @@ pub struct ChatPaneState {
     preferred_thread_id: Option<String>,
     threads: Vec<ChatThreadSummary>,
     unreadable_chats: Vec<UnreadableChat>,
+    more_unreadable_chats: usize,
     active_thread: Option<ChatThread>,
     /// Daemon profile of the loaded active thread, preserved across local profile switches so
     /// stale WebSocket config updates can be scoped to the profile they belong to.
@@ -1605,6 +1608,7 @@ impl ChatPaneState {
             preferred_thread_id: None,
             threads: Vec::new(),
             unreadable_chats: Vec::new(),
+            more_unreadable_chats: 0,
             active_thread: None,
             active_thread_origin_profile: None,
             active_skills: Vec::new(),
@@ -2048,13 +2052,20 @@ impl ChatPaneState {
     }
 
     /// Chat files of the project that could not be read, so they are missing from
-    /// [`Self::threads`].
+    /// [`Self::threads`]. With very many, only the first; see [`Self::unreadable_chat_count`].
     pub fn unreadable_chats(&self) -> &[UnreadableChat] {
         &self.unreadable_chats
     }
 
+    pub fn unreadable_chat_count(&self) -> usize {
+        self.unreadable_chats
+            .len()
+            .saturating_add(self.more_unreadable_chats)
+    }
+
     pub(crate) fn set_listing(&mut self, listing: ChatListing) {
         self.unreadable_chats = listing.unreadable;
+        self.more_unreadable_chats = listing.more_unreadable;
         self.set_threads(listing.threads);
     }
 
@@ -2144,6 +2155,7 @@ impl ChatPaneState {
     pub fn reset_for_project(&mut self) {
         self.threads.clear();
         self.unreadable_chats.clear();
+        self.more_unreadable_chats = 0;
         self.needs_refresh = false;
         self.active_thread = None;
         self.active_thread_origin_profile = None;
@@ -2230,6 +2242,7 @@ impl ChatPaneState {
     /// running, so `thread` is all there is.
     pub fn apply_thread_snapshot(&mut self, mut thread: ChatThread, live_sequence: Option<u64>) {
         self.take_over_running_turn(&mut thread, live_sequence);
+        self.drop_questions_of_ended_turns(&thread);
         self.select_loaded_thread(thread);
     }
 
@@ -2248,6 +2261,7 @@ impl ChatPaneState {
             return false;
         }
         self.take_over_running_turn(&mut thread, live_sequence);
+        self.drop_questions_of_ended_turns(&thread);
         if let Some(active) = self.active_thread.as_mut() {
             active.turns = thread.turns;
             active.title = thread.title;
@@ -2255,6 +2269,16 @@ impl ChatPaneState {
         }
         self.bump_revision();
         true
+    }
+
+    /// The end of a turn takes its questions away, but this client may have missed that.
+    fn drop_questions_of_ended_turns(&mut self, thread: &ChatThread) {
+        self.pending_permissions.retain(|prompt| {
+            prompt.thread_id != thread.id
+                || thread.turns.iter().any(|turn| {
+                    turn.turn_id == prompt.turn_id && turn.status == ChatTurnStatus::Running
+                })
+        });
     }
 
     fn take_over_running_turn(&mut self, thread: &mut ChatThread, live_sequence: Option<u64>) {
@@ -3178,6 +3202,59 @@ mod tests {
                     kind: ChatPermissionOptionKind::RejectOnce,
                 },
             ],
+        }
+    }
+
+    /// The end of the turn was missed; the thread as the daemon has it tells.
+    #[test]
+    fn questions_go_when_the_thread_shows_that_their_turn_ended() {
+        let thread_with = |status| ChatThread {
+            schema_version: 1,
+            id: "thread-1".to_string(),
+            project_dir: "/tmp/questions".to_string(),
+            profile: ChatAgentProfile::Mock,
+            title: None,
+            preferences: Default::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            turns: vec![ChatTurn {
+                turn_id: "turn-1".to_string(),
+                turn_index: 1,
+                prompt: "go".to_string(),
+                assistant_text: String::new(),
+                thought_text: None,
+                steps: Vec::new(),
+                attachments: Vec::new(),
+                status,
+                stop_reason: None,
+                error: None,
+                started_at: String::new(),
+                completed_at: None,
+                snapshot_link: None,
+                diff_summary: None,
+            }],
+        };
+        let running = thread_with(ChatTurnStatus::Running);
+        let ended = thread_with(ChatTurnStatus::Completed);
+        let refresh = |state: &mut ChatPaneState, thread: &ChatThread, live_sequence| {
+            state.refresh_active_thread(ChatThreadSnapshot {
+                thread: thread.clone(),
+                live_sequence,
+            });
+        };
+        let select = |state: &mut ChatPaneState, thread: &ChatThread, live_sequence| {
+            state.apply_thread_snapshot(thread.clone(), live_sequence);
+        };
+        for read in [&refresh as &dyn Fn(&mut _, &_, _), &select] {
+            let mut state = ChatPaneState::new(ChatAgentProfile::Mock);
+            state.apply_thread_snapshot(running.clone(), Some(1));
+            state.push_permission_request("thread-1", "turn-1", permission_request("perm-1"));
+            state.push_permission_request("thread-2", "turn-1", permission_request("perm-2"));
+            read(&mut state, &running, Some(2));
+            assert!(state.current_permission().is_some(), "the agent still waits");
+            read(&mut state, &ended, None);
+            assert!(state.current_permission().is_none());
+            assert!(state.thread_has_pending_permission("thread-2"));
         }
     }
 

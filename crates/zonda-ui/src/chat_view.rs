@@ -19,7 +19,7 @@ use crate::chat::{
     ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatStopReason,
     ChatThreadSummary, ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnItem,
     ChatTurnStatus, ProjectAttachableAsset, RenderFramePreviewRef, StagedChatAttachment,
-    StepRenderKeys, UnreadableChat,
+    StepRenderKeys,
     compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
@@ -197,7 +197,7 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
         body = body.child(zonda_callout_banner(
             "chat-unreadable-notice",
             CalloutVariant::Warning,
-            unreadable_chats_notice(catalog, chat.unreadable_chats()),
+            unreadable_chats_notice(catalog, chat),
             &kit,
         ));
     }
@@ -215,14 +215,15 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
     body
 }
 
-fn unreadable_chats_notice(catalog: &I18nCatalog, unreadable: &[UnreadableChat]) -> String {
-    let named = unreadable.iter().take(MAX_NAMED_UNREADABLE_CHATS);
+fn unreadable_chats_notice(catalog: &I18nCatalog, chat: &ChatPaneState) -> String {
+    let count = chat.unreadable_chat_count();
+    let named = chat.unreadable_chats().iter().take(MAX_NAMED_UNREADABLE_CHATS);
     let mut names: Vec<&str> = named.map(|chat| chat.id.as_str()).collect();
-    if unreadable.len() > names.len() {
+    if count > names.len() {
         names.push("…");
     }
     let mut args = FluentArgs::new();
-    args.set("count", unreadable.len());
+    args.set("count", count);
     args.set("names", names.join(", "));
     catalog.lookup_args("chat-unreadable-notice", &args)
 }
@@ -2422,12 +2423,34 @@ fn step_status_color(status: ChatToolCallStatus, t: DirectionCTheme) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{ChatListing, UnreadableChat};
 
     /// The daemon writes this text into chat files, and nothing else ties the two together.
     #[test]
     fn the_daemon_ends_abandoned_turns_with_the_error_that_is_translated_here() {
         let daemon = include_str!("../../zondad/src/live_turn.rs");
         assert!(daemon.contains(&format!("\"{INTERRUPTED_TURN_ERROR}\"")));
+    }
+
+    #[test]
+    fn the_notice_counts_every_unreadable_chat_and_names_a_few() {
+        let unreadable = |id: &str| UnreadableChat {
+            id: id.to_string(),
+            reason: "broken".to_string(),
+        };
+        let mut chat = ChatPaneState::new(ChatAgentProfile::Mock);
+        let mut notice = |ids: &[&str], more_unreadable| {
+            chat.set_listing(ChatListing {
+                threads: Vec::new(),
+                unreadable: ids.iter().map(|id| unreadable(id)).collect(),
+                more_unreadable,
+            });
+            unreadable_chats_notice(&I18nCatalog::bundled().expect("catalog"), &chat)
+        };
+        let few = notice(&["a", "b"], 0);
+        assert!(few.contains('2') && few.contains("a, b") && !few.contains('…'), "{few}");
+        let many = notice(&["a", "b", "c", "d"], 38);
+        assert!(many.contains("42") && many.contains("a, b, c, …"), "{many}");
     }
 
     fn make_summary(id: &str) -> ChatThreadSummary {

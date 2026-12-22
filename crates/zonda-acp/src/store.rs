@@ -27,6 +27,9 @@ pub const CHAT_SCHEMA_VERSION: u32 = 1;
 
 const MAX_UNREADABLE_REASON_CHARS: usize = 300;
 
+/// How many unreadable chats [`ChatStore::scan_threads`] describes. It only counts the others.
+const MAX_UNREADABLE_CHATS: usize = 100;
+
 /// Persisted record of a tool-call step within a [`ChatTurn`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -174,6 +177,8 @@ pub struct UnreadableChat {
 pub struct ChatThreadScan {
     pub threads: Vec<ChatThreadSummary>,
     pub unreadable: Vec<UnreadableChat>,
+    /// How many unreadable chats there are besides those in `unreadable`.
+    pub more_unreadable: usize,
 }
 
 /// Validates a chat thread identifier so it can never contain path separators, relative segments,
@@ -459,6 +464,8 @@ impl ChatStore {
                 .then_with(|| a.id.cmp(&b.id))
         });
         scan.unreadable.sort_by(|a, b| a.id.cmp(&b.id));
+        scan.more_unreadable = scan.unreadable.len().saturating_sub(MAX_UNREADABLE_CHATS);
+        scan.unreadable.truncate(MAX_UNREADABLE_CHATS);
         Ok(scan)
     }
 

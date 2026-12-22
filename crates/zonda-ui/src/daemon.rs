@@ -739,6 +739,8 @@ struct ChatThreadListWireResponse {
     threads: Vec<ChatThreadSummary>,
     #[serde(default)]
     unreadable: Vec<UnreadableChat>,
+    #[serde(default)]
+    more_unreadable: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2874,6 +2876,7 @@ impl DaemonConnection {
         Ok(ChatListing {
             threads: resp.threads,
             unreadable: resp.unreadable,
+            more_unreadable: resp.more_unreadable,
         })
     }
 
@@ -5921,6 +5924,7 @@ pub enum BridgeEvent {
     },
     ChatThreadRefreshed {
         project_dir: PathBuf,
+        thread_id: String,
         result: Result<ChatThreadSnapshot, String>,
     },
     /// Stream events may not have reached this client: its WebSocket was replaced, or fell too
@@ -8040,6 +8044,7 @@ async fn handle_bridge_command(
             (
                 BridgeEvent::ChatThreadRefreshed {
                     project_dir,
+                    thread_id,
                     result,
                 },
                 transport_lost,

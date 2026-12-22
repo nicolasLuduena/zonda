@@ -38,6 +38,36 @@ struct McpSessionTokenEntry {
     thread_id: String,
 }
 
+/// A bearer token for one agent session, valid until this is dropped. An agent that starts late
+/// or stops can so never take the token of another one.
+pub struct McpSessionToken {
+    token: String,
+    token_sha256: [u8; 32],
+    mcp_tokens: Arc<RwLock<Vec<McpSessionTokenEntry>>>,
+}
+
+impl McpSessionToken {
+    pub fn as_str(&self) -> &str {
+        &self.token
+    }
+}
+
+impl fmt::Debug for McpSessionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("McpSessionToken([REDACTED])")
+    }
+}
+
+impl Drop for McpSessionToken {
+    fn drop(&mut self) {
+        let mut guard = self
+            .mcp_tokens
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.retain(|entry| entry.token_sha256 != self.token_sha256);
+    }
+}
+
 const MAX_ACTIVE_MCP_SESSION_TOKENS: usize = 256;
 
 /// Enforces ADR-0002 loopback-only bind (`127.0.0.1` or `[::1]`, never `0.0.0.0` or LAN).
@@ -84,12 +114,12 @@ impl SecurityState {
     }
 
     /// Issues a fresh >= 256-bit per-session bearer token scoped strictly to `/v1/mcp` and
-    /// `(project_dir, thread_id)`, replacing any prior token for that same thread.
+    /// `(project_dir, thread_id)`. Other tokens for that same thread stay valid.
     pub fn issue_mcp_session_token(
         &self,
         project_dir: PathBuf,
         thread_id: String,
-    ) -> Result<String, DaemonError> {
+    ) -> Result<McpSessionToken, DaemonError> {
         let token = generate_bearer_token()?;
         let digest = Sha256::digest(token.as_bytes());
         let mut token_sha256 = [0u8; 32];
@@ -99,7 +129,6 @@ impl SecurityState {
             .mcp_tokens
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|e| !(e.project_dir == project_dir && e.thread_id == thread_id));
         if guard.len() >= MAX_ACTIVE_MCP_SESSION_TOKENS {
             let _ = guard.remove(0);
         }
@@ -108,16 +137,12 @@ impl SecurityState {
             project_dir,
             thread_id,
         });
-        Ok(token)
-    }
-
-    /// Revokes all active per-session MCP bearer tokens bound to `(project_dir, thread_id)`.
-    pub fn revoke_mcp_session_tokens(&self, project_dir: &Path, thread_id: &str) {
-        let mut guard = self
-            .mcp_tokens
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.retain(|e| !(e.project_dir == project_dir && e.thread_id == thread_id));
+        drop(guard);
+        Ok(McpSessionToken {
+            token,
+            token_sha256,
+            mcp_tokens: Arc::clone(&self.mcp_tokens),
+        })
     }
 
     /// Returns true if any active per-session MCP bearer token is currently bound to `project_dir`.

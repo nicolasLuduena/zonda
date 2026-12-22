@@ -13,8 +13,8 @@ use zonda_acp::{
 };
 
 use crate::chat::{
-    hold_back_partial_secret, json_pretty_byte_cost, json_value_byte_cost, persist_terminal_turn,
-    scrub_non_message_agent_event, scrub_turn_secrets, upsert_turn,
+    json_pretty_byte_cost, json_value_byte_cost, persist_terminal_turn,
+    scrub_non_message_agent_event, scrub_turn_secrets, scrub_unfinished_turn_secrets, upsert_turn,
 };
 use crate::protocol::WsServerMessage;
 use crate::time::now_rfc3339;
@@ -393,16 +393,11 @@ impl LiveTurnSlot {
     /// The running turn as it may be written to disk: also without the part of a secret that the
     /// agent has streamed so far.
     pub(crate) fn checkpoint(&self) -> Option<ChatTurn> {
-        let (mut turn, _) = self.snapshot()?;
-        let secrets = self.lock().as_ref()?.secrets.clone();
-        hold_back_partial_secret(&mut turn.assistant_text, &secrets);
-        if let Some(thought) = turn.thought_text.as_mut() {
-            hold_back_partial_secret(thought, &secrets);
-        }
-        let end = turn.assistant_text.len() as u64;
-        for offset in turn.steps.iter_mut().filter_map(|s| s.text_offset.as_mut()) {
-            *offset = end.min(*offset);
-        }
+        let (mut turn, secrets) = self
+            .lock()
+            .as_ref()
+            .map(|live| (live.turn.clone(), live.secrets.clone()))?;
+        scrub_unfinished_turn_secrets(&mut turn, &secrets);
         Some(turn)
     }
 }
