@@ -147,6 +147,8 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_chat_step_order_persistence.rs`
 - `crates/zonda-ui/tests/acceptance_chat_turn_order.rs`
 - `crates/zonda-ui/tests/acceptance_chat_long_turn_layout.rs`
+- `crates/zondad/tests/acceptance_secrets_config_dir_guard.rs`
+- `crates/zonda-plugin/tests/acceptance_media_tool_url_credentials.rs`
 
 ## Threat model and adversarial checks
 

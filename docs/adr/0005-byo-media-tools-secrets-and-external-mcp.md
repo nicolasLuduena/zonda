@@ -32,7 +32,7 @@ Two structural risks arise if this is left unstandardized:
 Credentials and API keys are strictly **user-scoped**, never Project-scoped:
 
 - Plugin manifests and External MCP Server configs **never** store raw secrets; they reference secrets strictly by name (e.g., `${secret:higgsfield_api_key}` or `${env:OPENAI_API_KEY}`).
-- Zonda resolves named secrets from OS environment variables (`${env:...}`) or a user-only local secret store under `~/.config/zonda/` written with `0600` file permissions (inside a `0700` directory on Unix), managed through a masked **Providers / Keys** UI in `zonda-ui`.
+- Zonda resolves named secrets from OS environment variables (`${env:...}`) or a user-only local secret store under `~/.config/zonda/` written with `0600` file permissions on Unix (saving secrets creates a missing directory as `0700` and leaves the mode of an existing one unchanged), managed through a masked **Providers / Keys** UI in `zonda-ui`.
 - Validation in `zonda-doc` and `zonda-plugin` rejects raw credential patterns where secret references are expected, and `zondad` never echoes resolved secret values back to UI responses, logs, transcripts, or `zonda.json`.
 
 ### 3. External MCP Server Passthrough in ACP `session/new`

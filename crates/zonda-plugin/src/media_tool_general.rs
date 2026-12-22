@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -584,7 +585,7 @@ pub struct ParsedHttpEndpointUrl {
 }
 
 /// Validates and parses an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
-/// raw-credential-free, and SSRF rules.
+/// raw-credential-free, `${...}`-reference-free, and SSRF rules.
 pub fn parse_validated_http_endpoint_url(
     url: &str,
     policy: HttpEndpointPolicy,
@@ -605,7 +606,7 @@ pub fn parse_validated_download_url(
 fn parse_validated_http_url_inner(
     url: &str,
     policy: HttpEndpointPolicy,
-    allow_presigned_query: bool,
+    allow_url_credentials: bool,
 ) -> Result<ParsedHttpEndpointUrl, PluginError> {
     if url.is_empty() || url.len() > MAX_URL_BYTES {
         return Err(PluginError::InvalidField {
@@ -617,6 +618,13 @@ fn parse_validated_http_url_inner(
         return Err(PluginError::InvalidField {
             field: "http.url",
             reason: "URL cannot contain control or whitespace characters",
+        });
+    }
+
+    if !allow_url_credentials && percent_decode(url).contains("${") {
+        return Err(PluginError::InvalidField {
+            field: "http.url",
+            reason: "${...} references are not resolved in endpoint URLs; pass secrets via headers or body_template",
         });
     }
 
@@ -665,10 +673,17 @@ fn parse_validated_http_url_inner(
 
     let rest = after_scheme.get(authority_end..).unwrap_or("");
     let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
-    if !allow_presigned_query
-        && let Some((_, query)) = without_fragment.split_once('?')
-    {
-        validate_url_query_no_raw_credentials(query)?;
+    if !allow_url_credentials {
+        if let Some((_, query)) = without_fragment.split_once('?') {
+            validate_url_query_no_raw_credentials(query)?;
+        }
+        // `rest` includes the fragment: it is never sent, but the manifest is saved in the Project.
+        if contains_url_credential(rest) {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "raw credentials are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
+            });
+        }
     }
 
     let host_lower = host.to_ascii_lowercase();
@@ -742,6 +757,42 @@ fn validate_url_query_no_raw_credentials(query: &str) -> Result<(), PluginError>
         }
     }
     Ok(())
+}
+
+/// Returns `true` when the decoded path, query, or fragment of an endpoint URL carries a credential,
+/// either as a sensitive `name=value` pair or as text shaped like a known token.
+fn contains_url_credential(path_query_fragment: &str) -> bool {
+    let (before_fragment, fragment) = path_query_fragment
+        .split_once('#')
+        .unwrap_or((path_query_fragment, ""));
+    let (path, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    // Split before decoding: an escaped delimiter belongs to the value it appears in.
+    std::iter::once(path)
+        .chain(query.split('&'))
+        .chain(fragment.split('&'))
+        .map(percent_decode)
+        .any(|part| contains_sensitive_pair(&part) || contains_credential_token(&part))
+}
+
+/// Matches `name=value` anywhere in `text`. The value runs to the end of `text`, since a credential
+/// may itself contain, or start with, a character that also delimits names.
+fn contains_sensitive_pair(text: &str) -> bool {
+    text.match_indices('=').any(|(equals, _)| {
+        let (before, value) = text.split_at(equals);
+        let name = before
+            .rsplit(['/', '?', '#', '&', ';', ','])
+            .next()
+            .unwrap_or("");
+        // In `filter=author=x` only the first `=` separates a name from its value.
+        value != "=" && !name.contains('=') && (name.eq_ignore_ascii_case("key") || is_sensitive_key_name(name))
+    })
+}
+
+/// Decodes `%XX` escapes once, as a server would, so escaping cannot hide text from validation.
+fn percent_decode(text: &str) -> Cow<'_, str> {
+    percent_encoding::percent_decode_str(text).decode_utf8_lossy()
 }
 
 /// Validates an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
@@ -1028,20 +1079,23 @@ fn strip_secret_and_env_refs(value: &str) -> String {
     out
 }
 
+/// Key prefixes that do not occur in ordinary text.
+const DISTINCT_KEY_PREFIXES: &[&str] = &[
+    "sk_live_",
+    "sk_test_",
+    "ghp_",
+    "github_pat_",
+    "AIza",
+    "AKIA",
+    "xoxb-",
+    "xoxp-",
+];
+
+/// Key prefixes that also occur in ordinary paths, such as `task-runs` or `opus-mt-sk-en`.
+const AMBIGUOUS_KEY_PREFIXES: &[&str] = &["sk-", "r8_"];
+
 fn looks_like_raw_credential_value(text: &str) -> bool {
-    const RAW_PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "sk_test_",
-        "r8_",
-        "ghp_",
-        "github_pat_",
-        "AIza",
-        "AKIA",
-        "xoxb-",
-        "xoxp-",
-    ];
-    for prefix in RAW_PREFIXES {
+    for prefix in DISTINCT_KEY_PREFIXES.iter().chain(AMBIGUOUS_KEY_PREFIXES) {
         if text.contains(prefix) {
             return true;
         }
@@ -1060,6 +1114,117 @@ fn looks_like_raw_credential_value(text: &str) -> bool {
         }
     }
     false
+}
+
+/// Matches known credential formats in decoded URL text.
+fn contains_credential_token(text: &str) -> bool {
+    DISTINCT_KEY_PREFIXES
+        .iter()
+        .any(|prefix| text.contains(prefix))
+        || text.to_ascii_lowercase().contains("bearer ")
+        || AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
+            text.match_indices(prefix).any(|(start, _)| {
+                let before = text.get(..start).unwrap_or("");
+                let after = text.get(start + prefix.len()..).unwrap_or("");
+                let is_ordinary_word = *prefix == "sk-" && ends_word_in_sk(before);
+                is_key_after_prefix(after, is_ordinary_word)
+            })
+        })
+}
+
+/// Treats what follows an ambiguous prefix as a key unless all of it reads as words, as in
+/// `sk-SK-LukasNeural`. After an ordinary word such as `task-`, ids are expected, so only a vendor
+/// key format such as `sk-live-<key>` counts.
+fn is_key_after_prefix(after: &str, is_ordinary_word: bool) -> bool {
+    const VENDOR_KEY_KINDS: &[&str] = &["live", "test", "proj", "svcacct", "admin", "ant"];
+
+    let token = after
+        .split(['/', '?', '#', '&', ';', ',', '='])
+        .next()
+        .unwrap_or("");
+    let mut pieces = token
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|piece| !piece.is_empty())
+        .peekable();
+    let reads_as_words = pieces.clone().all(is_word_shaped);
+    let has_vendor_kind = pieces
+        .next()
+        .is_some_and(|kind| VENDOR_KEY_KINDS.contains(&kind))
+        && pieces.peek().is_some();
+
+    if is_ordinary_word {
+        has_vendor_kind && !reads_as_words
+    } else {
+        has_vendor_kind || !reads_as_words
+    }
+}
+
+/// Returns `true` when `before` followed by `sk` ends in an ordinary word: `task`, or the last part
+/// of `videoTask`. A longer word that merely ends the same way, such as `datask`, does not count.
+fn ends_word_in_sk(before: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "ask",
+        "task",
+        "subtask",
+        "multitask",
+        "mask",
+        "bitmask",
+        "disk",
+        "desk",
+        "helpdesk",
+        "risk",
+        "flask",
+        "kiosk",
+    ];
+    let lowercase_tail = before
+        .rsplit(|c: char| !c.is_ascii_lowercase())
+        .next()
+        .unwrap_or("");
+    let capital = before
+        .strip_suffix(lowercase_tail)
+        .and_then(|rest| rest.chars().next_back())
+        .filter(char::is_ascii_uppercase);
+    let word: String = capital
+        .iter()
+        .map(char::to_ascii_lowercase)
+        .chain(lowercase_tail.chars())
+        .chain("sk".chars())
+        .collect();
+    WORDS.contains(&word.as_str())
+}
+
+/// Matches one piece of a readable name: a word or camel-case name with a short number (`female001`,
+/// `LukasNeural`), a version (`v2`), an abbreviation (`HD`), or a number up to a date (`20200616`).
+fn is_word_shaped(piece: &str) -> bool {
+    let letters = piece.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digit_count = piece.len() - letters.len();
+    if letters.is_empty() {
+        return digit_count <= 8;
+    }
+    if letters.bytes().all(|b| b.is_ascii_uppercase()) {
+        return letters.len() <= 3 && digit_count == 0;
+    }
+    if !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // A number much longer than its word is an id: `abc123`.
+    let is_short_number =
+        digit_count <= 3 && (letters.len() >= 2 * digit_count || (letters == "v" && digit_count <= 2));
+    is_short_number && is_name_cased(letters)
+}
+
+/// Matches `word`, `Word`, and camel case such as `LukasNeural`: at most three capitals, each
+/// followed by three or more small letters. Random letters switch case far more often.
+fn is_name_cased(letters: &str) -> bool {
+    let inner = letters.get(1..).unwrap_or("");
+    let capitalized = letters.starts_with(|c: char| c.is_ascii_uppercase());
+    let capitals = letters.bytes().filter(u8::is_ascii_uppercase).count();
+    inner.bytes().all(|b| b.is_ascii_lowercase())
+        || (capitals <= 3
+            && letters
+                .split(|c: char| c.is_ascii_uppercase())
+                .skip(usize::from(capitalized))
+                .all(|word| word.len() >= 3))
 }
 
 /// Returns `true` when `name` resembles a credential-bearing header, env var, or parameter key.
@@ -1424,6 +1589,58 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn endpoint_url_credential_check_covers_every_url_part() {
+        for bad_url in [
+            "https://api.example.com/v1/token=abc123/gen",
+            "https://api.example.com/v1/gen;api%5Fkey=abc123",
+            "https://api.example.com/v1%2Fsk-raw1234567890/gen",
+            "https://api.example.com/v1/my-sk-raw1234567890/gen",
+            "https://api.example.com/v1/botsk-live-raw1234567890abcd/gen",
+            "https://api.example.com/v1/sk-SK-raw1234567890abcd/gen",
+            "https://api.example.com/v1/sk-SKraw1234567890/gen",
+            "https://api.example.com/v1/botAIzaRaw1234567890/gen",
+            "https://api.example.com/v1/Bearer%20abc123/gen",
+            "https://api.example.com/v1/gen?api%5Fkey=abc123",
+            "https://api.example.com/v1/gen?format=png;api_key=abc123",
+            "https://api.example.com/v1/gen?sk-raw1234567890",
+            "https://api.example.com/v1/gen?ghp_raw1234567890=1",
+            "https://api.example.com/v1/gen#sk-raw1234567890",
+            "https://api.example.com/v1/gen#access_token=abc123",
+        ] {
+            assert!(
+                validate_http_endpoint_url(bad_url, HttpEndpointPolicy::strict()).is_err(),
+                "credential URL must be rejected: {bad_url}"
+            );
+        }
+        let glued_to_placeholder = sample_http_cfg(
+            "https://api.example.com/v1/submit",
+            "https://api.example.com/v1/jobs/{job_id}sk-live-raw1234567890abcd",
+        );
+        assert!(
+            glued_to_placeholder
+                .validate(HttpEndpointPolicy::strict())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn endpoint_urls_accept_ordinary_words_locales_and_malformed_escapes() {
+        for good_url in [
+            "https://api.example.com/sk-SK/v1/speech",
+            "https://api.example.com/sk-sk/v1/speech",
+            "https://api.example.com/v1/text-to-speech/sk-SK-LukasNeural",
+            "https://api.example.com/v1/task-3f2b8c1e-5d47-4a90-9c11-0a1b2c3d4e5f/gen",
+            "https://api.example.com/v1/gen?style=basic%20sketch",
+            "https://api.example.com/v1/modelver8_final/gen",
+            "https://api.example.com/v1/100%/gen%2",
+            "https://api.example.com/v1/%FF%FE/gen",
+        ] {
+            validate_http_endpoint_url(good_url, HttpEndpointPolicy::strict())
+                .unwrap_or_else(|err| panic!("`{good_url}` must validate: {err}"));
+        }
     }
 
     #[test]
