@@ -5,14 +5,15 @@ use std::path::Path;
 use serde_json::Value;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::validate_label;
-use zonda_engine::EngineError;
+use zonda_engine::{EngineError, ProjectEngine};
 
 use crate::error::DaemonError;
 use crate::protocol::{SnapshotCreateResponse, SnapshotListResponse};
 use crate::server::AppState;
 use crate::time::now_rfc3339;
 use crate::tx_commit::{
-    capture_pre_turn_snapshot, record_turn_mutation_and_broadcast, tx_response_value,
+    capture_pre_turn_snapshot, pre_turn_snapshot_label, record_turn_mutation_and_broadcast,
+    step_through_history, tx_response_value,
 };
 
 fn resolve_snapshot_label(label: Option<&str>, revision: u64) -> Result<String, DaemonError> {
@@ -35,17 +36,17 @@ pub(crate) async fn undo_tool(
         .get_or_open_session(&canonical_dir.to_string_lossy())
         .await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let pre_label = pre_turn_snapshot_label(state, &canonical_dir, turn_context).await;
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
 
     // Validate preconditions before capturing any automatic pre-turn snapshot.
     if !session.engine.can_undo() {
         return Err(DaemonError::Engine(EngineError::NothingToUndo));
     }
 
-    let pre_snapshot_id =
-        capture_pre_turn_snapshot(state, &canonical_dir, &mut session, turn_context).await?;
-    let diff = session.engine.undo()?;
-    let _ = session.refresh_hashes();
+    let pre_snapshot_id = capture_pre_turn_snapshot(&mut session, pre_label.as_deref())?;
+    let diff = step_through_history(state, &canonical_dir, &mut session, ProjectEngine::undo)?;
+    drop(lock);
     record_turn_mutation_and_broadcast(state, &canonical_dir, &diff, pre_snapshot_id, turn_context)
         .await;
     drop(session);
@@ -63,17 +64,17 @@ pub(crate) async fn redo_tool(
         .get_or_open_session(&canonical_dir.to_string_lossy())
         .await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let pre_label = pre_turn_snapshot_label(state, &canonical_dir, turn_context).await;
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
 
     // Validate preconditions before capturing any automatic pre-turn snapshot.
     if !session.engine.can_redo() {
         return Err(DaemonError::Engine(EngineError::NothingToRedo));
     }
 
-    let pre_snapshot_id =
-        capture_pre_turn_snapshot(state, &canonical_dir, &mut session, turn_context).await?;
-    let diff = session.engine.redo()?;
-    let _ = session.refresh_hashes();
+    let pre_snapshot_id = capture_pre_turn_snapshot(&mut session, pre_label.as_deref())?;
+    let diff = step_through_history(state, &canonical_dir, &mut session, ProjectEngine::redo)?;
+    drop(lock);
     record_turn_mutation_and_broadcast(state, &canonical_dir, &diff, pre_snapshot_id, turn_context)
         .await;
     drop(session);
@@ -137,14 +138,15 @@ pub(crate) async fn restore_snapshot_tool(
         .get_or_open_session(&canonical_dir.to_string_lossy())
         .await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
+    let pre_label = pre_turn_snapshot_label(state, &canonical_dir, turn_context).await;
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
 
     // Validate the target snapshot exists before capturing any automatic pre-turn snapshot.
     session.engine.get_snapshot(snapshot_id)?;
 
-    let pre_snapshot_id =
-        capture_pre_turn_snapshot(state, &canonical_dir, &mut session, turn_context).await?;
+    let pre_snapshot_id = capture_pre_turn_snapshot(&mut session, pre_label.as_deref())?;
     let diff = session.engine.restore_snapshot(snapshot_id)?;
+    drop(lock);
     let _ = session.refresh_hashes();
     record_turn_mutation_and_broadcast(state, &canonical_dir, &diff, pre_snapshot_id, turn_context)
         .await;

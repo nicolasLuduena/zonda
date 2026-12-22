@@ -32,6 +32,17 @@ fn write_doc(name: &str) -> Transaction {
     .expect("tx")
 }
 
+/// Tries again for as long as a slow computer needs: how long an engine waits for a lock is not what
+/// these tests are about.
+fn patiently<T>(mut attempt: impl FnMut() -> Result<T, EngineError>) -> T {
+    loop {
+        match attempt() {
+            Err(EngineError::ProjectBusy) => {}
+            other => return other.expect("only waiting can fail"),
+        }
+    }
+}
+
 fn files(dir: &Path) -> [Option<Vec<u8>>; 2] {
     [
         dir.join(PROJECT_FILE_NAME),
@@ -111,10 +122,8 @@ fn a_lock_covers_several_edits_and_makes_others_wait() {
     let other = {
         let dir = dir.clone();
         thread::spawn(move || {
-            let mut engine = ProjectEngine::open(&dir).expect("open");
-            engine
-                .commit(write_doc("three"), TIMESTAMP)
-                .expect("commit");
+            let mut engine = patiently(|| ProjectEngine::open(&dir));
+            patiently(|| engine.commit(write_doc("three"), TIMESTAMP));
             engine.revision()
         })
     };
@@ -142,8 +151,8 @@ fn edits_from_many_threads_all_land() {
         .map(|index| {
             let dir = dir.clone();
             thread::spawn(move || {
-                let mut engine = ProjectEngine::open(&dir).expect("open");
-                let _lock = engine.lock_for_edit().expect("lock");
+                let mut engine = patiently(|| ProjectEngine::open(&dir));
+                let _lock = patiently(|| engine.lock_for_edit());
                 engine
                     .commit(write_doc(&format!("doc-{index}")), TIMESTAMP)
                     .expect("commit");
@@ -181,6 +190,28 @@ fn opening_a_project_writes_nothing_and_takes_a_fresh_clone() {
         "{err:?}"
     );
     assert_eq!(fs::read_dir(&empty).expect("read dir").count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lock_file_that_is_not_writable_still_locks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, dir) = new_project();
+    let lock_file = dir.join(INTERNALS_DIR_NAME).join(PROJECT_LOCK_FILE_NAME);
+    fs::write(&lock_file, b"").expect("lock file");
+    fs::set_permissions(&lock_file, fs::Permissions::from_mode(0o444)).expect("chmod");
+
+    let mut engine = ProjectEngine::open(&dir).expect("open");
+    let lock = engine.lock_for_edit().expect("lock");
+    engine.commit(write_doc("one"), TIMESTAMP).expect("commit");
+    let other = fs::File::open(&lock_file).expect("open the lock file");
+    assert!(
+        matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+        "locked by the engine"
+    );
+    drop(lock);
+    other.try_lock().expect("free again");
 }
 
 #[cfg(unix)]

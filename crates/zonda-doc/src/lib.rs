@@ -11,6 +11,7 @@
 #[cfg(verus_only)]
 mod verus_specs;
 
+mod assets;
 mod audio;
 mod bounds;
 mod caption;
@@ -28,6 +29,10 @@ mod source_bounds;
 mod transcript;
 mod variables;
 
+pub use assets::{
+    ImportedFile, checked_import, copy_into_assets, ensure_assets_dir, import_image_copy,
+    import_image_file, place_in_assets, requested_asset_name,
+};
 pub use audio::{
     AudioClip, AudioTrack, MAX_AUDIO_CLIPS_PER_TRACK, MAX_AUDIO_GAIN, MAX_AUDIO_TRACKS,
 };
@@ -74,10 +79,10 @@ pub use font::{
 };
 pub use media::{
     ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, MissingMedia, MissingMediaReason,
-    ensure_project_export_parent_dirs, format_export_page_rel_path, import_image_copy,
-    inspect_missing_media, open_regular_file, probe_image_file, resolve_export_path_in_dir,
-    resolve_project_asset_path, resolve_project_export_path, resolve_smart_media_path,
-    sha256_bytes, sha256_file, validate_asset_file_name, validate_path_reference,
+    ensure_project_export_parent_dirs, format_export_page_rel_path, inspect_missing_media,
+    open_regular_file, probe_image_file, resolve_export_path_in_dir, resolve_project_asset_path,
+    resolve_project_export_path, resolve_smart_media_path, sha256_bytes, sha256_file,
+    validate_asset_file_name, validate_path_reference,
 };
 pub use paths::{validate_no_traversal, validate_project_name, verify_existing_child_within_root};
 pub use project::{

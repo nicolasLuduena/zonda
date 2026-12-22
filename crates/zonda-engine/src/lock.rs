@@ -36,9 +36,17 @@ pub struct ProjectLock {
 impl ProjectLock {
     /// Waits until no other process reads or writes the Project.
     pub(crate) fn exclusive(canonical_dir: &Path) -> Result<Self, EngineError> {
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        let file = open_lock_file(canonical_dir, &options)?;
+        // For writing where possible, because NFS needs that for an exclusive lock.
+        let mut writable = OpenOptions::new();
+        writable.create(true).truncate(false).read(true).write(true);
+        let file = match open_lock_file(canonical_dir, &writable) {
+            Err(EngineError::Doc(DocError::Io { source, .. }))
+                if source.kind() == ErrorKind::PermissionDenied =>
+            {
+                open_lock_file(canonical_dir, OpenOptions::new().read(true))?
+            }
+            other => other?,
+        };
         wait_for(MAX_WAIT, || file.try_lock())?;
         Ok(Self { _file: file })
     }

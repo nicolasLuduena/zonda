@@ -1018,8 +1018,8 @@ impl DiffOp {
                 previous_copy_docs,
                 next_copy_docs,
             } => {
-                previous.validate()?;
-                next.validate()?;
+                validate_document_version(previous)?;
+                validate_document_version(next)?;
                 validate_document_replaced_copy_docs(
                     previous,
                     next,
@@ -1921,5 +1921,14 @@ impl DocumentDiff {
     /// Parses and validates a [`DocumentDiff`] from an untrusted UTF-8 JSON string.
     pub fn from_json_str(input: &str) -> Result<Self, ProtoError> {
         Self::from_json_bytes(input.as_bytes())
+    }
+}
+
+/// The undo history can hold a version from before clips had to end inside their source, and must
+/// still load. Undo and Redo check the whole Project before they make such a version current.
+fn validate_document_version(project: &Project) -> Result<(), DocError> {
+    match project.validate() {
+        Err(DocError::ClipPastSourceEnd { .. }) => Ok(()),
+        other => other,
     }
 }

@@ -1,21 +1,18 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::io::Read;
+use std::path::Path;
 
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, SmartMedia,
-    is_font_candidate, open_regular_file, probe_font_file, probe_image_file, sha256_file,
-    validate_asset_file_name, validate_identifier, validate_no_traversal,
-    verify_existing_child_within_root,
+    ASSETS_DIR_NAME, DocError, ImportedFile, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage,
+    SmartMedia, checked_import, copy_into_assets, ensure_assets_dir, import_image_file,
+    is_font_candidate, open_regular_file, place_in_assets, probe_font_file, requested_asset_name,
+    sha256_file, validate_identifier, validate_no_traversal,
 };
 use zonda_time::Ticks;
 
 use crate::audio::{AudioProbe, probe_audio};
 use crate::decode::probe_video;
 use crate::error::MediaError;
-
-static IMPORT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Options controlling Smart Media Import ingestion behavior.
 #[derive(Debug, Clone, Default)]
@@ -24,15 +21,6 @@ pub struct ImportOptions {
     pub asset_file_name: Option<String>,
     /// Marks AI-generated outputs, which are always copied into `<project>/assets/` regardless of size.
     pub is_ai_generated: bool,
-}
-
-/// Smart Media whose file is in place, but which no Project lists yet.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ImportedFile {
-    pub media: SmartMedia,
-    /// Whether the import added the file to `<project>/assets/`. False when the same file was
-    /// already there, and for a [`MediaStorage::PathReference`].
-    pub created_asset: bool,
 }
 
 /// Non-destructive Smart Media Import implementing Zonda's ingestion rules (GLOSSARY.md):
@@ -109,27 +97,12 @@ pub fn import_media_file(
                 max: MAX_COPY_IMPORT_BYTES,
             }));
         }
-        let requested_name = requested_asset_name(source_path, options.asset_file_name.as_deref())?;
-        let (width, height, size_bytes, sha256) = probe_image_file(source_path)?;
-        let (asset_path, created_asset) = copy_into_assets(
+        return Ok(import_image_file(
             &canonical_project,
             source_path,
-            &requested_name,
-            options.asset_file_name.is_some(),
-            &sha256,
-        )?;
-        let media = SmartMedia {
-            id: media_id.to_string(),
-            kind: MediaKind::Image,
-            storage: MediaStorage::CopiedAsset,
-            asset_path,
-            sha256,
-            size_bytes,
-            width,
-            height,
-            duration: None,
-        };
-        return checked_import(&canonical_project, media, created_asset);
+            media_id,
+            options.asset_file_name.as_deref(),
+        )?);
     }
 
     // Validate destination filename before probing/copying.
@@ -166,7 +139,7 @@ pub fn import_media_file(
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated;
 
     let (storage, asset_path, created_asset) = if should_copy {
-        let (asset_path, created) = copy_into_assets(
+        let (asset_path, created) = copy_into_project(
             &canonical_project,
             source_path,
             &requested_name,
@@ -182,7 +155,7 @@ pub fn import_media_file(
                 source,
             })?;
         if is_same_filesystem(&canonical_source, &canonical_project) {
-            let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
+            let canonical_assets = ensure_assets_dir(&canonical_project)?;
             match try_reflink_into_assets(
                 &canonical_assets,
                 &canonical_source,
@@ -221,24 +194,7 @@ pub fn import_media_file(
         height,
         duration,
     };
-    checked_import(&canonical_project, media, created_asset)
-}
-
-fn checked_import(
-    canonical_project: &Path,
-    media: SmartMedia,
-    created_asset: bool,
-) -> Result<ImportedFile, MediaError> {
-    if let Err(err) = media.validate() {
-        if created_asset {
-            let _ = fs::remove_file(canonical_project.join(&media.asset_path));
-        }
-        return Err(MediaError::Doc(err));
-    }
-    Ok(ImportedFile {
-        media,
-        created_asset,
-    })
+    Ok(checked_import(&canonical_project, media, created_asset)?)
 }
 
 /// Probes the audio of a file that has no video, for import and relink.
@@ -266,20 +222,6 @@ pub(crate) fn open_media_file(path: &Path) -> Result<(File, fs::Metadata), Media
     }
 }
 
-pub(crate) fn requested_asset_name(source_path: &Path, explicit: Option<&str>) -> Result<String, MediaError> {
-    let name = match explicit {
-        Some(explicit) => explicit,
-        None => source_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or(DocError::InvalidField {
-                field: "asset_file_name",
-                reason: "source path must end with a valid UTF-8 file name",
-            })?,
-    };
-    Ok(validate_asset_file_name(name)?)
-}
-
 fn import_font_copy(
     canonical_project: &Path,
     source_path: &Path,
@@ -289,7 +231,7 @@ fn import_font_copy(
     let explicit_name = options.asset_file_name.as_deref();
     let requested_name = requested_asset_name(source_path, explicit_name)?;
     let probe = probe_font_file(source_path)?;
-    let (asset_path, created_asset) = copy_into_assets(
+    let (asset_path, created_asset) = copy_into_project(
         canonical_project,
         source_path,
         &requested_name,
@@ -307,21 +249,20 @@ fn import_font_copy(
         height: 0,
         duration: None,
     };
-    checked_import(canonical_project, media, created_asset)
+    Ok(checked_import(canonical_project, media, created_asset)?)
 }
 
 /// Copies a file into `<project>/assets/`. Returns its project-relative path, and whether the file
 /// is new.
-pub(crate) fn copy_into_assets(
+pub(crate) fn copy_into_project(
     canonical_project: &Path,
     source_path: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
 ) -> Result<(String, bool), MediaError> {
-    let canonical_assets = ensure_canonical_assets_dir(canonical_project)?;
-    let (final_name, created) = stream_copy_into_assets(
-        &canonical_assets,
+    let (final_name, created) = copy_into_assets(
+        &ensure_assets_dir(canonical_project)?,
         source_path,
         requested_name,
         explicit_name,
@@ -330,91 +271,7 @@ pub(crate) fn copy_into_assets(
     Ok((format!("{ASSETS_DIR_NAME}/{final_name}"), created))
 }
 
-pub(crate) fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {
-    let assets_candidate = canonical_project.join(ASSETS_DIR_NAME);
-    if let Ok(lstat) = fs::symlink_metadata(&assets_candidate)
-        && lstat.file_type().is_symlink()
-    {
-        return Err(MediaError::Doc(DocError::PathTraversal {
-            path: assets_candidate,
-        }));
-    }
-    match fs::create_dir(&assets_candidate) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(source) => {
-            return Err(MediaError::Io {
-                path: assets_candidate,
-                source,
-            });
-        }
-    }
-    match verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)? {
-        Some(existing) if existing.is_dir() => Ok(existing),
-        _ => Err(MediaError::Doc(DocError::NotADirectory {
-            path: assets_candidate,
-        })),
-    }
-}
-
-pub(crate) fn stream_copy_into_assets(
-    canonical_assets: &Path,
-    source_path: &Path,
-    requested_name: &str,
-    explicit_name: bool,
-    sha256: &str,
-) -> Result<(String, bool), MediaError> {
-    let target_name =
-        resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
-    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)? {
-        reject_symlink_child(canonical_assets, &target_name)?;
-        if existing.is_file() && sha256_file(&existing)? == sha256 {
-            return Ok((target_name, false));
-        }
-    }
-
-    let tmp_name = unique_temp_name(&target_name);
-    let tmp_path = canonical_assets.join(&tmp_name);
-
-    let copy_res = (|| -> Result<(), std::io::Error> {
-        let mut src = File::open(source_path)?;
-        let mut dst = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        let mut buf = [0u8; 64 * 1024];
-        loop {
-            let n = src.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if let Some(chunk) = buf.get(..n) {
-                dst.write_all(chunk)?;
-            }
-        }
-        dst.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(source) = copy_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(MediaError::Io {
-            path: tmp_path,
-            source,
-        });
-    }
-
-    verify_staged_digest(&tmp_path, requested_name, sha256)?;
-    publish_staged_file_no_replace(
-        canonical_assets,
-        &tmp_path,
-        requested_name,
-        &target_name,
-        explicit_name,
-        sha256,
-    )
-}
-
+/// Like [`copy_into_assets`], but as a copy-on-write clone. `None` where the drive has none.
 pub(crate) fn try_reflink_into_assets(
     canonical_assets: &Path,
     canonical_source: &Path,
@@ -422,249 +279,34 @@ pub(crate) fn try_reflink_into_assets(
     explicit_name: bool,
     sha256: &str,
 ) -> Result<Option<(String, bool)>, MediaError> {
-    let target_name =
-        resolve_destination_asset_name(canonical_assets, requested_name, explicit_name, sha256)?;
-    if let Some(existing) = verify_existing_child_within_root(canonical_assets, &target_name)? {
-        reject_symlink_child(canonical_assets, &target_name)?;
-        if existing.is_file() && sha256_file(&existing)? == sha256 {
-            return Ok(Some((target_name, false)));
+    enum Failure {
+        Unsupported,
+        Error(MediaError),
+    }
+    impl From<DocError> for Failure {
+        fn from(err: DocError) -> Self {
+            Self::Error(err.into())
         }
     }
-
-    let tmp_name = unique_temp_name(&target_name);
-    let tmp_path = canonical_assets.join(&tmp_name);
-
-    match os_reflink_file(canonical_source, &tmp_path) {
-        ReflinkResult::Success => {
-            verify_staged_digest(&tmp_path, requested_name, sha256)?;
-            let published = publish_staged_file_no_replace(
-                canonical_assets,
-                &tmp_path,
-                requested_name,
-                &target_name,
-                explicit_name,
-                sha256,
-            )?;
-            Ok(Some(published))
-        }
-        ReflinkResult::Unsupported => {
-            let _ = fs::remove_file(&tmp_path);
-            Ok(None)
-        }
-        ReflinkResult::Error(source) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(MediaError::Io {
-                path: tmp_path,
+    let placed = place_in_assets(
+        canonical_assets,
+        requested_name,
+        explicit_name,
+        sha256,
+        |staged| match os_reflink_file(canonical_source, staged) {
+            ReflinkResult::Success => Ok(()),
+            ReflinkResult::Unsupported => Err(Failure::Unsupported),
+            ReflinkResult::Error(source) => Err(Failure::Error(MediaError::Io {
+                path: staged.to_path_buf(),
                 source,
-            })
-        }
+            })),
+        },
+    );
+    match placed {
+        Ok(placed) => Ok(Some(placed)),
+        Err(Failure::Unsupported) => Ok(None),
+        Err(Failure::Error(err)) => Err(err),
     }
-}
-
-fn verify_staged_digest(
-    tmp_path: &Path,
-    requested_name: &str,
-    expected_sha256: &str,
-) -> Result<(), MediaError> {
-    let actual_sha = match sha256_file(tmp_path) {
-        Ok(hash) => hash,
-        Err(err) => {
-            let _ = fs::remove_file(tmp_path);
-            return Err(MediaError::Doc(err));
-        }
-    };
-    if actual_sha != expected_sha256 {
-        let _ = fs::remove_file(tmp_path);
-        return Err(MediaError::ChecksumMismatch {
-            media_id: requested_name.to_string(),
-            expected: expected_sha256.to_string(),
-            actual: actual_sha,
-        });
-    }
-    Ok(())
-}
-
-/// Publishes a newly staged temp file strictly inside `canonical_assets` without replacing any
-/// concurrently created destination file (`link` + unlink temp file, falling back to disambiguation
-/// or deduplication on `AlreadyExists`). Never links to external source files.
-fn publish_staged_file_no_replace(
-    canonical_assets: &Path,
-    tmp_path: &Path,
-    requested_name: &str,
-    initial_target: &str,
-    explicit_name: bool,
-    expected_sha256: &str,
-) -> Result<(String, bool), MediaError> {
-    let mut candidates = Vec::with_capacity(6);
-    candidates.push(initial_target.to_string());
-    if !explicit_name {
-        let disambiguated = disambiguate_file_name(requested_name, expected_sha256);
-        if disambiguated != initial_target {
-            candidates.push(disambiguated);
-        }
-        for suffix in 2u32..=5u32 {
-            let numbered = disambiguate_file_name(
-                requested_name,
-                &format!("{}-{suffix}", expected_sha256.get(..8).unwrap_or("copy")),
-            );
-            candidates.push(numbered);
-        }
-    }
-
-    for candidate in candidates {
-        reject_symlink_child(canonical_assets, &candidate).inspect_err(|_| {
-            let _ = fs::remove_file(tmp_path);
-        })?;
-        let dst_path = canonical_assets.join(&candidate);
-        match fs::hard_link(tmp_path, &dst_path) {
-            Ok(()) => {
-                let _ = fs::remove_file(tmp_path);
-                return Ok((candidate, true));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                reject_symlink_child(canonical_assets, &candidate).inspect_err(|_| {
-                    let _ = fs::remove_file(tmp_path);
-                })?;
-                if let Some(existing) =
-                    verify_existing_child_within_root(canonical_assets, &candidate).inspect_err(
-                        |_| {
-                            let _ = fs::remove_file(tmp_path);
-                        },
-                    )?
-                    && existing.is_file()
-                    && sha256_file(&existing).inspect_err(|_| {
-                        let _ = fs::remove_file(tmp_path);
-                    })? == expected_sha256
-                {
-                    let _ = fs::remove_file(tmp_path);
-                    return Ok((candidate, false));
-                }
-                if explicit_name {
-                    let _ = fs::remove_file(tmp_path);
-                    return Err(MediaError::Doc(DocError::InvalidField {
-                        field: "asset_file_name",
-                        reason: "asset name already in use with different content",
-                    }));
-                }
-            }
-            // Drives without hard links, such as exFAT ones, answer with either.
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                match rename_no_replace(tmp_path, &dst_path) {
-                    Ok(()) => return Ok((candidate, true)),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                        if explicit_name {
-                            let _ = fs::remove_file(tmp_path);
-                            return Err(MediaError::Doc(DocError::InvalidField {
-                                field: "asset_file_name",
-                                reason: "asset name already in use with different content",
-                            }));
-                        }
-                    }
-                    Err(source) => {
-                        let _ = fs::remove_file(tmp_path);
-                        return Err(MediaError::Io {
-                            path: dst_path,
-                            source,
-                        });
-                    }
-                }
-            }
-            Err(source) => {
-                let _ = fs::remove_file(tmp_path);
-                return Err(MediaError::Io {
-                    path: dst_path,
-                    source,
-                });
-            }
-        }
-    }
-
-    let _ = fs::remove_file(tmp_path);
-    Err(MediaError::Doc(DocError::InvalidField {
-        field: "asset_file_name",
-        reason: "disambiguated asset name already in use with different content",
-    }))
-}
-
-/// Moves a file to a name that nobody uses, on a drive without hard links. An empty file holds the
-/// name until the move, so that two imports at once cannot both get it.
-fn rename_no_replace(from: &Path, to: &Path) -> Result<(), std::io::Error> {
-    OpenOptions::new().write(true).create_new(true).open(to)?;
-    fs::rename(from, to).inspect_err(|_| {
-        let _ = fs::remove_file(to);
-    })
-}
-
-fn reject_symlink_child(canonical_assets: &Path, child_name: &str) -> Result<(), MediaError> {
-    let candidate = canonical_assets.join(child_name);
-    if let Ok(lstat) = fs::symlink_metadata(&candidate)
-        && lstat.file_type().is_symlink()
-    {
-        return Err(MediaError::Doc(DocError::PathTraversal { path: candidate }));
-    }
-    Ok(())
-}
-
-fn resolve_destination_asset_name(
-    canonical_assets: &Path,
-    requested_name: &str,
-    explicit_name: bool,
-    sha256: &str,
-) -> Result<String, MediaError> {
-    reject_symlink_child(canonical_assets, requested_name)?;
-    match verify_existing_child_within_root(canonical_assets, requested_name)? {
-        Some(existing_path) => {
-            if !existing_path.is_file() {
-                return Err(MediaError::Doc(DocError::InvalidField {
-                    field: "asset_file_name",
-                    reason: "existing asset path is not a regular file",
-                }));
-            }
-            if sha256_file(&existing_path)? == sha256 {
-                Ok(requested_name.to_string())
-            } else if explicit_name {
-                Err(MediaError::Doc(DocError::InvalidField {
-                    field: "asset_file_name",
-                    reason: "asset name already in use with different content",
-                }))
-            } else {
-                let disambiguated = disambiguate_file_name(requested_name, sha256);
-                reject_symlink_child(canonical_assets, &disambiguated)?;
-                if let Some(existing_disambig) =
-                    verify_existing_child_within_root(canonical_assets, &disambiguated)?
-                    && (!existing_disambig.is_file() || sha256_file(&existing_disambig)? != sha256)
-                {
-                    return Err(MediaError::Doc(DocError::InvalidField {
-                        field: "asset_file_name",
-                        reason: "disambiguated asset name already in use with different content",
-                    }));
-                }
-                Ok(disambiguated)
-            }
-        }
-        None => Ok(requested_name.to_string()),
-    }
-}
-
-fn disambiguate_file_name(file_name: &str, sha256: &str) -> String {
-    let prefix = sha256.get(..8).unwrap_or("copy");
-    match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
-            format!("{stem}-{prefix}.{ext}")
-        }
-        _ => format!("{file_name}-{prefix}"),
-    }
-}
-
-fn unique_temp_name(target_name: &str) -> String {
-    let pid = std::process::id();
-    let seq = IMPORT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!(".{target_name}.tmp.{pid}.{seq}")
 }
 
 pub(crate) fn path_to_utf8_string(path: &Path) -> Result<String, MediaError> {
@@ -788,27 +430,4 @@ fn os_reflink_file(src: &Path, dst: &Path) -> ReflinkResult {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn os_reflink_file(_src: &Path, _dst: &Path) -> ReflinkResult {
     ReflinkResult::Unsupported
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn moving_without_hard_links_never_replaces_a_file() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
-        fs::write(&from, b"new").expect("write");
-        fs::write(&to, b"old").expect("write");
-        let err = rename_no_replace(&from, &to).expect_err("the name is taken");
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&to).expect("read"), b"old");
-
-        fs::remove_file(&to).expect("remove");
-        rename_no_replace(&from, &to).expect("move");
-        assert_eq!(fs::read(&to).expect("read"), b"new");
-
-        assert!(rename_no_replace(&from, &tmp.path().join("other")).is_err());
-        assert!(!tmp.path().join("other").exists(), "the name is free again");
-    }
 }

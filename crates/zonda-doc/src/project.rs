@@ -698,7 +698,7 @@ impl Drop for CreatedOnDisk {
                 path.parent(),
                 path.file_name().and_then(|n| n.to_str()),
             ) {
-                (Some(bytes), Some(dir), Some(name)) => write_atomic(dir, name, &bytes).map(drop),
+                (Some(bytes), Some(dir), Some(name)) => replace_atomic(dir, name, &bytes).map(drop),
                 _ => fs::remove_file(&path).map_err(|source| DocError::Io { path, source }),
             };
         }
@@ -859,7 +859,14 @@ pub fn load_project_dir_with_limits(
     }
 
     let bytes = read_bounded_file(&json_path, limits)?;
-    let project = Project::from_json_bytes_with_limits(&bytes, limits)?;
+    let project =
+        Project::from_json_bytes_with_limits(&bytes, limits).map_err(|err| match err {
+            DocError::ClipPastSourceEnd { .. } => DocError::UnusableProjectFile {
+                path: json_path,
+                source: Box::new(err),
+            },
+            other => other,
+        })?;
     ensure_internals_dir(&canonical_dir)?;
 
     Ok((canonical_dir, project))
@@ -941,9 +948,26 @@ fn ensure_gitignore_excludes_internals(
         None => (None, format!("{GITIGNORE_INTERNALS_ENTRY}\n")),
     };
 
-    let written = write_atomic(dir, file_name, updated_content.as_bytes())?;
+    let written = if before.is_some() {
+        replace_atomic(dir, file_name, updated_content.as_bytes())?
+    } else {
+        write_atomic(dir, file_name, updated_content.as_bytes())?
+    };
     created.files.push((written, before));
     Ok(())
+}
+
+/// Like [`write_atomic`], for a file that exists and keeps its permissions.
+fn replace_atomic(dir: &Path, file_name: &str, bytes: &[u8]) -> Result<PathBuf, DocError> {
+    let path = dir.join(file_name);
+    let at_path = |source| DocError::Io {
+        path: path.clone(),
+        source,
+    };
+    let permissions = fs::metadata(&path).map_err(at_path)?.permissions();
+    let written = write_atomic(dir, file_name, bytes)?;
+    fs::set_permissions(&written, permissions).map_err(at_path)?;
+    Ok(written)
 }
 
 /// Atomically writes `bytes` to `dir/<file_name>` using a unique temporary file and rename.

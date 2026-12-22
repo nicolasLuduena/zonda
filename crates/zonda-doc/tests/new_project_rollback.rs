@@ -76,3 +76,21 @@ fn a_linked_gitignore_stays_a_link() {
     assert_eq!(fs::read(&target).expect("read"), b"target/\n.zonda/\n");
     assert!(link.is_symlink());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_gitignore_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let gitignore = tmp.path().join(".gitignore");
+    fs::write(&gitignore, b"target/\n").expect("write");
+    fs::set_permissions(&gitignore, fs::Permissions::from_mode(0o600)).expect("chmod");
+    let mode = || fs::metadata(&gitignore).expect("stat").permissions().mode() & 0o777;
+
+    let new = create_project_in_dir(tmp.path(), "Private", TIMESTAMP).expect("create");
+    assert_eq!(mode(), 0o600, "while the Project exists");
+    drop(new);
+    assert_eq!(mode(), 0o600, "after undoing the create");
+    assert_eq!(fs::read(&gitignore).expect("read"), b"target/\n");
+}

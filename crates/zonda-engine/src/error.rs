@@ -63,6 +63,15 @@ pub enum EngineError {
     #[error("nothing to redo")]
     NothingToRedo,
 
+    /// The step comes from a version of Zonda that allowed what is now an error.
+    #[error(
+        "`{label}` cannot be undone or redone, because the Project would not be valid: {source}. This step and those behind it are no longer in the history; restore a snapshot to go back further"
+    )]
+    UnusableHistoryStep {
+        label: String,
+        source: Box<EngineError>,
+    },
+
     #[error(
         "the Project was changed by another program while this edit was made; nothing was written, try again"
     )]

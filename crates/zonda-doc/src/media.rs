@@ -5,12 +5,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::document::{
-    ExportFormat, MAX_CANVAS_DIMENSION, MediaKind, MediaStorage, SmartMedia, validate_identifier,
-};
+use crate::document::{ExportFormat, MAX_CANVAS_DIMENSION, MediaKind, MediaStorage, SmartMedia};
 use crate::error::DocError;
 use crate::paths::{validate_no_traversal, verify_existing_child_within_root};
-use crate::project::write_atomic;
 
 /// Project subdirectory holding copied Smart Media assets.
 pub const ASSETS_DIR_NAME: &str = "assets";
@@ -1182,137 +1179,6 @@ fn resolve_segments_within_root(
     Ok(current)
 }
 
-/// Copies a small, complete image (`<= 25 MiB`, not a symlink) into `<project>/assets/` without
-/// mutating the source file on disk, returning the probed [`SmartMedia`] record.
-pub fn import_image_copy(
-    project_dir: &Path,
-    source_path: &Path,
-    media_id: &str,
-    asset_file_name: Option<&str>,
-) -> Result<SmartMedia, DocError> {
-    validate_no_traversal(project_dir)?;
-    validate_no_traversal(source_path)?;
-    validate_identifier(media_id, "media.id")?;
-
-    let canonical_project = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
-        path: project_dir.to_path_buf(),
-        source,
-    })?;
-    if !canonical_project.is_dir() {
-        return Err(DocError::NotADirectory {
-            path: canonical_project,
-        });
-    }
-
-    // Validate destination file name up front before opening or copying.
-    let requested_name = match asset_file_name {
-        Some(explicit) => validate_asset_file_name(explicit)?,
-        None => {
-            let inferred = source_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or(DocError::InvalidField {
-                    field: "asset_file_name",
-                    reason: "source path must end with a valid UTF-8 file name",
-                })?;
-            validate_asset_file_name(inferred)?
-        }
-    };
-
-    let CompleteImage {
-        bytes,
-        width,
-        height,
-        sha256,
-    } = read_complete_image(source_path)?;
-    let size_bytes = bytes.len() as u64;
-
-    // Ensure `<project>/assets/` exists and cannot escape via symlink.
-    let canonical_assets = match verify_existing_child_within_root(
-        &canonical_project,
-        ASSETS_DIR_NAME,
-    )? {
-        Some(existing) => {
-            if !existing.is_dir() {
-                return Err(DocError::NotADirectory { path: existing });
-            }
-            existing
-        }
-        None => {
-            let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
-            fs::create_dir(&assets_dir).map_err(|source| DocError::Io {
-                path: assets_dir.clone(),
-                source,
-            })?;
-            fs::canonicalize(&assets_dir).map_err(|source| DocError::Io {
-                path: assets_dir,
-                source,
-            })?
-        }
-    };
-
-    // Determine final filename inside `assets/` without colliding with distinct content.
-    let final_name = match verify_existing_child_within_root(&canonical_assets, &requested_name)? {
-        Some(existing_path) => {
-            if !existing_path.is_file() {
-                return Err(DocError::InvalidImage {
-                    path: existing_path,
-                    reason: "existing asset path is not a regular file",
-                });
-            }
-            let existing_sha = sha256_file(&existing_path)?;
-            if existing_sha == sha256 {
-                requested_name
-            } else if asset_file_name.is_some() {
-                return Err(DocError::InvalidField {
-                    field: "asset_file_name",
-                    reason: "asset name already in use with different content",
-                });
-            } else {
-                let disambiguated = disambiguate_file_name(&requested_name, &sha256);
-                match verify_existing_child_within_root(&canonical_assets, &disambiguated)? {
-                    Some(existing_disambig) => {
-                        if !existing_disambig.is_file() {
-                            return Err(DocError::InvalidImage {
-                                path: existing_disambig,
-                                reason: "existing disambiguated asset path is not a regular file",
-                            });
-                        }
-                        if sha256_file(&existing_disambig)? != sha256 {
-                            return Err(DocError::InvalidField {
-                                field: "asset_file_name",
-                                reason: "disambiguated asset name already in use with different content",
-                            });
-                        }
-                    }
-                    None => {
-                        let _ = write_atomic(&canonical_assets, &disambiguated, &bytes)?;
-                    }
-                }
-                disambiguated
-            }
-        }
-        None => {
-            let _ = write_atomic(&canonical_assets, &requested_name, &bytes)?;
-            requested_name
-        }
-    };
-
-    let media = SmartMedia {
-        id: media_id.to_string(),
-        kind: MediaKind::Image,
-        storage: MediaStorage::CopiedAsset,
-        asset_path: format!("{ASSETS_DIR_NAME}/{final_name}"),
-        sha256,
-        size_bytes,
-        width,
-        height,
-        duration: None,
-    };
-    media.validate()?;
-    Ok(media)
-}
-
 pub fn validate_asset_file_name(name: &str) -> Result<String, DocError> {
     if name.trim().is_empty() {
         return Err(DocError::InvalidField {
@@ -1349,16 +1215,6 @@ pub fn validate_asset_file_name(name: &str) -> Result<String, DocError> {
         | (None, _) => Err(DocError::PathTraversal {
             path: PathBuf::from(name),
         }),
-    }
-}
-
-fn disambiguate_file_name(file_name: &str, sha256: &str) -> String {
-    let prefix = sha256.get(..8).unwrap_or("copy");
-    match file_name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => {
-            format!("{stem}-{prefix}.{ext}")
-        }
-        _ => format!("{file_name}-{prefix}"),
     }
 }
 
@@ -1516,6 +1372,7 @@ fn probe_gif(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import_image_copy;
 
     #[test]
     fn sha256_matches_standard_vector() {

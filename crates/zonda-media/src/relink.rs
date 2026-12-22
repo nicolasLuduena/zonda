@@ -6,18 +6,18 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, MissingMedia,
-    Project, SmartMedia, inspect_missing_media, is_font_candidate, load_project_dir,
-    probe_font_file, probe_image_file, resolve_smart_media_path, sha256_file,
-    validate_asset_file_name, validate_identifier, validate_no_traversal,
+    Project, SmartMedia, copy_into_assets, ensure_assets_dir, inspect_missing_media,
+    is_font_candidate, load_project_dir, probe_font_file, probe_image_file, requested_asset_name,
+    resolve_smart_media_path, sha256_file, validate_asset_file_name, validate_identifier,
+    validate_no_traversal,
 };
 use zonda_time::Ticks;
 
 use crate::decode::probe_video;
 use crate::error::MediaError;
 use crate::import::{
-    copy_into_assets, ensure_canonical_assets_dir, is_known_image_magic, is_same_filesystem,
-    open_media_file, path_to_utf8_string, probe_file_without_video, requested_asset_name,
-    stream_copy_into_assets, try_reflink_into_assets,
+    copy_into_project, is_known_image_magic, is_same_filesystem, open_media_file,
+    path_to_utf8_string, probe_file_without_video, try_reflink_into_assets,
 };
 
 /// Maximum directory nesting depth scanned during search-directory Relink Missing Media.
@@ -253,7 +253,7 @@ pub fn relink_smart_media(
     if probed.kind == MediaKind::Font && storage == MediaStorage::PathReference {
         storage = MediaStorage::CopiedAsset;
         let created;
-        (asset_path, created) = copy_into_assets(
+        (asset_path, created) = copy_into_project(
             &canonical_project,
             &canonical_candidate,
             &requested_asset_name(&canonical_candidate, None)?,
@@ -784,14 +784,14 @@ pub fn consolidate_project_media(
         });
     }
 
-    let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
+    let canonical_assets = ensure_assets_dir(&canonical_project)?;
     let mut created_asset_files: Vec<PathBuf> = Vec::new();
     let mut consolidated: Vec<ConsolidateEntry> = Vec::with_capacity(validated.len());
 
     let materialize_result: Result<(), MediaError> = (|| {
         for item in validated {
             let (storage, final_name, created) = if item.size_bytes <= MAX_COPY_IMPORT_BYTES {
-                let (name, created) = stream_copy_into_assets(
+                let (name, created) = copy_into_assets(
                     &canonical_assets,
                     &item.canonical_source,
                     &item.requested_name,
@@ -809,7 +809,7 @@ pub fn consolidate_project_media(
                 )? {
                     Some((name, created)) => (MediaStorage::ReflinkedAsset, name, created),
                     None => {
-                        let (name, created) = stream_copy_into_assets(
+                        let (name, created) = copy_into_assets(
                             &canonical_assets,
                             &item.canonical_source,
                             &item.requested_name,
@@ -820,7 +820,7 @@ pub fn consolidate_project_media(
                     }
                 }
             } else {
-                let (name, created) = stream_copy_into_assets(
+                let (name, created) = copy_into_assets(
                     &canonical_assets,
                     &item.canonical_source,
                     &item.requested_name,

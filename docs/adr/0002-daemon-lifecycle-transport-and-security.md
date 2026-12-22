@@ -17,7 +17,7 @@
 - `zondad` runs as a **single instance per OS user**.
 - `zonda-ui` (and CLI commands requiring the daemon) first look for a live `zondad` via the runtime discovery file and verify it with an authenticated health probe.
 - If no healthy daemon is running (missing file, dead PID, or failed probe), `zonda-ui` automatically spawns `zondad` as a detached local process and waits briefly for the discovery file and health check to come up.
-- `zonda import` and `zonda snapshot` edit through a running `zondad`, but do not start one. Without it they edit the Project themselves. Every edit, from `zondad` too, is written under an exclusive lock on `.zonda/project.lock`, and is refused if the files on disk are no longer the ones it was made on, so neither side can overwrite the other.
+- `zonda import` and `zonda snapshot` edit through a running `zondad`, but do not start one. Without it they edit the Project themselves. Every edit, from `zondad` too, is written under an exclusive lock on `.zonda/project.lock`, and is refused if `zonda.json` or the undo history on disk is no longer the one it was made on, so neither side can overwrite the other's edits. Copy Docs and transcripts are not compared: a change made to one of those files outside Zonda goes unnoticed until the Project is reloaded.
 - `zondad` acquires a per-user lock file on startup and writes the discovery file atomically (temp file + rename) so concurrent launches converge on one instance without races.
 
 ### 2. Runtime Discovery File (`0600`)

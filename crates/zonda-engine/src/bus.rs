@@ -334,6 +334,10 @@ impl CommandBus {
         Ok(diff)
     }
 
+    pub(crate) fn clear_redo(&mut self) {
+        self.redo_stack.clear();
+    }
+
     /// Deterministically reverts the most recent committed [`Transaction`] atomically.
     pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
         let (diff, _) = self.undo_with_removed_transcript_restores()?;
@@ -341,6 +345,13 @@ impl CommandBus {
     }
 
     pub(crate) fn undo_with_removed_transcript_restores(
+        &mut self,
+    ) -> Result<(DocumentDiff, Vec<(String, TranscriptDocument)>), EngineError> {
+        self.apply_undo()
+            .map_err(|err| unusable_step(self.undo_stack.last(), err))
+    }
+
+    fn apply_undo(
         &mut self,
     ) -> Result<(DocumentDiff, Vec<(String, TranscriptDocument)>), EngineError> {
         let entry = self
@@ -435,6 +446,11 @@ impl CommandBus {
 
     /// Deterministically reapplies the most recently undone [`Transaction`] atomically.
     pub fn redo(&mut self) -> Result<DocumentDiff, EngineError> {
+        self.apply_redo()
+            .map_err(|err| unusable_step(self.redo_stack.last(), err))
+    }
+
+    fn apply_redo(&mut self) -> Result<DocumentDiff, EngineError> {
         let entry = self
             .redo_stack
             .last()
@@ -486,6 +502,21 @@ impl CommandBus {
         self.revision = next_revision;
 
         Ok(diff)
+    }
+}
+
+/// Names the step when `err` says that it leads to a clip that reads past the end of its source.
+fn unusable_step(step: Option<&HistoryEntry>, err: EngineError) -> EngineError {
+    match (step, err) {
+        (
+            Some(step),
+            err @ (EngineError::Doc(DocError::ClipPastSourceEnd { .. })
+            | EngineError::SourceBoundsOutOfRange { .. }),
+        ) => EngineError::UnusableHistoryStep {
+            label: step.label.clone(),
+            source: Box::new(err),
+        },
+        (_, err) => err,
     }
 }
 

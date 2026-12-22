@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, MediaStorage, Project, SmartMedia, inspect_missing_media,
-    load_project_dir, sha256_file, validate_asset_file_name, validate_identifier,
-    validate_no_traversal,
+    ASSETS_DIR_NAME, DocError, ImportedFile, MediaStorage, Project, SmartMedia,
+    inspect_missing_media, load_project_dir, sha256_file, validate_asset_file_name,
+    validate_identifier, validate_no_traversal,
 };
 use zonda_engine::{EngineError, ProjectEngine, SnapshotMetadata};
-use zonda_media::{ImportOptions, ImportedFile, MediaError, import_media_file};
+use zonda_media::{ImportOptions, MediaError, import_media_file};
 use zonda_proto::{Command, DocumentDiff, Transaction};
 use zonda_render::imported_font;
 
@@ -27,6 +27,20 @@ pub(crate) async fn import_media_in_state(
     req: ImportMediaRequest,
     turn_context: Option<&TurnSnapshotContext>,
 ) -> Result<ImportMediaResponse, DaemonError> {
+    let (state, turn_context) = (state.clone(), turn_context.cloned());
+    // A task of its own goes on when the client hangs up, so clients always hear of a commit.
+    tokio::spawn(async move { import_and_tell_clients(&state, req, turn_context.as_ref()).await })
+        .await
+        .map_err(|err| DaemonError::Transport {
+            reason: format!("media import task failed: {err}"),
+        })?
+}
+
+async fn import_and_tell_clients(
+    state: &AppState,
+    req: ImportMediaRequest,
+    turn_context: Option<&TurnSnapshotContext>,
+) -> Result<ImportMediaResponse, DaemonError> {
     check_request(&req)?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock_owned().await;
@@ -38,9 +52,7 @@ pub(crate) async fn import_media_in_state(
     let dir = canonical_dir.clone();
     let (session, media, diff, pre_snapshot) = tokio::task::spawn_blocking(move || {
         let mut imported = copy_media_file(&dir, &req, &media_id)?;
-        let lock = worker_state
-            .lock_session_for_edit(&dir, &mut session)
-            .inspect_err(|_| discard_media_file(&dir, &imported))?;
+        let lock = worker_state.lock_session_for_edit(&dir, &mut session)?;
         let engine = &mut session.engine;
         let (diff, pre_snapshot) =
             commit_media_file(engine, &dir, &req, &mut imported, pre_label.as_deref())?;
@@ -78,9 +90,7 @@ pub fn import_media(req: &ImportMediaRequest) -> Result<ImportMediaResponse, Dae
     let dir = engine.project_dir().to_path_buf();
     let media_id = choose_media_id(req, engine.project())?;
     let mut imported = copy_media_file(&dir, req, &media_id)?;
-    let lock = engine
-        .lock_for_edit()
-        .inspect_err(|_| discard_media_file(&dir, &imported))?;
+    let lock = engine.lock_for_edit()?;
     let (diff, _) = commit_media_file(&mut engine, &dir, req, &mut imported, None)?;
     drop(lock);
     Ok(describe(&dir, engine.project(), imported.media, diff))
@@ -88,6 +98,7 @@ pub fn import_media(req: &ImportMediaRequest) -> Result<ImportMediaResponse, Dae
 
 /// Adds a copied file to the Project, or removes it again. Copying can take long, so it happens
 /// without the lock that the caller holds here, and others may have edited the Project meanwhile.
+/// Without the lock the file stays, because another import may be about to use it.
 fn commit_media_file(
     engine: &mut ProjectEngine,
     canonical_dir: &Path,
@@ -290,10 +301,14 @@ fn describe(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use tempfile::TempDir;
-    use zonda_doc::init_project_in_dir;
+    use zonda_doc::{INTERNALS_DIR_NAME, init_project_in_dir};
+    use zonda_engine::PROJECT_LOCK_FILE_NAME;
 
     use super::*;
+    use crate::protocol::WsServerMessage;
 
     fn write_image(path: &Path, shade: u8) {
         let mut bytes = vec![0u8; 14 + 40 + 4];
@@ -382,6 +397,69 @@ mod tests {
             .expect("another import takes the ID");
         commit_media_file(&mut engine, &dir, &req, &mut late, None).expect_err("ID is taken");
         assert!(!file.exists());
+    }
+
+    fn daemon_state(tmp: &TempDir) -> AppState {
+        AppState::new_for_test(tmp.path().join("cfg"), tmp.path().join("projects"))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clients_hear_of_an_import_whose_client_hung_up() {
+        let (tmp, dir, req) = setup();
+        let state = daemon_state(&tmp);
+        let mut messages = state.ws_tx.subscribe();
+        state
+            .get_or_open_session(&req.project_dir)
+            .await
+            .expect("open");
+        let mut outside = ProjectEngine::open(&dir).expect("open");
+        let lock = outside.lock_for_edit().expect("lock");
+        let request = tokio::spawn({
+            let state = state.clone();
+            async move { import_media_in_state(&state, req, None).await }
+        });
+        while !dir.join("assets/shot.bmp").exists() {
+            assert!(!request.is_finished(), "waits for the lock");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The file is copied, and the edit waits for the lock.
+        request.abort();
+        assert!(request.await.expect_err("aborted").is_cancelled());
+        drop(lock);
+
+        let message = tokio::time::timeout(Duration::from_secs(60), messages.recv())
+            .await
+            .expect("clients are told")
+            .expect("message");
+        assert!(
+            matches!(message, WsServerMessage::Diff { revision: 1, .. }),
+            "{message:?}"
+        );
+        outside.reload().expect("reload");
+        assert_eq!(outside.project().media.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_import_that_gets_no_lock_leaves_its_file() {
+        let (tmp, dir, req) = setup();
+        let state = daemon_state(&tmp);
+        state
+            .get_or_open_session(&req.project_dir)
+            .await
+            .expect("open");
+        let lock_file = dir.join(INTERNALS_DIR_NAME).join(PROJECT_LOCK_FILE_NAME);
+        fs::create_dir(&lock_file).expect("something else in its place");
+        import_media_in_state(&state, req.clone(), None)
+            .await
+            .expect_err("no lock");
+        // Another import can have found the file and be about to use it.
+        assert!(dir.join("assets/shot.bmp").is_file());
+
+        fs::remove_dir(&lock_file).expect("remove");
+        import_media_in_state(&state, req, None)
+            .await
+            .expect("import");
+        assert_eq!(fs::read_dir(dir.join("assets")).expect("assets").count(), 1);
     }
 
     #[test]

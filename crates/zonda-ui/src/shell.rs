@@ -6289,17 +6289,13 @@ impl ShellState {
             return;
         };
         let project_dir = mirror.project_dir().to_path_buf();
-        let default_tool_id = self
-            .social_copy_catalog
-            .as_ref()
-            .and_then(|c| c.audio_synth_tool_ids().first())
-            .map(String::as_str);
         let fallback_locale = self.catalog.active_locale().to_string();
         match build_copy_doc_audio_synth_request(
             mirror.project(),
             &self.copy_doc_editor,
             &fallback_locale,
-            default_tool_id,
+            // The daemon picks the tool.
+            None,
             None,
             None,
         ) {
@@ -12349,6 +12345,63 @@ mod tests {
             assert_eq!(state.copy_doc_edit.text, "Typed in A");
             assert!(state.copy_doc_editor.is_dirty());
         }
+    }
+
+    #[test]
+    fn a_save_that_met_an_edit_from_outside_is_shown_and_can_be_sent_again() {
+        let (mirror, _) = projects_a_and_b();
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        type_copy(&mut state, "Typed");
+        state.trigger_save_copy_doc();
+        let save = sent_edit(&mut rec).expect("save");
+        let conflict = crate::daemon::DaemonError::HttpStatus {
+            status: 409,
+            message: "the Project was changed by another program; try again".to_string(),
+        };
+        state.apply_bridge_event(BridgeEvent::Reply {
+            request_id: state.copy_doc_requests[0].0,
+            event: Box::new(BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::Transaction,
+                reason: conflict.to_string(),
+            }),
+        });
+        let banner = state.error_banner.clone().expect("visible message");
+        assert!(
+            banner.contains("changed by another program"),
+            "got {banner}"
+        );
+        assert_eq!(state.copy_doc_edit.text, "Typed");
+        assert!(state.copy_doc_editor.is_dirty());
+
+        state.trigger_save_copy_doc();
+        let again = sent_edit(&mut rec).expect("save again");
+        assert_eq!(format!("{again:?}"), format!("{save:?}"));
+    }
+
+    #[test]
+    fn a_voiceover_leaves_the_choice_of_the_tool_to_the_daemon() {
+        let (mirror, _) = projects_a_and_b();
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        let tool = |id, source| {
+            serde_json::json!({
+                "tool": { "id": id, "kind": "audio_synth" }, "plugin_id": id, "source": source,
+            })
+        };
+        let plugins = serde_json::json!({
+            "plugins": [], "copy_guides": [], "copy_templates": [], "warnings": [],
+            "media_tools": [tool("a.global", "global"), tool("b.local", "project_local")],
+        });
+        state.social_copy_catalog =
+            Some(SocialCopyCatalog::from_plugins_json(&plugins).expect("catalog"));
+        state.trigger_generate_voiceover();
+        let sent = sent_edit(&mut rec).expect("request");
+        assert!(
+            matches!(
+                &sent,
+                BridgeCommand::AudioSynthTracked { request, .. } if request.tool_id.is_none()
+            ),
+            "got {sent:?}"
+        );
     }
 
     #[test]

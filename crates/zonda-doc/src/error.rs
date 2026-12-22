@@ -42,6 +42,9 @@ pub enum DocError {
     #[error("invalid or unsupported image at {}: {reason}", path.display())]
     InvalidImage { path: PathBuf, reason: &'static str },
 
+    #[error("`{name}` changed while it was copied; try again")]
+    SourceChanged { name: String },
+
     #[error("invalid or unsupported font: {reason}")]
     InvalidFont { reason: &'static str },
 
@@ -49,14 +52,24 @@ pub enum DocError {
     MissingReference { kind: &'static str, id: String },
 
     #[error(
-        "clip `{clip_id}` reads past the end of {source_kind} `{source_id}`, which is {:.3} s long; shorten the clip or start it earlier in its source",
-        source_duration.to_seconds_f64()
+        "clip `{clip_id}` reads past the end of {source_kind} `{source_id}`, which is {} long",
+        display_length(*source_duration)
     )]
     ClipPastSourceEnd {
         clip_id: String,
         source_kind: ClipSourceKind,
         source_id: String,
         source_duration: Ticks,
+    },
+
+    /// A Project on disk that has a [`DocError::ClipPastSourceEnd`].
+    #[error(
+        "{source}. To open the Project, shorten or remove this clip in {}",
+        path.display()
+    )]
+    UnusableProjectFile {
+        path: PathBuf,
+        source: Box<DocError>,
     },
 
     #[error("variable `{variable_id}` has type `{actual}` (expected `{expected}`)")]
@@ -96,4 +109,14 @@ pub enum DocError {
         path: PathBuf,
         source: std::io::Error,
     },
+}
+
+/// Milliseconds are not enough for the shortest sources: a clip error would call them 0.000 s long.
+fn display_length(length: Ticks) -> String {
+    let seconds = length.to_seconds_f64();
+    if seconds == 0.0 || seconds >= 0.001 {
+        format!("{seconds:.3} s")
+    } else {
+        format!("{:.3} µs", seconds * 1e6)
+    }
 }

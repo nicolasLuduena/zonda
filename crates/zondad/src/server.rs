@@ -16,7 +16,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, broadcast, oneshot, watch};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, broadcast, oneshot, watch};
 use zonda_acp::{
     AcpError, ActiveWorkspaceContext, AgentHost, ChatStore, ExternalMcpRegistry,
     RenderFrameRequest, RenderFrameResult, RenderedSessionContext, SessionContextLimits,
@@ -99,6 +99,7 @@ use crate::security::{
     SecurityState, decode_bounded_json, security_middleware, validate_loopback_bind,
 };
 use crate::time::now_rfc3339;
+use crate::tx_commit::{commit_under_lock, off_worker, step_through_history};
 
 const WS_BROADCAST_CAPACITY: usize = 1024;
 const CONVERGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -243,12 +244,49 @@ struct PluginCacheState {
 
 type PluginCache = Arc<Mutex<PluginCacheState>>;
 
+/// What the daemon keeps for one Project folder.
+#[derive(Default)]
+pub(crate) struct ProjectSlot {
+    /// Locked while the Project is opened, which can take long, and while it is deleted.
+    session: Mutex<Option<Arc<Mutex<ProjectSession>>>>,
+    /// Locked while a media job starts, so that deleting the Project sees the job.
+    job_start: Arc<Mutex<()>>,
+}
+
+/// Keeps a Project from being opened, edited or given a media job until it is dropped.
+pub(crate) struct ProjectHold<'a> {
+    _job_start: OwnedMutexGuard<()>,
+    _slot: MutexGuard<'a, Option<Arc<Mutex<ProjectSession>>>>,
+    _session: Option<OwnedMutexGuard<ProjectSession>>,
+}
+
+impl ProjectSlot {
+    pub(crate) async fn put(&self, session: ProjectSession) {
+        *self.session.lock().await = Some(Arc::new(Mutex::new(session)));
+    }
+
+    pub(crate) async fn hold(&self) -> ProjectHold<'_> {
+        let job_start = Arc::clone(&self.job_start).lock_owned().await;
+        let slot = self.session.lock().await;
+        let session = match &*slot {
+            Some(session) => Some(Arc::clone(session).lock_owned().await),
+            None => None,
+        };
+        ProjectHold {
+            _job_start: job_start,
+            _slot: slot,
+            _session: session,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AppState {
     pid: u32,
     default_config_dir: Option<PathBuf>,
     default_projects_dir: Option<PathBuf>,
-    pub(crate) sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<Mutex<ProjectSession>>>>>,
+    /// Only locked to look up a slot, never while waiting for a Project.
+    sessions: Arc<Mutex<BTreeMap<PathBuf, Arc<ProjectSlot>>>>,
     plugins: PluginCache,
     project_plugin_configs: Arc<Mutex<BTreeMap<PathBuf, PathBuf>>>,
     pub(crate) offscreen_gpu: Arc<Mutex<Option<OffscreenGpu>>>,
@@ -367,15 +405,43 @@ impl AppState {
             source,
         })?;
 
-        let mut map = self.sessions.lock().await;
-        if let Some(existing) = map.get(&canonical) {
-            return Ok((canonical, Arc::clone(existing)));
+        let slot = self.project_slot(&canonical).await;
+        let mut opened = slot.session.lock().await;
+        if let Some(session) = &*opened {
+            return Ok((canonical, Arc::clone(session)));
         }
-
-        let session = ProjectSession::open(&canonical)?;
+        let session = off_worker(|| ProjectSession::open(&canonical))?;
         let handle = Arc::new(Mutex::new(session));
-        map.insert(canonical.clone(), Arc::clone(&handle));
+        *opened = Some(Arc::clone(&handle));
         Ok((canonical, handle))
+    }
+
+    pub(crate) async fn project_slot(&self, canonical_dir: &Path) -> Arc<ProjectSlot> {
+        let mut map = self.sessions.lock().await;
+        Arc::clone(map.entry(canonical_dir.to_path_buf()).or_default())
+    }
+
+    /// The session of a Project that is open already.
+    async fn existing_session(&self, canonical_dir: &Path) -> Option<Arc<Mutex<ProjectSession>>> {
+        let slot = self.sessions.lock().await.get(canonical_dir).cloned()?;
+        let opened = slot.session.lock().await;
+        opened.clone()
+    }
+
+    /// Hold this from checking that a Project exists until its new media job is registered, so that
+    /// the Project is not deleted in between.
+    pub(crate) async fn lock_job_start(
+        &self,
+        raw_project_dir: &str,
+    ) -> Result<OwnedMutexGuard<()>, DaemonError> {
+        let input = PathBuf::from(raw_project_dir);
+        validate_no_traversal(&input)?;
+        let canonical = fs::canonicalize(&input).map_err(|source| DaemonError::Io {
+            path: input,
+            source,
+        })?;
+        let slot = self.project_slot(&canonical).await;
+        Ok(Arc::clone(&slot.job_start).lock_owned().await)
     }
 
     pub(crate) fn reload_session_and_notify(
@@ -383,13 +449,18 @@ impl AppState {
         canonical_dir: &Path,
         session: &mut ProjectSession,
     ) -> Result<(), DaemonError> {
-        if session.reload_if_modified_on_disk()? {
-            let _ = self.ws_tx.send(WsServerMessage::ResyncRequired {
-                project_dir: canonical_dir.to_string_lossy().into_owned(),
-                latest_revision: session.engine.revision(),
-            });
+        if off_worker(|| session.reload_if_modified_on_disk())? {
+            self.send_resync(canonical_dir, session);
         }
         Ok(())
+    }
+
+    /// Tells clients to load the Project again.
+    pub(crate) fn send_resync(&self, canonical_dir: &Path, session: &ProjectSession) {
+        let _ = self.ws_tx.send(WsServerMessage::ResyncRequired {
+            project_dir: canonical_dir.to_string_lossy().into_owned(),
+            latest_revision: session.engine.revision(),
+        });
     }
 
     /// Keeps other processes from editing the Project until the lock is dropped, and brings the
@@ -400,7 +471,7 @@ impl AppState {
         canonical_dir: &Path,
         session: &mut ProjectSession,
     ) -> Result<Arc<ProjectLock>, DaemonError> {
-        let lock = session.engine.lock()?;
+        let lock = off_worker(|| session.engine.lock())?;
         self.reload_session_and_notify(canonical_dir, session)?;
         Ok(lock)
     }
@@ -557,10 +628,7 @@ impl AppState {
             return;
         };
 
-        let open_session = {
-            let map = self.sessions.lock().await;
-            map.get(canonical_proj).cloned()
-        };
+        let open_session = self.existing_session(canonical_proj).await;
 
         let project_ext: Option<ProjectSkillsExt> = if let Some(session_lock) = open_session {
             let mut session = session_lock.lock().await;
@@ -1333,10 +1401,10 @@ async fn handle_restore_time_travel_snapshot(
     let req: SnapshotRestoreRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
     let diff = session.engine.restore_snapshot(&req.snapshot_id)?;
-    session.refresh_hashes()?;
+    drop(lock);
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1367,10 +1435,10 @@ async fn handle_tx(
 
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
     let diff = session.engine.commit(req.transaction, now_rfc3339())?;
-    session.refresh_hashes()?;
+    drop(lock);
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1418,9 +1486,9 @@ async fn handle_transcript_cut(
 
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
     let diff = session.engine.commit(tx, now_rfc3339())?;
+    drop(lock);
     // Post-commit hash refresh is best-effort so a transient read error never suppresses the
     // committed response or diff broadcast (and leaves the session eligible for a later reload).
     let _ = session.refresh_hashes();
@@ -1627,14 +1695,15 @@ async fn handle_media_relink(
             media: o.media.clone(),
         })
         .collect();
-    let diff = Transaction::new(label, commands)
-        .map_err(DaemonError::from)
-        .and_then(|tx| Ok(session.engine.commit(tx, now_rfc3339())?))
-        .inspect_err(|_| RelinkOutcome::rollback_created_files(&outcomes, &canonical_dir))?;
+    let (diff, _, ()) = commit_under_lock(
+        &mut session,
+        None,
+        |_| Ok((Transaction::new(label, commands)?, ())),
+        || RelinkOutcome::rollback_created_files(&outcomes, &canonical_dir),
+    )?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     // Post-commit bookkeeping must never suppress the committed result or diff broadcast.
-    let _ = session.refresh_hashes();
     let missing_media =
         inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
 
@@ -1704,24 +1773,14 @@ async fn handle_media_consolidate(
             media: entry.media.clone(),
         })
         .collect();
-    let tx = match Transaction::new("Consolidate media into project", commands) {
-        Ok(tx) => tx,
-        Err(err) => {
-            report.rollback_created_files(&canonical_dir);
-            return Err(ApiError(DaemonError::Proto(err)));
-        }
-    };
-    let diff = match session.engine.commit(tx, now_rfc3339()) {
-        Ok(diff) => diff,
-        Err(err) => {
-            report.rollback_created_files(&canonical_dir);
-            return Err(ApiError(DaemonError::Engine(err)));
-        }
-    };
+    let (diff, _, ()) = commit_under_lock(
+        &mut session,
+        None,
+        |_| Ok((Transaction::new("Consolidate media into project", commands)?, ())),
+        || report.rollback_created_files(&canonical_dir),
+    )?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
-    // Post-commit bookkeeping must never suppress the committed result or diff broadcast.
-    let _ = session.refresh_hashes();
     let _ = state.ws_tx.send(WsServerMessage::Diff {
         project_dir: project_dir_str.clone(),
         base_revision,
@@ -1747,10 +1806,9 @@ async fn handle_undo(
     let req: ProjectDirRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let diff = session.engine.undo()?;
-    session.refresh_hashes()?;
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
+    let diff = step_through_history(&state, &canonical_dir, &mut session, ProjectEngine::undo)?;
+    drop(lock);
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1779,10 +1837,9 @@ async fn handle_redo(
     let req: ProjectDirRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let diff = session.engine.redo()?;
-    session.refresh_hashes()?;
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
+    let diff = step_through_history(&state, &canonical_dir, &mut session, ProjectEngine::redo)?;
+    drop(lock);
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -1957,7 +2014,7 @@ async fn handle_toggle_skill(
             let raw_proj = canonical_proj.to_string_lossy().into_owned();
             let (canon_dir, session_lock) = state.get_or_open_session(&raw_proj).await?;
             let mut session = session_lock.lock().await;
-            state.reload_session_and_notify(&canon_dir, &mut session)?;
+            let lock = state.lock_session_for_edit(&canon_dir, &mut session)?;
 
             let tx = build_set_project_skill_enabled_transaction(
                 session.engine.project(),
@@ -1966,7 +2023,8 @@ async fn handle_toggle_skill(
                 global_disabled,
             )?;
             let diff = session.engine.commit(tx, now_rfc3339())?;
-            session.refresh_hashes()?;
+            drop(lock);
+            let _ = session.refresh_hashes();
             let project_ext = read_project_skills_ext(session.engine.project())?;
 
             let project_dir_str = canon_dir.to_string_lossy().into_owned();
@@ -2468,13 +2526,14 @@ async fn handle_chat_undo_turn(
     let project_gate = state.chats.project_turn_gate(&canonical_dir).await;
     let _project_gate_guard = project_gate.lock().await;
     let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
     if state.chats.has_active_turn_for_project(&canonical_dir).await {
         return Err(ApiError::from(DaemonError::Acp(AcpError::TurnInProgress)));
     }
 
+    let lock = state.lock_session_for_edit(&canonical_dir, &mut session)?;
     let diff = session.engine.restore_snapshot(&link.pre_snapshot_id)?;
-    session.refresh_hashes()?;
+    drop(lock);
+    let _ = session.refresh_hashes();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
@@ -2808,9 +2867,9 @@ pub(crate) async fn start_media_job_for_state(
     req: &MediaJobStartRequest,
 ) -> Result<MediaJobResponse, DaemonError> {
     validate_identifier(&req.tool_id, "tool_id")?;
-    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // Coordinate with `delete_project_tool` so that starting a Media Job and
     // verifying active-job guards before trashing a project directory are atomic.
-    let _reg_guard = state.registry_lock.lock().await;
+    let _job_start = state.lock_job_start(&req.project_dir).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let cfg_dir = match req.config_dir.as_deref() {
         Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
@@ -2881,7 +2940,7 @@ pub(crate) async fn start_inpaint_job_for_state(
 
     // Phase 1: short-locked metadata resolution (no disk image I/O or mask rasterization under locks).
     let (canonical_dir, cfg_dir, resolved_tool, target_meta) = {
-        let _reg_guard = state.registry_lock.lock().await;
+        let _job_start = state.lock_job_start(&req.project_dir).await?;
         let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
         let cfg_dir = match req.config_dir.as_deref() {
             Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
@@ -2993,8 +3052,8 @@ pub(crate) async fn start_inpaint_job_for_state(
         turn_context,
     };
 
-    // Phase 3: atomic registration under `registry_lock` coordinating with `delete_project_tool`.
-    let _reg_guard = state.registry_lock.lock().await;
+    // Phase 3: atomic registration, coordinating with `delete_project_tool`.
+    let _job_start = state.lock_job_start(&req.project_dir).await?;
     let (canonical_dir_p3, _) = state.get_or_open_session(&req.project_dir).await?;
     if canonical_dir_p3 != canonical_dir {
         return Err(DaemonError::InvalidMediaToolRequest {
@@ -3032,7 +3091,7 @@ pub(crate) async fn start_video_gen_for_state(
     }
     req.request.validate()?;
 
-    let _reg_guard = state.registry_lock.lock().await;
+    let _job_start = state.lock_job_start(&req.project_dir).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let cfg_dir = match req.config_dir.as_deref() {
         Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
@@ -3129,7 +3188,7 @@ pub(crate) async fn start_matte_segment_job_for_state(
         validate_no_traversal(Path::new(cfg))?;
     }
 
-    let _reg_guard = state.registry_lock.lock().await;
+    let _job_start = state.lock_job_start(&req.project_dir).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let cfg_dir = match req.config_dir.as_deref() {
         Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
@@ -3226,9 +3285,9 @@ pub(crate) async fn start_image_gen_job_for_state(
         validate_no_traversal(Path::new(cfg))?;
     }
 
-    // Coordinate with `delete_project_tool` under `registry_lock` so starting a Media Job and
+    // Coordinate with `delete_project_tool` so that starting a Media Job and
     // checking active-job guards before trashing a project directory are atomic.
-    let _reg_guard = state.registry_lock.lock().await;
+    let _job_start = state.lock_job_start(&req.project_dir).await?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let cfg_dir = match req.config_dir.as_deref() {
         Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
@@ -3553,12 +3612,7 @@ async fn run_ws_connection(
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         let latest_revision = match &filter_project {
                             Some(dir) => {
-                                let path = PathBuf::from(dir);
-                                let session_opt = {
-                                    let map = state.sessions.lock().await;
-                                    map.get(&path).cloned()
-                                };
-                                match session_opt {
+                                match state.existing_session(Path::new(dir)).await {
                                     Some(session_lock) => {
                                         session_lock.lock().await.engine.revision()
                                     }

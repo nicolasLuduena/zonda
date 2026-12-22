@@ -1,5 +1,6 @@
 //! MCP Smart Media, Whisper transcription, and Export Job tool implementations (Issue #114 Wave 1).
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +34,10 @@ use crate::protocol::{
     RelinkMediaResponse, TranscribeMediaResponse,
 };
 use crate::server::{AppState, generate_default_transcript_id};
-use crate::tx_commit::commit_with_turn_context;
+use crate::tx_commit::{
+    commit_under_lock, commit_with_files, pre_turn_snapshot_label,
+    record_turn_mutation_and_broadcast,
+};
 
 const MAX_EXPORT_OUTPUT_NAME_BYTES: usize = 256;
 const MAX_EXPORT_JOB_ID_BYTES: usize = 128;
@@ -42,10 +46,7 @@ fn serialize_response<T: Serialize>(response: &T) -> Result<Value, DaemonError> 
     serde_json::to_value(response).map_err(|source| DaemonError::MalformedJson { source })
 }
 
-fn rollback_new_transcript_file(canonical_dir: &Path, asset_path: &str, existed_before: bool) {
-    if existed_before {
-        return;
-    }
+fn remove_transcript_file(canonical_dir: &Path, asset_path: &str) {
     if let Ok(saved_path) = resolve_project_asset_path(canonical_dir, asset_path) {
         let _ = fs::remove_file(saved_path);
     }
@@ -226,22 +227,19 @@ pub(crate) async fn relink_media_tool(
     })?
     .map_err(DaemonError::Media)?;
 
-    let tx = Transaction::single(
-        format!("Relink missing media `{}`", outcome.media_id),
-        Command::UpdateSmartMedia {
-            media: outcome.media.clone(),
-        },
-    )
-    .map_err(DaemonError::from);
-    let committed = match tx {
-        Ok(tx) => {
-            commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await
-        }
-        Err(err) => Err(err),
+    let label = format!("Relink missing media `{}`", outcome.media_id);
+    let command = Command::UpdateSmartMedia {
+        media: outcome.media.clone(),
     };
-    let diff = committed.inspect_err(|_| {
-        RelinkOutcome::rollback_created_files(std::slice::from_ref(&outcome), &canonical_dir);
-    })?;
+    let (diff, ()) = commit_with_files(
+        state,
+        &canonical_dir,
+        &mut session,
+        turn_context,
+        |_| Ok((Transaction::single(label, command)?, ())),
+        || RelinkOutcome::rollback_created_files(std::slice::from_ref(&outcome), &canonical_dir),
+    )
+    .await?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     let missing_media =
@@ -314,22 +312,20 @@ pub(crate) async fn consolidate_media_tool(
             media: entry.media.clone(),
         })
         .collect();
-    let tx = match Transaction::new("Consolidate media into project", commands) {
-        Ok(tx) => tx,
-        Err(err) => {
-            report.rollback_created_files(&canonical_dir);
-            return Err(DaemonError::Proto(err));
-        }
-    };
-    let diff = match commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context)
-        .await
-    {
-        Ok(diff) => diff,
-        Err(err) => {
-            report.rollback_created_files(&canonical_dir);
-            return Err(err);
-        }
-    };
+    let (diff, ()) = commit_with_files(
+        state,
+        &canonical_dir,
+        &mut session,
+        turn_context,
+        |_| {
+            Ok((
+                Transaction::new("Consolidate media into project", commands)?,
+                (),
+            ))
+        },
+        || report.rollback_created_files(&canonical_dir),
+    )
+    .await?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     drop(session);
@@ -651,10 +647,6 @@ pub(crate) async fn transcribe_media_response(
         });
     }
 
-    let expected_rel_path = format!("assets/transcripts/{transcript_id}.json");
-    let existed_before = resolve_project_asset_path(&canonical_dir, &expected_rel_path).is_ok();
-    let transcript_asset = save_transcript_asset(&canonical_dir, &transcript_doc, None)?;
-
     let layout = CaptionLayoutOptions {
         track_id: track_id.clone(),
         track_name,
@@ -663,36 +655,37 @@ pub(crate) async fn transcribe_media_response(
         canvas_height,
         timeline_offset: Ticks::ZERO,
     };
-    let tx = match build_transcript_caption_transaction(
-        options.composition_id,
-        &transcript_asset,
-        &transcript_doc,
-        &layout,
-    ) {
-        Ok(tx) => tx,
-        Err(err) => {
-            rollback_new_transcript_file(
-                &canonical_dir,
-                &transcript_asset.asset_path,
-                existed_before,
-            );
-            return Err(DaemonError::Plugin(err));
-        }
+    let transcript_path = format!("assets/transcripts/{transcript_id}.json");
+    let pre_label = pre_turn_snapshot_label(state, &canonical_dir, turn_context).await;
+    let (diff, pre_snapshot_id, transcript_asset) = {
+        let created = Cell::new(false);
+        commit_under_lock(
+            &mut session,
+            pre_label.as_deref(),
+            |session| {
+                if !session.engine.is_current()? {
+                    // Another process may have added a transcript with this name.
+                    return Err(EngineError::ProjectChangedOnDisk.into());
+                }
+                created.set(resolve_project_asset_path(&canonical_dir, &transcript_path).is_err());
+                let asset = save_transcript_asset(&canonical_dir, &transcript_doc, None)?;
+                let tx = build_transcript_caption_transaction(
+                    options.composition_id,
+                    &asset,
+                    &transcript_doc,
+                    &layout,
+                )?;
+                Ok((tx, asset))
+            },
+            || {
+                if created.get() {
+                    remove_transcript_file(&canonical_dir, &transcript_path);
+                }
+            },
+        )?
     };
-
-    let diff = match commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context)
-        .await
-    {
-        Ok(diff) => diff,
-        Err(err) => {
-            rollback_new_transcript_file(
-                &canonical_dir,
-                &transcript_asset.asset_path,
-                existed_before,
-            );
-            return Err(err);
-        }
-    };
+    record_turn_mutation_and_broadcast(state, &canonical_dir, &diff, pre_snapshot_id, turn_context)
+        .await;
     let project_dir = canonical_dir.to_string_lossy().into_owned();
     let base_revision = diff.base_revision;
     let revision = diff.revision;

@@ -70,7 +70,7 @@ use crate::protocol::{
 use crate::secrets::{UserSecretStore, redact_secrets_in_text};
 use crate::server::{AppState, ProjectSession};
 use crate::time::now_rfc3339;
-use crate::tx_commit::{pre_turn_snapshot_label, record_turn_mutation_and_broadcast};
+use crate::tx_commit::commit_with_files;
 
 const MAX_TRACKED_PROJECTS: usize = 64;
 const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
@@ -1266,7 +1266,7 @@ async fn run_media_job_worker(
         return;
     }
 
-    // Materialize inpaint mask strictly inside the background worker (after `registry_lock` is
+    // Materialize inpaint mask strictly inside the background worker (after the job start lock is
     // released and `worker_permits` is acquired) so heavy brush/rect rasterization cannot stall
     // daemon-wide project operations and aborts promptly when `cancel_flag` is set.
     let mask_guard: Option<TempInpaintMaskGuard> = if let Some(ref mut inp) = spec.inpaint_ctx {
@@ -2334,32 +2334,22 @@ async fn commit_generated_media<T>(
     turn_context: Option<&TurnSnapshotContext>,
     build: impl FnOnce(&Project) -> Result<(Transaction, T), DaemonError>,
 ) -> Result<(DocumentDiff, T), DaemonError> {
-    let discard = || {
-        if let Some(created) = created_asset {
-            rollback_imported_asset_file(canonical_dir, created);
-        }
-    };
-    let pre_label = pre_turn_snapshot_label(state, canonical_dir, turn_context).await;
-    let (diff, pre_snapshot, built) = {
-        let _lock = state
-            .lock_session_for_edit(canonical_dir, session)
-            .inspect_err(|_| discard())?;
-        build(session.engine.project())
-            .and_then(|(tx, built)| {
-                let (diff, pre_snapshot) = session.engine.commit_with_pre_snapshot(
-                    tx,
-                    now_rfc3339(),
-                    pre_label.as_deref(),
-                )?;
-                Ok((diff, pre_snapshot, built))
-            })
-            .inspect_err(|_| discard())?
-    };
-    let _ = session.refresh_hashes();
-    let pre_snapshot_id = pre_snapshot.map(|meta| meta.snapshot_id);
-    record_turn_mutation_and_broadcast(state, canonical_dir, &diff, pre_snapshot_id, turn_context)
-        .await;
-    Ok((diff, built))
+    commit_with_files(
+        state,
+        canonical_dir,
+        session,
+        turn_context,
+        |session| {
+            state.reload_session_and_notify(canonical_dir, session)?;
+            build(session.engine.project())
+        },
+        || {
+            if let Some(created) = created_asset {
+                rollback_imported_asset_file(canonical_dir, created);
+            }
+        },
+    )
+    .await
 }
 
 fn build_provenance_ext_command(
@@ -2708,46 +2698,18 @@ async fn import_and_commit_generated_artifact(
 
     // Re-validate the imported destination file under `<project>/assets/` before committing so
     // any concurrent overwrite of `{output_path}` after initial validation cannot import non-RGBA bytes.
-    if tool.kind == MediaToolKind::MatteSegment {
+    let recheck = if tool.kind == MediaToolKind::MatteSegment {
         let imported_disk = canonical_dir.join(&imported.asset_path);
         let max_bytes_u64 = max_artifact_bytes as u64;
-        let recheck = tokio::task::spawn_blocking(move || {
-            validate_rgba_png_file(&imported_disk, max_bytes_u64)
-        })
-        .await
-        .map_err(|err| DaemonError::Transport {
-            reason: format!("RGBA PNG post-import validation task failed: {err}"),
-        })
-        .and_then(|res| res.map_err(DaemonError::Render));
-        if let Err(err) = recheck {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(err);
-        }
-    }
-
-    if let Some(validated) = &validated_raster {
-        if imported.kind != MediaKind::Image || imported.storage != MediaStorage::CopiedAsset {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "image_gen output must import as a copied image Smart Media asset",
-            });
-        }
-        if imported.sha256 != validated.sha256
-            || imported.width != validated.width
-            || imported.height != validated.height
-        {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(DaemonError::InvalidMediaToolRequest {
-                reason: "image_gen output changed between validation and Smart Media import",
-            });
-        }
-    }
+        tokio::task::spawn_blocking(move || validate_rgba_png_file(&imported_disk, max_bytes_u64))
+            .await
+            .map_err(|err| DaemonError::Transport {
+                reason: format!("RGBA PNG post-import validation task failed: {err}"),
+            })
+            .and_then(|res| res.map(drop).map_err(DaemonError::Render))
+    } else {
+        Ok(())
+    };
 
     struct PlacedLayerMeta {
         layer_id: String,
@@ -2762,7 +2724,24 @@ async fn import_and_commit_generated_artifact(
         Option<VideoGenResult>,
     );
 
+    // Checks the imported file here, where a failure removes it again.
     let build_tx = |project: &Project| -> Result<BuiltMediaArtifactTx, DaemonError> {
+        recheck?;
+        if let Some(validated) = &validated_raster {
+            if imported.kind != MediaKind::Image || imported.storage != MediaStorage::CopiedAsset {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "image_gen output must import as a copied image Smart Media asset",
+                });
+            }
+            if imported.sha256 != validated.sha256
+                || imported.width != validated.width
+                || imported.height != validated.height
+            {
+                return Err(DaemonError::InvalidMediaToolRequest {
+                    reason: "image_gen output changed between validation and Smart Media import",
+                });
+            }
+        }
         if is_video_gen && imported.kind != MediaKind::Video {
             return Err(DaemonError::InvalidMediaToolRequest {
                 reason: "video_gen artifact did not import as a Video Smart Media asset",
@@ -3601,7 +3580,7 @@ pub(crate) async fn run_audio_synth_for_state(
 
     // Open/resolve canonical project directory and read any referenced Copy Doc with an explicit
     // `MAX_AUDIO_SYNTH_TEXT_BYTES` pre-read ceiling on a blocking thread BEFORE acquiring
-    // `registry_lock` so large `docs/*.md` files cannot amplify memory or stall other requests.
+    // the job start lock so large `docs/*.md` files cannot amplify memory or stall other requests.
     let (canonical_dir, session_lock) = state.get_or_open_session(project_dir).await?;
     let (resolved_text, source_copy_doc_path) = match (&request.text, &request.copy_doc_path) {
         (Some(inline), None) => (inline.clone(), None),
@@ -3644,8 +3623,8 @@ pub(crate) async fn run_audio_synth_for_state(
     };
 
     let completion_rx = {
-        // Coordinate job registration with `delete_project_tool` under `registry_lock`.
-        let _reg_guard = state.registry_lock.lock().await;
+        // Coordinate job registration with `delete_project_tool`.
+        let _job_start = state.lock_job_start(project_dir).await?;
         let cfg_dir = match config_dir {
             Some(raw) => state.resolve_effective_config_dir(Some(raw))?,
             None => state.resolve_project_plugin_config_dir(&canonical_dir).await?,
@@ -3768,14 +3747,6 @@ async fn import_and_commit_audio_synth_artifact(
     )
     .await?;
 
-    if imported.kind != MediaKind::Audio {
-        if let Some(created) = newly_created_asset.as_deref() {
-            rollback_imported_asset_file(&canonical_dir, created);
-        }
-        return Err(DaemonError::InvalidMediaToolRequest {
-            reason: "synthesized artifact was not classified as audio SmartMedia",
-        });
-    }
     imported.duration = Some(duration_ticks);
 
     struct PlacementMeta {
@@ -3786,6 +3757,11 @@ async fn import_and_commit_audio_synth_artifact(
     }
 
     let build_tx = |project: &Project| -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
+        if imported.kind != MediaKind::Audio {
+            return Err(DaemonError::InvalidMediaToolRequest {
+                reason: "synthesized artifact was not classified as audio SmartMedia",
+            });
+        }
         let sanitized_params = build_audio_synth_provenance_params(
             &spec.request,
             spec.source_copy_doc_path.as_deref(),

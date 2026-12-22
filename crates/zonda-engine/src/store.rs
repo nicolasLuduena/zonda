@@ -269,7 +269,16 @@ impl ProjectEngine {
     /// Atomically undoes the latest committed Transaction and persists `zonda.json` and history.
     pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
-        let (diff, extra_transcript_restores) = staged.undo_with_removed_transcript_restores()?;
+        let (diff, extra_transcript_restores) = match staged.undo_with_removed_transcript_restores()
+        {
+            Err(err @ EngineError::UnusableHistoryStep { .. }) => {
+                let mut kept = self.bus.clone();
+                kept.drop_oldest_undo_entries(kept.undo_len());
+                self.save_history(kept)?;
+                return Err(err);
+            }
+            other => other?,
+        };
         let access = self.begin_write()?;
         self.persist_and_swap(&access, staged, 0, &extra_transcript_restores, false)?;
         Ok(diff)
@@ -286,10 +295,25 @@ impl ProjectEngine {
                 self.limits,
             )?;
         }
-        let diff = staged.redo()?;
+        let diff = match staged.redo() {
+            Err(err @ EngineError::UnusableHistoryStep { .. }) => {
+                let mut kept = self.bus.clone();
+                kept.clear_redo();
+                self.save_history(kept)?;
+                return Err(err);
+            }
+            other => other?,
+        };
         let access = self.begin_write()?;
         self.persist_and_swap(&access, staged, 1, &[], false)?;
         Ok(diff)
+    }
+
+    /// Saves a history without the steps that can never be applied, so that Undo and Redo do not
+    /// fail on them forever.
+    fn save_history(&mut self, kept: CommandBus) -> Result<(), EngineError> {
+        let access = self.begin_write()?;
+        self.persist_and_swap(&access, kept, 0, &[], false)
     }
 
     /// Captures a compressed Time Travel Snapshot of the current Project and Copy Docs state in `.zonda/history.db`.
@@ -584,8 +608,10 @@ impl<'a> WrittenFiles<'a> {
         }
     }
 
-    /// Puts back what it can. The error that made the edit fail matters more than one from here,
-    /// and a file that could not be put back fails the next edit, because the disk has changed.
+    /// Puts back what it can. The error that made the edit fail matters more than one from here.
+    /// If `zonda.json` or the undo history could not be put back, the next edit is refused, because
+    /// the disk has changed. Copy Docs and transcripts are not compared, so nothing notices one that
+    /// was not put back.
     fn roll_back(self) {
         if self.history {
             let internals = self.project_dir.join(INTERNALS_DIR_NAME);

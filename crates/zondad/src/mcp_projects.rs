@@ -3,8 +3,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
-use std::sync::Arc;
 use zonda_doc::{
     DocError, PROJECT_FILE_NAME, create_project_in_dir, create_project_in_root,
     inspect_missing_media, validate_no_traversal, verify_existing_child_within_root,
@@ -116,7 +114,7 @@ pub(crate) async fn create_project_in_state(
     projects_dir_override: Option<&str>,
     broadcast_refresh: bool,
 ) -> Result<ProjectInfoResponse, DaemonError> {
-    let _reg_guard = state.registry_lock.lock().await;
+    let reg_guard = state.registry_lock.lock().await;
     let cfg_dir = state.resolve_effective_config_dir(config_dir_override)?;
 
     // Load and validate registry BEFORE touching project files on disk (preserves atomic behavior).
@@ -146,9 +144,9 @@ pub(crate) async fn create_project_in_state(
     // creation of a registered Project.
     let (canonical_dir, project) = new_project.keep();
 
-    let mut map = state.sessions.lock().await;
-    map.insert(canonical_dir.clone(), Arc::new(Mutex::new(session)));
-    drop(map);
+    // Deleting a Project locks its slot first and then the registry.
+    drop(reg_guard);
+    state.project_slot(&canonical_dir).await.put(session).await;
 
     if broadcast_refresh {
         let _ = state.ws_tx.send(WsServerMessage::ProjectsListUpdated);
@@ -170,9 +168,8 @@ pub(crate) async fn open_project_in_state(
     config_dir_override: Option<&str>,
     broadcast_refresh: bool,
 ) -> Result<ProjectInfoResponse, DaemonError> {
-    let _reg_guard = state.registry_lock.lock().await;
     let cfg_dir = state.resolve_effective_config_dir(config_dir_override)?;
-    let mut registry = ProjectRegistry::load(&cfg_dir)?;
+    let _ = ProjectRegistry::load(&cfg_dir)?;
 
     let checked_dir = validate_existing_project_dir_no_symlinks(raw_path)?;
     let checked_str = checked_dir.to_string_lossy().into_owned();
@@ -184,6 +181,11 @@ pub(crate) async fn open_project_in_state(
     let missing_media = inspect_missing_media(&canonical_dir, &project)?;
     drop(session);
 
+    // Not before the Project is open, which can take long: other Projects need the registry too.
+    let _reg_guard = state.registry_lock.lock().await;
+    // It may have been deleted meanwhile.
+    validate_existing_project_dir_no_symlinks(raw_path)?;
+    let mut registry = ProjectRegistry::load(&cfg_dir)?;
     let now = now_rfc3339();
     registry.record_opened(&canonical_dir, &project.title, &now);
     let _ = registry.save(&cfg_dir)?;
@@ -274,6 +276,11 @@ pub(crate) async fn delete_project_tool(
     raw_path: &str,
     confirm_title: &str,
 ) -> Result<Value, DaemonError> {
+    let canonical_target = validate_existing_project_dir_no_symlinks(raw_path)?;
+    // Held until the folder is gone, so that no request reopens the Project, edits it or starts a
+    // job for it in between.
+    let slot = state.project_slot(&canonical_target).await;
+    let project_hold = slot.hold().await;
     let _reg_guard = state.registry_lock.lock().await;
     let canonical_target = validate_existing_project_dir_no_symlinks(raw_path)?;
 
@@ -352,39 +359,29 @@ pub(crate) async fn delete_project_tool(
 
     let mut without_target = registry.clone();
     let _ = without_target.remove_project(&canonical_target);
-    {
-        // Held until the folder is gone, so that no request reopens the Project or writes to it in
-        // between.
-        let mut sessions_guard = state.sessions.lock().await;
-        let session = sessions_guard.get(&canonical_target).cloned();
-        let _session_guard = match &session {
-            Some(session) => Some(session.lock().await),
-            None => None,
+    // The registry goes first. If the daemon stops half-way, the Project is still where the
+    // user left it and can be opened again, instead of listed but gone.
+    without_target.save(&cfg_dir)?;
+    if let Err(source) = fs::rename(&canonical_target, &trash_dest) {
+        let move_error = DaemonError::Io {
+            path: canonical_target.clone(),
+            source,
         };
-        // The registry goes first. If the daemon stops half-way, the Project is still where the
-        // user left it and can be opened again, instead of listed but gone.
-        without_target.save(&cfg_dir)?;
-        if let Err(source) = fs::rename(&canonical_target, &trash_dest) {
-            let move_error = DaemonError::Io {
-                path: canonical_target.clone(),
-                source,
-            };
-            return Err(match registry.save(&cfg_dir) {
-                Ok(_) => move_error,
-                Err(registry_error) => DaemonError::InvalidProjectLifecycle {
-                    reason: format!(
-                        "the Project could not be moved to the trash ({move_error}) and is still \
-                         in `{}`, but it could not be put back in the Project list \
-                         ({registry_error}); open it from that folder to list it again",
-                        canonical_target.display()
-                    ),
-                },
-            });
-        }
-        sessions_guard.remove(&canonical_target);
+        return Err(match registry.save(&cfg_dir) {
+            Ok(_) => move_error,
+            Err(registry_error) => DaemonError::InvalidProjectLifecycle {
+                reason: format!(
+                    "the Project could not be moved to the trash ({move_error}) and is still \
+                     in `{}`, but it could not be put back in the Project list \
+                     ({registry_error}); open it from that folder to list it again",
+                    canonical_target.display()
+                ),
+            },
+        });
     }
 
     state.invalidate_project_caches(&canonical_target).await;
+    drop(project_hold);
     state
         .chats
         .cleanup_idle_threads_for_project(&canonical_target)
