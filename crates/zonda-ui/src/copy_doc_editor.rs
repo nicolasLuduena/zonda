@@ -539,6 +539,13 @@ impl CopyDocEditorState {
         self.dirty || self.first_reachable_kept_draft().is_some()
     }
 
+    /// Whether text typed in the Project at `project_dir` is kept while another one is open.
+    pub(crate) fn keeps_draft_of(&self, project_dir: &Path) -> bool {
+        self.kept_drafts
+            .iter()
+            .any(|draft| draft.project_dir == project_dir)
+    }
+
     /// `(deliverable_id, copy_doc_id)` of an unsaved draft that is one click away but not on screen.
     pub(crate) fn first_reachable_kept_draft(&self) -> Option<(&str, &str)> {
         self.kept_drafts
