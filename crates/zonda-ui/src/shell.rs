@@ -12178,6 +12178,7 @@ mod tests {
 
         // Each request waits for its own answer, and somebody else's edit is not one of them.
         state.trigger_undo_action();
+        assert!(state.is_copy_doc_work_in_flight());
         type_copy(&mut state, "Saved");
         state.trigger_save_copy_doc();
         state.apply_bridge_event(mirror_synced(mirror.clone(), false));
@@ -13096,6 +13097,7 @@ mod tests {
         let other = make_test_mirror(Path::new("/tmp/copy-doc-other-proj"), "Other");
         state.apply_bridge_event(projects_updated(Some(other)));
         assert!(!state.copy_doc_tx_in_flight());
+        state.trigger_undo_action();
         state.apply_bridge_event(BridgeEvent::Reply {
             request_id: late_id,
             event: Box::new(mirror_synced(
@@ -13107,6 +13109,7 @@ mod tests {
             state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
             Some(Path::new("/tmp/copy-doc-other-proj"))
         );
+        assert!(state.is_copy_doc_work_in_flight());
     }
 
     #[test]
