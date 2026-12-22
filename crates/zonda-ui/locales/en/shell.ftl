@@ -152,6 +152,7 @@ slide-strip-card-tooltip = Select page { $index }: { $name } ({ $width } × { $h
 slide-strip-tx-add-page = Add page
 slide-strip-tx-reorder-page = Reorder page
 tx-dispatch-failed = Could not apply edit: { $reason }
+edit-refused-other-project = Not applied: “{ $project }” is no longer the open project, and neither project was changed. Open “{ $project }” and try again.
 
 # 120Hz In-Process Video Playback, Transport & HUD Telemetry (U4c)
 pane-canvas-video-title = Video Viewport & Transport
@@ -494,6 +495,7 @@ copy-doc-recoverable-source = { $title } ({ $path }) in { $project }
 copy-doc-recoverable-copy-btn = Copy text
 copy-doc-recoverable-discard-btn = Discard draft
 copy-doc-recoverable-copy-failed = Could not copy the draft. Try again, or select the text and copy it.
+copy-doc-save-refused-other-project = Not saved: “{ $project }” is no longer the open project. Your text is kept as an unsaved draft there. Open “{ $project }” to save it.
 copy-doc-editor-placeholder = Write Markdown copy, hooks, captions, or scripts…
 copy-doc-editor-aria-label = Markdown Copy Doc editor
 copy-doc-guides-heading = Character limits

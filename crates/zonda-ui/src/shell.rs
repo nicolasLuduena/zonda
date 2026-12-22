@@ -48,8 +48,8 @@ use crate::copy_doc_editor::{
 };
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
-    CommandRegistryResponse, DaemonBridge, DaemonPaths, ReadOnlyMirror, RegistryEntry,
-    SnapshotFrameKey, SnapshotRenderTarget, WorkspaceContextPayload,
+    CommandRegistryResponse, DaemonBridge, DaemonPaths, NO_ACTIVE_PROJECT_ERR_KEY, ReadOnlyMirror,
+    RegistryEntry, SnapshotFrameKey, SnapshotRenderTarget, WorkspaceContextPayload,
 };
 use crate::deliverables::{
     DeliverableActionError, DeliverableCompositionKind, DeliverableListItem,
@@ -509,6 +509,11 @@ pub(crate) struct ShellState {
     matte_start_in_flight: bool,
     next_untitled_index: u32,
     error_banner: Option<String>,
+    /// The last message about a refused edit, to tell it from other text in `error_banner`.
+    refused_edit_notice: Option<String>,
+    /// The Project still on screen after `poll` applied a switch to another one, and the view
+    /// rebuild count at that time. Input waiting in the same frame was aimed at this Project.
+    left_project: Option<(PathBuf, u64)>,
     pub(crate) headless: bool,
     pub(crate) layout: WorkspaceLayout,
     dragging_splitter: Option<SplitterHandle>,
@@ -802,6 +807,8 @@ impl ShellState {
             matte_start_in_flight: false,
             next_untitled_index: 1,
             error_banner: None,
+            refused_edit_notice: None,
+            left_project: None,
             headless,
             layout,
             dragging_splitter: None,
@@ -1324,6 +1331,8 @@ impl ShellState {
                     self.transcript_panel.reset();
                     self.pending_transcript_cut = None;
                     self.transcript_undo_pending = false;
+                    self.pending_select_page_id = None;
+                    self.pending_select_clip = None;
                     self.restore_in_flight = false;
                     self.video_hud_cache = VideoHudCache::default();
                     self.layout.selection_mut().selected_deliverable_id = None;
@@ -1382,7 +1391,11 @@ impl ShellState {
                 if project_changed || social_copy_catalog.is_some() {
                     self.social_copy_catalog = social_copy_catalog;
                 }
-                self.error_banner = None;
+                // A refused edit can be followed at once by another update (a second switch, or the
+                // list refresh after an agent's switch), which must not hide it unread.
+                if self.error_banner != self.refused_edit_notice {
+                    self.error_banner = None;
+                }
                 self.time_travel.set_error(None);
                 if project_changed {
                     self.time_travel.clear_for_project_switch();
@@ -2361,6 +2374,10 @@ impl ShellState {
                     .lookup_args("external-mcp-notice-removed", &args);
                 self.external_mcp.set_notice(Some(notice));
             }
+            BridgeEvent::EditRefused { command } => {
+                self.apply_refused_edit(*command);
+                return;
+            }
             BridgeEvent::ActionError { kind, reason } => {
                 if kind == BridgeActionErrorKind::ExportJob {
                     self.export_starts_pending = self.export_starts_pending.saturating_sub(1);
@@ -3039,9 +3056,7 @@ impl ShellState {
                 self.deliverables_create_input = TextEdit::default();
                 self.deliverables_panel
                     .set_pending_select(created.deliverable_id);
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx {
-                    transaction: created.transaction,
-                });
+                self.dispatch_tx(created.transaction);
             }
             Err(err) => {
                 let reason = localize_deliverable_action_error(&self.catalog, &err);
@@ -3080,7 +3095,7 @@ impl ShellState {
             Ok(tx) => {
                 self.deliverables_panel.cancel_rename();
                 self.deliverables_rename_input = TextEdit::default();
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.dispatch_tx(tx);
             }
             Err(DeliverableActionError::UnchangedName { id: _ }) => {
                 self.cancel_rename_deliverable();
@@ -3173,7 +3188,7 @@ impl ShellState {
             tx_label,
         ) {
             Ok(tx) => {
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.dispatch_tx(tx);
             }
             Err(err) => {
                 let reason = localize_layer_tree_action_error(&self.catalog, &err);
@@ -3202,7 +3217,7 @@ impl ShellState {
             tx_label,
         ) {
             Ok(tx) => {
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.dispatch_tx(tx);
             }
             Err(err) => {
                 let reason = localize_layer_tree_action_error(&self.catalog, &err);
@@ -3233,7 +3248,7 @@ impl ShellState {
             tx_label,
         ) {
             Ok(tx) => {
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.dispatch_tx(tx);
             }
             Err(
                 LayerTreeActionError::LayerLocked { layer_id: _ }
@@ -3285,7 +3300,7 @@ impl ShellState {
             tx_label,
         ) {
             self.pending_select_clip = Some((sel.track_id, new_clip_id));
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3323,7 +3338,7 @@ impl ShellState {
             target_in,
             tx_label,
         ) {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3361,7 +3376,7 @@ impl ShellState {
             target_dur,
             tx_label,
         ) {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3399,7 +3414,7 @@ impl ShellState {
             target_in,
             tx_label,
         ) {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3426,7 +3441,7 @@ impl ShellState {
             &sel.clip_id,
             tx_label,
         ) {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3511,7 +3526,7 @@ impl ShellState {
         if let Some(tx) =
             build_inspector_transform_tx(&comp_id, &page_id, &layer_id, transform, tx_label)
         {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3526,7 +3541,7 @@ impl ShellState {
         if let Some(tx) =
             build_inspector_layer_opacity_tx(&comp_id, &page_id, &layer_id, opacity, tx_label)
         {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3552,7 +3567,7 @@ impl ShellState {
             next_size,
             tx_label,
         ) {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3567,7 +3582,7 @@ impl ShellState {
         if let Some(tx) =
             build_inspector_clip_opacity_tx(&comp_id, &track_id, &clip_id, opacity, tx_label)
         {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3582,7 +3597,7 @@ impl ShellState {
         if let Some(tx) =
             build_inspector_shape_fill_tx(&comp_id, &page_id, &layer_id, fill, tx_label)
         {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3597,7 +3612,7 @@ impl ShellState {
         if let Some(tx) =
             build_inspector_shape_stroke_tx(&comp_id, &page_id, &layer_id, stroke, tx_label)
         {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3616,7 +3631,7 @@ impl ShellState {
             corner_radius,
             tx_label,
         ) {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -3630,7 +3645,7 @@ impl ShellState {
                 project, &comp_id, &page_id, preset, layer_name, tx_label,
             ) {
                 Ok(tx) => {
-                    self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                    self.dispatch_tx(tx);
                 }
                 Err(err) => {
                     self.error_banner =
@@ -3655,7 +3670,7 @@ impl ShellState {
             tx_label,
         ) {
             Ok(tx) => {
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+                self.dispatch_tx(tx);
             }
             Err(err) => {
                 self.error_banner = Some(localize_layer_tree_action_error(&self.catalog, &err));
@@ -3905,7 +3920,14 @@ impl ShellState {
             Ok(request) => {
                 self.cancel_inpaint_mask_overlay();
                 self.error_banner = None;
-                self.dispatch_bridge_command(BridgeCommand::StartInpaintEdit { request });
+                let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::MediaJob)
+                else {
+                    return;
+                };
+                self.dispatch_bridge_command(BridgeCommand::StartInpaintEdit {
+                    project_dir,
+                    request,
+                });
             }
             Err(err) => {
                 self.error_banner = Some(self.catalog.lookup(err.message_key()));
@@ -4060,7 +4082,7 @@ impl ShellState {
             } => {
                 self.pending_layer_preview = Some((comp_id, page_id, layer_id.clone(), transform));
                 self.apply_live_canvas_preview(&layer_id, transform);
-                self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction });
+                self.dispatch_tx(transaction);
             }
             DragCommitOutcome::NoOp | DragCommitOutcome::Cancelled => {
                 self.restore_committed_canvas_scene();
@@ -4095,7 +4117,7 @@ impl ShellState {
             build_add_page_transaction(comp_id, pages, active.page_index, new_name, tx_label)
         {
             self.pending_select_page_id = Some(new_page_id);
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -4124,7 +4146,7 @@ impl ShellState {
         if let Some(tx) =
             build_reorder_page_transaction(comp_id, pages, &active.page_id, target_idx, tx_label)
         {
-            self.dispatch_bridge_command(BridgeCommand::DispatchTx { transaction: tx });
+            self.dispatch_tx(tx);
         }
     }
 
@@ -4439,14 +4461,116 @@ impl ShellState {
         }
     }
 
+    /// The Project an edit made now belongs to: the one on screen, which the bridge may already
+    /// have left. Without one, the edit fails here like any other failed `kind`. An edit aimed at a
+    /// Project that this very frame replaces is refused here, before it leaves anything pending in
+    /// the new one.
+    fn edited_project_dir(&mut self, kind: BridgeActionErrorKind) -> Option<PathBuf> {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return None;
+        }
+        let project_dir = self
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
+        if project_dir.is_none() {
+            self.apply_bridge_event(BridgeEvent::ActionError {
+                kind,
+                reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
+            });
+        }
+        project_dir
+    }
+
+    fn refuse_edit_of_left_project(&mut self, message_key: &str) -> bool {
+        let Some((left_dir, _)) = self.left_project.clone() else {
+            return false;
+        };
+        // The new Project had nothing pending yet, so these are the refused edit's.
+        self.pending_select_page_id = None;
+        self.pending_select_clip = None;
+        self.pending_layer_preview = None;
+        self.deliverables_panel.reset();
+        self.show_refused_edit(&left_dir, message_key);
+        true
+    }
+
+    /// Notes which Project the screen still shows when `poll` replaced `prev_dir`.
+    fn note_left_project(&mut self, prev_dir: Option<PathBuf>) {
+        let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
+        if let Some((left_dir, _)) = &self.left_project {
+            if active_dir == Some(left_dir.as_path()) {
+                self.left_project = None;
+            }
+        } else if let Some(prev_dir) = prev_dir
+            && active_dir != Some(prev_dir.as_path())
+        {
+            self.left_project = Some((prev_dir, self.view_rebuilds.count()));
+        }
+    }
+
+    fn dispatch_tx(&mut self, transaction: zonda_proto::Transaction) {
+        if let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Transaction) {
+            self.dispatch_bridge_command(BridgeCommand::DispatchTx {
+                project_dir,
+                transaction,
+            });
+        }
+    }
+
+    /// The bridge refused `command` because its Project is no longer the open one. The switch that
+    /// caused this has already reset everything the edit left pending, so what the open Project
+    /// has pending is not touched.
+    fn apply_refused_edit(&mut self, command: BridgeCommand) {
+        let Some(project_dir) = command.project_dir() else {
+            return;
+        };
+        let is_copy_doc_save = matches!(
+            &command,
+            BridgeCommand::DispatchTx { transaction, .. }
+                if transaction
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, zonda_proto::Command::UpdateCopyDoc { .. }))
+        );
+        let message_key = if is_copy_doc_save {
+            "copy-doc-save-refused-other-project"
+        } else {
+            "edit-refused-other-project"
+        };
+        self.show_refused_edit(project_dir, message_key);
+        // The composer was emptied when the prompt was sent, and it is the same for every Project.
+        if let BridgeCommand::SendChatPrompt { prompt, .. } = command
+            && self.chat_input.text.is_empty()
+        {
+            self.chat_input = TextEdit::default();
+            self.chat_input.text = prompt;
+        }
+    }
+
+    fn show_refused_edit(&mut self, project_dir: &Path, message_key: &str) {
+        let title = self
+            .recent_projects
+            .iter()
+            .find(|entry| Path::new(&entry.path) == project_dir)
+            .map(|entry| entry.title.clone())
+            .or_else(|| Some(project_dir.file_name()?.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let mut args = FluentArgs::new();
+        args.set("project", title);
+        let msg = self.catalog.lookup_args(message_key, &args);
+        self.refused_edit_notice = Some(msg.clone());
+        self.error_banner = Some(msg);
+    }
+
     fn dispatch_bridge_command(&mut self, cmd: BridgeCommand) {
         if matches!(
             cmd,
             BridgeCommand::DispatchTx { .. }
                 | BridgeCommand::DispatchTranscriptCut { .. }
                 | BridgeCommand::DispatchTranscriptCutTracked { .. }
-                | BridgeCommand::Undo
-                | BridgeCommand::Redo
+                | BridgeCommand::Undo { .. }
+                | BridgeCommand::Redo { .. }
                 | BridgeCommand::RestoreSnapshot { .. }
                 | BridgeCommand::UndoChatTurn { .. }
                 | BridgeCommand::ApplyBrandKit { .. }
@@ -4545,6 +4669,9 @@ impl ShellState {
         if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
             return;
         }
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ImportMedia) else {
+            return;
+        };
         let raw_input = self.media_import_input.text.trim().to_string();
         let used_typed = !raw_input.is_empty();
         let candidate_raw = if used_typed {
@@ -4562,7 +4689,10 @@ impl ShellState {
                 } else {
                     self.media_pending_import_path = None;
                 }
-                self.dispatch_media_bridge_command(BridgeCommand::ImportMedia { source_path });
+                self.dispatch_media_bridge_command(BridgeCommand::ImportMedia {
+                    project_dir,
+                    source_path,
+                });
             }
             Err(err) => {
                 self.smart_media_panel.set_notice(None);
@@ -4576,6 +4706,9 @@ impl ShellState {
         if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
             return;
         }
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::RelinkMedia) else {
+            return;
+        };
         let raw_input = self.media_relink_input.text.trim().to_string();
         let used_typed = !raw_input.is_empty();
         let candidate_raw = if used_typed {
@@ -4594,6 +4727,7 @@ impl ShellState {
                     self.media_pending_relink_path = None;
                 }
                 self.dispatch_media_bridge_command(BridgeCommand::RelinkMissingMedia {
+                    project_dir,
                     search_dir,
                     require_checksum_match: false,
                 });
@@ -4610,7 +4744,12 @@ impl ShellState {
         if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
             return;
         }
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ConsolidateMedia)
+        else {
+            return;
+        };
         self.dispatch_media_bridge_command(BridgeCommand::ConsolidateMedia {
+            project_dir,
             media_ids: Vec::new(),
         });
     }
@@ -4792,8 +4931,13 @@ impl ShellState {
     pub(crate) fn trigger_cancel_media_job(&mut self, job_id: String) {
         self.providers_drawer.set_error_message(None);
         self.video_gen_drawer.set_error_message(None);
-        self.bridge
-            .send_async(BridgeCommand::CancelMediaJob { job_id });
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::MediaJob) else {
+            return;
+        };
+        self.bridge.send_async(BridgeCommand::CancelMediaJob {
+            project_dir,
+            job_id,
+        });
     }
 
     pub(crate) fn has_matte_segment_tool(&self) -> bool {
@@ -4819,9 +4963,14 @@ impl ShellState {
             return;
         }
         self.error_banner = None;
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::MediaJob) else {
+            return;
+        };
         self.matte_start_in_flight = true;
-        self.bridge
-            .send_async(BridgeCommand::StartMatteSegmentJob { request });
+        self.bridge.send_async(BridgeCommand::StartMatteSegmentJob {
+            project_dir,
+            request,
+        });
     }
 
     fn trigger_remove_background_for_selected_layer(&mut self) {
@@ -4921,8 +5070,14 @@ impl ShellState {
             Ok(request) => {
                 self.image_gen_drawer.set_error_message(None);
                 self.image_gen_drawer.set_status_message(None);
-                self.bridge
-                    .send_async(BridgeCommand::StartImageGen { request });
+                let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::MediaJob)
+                else {
+                    return;
+                };
+                self.bridge.send_async(BridgeCommand::StartImageGen {
+                    project_dir,
+                    request,
+                });
             }
             Err(err_key) => {
                 let msg = self.catalog.lookup(err_key);
@@ -5072,8 +5227,14 @@ impl ShellState {
         match self.video_gen_drawer.build_request() {
             Ok(request) => {
                 self.video_gen_drawer.set_error_message(None);
-                self.bridge
-                    .send_async(BridgeCommand::StartVideoGen { request });
+                let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::MediaJob)
+                else {
+                    return;
+                };
+                self.bridge.send_async(BridgeCommand::StartVideoGen {
+                    project_dir,
+                    request,
+                });
             }
             Err(err_key) => {
                 let msg = self.catalog.lookup(err_key);
@@ -5083,6 +5244,12 @@ impl ShellState {
         }
     }
     fn trigger_start_planned_exports(&mut self) {
+        if self.active_mirror.is_none() {
+            return;
+        }
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ExportJob) else {
+            return;
+        };
         let Some(mirror) = &self.active_mirror else {
             return;
         };
@@ -5092,6 +5259,7 @@ impl ShellState {
         for (deliverable_id, profile) in planned {
             // Keep UI thread strictly non-blocking so 120Hz frame budget (<= 8.33 ms) holds.
             self.bridge.send_async(BridgeCommand::StartExportJob {
+                project_dir: project_dir.clone(),
                 deliverable_id,
                 format: profile.format(),
                 output_name: None,
@@ -5101,8 +5269,13 @@ impl ShellState {
 
     fn trigger_cancel_export_job(&mut self, job_id: String) {
         self.error_banner = None;
-        self.bridge
-            .send_async(BridgeCommand::CancelExportJob { job_id });
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ExportJob) else {
+            return;
+        };
+        self.bridge.send_async(BridgeCommand::CancelExportJob {
+            project_dir,
+            job_id,
+        });
     }
 
     fn trigger_reveal_export_output(&mut self, raw_path: String) {
@@ -5304,11 +5477,23 @@ impl ShellState {
     }
 
     fn trigger_apply_brand_kit(&mut self, brand_kit_id: String) {
-        self.dispatch_bridge_command(BridgeCommand::ApplyBrandKit { brand_kit_id });
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ApplyBrandKit)
+        else {
+            return;
+        };
+        self.dispatch_bridge_command(BridgeCommand::ApplyBrandKit {
+            project_dir,
+            brand_kit_id,
+        });
     }
 
     fn trigger_apply_platform_preset(&mut self, composition_id: String, preset_id: String) {
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ApplyPlatformPreset)
+        else {
+            return;
+        };
         self.dispatch_bridge_command(BridgeCommand::ApplyPlatformPreset {
+            project_dir,
             composition_id,
             preset_id,
         });
@@ -5386,11 +5571,20 @@ impl ShellState {
         let scope = self
             .skills_panel
             .effective_toggle_scope(&skill_id, self.active_mirror.is_some());
+        if scope == SkillToggleScope::Project
+            && self.refuse_edit_of_left_project("edit-refused-other-project")
+        {
+            return;
+        }
         let Some(request_gen) = self.skills_panel.begin_toggle(&skill_id) else {
             return;
         };
         self.error_banner = None;
         let cmd = BridgeCommand::ToggleSkill {
+            project_dir: self
+                .active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf()),
             skill_id,
             enabled: !current_enabled,
             scope,
@@ -5676,9 +5870,13 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_time_travel_checkpoint(&mut self) {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return;
+        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let raw = self.time_travel_label_input.text.clone();
         let label = if raw.trim().is_empty() && !raw.chars().any(char::is_control) {
             let mut args = FluentArgs::new();
@@ -5697,14 +5895,17 @@ impl ShellState {
         };
         self.time_travel.set_error(None);
         self.time_travel_label_input = TextEdit::default();
-        self.dispatch_bridge_command(BridgeCommand::CreateSnapshot { label });
+        self.dispatch_bridge_command(BridgeCommand::CreateSnapshot { project_dir, label });
     }
 
     pub(crate) fn trigger_restore_time_travel_snapshot(&mut self, snapshot_id: String) {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return;
+        }
         if self.restore_in_flight {
             return;
         }
-        if self.active_mirror.is_none() {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             let reason = self.catalog.lookup("time-travel-err-no-active-project");
             let mut args = FluentArgs::new();
             args.set("reason", reason);
@@ -5714,7 +5915,8 @@ impl ShellState {
             self.error_banner = Some(msg.clone());
             self.time_travel.set_error(Some(msg));
             return;
-        }
+        };
+        let project_dir = mirror.project_dir().to_path_buf();
         if let Some(err_key) = snapshot_id_error_key(&snapshot_id) {
             let reason = self.catalog.lookup(err_key);
             let mut args = FluentArgs::new();
@@ -5760,8 +5962,10 @@ impl ShellState {
         self.time_travel.set_notice(None);
         self.restore_in_flight = true;
         // Never block the 120Hz UI thread waiting on snapshot restore HTTP + SQLite I/O.
-        self.bridge
-            .send_async(BridgeCommand::RestoreSnapshot { snapshot_id });
+        self.bridge.send_async(BridgeCommand::RestoreSnapshot {
+            project_dir,
+            snapshot_id,
+        });
     }
 
     pub(crate) fn trigger_undo_action(&mut self) {
@@ -5774,7 +5978,10 @@ impl ShellState {
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
         self.pending_copy_notice = None;
-        self.send_copy_doc_request(CopyDocRequest::History, BridgeCommand::Undo);
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Undo) else {
+            return;
+        };
+        self.send_copy_doc_request(CopyDocRequest::History, BridgeCommand::Undo { project_dir });
     }
 
     pub(crate) fn trigger_redo_action(&mut self) {
@@ -5787,7 +5994,10 @@ impl ShellState {
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
         self.pending_copy_notice = None;
-        self.send_copy_doc_request(CopyDocRequest::History, BridgeCommand::Redo);
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Redo) else {
+            return;
+        };
+        self.send_copy_doc_request(CopyDocRequest::History, BridgeCommand::Redo { project_dir });
     }
 
     fn set_copy_doc_edit_text(&mut self, text: String) {
@@ -5958,10 +6168,16 @@ impl ShellState {
         if self.copy_doc_tx_in_flight() {
             return;
         }
+        if self.refuse_edit_of_left_project("copy-doc-save-refused-other-project") {
+            return;
+        }
         self.force_sync_copy_doc_draft_from_input();
         if !self.copy_doc_editor.is_dirty() {
             return;
         }
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Transaction) else {
+            return;
+        };
         let tx_label = self.catalog.lookup("copy-doc-tx-update");
         match self.copy_doc_editor.build_save_transaction(tx_label) {
             Ok(tx) => {
@@ -5980,7 +6196,10 @@ impl ShellState {
                 self.dismiss_turn_compare();
                 self.send_copy_doc_request(
                     CopyDocRequest::Save,
-                    BridgeCommand::DispatchTx { transaction: tx },
+                    BridgeCommand::DispatchTx {
+                        project_dir,
+                        transaction: tx,
+                    },
                 );
             }
             Err(err_key) => {
@@ -6048,6 +6267,9 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_generate_voiceover(&mut self) {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return;
+        }
         if self.pending_audio_synth.is_some() {
             return;
         }
@@ -6097,6 +6319,9 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_copy_doc(&mut self) {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return;
+        }
         if self.copy_doc_tx_in_flight() {
             return;
         }
@@ -6138,8 +6363,15 @@ impl ShellState {
                     copy_doc_id: doc.id.clone(),
                 };
                 self.pending_select_copy_doc_id = Some(doc.id);
+                let project_dir = mirror.project_dir().to_path_buf();
                 self.dismiss_turn_compare();
-                self.send_copy_doc_request(request, BridgeCommand::DispatchTx { transaction: tx });
+                self.send_copy_doc_request(
+                    request,
+                    BridgeCommand::DispatchTx {
+                        project_dir,
+                        transaction: tx,
+                    },
+                );
             }
             Err(err_key) => {
                 self.pending_copy_notice = None;
@@ -6159,6 +6391,11 @@ impl ShellState {
         if self.copy_doc_tx_in_flight() {
             return;
         }
+        let Some(project_dir) =
+            self.edited_project_dir(BridgeActionErrorKind::InstantiateCopyTemplate)
+        else {
+            return;
+        };
         self.force_sync_copy_doc_draft_from_input();
         let active_doc_id = self
             .copy_doc_editor
@@ -6178,6 +6415,7 @@ impl ShellState {
                 template_name,
             },
             BridgeCommand::InstantiateCopyTemplate {
+                project_dir,
                 deliverable_id,
                 template_id,
                 copy_doc_id: active_doc_id,
@@ -6419,7 +6657,7 @@ fn handle_palette_key(s: &mut ShellState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
-fn is_undo_or_redo_shortcut(ev: &KeyEvent) -> Option<BridgeCommand> {
+fn is_undo_or_redo_shortcut(ev: &KeyEvent) -> Option<PaletteAction> {
     if ev.mods.alt {
         return None;
     }
@@ -6430,9 +6668,9 @@ fn is_undo_or_redo_shortcut(ev: &KeyEvent) -> Option<BridgeCommand> {
         return None;
     }
     if ev.mods.shift {
-        Some(BridgeCommand::Redo)
+        Some(PaletteAction::Redo)
     } else {
-        Some(BridgeCommand::Undo)
+        Some(PaletteAction::Undo)
     }
 }
 
@@ -6654,20 +6892,16 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
     // widgets keep their own text Undo/Redo while unfocused Mod+Z / Mod+Shift+Z dispatch project
     // Undo/Redo through `zondad` when enabled in the command registry.
     if !s.has_blocking_modal()
-        && let Some(cmd) = is_undo_or_redo_shortcut(ev)
+        && let Some(action) = is_undo_or_redo_shortcut(ev)
     {
-        let command_id = match cmd {
-            BridgeCommand::Undo => "edit.undo",
-            BridgeCommand::Redo => "edit.redo",
+        let command_id = match action {
+            PaletteAction::Undo => "edit.undo",
+            PaletteAction::Redo => "edit.redo",
             _ => return false,
         };
         if s.is_daemon_command_enabled(command_id) {
             instant_tx!();
-            match cmd {
-                BridgeCommand::Undo => s.trigger_undo_action(),
-                BridgeCommand::Redo => s.trigger_redo_action(),
-                other => s.dispatch_bridge_command(other),
-            }
+            s.execute_palette_action(action, None);
             return true;
         }
     }
@@ -6846,6 +7080,9 @@ impl TranscriptHost for ShellState {
     }
 
     fn transcript_dispatch_cut(&mut self) {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return;
+        }
         if self.transcript_panel.is_cut_pending() {
             return;
         }
@@ -6910,14 +7147,21 @@ impl TranscriptHost for ShellState {
     }
 
     fn transcript_dispatch_undo(&mut self) {
-        if !matches!(self.status, DaemonStatus::Connected { .. }) || self.active_mirror.is_none() {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
             return;
         }
+        if !matches!(self.status, DaemonStatus::Connected { .. }) {
+            return;
+        }
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let project_dir = mirror.project_dir().to_path_buf();
         self.dismiss_turn_compare();
         self.transcript_panel.set_error(None);
         self.transcript_panel.set_notice(None);
         self.transcript_undo_pending = true;
-        self.bridge.send_async(BridgeCommand::Undo);
+        self.bridge.send_async(BridgeCommand::Undo { project_dir });
     }
 
     fn transcript_kit(&self) -> rune_kit_core::Kit {
@@ -7065,9 +7309,16 @@ fn send_chat_config_update(
     value: Option<String>,
     fallback_permission_policy: Option<crate::chat::ChatFallbackPermissionPolicy>,
 ) {
-    if s.active_mirror.is_none() || !matches!(s.status, DaemonStatus::Connected { .. }) {
+    if s.refuse_edit_of_left_project("edit-refused-other-project") {
         return;
     }
+    if !matches!(s.status, DaemonStatus::Connected { .. }) {
+        return;
+    }
+    let Some(mirror) = s.active_mirror.as_ref() else {
+        return;
+    };
+    let project_dir = mirror.project_dir().to_path_buf();
     let thread_id = match s.chat.active_thread().map(|t| t.id.clone()) {
         Some(thread_id) => thread_id,
         None => match s.chat.preferred_thread_id().map(ToOwned::to_owned) {
@@ -7077,6 +7328,7 @@ fn send_chat_config_update(
     };
     let profile = s.chat.selected_profile();
     let cmd = BridgeCommand::SetChatConfig {
+        project_dir,
         thread_id,
         profile,
         config_id,
@@ -7270,14 +7522,23 @@ impl ChatHost for ShellState {
     }
 
     fn chat_select_thread(&mut self, thread_id: String) {
-        self.bridge
-            .send_async(BridgeCommand::SelectChatThread { thread_id });
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Chat) else {
+            return;
+        };
+        self.bridge.send_async(BridgeCommand::SelectChatThread {
+            project_dir,
+            thread_id,
+        });
     }
 
     fn chat_start_new_thread(&mut self) {
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Chat) else {
+            return;
+        };
         let profile = self.chat.selected_profile();
         self.chat.set_preferred_thread_id(None);
         self.bridge.send_async(BridgeCommand::StartChatThread {
+            project_dir,
             profile,
             thread_id: None,
             title: None,
@@ -7293,9 +7554,16 @@ impl ChatHost for ShellState {
     }
 
     fn chat_submit_prompt(&mut self) {
-        if self.active_mirror.is_none() || self.chat.is_turn_running() || self.chat_submit_pending {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
             return;
         }
+        if self.chat.is_turn_running() || self.chat_submit_pending {
+            return;
+        }
+        let Some(mirror) = self.active_mirror.as_ref() else {
+            return;
+        };
+        let project_dir = mirror.project_dir().to_path_buf();
         let trimmed = self.chat_input.text.trim().to_string();
         if !self.chat.can_submit_prompt(&self.chat_input.text) {
             return;
@@ -7320,6 +7588,7 @@ impl ChatHost for ShellState {
         };
         let profile = self.chat.active_profile();
         self.bridge.send_async(BridgeCommand::SendChatPrompt {
+            project_dir,
             existing_thread_id,
             create_thread_id,
             profile,
@@ -7336,10 +7605,15 @@ impl ChatHost for ShellState {
         if !self.chat.is_turn_running() {
             return;
         }
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Chat) else {
+            return;
+        };
         self.chat.set_cancel_requested(true);
         self.chat.clear_permissions(&thread_id, None);
-        self.bridge
-            .send_async(BridgeCommand::CancelChatTurn { thread_id });
+        self.bridge.send_async(BridgeCommand::CancelChatTurn {
+            project_dir,
+            thread_id,
+        });
     }
 
     fn chat_answer_permission(&mut self, option_index: usize) {
@@ -7356,8 +7630,12 @@ impl ChatHost for ShellState {
         };
         let thread_id = prompt.thread_id.clone();
         let request_id = prompt.request.request_id.clone();
+        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::Chat) else {
+            return;
+        };
         self.chat.take_permission(&thread_id, &request_id);
         self.bridge.send_async(BridgeCommand::AnswerChatPermission {
+            project_dir,
             thread_id,
             request_id,
             option_id: Some(option_id),
@@ -7389,10 +7667,13 @@ impl ChatHost for ShellState {
     }
 
     fn chat_undo_turn(&mut self, thread_id: String, turn_id: String) {
+        if self.refuse_edit_of_left_project("edit-refused-other-project") {
+            return;
+        }
         if self.restore_in_flight {
             return;
         }
-        if self.active_mirror.is_none() {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             let reason = self.catalog.lookup("time-travel-err-no-active-project");
             let mut args = FluentArgs::new();
             args.set("reason", reason);
@@ -7400,7 +7681,8 @@ impl ChatHost for ShellState {
             self.error_banner = Some(msg.clone());
             self.chat.set_chat_error(Some(msg));
             return;
-        }
+        };
+        let project_dir = mirror.project_dir().to_path_buf();
         self.force_sync_copy_doc_draft_from_input();
         let turn_link = self
             .chat
@@ -7441,6 +7723,7 @@ impl ChatHost for ShellState {
         self.time_travel.set_notice(None);
         self.restore_in_flight = true;
         self.bridge.send_async(BridgeCommand::UndoChatTurn {
+            project_dir,
             thread_id,
             turn_id,
             pre_revision: link.pre_revision,
@@ -7519,6 +7802,11 @@ const CHAT_REPLY_STOP_TOP: f32 = 14.0;
 
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if let Some((_, rebuilds)) = &s.left_project
+        && *rebuilds != s.view_rebuilds.count()
+    {
+        s.left_project = None;
+    }
     let prev_updater_key = updater_top_bar_key(s);
     if let Some(updater) = s.updater.as_mut() {
         if updater.poll() {
@@ -7597,9 +7885,14 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
         }
     }
     if !events.is_empty() {
+        let prev_dir = s
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
         for ev in events {
             s.apply_bridge_event(ev);
         }
+        s.note_left_project(prev_dir);
         changed = true;
     }
     if s.follow_running_chat_turn() {
@@ -11991,6 +12284,186 @@ mod tests {
                 assert!(state.copy_doc_editor.is_dirty());
                 assert!(view_recoverable_drafts(&state).is_none());
             }
+        }
+    }
+
+    const DIR_B: &str = "/tmp/zonda-shell-unit-test-b";
+
+    /// Two Projects that share every ID, as a duplicated Project folder does.
+    fn projects_a_and_b() -> (ReadOnlyMirror, ReadOnlyMirror) {
+        let a = build_test_mirror(1, "Initial", "Script", false);
+        let b = altered_mirror(&a, DIR_B, |p| p.title = "Project B".to_string());
+        (a, b)
+    }
+
+    /// The one command that names a Project among those sent since the last call.
+    fn sent_edit(rec: &mut TestBridgeRecorder) -> Option<BridgeCommand> {
+        let mut edits = rec.drain_commands();
+        edits.retain(|cmd| cmd.project_dir().is_some());
+        assert!(edits.len() <= 1, "got {edits:?}");
+        edits.pop()
+    }
+
+    fn refused(command: BridgeCommand) -> BridgeEvent {
+        BridgeEvent::EditRefused {
+            command: Box::new(command),
+        }
+    }
+
+    #[test]
+    fn a_save_refused_after_a_switch_is_shown_and_stays_a_draft_of_its_project() {
+        for (locale, saying) in [("en", "Not saved"), ("es", "No se guardó")] {
+            let (a, b) = projects_a_and_b();
+            let (mut state, mut rec) = build_test_shell(locale, a.clone());
+
+            // Project B was clicked, but A is still on screen.
+            state.trigger_switch_project(PathBuf::from(DIR_B));
+            type_copy(&mut state, "Typed in A");
+            state.trigger_save_copy_doc();
+            let save = sent_edit(&mut rec).expect("save");
+            assert_eq!(save.project_dir(), Some(Path::new(UNIT_TEST_DIR)));
+            let request_id = state.copy_doc_requests[0].0;
+
+            state.apply_bridge_event(projects_updated(Some(b.clone())));
+            type_copy(&mut state, "Typed in B");
+            state.trigger_save_copy_doc();
+            let save_b = sent_edit(&mut rec).expect("save in B");
+            assert_eq!(save_b.project_dir(), Some(Path::new(DIR_B)));
+
+            state.apply_bridge_event(BridgeEvent::Reply {
+                request_id,
+                event: Box::new(refused(save)),
+            });
+            let banner = state.error_banner.clone().expect("visible message");
+            assert!(banner.contains(saying), "got {banner}");
+            assert!(banner.contains("zonda-shell-unit-test"), "got {banner}");
+            // B's own save is still waiting for its answer, and its text is untouched.
+            assert_eq!(state.copy_doc_requests.len(), 1);
+            assert!(state.pending_copy_notice.is_some());
+            assert_eq!(state.copy_doc_edit.text, "Typed in B");
+            let listed = state.copy_doc_editor.recoverable_drafts();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].text, "Typed in A");
+
+            // The list refresh that follows an agent's switch does not hide the message.
+            state.apply_bridge_event(projects_updated(Some(b)));
+            assert_eq!(state.error_banner.as_ref(), Some(&banner));
+
+            state.apply_bridge_event(projects_updated(Some(a)));
+            assert_eq!(state.error_banner.as_ref(), Some(&banner));
+            assert_eq!(state.copy_doc_edit.text, "Typed in A");
+            assert!(state.copy_doc_editor.is_dirty());
+            // The next edit clears it, like any other message.
+            state.trigger_save_copy_doc();
+            assert!(state.error_banner.is_none());
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_name_the_project_on_screen_and_a_refusal_names_it_by_title() {
+        for trigger in [
+            ShellState::trigger_undo_action,
+            ShellState::trigger_redo_action,
+            ShellState::transcript_dispatch_undo,
+        ] {
+            let (a, b) = projects_a_and_b();
+            let (mut state, mut rec) = build_test_shell("en", a);
+            state.trigger_switch_project(PathBuf::from(DIR_B));
+            trigger(&mut state);
+            let edit = sent_edit(&mut rec).expect("undo or redo");
+            assert_eq!(edit.project_dir(), Some(Path::new(UNIT_TEST_DIR)));
+
+            let mut switched = projects_updated(Some(b));
+            if let BridgeEvent::ProjectsUpdated { recent_projects, .. } = &mut switched {
+                recent_projects.push(
+                    serde_json::from_value(serde_json::json!({
+                        "path": UNIT_TEST_DIR,
+                        "title": "Spring Launch",
+                        "last_opened": "2026-12-15T00:00:00Z",
+                    }))
+                    .expect("recent project"),
+                );
+            }
+            state.apply_bridge_event(switched);
+            state.apply_bridge_event(refused(edit));
+            let banner = state.error_banner.as_deref().expect("visible message");
+            assert!(banner.contains("Spring Launch"), "got {banner}");
+            assert!(!state.transcript_undo_pending);
+
+            trigger(&mut state);
+            let edit = sent_edit(&mut rec).expect("undo or redo in B");
+            assert_eq!(edit.project_dir(), Some(Path::new(DIR_B)));
+        }
+    }
+
+    #[test]
+    fn input_waiting_in_the_frame_that_applies_a_switch_does_not_edit_the_new_project() {
+        let (a, b) = projects_a_and_b();
+        type Edit = fn(&mut ShellState);
+        let edits: [(&str, Edit); 8] = [
+            ("Not saved", ShellState::trigger_save_copy_doc),
+            ("Not applied", ShellState::trigger_undo_action),
+            ("Not applied", ShellState::trigger_redo_action),
+            ("Not applied", ShellState::trigger_create_copy_doc),
+            ("Not applied", ShellState::trigger_create_time_travel_checkpoint),
+            ("Not applied", |s| {
+                s.trigger_restore_time_travel_snapshot(SNAPSHOT_ID.to_string());
+            }),
+            ("Not applied", |s| {
+                s.trigger_apply_brand_kit("brand-kit".to_string());
+            }),
+            ("Not applied", |s| {
+                s.trigger_cancel_media_job("job-1".to_string());
+            }),
+        ];
+        for (saying, edit) in edits {
+            let (mut state, mut rec) = build_test_shell("en", a.clone());
+            let _ = state.view_rebuilds.record_rebuild();
+            type_copy(&mut state, "Typed in A");
+
+            // Rune polls first, then runs the input that was aimed at the old screen.
+            rec.push_event(projects_updated(Some(b.clone())));
+            assert!(poll(&mut state, 1.0, &mut Tx::default()));
+            assert!(sent_edit(&mut rec).is_none());
+            edit(&mut state);
+            assert!(sent_edit(&mut rec).is_none());
+            let banner = state.error_banner.as_deref().expect("visible message");
+            assert!(banner.contains(saying), "got {banner}");
+            assert!(banner.contains("zonda-shell-unit-test"), "got {banner}");
+            assert!(state.copy_doc_requests.is_empty());
+            assert!(!state.restore_in_flight);
+            assert_eq!(
+                state.copy_doc_editor.recoverable_drafts()[0].text,
+                "Typed in A"
+            );
+
+            // B is on screen from the next frame on.
+            let _ = state.view_rebuilds.record_rebuild();
+            poll(&mut state, 1.1, &mut Tx::default());
+            type_copy(&mut state, "Typed in B");
+            state.trigger_save_copy_doc();
+            let save = sent_edit(&mut rec).expect("save in B");
+            assert_eq!(save.project_dir(), Some(Path::new(DIR_B)));
+        }
+    }
+
+    #[test]
+    fn a_refused_chat_prompt_goes_back_to_an_empty_composer_only() {
+        for (typed_since, shown) in [("", "Make it blue"), ("Something new", "Something new")] {
+            let (a, b) = projects_a_and_b();
+            let (mut state, mut rec) = build_test_shell("en", a);
+            state.chat_input.text = "Make it blue".to_string();
+            state.chat_submit_prompt();
+            let prompt = sent_edit(&mut rec).expect("prompt");
+            assert_eq!(prompt.project_dir(), Some(Path::new(UNIT_TEST_DIR)));
+            assert_eq!(state.chat_input.text, "");
+
+            state.apply_bridge_event(projects_updated(Some(b)));
+            state.chat_input.text = typed_since.to_string();
+            state.apply_bridge_event(refused(prompt));
+            assert_eq!(state.chat_input.text, shown);
+            assert!(!state.chat_submit_pending);
+            assert!(state.error_banner.is_some());
         }
     }
 
