@@ -899,7 +899,7 @@ fn measure_resolved_text_natural_size(
     if !style.font_size.is_finite() || style.font_size <= 0.0 {
         return None;
     }
-    // The canvas already shows the fallback face; the diagnostic itself is reported by `zondad`.
+    // Only the size matters here: agents get the fallback from the layout diagnostics.
     if let Ok(TextMeasurement {
         size: [w, h],
         font_fallback: _,
