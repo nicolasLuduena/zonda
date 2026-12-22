@@ -214,7 +214,10 @@ async fn mirror_applies_all_diff_op_variants_identically_to_server_snapshot() {
 
     let snap = client.snapshot(&canonical).await.expect("snapshot");
     assert_eq!(mirror.revision(), snap.revision);
-    assert_eq!(mirror.project(), &snap.project);
+    // Diffs do not carry `updated_at`, which differs when a second passes after the baseline.
+    let mut expected = snap.project;
+    expected.updated_at = mirror.project().updated_at.clone();
+    assert_eq!(mirror.project(), &expected);
 
     daemon.shutdown().await.expect("shutdown");
 }
