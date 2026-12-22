@@ -1,7 +1,9 @@
 //! Bounded, panic-free validation of font files imported as [`MediaKind::Font`] Smart Media.
 //!
-//! Font files are untrusted input: every size, count, and offset is checked here before any
-//! shaping or rasterization code sees the bytes.
+//! Font files are untrusted input: the file size, the table directory and the counts that affect a
+//! whole font are checked here before any shaping or rasterization code sees the bytes. The rules in
+//! the layout tables are not checked: a valid font can still make shaping run almost without end,
+//! use a lot of memory or overflow the stack (#193).
 //!
 //! [`MediaKind::Font`]: crate::MediaKind::Font
 

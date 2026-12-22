@@ -58,8 +58,6 @@ Scene evaluation `eval(doc, t)` lives as a pure, deterministic function in `zond
 - `wgpu`, `wgpu-hal`, and `naga` land with the first `zonda-render` slice (`A2`).
 - `winit` and `parley_engine` land with the first `zonda-ui` slice (`U1`).
 
-One more override is not a Rune crate: `harfrust` points at `vendor/harfrust`, which is harfrust 0.12.0 plus `vendor/harfrust.patch`. The patch lets `zonda-render` limit the work and glyphs that shaping text in an untrusted Project Font may use, which upstream harfrust has no way to do. To update harfrust, apply the patch to the new version, or drop the override once upstream offers such a limit.
-
 Crates themselves are introduced when first used rather than scaffolded up front as empty shells.
 
 ## Alternatives Considered

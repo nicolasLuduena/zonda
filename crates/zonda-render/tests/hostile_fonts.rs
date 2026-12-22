@@ -1,4 +1,5 @@
-//! Small, valid Project fonts built to make rendering slow must finish quickly or be refused.
+//! Small, valid Project fonts whose outlines are built to make rasterizing slow must finish quickly
+//! or be refused. Fonts that make shaping slow are not covered: shaping has no work limit yet (#193).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,7 +14,7 @@ use zonda_doc::{
 };
 use zonda_render::{
     MAX_TEXT_GLYPHS, OffscreenGpu, ProjectFonts, RenderError, RgbaImageBuffer, SceneRenderer,
-    ViewportDrawParams, measure_text,
+    ViewportDrawParams,
 };
 
 /// Generous for a debug build on a busy machine; these fonts took minutes without the limits.
@@ -25,10 +26,6 @@ fn push_u16(out: &mut Vec<u8>, values: &[u16]) {
 
 fn set_u16(table: &mut [u8], at: usize, value: u16) {
     table[at..at + 2].copy_from_slice(&value.to_be_bytes());
-}
-
-fn u16_at(bytes: &[u8], at: usize) -> u16 {
-    u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> usize {
@@ -148,47 +145,6 @@ fn glyf_tables(glyphs: &[Vec<u8>]) -> BTreeMap<[u8; 4], Vec<u8>> {
 
 fn font_with_glyphs(glyphs: &[Vec<u8>]) -> Vec<u8> {
     write_font(&glyf_tables(glyphs))
-}
-
-/// A GSUB or GPOS table whose one default feature applies every lookup in turn.
-///
-/// Each lookup is `(lookup type, subtable)`, and lists its one subtable `subtable_count` times.
-/// `listed` repeats the whole list of lookups in the lookup list, sharing the same bytes.
-fn layout_table(
-    feature: &[u8; 4],
-    lookups: &[(u16, Vec<u8>)],
-    subtable_count: u16,
-    listed: u16,
-) -> Vec<u8> {
-    let lookup_count = lookups.len() as u16 * listed;
-    let mut table = Vec::new();
-    let feature_list = 10 + 20;
-    let lookup_list = feature_list + 8 + 4 + 2 * lookup_count;
-    push_u16(&mut table, &[1, 0, 10, feature_list, lookup_list]);
-    // Script list: `DFLT`, whose default language system uses feature 0.
-    push_u16(&mut table, &[1]);
-    table.extend_from_slice(b"DFLT");
-    push_u16(&mut table, &[8, 4, 0, 0, u16::MAX, 1, 0]);
-    push_u16(&mut table, &[1]);
-    table.extend_from_slice(feature);
-    push_u16(&mut table, &[8, 0, lookup_count]);
-    push_u16(&mut table, &(0..lookup_count).collect::<Vec<_>>());
-
-    let mut offsets = Vec::new();
-    let mut bodies = Vec::new();
-    for (lookup_type, subtable) in lookups {
-        offsets.push(2 + 2 * lookup_count + bodies.len() as u16);
-        push_u16(&mut bodies, &[*lookup_type, 0, subtable_count]);
-        push_u16(
-            &mut bodies,
-            &vec![6 + 2 * subtable_count; usize::from(subtable_count)],
-        );
-        bodies.extend_from_slice(subtable);
-    }
-    push_u16(&mut table, &[lookup_count]);
-    push_u16(&mut table, &offsets.repeat(usize::from(listed)));
-    table.extend_from_slice(&bodies);
-    table
 }
 
 /// Puts `font` in a new Project and loads that Project's fonts.
@@ -379,116 +335,6 @@ fn text_with_more_characters_than_the_glyph_limit_is_refused_before_shaping() {
         "{:?}",
         result.map(|image| image.pixels.len())
     );
-}
-
-/// A contextual subtable for glyph 2 with `rules` copies of one rule that needs two more glyph 2s
-/// and then a glyph the font does not have.
-fn unmatched_context_rules(rules: u16) -> Vec<u8> {
-    let mut subtable = Vec::new();
-    // Format 1 with one rule set, its coverage, then the rule set.
-    push_u16(&mut subtable, &[1, 8, 1, 14, 1, 1, 2]);
-    push_u16(&mut subtable, &[rules]);
-    push_u16(&mut subtable, &vec![2 + 2 * rules; usize::from(rules)]);
-    push_u16(&mut subtable, &[4, 0, 2, 2, 9]);
-    subtable
-}
-
-#[test]
-fn shaping_rules_shared_between_lookups_are_counted_each_time_they_run() {
-    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
-    tables.insert(
-        *b"GSUB",
-        layout_table(b"ccmp", &[(5, unmatched_context_rules(5_000))], 5_000, 10),
-    );
-    let font = write_font(&tables);
-    assert_limit(render_quickly(&font, &"!".repeat(10), 20.0), "shape");
-    let caption = caption_layer(&font, &"!".repeat(10), 20.0);
-    assert_limit(render_layer_quickly(&font, caption), "shape");
-}
-
-#[test]
-fn positioning_rules_shared_between_lookups_are_counted_each_time_they_run() {
-    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
-    tables.insert(
-        *b"GPOS",
-        layout_table(b"kern", &[(7, unmatched_context_rules(5_000))], 5_000, 10),
-    );
-    let font = write_font(&tables);
-    assert_limit(render_quickly(&font, &"!".repeat(10), 20.0), "shape");
-}
-
-#[test]
-fn text_a_font_can_shape_is_unchanged_by_text_that_was_refused() {
-    let mut tables = glyf_tables(&[simple_glyph(4, &[]), simple_glyph(4, &[])]);
-    tables.insert(
-        *b"GSUB",
-        layout_table(b"ccmp", &[(5, unmatched_context_rules(5_000))], 5_000, 10),
-    );
-    // Every glyph is 500 units wide.
-    set_u16(tables.get_mut(b"hmtx").expect("hmtx"), 0, 500);
-    let font = write_font(&tables);
-    let (_tmp, _dir, fonts) = load_font(&font);
-    let style = style(&font, 20.0);
-    // One thread measures with one engine, so both texts go through the same caches.
-    let refused = measure_text(&"!".repeat(10), "en", &style, &fonts);
-    assert!(matches!(
-        refused,
-        Err(RenderError::TextLayoutExceededLimits { .. })
-    ));
-    let measured = measure_text("\"\"\"\"", "en", &style, &fonts).expect("measure");
-    assert_eq!(measured.size[0], 40.0);
-    assert_eq!(measured.font_fallback, None);
-}
-
-/// Joins glyph 2 to the next glyph 2, with each one 10 units above the last.
-fn cursive_attachment() -> Vec<u8> {
-    let mut subtable = Vec::new();
-    push_u16(&mut subtable, &[1, 10, 1, 16, 22, 1, 1, 2]);
-    push_u16(&mut subtable, &[1, 0, 0, 1, 0, 10]);
-    subtable
-}
-
-#[test]
-fn a_long_chain_of_attached_glyphs_does_not_overflow_the_stack() {
-    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
-    // The first lookup attaches each glyph to the next. The second attaches it to the one before,
-    // which first turns around everything that is already attached to it.
-    let lookup = (3, cursive_attachment());
-    let mut gpos = layout_table(b"curs", &[lookup.clone(), lookup], 1, 1);
-    let lookup_list = usize::from(u16_at(&gpos, 8));
-    let first_lookup = lookup_list + usize::from(u16_at(&gpos, lookup_list + 2));
-    set_u16(&mut gpos, first_lookup + 2, 1); // RIGHT_TO_LEFT
-    tables.insert(*b"GPOS", gpos);
-    let font = write_font(&tables);
-    let (_tmp, _dir, fonts) = load_font(&font);
-    let style = style(&font, 8.0);
-    std::thread::Builder::new()
-        .stack_size(512 * 1024)
-        .spawn(move || measure_text(&"!".repeat(MAX_TEXT_GLYPHS), "en", &style, &fonts))
-        .expect("spawn")
-        .join()
-        .expect("measure without overflowing the stack")
-        .expect("measure");
-}
-
-/// Replaces glyph 2 with `count` copies of itself.
-fn growing_substitution(count: u16) -> Vec<u8> {
-    let mut subtable = Vec::new();
-    push_u16(&mut subtable, &[1, 8, 1, 14, 1, 1, 2, count]);
-    push_u16(&mut subtable, &vec![2; usize::from(count)]);
-    subtable
-}
-
-#[test]
-fn glyphs_a_font_multiplies_are_refused_while_shaping() {
-    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
-    tables.insert(
-        *b"GSUB",
-        layout_table(b"ccmp", &[(2, growing_substitution(60_000))], 1, 1),
-    );
-    let font = write_font(&tables);
-    // `z` is drawn with the bundled font, so each `!` is shaped on its own.
-    assert_limit(render_quickly(&font, &"z!".repeat(1_000), 20.0), "shape");
 }
 
 fn cff_index(items: &[Vec<u8>]) -> Vec<u8> {

@@ -37,8 +37,9 @@ const MAX_CACHED_FONTS: usize = 256;
 const MAX_CACHED_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The tables shaping and rasterizing need. Everything else is left out of a loaded font: hinting
-/// programs, bitmaps, colour glyphs, SVG, and Apple's layout tables (`morx`, `kerx`, `trak`), which
-/// can describe unbounded work.
+/// programs, bitmaps, colour glyphs, SVG, and Apple's layout tables (`morx`, `kerx`, `trak`).
+///
+/// This does not make shaping safe: `GSUB` and `GPOS` can still describe unbounded work (#193).
 const LOADED_TABLES: [&[u8; 4]; 23] = [
     b"BASE", b"CFF ", b"CFF2", b"GDEF", b"GPOS", b"GSUB", b"HVAR", b"MVAR", b"OS/2", b"STAT",
     b"avar", b"cmap", b"fvar", b"glyf", b"gvar", b"head", b"hhea", b"hmtx", b"kern", b"loca",
@@ -293,7 +294,7 @@ fn loaded_tables(bytes: &[u8]) -> Result<Vec<u8>, DocError> {
         .collect();
     // Parley replaces HarfRust with its own table for plain ASCII text, after a check of the
     // font's layout tables whose time has no limit. It leaves fonts with a `mort` table alone, and
-    // nothing reads that table.
+    // nothing reads that table. Shaping the text has no limit either (#193).
     tables.push((b"mort", &[]));
     tables.sort_unstable_by_key(|(tag, _)| **tag);
 

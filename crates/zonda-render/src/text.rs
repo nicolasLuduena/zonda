@@ -35,16 +35,6 @@ use crate::outline_cost::{OutlineBudget, OutlineCosts};
 /// Maximum shaped glyph count permitted for a single text layer.
 pub const MAX_TEXT_GLYPHS: usize = 16_384;
 
-/// Maximum glyphs a font may produce while a single text layer is shaped.
-///
-/// Fonts often split characters into more glyphs than they finish with, so this is above
-/// [`MAX_TEXT_GLYPHS`], which limits the finished text.
-const MAX_SHAPED_GLYPHS: usize = 8 * MAX_TEXT_GLYPHS;
-
-/// Maximum work a font may cause while a single text layer is shaped, in units of about one
-/// lookup subtable, rule or glyph visited.
-const MAX_SHAPING_WORK: u64 = 100_000_000;
-
 /// Maximum wrapped line count permitted for a single text layer.
 pub const MAX_TEXT_LINES: usize = 2_048;
 
@@ -380,7 +370,8 @@ impl TextEngine {
     /// Resolves the families to shape `text` with: the requested one, then the bundled sans face.
     ///
     /// A Project font can expand every character into hundreds of glyphs, and the glyph limit only
-    /// applies once shaping is done, so text for one is limited up front.
+    /// applies once shaping is done, so text for one is limited up front. That does not limit the
+    /// work or memory a crafted font can make shaping use, however short the text is (#193).
     fn font_family_stack(
         &mut self,
         text: &str,
@@ -1152,9 +1143,9 @@ impl TextEngine {
         builder.push_default(StyleProperty::Locale(shaping_locale));
         builder.push_default(StyleProperty::Brush([255, 255, 255, 255]));
 
-        let shaped = shape_within_limits(|| builder.build(text));
+        let layout = builder.build(text);
         self.finish_layout(
-            shaped,
+            layout,
             "text",
             style.max_width,
             style.alignment,
@@ -1165,17 +1156,12 @@ impl TextEngine {
     /// Breaks shaped text into lines, checks the limits on the result, and measures it.
     fn finish_layout(
         &mut self,
-        shaped: Result<Layout<[u8; 4]>, RenderError>,
+        mut layout: Layout<[u8; 4]>,
         kind: &str,
         max_width: Option<f32>,
         alignment: TextAlignment,
         language: String,
     ) -> Result<(Layout<[u8; 4]>, TextLayoutMetrics), RenderError> {
-        if shaped.is_err() {
-            // The shaping caches may hold font data that was cut short by the limits.
-            self.layout_cx = LayoutContext::new();
-        }
-        let mut layout = shaped?;
         layout.break_all_lines(max_width);
         layout.align(map_alignment(alignment), AlignmentOptions::default());
 
@@ -1258,30 +1244,15 @@ impl TextEngine {
             builder.push(StyleProperty::Brush((idx as u32).to_le_bytes()), range);
         }
 
-        let shaped = shape_within_limits(|| builder.build(&layer.full_text));
+        let layout = builder.build(&layer.full_text);
         self.finish_layout(
-            shaped,
+            layout,
             "caption",
             layer.max_width,
             layer.alignment,
             canonical_language,
         )
     }
-}
-
-/// Shapes text, refusing it when the font causes too much work or too many glyphs.
-///
-/// Project fonts are untrusted, and a small one can describe an almost endless amount of work.
-fn shape_within_limits(
-    shape: impl FnOnce() -> Layout<[u8; 4]>,
-) -> Result<Layout<[u8; 4]>, RenderError> {
-    let (layout, spent) = harfrust::with_budget(MAX_SHAPING_WORK, MAX_SHAPED_GLYPHS, shape);
-    if spent.exhausted {
-        return Err(RenderError::TextLayoutExceededLimits {
-            reason: "the font takes too much work to shape this text".to_string(),
-        });
-    }
-    Ok(layout)
 }
 
 fn register_bundled(
