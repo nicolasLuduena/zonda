@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer, FontFallback, MediaKind,
-    MediaStorage, Project, SmartMedia, TextAlignment, TextStyle, Transform2D, font_family_name,
-    init_project_in_dir, sha256_bytes,
+    ColorRgba, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer, FontFallback, FontUsage,
+    ImportedFont, MediaKind, MediaStorage, Project, SmartMedia, TextAlignment, TextStyle,
+    Transform2D, font_family_name, init_project_in_dir, sha256_bytes,
 };
 use zonda_render::{
     MAX_PROJECT_FONTS, OffscreenGpu, ProjectFonts, RenderError, RgbaImageBuffer, SceneRenderer,
-    ViewportDrawParams, measure_text,
+    ViewportDrawParams, imported_font, measure_text,
 };
 
 const BLOCK: &str = "Zonda Fixture Block";
@@ -410,4 +410,105 @@ fn damaged_fonts_that_pass_validation_never_panic_while_shaping_or_rendering() {
         }
     }
     assert!(rendered > 0, "no damaged font reached the renderer");
+}
+
+/// Sets the weight, and marks the font as italic or upright.
+fn restyled(font: &[u8], weight: u16, is_italic: bool) -> Vec<u8> {
+    let mut bytes = font.to_vec();
+    let table_count = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+    let os2 = (0..table_count)
+        .map(|index| 12 + 16 * index)
+        .find(|record| bytes[*record..].starts_with(b"OS/2"))
+        .expect("OS/2 table");
+    let offset = u32::from_be_bytes(bytes[os2 + 8..os2 + 12].try_into().expect("offset")) as usize;
+    bytes[offset + 4..offset + 6].copy_from_slice(&weight.to_be_bytes());
+    let selection: u16 = if is_italic { 0x01 } else { 0x40 };
+    bytes[offset + 62..offset + 64].copy_from_slice(&selection.to_be_bytes());
+    bytes
+}
+
+fn usage_of(dir: &Path, project: &Project, id: &str) -> ImportedFont {
+    imported_font(dir, project, &project.media[id]).expect("a font")
+}
+
+#[test]
+fn an_imported_font_that_another_one_hides_is_reported() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    let alt = font_bytes("zonda-fixture-block-alt.ttf");
+    for (id, font) in [
+        ("a-regular", font_bytes("zonda-fixture-block.ttf")),
+        ("b-duplicate", restyled(&alt, 400, false)),
+        ("c-bold", restyled(&alt, 700, false)),
+        ("d-italic", restyled(&alt, 400, true)),
+    ] {
+        add_font(&dir, &mut project, id, &font);
+    }
+    for (id, usage) in [
+        ("a-regular", FontUsage::Used),
+        ("b-duplicate", FontUsage::Shadowed),
+        ("c-bold", FontUsage::Used),
+        ("d-italic", FontUsage::Shadowed),
+    ] {
+        let expected = ImportedFont {
+            family_name: BLOCK.to_string(),
+            usage,
+        };
+        assert_eq!(usage_of(&dir, &project, id), expected, "{id}");
+    }
+
+    project.media.remove("a-regular");
+    let duplicate = usage_of(&dir, &project, "b-duplicate");
+    assert_eq!(duplicate.usage, FontUsage::Used, "nothing hides it now");
+}
+
+#[test]
+fn a_font_named_like_a_bundled_family_is_used_only_at_weights_the_bundle_lacks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mono = renamed(
+        &font_bytes("zonda-fixture-block.ttf"),
+        BLOCK,
+        &format!("{:<width$}", "Liberation Mono", width = BLOCK.len()),
+    );
+    for (weight, usage) in [
+        (400, FontUsage::Shadowed),
+        (500, FontUsage::Used),
+        (700, FontUsage::Shadowed),
+        (900, FontUsage::Used),
+    ] {
+        let (dir, mut project) = init_project_in_dir(
+            &tmp.path().join(weight.to_string()),
+            "Mono",
+            "2026-12-21T10:00:00Z",
+        )
+        .expect("init project");
+        add_font(&dir, &mut project, "mono", &restyled(&mono, weight, false));
+        assert_eq!(usage_of(&dir, &project, "mono").usage, usage, "{weight}");
+
+        // The report agrees with what text measures as. Fixture glyphs are 1 em wide, Liberation
+        // Mono's are 0.6 em.
+        let style = TextStyle {
+            font_weight: weight,
+            ..style("Liberation Mono")
+        };
+        let fonts = ProjectFonts::load(&dir, &project);
+        let [width, _] = measure_text("ii", "en", &style, &fonts)
+            .expect("measure")
+            .size;
+        assert_eq!(width > 90.0, usage == FontUsage::Used, "{weight}: {width}");
+    }
+}
+
+#[test]
+fn a_font_over_the_project_limit_is_reported() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    let base = font_bytes("zonda-fixture-block.ttf");
+    for index in 0..=MAX_PROJECT_FONTS {
+        let bytes = [base.clone(), format!("limit {index}").into_bytes()].concat();
+        add_font(&dir, &mut project, &format!("font-{index:03}"), &bytes);
+    }
+    let last = usage_of(&dir, &project, &format!("font-{MAX_PROJECT_FONTS:03}"));
+    assert_eq!(last.usage, FontUsage::NotLoaded);
+    assert_eq!(last.family_name, BLOCK);
 }

@@ -10,7 +10,11 @@ use std::io::Read;
 use std::path::Path;
 
 use read_fonts::types::{NameId, Tag};
-use read_fonts::{FontRef, TableProvider, tables::name::Name};
+use read_fonts::{
+    FontRef, TableProvider,
+    tables::{name::Name, variations::ItemVariationStore},
+};
+use serde::{Deserialize, Serialize};
 
 use crate::document::MAX_FONT_FAMILY_BYTES;
 use crate::error::DocError;
@@ -23,6 +27,13 @@ pub const MAX_FONT_FILE_BYTES: u64 = MAX_COPY_IMPORT_BYTES;
 
 /// Maximum entries accepted in a font's table directory (real fonts stay below 40).
 const MAX_FONT_TABLES: usize = 128;
+
+/// Maximum variation axes and `kern` subtables. Shaping visits all of them for every glyph.
+const MAX_FONT_AXES: u16 = 64;
+const MAX_KERN_SUBTABLES: usize = 64;
+
+/// Maximum axis values read to adjust one font-wide metric or one axis of a variable font.
+const MAX_FONT_VARIATION_WORK: usize = 16_384;
 
 /// Range the OpenType specification allows for `head.unitsPerEm`.
 const UNITS_PER_EM_RANGE: std::ops::RangeInclusive<u16> = 16..=16_384;
@@ -48,6 +59,27 @@ pub struct FontFallback {
     pub requested: String,
     /// Family name of the face used instead.
     pub resolved: String,
+}
+
+/// Whether text that names an imported font's family is drawn with that font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontUsage {
+    Used,
+    /// Another font of the same family comes first, so this one draws at most the characters that
+    /// the other lacks. Text styles choose a family and a weight only: an italic font next to an
+    /// upright one is shadowed too.
+    Shadowed,
+    /// The font file could not be loaded, or the Project already has as many fonts as can be.
+    NotLoaded,
+}
+
+/// What a text style can do with an imported font.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedFont {
+    /// Family name a text style uses to select the font.
+    pub family_name: String,
+    pub usage: FontUsage,
 }
 
 /// Layout box of measured text, and the fallback it needed, if any.
@@ -183,11 +215,53 @@ pub fn font_family_name(bytes: &[u8]) -> Result<String, DocError> {
         return Err(invalid("missing Unicode character map"));
     }
 
+    if font
+        .fvar()
+        .is_ok_and(|fvar| fvar.axis_count() > MAX_FONT_AXES)
+    {
+        return Err(invalid("font has too many variation axes"));
+    }
+    if font
+        .kern()
+        .is_ok_and(|kern| kern.subtables().nth(MAX_KERN_SUBTABLES).is_some())
+    {
+        return Err(invalid("font has too many kerning tables"));
+    }
+    // Both tables apply to the whole font, and `avar` has a store from version 2 on.
+    let metrics = font
+        .mvar()
+        .ok()
+        .and_then(|mvar| mvar.item_variation_store());
+    let axes = font.avar().ok().and_then(|avar| avar.var_store());
+    if [metrics, axes]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|store| variation_work(&store) > MAX_FONT_VARIATION_WORK)
+    {
+        return Err(invalid("font has too many variation regions"));
+    }
+
     let names = font.name().map_err(|_| invalid("missing `name` table"))?;
     [NameId::TYPOGRAPHIC_FAMILY_NAME, NameId::FAMILY_NAME]
         .into_iter()
         .find_map(|id| usable_name(&names, id))
         .ok_or(invalid("font has no usable family name"))
+}
+
+/// Axis values read by the most expensive adjustment in `store`: every axis of every region.
+fn variation_work(store: &ItemVariationStore<'_>) -> usize {
+    let axes = store
+        .variation_region_list()
+        .map_or(0, |regions| usize::from(regions.axis_count()));
+    store
+        .item_variation_data()
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|data| usize::from(data.region_index_count()).saturating_mul(axes))
+        .max()
+        .unwrap_or(0)
 }
 
 /// Picks the English (else the first) record for `id` that can be typed as a text style family.
@@ -225,10 +299,31 @@ fn usable_name(names: &Name<'_>, id: NameId) -> Option<String> {
             && name.len() <= MAX_FONT_FAMILY_BYTES
             && !name
                 .chars()
-                .any(|ch| ch.is_control() || ch == char::REPLACEMENT_CHARACTER);
+                .any(|ch| ch.is_control() || is_invisible(ch) || ch == char::REPLACEMENT_CHARACTER);
         if is_usable {
             best = Some((rank, name.to_string()));
         }
     }
     best.map(|(_, name)| name)
+}
+
+/// Characters that hide or reorder the text around them, so two different names could look alike.
+///
+/// The zero-width joiners U+200C and U+200D are not in the list: names in Persian and Indic scripts
+/// need them.
+fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
 }

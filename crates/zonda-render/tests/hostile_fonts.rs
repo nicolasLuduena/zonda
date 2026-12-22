@@ -1,13 +1,15 @@
 //! Small, valid Project fonts built to make rendering slow must finish quickly or be refused.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer, MediaKind, MediaStorage,
-    SmartMedia, TextAlignment, TextStyle, Transform2D, font_family_name, init_project_in_dir,
-    sha256_bytes,
+    CaptionAnimationMode, ColorRgba, EvaluatedCaptionLayer, EvaluatedLayer, EvaluatedScene,
+    EvaluatedTextLayer, MediaKind, MediaStorage, SmartMedia, TextAlignment, TextStyle, Transform2D,
+    font_family_name, init_project_in_dir, sha256_bytes,
 };
 use zonda_render::{
     MAX_TEXT_GLYPHS, OffscreenGpu, ProjectFonts, RenderError, RgbaImageBuffer, SceneRenderer,
@@ -23,6 +25,10 @@ fn push_u16(out: &mut Vec<u8>, values: &[u16]) {
 
 fn set_u16(table: &mut [u8], at: usize, value: u16) {
     table[at..at + 2].copy_from_slice(&value.to_be_bytes());
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([bytes[at], bytes[at + 1]])
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> usize {
@@ -62,62 +68,35 @@ fn composite_glyph(component: u16, count: usize) -> Vec<u8> {
     glyph
 }
 
-/// Rebuilds the block fixture so characters from `!` on select `glyphs` in order (glyph id 2 on).
-fn font_with_glyphs(glyphs: &[Vec<u8>]) -> Vec<u8> {
+/// The sfnt tables of a fixture font, by tag.
+fn fixture_tables(name: &str) -> BTreeMap<[u8; 4], Vec<u8>> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/fonts/zonda-fixture-block.ttf");
+        .join("../../tests/fixtures/fonts")
+        .join(name);
     let source = fs::read(path).expect("read fixture");
     let table_count = usize::from(u16::from_be_bytes([source[4], source[5]]));
-    let mut tables: Vec<(Vec<u8>, Vec<u8>)> = (0..table_count)
+    (0..table_count)
         .map(|index| {
             let record = 12 + 16 * index;
             let offset = u32_at(&source, record + 8);
             let length = u32_at(&source, record + 12);
             (
-                source[record..record + 4].to_vec(),
+                source[record..record + 4].try_into().expect("table tag"),
                 source[offset..offset + length].to_vec(),
             )
         })
-        .collect();
+        .collect()
+}
 
-    // Glyph ids 0 and 1 stay empty.
-    let mut glyf = Vec::new();
-    let mut loca = vec![0_u8; 12];
-    for glyph in glyphs {
-        glyf.extend_from_slice(glyph);
-        glyf.resize(glyf.len().next_multiple_of(4), 0);
-        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
-    }
-    let mut cmap = Vec::new();
-    push_u16(&mut cmap, &[0, 1, 3, 10, 0, 12, 12, 0]);
-    for value in [28, 0, 1, 0x21, 0x20 + glyphs.len() as u32, 2] {
-        cmap.extend_from_slice(&u32::to_be_bytes(value));
-    }
-    for (tag, table) in &mut tables {
-        match tag.as_slice() {
-            b"glyf" => *table = glyf.clone(),
-            b"loca" => *table = loca.clone(),
-            b"cmap" => *table = cmap.clone(),
-            b"head" => set_u16(table, 50, 1),
-            b"hhea" => set_u16(table, 34, 1),
-            b"hmtx" => {
-                table.truncate(4);
-                table.resize(4 + 2 * (glyphs.len() + 1), 0);
-            }
-            b"maxp" => {
-                set_u16(table, 4, glyphs.len() as u16 + 2);
-                for limit in [6, 8, 10, 12, 24, 26, 28] {
-                    set_u16(table, limit, 32_000);
-                }
-                set_u16(table, 30, 4);
-            }
-            _ => {}
-        }
-    }
-
-    let mut font = source[..12].to_vec();
+fn write_font(tables: &BTreeMap<[u8; 4], Vec<u8>>) -> Vec<u8> {
+    let mut font = if tables.contains_key(b"glyf") {
+        vec![0, 1, 0, 0]
+    } else {
+        b"OTTO".to_vec()
+    };
+    push_u16(&mut font, &[tables.len() as u16, 0, 0, 0]);
     let mut data = Vec::new();
-    for (tag, table) in &tables {
+    for (tag, table) in tables {
         font.extend_from_slice(tag);
         for value in [0, 12 + 16 * tables.len() + data.len(), table.len()] {
             font.extend_from_slice(&(value as u32).to_be_bytes());
@@ -129,8 +108,91 @@ fn font_with_glyphs(glyphs: &[Vec<u8>]) -> Vec<u8> {
     font
 }
 
-/// Loads `font` as a Project font and draws `text` with it, failing when that takes too long.
-fn render_quickly(font: &[u8], text: &str, font_size: f32) -> Result<RgbaImageBuffer, RenderError> {
+/// Makes characters from `!` on select glyph ids 2 to `count + 1`, each with no advance.
+fn map_glyphs(tables: &mut BTreeMap<[u8; 4], Vec<u8>>, count: usize) {
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, &[0, 1, 3, 10, 0, 12, 12, 0]);
+    for value in [28, 0, 1, 0x21, 0x20 + count as u32, 2] {
+        cmap.extend_from_slice(&u32::to_be_bytes(value));
+    }
+    tables.insert(*b"cmap", cmap);
+    set_u16(tables.get_mut(b"hhea").expect("hhea"), 34, 1);
+    let hmtx = tables.get_mut(b"hmtx").expect("hmtx");
+    hmtx.truncate(4);
+    hmtx.resize(4 + 2 * (count + 1), 0);
+    set_u16(tables.get_mut(b"maxp").expect("maxp"), 4, count as u16 + 2);
+}
+
+/// The block fixture's tables with `glyphs` for the characters from `!` on.
+fn glyf_tables(glyphs: &[Vec<u8>]) -> BTreeMap<[u8; 4], Vec<u8>> {
+    let mut tables = fixture_tables("zonda-fixture-block.ttf");
+    // Glyph ids 0 and 1 stay empty.
+    let mut glyf = Vec::new();
+    let mut loca = vec![0_u8; 12];
+    for glyph in glyphs {
+        glyf.extend_from_slice(glyph);
+        glyf.resize(glyf.len().next_multiple_of(4), 0);
+        loca.extend_from_slice(&(glyf.len() as u32).to_be_bytes());
+    }
+    tables.insert(*b"glyf", glyf);
+    tables.insert(*b"loca", loca);
+    set_u16(tables.get_mut(b"head").expect("head"), 50, 1);
+    map_glyphs(&mut tables, glyphs.len());
+    let maxp = tables.get_mut(b"maxp").expect("maxp");
+    for limit in [6, 8, 10, 12, 24, 26, 28] {
+        set_u16(maxp, limit, 32_000);
+    }
+    set_u16(maxp, 30, 4);
+    tables
+}
+
+fn font_with_glyphs(glyphs: &[Vec<u8>]) -> Vec<u8> {
+    write_font(&glyf_tables(glyphs))
+}
+
+/// A GSUB or GPOS table whose one default feature applies every lookup in turn.
+///
+/// Each lookup is `(lookup type, subtable)`, and lists its one subtable `subtable_count` times.
+/// `listed` repeats the whole list of lookups in the lookup list, sharing the same bytes.
+fn layout_table(
+    feature: &[u8; 4],
+    lookups: &[(u16, Vec<u8>)],
+    subtable_count: u16,
+    listed: u16,
+) -> Vec<u8> {
+    let lookup_count = lookups.len() as u16 * listed;
+    let mut table = Vec::new();
+    let feature_list = 10 + 20;
+    let lookup_list = feature_list + 8 + 4 + 2 * lookup_count;
+    push_u16(&mut table, &[1, 0, 10, feature_list, lookup_list]);
+    // Script list: `DFLT`, whose default language system uses feature 0.
+    push_u16(&mut table, &[1]);
+    table.extend_from_slice(b"DFLT");
+    push_u16(&mut table, &[8, 4, 0, 0, u16::MAX, 1, 0]);
+    push_u16(&mut table, &[1]);
+    table.extend_from_slice(feature);
+    push_u16(&mut table, &[8, 0, lookup_count]);
+    push_u16(&mut table, &(0..lookup_count).collect::<Vec<_>>());
+
+    let mut offsets = Vec::new();
+    let mut bodies = Vec::new();
+    for (lookup_type, subtable) in lookups {
+        offsets.push(2 + 2 * lookup_count + bodies.len() as u16);
+        push_u16(&mut bodies, &[*lookup_type, 0, subtable_count]);
+        push_u16(
+            &mut bodies,
+            &vec![6 + 2 * subtable_count; usize::from(subtable_count)],
+        );
+        bodies.extend_from_slice(subtable);
+    }
+    push_u16(&mut table, &[lookup_count]);
+    push_u16(&mut table, &offsets.repeat(usize::from(listed)));
+    table.extend_from_slice(&bodies);
+    table
+}
+
+/// Puts `font` in a new Project and loads that Project's fonts.
+fn load_font(font: &[u8]) -> (TempDir, PathBuf, ProjectFonts) {
     let tmp = TempDir::new().expect("tempdir");
     let (dir, mut project) =
         init_project_in_dir(&tmp.path().join("p"), "Hostile", "2026-12-21T10:00:00Z")
@@ -157,57 +219,127 @@ fn render_quickly(font: &[u8], text: &str, font_size: f32) -> Result<RgbaImageBu
         1,
         "the font must pass validation"
     );
+    (tmp, dir, fonts)
+}
 
-    let style = TextStyle {
+const WHITE: ColorRgba = ColorRgba {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 1.0,
+};
+
+const CENTERED: Transform2D = Transform2D {
+    x: 128.0,
+    y: 128.0,
+    scale_x: 1.0,
+    scale_y: 1.0,
+    rotation_deg: 0.0,
+};
+
+fn style(font: &[u8], font_size: f32) -> TextStyle {
+    TextStyle {
         font_family: font_family_name(font).expect("family name"),
         font_size,
         font_weight: 400,
-        color: ColorRgba::from_u8(255, 255, 255, 255),
+        color: WHITE,
         alignment: TextAlignment::Left,
         max_width: None,
-    };
-    let started = Instant::now();
-    measure_text(text, "en", &style, &fonts)?;
+    }
+}
+
+fn text_layer(font: &[u8], text: &str, font_size: f32) -> EvaluatedLayer {
+    EvaluatedLayer::Text(EvaluatedTextLayer {
+        layer_id: "text".to_string(),
+        text: text.to_string(),
+        language: "en".to_string(),
+        style: style(font, font_size),
+        transform: CENTERED,
+        opacity: 1.0,
+    })
+}
+
+fn caption_layer(font: &[u8], text: &str, font_size: f32) -> EvaluatedLayer {
+    EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+        track_id: "captions".to_string(),
+        active_clip_id: None,
+        active_word_index: None,
+        full_text: text.to_string(),
+        language: "en".to_string(),
+        mode: CaptionAnimationMode::Pop,
+        font_family: font_family_name(font).expect("family name"),
+        font_size,
+        alignment: TextAlignment::Left,
+        max_width: None,
+        base_color: WHITE,
+        active_color: WHITE,
+        spoken_color: WHITE,
+        background_pill: None,
+        outline: None,
+        shadow: None,
+        words: Vec::new(),
+        transform: CENTERED,
+        opacity: 1.0,
+    })
+}
+
+/// Loads `font` as a Project font and draws `layer` with it, failing when that takes too long.
+fn render_layer_quickly(
+    font: &[u8],
+    layer: EvaluatedLayer,
+) -> Result<RgbaImageBuffer, RenderError> {
+    let (_tmp, dir, fonts) = load_font(font);
     let mut renderer = SceneRenderer::new();
     renderer.set_project_fonts(&fonts);
-    let result = OffscreenGpu::new()
-        .expect("offscreen gpu")
-        .render_scene_offscreen(
-            &mut renderer,
-            &dir,
-            &EvaluatedScene {
-                time_ticks: 0,
-                composition_id: "comp".to_string(),
-                page_id: "page".to_string(),
-                canvas_width: 256,
-                canvas_height: 256,
-                output_width: 256,
-                output_height: 256,
-                background: ColorRgba::from_u8(0, 0, 0, 255),
-                layers: vec![EvaluatedLayer::Text(EvaluatedTextLayer {
-                    layer_id: "text".to_string(),
-                    text: text.to_string(),
-                    language: "en".to_string(),
-                    style,
-                    transform: Transform2D {
-                        x: 128.0,
-                        y: 128.0,
-                        scale_x: 1.0,
-                        scale_y: 1.0,
-                        rotation_deg: 0.0,
-                    },
-                    opacity: 1.0,
-                })],
-            },
-            &ViewportDrawParams::full_target(256, 256, wgpu::TextureFormat::Bgra8Unorm, true),
-        );
+    let gpu = OffscreenGpu::new().expect("offscreen gpu");
+    let started = Instant::now();
+    let result = gpu.render_scene_offscreen(
+        &mut renderer,
+        &dir,
+        &EvaluatedScene {
+            time_ticks: 0,
+            composition_id: "comp".to_string(),
+            page_id: "page".to_string(),
+            canvas_width: 256,
+            canvas_height: 256,
+            output_width: 256,
+            output_height: 256,
+            background: ColorRgba::from_u8(0, 0, 0, 255),
+            layers: vec![layer],
+        },
+        &ViewportDrawParams::full_target(256, 256, wgpu::TextureFormat::Bgra8Unorm, true),
+    );
     assert!(
         started.elapsed() < TIME_LIMIT,
-        "`{}` characters took {:?}",
-        text.len(),
+        "rendering took {:?}",
         started.elapsed()
     );
     result
+}
+
+fn render_quickly(font: &[u8], text: &str, font_size: f32) -> Result<RgbaImageBuffer, RenderError> {
+    render_layer_quickly(font, text_layer(font, text, font_size))
+}
+
+fn has_light_pixel(image: &RgbaImageBuffer) -> bool {
+    image
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[0] > 127)
+}
+
+/// Every printable ASCII character, a few on each line.
+fn ascii_lines() -> String {
+    ('!'..='~')
+        .collect::<Vec<_>>()
+        .chunks(3)
+        .fold(String::new(), |mut lines, row| {
+            lines.extend(row);
+            lines.push('\n');
+            lines
+        })
 }
 
 #[test]
@@ -222,14 +354,7 @@ fn hinting_programs_in_a_project_font_do_not_run() {
     program.extend([0x23, 0x78, 0x21]); // SWAP, JROT, POP
     let font = font_with_glyphs(&[composite_glyph(3, 2_000), simple_glyph(4, &program)]);
     let image = render_quickly(&font, "!", 100.0).expect("render hinted glyph");
-    assert!(
-        image
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|pixel| pixel[0] > 127)
-    );
+    assert!(has_light_pixel(&image));
 }
 
 #[test]
@@ -242,21 +367,7 @@ fn a_dense_glyph_is_rasterized_once_however_often_it_repeats() {
 #[test]
 fn many_dense_glyphs_are_refused_instead_of_rasterized() {
     let font = font_with_glyphs(&vec![simple_glyph(30_000, &[]); 94]);
-    let text: String =
-        ('!'..='~')
-            .collect::<Vec<_>>()
-            .chunks(3)
-            .fold(String::new(), |mut lines, row| {
-                lines.extend(row);
-                lines.push('\n');
-                lines
-            });
-    let result = render_quickly(&font, &text, 120.0);
-    assert!(
-        matches!(result, Err(RenderError::TextLayoutExceededLimits { .. })),
-        "expected a limit error, got {:?}",
-        result.map(|image| image.pixels.len())
-    );
+    assert_limit(render_quickly(&font, &ascii_lines(), 120.0), "outlines");
 }
 
 #[test]
@@ -266,6 +377,400 @@ fn text_with_more_characters_than_the_glyph_limit_is_refused_before_shaping() {
     assert!(
         matches!(&result, Err(RenderError::TextLayoutExceededLimits { reason }) if reason.contains("characters")),
         "{:?}",
+        result.map(|image| image.pixels.len())
+    );
+}
+
+/// A contextual subtable for glyph 2 with `rules` copies of one rule that needs two more glyph 2s
+/// and then a glyph the font does not have.
+fn unmatched_context_rules(rules: u16) -> Vec<u8> {
+    let mut subtable = Vec::new();
+    // Format 1 with one rule set, its coverage, then the rule set.
+    push_u16(&mut subtable, &[1, 8, 1, 14, 1, 1, 2]);
+    push_u16(&mut subtable, &[rules]);
+    push_u16(&mut subtable, &vec![2 + 2 * rules; usize::from(rules)]);
+    push_u16(&mut subtable, &[4, 0, 2, 2, 9]);
+    subtable
+}
+
+#[test]
+fn shaping_rules_shared_between_lookups_are_counted_each_time_they_run() {
+    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
+    tables.insert(
+        *b"GSUB",
+        layout_table(b"ccmp", &[(5, unmatched_context_rules(5_000))], 5_000, 10),
+    );
+    let font = write_font(&tables);
+    assert_limit(render_quickly(&font, &"!".repeat(10), 20.0), "shape");
+    let caption = caption_layer(&font, &"!".repeat(10), 20.0);
+    assert_limit(render_layer_quickly(&font, caption), "shape");
+}
+
+#[test]
+fn positioning_rules_shared_between_lookups_are_counted_each_time_they_run() {
+    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
+    tables.insert(
+        *b"GPOS",
+        layout_table(b"kern", &[(7, unmatched_context_rules(5_000))], 5_000, 10),
+    );
+    let font = write_font(&tables);
+    assert_limit(render_quickly(&font, &"!".repeat(10), 20.0), "shape");
+}
+
+#[test]
+fn text_a_font_can_shape_is_unchanged_by_text_that_was_refused() {
+    let mut tables = glyf_tables(&[simple_glyph(4, &[]), simple_glyph(4, &[])]);
+    tables.insert(
+        *b"GSUB",
+        layout_table(b"ccmp", &[(5, unmatched_context_rules(5_000))], 5_000, 10),
+    );
+    // Every glyph is 500 units wide.
+    set_u16(tables.get_mut(b"hmtx").expect("hmtx"), 0, 500);
+    let font = write_font(&tables);
+    let (_tmp, _dir, fonts) = load_font(&font);
+    let style = style(&font, 20.0);
+    // One thread measures with one engine, so both texts go through the same caches.
+    let refused = measure_text(&"!".repeat(10), "en", &style, &fonts);
+    assert!(matches!(
+        refused,
+        Err(RenderError::TextLayoutExceededLimits { .. })
+    ));
+    let measured = measure_text("\"\"\"\"", "en", &style, &fonts).expect("measure");
+    assert_eq!(measured.size[0], 40.0);
+    assert_eq!(measured.font_fallback, None);
+}
+
+/// Joins glyph 2 to the next glyph 2, with each one 10 units above the last.
+fn cursive_attachment() -> Vec<u8> {
+    let mut subtable = Vec::new();
+    push_u16(&mut subtable, &[1, 10, 1, 16, 22, 1, 1, 2]);
+    push_u16(&mut subtable, &[1, 0, 0, 1, 0, 10]);
+    subtable
+}
+
+#[test]
+fn a_long_chain_of_attached_glyphs_does_not_overflow_the_stack() {
+    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
+    // The first lookup attaches each glyph to the next. The second attaches it to the one before,
+    // which first turns around everything that is already attached to it.
+    let lookup = (3, cursive_attachment());
+    let mut gpos = layout_table(b"curs", &[lookup.clone(), lookup], 1, 1);
+    let lookup_list = usize::from(u16_at(&gpos, 8));
+    let first_lookup = lookup_list + usize::from(u16_at(&gpos, lookup_list + 2));
+    set_u16(&mut gpos, first_lookup + 2, 1); // RIGHT_TO_LEFT
+    tables.insert(*b"GPOS", gpos);
+    let font = write_font(&tables);
+    let (_tmp, _dir, fonts) = load_font(&font);
+    let style = style(&font, 8.0);
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(move || measure_text(&"!".repeat(MAX_TEXT_GLYPHS), "en", &style, &fonts))
+        .expect("spawn")
+        .join()
+        .expect("measure without overflowing the stack")
+        .expect("measure");
+}
+
+/// Replaces glyph 2 with `count` copies of itself.
+fn growing_substitution(count: u16) -> Vec<u8> {
+    let mut subtable = Vec::new();
+    push_u16(&mut subtable, &[1, 8, 1, 14, 1, 1, 2, count]);
+    push_u16(&mut subtable, &vec![2; usize::from(count)]);
+    subtable
+}
+
+#[test]
+fn glyphs_a_font_multiplies_are_refused_while_shaping() {
+    let mut tables = glyf_tables(&[simple_glyph(4, &[])]);
+    tables.insert(
+        *b"GSUB",
+        layout_table(b"ccmp", &[(2, growing_substitution(60_000))], 1, 1),
+    );
+    let font = write_font(&tables);
+    // `z` is drawn with the bundled font, so each `!` is shaped on its own.
+    assert_limit(render_quickly(&font, &"z!".repeat(1_000), 20.0), "shape");
+}
+
+fn cff_index(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut index = (items.len() as u16).to_be_bytes().to_vec();
+    if items.is_empty() {
+        return index;
+    }
+    index.push(4);
+    let mut end = 1_u32;
+    index.extend_from_slice(&end.to_be_bytes());
+    for item in items {
+        end += item.len() as u32;
+        index.extend_from_slice(&end.to_be_bytes());
+    }
+    index.extend(items.iter().flatten());
+    index
+}
+
+/// A CFF font with these charstrings for the characters from `!` on.
+fn cff_font(subroutines: &[Vec<u8>], glyphs: &[Vec<u8>]) -> Vec<u8> {
+    let mut charstrings = vec![vec![14]; 2]; // endchar
+    charstrings.extend_from_slice(glyphs);
+    let mut cff = vec![1, 0, 4, 4];
+    cff.extend(cff_index(&[b"Fixture".to_vec()]));
+    let top_dict = |charstrings: u32| {
+        let mut dict = vec![29];
+        dict.extend_from_slice(&charstrings.to_be_bytes());
+        dict.extend([17, 139, 139, 18]); // CharStrings, then an empty Private dict.
+        dict
+    };
+    let subroutines = cff_index(subroutines);
+    let start = cff.len() + cff_index(&[top_dict(0)]).len() + 2 + subroutines.len();
+    cff.extend(cff_index(&[top_dict(start as u32)]));
+    cff.extend(cff_index(&[]));
+    cff.extend(subroutines);
+    cff.extend(cff_index(&charstrings));
+
+    let mut tables = fixture_tables("zonda-fixture-slab.otf");
+    tables.insert(*b"CFF ", cff);
+    map_glyphs(&mut tables, glyphs.len());
+    write_font(&tables)
+}
+
+#[test]
+fn outline_programs_that_draw_nothing_still_use_up_the_outline_budget() {
+    let call = |index: u8| vec![index.wrapping_sub(107).wrapping_add(139), 29];
+    let mut roll = [28, 1, 244, 140, 12, 30].repeat(200); // 500 1 roll
+    roll.push(11); // return
+    let nested = |index: u8| {
+        let mut calls = call(index).repeat(70);
+        calls.push(11);
+        calls
+    };
+    let mut glyph = vec![139; 500];
+    glyph.extend(call(2));
+    glyph.push(14); // endchar
+    let font = cff_font(&[roll, nested(0), nested(1)], &vec![glyph; 94]);
+    assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+    let caption = caption_layer(&font, &ascii_lines(), 20.0);
+    assert_limit(render_layer_quickly(&font, caption), "outlines");
+}
+
+#[test]
+fn composite_glyphs_made_of_empty_glyphs_still_use_up_the_outline_budget() {
+    // Glyph 0 is empty, and the scaler puts no limit on how often it is used.
+    let mut glyphs = vec![composite_glyph(2 + 94, 2_000); 94];
+    glyphs.push(composite_glyph(0, 4_000));
+    let font = font_with_glyphs(&glyphs);
+    assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+}
+
+/// An `fvar` table with a weight axis from 100 to 900 whose default is 100.
+fn weight_axis() -> Vec<u8> {
+    let mut fvar = Vec::new();
+    push_u16(&mut fvar, &[1, 0, 16, 2, 1, 20, 0, 8]);
+    fvar.extend_from_slice(b"wght");
+    push_u16(&mut fvar, &[100, 0, 100, 0, 900, 0, 0, 256]);
+    fvar
+}
+
+#[test]
+fn outline_variations_use_up_the_outline_budget_each_time_they_apply() {
+    const TUPLES: u16 = 4_000;
+    // Glyph 96 is used 2,000 times by each of the 94 characters. All its points are at the origin.
+    let mut glyphs = vec![composite_glyph(2 + 94, 2_000); 94];
+    let mut dot = simple_glyph(4, &[]);
+    let coordinates = dot.len() - 16;
+    dot[coordinates..].fill(0);
+    glyphs.push(dot);
+    let mut tables = glyf_tables(&glyphs);
+    tables.insert(*b"fvar", weight_axis());
+
+    // Each tuple peaks at weight 900, and has no change (two runs of zeros) for all 8 points.
+    let mut variations = Vec::new();
+    push_u16(&mut variations, &[0x8000 | TUPLES, 4 + 6 * TUPLES]);
+    for _ in 0..TUPLES {
+        push_u16(&mut variations, &[2, 0x8000, 0x4000]);
+    }
+    variations.push(0); // Shared point numbers: every point.
+    variations.extend(vec![0x80 | 7; 2 * usize::from(TUPLES)]);
+    variations.push(0);
+    let glyph_count = glyphs.len() as u16 + 2;
+    let mut gvar = Vec::new();
+    push_u16(&mut gvar, &[1, 0, 1, 0, 0, 0, glyph_count, 1]);
+    let data_offset = 20 + 4 * (u32::from(glyph_count) + 1);
+    gvar.extend_from_slice(&data_offset.to_be_bytes());
+    for glyph in 0..=glyph_count {
+        let end = if glyph == glyph_count {
+            variations.len() as u32
+        } else {
+            0
+        };
+        gvar.extend_from_slice(&end.to_be_bytes());
+    }
+    gvar.extend(variations);
+    tables.insert(*b"gvar", gvar);
+
+    let font = write_font(&tables);
+    assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+}
+
+#[test]
+fn charstring_variations_use_up_the_outline_budget_each_time_they_apply() {
+    const REGIONS: u16 = 8_000;
+    let index = |items: &[Vec<u8>]| {
+        let mut index = (items.len() as u32).to_be_bytes().to_vec();
+        if !items.is_empty() {
+            index.push(4);
+            let mut end = 1;
+            index.extend_from_slice(&u32::to_be_bytes(end));
+            for item in items {
+                end += item.len() as u32;
+                index.extend_from_slice(&end.to_be_bytes());
+            }
+            index.extend(items.iter().flatten());
+        }
+        index
+    };
+    // Blends no values, which still reads every region.
+    let mut blend = [139, 16].repeat(1_000);
+    blend.push(11);
+    let mut charstrings = vec![Vec::new(); 2];
+    charstrings.extend(vec![[32, 29].repeat(50); 94]); // Global subroutine 0, 50 times.
+
+    let store = variation_store(REGIONS);
+
+    let long = |value: usize| {
+        let mut operand = vec![29];
+        operand.extend_from_slice(&(value as u32).to_be_bytes());
+        operand
+    };
+    let charstrings = index(&charstrings);
+    let subroutines = index(&[blend]);
+    let top_dict_len = 3 * 5 + 1 + 2 + 1;
+    let charstrings_at = 5 + top_dict_len + subroutines.len();
+    let font_dicts_at = charstrings_at + charstrings.len();
+    let font_dicts = index(&[vec![139, 139, 18]]); // An empty Private DICT.
+    let store_at = font_dicts_at + font_dicts.len();
+
+    let mut cff2 = vec![2, 0, 5];
+    push_u16(&mut cff2, &[top_dict_len as u16]);
+    cff2.extend(long(charstrings_at));
+    cff2.push(17);
+    cff2.extend(long(font_dicts_at));
+    cff2.extend([12, 36]);
+    cff2.extend(long(store_at));
+    cff2.push(24);
+    cff2.extend(subroutines);
+    cff2.extend(charstrings);
+    cff2.extend(font_dicts);
+    push_u16(&mut cff2, &[store.len() as u16]);
+    cff2.extend(store);
+
+    let mut tables = fixture_tables("zonda-fixture-slab.otf");
+    tables.remove(b"CFF ");
+    tables.insert(*b"CFF2", cff2);
+    tables.insert(*b"fvar", weight_axis());
+    map_glyphs(&mut tables, 94);
+    let font = write_font(&tables);
+    assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+}
+
+/// An item variation store whose one entry names region 0 `regions` times.
+fn variation_store(regions: u16) -> Vec<u8> {
+    let mut store = Vec::new();
+    push_u16(&mut store, &[1, 0, 12, 1, 0, 22]);
+    push_u16(&mut store, &[1, 1, 0, 0x4000, 0x4000]);
+    push_u16(&mut store, &[0, 0, regions]);
+    store.resize(store.len() + 2 * usize::from(regions), 0);
+    store
+}
+
+#[test]
+fn variations_that_slow_down_the_whole_font_are_refused_at_import() {
+    let refusal = |tag: &[u8; 4], table: Vec<u8>| {
+        let mut tables = fixture_tables("zonda-fixture-block.ttf");
+        tables.insert(*b"fvar", weight_axis());
+        tables.insert(*tag, table);
+        font_family_name(&write_font(&tables))
+            .err()
+            .map(|err| err.to_string())
+    };
+
+    // Version 2: one empty axis map, no index map, then the store.
+    let avar = |regions| {
+        let mut avar = Vec::new();
+        push_u16(&mut avar, &[2, 0, 0, 1, 0, 0, 0, 0, 18]);
+        avar.extend(variation_store(regions));
+        avar
+    };
+    let mvar = |regions| {
+        let mut mvar = Vec::new();
+        push_u16(&mut mvar, &[1, 0, 0, 8, 0, 12]);
+        mvar.extend(variation_store(regions));
+        mvar
+    };
+    let fvar = |axes: u16| {
+        let mut fvar = weight_axis();
+        let axis = fvar[16..].to_vec();
+        set_u16(&mut fvar, 8, axes);
+        set_u16(&mut fvar, 14, 4 + 4 * axes);
+        fvar.extend(axis.repeat(usize::from(axes) - 1));
+        fvar
+    };
+    let kern = |subtables: u16| {
+        let mut kern = Vec::new();
+        push_u16(&mut kern, &[0, subtables]);
+        for _ in 0..subtables {
+            push_u16(&mut kern, &[0, 14, 1, 0, 0, 0, 0]);
+        }
+        kern
+    };
+    type Table = Box<dyn Fn(u16) -> Vec<u8>>;
+    let cases: [(&[u8; 4], Table, u16, u16, &str); 4] = [
+        (b"avar", Box::new(avar), 16_384, 16_385, "variation regions"),
+        (b"MVAR", Box::new(mvar), 16_384, 16_385, "variation regions"),
+        (b"fvar", Box::new(fvar), 64, 65, "variation axes"),
+        (b"kern", Box::new(kern), 64, 65, "kerning tables"),
+    ];
+    for (tag, table, accepted, refused, reason) in cases {
+        let name = String::from_utf8_lossy(tag);
+        assert_eq!(refusal(tag, table(accepted)), None, "{name}");
+        let message = refusal(tag, table(refused)).unwrap_or_default();
+        assert!(message.contains(reason), "{name}: {message}");
+    }
+}
+
+#[test]
+fn a_family_name_with_hidden_or_reordering_characters_is_not_usable() {
+    let named = |last: char| {
+        let mut tables = fixture_tables("zonda-fixture-block.ttf");
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
+        let (from, to) = (utf16("Block"), utf16(&format!("Bloc{last}")));
+        let name = tables.get_mut(b"name").expect("name");
+        for at in 0..=name.len() - from.len() {
+            if name[at..].starts_with(&from) {
+                name[at..at + to.len()].copy_from_slice(&to);
+            }
+        }
+        // Leaves no other record to fall back to.
+        for at in 0..=name.len() - 5 {
+            if name[at..].starts_with(b"Block") {
+                name[at..at + 5].fill(0);
+            }
+        }
+        font_family_name(&write_font(&tables))
+    };
+    assert_eq!(named('é').expect("ordinary name"), "Zonda Fixture Blocé");
+    // Persian names use the zero-width non-joiner.
+    assert!(named('\u{200C}').is_ok());
+    for hidden in ['\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}', '\u{00AD}'] {
+        assert!(named(hidden).is_err(), "U+{:04X}", u32::from(hidden));
+    }
+}
+
+/// Checks that `result` was refused by the limit whose message mentions `limit`.
+#[track_caller]
+fn assert_limit(result: Result<RgbaImageBuffer, RenderError>, limit: &str) {
+    assert!(
+        matches!(&result, Err(RenderError::TextLayoutExceededLimits { reason }) if reason.contains(limit)),
+        "expected a limit error, got {:?}",
         result.map(|image| image.pixels.len())
     );
 }

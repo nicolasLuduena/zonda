@@ -12,6 +12,7 @@ mod error;
 mod fonts;
 mod image_io;
 mod offscreen;
+mod outline_cost;
 mod pdf;
 mod renderer;
 mod text;
@@ -32,7 +33,7 @@ pub use renderer::{
     yuv_layer_cache_key,
 };
 pub use text::{
-    MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics,
-    measure_caption, measure_text, measure_text_layout_bounds,
+    MAX_TEXT_GLYPHS, MAX_TEXT_LINES, MAX_TEXT_TEXTURE_DIMENSION, TextLayoutMetrics, imported_font,
+    loaded_font, measure_caption, measure_text, measure_text_layout_bounds,
 };
 pub use wgsl_runtime::validate_runtime_wgsl;

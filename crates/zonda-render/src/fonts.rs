@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use parley::fontique::Blob;
+use skrifa::raw::FontRef;
+use skrifa::raw::types::Tag;
 use zonda_doc::{
     DocError, MediaKind, Project, SmartMedia, font_family_name, read_font_file,
     resolve_smart_media_path, sha256_bytes,
@@ -34,12 +36,21 @@ const MAX_PROJECT_FONT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CACHED_FONTS: usize = 256;
 const MAX_CACHED_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The tables shaping and rasterizing need. Everything else is left out of a loaded font: hinting
+/// programs, bitmaps, colour glyphs, SVG, and Apple's layout tables (`morx`, `kerx`, `trak`), which
+/// can describe unbounded work.
+const LOADED_TABLES: [&[u8; 4]; 23] = [
+    b"BASE", b"CFF ", b"CFF2", b"GDEF", b"GPOS", b"GSUB", b"HVAR", b"MVAR", b"OS/2", b"STAT",
+    b"avar", b"cmap", b"fvar", b"glyf", b"gvar", b"head", b"hhea", b"hmtx", b"kern", b"loca",
+    b"maxp", b"name", b"post",
+];
+
 /// A validated font file. Cloning shares the bytes.
 #[derive(Clone)]
 pub(crate) struct ProjectFont {
     pub(crate) family_name: String,
     pub(crate) data: Blob<u8>,
-    sha256: String,
+    pub(crate) sha256: String,
 }
 
 /// The fonts a Project can use by family name, in addition to the bundled faces.
@@ -263,7 +274,44 @@ fn read_verified(path: &Path, media: &SmartMedia) -> Result<ProjectFont, DocErro
     }
     Ok(ProjectFont {
         family_name: font_family_name(&bytes)?,
-        data: Blob::new(Arc::new(bytes)),
+        data: Blob::new(Arc::new(loaded_tables(&bytes)?)),
         sha256: media.sha256.clone(),
     })
+}
+
+/// Rebuilds a validated font with only its [`LOADED_TABLES`].
+fn loaded_tables(bytes: &[u8]) -> Result<Vec<u8>, DocError> {
+    const HEADER_LEN: usize = 12;
+    const RECORD_LEN: usize = 16;
+
+    let font = FontRef::new(bytes).map_err(|_| DocError::InvalidFont {
+        reason: "table directory is malformed",
+    })?;
+    let mut tables: Vec<(&[u8; 4], &[u8])> = LOADED_TABLES
+        .into_iter()
+        .filter_map(|tag| Some((tag, font.table_data(Tag::new(tag))?.as_bytes())))
+        .collect();
+    // Parley replaces HarfRust with its own table for plain ASCII text, after a check of the
+    // font's layout tables whose time has no limit. It leaves fonts with a `mort` table alone, and
+    // nothing reads that table.
+    tables.push((b"mort", &[]));
+    tables.sort_unstable_by_key(|(tag, _)| **tag);
+
+    let mut font = Vec::with_capacity(bytes.len());
+    font.extend(bytes.iter().take(4));
+    font.extend((tables.len() as u16).to_be_bytes());
+    font.resize(HEADER_LEN, 0);
+    let mut offset = HEADER_LEN + RECORD_LEN * tables.len();
+    for (tag, table) in &tables {
+        font.extend_from_slice(*tag);
+        for value in [0, offset, table.len()] {
+            font.extend((value as u32).to_be_bytes());
+        }
+        offset += table.len().next_multiple_of(4);
+    }
+    for (_, table) in &tables {
+        font.extend_from_slice(table);
+        font.resize(font.len().next_multiple_of(4), 0);
+    }
+    Ok(font)
 }

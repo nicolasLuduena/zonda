@@ -1,0 +1,1046 @@
+--- a/src/hb/budget.rs
++++ b/src/hb/budget.rs
+@@ -0,0 +1,112 @@
++//! A caller-set limit on the work and glyphs that shaping may spend. Added by Zonda.
++//!
++//! A small font can describe an almost endless amount of work, because its lookups, subtables and
++//! rules may all share the same bytes. `hb_buffer_t::max_ops` does not count that work, and
++//! `hb_buffer_t::max_len` starts again for every run. The limit here covers everything shaped on
++//! this thread inside [`with_budget`]. Outside it there is no limit, so other callers see no
++//! change.
++
++use core::cell::Cell;
++
++#[derive(Clone, Copy)]
++struct Budget {
++    limited: bool,
++    exhausted: bool,
++    work: u64,
++    glyphs: usize,
++}
++
++const UNLIMITED: Budget = Budget {
++    limited: false,
++    exhausted: false,
++    work: 0,
++    glyphs: usize::MAX,
++};
++
++std::thread_local! {
++    static BUDGET: Cell<Budget> = const { Cell::new(UNLIMITED) };
++}
++
++/// What shaping used inside [`with_budget`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Spent {
++    /// Units of work: about one per subtable, rule or glyph visited.
++    pub work: u64,
++    /// Glyphs produced.
++    pub glyphs: usize,
++    /// Whether shaping stopped early because the budget ran out. Its output is then incomplete and
++    /// must be thrown away.
++    pub exhausted: bool,
++}
++
++/// Runs `shape` with at most `work` units of work and `glyphs` glyphs for all the text it shapes.
++pub fn with_budget<R>(work: u64, glyphs: usize, shape: impl FnOnce() -> R) -> (R, Spent) {
++    struct Restore(Budget);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            BUDGET.set(self.0);
++        }
++    }
++
++    let _restore = Restore(BUDGET.replace(Budget {
++        limited: true,
++        exhausted: false,
++        work,
++        glyphs,
++    }));
++    let result = shape();
++    let left = BUDGET.get();
++    let spent = Spent {
++        work: work - left.work,
++        glyphs: glyphs - left.glyphs,
++        exhausted: left.exhausted,
++    };
++    (result, spent)
++}
++
++/// Takes `units` of work, or returns false when the budget has run out.
++#[inline]
++pub(crate) fn spend(units: usize) -> bool {
++    let mut budget = BUDGET.get();
++    if !budget.limited {
++        return true;
++    }
++    if budget.exhausted {
++        return false;
++    }
++    match budget.work.checked_sub(units as u64) {
++        Some(work) => budget.work = work,
++        None => budget.exhausted = true,
++    }
++    BUDGET.set(budget);
++    !budget.exhausted
++}
++
++/// Stops all further shaping in this budget.
++#[cold]
++pub(crate) fn exhaust() {
++    let mut budget = BUDGET.get();
++    budget.exhausted = budget.limited;
++    BUDGET.set(budget);
++}
++
++pub(crate) fn is_limited() -> bool {
++    BUDGET.get().limited
++}
++
++pub(crate) fn is_exhausted() -> bool {
++    BUDGET.get().exhausted
++}
++
++/// How many more glyphs may be produced.
++pub(crate) fn glyphs_left() -> usize {
++    BUDGET.get().glyphs
++}
++
++pub(crate) fn spend_glyphs(count: usize) {
++    let mut budget = BUDGET.get();
++    if budget.limited {
++        budget.glyphs = budget.glyphs.saturating_sub(count);
++        BUDGET.set(budget);
++    }
++}
+--- a/src/hb/buffer.rs
++++ b/src/hb/buffer.rs
+@@ -1,3 +1,4 @@
++use super::budget;
+ use super::hb_mask_t;
+ use super::unicode::CharExt;
+ use crate::hb::face::BasicFontMetrics;
+@@ -874,6 +875,8 @@
+         self.out_len = 0;
+         self.have_separate_output = false;
+ 
++        // A reused buffer may be much longer than this run.
++        budget::spend(self.pos.len() / 16);
+         for pos in &mut self.pos {
+             *pos = GlyphPosition::default();
+         }
+@@ -1090,8 +1093,10 @@
+                 Self::set_cluster(&mut self.out_info_mut()[i - 1], cluster, 0);
+                 i -= 1;
+             }
++            budget::spend(self.out_len - i);
+         }
+ 
++        budget::spend(end - start);
+         for info in &mut self.info[start..end] {
+             Self::set_cluster(info, cluster, 0);
+         }
+@@ -1164,8 +1169,10 @@
+                 Self::set_cluster(&mut self.info[i], cluster, 0);
+                 i += 1;
+             }
++            budget::spend(i - self.idx);
+         }
+ 
++        budget::spend(end - start);
+         for info in &mut self.out_info_mut()[start..end] {
+             Self::set_cluster(info, cluster, 0);
+         }
+@@ -1410,6 +1417,7 @@
+ 
+         if self.out_len < i {
+             let count = i - self.out_len;
++            budget::spend(count);
+             if !self.make_room_for(count, count) {
+                 return false;
+             }
+@@ -1423,6 +1431,7 @@
+         } else if self.out_len > i {
+             // Tricky part: rewinding...
+             let count = self.out_len - i;
++            budget::spend(count);
+ 
+             // This will blow in our face if memory allocation fails later
+             // in this same lookup...
+@@ -1451,7 +1460,8 @@
+     #[must_use]
+     #[inline(always)]
+     pub fn ensure(&mut self, size: usize) -> bool {
+-        if size <= self.info.len() {
++        // A reused buffer may be longer than this run is allowed to grow.
++        if size <= self.info.len() && size <= self.max_len {
+             true
+         } else {
+             self.enlarge(size)
+@@ -1462,6 +1472,7 @@
+     fn enlarge(&mut self, size: usize) -> bool {
+         if size > self.max_len {
+             self.successful = false;
++            budget::exhaust();
+             return false;
+         }
+ 
+@@ -1494,6 +1505,7 @@
+             return false;
+         }
+ 
++        budget::spend(self.len - self.idx);
+         self.max_ops -= (self.len - self.idx) as i32;
+         if self.max_ops < 0 {
+             self.successful = false;
+@@ -1563,6 +1575,7 @@
+         if let Some(len) = self.len.checked_mul(hb_buffer_t::MAX_LEN_FACTOR) {
+             self.max_len = len.max(hb_buffer_t::MAX_LEN_MIN);
+         }
++        self.max_len = self.max_len.min(budget::glyphs_left()).max(self.len);
+ 
+         if let Ok(len) = i32::try_from(self.len) {
+             if let Some(ops) = len.checked_mul(hb_buffer_t::MAX_OPS_FACTOR) {
+@@ -1573,6 +1586,7 @@
+ 
+     // Called around shape()
+     pub(crate) fn leave(&mut self) {
++        budget::spend_glyphs(self.len);
+         self.max_len = hb_buffer_t::MAX_LEN_DEFAULT;
+         self.max_ops = hb_buffer_t::MAX_OPS_DEFAULT;
+         self.serial = 0;
+--- a/src/hb/face.rs
++++ b/src/hb/face.rs
+@@ -9,6 +9,7 @@
+ use core_maths::CoreFloat as _;
+ 
+ use super::aat::AatTables;
++use super::budget;
+ use super::charmap::{cache_t as cmap_cache_t, Charmap};
+ use super::font_funcs::FontFuncsDispatch;
+ use super::glyph_metrics::GlyphMetrics;
+@@ -18,7 +19,10 @@
+ use super::ot_shape::OtShapeContext;
+ use crate::hb::aat::AatCache;
+ use crate::hb::tables::TableRanges;
+-use crate::{script, Feature, GlyphBuffer, NormalizedCoord, ShapePlan, UnicodeBuffer, Variation};
++use crate::{
++    script, Feature, GlyphBuffer, GlyphPosition, NormalizedCoord, ShapePlan, UnicodeBuffer,
++    Variation,
++};
+ 
+ pub use super::font_funcs::{AdvanceWidthBatch, BuiltinFontFuncs, FontFuncs, RawAdvanceWidthBatch};
+ 
+@@ -436,6 +440,7 @@
+ ///
+ /// Will panic when debugging assertions are enabled if the buffer and plan have mismatched
+ /// properties.
++#[allow(dead_code)] // Unused upstream too; only this workspace's build warns about it.
+ pub fn shape(
+     font: &crate::font::FontInstance,
+     mut buffer: UnicodeBuffer,
+@@ -577,7 +582,12 @@
+             plan.script.unwrap_or(script::UNKNOWN)
+         );
+ 
+-        if buffer.len > 0 {
++        if budget::is_exhausted() {
++            // The caller throws the result away, so any glyphs will do.
++            let len = buffer.len;
++            buffer.pos[..len].fill(GlyphPosition::default());
++            buffer.have_positions = true;
++        } else if buffer.len > 0 {
+             // Save the original direction, we use it later.
+             let target_direction = buffer.direction;
+             let scale = Scale::new(options.scale, self.units_per_em as i32);
+--- a/src/hb/glyph_metrics.rs
++++ b/src/hb/glyph_metrics.rs
+@@ -1,13 +1,15 @@
+ use crate::{
+     hb::{
++        budget,
+         face::{BasicFontMetrics, Scale},
++        ot::spend_delta,
+         tables::TableRanges,
+     },
+     GlyphExtents, GlyphInfo, GlyphPosition, Tag,
+ };
+ use read_fonts::{
+     tables::{
+-        glyf::Glyf,
++        glyf::{CompositeGlyphFlags, Glyf, Glyph},
+         gvar::Gvar,
+         hmtx::{Hmtx, LongMetric},
+         hvar::Hvar,
+@@ -140,8 +142,7 @@
+         };
+         if !coords.is_empty() {
+             if let Some(hvar) = self.hvar.as_ref() {
+-                advance += hvar
+-                    .advance_width_delta(gid, coords)
++                advance += advance_width_delta(hvar, gid, coords)
+                     .unwrap_or_default()
+                     .to_i32();
+             } else if let Some(deltas) = self.phantom_deltas(gid, coords) {
+@@ -170,8 +171,7 @@
+         if !coords.is_empty() {
+             if let Some(hvar) = self.hvar.as_ref() {
+                 for (info, pos) in infos.iter().zip(pos.iter_mut()) {
+-                    pos.x_advance += hvar
+-                        .advance_width_delta(info.as_glyph(), coords)
++                    pos.x_advance += advance_width_delta(hvar, info.as_glyph(), coords)
+                         .unwrap_or_default()
+                         .to_i32();
+                 }
+@@ -366,7 +366,67 @@
+     fn phantom_deltas(&self, gid: GlyphId, coords: &[F2Dot14]) -> Option<[Point<Fixed>; 4]> {
+         let glyf = self.glyf.as_ref()?;
+         let gvar = glyf.gvar.as_ref()?;
+-        gvar.phantom_point_deltas(&glyf.glyf, &glyf.loca, coords, gid)
+-            .ok()?
++        // This is `Gvar::phantom_point_deltas`, with each component, tuple and delta charged to
++        // the shaping budget. It runs again for every use of a glyph.
++        let (gid, point_count) = metrics_glyph(glyf, gid)?;
++        let mut phantom_deltas = [Point::default(); 4];
++        for tuple in gvar.glyph_variation_data(gid).ok()??.tuples() {
++            if !budget::spend(4 + coords.len()) {
++                return None;
++            }
++            let Some(scalar) = tuple.compute_scalar(coords) else {
++                continue;
++            };
++            for delta in tuple.deltas().take_while(|_| budget::spend(1)) {
++                let point = usize::from(delta.position).checked_sub(point_count);
++                if let Some(phantom) = point.and_then(|point| phantom_deltas.get_mut(point)) {
++                    *phantom += delta.apply_scalar(scalar);
++                }
++            }
++        }
++        Some(phantom_deltas)
++    }
++}
++
++/// `Hvar::advance_width_delta`, charged to the shaping budget.
++fn advance_width_delta(hvar: &Hvar, gid: GlyphId, coords: &[F2Dot14]) -> Option<Fixed> {
++    if budget::is_limited() {
++        let outer = match hvar.advance_width_mapping() {
++            Some(Ok(mapping)) => mapping.get(gid.to_u32()).ok()?.outer,
++            _ => 0,
++        };
++        if !spend_delta(&hvar.item_variation_store().ok()?, outer, coords) {
++            return None;
++        }
++    }
++    hvar.advance_width_delta(gid, coords).ok()
++}
++
++/// The glyph whose metrics `gid` uses, with its number of points or components.
++fn metrics_glyph(glyf: &GlyfTables, mut gid: GlyphId) -> Option<(GlyphId, usize)> {
++    // Matches HB's nesting limit
++    const NESTING_LIMIT: usize = 64;
++    for _ in 0..=NESTING_LIMIT {
++        let composite = match glyf.loca.get_glyf(gid, &glyf.glyf).ok()? {
++            None => return Some((gid, 0)),
++            Some(Glyph::Simple(simple)) => return Some((gid, simple.num_points())),
++            Some(Glyph::Composite(composite)) => composite,
++        };
++        let mut count = 0;
++        let mut metrics_from = None;
++        for (component, flags) in composite
++            .component_glyphs_and_flags()
++            .take_while(|_| budget::spend(1))
++        {
++            count += 1;
++            if flags.contains(CompositeGlyphFlags::USE_MY_METRICS) {
++                metrics_from = Some(component);
++            }
++        }
++        match metrics_from {
++            Some(component) => gid = component.into(),
++            None => return Some((gid, count)),
++        }
+     }
++    None
+ }
+--- a/src/hb/kerning.rs
++++ b/src/hb/kerning.rs
+@@ -10,6 +10,7 @@
+ 
+ use super::aat::layout_common::{AatApplyContext, ClassCache, START_OF_TEXT};
+ use super::aat::layout_kerx_table::SimpleKerning;
++use super::budget;
+ use super::buffer::*;
+ use super::face::Scale;
+ use super::ot_layout::TableIndex;
+@@ -45,6 +46,10 @@
+ 
+     let mut seen_cross_stream = false;
+     for subtable in kern.subtables() {
++        // Every subtable visits every glyph.
++        if !budget::spend(c.buffer.len + 1) {
++            break;
++        }
+         let Ok(subtable) = subtable else { continue };
+ 
+         let subtable_cache = subtable_caches.get(subtable_idx);
+@@ -411,7 +416,7 @@
+         }
+ 
+         c.buffer.max_ops -= 1;
+-        if entry.has_advance() || c.buffer.max_ops <= 0 {
++        if entry.has_advance() || c.buffer.max_ops <= 0 || !budget::spend(1) {
+             c.buffer.next_glyph();
+         }
+     }
+--- a/src/hb/mod.rs
++++ b/src/hb/mod.rs
+@@ -21,6 +21,7 @@
+ #![allow(clippy::manual_range_contains)]
+ 
+ mod algs;
++pub mod budget;
+ #[macro_use]
+ pub mod buffer;
+ mod aat;
+--- a/src/hb/ot/contextual.rs
++++ b/src/hb/ot/contextual.rs
+@@ -1,4 +1,4 @@
+-use super::{coverage_binary_cached, coverage_index, covered, glyph_class};
++use super::{coverage_binary_cached, coverage_index, covered, glyph_class, visit};
+ use crate::hb::buffer::GlyphInfo;
+ use crate::hb::ot::{ClassDefInfo, CoverageInfo};
+ use crate::hb::ot_layout_gsubgpos::OT::hb_ot_apply_context_t;
+@@ -28,7 +28,7 @@
+                     .flatten()
+             })
+             .is_some_and(|set| {
+-                set.seq_rules().iter().any(|rule| {
++                visit(&set.seq_rules()).any(|rule| {
+                     rule.is_ok_and(|rule| {
+                         let input = rule.input_sequence();
+                         ctx.glyphs.len() == input.len() + 1
+@@ -65,7 +65,7 @@
+             .ok()
+             .flatten()
+             .is_some_and(|set| {
+-                set.class_seq_rules().iter().any(|rule| {
++                visit(&set.class_seq_rules()).any(|rule| {
+                     rule.is_ok_and(|rule| {
+                         let input = rule.input_sequence();
+                         ctx.glyphs.len() == input.len() + 1
+@@ -206,7 +206,7 @@
+                     .flatten()
+             })
+             .is_some_and(|set| {
+-                set.chained_seq_rules().iter().any(|rule| {
++                visit(&set.chained_seq_rules()).any(|rule| {
+                     rule.is_ok_and(|rule| {
+                         let input = rule.input_sequence();
+                         (!ctx.zero_context
+@@ -250,7 +250,7 @@
+             .ok()
+             .flatten()
+             .is_some_and(|set| {
+-                set.chained_class_seq_rules().iter().any(|rule| {
++                visit(&set.chained_class_seq_rules()).any(|rule| {
+                     rule.is_ok_and(|rule| {
+                         let input = rule.input_sequence();
+                         (!ctx.zero_context
+@@ -687,7 +687,7 @@
+     // makes us faster.  Reconsider when lookup code is faster.
+     //if rules.len() <= 4 {
+     if false {
+-        for rule in rules.iter().filter_map(|r| r.ok()) {
++        for rule in visit(rules).filter_map(|r| r.ok()) {
+             if rule.parse().apply(ctx, &match_func).is_some() {
+                 return Some(());
+             }
+@@ -713,7 +713,7 @@
+         if skippy_iter.may_skip(&skippy_iter.buffer.info[g1]) != may_skip_t::SKIP_NO {
+             // Can't use the fast path if eg. the next char is a default-ignorable
+             // or other skippable.
+-            for rule in rules.iter().filter_map(|r| r.ok()) {
++            for rule in visit(rules).filter_map(|r| r.ok()) {
+                 if rule.parse().apply(ctx, &match_func).is_some() {
+                     return Some(());
+                 }
+@@ -725,8 +725,7 @@
+     } else {
+         // Failed to match a next glyph. Only try applying rules that have no
+         // further impact.
+-        for rule in rules
+-            .iter()
++        for rule in visit(rules)
+             .filter_map(|r| r.ok().map(|r| r.parse()))
+             .filter(|r| r.input.len() <= 1)
+         {
+@@ -744,7 +743,7 @@
+         if skippy_iter.may_skip(&skippy_iter.buffer.info[g2]) != may_skip_t::SKIP_NO {
+             // Can't use the fast path if eg. the next char is a default-ignorable
+             // or other skippable.
+-            for rule in rules.iter().filter_map(|r| r.ok()) {
++            for rule in visit(rules).filter_map(|r| r.ok()) {
+                 if rule.parse().apply(ctx, &match_func).is_some() {
+                     return Some(());
+                 }
+@@ -752,7 +751,7 @@
+             return None;
+         }
+     }
+-    let mut rules_iter = rules.iter().filter_map(|r| r.ok());
++    let mut rules_iter = visit(rules).filter_map(|r| r.ok());
+     let mut rule_box = rules_iter.next().map(|r| r.parse());
+     while let Some(rule) = rule_box {
+         let inputs = rule.input;
+@@ -881,7 +880,7 @@
+     match_funcs: (F1, F2, F3),
+ ) -> Option<()> {
+     if rules.len() <= 4 {
+-        for rule in rules.iter().filter_map(|r| r.ok()) {
++        for rule in visit(rules).filter_map(|r| r.ok()) {
+             if apply_chain_with_sequences(ctx, &rule.parse(), &match_funcs).is_some() {
+                 return Some(());
+             }
+@@ -907,7 +906,7 @@
+         if skippy_iter.may_skip(&skippy_iter.buffer.info[g1]) != may_skip_t::SKIP_NO {
+             // Can't use the fast path if eg. the next char is a default-ignorable
+             // or other skippable.
+-            for rule in rules.iter().filter_map(|r| r.ok()) {
++            for rule in visit(rules).filter_map(|r| r.ok()) {
+                 if apply_chain_with_sequences(ctx, &rule.parse(), &match_funcs).is_some() {
+                     return Some(());
+                 }
+@@ -919,8 +918,7 @@
+     } else {
+         // Failed to match a next glyph. Only try applying rules that have no
+         // further impact.
+-        for rule in rules
+-            .iter()
++        for rule in visit(rules)
+             .filter_map(|r| r.ok().map(|r| r.parse()))
+             .filter(|r| r.input.len() <= 1 && r.lookahead.is_empty())
+         {
+@@ -938,7 +936,7 @@
+         if skippy_iter.may_skip(&skippy_iter.buffer.info[g2]) != may_skip_t::SKIP_NO {
+             // Can't use the fast path if eg. the next char is a default-ignorable
+             // or other skippable.
+-            for rule in rules.iter().filter_map(|r| r.ok()) {
++            for rule in visit(rules).filter_map(|r| r.ok()) {
+                 if apply_chain_with_sequences(ctx, &rule.parse(), &match_funcs).is_some() {
+                     return Some(());
+                 }
+@@ -946,7 +944,7 @@
+             return None;
+         }
+     }
+-    let mut rules_iter = rules.iter().filter_map(|r| r.ok());
++    let mut rules_iter = visit(rules).filter_map(|r| r.ok());
+     let mut rule_box = rules_iter.next().map(|r| r.parse());
+     while let Some(rule) = rule_box {
+         let input = rule.input;
+--- a/src/hb/ot/gpos/cursive.rs
++++ b/src/hb/ot/gpos/cursive.rs
+@@ -1,3 +1,4 @@
++use crate::hb::budget;
+ use crate::hb::buffer::HB_BUFFER_SCRATCH_FLAG_HAS_GPOS_ATTACHMENT;
+ use crate::hb::ot_layout_common::lookup_flags;
+ use crate::hb::ot_layout_gpos_table::attach_type;
+@@ -5,6 +6,7 @@
+ use crate::hb::ot_layout_gsubgpos::{skipping_iterator_t, Apply};
+ use crate::{Direction, GlyphPosition};
+ use read_fonts::tables::gpos::CursivePosFormat1;
++use smallvec::SmallVec;
+ 
+ impl Apply for CursivePosFormat1<'_> {
+     fn apply(&self, ctx: &mut hb_ot_apply_context_t) -> Option<()> {
+@@ -133,32 +135,41 @@
+ 
+ fn reverse_cursive_minor_offset(
+     pos: &mut [GlyphPosition],
+-    i: usize,
++    mut i: usize,
+     direction: Direction,
+     new_parent: usize,
+ ) {
+-    let chain = pos[i].attach_chain();
+-    let attach_type = pos[i].attach_type();
+-    if chain == 0 || attach_type & attach_type::CURSIVE == 0 {
+-        return;
+-    }
++    // HarfBuzz recurses here, once for every glyph in the chain. A chain can be as long as the
++    // text, so collect its links instead of using up the stack.
++    let mut links = SmallVec::<[_; 8]>::new();
++    loop {
++        let chain = pos[i].attach_chain();
++        let attach_type = pos[i].attach_type();
++        if chain == 0 || attach_type & attach_type::CURSIVE == 0 {
++            break;
++        }
+ 
+-    pos[i].set_attach_chain(0);
++        pos[i].set_attach_chain(0);
++
++        // Stop if we see new parent in the chain.
++        let j = (i as isize + isize::from(chain)) as usize;
++        if j == new_parent {
++            break;
++        }
+ 
+-    // Stop if we see new parent in the chain.
+-    let j = (i as isize + isize::from(chain)) as _;
+-    if j == new_parent {
+-        return;
++        links.push((i, j, chain, attach_type));
++        i = j;
+     }
++    budget::spend(links.len());
+ 
+-    reverse_cursive_minor_offset(pos, j, direction, new_parent);
++    for (i, j, chain, attach_type) in links.into_iter().rev() {
++        if direction.is_horizontal() {
++            pos[j].y_offset = -pos[i].y_offset;
++        } else {
++            pos[j].x_offset = -pos[i].x_offset;
++        }
+ 
+-    if direction.is_horizontal() {
+-        pos[j].y_offset = -pos[i].y_offset;
+-    } else {
+-        pos[j].x_offset = -pos[i].x_offset;
++        pos[j].set_attach_chain(-chain);
++        pos[j].set_attach_type(attach_type);
+     }
+-
+-    pos[j].set_attach_chain(-chain);
+-    pos[j].set_attach_type(attach_type);
+ }
+--- a/src/hb/ot/gpos/mark.rs
++++ b/src/hb/ot/gpos/mark.rs
+@@ -1,3 +1,4 @@
++use crate::hb::budget;
+ use crate::hb::buffer::{hb_buffer_t, HB_BUFFER_SCRATCH_FLAG_HAS_GPOS_ATTACHMENT};
+ use crate::hb::ot_layout_common::lookup_flags;
+ use crate::hb::ot_layout_gpos_table::attach_type;
+@@ -91,6 +92,7 @@
+             }
+ 
+             j -= 1;
++            budget::spend(1);
+         }
+         ctx.last_base_until = ctx.buffer.idx as u32;
+         ctx.last_base = last_base;
+@@ -233,6 +235,7 @@
+                 break;
+             }
+             j -= 1;
++            budget::spend(1);
+         }
+ 
+         ctx.last_base_until = ctx.buffer.idx as u32;
+--- a/src/hb/ot/gpos/mod.rs
++++ b/src/hb/ot/gpos/mod.rs
+@@ -1,5 +1,6 @@
+ //! OpenType GPOS lookups.
+ 
++use crate::hb::ot::spend_delta;
+ use crate::hb::ot_layout_gsubgpos::OT::hb_ot_apply_context_t;
+ use read_fonts::{
+     tables::{gpos::ValueFormat, variations::DeltaSetIndex},
+@@ -72,6 +73,9 @@
+                     const VARIATION_INDEX_FORMAT: u16 = 0x8000;
+                     if format == VARIATION_INDEX_FORMAT {
+                         let outer = data.read_at::<u16>(rec_offset).ok()?;
++                        if !spend_delta(vs, outer, coords) {
++                            return None;
++                        }
+                         let inner = data.read_at::<u16>(rec_offset + 2).ok()?;
+                         value = vs
+                             .compute_float_delta(DeltaSetIndex { outer, inner }, coords)
+--- a/src/hb/ot/gsub/ligature.rs
++++ b/src/hb/ot/gsub/ligature.rs
+@@ -1,5 +1,6 @@
++use crate::hb::budget;
+ use crate::hb::buffer::GlyphInfo;
+-use crate::hb::ot::{coverage_index, coverage_index_cached, CoverageInfo};
++use crate::hb::ot::{coverage_index, coverage_index_cached, visit, CoverageInfo};
+ use crate::hb::ot_layout_gsubgpos::OT::hb_ot_apply_context_t;
+ use crate::hb::ot_layout_gsubgpos::{
+     ligate_input, match_always, match_glyph, match_input, may_skip_t, skipping_iterator_t, Apply,
+@@ -71,8 +72,7 @@
+ 
+ impl WouldApply for LigatureSet<'_> {
+     fn would_apply(&self, ctx: &WouldApplyContext) -> bool {
+-        self.ligatures()
+-            .iter()
++        visit(&self.ligatures())
+             .filter_map(Result::ok)
+             .any(|lig| lig.would_apply(ctx))
+     }
+@@ -107,7 +107,7 @@
+ 
+         if slow_path {
+             // Slow path
+-            for lig in ligatures.iter().filter_map(Result::ok) {
++            for lig in visit(&ligatures).filter_map(Result::ok) {
+                 if lig.apply(ctx).is_some() {
+                     return Some(());
+                 }
+@@ -118,7 +118,7 @@
+                 return None;
+             }
+             let mut unsafe_to_concat = false;
+-            for lig in ligatures.iter().filter_map(|lig| lig.ok()) {
++            for lig in visit(&ligatures).filter_map(|lig| lig.ok()) {
+                 let components = lig.component_glyph_ids();
+                 if components.is_empty() || components[0].get() == second {
+                     if lig.apply(ctx).is_some() {
+@@ -231,6 +231,7 @@
+             }
+         }
+     }
++    budget::spend((MAX_LIGATURE_CACHE_WORK - remaining_work) / 4);
+     seconds
+ }
+ 
+--- a/src/hb/ot/lookup.rs
++++ b/src/hb/ot/lookup.rs
+@@ -1,5 +1,5 @@
+ use crate::hb::{
+-    hb_font_t,
++    budget, hb_font_t,
+     ot_layout::TableIndex,
+     ot_layout_gsubgpos::{
+         Apply, SubtableExternalCache, SubtableExternalCacheMode, WouldApply, WouldApplyContext,
+@@ -176,6 +176,15 @@
+     }
+ }
+ 
++/// Takes the work of reading every range or glyph of a coverage table.
++pub(super) fn spend_coverage(coverage: &CoverageTable) -> bool {
++    let len = match coverage {
++        CoverageTable::Format1(table) => table.glyph_array().len(),
++        CoverageTable::Format2(table) => table.range_records().len(),
++    };
++    budget::spend(len / 4 + 1)
++}
++
+ /// Cached information about a lookup.
+ #[derive(Default)]
+ pub struct LookupInfo {
+@@ -208,6 +217,9 @@
+         let mut subtable_cache_user_cost = 0;
+         info.subtables.reserve(lookup.sub_table_count() as usize);
+         for (idx, subtable_offset) in lookup.subtable_offsets().iter().enumerate() {
++            if !budget::spend(1) {
++                break;
++            }
+             let cache_mode = if idx < 8 {
+                 SubtableExternalCacheMode::Full
+             } else {
+@@ -256,6 +268,10 @@
+     ) -> Option<()> {
+         let glyph = ctx.buffer.cur(0).glyph_id;
+         for (subtable_idx, subtable_info) in self.subtables.iter().enumerate() {
++            if !budget::spend(1) {
++                ctx.buffer.successful = false;
++                return None;
++            }
+             if !subtable_info.digest.may_have(glyph) {
+                 continue;
+             }
+@@ -313,6 +329,9 @@
+         };
+         let table_data = face.ot_tables.table_data(table_index)?;
+         for subtable_info in &self.subtables {
++            if !budget::spend(1) {
++                return None;
++            }
+             if !subtable_info.digest.may_have(glyph.into()) {
+                 continue;
+             }
+@@ -672,6 +691,9 @@
+             _ => return None,
+         };
+         let mut digest = hb_set_digest_t::new();
++        if !spend_coverage(&coverage) {
++            return None;
++        }
+         digest.add_coverage(&coverage);
+         Some((
+             SubtableInfo {
+--- a/src/hb/ot/mod.rs
++++ b/src/hb/ot/mod.rs
+@@ -1,3 +1,4 @@
++use super::budget;
+ use super::buffer::GlyphPropsFlags;
+ use super::ot_layout::TableIndex;
+ use super::{common::TagExt, set_digest::hb_set_digest_t};
+@@ -17,8 +18,8 @@
+         varc::{Condition, CoverageTable},
+         variations::{DeltaSetIndex, ItemVariationStore},
+     },
+-    types::{BigEndian, F2Dot14, GlyphId, Offset32},
+-    FontData, FontRef, ReadError, ResolveOffset, TableProvider,
++    types::{BigEndian, F2Dot14, GlyphId, Offset16, Offset32},
++    ArrayOfOffsets, FontData, FontRead, FontRef, ReadError, ResolveOffset, TableProvider,
+ };
+ 
+ pub mod contextual;
+@@ -48,6 +49,7 @@
+             if let Some(Ok(mark_sets)) = gdef.mark_glyph_sets_def() {
+                 gdef_mark_set_digests.extend(mark_sets.coverages().iter().map(|set| {
+                     set.ok()
++                        .filter(lookup::spend_coverage)
+                         .map(|coverage| hb_set_digest_t::from_coverage(&coverage))
+                         .unwrap_or_default()
+                 }));
+@@ -343,7 +345,9 @@
+             // Keep the delta fractional; the caller rounds once when scaling,
+             // matching HarfBuzz's Anchor::get_anchor.
+             let delta = |val: Option<Result<DeviceOrVariationIndex<'_>, ReadError>>| match val {
+-                Some(Ok(DeviceOrVariationIndex::VariationIndex(varix))) => {
++                Some(Ok(DeviceOrVariationIndex::VariationIndex(varix)))
++                    if spend_delta(vs, varix.delta_set_outer_index(), self.coords) =>
++                {
+                     vs.compute_float_delta(
+                         DeltaSetIndex {
+                             outer: varix.delta_set_outer_index(),
+@@ -435,6 +439,7 @@
+             .feature_variation_records()
+             .iter()
+             .enumerate()
++            .take_while(|_| budget::spend(1))
+         {
+             // If the ConditionSet offset is 0, this is treated as the
+             // universal condition: all contexts are matched.
+@@ -449,6 +454,7 @@
+             if condition_set
+                 .conditions()
+                 .iter()
++                .take_while(|_| budget::spend(1))
+                 // .. except we ignore errors
+                 .filter_map(Result::ok)
+                 .all(|cond| match cond {
+@@ -495,6 +501,9 @@
+ 
+     pub(crate) fn feature_index(&self, tag: hb_tag_t) -> Option<u16> {
+         let list = self.feature_list()?;
++        if !budget::spend(list.feature_records().len() / 4) {
++            return None;
++        }
+         for (index, feature) in list.feature_records().iter().enumerate() {
+             if feature.feature_tag() == tag {
+                 return Some(index as u16);
+@@ -572,11 +581,36 @@
+         lang_index: Option<u16>,
+         feature_tag: hb_tag_t,
+     ) -> Option<u16> {
+-        self.langsys(script_index, lang_index)?
+-            .feature_index_for_tag(&self.feature_list()?, feature_tag)
++        let sys = self.langsys(script_index, lang_index)?;
++        if !budget::spend(sys.feature_indices().len() / 4 + 1) {
++            return None;
++        }
++        sys.feature_index_for_tag(&self.feature_list()?, feature_tag)
+     }
+ }
+ 
++/// Iterates over rules or ligatures until the shaping budget runs out.
++fn visit<'a, T>(
++    items: &ArrayOfOffsets<'a, T, Offset16>,
++) -> impl Iterator<Item = Result<T, ReadError>> + 'a
++where
++    T: FontRead<'a>,
++{
++    items.iter().take_while(|_| budget::spend(1))
++}
++
++/// Takes the work of one variation delta, which visits every axis of every region it uses.
++pub(crate) fn spend_delta(store: &ItemVariationStore, outer: u16, coords: &[F2Dot14]) -> bool {
++    if !budget::is_limited() || coords.is_empty() {
++        return true;
++    }
++    let regions = match store.item_variation_data().get(usize::from(outer)) {
++        Some(Ok(data)) => usize::from(data.region_index_count()),
++        _ => 0,
++    };
++    budget::spend(regions * (coords.len() / 4 + 1))
++}
++
+ fn coverage_index(coverage: Result<CoverageTable, ReadError>, gid: GlyphId) -> Option<u16> {
+     coverage.ok().and_then(|coverage| coverage.get(gid))
+ }
+--- a/src/hb/ot_layout_gpos_table.rs
++++ b/src/hb/ot_layout_gpos_table.rs
+@@ -1,3 +1,4 @@
++use super::budget;
+ use super::buffer::*;
+ use super::font_funcs::FontFuncsDispatch;
+ use super::hb_font_t;
+@@ -117,6 +118,14 @@
+ 
+         // Handle attachments
+         if buffer.scratch_flags & HB_BUFFER_SCRATCH_FLAG_HAS_GPOS_ATTACHMENT != 0 {
++            // Attaching a glyph adds up every advance between it and its base.
++            let distance = buffer.pos[..len]
++                .iter()
++                .map(|pos| usize::from(pos.attach_chain().unsigned_abs()))
++                .sum();
++            if !budget::spend(distance) {
++                return;
++            }
+             // https://github.com/harfbuzz/harfbuzz/issues/5514
+             if buffer.direction.is_forward() {
+                 for i in 0..len {
+--- a/src/hb/ot_layout_gsubgpos.rs
++++ b/src/hb/ot_layout_gsubgpos.rs
+@@ -1,5 +1,6 @@
+ //! Matching of glyph patterns.
+ 
++use super::budget;
+ use super::buffer::GlyphInfo;
+ use super::buffer::{hb_buffer_t, GlyphPropsFlags};
+ use super::cache::hb_cache_t;
+@@ -122,6 +123,7 @@
+                         }
+                         j -= 1;
+                     }
++                    budget::spend(iter.buffer.out_len - j);
+ 
+                     ligbase = if found && iter.may_skip(&out[j]) == may_skip_t::SKIP_YES {
+                         Ligbase::MaySkip
+@@ -399,6 +401,7 @@
+ 
+         while self.buf_idx < stop {
+             self.buf_idx += 1;
++            budget::spend(1);
+ 
+             match self.match_at(self.buf_idx, MatchSource::Info) {
+                 match_t::MATCH => {
+@@ -429,6 +432,7 @@
+ 
+         while self.buf_idx > stop {
+             self.buf_idx -= 1;
++            budget::spend(1);
+ 
+             match self.match_at(self.buf_idx, MatchSource::OutInfo) {
+                 match_t::MATCH => {
+@@ -535,6 +539,9 @@
+     };
+ 
+     for record in lookups {
++        if !budget::spend(1) {
++            ctx.buffer.successful = false;
++        }
+         if !ctx.buffer.successful {
+             break;
+         }
+@@ -1159,7 +1166,7 @@
+         // Re-adjust components for any marks following.
+         for i in ctx.buffer.idx..ctx.buffer.len {
+             let info = &mut ctx.buffer.info[i];
+-            if last_lig_id != info.lig_id() {
++            if last_lig_id != info.lig_id() || !budget::spend(1) {
+                 break;
+             }
+ 
+--- a/src/hb/ot_layout.rs
++++ b/src/hb/ot_layout.rs
+@@ -2,6 +2,7 @@
+ 
+ use core::ops::{Index, IndexMut};
+ 
++use super::budget;
+ use super::buffer::*;
+ use super::font_funcs::FontFuncsDispatch;
+ use super::ot::lookup::LookupInfo;
+@@ -182,7 +183,12 @@
+ }
+ 
+ fn apply_string<T: LayoutTable>(ctx: &mut OT::hb_ot_apply_context_t, lookup: &LookupInfo) {
+-    if ctx.buffer.is_empty() || ctx.lookup_mask() == 0 {
++    if ctx.buffer.is_empty() || ctx.lookup_mask() == 0 || !ctx.buffer.successful {
++        return;
++    }
++    // The loops below visit every glyph, whether or not the lookup covers it.
++    if !budget::spend(ctx.buffer.len / 4 + 1) {
++        ctx.buffer.successful = false;
+         return;
+     }
+ 
+@@ -267,6 +273,10 @@
+             break;
+         }
+ 
++        if !ctx.buffer.successful {
++            break;
++        }
++
+         ctx.buffer.idx -= 1;
+     }
+     ret
+--- a/src/hb/ot_map.rs
++++ b/src/hb/ot_map.rs
+@@ -2,6 +2,7 @@
+ use core::cmp::Ordering;
+ use core::ops::Range;
+ 
++use super::budget;
+ use super::buffer::{hb_buffer_t, GlyphFlags};
+ use super::common::TagExt;
+ use super::font_funcs::FontFuncsDispatch;
+@@ -592,6 +593,9 @@
+             None => table.feature(feature_index)?,
+         };
+ 
++        if !budget::spend(feature.lookup_list_indices().len()) {
++            return None;
++        }
+         for index in feature.lookup_list_indices() {
+             let index = index.get();
+             if index < lookup_count {
+--- a/src/hb/ot_shaper_arabic.rs
++++ b/src/hb/ot_shaper_arabic.rs
+@@ -1,4 +1,5 @@
+ use super::algs::*;
++use super::budget;
+ use super::buffer::*;
+ use super::font_funcs::FontFuncsDispatch;
+ use super::ot_map::*;
+@@ -532,6 +533,7 @@
+                     || is_word_category(buffer.info[context - 1].general_category()))
+             {
+                 context -= 1;
++                budget::spend(1);
+                 w_total += buffer.pos[context].x_advance;
+             }
+ 
+@@ -558,7 +560,8 @@
+             }
+ 
+             if step == MEASURE {
+-                extra_glyphs_needed += (n_copies * n_repeating) as usize;
++                let extra = usize::try_from(n_copies.saturating_mul(n_repeating)).unwrap_or(0);
++                extra_glyphs_needed = extra_glyphs_needed.saturating_add(extra);
+             } else {
+                 buffer.unsafe_to_break(Some(context), Some(end));
+                 let mut x_offset = w_remaining / 2;
+@@ -604,7 +607,7 @@
+         }
+ 
+         if step == MEASURE {
+-            if !buffer.ensure(buffer.len + extra_glyphs_needed) {
++            if !buffer.ensure(buffer.len.saturating_add(extra_glyphs_needed)) {
+                 break;
+             }
+         } else {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -42,6 +42,7 @@
+     pub(crate) use read_fonts::model::*;
+ }
+ 
++pub use hb::budget::{with_budget, Spent};
+ pub use hb::buffer::{GlyphBuffer, GlyphFlags, GlyphInfo, GlyphPosition, UnicodeBuffer};
+ pub use hb::common::{script, Direction, Feature, Language, Script, Variation};
+ pub use hb::face::{
