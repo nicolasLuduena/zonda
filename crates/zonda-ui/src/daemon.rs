@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
-    AudioClip, AudioTrack, CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES,
+    AudioClip, AudioTrack, CompositionKind, DocError, ExportFormat, FontUsage, MAX_STATIC_PAGES,
     MAX_TIMED_SHAPES_PER_COMPOSITION, MissingMedia, Page, ParseLimits, Project, SmartMedia,
     Timeline, TranscriptDocument, read_bounded_file, sha256_bytes, validate_bcp47_language_tag,
     validate_identifier, validate_json_depth, validate_no_traversal,
@@ -37,7 +37,7 @@ use zonda_proto::{
     apply_track_clips_delta,
     apply_transcript_words_delta,
 };
-use zonda_render::decode_png_bytes;
+use zonda_render::{ProjectFonts, decode_png_bytes};
 use zonda_time::Ticks;
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
@@ -997,6 +997,16 @@ pub struct ImportMediaResponse {
     pub base_revision: u64,
     pub revision: u64,
     pub diff: DocumentDiff,
+    /// Family name a text style uses to select the imported font. Set for fonts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// Whether text in that family is drawn with the imported font. Set for fonts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_usage: Option<FontUsage>,
+    /// Media ids of the imported fonts that text used first, at one weight or more, until this one
+    /// was imported. Leaves out bundled fonts and characters filled in for another font.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub font_replaces: Vec<String>,
 }
 
 /// Response returned by `POST /v1/projects/media/relink`.
@@ -3248,14 +3258,24 @@ impl ReadOnlyMirror {
         let canonical_dir = PathBuf::from(&snapshot.project_dir);
         let transcript_docs =
             fetch_transcript_docs_bounded(conn, &canonical_dir, &snapshot.project).await?;
-        Ok(Self {
+        let mirror = Self {
             project_dir: canonical_dir,
             revision: snapshot.revision,
             project: snapshot.project,
             copy_docs: snapshot.copy_docs,
             missing_media: snapshot.missing_media,
             transcript_docs,
-        })
+        };
+        mirror.preload_fonts();
+        Ok(mirror)
+    }
+
+    /// Reads the Project's font files into the process-wide font cache.
+    ///
+    /// Mirrors change on the bridge thread, so the UI thread finds new fonts already read and
+    /// hashed.
+    fn preload_fonts(&self) {
+        let _ = ProjectFonts::load(&self.project_dir, &self.project);
     }
 
     pub fn from_parts(project_dir: PathBuf, revision: u64, project: Project) -> Self {
@@ -3339,7 +3359,12 @@ impl ReadOnlyMirror {
     /// Returns `true` when `tx` targets this project, is contiguous with `self.revision`, and
     /// applies cleanly to the local mirror.
     pub fn apply_tx_result(&mut self, tx: &TxResult) -> bool {
-        self.try_apply_contiguous_diff(&tx.project_dir, tx.base_revision, tx.revision, &tx.diff)
+        let applied =
+            self.try_apply_contiguous_diff(&tx.project_dir, tx.base_revision, tx.revision, &tx.diff);
+        if applied {
+            self.preload_fonts();
+        }
+        applied
     }
 
     fn try_apply_contiguous_diff(
@@ -3390,10 +3415,14 @@ impl ReadOnlyMirror {
         conn: &DaemonConnection,
         event: &WsEvent,
     ) -> Result<bool, DaemonError> {
-        Ok(self
+        let changed = self
             .reconcile_ws_event_detailed(conn, event)
             .await?
-            .is_some())
+            .is_some();
+        if changed {
+            self.preload_fonts();
+        }
+        Ok(changed)
     }
 
     /// Reconciles an incoming [`WsEvent`], distinguishing incremental diff application from
@@ -6904,6 +6933,7 @@ async fn baseline_or_fallback(c: &DaemonConnection, info: ProjectInfo) -> ReadOn
         .unwrap_or_else(|_| {
             let mut m = ReadOnlyMirror::from_parts(canonical_dir, info.revision, info.project);
             m.set_missing_media(info.missing_media);
+            m.preload_fonts();
             m
         })
 }
@@ -10482,5 +10512,53 @@ mod tests {
             conn_slot.is_some(),
             "stale project error must never tear down newly active project's DaemonConnection"
         );
+    }
+
+    #[tokio::test]
+    async fn a_project_opened_without_a_baseline_still_has_its_fonts_ready() {
+        use zonda_doc::{MediaKind, MediaStorage, init_project_in_dir, sha256_bytes};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (dir, mut project) =
+            init_project_in_dir(&tmp.path().join("p"), "Fonts", "2026-12-22T10:00:00Z")
+                .expect("init project");
+        let bytes = include_bytes!("../../../tests/fixtures/fonts/zonda-fixture-block.ttf");
+        std::fs::create_dir_all(dir.join("assets")).expect("assets dir");
+        std::fs::write(dir.join("assets/block.ttf"), bytes).expect("write font");
+        project.media.insert(
+            "font-without-baseline".to_string(),
+            SmartMedia {
+                id: "font-without-baseline".to_string(),
+                kind: MediaKind::Font,
+                storage: MediaStorage::CopiedAsset,
+                asset_path: "assets/block.ttf".to_string(),
+                sha256: sha256_bytes(bytes),
+                size_bytes: bytes.len() as u64,
+                width: 0,
+                height: 0,
+                duration: None,
+            },
+        );
+        let info = ProjectInfo {
+            project_dir: dir.to_string_lossy().into_owned(),
+            title: "Fonts".to_string(),
+            revision: 1,
+            project,
+            missing_media: Vec::new(),
+        };
+        // A port that was free a moment ago, so the snapshot request is refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let unreachable = DaemonConnection::from_discovery(DiscoveryRecord {
+            pid: 1,
+            port,
+            token: "a".repeat(64),
+            protocol_version: 1,
+        });
+
+        let mirror = baseline_or_fallback(&unreachable, info).await;
+        let ready = ProjectFonts::already_loaded(mirror.project());
+        assert_eq!(ready.content_hashes().count(), 1);
     }
 }

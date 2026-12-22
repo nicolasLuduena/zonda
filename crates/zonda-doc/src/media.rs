@@ -99,7 +99,7 @@ pub enum MissingMediaReason {
 pub struct MissingMedia {
     /// Identifier of the affected [`SmartMedia`] record in `Project.media`.
     pub media_id: String,
-    /// Media classification (`image`, `video`, or `audio`).
+    /// Media classification (`image`, `video`, `audio`, or `font`).
     pub kind: MediaKind,
     /// Storage mode recorded in `zonda.json` (`copied_asset`, `reflinked_asset`, or `path_reference`).
     pub storage: MediaStorage,

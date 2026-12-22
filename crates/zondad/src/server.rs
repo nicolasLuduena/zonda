@@ -23,15 +23,15 @@ use zonda_acp::{
     TurnSnapshotContext, validate_thread_id,
 };
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, MediaStorage,
-    PROJECT_FILE_NAME, ParseLimits, SmartMedia, inspect_missing_media, load_project_dir,
+    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, ImportedFont, MediaKind, MediaStorage,
+    PROJECT_FILE_NAME, ParseLimits, Project, SmartMedia, inspect_missing_media, load_project_dir,
     load_project_dir_with_limits, read_bounded_file, read_copy_docs, resolve_smart_media_path,
     sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_identifier,
     validate_label, validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, consolidate_project_media,
+    ImportOptions, MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media,
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
@@ -44,7 +44,7 @@ use zonda_proto::{
     Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, ImageGenRequest, ImageGenResult, Transaction,
     TurnDiffSummary, TurnSnapshotLink, compute_turn_diff_summary, validate_snapshot_id,
 };
-use zonda_render::{OffscreenGpu, RenderError};
+use zonda_render::{OffscreenGpu, RenderError, imported_font};
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
 use crate::client::DaemonClient;
@@ -1614,6 +1614,22 @@ fn commit_imported_smart_media(
     }
 }
 
+/// Describes `media` when it is a font, for the caller that just imported it into `project`.
+pub(crate) async fn describe_imported_font(
+    canonical_dir: PathBuf,
+    project: Project,
+    media: &SmartMedia,
+) -> Option<ImportedFont> {
+    if media.kind != MediaKind::Font {
+        return None;
+    }
+    let media = media.clone();
+    tokio::task::spawn_blocking(move || imported_font(&canonical_dir, &project, &media))
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn handle_media_import(
     State(state): State<AppState>,
     body: Body,
@@ -1724,6 +1740,7 @@ async fn handle_media_import(
     let _ = session.refresh_hashes();
     let missing_media =
         inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
+    let project = session.engine.project().clone();
 
     let project_dir_str = canonical_dir.to_string_lossy().into_owned();
     let _ = state.ws_tx.send(WsServerMessage::Diff {
@@ -1733,6 +1750,7 @@ async fn handle_media_import(
         diff: diff.clone(),
     });
     drop(session);
+    let font = describe_imported_font(canonical_dir, project, &imported).await;
 
     Ok(Json(ImportMediaResponse {
         project_dir: project_dir_str,
@@ -1741,6 +1759,9 @@ async fn handle_media_import(
         base_revision,
         revision,
         diff,
+        font_usage: font.as_ref().map(|font| font.usage),
+        font_replaces: font.as_ref().map_or_else(Vec::new, |font| font.replaces.clone()),
+        font_family: font.map(|font| font.family_name),
     }))
 }
 
@@ -1888,8 +1909,10 @@ async fn handle_media_relink(
             media: o.media.clone(),
         })
         .collect();
-    let tx = Transaction::new(label, commands)?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
+    let diff = Transaction::new(label, commands)
+        .map_err(DaemonError::from)
+        .and_then(|tx| Ok(session.engine.commit(tx, now_rfc3339())?))
+        .inspect_err(|_| RelinkOutcome::rollback_created_files(&outcomes, &canonical_dir))?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     // Post-commit bookkeeping must never suppress the committed result or diff broadcast.

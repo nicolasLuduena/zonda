@@ -18,6 +18,7 @@ mod copy_doc;
 mod document;
 mod error;
 mod eval;
+mod font;
 mod media;
 mod paths;
 mod project;
@@ -65,6 +66,10 @@ pub use eval::{
     EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer, EvaluatedVideoLayer,
     eval, eval_audio_plan, eval_deliverable, eval_deliverable_at, eval_deliverable_pages,
     eval_static_composition, eval_static_composition_pages,
+};
+pub use font::{
+    FontFallback, FontProbe, FontUsage, ImportedFont, LOADED_FONT_TABLES, MAX_FONT_FILE_BYTES,
+    TextMeasurement, font_family_name, is_font_candidate, probe_font_file, read_font_file,
 };
 pub use media::{
     ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, MissingMedia, MissingMediaReason,

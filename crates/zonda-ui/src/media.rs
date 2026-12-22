@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
-use zonda_doc::{MediaKind, MediaStorage, MissingMedia, MissingMediaReason, Project};
+use zonda_doc::{FontUsage, MediaKind, MediaStorage, MissingMedia, MissingMediaReason, Project};
 
 /// Localized storage badge classification for a [`zonda_doc::SmartMedia`] asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -32,12 +32,13 @@ impl MediaStorageBadge {
     }
 }
 
-/// Returns the Fluent `.ftl` key for a [`MediaKind`] label (`Image` / `Video` / `Audio`).
+/// Returns the Fluent `.ftl` key for a [`MediaKind`] label (`Image` / `Video` / `Audio` / `Font`).
 pub const fn media_kind_label_key(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Image => "media-kind-image",
         MediaKind::Video => "media-kind-video",
         MediaKind::Audio => "media-kind-audio",
+        MediaKind::Font => "media-kind-font",
     }
 }
 
@@ -48,6 +49,20 @@ pub const fn missing_media_reason_key(reason: MissingMediaReason) -> &'static st
         MissingMediaReason::UnsafePath => "media-missing-reason-unsafe-path",
         MissingMediaReason::NotAFile => "media-missing-reason-not-a-file",
         MissingMediaReason::Unreadable => "media-missing-reason-unreadable",
+    }
+}
+
+/// Returns the Fluent `.ftl` keys of the badge and tooltip for an imported font that text does not
+/// use first, if it does not.
+pub(crate) const fn font_problem_keys(usage: FontUsage) -> Option<(&'static str, &'static str)> {
+    match usage {
+        FontUsage::Used => None,
+        FontUsage::Shadowed => {
+            Some(("media-font-shadowed-badge", "media-font-shadowed-tooltip"))
+        }
+        FontUsage::NotLoaded => {
+            Some(("media-font-not-loaded-badge", "media-font-not-loaded-tooltip"))
+        }
     }
 }
 
@@ -189,6 +204,7 @@ pub(crate) struct MediaRowKeys {
     pub(crate) name: String,
     pub(crate) storage_badge: String,
     pub(crate) missing_badge: String,
+    pub(crate) font_badge: String,
     pub(crate) path: String,
 }
 
@@ -221,6 +237,7 @@ pub(crate) fn allocate_media_row_keys(items: &[SmartMediaListItem]) -> Vec<Media
             name: format!("media-name-{seg}"),
             storage_badge: format!("media-storage-badge-{seg}"),
             missing_badge: format!("media-missing-badge-{seg}"),
+            font_badge: format!("media-font-badge-{seg}"),
             path: format!("media-path-{seg}"),
         });
     }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, SmartMedia,
-    import_image_copy, sha256_file, validate_asset_file_name, validate_identifier,
+    import_image_copy, is_font_candidate, probe_font_file, sha256_file, validate_asset_file_name, validate_identifier,
     validate_no_traversal, verify_existing_child_within_root,
 };
 use zonda_time::Ticks;
@@ -32,6 +32,7 @@ pub struct ImportOptions {
 ///   Linux Btrfs/XFS, `clonefile` on macOS APFS) into `<project>/assets/` on the same filesystem.
 /// - Fallback when OS reflinks are unsupported or cross-device: store a canonical absolute
 ///   [`MediaStorage::PathReference`] (never a hardlink and never a symlink).
+/// - Fonts: always copied, so text renders the same on every machine. Fonts over 25 MiB are rejected.
 ///
 /// The original source file on disk is opened read-only and is NEVER mutated.
 pub fn smart_media_import(
@@ -84,9 +85,15 @@ pub fn smart_media_import(
     })?;
     drop(header_file);
 
+    // Checked before the image and FFmpeg probes so a file named like a font is only ever a font.
+    let magic = magic.get(..magic_len).unwrap_or(&[]);
+    if is_font_candidate(source_path, magic) {
+        return import_font_copy(&canonical_project, source_path, media_id, &options);
+    }
+
     // Route standard still image formats to zonda-doc's image import and never misclassify oversized
     // images as Video via FFmpeg's image2 demuxer.
-    if is_known_image_magic(magic.get(..magic_len).unwrap_or(&[])) {
+    if is_known_image_magic(magic) {
         if size_bytes > MAX_COPY_IMPORT_BYTES {
             return Err(MediaError::Doc(DocError::AssetTooLarge {
                 actual: size_bytes,
@@ -103,19 +110,7 @@ pub fn smart_media_import(
     }
 
     // Validate destination filename before probing/copying.
-    let requested_name = match options.asset_file_name.as_deref() {
-        Some(explicit) => validate_asset_file_name(explicit)?,
-        None => {
-            let inferred = source_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or(DocError::InvalidField {
-                    field: "asset_file_name",
-                    reason: "source path must end with a valid UTF-8 file name",
-                })?;
-            validate_asset_file_name(inferred)?
-        }
-    };
+    let requested_name = requested_asset_name(source_path, options.asset_file_name.as_deref())?;
 
     // Probe video or audio container & codec before touching `<project>/assets/`.
     let (media_kind, width, height, duration) = match probe_video(source_path) {
@@ -148,18 +143,14 @@ pub fn smart_media_import(
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated;
 
     let (storage, asset_path) = if should_copy {
-        let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
-        let (final_name, _created) = stream_copy_into_assets(
-            &canonical_assets,
+        let (asset_path, _created) = copy_into_assets(
+            &canonical_project,
             source_path,
             &requested_name,
             options.asset_file_name.is_some(),
             &sha256,
         )?;
-        (
-            MediaStorage::CopiedAsset,
-            format!("{ASSETS_DIR_NAME}/{final_name}"),
-        )
+        (MediaStorage::CopiedAsset, asset_path)
     } else {
         // Large (> 25 MiB) non-AI asset: attempt same-FS OS CoW reflink, else PathReference.
         let canonical_source =
@@ -206,6 +197,71 @@ pub fn smart_media_import(
     };
     media.validate()?;
     Ok(media)
+}
+
+pub(crate) fn requested_asset_name(source_path: &Path, explicit: Option<&str>) -> Result<String, MediaError> {
+    let name = match explicit {
+        Some(explicit) => explicit,
+        None => source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(DocError::InvalidField {
+                field: "asset_file_name",
+                reason: "source path must end with a valid UTF-8 file name",
+            })?,
+    };
+    Ok(validate_asset_file_name(name)?)
+}
+
+fn import_font_copy(
+    canonical_project: &Path,
+    source_path: &Path,
+    media_id: &str,
+    options: &ImportOptions,
+) -> Result<SmartMedia, MediaError> {
+    let explicit_name = options.asset_file_name.as_deref();
+    let requested_name = requested_asset_name(source_path, explicit_name)?;
+    let probe = probe_font_file(source_path)?;
+    let (asset_path, _created) = copy_into_assets(
+        canonical_project,
+        source_path,
+        &requested_name,
+        explicit_name.is_some(),
+        &probe.sha256,
+    )?;
+    let media = SmartMedia {
+        id: media_id.to_string(),
+        kind: MediaKind::Font,
+        storage: MediaStorage::CopiedAsset,
+        asset_path,
+        sha256: probe.sha256,
+        size_bytes: probe.size_bytes,
+        width: 0,
+        height: 0,
+        duration: None,
+    };
+    media.validate()?;
+    Ok(media)
+}
+
+/// Copies a file into `<project>/assets/`. Returns its project-relative path, and whether the file
+/// is new.
+pub(crate) fn copy_into_assets(
+    canonical_project: &Path,
+    source_path: &Path,
+    requested_name: &str,
+    explicit_name: bool,
+    sha256: &str,
+) -> Result<(String, bool), MediaError> {
+    let canonical_assets = ensure_canonical_assets_dir(canonical_project)?;
+    let (final_name, created) = stream_copy_into_assets(
+        &canonical_assets,
+        source_path,
+        requested_name,
+        explicit_name,
+        sha256,
+    )?;
+    Ok((format!("{ASSETS_DIR_NAME}/{final_name}"), created))
 }
 
 pub(crate) fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {

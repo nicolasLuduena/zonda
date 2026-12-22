@@ -57,9 +57,9 @@ use zonda_proto::{
     evaluate_scene_layout_diagnostics_with_captions, validate_snapshot_id,
 };
 use zonda_render::{
-    GuideOverlayConfig, OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
-    YuvColorSpace, decode_png_bytes, encode_png_bytes, measure_caption_layout_bounds,
-    measure_text_layout_bounds, yuv_layer_cache_key,
+    GuideOverlayConfig, OffscreenGpu, ProjectFonts, SceneRenderer, Yuv420pPlaneData, YuvColorRange,
+    YuvColorSpace, decode_png_bytes, encode_png_bytes, measure_caption, measure_text,
+    yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 
@@ -1022,8 +1022,13 @@ impl AgentHost for DaemonAgentHost {
                 evaluate_deliverable_render_target(&project, &deliverable_id, target)?;
 
             tokio::task::spawn_blocking(move || {
-                let report =
-                    compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
+                let fonts = ProjectFonts::load(&canonical_dir, &project);
+                let report = compute_target_layout_diagnostics(
+                    &project,
+                    &composition_id,
+                    &eval_target,
+                    &fonts,
+                )?;
                 Ok(InspectLayoutDiagnosticsResult {
                     project_dir: canonical_dir.to_string_lossy().into_owned(),
                     deliverable_id,
@@ -1263,9 +1268,19 @@ impl AgentHost for DaemonAgentHost {
             // Pre-validate `.zonda/cache/qa` canonical boundary before doing GPU/FFmpeg work.
             let qa_dir = ensure_checked_qa_cache_dir(&canonical_dir)?;
 
+            let project_dir_fonts = canonical_dir.clone();
+            let (fonts, project) = tokio::task::spawn_blocking(move || {
+                (ProjectFonts::load(&project_dir_fonts, &project), project)
+            })
+            .await
+            .map_err(|err| AcpError::HostRejected {
+                reason: format!("Project font loading worker failed: {err}"),
+            })?;
+
             // Snapshots are immutable in `.zonda/history.db`, so key snapshot QA PNGs
             // deterministically (including `payload_sha256` so recreated history DBs never
-            // collide on reused sequential snapshot IDs) and reuse an existing validated PNG on
+            // collide on reused sequential snapshot IDs, and the usable Project fonts, whose files
+            // can change after the snapshot was taken) and reuse an existing validated PNG on
             // disk to prevent duplicate cache accumulation across repeated Compare requests.
             let deterministic_file_name =
                 validated_snapshot_key
@@ -1277,6 +1292,7 @@ impl AgentHost for DaemonAgentHost {
                             &request.deliverable_id,
                             request.target,
                             request.show_safe_zones,
+                            &fonts,
                         )
                     });
             if let Some(ref cached_file_name) = deterministic_file_name {
@@ -1303,12 +1319,14 @@ impl AgentHost for DaemonAgentHost {
                     })?;
                     if let Some((png_bytes_len, sha256, png_base64)) = cached_hit {
                         let project_diag = project.clone();
+                        let fonts_diag = fonts.clone();
                         let composition_id_diag = composition_id.clone();
                         let report = tokio::task::spawn_blocking(move || {
                             compute_target_layout_diagnostics(
                                 &project_diag,
                                 &composition_id_diag,
                                 &eval_target,
+                                &fonts_diag,
                             )
                         })
                         .await
@@ -1345,8 +1363,12 @@ impl AgentHost for DaemonAgentHost {
             let show_safe_zones = request.show_safe_zones;
 
             tokio::task::spawn_blocking(move || {
-                let report =
-                    compute_target_layout_diagnostics(&project, &composition_id, &eval_target)?;
+                let report = compute_target_layout_diagnostics(
+                    &project,
+                    &composition_id,
+                    &eval_target,
+                    &fonts,
+                )?;
 
                 if gpu_guard.is_none() {
                     let gpu = OffscreenGpu::new().map_err(|err| AcpError::HostRejected {
@@ -1361,6 +1383,7 @@ impl AgentHost for DaemonAgentHost {
                 };
 
                 let mut renderer = SceneRenderer::new();
+                renderer.set_project_fonts(&fonts);
                 let rendered = match &eval_target {
                     EvaluatedRenderTarget::StaticScene(scene) => gpu
                         .render_scene_rgba_with_guides(
@@ -1671,6 +1694,7 @@ fn compute_target_layout_diagnostics(
     project: &zonda_doc::Project,
     composition_id: &str,
     eval_target: &EvaluatedRenderTarget,
+    fonts: &ProjectFonts,
 ) -> Result<LayoutDiagnosticReport, AcpError> {
     let safe_zones = match read_applied_platform_preset(project, composition_id) {
         Ok(Some(applied)) => Some(SafeZoneBounds {
@@ -1703,8 +1727,8 @@ fn compute_target_layout_diagnostics(
     let mut text_measure_err: Option<String> = None;
     let mut caption_measure_err: Option<String> = None;
     let result = {
-        let measure_text = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
-            measure_text_layout_bounds(text, language, style).map_err(|err| {
+        let measure_text_layer = |text: &str, language: &str, style: &zonda_doc::TextStyle| {
+            measure_text(text, language, style, fonts).map_err(|err| {
                 text_measure_err = Some(format!("Parley text layout measurement failed: {err}"));
                 ProtoError::InvalidField {
                     field: "text.measured_size",
@@ -1712,8 +1736,8 @@ fn compute_target_layout_diagnostics(
                 }
             })
         };
-        let measure_caption = |caption: &zonda_doc::EvaluatedCaptionLayer| {
-            measure_caption_layout_bounds(caption).map_err(|err| {
+        let measure_caption_layer = |caption: &zonda_doc::EvaluatedCaptionLayer| {
+            measure_caption(caption, fonts).map_err(|err| {
                 caption_measure_err =
                     Some(format!("Parley caption layout measurement failed: {err}"));
                 ProtoError::InvalidField {
@@ -1728,16 +1752,16 @@ fn compute_target_layout_diagnostics(
                 evaluate_scene_layout_diagnostics_with_captions(
                     scene,
                     &config,
-                    measure_text,
-                    measure_caption,
+                    measure_text_layer,
+                    measure_caption_layer,
                 )
             }
             EvaluatedRenderTarget::TimedFrame(frame) => {
                 evaluate_frame_layout_diagnostics_with_captions(
                     frame,
                     &config,
-                    measure_text,
-                    measure_caption,
+                    measure_text_layer,
+                    measure_caption_layer,
                 )
             }
         }
@@ -3547,12 +3571,16 @@ fn sanitize_qa_slug(raw: &str) -> String {
     }
 }
 
+/// Change this when the bundled faces change, so PNGs rendered with the old ones are not reused.
+const QA_BUNDLED_FACES: &str = "liberation-sans-serif-mono";
+
 fn build_snapshot_qa_png_filename(
     snapshot_id: &str,
     payload_sha256: &str,
     deliverable_id: &str,
     target: RenderFrameTarget,
     show_safe_zones: bool,
+    fonts: &ProjectFonts,
 ) -> String {
     let snap_slug = sanitize_qa_slug(snapshot_id);
     let deliv_slug = sanitize_qa_slug(deliverable_id);
@@ -3561,9 +3589,13 @@ fn build_snapshot_qa_png_filename(
         RenderFrameTarget::Tick { ticks } => format!("t{ticks}"),
     };
     let guides_tag = if show_safe_zones { "safe" } else { "clean" };
-    let key_material = format!(
-        "{snapshot_id}\0{payload_sha256}\0{deliverable_id}\0{target_tag}\0{guides_tag}"
+    let mut key_material = format!(
+        "{snapshot_id}\0{payload_sha256}\0{deliverable_id}\0{target_tag}\0{guides_tag}\0{QA_BUNDLED_FACES}"
     );
+    for font_sha256 in fonts.content_hashes() {
+        key_material.push('\0');
+        key_material.push_str(font_sha256);
+    }
     let digest = sha256_bytes(key_material.as_bytes());
     let short_hash = &digest[..12.min(digest.len())];
     format!("qa-snap-{snap_slug}-{deliv_slug}-{target_tag}-{guides_tag}-{short_hash}.png")
@@ -3820,6 +3852,7 @@ mod tests {
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
+            &ProjectFonts::default(),
         );
         let a2 = build_snapshot_qa_png_filename(
             "snap-000001",
@@ -3827,6 +3860,7 @@ mod tests {
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
+            &ProjectFonts::default(),
         );
         let b = build_snapshot_qa_png_filename(
             "snap-000001",
@@ -3834,6 +3868,7 @@ mod tests {
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 1 },
             false,
+            &ProjectFonts::default(),
         );
         let c = build_snapshot_qa_png_filename(
             "snap-000001",
@@ -3841,6 +3876,7 @@ mod tests {
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             true,
+            &ProjectFonts::default(),
         );
         let d = build_snapshot_qa_png_filename(
             "snap-000002",
@@ -3848,6 +3884,7 @@ mod tests {
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
+            &ProjectFonts::default(),
         );
         let e = build_snapshot_qa_png_filename(
             "snap-000001",
@@ -3855,6 +3892,7 @@ mod tests {
             "deliv-carousel",
             RenderFrameTarget::Page { page_index: 0 },
             false,
+            &ProjectFonts::default(),
         );
         assert_eq!(a1, a2, "identical snapshot render inputs must reuse filename");
         assert_ne!(a1, b);
@@ -3864,6 +3902,50 @@ mod tests {
             a1, e,
             "recreating history.db with reused snap-000001 and different payload_sha256 must not collide"
         );
+    }
+
+    #[test]
+    fn snapshot_qa_png_filename_changes_with_the_loaded_project_fonts() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (dir, project) = zonda_doc::init_project_in_dir(
+            &tmp.path().join("fonts"),
+            "Fonts",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+        let file_name_with = |font: &str| {
+            let source = tmp.path().join(font);
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/fonts")
+                    .join(font),
+                &source,
+            )
+            .expect("copy font fixture");
+            let media = zonda_media::smart_media_import(
+                &dir,
+                &source,
+                "media-font",
+                zonda_media::ImportOptions::default(),
+            )
+            .expect("import font");
+            let mut project = project.clone();
+            project.media.insert(media.id.clone(), media);
+            let fonts = ProjectFonts::load(&dir, &project);
+            assert_eq!(fonts.content_hashes().count(), 1);
+            build_snapshot_qa_png_filename(
+                "snap-000001",
+                &"a".repeat(64),
+                "deliv-carousel",
+                RenderFrameTarget::Page { page_index: 0 },
+                false,
+                &fonts,
+            )
+        };
+        // Both fonts have the same family name, so only their content tells them apart.
+        let block = file_name_with("zonda-fixture-block.ttf");
+        assert_eq!(block, file_name_with("zonda-fixture-block.ttf"));
+        assert_ne!(block, file_name_with("zonda-fixture-block-alt.ttf"));
     }
 
     #[tokio::test]
@@ -3926,6 +4008,7 @@ mod tests {
             "deliv-card",
             target,
             false,
+            &ProjectFonts::default(),
         );
         let qa_dir = canonical_dir
             .join(INTERNALS_DIR_NAME)
@@ -4166,6 +4249,7 @@ mod tests {
             "deliv-small",
             target,
             false,
+            &ProjectFonts::default(),
         );
         let qa_dir = canonical_dir
             .join(INTERNALS_DIR_NAME)
@@ -4268,6 +4352,7 @@ mod tests {
             "deliv-sym",
             target,
             false,
+            &ProjectFonts::default(),
         );
         let qa_dir = canonical_dir
             .join(INTERNALS_DIR_NAME)
@@ -4429,6 +4514,7 @@ mod tests {
                 &project,
                 "comp-1",
                 &make_caption_frame(payload.clone(), Some(400.0)),
+                &ProjectFonts::default(),
             )
             .expect_err("MCP caption path must reject line-break amplification");
             match err {
@@ -4447,6 +4533,7 @@ mod tests {
                 &project,
                 "comp-1",
                 &make_text_scene(payload),
+                &ProjectFonts::default(),
             )
             .expect_err("MCP text path must reject line-break amplification");
             match txt_err {
@@ -4469,6 +4556,7 @@ mod tests {
             &project,
             "comp-1",
             &make_caption_frame("a ".repeat(2_200), Some(1.0)),
+            &ProjectFonts::default(),
         )
         .expect_err("wrapped caption > 2048 lines must fail");
         match wrapped_caption_err {

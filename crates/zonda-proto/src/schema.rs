@@ -251,7 +251,11 @@ fn text_style_schema() -> Value {
         "type": "object",
         "description": "TextStyle typography configuration (font size 1.0..=1024.0, weight 1..=1000).",
         "properties": {
-            "font_family": {"type": "string", "minLength": 1},
+            "font_family": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Bundled family (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`), a CSS name for one (`sans-serif`, `serif`, `monospace`, `system-ui`, `ui-sans-serif`, `ui-serif`, `ui-monospace`), or the family name of an imported font. Any other name renders in Liberation Sans and reports `font_fallback`.",
+            },
             "font_size": {"type": "number", "minimum": 1.0, "maximum": 1024.0},
             "font_weight": {"type": "integer", "minimum": 1, "maximum": 1000},
             "color": color_schema(),
@@ -745,7 +749,7 @@ fn smart_media_schema() -> Value {
         "description": "Non-destructive SmartMedia record in Project.media.",
         "properties": {
             "id": {"type": "string", "minLength": 1},
-            "kind": {"type": "string", "enum": ["image", "video", "audio"]},
+            "kind": {"type": "string", "enum": ["image", "video", "audio", "font"]},
             "storage": {"type": "string", "enum": ["copied_asset", "reflinked_asset", "path_reference"]},
             "asset_path": {"type": "string", "minLength": 1},
             "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

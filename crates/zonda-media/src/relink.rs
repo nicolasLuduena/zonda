@@ -6,9 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, MissingMedia,
-    Project, SmartMedia, inspect_missing_media, load_project_dir, probe_image_file,
-    resolve_smart_media_path, sha256_file, validate_asset_file_name, validate_identifier,
-    validate_no_traversal,
+    Project, SmartMedia, inspect_missing_media, is_font_candidate, load_project_dir,
+    probe_font_file, probe_image_file, resolve_smart_media_path, sha256_file,
+    validate_asset_file_name, validate_identifier, validate_no_traversal,
 };
 use zonda_time::Ticks;
 
@@ -16,8 +16,8 @@ use crate::audio::probe_audio;
 use crate::decode::probe_video;
 use crate::error::MediaError;
 use crate::import::{
-    ensure_canonical_assets_dir, is_known_image_magic, is_same_filesystem, path_to_utf8_string,
-    stream_copy_into_assets, try_reflink_into_assets,
+    copy_into_assets, ensure_canonical_assets_dir, is_known_image_magic, is_same_filesystem,
+    path_to_utf8_string, requested_asset_name, stream_copy_into_assets, try_reflink_into_assets,
 };
 
 /// Maximum directory nesting depth scanned during search-directory Relink Missing Media.
@@ -62,6 +62,21 @@ pub struct RelinkOutcome {
     pub match_kind: RelinkMatchKind,
     pub checksum_matched: bool,
     pub media: SmartMedia,
+    /// File this relink newly created in `<project>/assets/`, if any.
+    #[serde(skip)]
+    pub created_asset_file: Option<PathBuf>,
+}
+
+impl RelinkOutcome {
+    /// Removes the files that `outcomes` created, for callers whose Transaction did not commit.
+    /// Files the saved Project references stay.
+    pub fn rollback_created_files(outcomes: &[Self], project_dir: &Path) {
+        let created: Vec<PathBuf> = outcomes
+            .iter()
+            .filter_map(|outcome| outcome.created_asset_file.clone())
+            .collect();
+        remove_unreferenced_assets(project_dir, &created);
+    }
 }
 
 /// Summary of one external [`MediaStorage::PathReference`] asset materialized into `<project>/assets/`.
@@ -91,37 +106,41 @@ impl ConsolidateReport {
     /// persisted `zonda.json` on disk no longer references them (never breaking a saved project if
     /// an earlier restore failed, and never touching pre-existing assets or external source files).
     pub fn rollback_created_files(&self, project_dir: &Path) {
-        if self.created_asset_files.is_empty() {
-            return;
-        }
-        let Ok((canonical_project, persisted)) = load_project_dir(project_dir) else {
-            // If we cannot verify the persisted project document, preserve created files rather
-            // than risking broken references in `zonda.json`.
-            return;
-        };
+        remove_unreferenced_assets(project_dir, &self.created_asset_files);
+    }
+}
 
-        let mut referenced_paths = BTreeSet::new();
-        for media in persisted.media.values() {
-            if matches!(
-                media.storage,
-                MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset
-            ) {
-                let candidate = canonical_project.join(&media.asset_path);
-                let _ = referenced_paths.insert(candidate.clone());
-                if let Ok(canon) = fs::canonicalize(&candidate) {
-                    let _ = referenced_paths.insert(canon);
-                }
+fn remove_unreferenced_assets(project_dir: &Path, created: &[PathBuf]) {
+    if created.is_empty() {
+        return;
+    }
+    let Ok((canonical_project, persisted)) = load_project_dir(project_dir) else {
+        // If we cannot verify the persisted project document, preserve created files rather
+        // than risking broken references in `zonda.json`.
+        return;
+    };
+
+    let mut referenced_paths = BTreeSet::new();
+    for media in persisted.media.values() {
+        if matches!(
+            media.storage,
+            MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset
+        ) {
+            let candidate = canonical_project.join(&media.asset_path);
+            let _ = referenced_paths.insert(candidate.clone());
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                let _ = referenced_paths.insert(canon);
             }
         }
+    }
 
-        for path in &self.created_asset_files {
-            let is_referenced = referenced_paths.contains(path)
-                || fs::canonicalize(path)
-                    .ok()
-                    .is_some_and(|canon| referenced_paths.contains(&canon));
-            if !is_referenced {
-                let _ = fs::remove_file(path);
-            }
+    for path in created {
+        let is_referenced = referenced_paths.contains(path)
+            || fs::canonicalize(path)
+                .ok()
+                .is_some_and(|canon| referenced_paths.contains(&canon));
+        if !is_referenced {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -143,6 +162,9 @@ struct ProbedMedia {
 /// - `candidate_path` is a valid UTF-8, regular, readable, non-symlink file.
 /// - Supported media container/header matching `existing.kind`.
 /// - Optional exact SHA-256 verification when `options.require_checksum_match` is `true`.
+///
+/// A font outside the Project is copied into `<project>/assets/`, because fonts can never be
+/// [`MediaStorage::PathReference`].
 pub fn relink_smart_media(
     project_dir: &Path,
     existing: &SmartMedia,
@@ -225,8 +247,21 @@ pub fn relink_smart_media(
         });
     }
 
-    let (storage, asset_path) =
+    let (mut storage, mut asset_path) =
         determine_relinked_storage(&canonical_project, &canonical_candidate, existing)?;
+    let mut created_asset_file = None;
+    if probed.kind == MediaKind::Font && storage == MediaStorage::PathReference {
+        storage = MediaStorage::CopiedAsset;
+        let created;
+        (asset_path, created) = copy_into_assets(
+            &canonical_project,
+            &canonical_candidate,
+            &requested_asset_name(&canonical_candidate, None)?,
+            false,
+            &probed.sha256,
+        )?;
+        created_asset_file = created.then(|| canonical_project.join(&asset_path));
+    }
 
     let updated = SmartMedia {
         id: existing.id.clone(),
@@ -255,6 +290,7 @@ pub fn relink_smart_media(
         match_kind,
         checksum_matched,
         media: updated,
+        created_asset_file,
     })
 }
 
@@ -558,7 +594,10 @@ pub fn relink_missing_media_from_dir(
         match index.find_for_missing(diag, options) {
             Some((candidate_path, match_kind)) => {
                 let mut outcome =
-                    relink_smart_media(project_dir, existing, &candidate_path, options)?;
+                    relink_smart_media(project_dir, existing, &candidate_path, options)
+                        .inspect_err(|_| {
+                            RelinkOutcome::rollback_created_files(&outcomes, project_dir);
+                        })?;
                 outcome.match_kind = match_kind;
                 outcomes.push(outcome);
             }
@@ -884,7 +923,20 @@ fn probe_media_read_only(canonical_path: &Path) -> Result<ProbedMedia, MediaErro
     })?;
     drop(header_file);
 
-    if is_known_image_magic(magic.get(..magic_len).unwrap_or(&[])) {
+    let magic = magic.get(..magic_len).unwrap_or(&[]);
+    if is_font_candidate(canonical_path, magic) {
+        let font = probe_font_file(canonical_path)?;
+        return Ok(ProbedMedia {
+            kind: MediaKind::Font,
+            width: 0,
+            height: 0,
+            duration: None,
+            size_bytes: font.size_bytes,
+            sha256: font.sha256,
+        });
+    }
+
+    if is_known_image_magic(magic) {
         let (width, height, img_size, sha256) = probe_image_file(canonical_path)?;
         return Ok(ProbedMedia {
             kind: MediaKind::Image,

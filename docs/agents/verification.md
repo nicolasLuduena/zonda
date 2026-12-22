@@ -143,6 +143,12 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-proto/tests/acceptance_turn_diff_proto.rs`
 - `crates/zondad/tests/acceptance_turn_diff_and_snapshot_render.rs`
 - `crates/zonda-ui/tests/acceptance_turn_diff_ui.rs`
+- `crates/zonda-proto/tests/acceptance_font_fallback_diagnostic.rs`
+- `crates/zonda-render/tests/acceptance_font_families.rs`
+- `crates/zonda-media/tests/acceptance_font_import.rs`
+- `crates/zonda/tests/acceptance_project_fonts_cli.rs`
+- `crates/zondad/tests/acceptance_font_fallback_mcp.rs`
+- `crates/zondad/tests/acceptance_brand_kit_reload_and_apply.rs`
 - `crates/zonda-acp/tests/acceptance_chat_step_order_store.rs`
 - `crates/zondad/tests/acceptance_chat_step_order_persistence.rs`
 - `crates/zonda-ui/tests/acceptance_chat_turn_order.rs`

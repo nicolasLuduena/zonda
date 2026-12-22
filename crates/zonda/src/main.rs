@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use serde::Serialize;
 use zonda_doc::{
-    CompositionKind, DocError, ExportFormat, ParseLimits, eval, eval_deliverable_at,
+    CompositionKind, DocError, ExportFormat, FontUsage, ParseLimits, eval, eval_deliverable_at,
     eval_deliverable_pages, eval_static_composition_pages, format_export_page_rel_path,
     load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
     resolve_smart_media_path, save_project_dir, validate_no_traversal,
@@ -34,8 +34,8 @@ use zonda_proto::{
     TranscriptCutSpan,
 };
 use zonda_render::{
-    OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
-    yuv_layer_cache_key,
+    OffscreenGpu, ProjectFonts, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
+    imported_font, yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 use zondad::{
@@ -209,12 +209,33 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 },
             )?;
             let asset_path = media.asset_path.clone();
-            let (width, height) = (media.width, media.height);
-            doc.media.insert(media.id.clone(), media);
+            doc.media.insert(media.id.clone(), media.clone());
+            let font = imported_font(&canonical_dir, &doc, &media);
+            let details = font.as_ref().map_or_else(
+                || format!("{}x{}", media.width, media.height),
+                |font| format!("font family `{}`", font.family_name),
+            );
             doc.updated_at = now_rfc3339();
             let _ = save_project_dir(&canonical_dir, &doc)?;
 
-            println!("Imported media `{media_id}` -> {asset_path} ({width}x{height})");
+            println!("Imported media `{media_id}` -> {asset_path} ({details})");
+            if let Some(font) = &font
+                && !font.replaces.is_empty()
+            {
+                eprintln!(
+                    "warning: this import changes the font of text that used `{}`, at some weights or all",
+                    font.replaces.join("`, `")
+                );
+            }
+            match font.map(|font| font.usage) {
+                Some(FontUsage::Shadowed) => eprintln!(
+                    "warning: text uses another font of this family first, so it may never use this one"
+                ),
+                Some(FontUsage::NotLoaded) => eprintln!(
+                    "warning: text cannot use this font, because the fonts of the Project are too many or too large together"
+                ),
+                Some(FontUsage::Used) | None => {}
+            }
             Ok(())
         }
         TopCommand::Media(MediaArgs { command }) => match command {
@@ -523,6 +544,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
 
             let gpu = OffscreenGpu::new()?;
             let mut renderer = SceneRenderer::new();
+            renderer.set_project_fonts(&ProjectFonts::load(&canonical_dir, &doc));
             let report = match out_dir.as_deref() {
                 Some(dir) => gpu.export_scenes_to_dir(
                     &mut renderer,
@@ -642,6 +664,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
 
             let gpu = OffscreenGpu::new()?;
             let mut renderer = SceneRenderer::new();
+            renderer.set_project_fonts(&ProjectFonts::load(&canonical_dir, &doc));
             renderer.ensure_device(gpu.device_key(), gpu.device());
 
             for vlayer in frame.video_layers() {

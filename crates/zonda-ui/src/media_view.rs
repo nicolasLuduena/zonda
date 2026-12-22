@@ -1,5 +1,7 @@
 use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, row, text};
 use rune_kit_core::{Button, CalloutVariant, ControlSize, ListRow, ScrollBar, TextInput};
+use zonda_doc::{FontUsage, MediaKind};
+use zonda_render::{ProjectFonts, loaded_font};
 
 use crate::i18n::FluentArgs;
 use crate::kit::{
@@ -7,7 +9,8 @@ use crate::kit::{
     zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::media::{
-    allocate_media_row_keys, count_linked_media, display_media_path, format_media_size,
+    allocate_media_row_keys, count_linked_media, display_media_path, font_problem_keys,
+    format_media_size,
     list_project_smart_media, media_kind_label_key, missing_media_reason_key,
 };
 use crate::shell::ShellState;
@@ -353,12 +356,19 @@ pub(crate) fn view_smart_media_sidebar_panel(
         );
     } else {
         let missing_item_badge = s.catalog.lookup("media-missing-item-badge");
+        let fonts = ProjectFonts::already_loaded(project);
         let row_keys = allocate_media_row_keys(&items);
         for (item, keys) in items.into_iter().zip(row_keys) {
             let storage_label = s.catalog.lookup(item.storage_badge.label_key());
             let kind_label = s.catalog.lookup(media_kind_label_key(item.kind));
             let size_label = format_media_size(item.size_bytes);
-            let meta_line = if item.width > 0 && item.height > 0 {
+            let font = project
+                .media
+                .get(&item.id)
+                .and_then(|media| loaded_font(&fonts, media));
+            let meta_line = if let Some(font) = &font {
+                format!("{kind_label} · {} · {size_label}", font.family_name)
+            } else if item.width > 0 && item.height > 0 {
                 format!("{kind_label} · {}×{} · {size_label}", item.width, item.height)
             } else {
                 format!("{kind_label} · {size_label}")
@@ -371,6 +381,7 @@ pub(crate) fn view_smart_media_sidebar_panel(
             let name_key = keys.name;
             let storage_badge_key = keys.storage_badge;
             let missing_badge_key = keys.missing_badge;
+            let font_badge_key = keys.font_badge;
             let path_key = keys.path;
 
             let mut meta_row = row()
@@ -390,16 +401,35 @@ pub(crate) fn view_smart_media_sidebar_panel(
                     &s.kit,
                 ));
 
-            if let Some(reason) = item.missing_reason {
-                let reason_tip = s.catalog.lookup(missing_media_reason_key(reason));
+            let font_usage = font.map_or(FontUsage::NotLoaded, |font| font.usage);
+            let problem = if let Some(reason) = item.missing_reason {
+                Some((
+                    missing_badge_key,
+                    missing_item_badge.clone(),
+                    missing_media_reason_key(reason),
+                    t.status_error,
+                ))
+            } else if item.kind == MediaKind::Font {
+                font_problem_keys(font_usage).map(|(badge, tip_key)| {
+                    (
+                        font_badge_key,
+                        s.catalog.lookup(badge),
+                        tip_key,
+                        t.text_primary,
+                    )
+                })
+            } else {
+                None
+            };
+            if let Some((badge_key, badge, tip_key, color)) = problem {
                 meta_row = meta_row.child(
-                    el().key(missing_badge_key)
-                        .help(reason_tip)
+                    el().key(badge_key)
+                        .help(s.catalog.lookup(tip_key))
                         .shrink()
                         .child(zonda_selectable(
-                            text(missing_item_badge.clone())
+                            text(badge)
                                 .font(DirectionCTheme::sans(11.0, 600.0))
-                                .color(t.status_error),
+                                .color(color),
                             &s.kit,
                         )),
                 );

@@ -107,7 +107,7 @@ impl AudioClip {
         };
         match asset.kind {
             MediaKind::Audio | MediaKind::Video => {}
-            MediaKind::Image => {
+            MediaKind::Image | MediaKind::Font => {
                 return Err(DocError::InvalidField {
                     field: "audio_clip.media_id",
                     reason: "audio clip must reference audio or video SmartMedia",

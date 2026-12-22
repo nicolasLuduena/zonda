@@ -19,7 +19,7 @@ use zonda_media::{
     open_project_h264_mp4_encoder, ticks_to_sample_ceil, ticks_to_sample_floor,
 };
 use zonda_render::{
-    DEFAULT_JPG_QUALITY, OffscreenGpu, RgbaImageBuffer, SceneRenderer, Yuv420pPlaneData,
+    DEFAULT_JPG_QUALITY, OffscreenGpu, ProjectFonts, RgbaImageBuffer, SceneRenderer, Yuv420pPlaneData,
     YuvColorRange, YuvColorSpace, encode_jpg_bytes, encode_pdf_bytes, encode_png_bytes,
     encode_webp_bytes, yuv_layer_cache_key,
 };
@@ -575,6 +575,7 @@ pub fn run_timed_mp4_export(
     };
 
     let mut renderer = SceneRenderer::new();
+    renderer.set_project_fonts(&ProjectFonts::load(req.canonical_dir, req.project));
     renderer.ensure_device(gpu.device_key(), gpu.device());
     let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
     let mut audio_frames_fed: usize = 0;
@@ -998,6 +999,7 @@ fn execute_static_export(
     }
 
     let mut renderer = SceneRenderer::new();
+    renderer.set_project_fonts(&ProjectFonts::load(ctx.canonical_dir, ctx.project));
     let mut rendered_pages: Vec<RgbaImageBuffer> = Vec::with_capacity(scenes.len());
 
     for (idx, scene) in scenes.iter().enumerate() {

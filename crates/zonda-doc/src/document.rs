@@ -133,6 +133,8 @@ pub enum MediaKind {
     Image,
     Video,
     Audio,
+    /// TrueType or OpenType font a text [`Layer`] selects by family name.
+    Font,
 }
 
 /// Storage strategy used when ingesting a [`SmartMedia`] asset.
@@ -218,6 +220,20 @@ impl SmartMedia {
                     });
                 }
             }
+            MediaKind::Font => {
+                if *width != 0 || *height != 0 {
+                    return Err(DocError::InvalidField {
+                        field: "media.dimensions",
+                        reason: "font SmartMedia must have zero visual dimensions",
+                    });
+                }
+                if *storage == MediaStorage::PathReference {
+                    return Err(DocError::InvalidField {
+                        field: "media.storage",
+                        reason: "font SmartMedia must be stored inside the Project",
+                    });
+                }
+            }
         }
         match (kind, duration) {
             (MediaKind::Image, Some(_)) => {
@@ -232,7 +248,14 @@ impl SmartMedia {
                     reason: "timed smart media duration must be strictly positive",
                 });
             }
-            (MediaKind::Image, None) | (MediaKind::Video | MediaKind::Audio, Some(_) | None) => {}
+            (MediaKind::Font, Some(_)) => {
+                return Err(DocError::InvalidField {
+                    field: "media.duration",
+                    reason: "font smart media cannot declare a temporal duration",
+                });
+            }
+            (MediaKind::Image | MediaKind::Font, None)
+            | (MediaKind::Video | MediaKind::Audio, Some(_) | None) => {}
         }
         Ok(())
     }
@@ -611,12 +634,15 @@ impl Layer {
                         id: media_id.clone(),
                     });
                 };
-                if asset.kind == MediaKind::Audio {
-                    return Err(DocError::InvalidField {
-                        field: "layer.content.media_id",
-                        reason: "image layer cannot reference audio SmartMedia",
-                    });
-                }
+                let reason = match asset.kind {
+                    MediaKind::Image | MediaKind::Video => return Ok(()),
+                    MediaKind::Audio => "image layer cannot reference audio SmartMedia",
+                    MediaKind::Font => "image layer cannot reference font SmartMedia",
+                };
+                return Err(DocError::InvalidField {
+                    field: "layer.content.media_id",
+                    reason,
+                });
             }
             LayerKind::Text {
                 text: _,
@@ -818,7 +844,7 @@ impl Clip {
                 };
                 match asset.kind {
                     MediaKind::Video => {}
-                    MediaKind::Image | MediaKind::Audio => {
+                    MediaKind::Image | MediaKind::Audio | MediaKind::Font => {
                         return Err(DocError::InvalidField {
                             field: "clip.media_id",
                             reason: "video track clip must reference video SmartMedia",
@@ -857,7 +883,7 @@ impl Clip {
                 };
                 match asset.kind {
                     MediaKind::Image => {}
-                    MediaKind::Video | MediaKind::Audio => {
+                    MediaKind::Video | MediaKind::Audio | MediaKind::Font => {
                         return Err(DocError::InvalidField {
                             field: "clip.media_id",
                             reason: "overlay track clip must reference image SmartMedia",

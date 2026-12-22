@@ -39,6 +39,9 @@ pub enum DocError {
     #[error("invalid or unsupported image at {}: {reason}", path.display())]
     InvalidImage { path: PathBuf, reason: &'static str },
 
+    #[error("invalid or unsupported font: {reason}")]
+    InvalidFont { reason: &'static str },
+
     #[error("missing {kind} reference `{id}`")]
     MissingReference { kind: &'static str, id: String },
 

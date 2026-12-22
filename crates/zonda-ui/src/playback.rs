@@ -7,7 +7,7 @@ use zonda_doc::{
     CompositionKind, EvaluatedFrame, EvaluatedVideoLayer, Project, eval, resolve_smart_media_path,
 };
 use zonda_media::{AsyncVideoDecoder, FrameHandoff, WakeupCallback};
-use zonda_render::yuv_layer_cache_key;
+use zonda_render::{ProjectFonts, yuv_layer_cache_key};
 use zonda_time::{FrameRate, TICKS_PER_SECOND, Ticks};
 
 const HEADLESS_DECODE_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -225,6 +225,8 @@ pub struct ActiveVideoViewportSnapshot {
     pub is_scrubbing: bool,
     pub frame: EvaluatedFrame,
     pub video_source: Option<VideoStreamSource>,
+    /// Fonts the Project's text layers can use by name.
+    pub fonts: ProjectFonts,
 }
 
 /// Formats an exact `zonda_time::Ticks` timestamp as fixed-width tabular `HH:MM:SS.mmm`
@@ -291,6 +293,7 @@ pub struct VideoPlaybackController {
     play_anchor_ticks: Ticks,
     last_seen_t: Option<f64>,
     evaluated_frame: EvaluatedFrame,
+    fonts: ProjectFonts,
     active_cache_key: Option<String>,
     active_source_path: Option<PathBuf>,
     active_media_key: Option<(u64, String, String)>,
@@ -372,6 +375,7 @@ impl VideoPlaybackController {
             play_anchor_ticks: clamped_playhead,
             last_seen_t: None,
             evaluated_frame,
+            fonts: ProjectFonts::load(project_dir, project),
             active_cache_key: None,
             active_source_path: None,
             active_media_key: None,
@@ -404,6 +408,7 @@ impl VideoPlaybackController {
         };
         let revision_changed = self.revision != revision;
         self.project_dir = project_dir.to_path_buf();
+        self.fonts = ProjectFonts::load(project_dir, project);
         self.active_media_key = None;
         self.meta = meta;
         self.revision = revision;
@@ -646,6 +651,7 @@ impl VideoPlaybackController {
             is_scrubbing: self.scrubbing,
             frame: self.evaluated_frame.clone(),
             video_source,
+            fonts: self.fonts.clone(),
         }
     }
 

@@ -14,7 +14,7 @@ use zonda_doc::{
 };
 use zonda_engine::EngineError;
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, consolidate_project_media, extract_audio_to_wav,
+    ImportOptions, MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media, extract_audio_to_wav,
     relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
@@ -32,7 +32,7 @@ use crate::protocol::{
     RelinkMediaResponse, TranscribeMediaResponse,
 };
 use crate::server::{
-    AppState, derive_media_id, generate_default_transcript_id, rollback_imported_asset_file,
+    AppState, derive_media_id, describe_imported_font, generate_default_transcript_id, rollback_imported_asset_file,
     snapshot_existing_asset_files,
 };
 use crate::tx_commit::commit_with_turn_context;
@@ -233,18 +233,22 @@ pub(crate) async fn import_media_tool(
     let revision = diff.revision;
     let missing_media =
         inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
+    let project = session.engine.project().clone();
     let project_dir = canonical_dir.to_string_lossy().into_owned();
     drop(session);
+    let font = describe_imported_font(canonical_dir, project, &imported).await;
 
-    let response = ImportMediaResponse {
+    serialize_response(&ImportMediaResponse {
         project_dir,
         media: imported,
         missing_media,
         base_revision,
         revision,
         diff,
-    };
-    serialize_response(&response)
+        font_usage: font.as_ref().map(|font| font.usage),
+        font_replaces: font.as_ref().map_or_else(Vec::new, |font| font.replaces.clone()),
+        font_family: font.map(|font| font.family_name),
+    })
 }
 
 /// Reports missing, broken, and path-referenced Smart Media records for a Project.
@@ -355,9 +359,17 @@ pub(crate) async fn relink_media_tool(
         Command::UpdateSmartMedia {
             media: outcome.media.clone(),
         },
-    )?;
-    let diff =
-        commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await?;
+    )
+    .map_err(DaemonError::from);
+    let committed = match tx {
+        Ok(tx) => {
+            commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await
+        }
+        Err(err) => Err(err),
+    };
+    let diff = committed.inspect_err(|_| {
+        RelinkOutcome::rollback_created_files(std::slice::from_ref(&outcome), &canonical_dir);
+    })?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     let missing_media =
