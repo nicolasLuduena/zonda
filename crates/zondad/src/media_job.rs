@@ -61,15 +61,14 @@ use crate::inpaint::{
     PROV_SOURCE_ASSET_ID, TempInpaintMaskGuard, materialize_inpaint_mask_temp_file,
     validate_inpaint_output_image,
 };
+use crate::media_import::rollback_imported_asset_file;
 use crate::media_tool::ensure_checked_subdir;
 use crate::protocol::{
     AudioSynthResponse, MediaJobCancelResponse, MediaJobListResponse, MediaJobResponse,
     MediaJobStartRequest, WsServerMessage,
 };
 use crate::secrets::{UserSecretStore, redact_secrets_in_text};
-use crate::server::{
-    AppState, rollback_imported_asset_file, snapshot_existing_asset_files,
-};
+use crate::server::{AppState, snapshot_existing_asset_files};
 use crate::time::now_rfc3339;
 use crate::tx_commit::commit_with_turn_context;
 
@@ -3682,20 +3681,12 @@ pub(crate) async fn run_audio_synth_for_state(
                 }
                 found.tool
             }
-            None => {
-                let mut candidates: Vec<&zonda_plugin::ResolvedMediaTool> = registry
-                    .media_tools()
-                    .into_iter()
-                    .filter(|t| t.tool.kind == MediaToolKind::AudioSynth)
-                    .collect();
-                candidates.sort_by(|a, b| a.tool.id.cmp(&b.tool.id));
-                candidates
-                    .first()
-                    .map(|t| t.tool.clone())
-                    .ok_or(DaemonError::InvalidMediaToolRequest {
-                        reason: "no `audio_synth` Media Tool plugin is configured",
-                    })?
-            }
+            None => registry
+                .preferred_media_tool(MediaToolKind::AudioSynth)
+                .map(|t| t.tool.clone())
+                .ok_or(DaemonError::InvalidMediaToolRequest {
+                    reason: "no `audio_synth` Media Tool plugin is configured",
+                })?,
         };
 
         {

@@ -935,7 +935,12 @@ pub struct ChatCloseResponse {
 #[serde(deny_unknown_fields)]
 pub struct SnapshotCreateRequest {
     pub project_dir: String,
-    pub label: String,
+    /// Required unless `auto` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Creates an automatic snapshot, which gets a label of its own when `label` is absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
 /// Request payload for `POST /v1/projects/snapshots/restore`.

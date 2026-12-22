@@ -22,26 +22,23 @@ use zonda_doc::{
     CompositionKind, DocError, ExportFormat, FontUsage, ParseLimits, eval, eval_deliverable_at,
     eval_deliverable_pages, eval_static_composition_pages, format_export_page_rel_path,
     load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
-    resolve_smart_media_path, save_project_dir, validate_no_traversal,
+    resolve_smart_media_path, validate_no_traversal,
 };
 use zonda_engine::{ProjectEngine, SnapshotMetadata};
-use zonda_media::{
-    ColorRange, ColorSpace, ExportJobProgress, ImportOptions, MediaError, decode_frame_at,
-    smart_media_import,
-};
+use zonda_media::{ColorRange, ColorSpace, ExportJobProgress, MediaError, decode_frame_at};
 use zonda_proto::{
     DEFAULT_MAX_PROTO_JSON_BYTES, DEFAULT_MAX_PROTO_JSON_DEPTH, Transaction, TranscriptCutMode,
     TranscriptCutSpan,
 };
 use zonda_render::{
     OffscreenGpu, ProjectFonts, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
-    imported_font, yuv_layer_cache_key,
+    yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 use zondad::{
-    ConsolidateMediaRequest, DaemonClient, RelinkMediaRequest, TimedMp4ExportOutcome,
-    TimedMp4ExportRequest, TranscriptCutRequest, resolve_config_dir, resolve_projects_dir,
-    resolve_runtime_dir, run_timed_mp4_export,
+    ConsolidateMediaRequest, DaemonClient, DaemonError, ImportMediaRequest, RelinkMediaRequest,
+    TimedMp4ExportOutcome, TimedMp4ExportRequest, TranscriptCutRequest, import_media,
+    resolve_config_dir, resolve_projects_dir, resolve_runtime_dir, run_timed_mp4_export,
 };
 
 use crate::cli::{
@@ -190,44 +187,34 @@ fn run(cli: Cli) -> Result<(), CliError> {
             name,
             ai_generated,
         }) => {
-            let (canonical_dir, mut doc) = load_project_dir(&project)?;
-            let media_id = match id {
-                Some(explicit) => explicit,
-                None => derive_media_id(&source, &doc.media),
+            let req = ImportMediaRequest {
+                project_dir: absolute_utf8(project)?,
+                source_path: absolute_utf8(source)?,
+                media_id: id,
+                asset_file_name: name,
+                is_ai_generated: ai_generated,
             };
-            if doc.media.contains_key(&media_id) {
-                return Err(CliError::DuplicateMediaId { id: media_id });
-            }
-
-            let media = smart_media_import(
-                &canonical_dir,
-                &source,
-                &media_id,
-                ImportOptions {
-                    asset_file_name: name,
-                    is_ai_generated: ai_generated,
-                },
-            )?;
-            let asset_path = media.asset_path.clone();
-            doc.media.insert(media.id.clone(), media.clone());
-            let font = imported_font(&canonical_dir, &doc, &media);
-            let details = font.as_ref().map_or_else(
+            let imported = match running_daemon(runtime_dir, config_dir)? {
+                Some(client) => block_on_daemon(client.import_media(&req))?,
+                None => import_media(&req)?,
+            };
+            let media = &imported.media;
+            let details = imported.font_family.as_ref().map_or_else(
                 || format!("{}x{}", media.width, media.height),
-                |font| format!("font family `{}`", font.family_name),
+                |family| format!("font family `{family}`"),
             );
-            doc.updated_at = now_rfc3339();
-            let _ = save_project_dir(&canonical_dir, &doc)?;
 
-            println!("Imported media `{media_id}` -> {asset_path} ({details})");
-            if let Some(font) = &font
-                && !font.replaces.is_empty()
-            {
+            println!(
+                "Imported media `{}` -> {} ({details})",
+                media.id, media.asset_path
+            );
+            if !imported.font_replaces.is_empty() {
                 eprintln!(
                     "warning: this import changes the font of text that used `{}`, at some weights or all",
-                    font.replaces.join("`, `")
+                    imported.font_replaces.join("`, `")
                 );
             }
-            match font.map(|font| font.usage) {
+            match imported.font_usage {
                 Some(FontUsage::Shadowed) => eprintln!(
                     "warning: text uses another font of this family first, so it may never use this one"
                 ),
@@ -857,13 +844,32 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 project,
                 json,
             }) => {
-                let mut engine = ProjectEngine::open(&project)?;
-                let now = now_rfc3339();
-                let meta = if auto {
-                    engine.create_auto_snapshot(label.as_deref(), now)?
-                } else {
-                    let explicit = label.ok_or(CliError::MissingSnapshotLabel)?;
-                    engine.create_named_snapshot(explicit, now)?
+                if !auto && label.is_none() {
+                    return Err(CliError::MissingSnapshotLabel);
+                }
+                let label = label.as_deref();
+                let project = absolutize_validated(project)?;
+                let meta = match running_daemon(runtime_dir, config_dir)? {
+                    Some(client) => {
+                        block_on_daemon(async {
+                            match label {
+                                Some(label) if !auto => {
+                                    client.create_time_travel_snapshot(&project, label).await
+                                }
+                                label => client.create_auto_snapshot(&project, label).await,
+                            }
+                        })?
+                        .snapshot
+                    }
+                    None => {
+                        let mut engine = ProjectEngine::open(&project)?;
+                        let _lock = engine.lock_for_edit()?;
+                        let now = now_rfc3339();
+                        match label {
+                            Some(label) if !auto => engine.create_named_snapshot(label, now)?,
+                            label => engine.create_auto_snapshot(label, now)?,
+                        }
+                    }
                 };
                 if json {
                     let rendered = serde_json::to_string_pretty(&meta)
@@ -882,8 +888,13 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 Ok(())
             }
             SnapshotCommand::Ls(SnapshotLsArgs { project, json }) => {
-                let engine = ProjectEngine::open(&project)?;
-                let snapshots = engine.list_snapshots()?;
+                let project = absolutize_validated(project)?;
+                let snapshots = match running_daemon(runtime_dir, config_dir)? {
+                    Some(client) => {
+                        block_on_daemon(client.list_time_travel_snapshots(&project))?.snapshots
+                    }
+                    None => ProjectEngine::open(&project)?.list_snapshots()?,
+                };
                 if json {
                     let rendered = serde_json::to_string_pretty(&snapshots)
                         .map_err(|source| CliError::MalformedSnapshotJson { source })?;
@@ -911,8 +922,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 Ok(())
             }
             SnapshotCommand::Restore(SnapshotRestoreArgs { id, project, json }) => {
-                let mut engine = ProjectEngine::open(&project)?;
-                let diff = engine.restore_snapshot(&id)?;
+                let project = absolutize_validated(project)?;
+                let diff = match running_daemon(runtime_dir, config_dir)? {
+                    Some(client) => {
+                        block_on_daemon(client.restore_time_travel_snapshot(&project, &id))?.diff
+                    }
+                    None => {
+                        let mut engine = ProjectEngine::open(&project)?;
+                        let _lock = engine.lock_for_edit()?;
+                        engine.restore_snapshot(&id)?
+                    }
+                };
                 if json {
                     print!("{}", diff.to_json_pretty()?);
                 } else {
@@ -940,6 +960,31 @@ where
             source,
         })?;
     Ok(rt.block_on(future)?)
+}
+
+/// The daemon that edits have to go through, if one runs. Does not start one.
+///
+/// A caller must not edit the Project itself after it has sent the daemon a request, even a failed
+/// one, because the edit may have been made all the same.
+fn running_daemon(
+    runtime_dir: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+) -> Result<Option<DaemonClient>, CliError> {
+    let runtime_dir = match resolve_runtime_dir(runtime_dir, config_dir) {
+        Ok(dir) => absolutize_validated(dir)?,
+        // No daemon can have started without a folder for its `daemon.json`.
+        Err(DaemonError::MissingHomeDir) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    block_on_daemon(async { Ok(DaemonClient::connect_if_running(&runtime_dir).await) })
+}
+
+fn absolute_utf8(path: PathBuf) -> Result<String, CliError> {
+    let path = absolutize_validated(path)?;
+    match path.to_str() {
+        Some(text) => Ok(text.to_string()),
+        None => Err(CliError::NotUtf8 { path }),
+    }
 }
 
 fn absolutize_validated(path: PathBuf) -> Result<PathBuf, CliError> {
@@ -1147,43 +1192,6 @@ fn select_export_format(
         }
     }
     selected.ok_or(CliError::MissingExportFormat)
-}
-
-fn derive_media_id(
-    source: &Path,
-    existing: &std::collections::BTreeMap<String, zonda_doc::SmartMedia>,
-) -> String {
-    let raw_stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
-    let sanitized: String = raw_stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let base = if sanitized.trim_matches('-').is_empty() {
-        "media-asset".to_string()
-    } else {
-        format!("media-{}", sanitized.trim_matches('-'))
-    };
-
-    if !existing.contains_key(&base) {
-        return base;
-    }
-    let mut suffix: u32 = 2;
-    loop {
-        let candidate = format!("{base}-{suffix}");
-        if !existing.contains_key(&candidate) {
-            return candidate;
-        }
-        suffix = suffix.saturating_add(1);
-    }
 }
 
 fn parse_word_span_arg(raw: &str) -> Result<TranscriptCutSpan, CliError> {

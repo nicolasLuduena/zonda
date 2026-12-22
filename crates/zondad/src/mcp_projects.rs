@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use std::sync::Arc;
 use zonda_doc::{
-    DocError, PROJECT_FILE_NAME, init_project_in_dir, init_project_in_root, inspect_missing_media,
-    validate_no_traversal, verify_existing_child_within_root,
+    DocError, PROJECT_FILE_NAME, create_project_in_dir, create_project_in_root,
+    inspect_missing_media, validate_no_traversal, verify_existing_child_within_root,
 };
 
 use crate::error::DaemonError;
@@ -123,24 +123,29 @@ pub(crate) async fn create_project_in_state(
     let mut registry = ProjectRegistry::load(&cfg_dir)?;
     let now = now_rfc3339();
 
-    let (canonical_dir, project) = match dir_override {
+    // Removed from disk again unless every step below succeeds.
+    let new_project = match dir_override {
         Some(raw_dir) => {
             let target = PathBuf::from(raw_dir);
             validate_no_traversal(&target)?;
-            init_project_in_dir(&target, name, &now)?
+            create_project_in_dir(&target, name, &now)?
         }
         None => {
             let projects_dir = state.resolve_effective_projects_dir(projects_dir_override)?;
-            init_project_in_root(&projects_dir, name, &now)?
+            create_project_in_root(&projects_dir, name, &now)?
         }
     };
 
-    registry.record_opened(&canonical_dir, &project.title, &now);
-    let _ = registry.save(&cfg_dir)?;
-
     // Open session in memory so immediate snapshots/txs work seamlessly.
-    let session = ProjectSession::open(&canonical_dir)?;
+    let session = ProjectSession::open(new_project.dir())?;
     let revision = session.engine.revision();
+
+    registry.record_opened(new_project.dir(), &new_project.project().title, &now);
+    registry.save(&cfg_dir)?;
+    // Nothing may await between the save and this: a client that hangs up there would undo the
+    // creation of a registered Project.
+    let (canonical_dir, project) = new_project.keep();
+
     let mut map = state.sessions.lock().await;
     map.insert(canonical_dir.clone(), Arc::new(Mutex::new(session)));
     drop(map);
@@ -261,8 +266,9 @@ pub(crate) async fn switch_project_tool(
 }
 
 /// Shared non-destructive `delete_project` helper: validates path/symlinks/registration/exact title
-/// and active daemon work, atomically renames into `<config_dir>/trash/<sanitized>-<timestamp>/`,
-/// updates `ProjectRegistry`, tears down idle caches, and broadcasts `ProjectsListUpdated`.
+/// and active daemon work, updates `ProjectRegistry`, atomically renames into
+/// `<config_dir>/trash/<sanitized>-<timestamp>/`, tears down idle caches, and broadcasts
+/// `ProjectsListUpdated`.
 pub(crate) async fn delete_project_tool(
     state: &AppState,
     raw_path: &str,
@@ -272,7 +278,7 @@ pub(crate) async fn delete_project_tool(
     let canonical_target = validate_existing_project_dir_no_symlinks(raw_path)?;
 
     let cfg_dir = state.resolve_effective_config_dir(None)?;
-    let mut registry = ProjectRegistry::load(&cfg_dir)?;
+    let registry = ProjectRegistry::load(&cfg_dir)?;
 
     let Some(entry) = registry.find_by_path(&canonical_target).cloned() else {
         return Err(DaemonError::InvalidProjectLifecycle {
@@ -344,22 +350,39 @@ pub(crate) async fn delete_project_tool(
 
     let trash_dest = allocate_trash_destination(&canonical_trash, &entry.title)?;
 
-    // Hold the sessions map lock while draining any idle ProjectSession handle and executing the
-    // atomic rename so concurrent `get_or_open_session` calls cannot reopen SQLite mid-rename.
-    // If rename fails, the Project remains untouched on disk and in ProjectRegistry.
+    let mut without_target = registry.clone();
+    let _ = without_target.remove_project(&canonical_target);
     {
+        // Held until the folder is gone, so that no request reopens the Project or writes to it in
+        // between.
         let mut sessions_guard = state.sessions.lock().await;
-        if let Some(session_lock) = sessions_guard.remove(&canonical_target) {
-            let _session_guard = session_lock.lock().await;
+        let session = sessions_guard.get(&canonical_target).cloned();
+        let _session_guard = match &session {
+            Some(session) => Some(session.lock().await),
+            None => None,
+        };
+        // The registry goes first. If the daemon stops half-way, the Project is still where the
+        // user left it and can be opened again, instead of listed but gone.
+        without_target.save(&cfg_dir)?;
+        if let Err(source) = fs::rename(&canonical_target, &trash_dest) {
+            let move_error = DaemonError::Io {
+                path: canonical_target.clone(),
+                source,
+            };
+            return Err(match registry.save(&cfg_dir) {
+                Ok(_) => move_error,
+                Err(registry_error) => DaemonError::InvalidProjectLifecycle {
+                    reason: format!(
+                        "the Project could not be moved to the trash ({move_error}) and is still \
+                         in `{}`, but it could not be put back in the Project list \
+                         ({registry_error}); open it from that folder to list it again",
+                        canonical_target.display()
+                    ),
+                },
+            });
         }
-        fs::rename(&canonical_target, &trash_dest).map_err(|source| DaemonError::Io {
-            path: canonical_target.clone(),
-            source,
-        })?;
+        sessions_guard.remove(&canonical_target);
     }
-
-    let _ = registry.remove_project(&canonical_target);
-    let _ = registry.save(&cfg_dir)?;
 
     state.invalidate_project_caches(&canonical_target).await;
     state
@@ -507,6 +530,8 @@ fn allocate_trash_destination(
 
 #[cfg(test)]
 mod tests {
+    use zonda_doc::init_project_in_dir;
+
     use super::*;
 
     #[test]

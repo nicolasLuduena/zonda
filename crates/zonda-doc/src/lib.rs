@@ -24,6 +24,7 @@ mod paths;
 mod project;
 mod shader;
 mod shape;
+mod source_bounds;
 mod transcript;
 mod variables;
 
@@ -80,10 +81,10 @@ pub use media::{
 };
 pub use paths::{validate_no_traversal, validate_project_name, verify_existing_child_within_root};
 pub use project::{
-    INTERNALS_DIR_NAME, PROJECT_FILE_NAME, Project, SCHEMA_VERSION, init_project_in_dir,
-    init_project_in_root, load_project_dir, load_project_dir_with_diagnostics,
-    load_project_dir_with_limits, load_project_dir_with_limits_and_diagnostics, save_project_dir,
-    write_atomic,
+    INTERNALS_DIR_NAME, NewProject, PROJECT_FILE_NAME, Project, SCHEMA_VERSION,
+    create_project_in_dir, create_project_in_root, init_project_in_dir, init_project_in_root,
+    load_project_dir, load_project_dir_with_diagnostics, load_project_dir_with_limits,
+    load_project_dir_with_limits_and_diagnostics, save_project_dir, write_atomic,
 };
 pub use shader::{
     AppliedShaderEffectsExt, ClipTransitionBinding, EvaluatedFilteredLayer, EvaluatedShaderPass,
@@ -103,6 +104,7 @@ pub use shape::{
     MAX_SHAPE_STROKE_WIDTH, MAX_TIMED_SHAPES_PER_COMPOSITION, ShapeFill, ShapeGeometry, ShapeLayer,
     ShapeStroke, TimedShapeLayer,
 };
+pub use source_bounds::{ClipSourceKind, source_interval_fits};
 pub use transcript::{
     MAX_TRANSCRIPT_BYTES, MAX_TRANSCRIPT_WORD_BYTES, MAX_TRANSCRIPT_WORDS,
     TRANSCRIPT_SCHEMA_VERSION, TRANSCRIPTS_DIR_NAME, TranscriptAsset, TranscriptDocument,

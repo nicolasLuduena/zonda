@@ -75,11 +75,11 @@ pub enum CliError {
     #[error("cannot specify both --composition and --deliverable")]
     ConflictingRenderTarget,
 
-    #[error("smart media id `{id}` already exists in zonda.json")]
-    DuplicateMediaId { id: String },
-
     #[error("malformed registry JSON: {source}")]
     MalformedRegistryJson { source: serde_json::Error },
+
+    #[error("the path `{}` is not valid UTF-8", path.display())]
+    NotUtf8 { path: PathBuf },
 
     #[error("expected a regular file at {}", path.display())]
     NotAFile { path: PathBuf },

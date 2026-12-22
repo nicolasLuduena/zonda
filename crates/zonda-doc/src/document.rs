@@ -7,6 +7,7 @@ use crate::copy_doc::{CopyDoc, MAX_COPY_DOCS_PER_DELIVERABLE};
 use crate::error::DocError;
 use crate::media::{validate_path_reference, validate_relative_asset_path};
 use crate::shape::ShapeLayer;
+use crate::source_bounds::{ClipSource, ClipSourceKind};
 use crate::transcript::TranscriptAsset;
 
 /// Maximum canvas or image pixel dimension accepted by `zonda-doc`.
@@ -851,27 +852,18 @@ impl Clip {
                         });
                     }
                 }
-                if let Some(media_duration) = asset.duration {
-                    // Exact i128 rational inequality:
-                    // source_in + duration * (num / den) <= media_duration
-                    let den = i128::from(self.playback_rate.den());
-                    let lhs = i128::from(self.source_in.as_i64())
-                        .checked_mul(den)
-                        .and_then(|s| {
-                            i128::from(self.duration.as_i64())
-                                .checked_mul(i128::from(self.playback_rate.num()))
-                                .and_then(|d| s.checked_add(d))
-                        })
-                        .ok_or(TimeError::Overflow)?;
-                    let rhs = i128::from(media_duration.as_i64())
-                        .checked_mul(den)
-                        .ok_or(TimeError::Overflow)?;
-                    if lhs > rhs {
-                        return Err(DocError::InvalidField {
-                            field: "clip.source_in",
-                            reason: "clip source interval exceeds source media duration",
-                        });
+                if let Some(source_duration) = asset.duration {
+                    ClipSource {
+                        clip_id: &self.id,
+                        kind: ClipSourceKind::Media,
+                        source_id: media_id,
+                        source_duration,
                     }
+                    .check(
+                        self.source_in,
+                        self.duration,
+                        self.playback_rate,
+                    )?;
                 }
             }
             TrackKind::Overlay => {
@@ -892,12 +884,19 @@ impl Clip {
                 }
             }
             TrackKind::Caption => {
-                if !transcripts.contains_key(media_id) {
+                let Some(transcript) = transcripts.get(media_id) else {
                     return Err(DocError::MissingReference {
                         kind: "transcript",
                         id: media_id.clone(),
                     });
+                };
+                ClipSource {
+                    clip_id: &self.id,
+                    kind: ClipSourceKind::Transcript,
+                    source_id: media_id,
+                    source_duration: transcript.duration,
                 }
+                .check(self.source_in, self.duration, self.playback_rate)?;
             }
         }
 

@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -373,6 +374,15 @@ impl PluginRegistry {
             .values()
             .filter(|resolved| resolved.tool.kind == kind)
             .collect()
+    }
+
+    /// The Media Tool of `kind` to use when the user names none: a project-local tool wins over a
+    /// global one and that over a built-in one, then the smallest tool ID wins.
+    pub fn preferred_media_tool(&self, kind: MediaToolKind) -> Option<&ResolvedMediaTool> {
+        self.media_tools
+            .values()
+            .filter(|resolved| resolved.tool.kind == kind)
+            .min_by_key(|resolved| (Reverse(resolved.source), resolved.tool.id.as_str()))
     }
 
     /// Looks up an active Media Tool by ID.

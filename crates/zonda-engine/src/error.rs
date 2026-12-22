@@ -63,6 +63,11 @@ pub enum EngineError {
     #[error("nothing to redo")]
     NothingToRedo,
 
+    #[error(
+        "the Project was changed by another program while this edit was made; nothing was written, try again"
+    )]
+    ProjectChangedOnDisk,
+
     #[error("document revision counter overflowed u64")]
     RevisionOverflow,
 

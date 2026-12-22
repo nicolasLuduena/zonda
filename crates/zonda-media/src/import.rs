@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, SmartMedia,
-    import_image_copy, is_font_candidate, open_regular_file, probe_font_file, sha256_file,
+    is_font_candidate, open_regular_file, probe_font_file, probe_image_file, sha256_file,
     validate_asset_file_name, validate_identifier, validate_no_traversal,
     verify_existing_child_within_root,
 };
@@ -26,6 +26,15 @@ pub struct ImportOptions {
     pub is_ai_generated: bool,
 }
 
+/// Smart Media whose file is in place, but which no Project lists yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedFile {
+    pub media: SmartMedia,
+    /// Whether the import added the file to `<project>/assets/`. False when the same file was
+    /// already there, and for a [`MediaStorage::PathReference`].
+    pub created_asset: bool,
+}
+
 /// Non-destructive Smart Media Import implementing Zonda's ingestion rules (GLOSSARY.md):
 ///
 /// - Assets `<= 25 MiB` or any AI-generated output: copy into `<project>/assets/`.
@@ -43,6 +52,17 @@ pub fn smart_media_import(
     media_id: &str,
     options: ImportOptions,
 ) -> Result<SmartMedia, MediaError> {
+    import_media_file(project_dir, source_path, media_id, options).map(|imported| imported.media)
+}
+
+/// Like [`smart_media_import`], for a caller that has to take the file away again when it cannot
+/// add the media to the Project.
+pub fn import_media_file(
+    project_dir: &Path,
+    source_path: &Path,
+    media_id: &str,
+    options: ImportOptions,
+) -> Result<ImportedFile, MediaError> {
     validate_no_traversal(project_dir)?;
     validate_no_traversal(source_path)?;
     validate_identifier(media_id, "media.id")?;
@@ -80,8 +100,8 @@ pub fn smart_media_import(
         return import_font_copy(&canonical_project, source_path, media_id, &options);
     }
 
-    // Route standard still image formats to zonda-doc's image import and never misclassify oversized
-    // images as Video via FFmpeg's image2 demuxer.
+    // Probe standard still image formats with zonda-doc and never misclassify oversized images as
+    // Video via FFmpeg's image2 demuxer.
     if is_known_image_magic(magic) {
         if size_bytes > MAX_COPY_IMPORT_BYTES {
             return Err(MediaError::Doc(DocError::AssetTooLarge {
@@ -89,13 +109,27 @@ pub fn smart_media_import(
                 max: MAX_COPY_IMPORT_BYTES,
             }));
         }
-        let image_media = import_image_copy(
+        let requested_name = requested_asset_name(source_path, options.asset_file_name.as_deref())?;
+        let (width, height, size_bytes, sha256) = probe_image_file(source_path)?;
+        let (asset_path, created_asset) = copy_into_assets(
             &canonical_project,
             source_path,
-            media_id,
-            options.asset_file_name.as_deref(),
+            &requested_name,
+            options.asset_file_name.is_some(),
+            &sha256,
         )?;
-        return Ok(image_media);
+        let media = SmartMedia {
+            id: media_id.to_string(),
+            kind: MediaKind::Image,
+            storage: MediaStorage::CopiedAsset,
+            asset_path,
+            sha256,
+            size_bytes,
+            width,
+            height,
+            duration: None,
+        };
+        return checked_import(&canonical_project, media, created_asset);
     }
 
     // Validate destination filename before probing/copying.
@@ -131,15 +165,15 @@ pub fn smart_media_import(
 
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated;
 
-    let (storage, asset_path) = if should_copy {
-        let (asset_path, _created) = copy_into_assets(
+    let (storage, asset_path, created_asset) = if should_copy {
+        let (asset_path, created) = copy_into_assets(
             &canonical_project,
             source_path,
             &requested_name,
             options.asset_file_name.is_some(),
             &sha256,
         )?;
-        (MediaStorage::CopiedAsset, asset_path)
+        (MediaStorage::CopiedAsset, asset_path, created)
     } else {
         // Large (> 25 MiB) non-AI asset: attempt same-FS OS CoW reflink, else PathReference.
         let canonical_source =
@@ -156,19 +190,22 @@ pub fn smart_media_import(
                 options.asset_file_name.is_some(),
                 &sha256,
             )? {
-                Some((final_name, _created)) => (
+                Some((final_name, created)) => (
                     MediaStorage::ReflinkedAsset,
                     format!("{ASSETS_DIR_NAME}/{final_name}"),
+                    created,
                 ),
                 None => (
                     MediaStorage::PathReference,
                     path_to_utf8_string(&canonical_source)?,
+                    false,
                 ),
             }
         } else {
             (
                 MediaStorage::PathReference,
                 path_to_utf8_string(&canonical_source)?,
+                false,
             )
         }
     };
@@ -184,8 +221,24 @@ pub fn smart_media_import(
         height,
         duration,
     };
-    media.validate()?;
-    Ok(media)
+    checked_import(&canonical_project, media, created_asset)
+}
+
+fn checked_import(
+    canonical_project: &Path,
+    media: SmartMedia,
+    created_asset: bool,
+) -> Result<ImportedFile, MediaError> {
+    if let Err(err) = media.validate() {
+        if created_asset {
+            let _ = fs::remove_file(canonical_project.join(&media.asset_path));
+        }
+        return Err(MediaError::Doc(err));
+    }
+    Ok(ImportedFile {
+        media,
+        created_asset,
+    })
 }
 
 /// Probes the audio of a file that has no video, for import and relink.
@@ -232,11 +285,11 @@ fn import_font_copy(
     source_path: &Path,
     media_id: &str,
     options: &ImportOptions,
-) -> Result<SmartMedia, MediaError> {
+) -> Result<ImportedFile, MediaError> {
     let explicit_name = options.asset_file_name.as_deref();
     let requested_name = requested_asset_name(source_path, explicit_name)?;
     let probe = probe_font_file(source_path)?;
-    let (asset_path, _created) = copy_into_assets(
+    let (asset_path, created_asset) = copy_into_assets(
         canonical_project,
         source_path,
         &requested_name,
@@ -254,8 +307,7 @@ fn import_font_copy(
         height: 0,
         duration: None,
     };
-    media.validate()?;
-    Ok(media)
+    checked_import(canonical_project, media, created_asset)
 }
 
 /// Copies a file into `<project>/assets/`. Returns its project-relative path, and whether the file
@@ -287,25 +339,21 @@ pub(crate) fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<Pa
             path: assets_candidate,
         }));
     }
+    match fs::create_dir(&assets_candidate) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(MediaError::Io {
+                path: assets_candidate,
+                source,
+            });
+        }
+    }
     match verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)? {
-        Some(existing) => {
-            if !existing.is_dir() {
-                return Err(MediaError::Doc(DocError::NotADirectory { path: existing }));
-            }
-            Ok(existing)
-        }
-        None => {
-            let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
-            fs::create_dir(&assets_dir).map_err(|source| MediaError::Io {
-                path: assets_dir.clone(),
-                source,
-            })?;
-            let canonical = fs::canonicalize(&assets_dir).map_err(|source| MediaError::Io {
-                path: assets_dir,
-                source,
-            })?;
-            Ok(canonical)
-        }
+        Some(existing) if existing.is_dir() => Ok(existing),
+        _ => Err(MediaError::Doc(DocError::NotADirectory {
+            path: assets_candidate,
+        })),
     }
 }
 
@@ -499,7 +547,13 @@ fn publish_staged_file_no_replace(
                     }));
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            // Drives without hard links, such as exFAT ones, answer with either.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
                 if dst_path.exists() {
                     if explicit_name {
                         let _ = fs::remove_file(tmp_path);

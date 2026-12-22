@@ -312,21 +312,31 @@ impl Ticks {
     }
 
     /// Converts a container/codec timestamp `pts` expressed in `num / den` seconds into exact `Ticks`.
+    ///
+    /// A time base is a positive length of time, so a zero or negative `tb_num` or `tb_den` is an
+    /// error instead of a silent zero or an inverted timestamp.
     pub fn from_time_base(pts: i64, tb_num: i64, tb_den: i64) -> (r: Result<Self, TimeError>)
         ensures
             tb_den == 0 ==> r matches Err(TimeError::ZeroDenominator),
+            (tb_num <= 0 || tb_den <= 0) ==> r is Err,
             match r {
-                Ok(t) => t.0 as int == round_nearest_i128_spec(
+                Ok(t) => tb_num > 0 && tb_den > 0 && t.0 as int == round_nearest_i128_spec(
                     (pts as int) * (tb_num as int) * (TICKS_PER_SECOND as int),
                     tb_den as int,
                 ),
                 Err(TimeError::ZeroDenominator) => tb_den == 0,
-                Err(TimeError::Overflow) => true,
+                Err(TimeError::NonPositiveTimeBase { num: n, den: d }) => {
+                    n == tb_num && d == tb_den && tb_den != 0 && (tb_num <= 0 || tb_den < 0)
+                },
+                Err(TimeError::Overflow) => tb_num > 0 && tb_den > 0,
                 Err(_) => false,
             },
     {
         if tb_den == 0 {
             return Err(TimeError::ZeroDenominator);
+        }
+        if tb_num <= 0 || tb_den < 0 {
+            return Err(TimeError::NonPositiveTimeBase { num: tb_num, den: tb_den });
         }
         let partial = match i128::from(pts).checked_mul(i128::from(tb_num)) {
             Some(v) => v,

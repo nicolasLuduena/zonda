@@ -37,7 +37,7 @@ pub use encode::{
 };
 pub use error::MediaError;
 pub use handoff::{ColorRange, ColorSpace, FrameHandoff, HandoffStats, VideoFrame};
-pub use import::{ImportOptions, smart_media_import};
+pub use import::{ImportOptions, ImportedFile, import_media_file, smart_media_import};
 pub use relink::{
     ConsolidateEntry, ConsolidateReport, MAX_BULK_MEDIA_BATCH, MAX_RELINK_SEARCH_DEPTH,
     MAX_RELINK_SEARCH_ENTRIES, RelinkMatchKind, RelinkOptions, RelinkOutcome,

@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use zonda_doc::{
-    DocError, MAX_TRANSCRIPT_BYTES, ParseLimits, Project, TRANSCRIPTS_DIR_NAME, TranscriptAsset,
-    TranscriptDocument, load_project_dir_with_limits, load_transcript_asset_with_limits,
-    read_bounded_file, read_copy_doc, read_copy_docs, remove_copy_doc_file, resolve_copy_doc_path,
-    resolve_project_asset_path, save_project_dir, save_transcript_asset, sha256_bytes,
-    validate_copy_doc_sync_targets, validate_json_depth, validate_relative_transcript_asset_path,
+    DocError, INTERNALS_DIR_NAME, MAX_TRANSCRIPT_BYTES, PROJECT_FILE_NAME, ParseLimits, Project,
+    TRANSCRIPTS_DIR_NAME, TranscriptAsset, TranscriptDocument, load_project_dir_with_limits,
+    load_transcript_asset_with_limits, read_bounded_file, read_copy_doc, read_copy_docs,
+    remove_copy_doc_file, resolve_copy_doc_path, resolve_project_asset_path, save_project_dir,
+    save_transcript_asset, sha256_bytes, validate_copy_doc_sync_targets, validate_json_depth,
+    validate_no_traversal, validate_relative_transcript_asset_path,
     verify_existing_child_within_root, write_atomic, write_copy_doc_atomic,
 };
 use zonda_proto::{Command, DiffOp, DocumentDiff, Transaction};
@@ -14,20 +17,29 @@ use zonda_proto::{Command, DiffOp, DocumentDiff, Transaction};
 use crate::bus::CommandBus;
 use crate::error::EngineError;
 use crate::history::{
-    PersistedHistory, PersistedHistoryRef, estimated_undo_entry_json_bytes, load_history_file,
-    save_history_file, verify_history_write_target,
+    PersistedHistory, PersistedHistoryRef, UNDO_HISTORY_FILE_NAME, estimated_undo_entry_json_bytes,
+    load_history_file, save_history_file, verify_history_write_target,
 };
+use crate::lock::{DiskState, ProjectFiles, ProjectLock};
 use crate::snapshots::{LoadedSnapshot, SnapshotKind, SnapshotMetadata, SnapshotStore};
 
 /// Disk-backed transactional engine over a local Zonda Project folder.
 ///
 /// Atomically updates `zonda.json` and gitignored `.zonda/undo_history.json` on committed
 /// Transactions, Undo, and Redo, leaving on-disk files untouched on any error.
+///
+/// Several engines, in one process or many, may have the same Project open. An edit on top of a
+/// state another engine has since replaced fails with [`EngineError::ProjectChangedOnDisk`] and
+/// writes nothing. [`ProjectEngine::lock_for_edit`] rules that out.
 #[derive(Debug, Clone)]
 pub struct ProjectEngine {
     project_dir: PathBuf,
     limits: ParseLimits,
     bus: CommandBus,
+    /// The files `bus` was read from or written to.
+    disk: DiskState,
+    /// Set while the caller of `lock_for_edit` holds its lock.
+    edit_lock: Weak<ProjectLock>,
 }
 
 impl ProjectEngine {
@@ -38,7 +50,38 @@ impl ProjectEngine {
 
     /// Opens an existing Zonda Project folder with explicit pre-decode [`ParseLimits`].
     pub fn open_with_limits(project_dir: &Path, limits: ParseLimits) -> Result<Self, EngineError> {
-        let (canonical_dir, project) = load_project_dir_with_limits(project_dir, limits)?;
+        validate_no_traversal(project_dir)?;
+        let canonical_dir = fs::canonicalize(project_dir).map_err(|source| DocError::Io {
+            path: project_dir.to_path_buf(),
+            source,
+        })?;
+        if !canonical_dir.is_dir() {
+            return Err(EngineError::Doc(DocError::NotADirectory {
+                path: canonical_dir,
+            }));
+        }
+        if verify_existing_child_within_root(&canonical_dir, INTERNALS_DIR_NAME)?.is_none() {
+            // A fresh clone. Loading creates the directory the lock file goes in, if this is a
+            // Project at all.
+            load_project_dir_with_limits(&canonical_dir, limits)?;
+        }
+        loop {
+            let reading = ProjectLock::shared(&canonical_dir)?;
+            let engine = Self::read(&canonical_dir, limits)?;
+            // Without a lock file nothing kept an edit out while the files were read. If the first
+            // edit ever arrived meanwhile, there is a lock file now.
+            if reading.is_some() || !ProjectLock::exists(&canonical_dir)? {
+                return Ok(engine);
+            }
+        }
+    }
+
+    /// Reads the Project. The caller keeps other engines from writing it.
+    fn read(canonical_dir: &Path, limits: ParseLimits) -> Result<Self, EngineError> {
+        // Taken before the Project is parsed: a program that writes `zonda.json` without the lock
+        // then leaves a stale state here, which stops the next edit instead of losing its change.
+        let disk = ProjectFiles::read(canonical_dir, limits)?.state();
+        let (canonical_dir, project) = load_project_dir_with_limits(canonical_dir, limits)?;
         let history = load_history_file(&canonical_dir, limits)?;
         let copy_docs = load_project_copy_docs(&canonical_dir, &project)?;
         let transcript_docs = load_project_transcript_docs(&canonical_dir, &project, limits)?;
@@ -60,6 +103,44 @@ impl ProjectEngine {
             project_dir: canonical_dir,
             limits,
             bus,
+            disk,
+            edit_lock: Weak::new(),
+        })
+    }
+
+    /// Waits for the edits of other processes, reads the Project again, and keeps everyone else
+    /// from editing it until the returned lock is dropped.
+    ///
+    /// Hold it only for the edit itself: other processes wait for it even to open the Project.
+    pub fn lock_for_edit(&mut self) -> Result<Arc<ProjectLock>, EngineError> {
+        if let Some(held) = self.edit_lock.upgrade() {
+            return Ok(held);
+        }
+        let lock = Arc::new(ProjectLock::exclusive(&self.project_dir)?);
+        *self = Self::read(&self.project_dir, self.limits)?;
+        self.edit_lock = Arc::downgrade(&lock);
+        Ok(lock)
+    }
+
+    /// Whether `zonda.json` and the undo history on disk are the ones this engine works on. False
+    /// after another engine or program has edited the Project.
+    pub fn is_current(&self) -> Result<bool, EngineError> {
+        Ok(ProjectFiles::read(&self.project_dir, self.limits)?.state() == self.disk)
+    }
+
+    /// Locks the Project for one edit and checks that the files are the ones this engine knows.
+    fn begin_write(&self) -> Result<WriteAccess, EngineError> {
+        let lock = match self.edit_lock.upgrade() {
+            Some(held) => held,
+            None => Arc::new(ProjectLock::exclusive(&self.project_dir)?),
+        };
+        let before = ProjectFiles::read(&self.project_dir, self.limits)?;
+        if before.state() != self.disk {
+            return Err(EngineError::ProjectChangedOnDisk);
+        }
+        Ok(WriteAccess {
+            _lock: lock,
+            before,
         })
     }
 
@@ -130,6 +211,7 @@ impl ProjectEngine {
         let mut staged = self.bus.clone();
         preload_transcripts_for_tx(&self.project_dir, &mut staged, &tx, self.limits)?;
         let diff = staged.commit(tx, ts.clone())?;
+        let access = self.begin_write()?;
         if staged.copy_docs() != self.bus.copy_docs() {
             preflight_copy_doc_targets(
                 &self.project_dir,
@@ -159,7 +241,7 @@ impl ProjectEngine {
             }
             None => None,
         };
-        self.persist_and_swap(staged, 1, &[], false)?;
+        self.persist_and_swap(&access, staged, 1, &[], false)?;
         Ok((diff, pre_snap))
     }
 
@@ -167,7 +249,8 @@ impl ProjectEngine {
     pub fn undo(&mut self) -> Result<DocumentDiff, EngineError> {
         let mut staged = self.bus.clone();
         let (diff, extra_transcript_restores) = staged.undo_with_removed_transcript_restores()?;
-        self.persist_and_swap(staged, 0, &extra_transcript_restores, false)?;
+        let access = self.begin_write()?;
+        self.persist_and_swap(&access, staged, 0, &extra_transcript_restores, false)?;
         Ok(diff)
     }
 
@@ -183,7 +266,8 @@ impl ProjectEngine {
             )?;
         }
         let diff = staged.redo()?;
-        self.persist_and_swap(staged, 1, &[], false)?;
+        let access = self.begin_write()?;
+        self.persist_and_swap(&access, staged, 1, &[], false)?;
         Ok(diff)
     }
 
@@ -306,6 +390,7 @@ impl ProjectEngine {
         let tx = Transaction::new(tx_label, commands)?;
         let mut staged = self.bus.clone();
         let diff = staged.commit(tx, restored_updated_at)?;
+        let access = self.begin_write()?;
         if staged.copy_docs() != self.bus.copy_docs() {
             preflight_copy_doc_targets(
                 &self.project_dir,
@@ -313,12 +398,13 @@ impl ProjectEngine {
                 staged.copy_docs(),
             )?;
         }
-        self.persist_and_swap(staged, 1, &[], true)?;
+        self.persist_and_swap(&access, staged, 1, &[], true)?;
         Ok(diff)
     }
 
     fn persist_and_swap(
         &mut self,
+        access: &WriteAccess,
         mut staged: CommandBus,
         min_undo_entries: usize,
         extra_transcript_restores: &[(String, TranscriptDocument)],
@@ -409,74 +495,99 @@ impl ProjectEngine {
             self.limits,
         )?;
 
-        // Write changed/created Copy Docs atomically first, recording backups for rollback.
-        let mut written_backups: Vec<(String, Option<String>)> = Vec::with_capacity(to_write.len());
-        for (path, content) in &to_write {
-            let prior_content = prev_copy_docs.get(*path).cloned();
-            if let Err(err) = write_copy_doc_atomic(&self.project_dir, path, content) {
-                rollback_copy_doc_writes(&self.project_dir, &written_backups);
-                return Err(EngineError::Doc(err));
+        let mut written = WrittenFiles::new(&self.project_dir, &access.before);
+        let result = (|| {
+            for (path, content) in &to_write {
+                write_copy_doc_atomic(&self.project_dir, path, content)?;
+                written
+                    .copy_docs
+                    .push((path.to_string(), prev_copy_docs.get(*path).cloned()));
             }
-            written_backups.push(((*path).to_string(), prior_content));
-        }
-
-        // Write changed TranscriptDocuments atomically inside `assets/transcripts/`, recording prior raw bytes for rollback.
-        let mut written_transcript_backups: Vec<(String, Vec<u8>)> =
-            Vec::with_capacity(transcript_updates.len());
-        for update in &transcript_updates {
-            if let Err(err) =
-                save_transcript_asset(&self.project_dir, &update.next_doc, Some(&update.file_name))
-            {
-                rollback_transcript_writes(&self.project_dir, &written_transcript_backups);
-                rollback_copy_doc_writes(&self.project_dir, &written_backups);
-                return Err(EngineError::Doc(err));
+            for update in transcript_updates {
+                save_transcript_asset(
+                    &self.project_dir,
+                    &update.next_doc,
+                    Some(&update.file_name),
+                )?;
+                written.transcripts.push((update.file_name, update.prior));
             }
-            if let Some(prev) = &update.prior_bytes {
-                written_transcript_backups.push((update.file_name.clone(), prev.clone()));
+            save_project_dir(&self.project_dir, staged.project())?;
+            written.project = true;
+            save_history_file(&self.project_dir, &history_json)?;
+            written.history = true;
+            for path in &to_remove {
+                remove_copy_doc_file(&self.project_dir, path)?;
+                written
+                    .copy_docs
+                    .push((path.to_string(), prev_copy_docs.get(*path).cloned()));
             }
-        }
-
-        if let Err(err) = save_project_dir(&self.project_dir, staged.project()) {
-            rollback_transcript_writes(&self.project_dir, &written_transcript_backups);
-            rollback_copy_doc_writes(&self.project_dir, &written_backups);
-            return Err(EngineError::Doc(err));
-        }
-
-        if let Err(err) = save_history_file(&self.project_dir, &history_json) {
-            // Best-effort restore of previous zonda.json, transcripts, and Copy Docs if persisting undo history fails.
-            let _ = save_project_dir(&self.project_dir, self.bus.project());
-            rollback_transcript_writes(&self.project_dir, &written_transcript_backups);
-            rollback_copy_doc_writes(&self.project_dir, &written_backups);
+            Ok(())
+        })();
+        if let Err(err) = result {
+            written.roll_back();
             return Err(err);
         }
 
-        let mut removed_paths: Vec<String> = Vec::with_capacity(to_remove.len());
-        for path in &to_remove {
-            if let Err(err) = remove_copy_doc_file(&self.project_dir, path) {
-                for removed in &removed_paths {
-                    if let Some(prev) = prev_copy_docs.get(removed) {
-                        let _ = write_copy_doc_atomic(&self.project_dir, removed, prev);
-                    }
-                }
-                let _ = save_project_dir(&self.project_dir, self.bus.project());
-                if let Ok(prev_hist) = PersistedHistoryRef::new(
-                    self.bus.revision(),
-                    self.bus.undo_stack(),
-                    self.bus.redo_stack(),
-                )
-                .and_then(|h| h.to_json_pretty())
-                {
-                    let _ = save_history_file(&self.project_dir, &prev_hist);
-                }
-                rollback_transcript_writes(&self.project_dir, &written_transcript_backups);
-                rollback_copy_doc_writes(&self.project_dir, &written_backups);
-                return Err(EngineError::Doc(err));
-            }
-            removed_paths.push((*path).to_string());
-        }
-
         self.bus = staged;
+        self.disk = DiskState::of(project_json.as_bytes(), Some(history_json.as_bytes()));
         Ok(())
+    }
+}
+
+/// Permission to write the Project, with the files as they were before.
+struct WriteAccess {
+    _lock: Arc<ProjectLock>,
+    before: ProjectFiles,
+}
+
+/// The files one edit has written so far, to put back when a later one fails.
+struct WrittenFiles<'a> {
+    project_dir: &'a Path,
+    before: &'a ProjectFiles,
+    /// Written or removed Copy Docs, with their content before (`None` for a new file).
+    copy_docs: Vec<(String, Option<String>)>,
+    transcripts: Vec<(String, PriorTranscriptFile)>,
+    project: bool,
+    history: bool,
+}
+
+impl<'a> WrittenFiles<'a> {
+    fn new(project_dir: &'a Path, before: &'a ProjectFiles) -> Self {
+        Self {
+            project_dir,
+            before,
+            copy_docs: Vec::new(),
+            transcripts: Vec::new(),
+            project: false,
+            history: false,
+        }
+    }
+
+    /// Puts back what it can. The error that made the edit fail matters more than one from here,
+    /// and a file that could not be put back fails the next edit, because the disk has changed.
+    fn roll_back(self) {
+        if self.history {
+            let internals = self.project_dir.join(INTERNALS_DIR_NAME);
+            let _ = match &self.before.history {
+                Some(bytes) => write_atomic(&internals, UNDO_HISTORY_FILE_NAME, bytes).map(drop),
+                None => fs::remove_file(internals.join(UNDO_HISTORY_FILE_NAME)).map_err(|source| {
+                    DocError::Io {
+                        path: internals,
+                        source,
+                    }
+                }),
+            };
+        }
+        if self.project {
+            let _ = write_atomic(self.project_dir, PROJECT_FILE_NAME, &self.before.project);
+        }
+        rollback_transcript_writes(self.project_dir, &self.transcripts);
+        for (path, prior) in self.copy_docs.iter().rev() {
+            let _ = match prior {
+                Some(content) => write_copy_doc_atomic(self.project_dir, path, content).map(drop),
+                None => remove_copy_doc_file(self.project_dir, path),
+            };
+        }
     }
 }
 
@@ -490,7 +601,7 @@ fn preflight_copy_doc_targets(
         if !prev_copy_docs.contains_key(path) {
             // Never overwrite an unattached/skipped file already occupying this path on disk:
             // committing would replace it and a later undo would permanently delete it.
-            match std::fs::symlink_metadata(&resolved) {
+            match fs::symlink_metadata(&resolved) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() {
                         return Err(EngineError::Doc(DocError::PathTraversal { path: resolved }));
@@ -526,19 +637,6 @@ fn load_project_copy_docs(
         }
     }
     Ok(map)
-}
-
-fn rollback_copy_doc_writes(project_dir: &Path, backups: &[(String, Option<String>)]) {
-    for (path, prior) in backups.iter().rev() {
-        match prior {
-            Some(prev_content) => {
-                let _ = write_copy_doc_atomic(project_dir, path, prev_content);
-            }
-            None => {
-                let _ = remove_copy_doc_file(project_dir, path);
-            }
-        }
-    }
 }
 
 fn transcript_parse_limits(engine_limits: ParseLimits) -> ParseLimits {
@@ -750,7 +848,15 @@ fn transcript_file_name_from_asset_path(asset_rel_path: &str) -> Result<String, 
 struct StagedTranscriptWrite {
     file_name: String,
     next_doc: TranscriptDocument,
-    prior_bytes: Option<Vec<u8>>,
+    prior: PriorTranscriptFile,
+}
+
+/// What was at the path of a transcript file before an edit wrote it.
+enum PriorTranscriptFile {
+    Absent,
+    Content(Vec<u8>),
+    /// A file over the size limit, which is replaced without being read, so it cannot be put back.
+    TooLarge,
 }
 
 fn collect_changed_transcript_writes(
@@ -784,21 +890,23 @@ fn collect_changed_transcript_writes(
 
         // Check existing on-disk transcript file (if any): skip redundant writes when bytes match,
         // and capture prior raw bytes for atomic rollback (even if the existing file was damaged).
-        let prior_bytes = match resolve_project_asset_path(project_dir, &asset.asset_path) {
+        let prior = match resolve_project_asset_path(project_dir, &asset.asset_path) {
             Ok(resolved) => match read_bounded_file(&resolved, limits) {
                 Ok(existing_bytes) => {
                     if existing_bytes == next_json.as_bytes() {
                         continue;
                     }
-                    Some(existing_bytes)
+                    PriorTranscriptFile::Content(existing_bytes)
                 }
-                Err(DocError::FileTooLarge { .. }) if verify_all_transcript_files => None,
+                Err(DocError::FileTooLarge { .. }) if verify_all_transcript_files => {
+                    PriorTranscriptFile::TooLarge
+                }
                 Err(err) => return Err(EngineError::Doc(err)),
             },
             Err(DocError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                None
+                PriorTranscriptFile::Absent
             }
             Err(err) => return Err(EngineError::Doc(err)),
         };
@@ -807,7 +915,7 @@ fn collect_changed_transcript_writes(
         updates.push(StagedTranscriptWrite {
             file_name,
             next_doc: next_doc.clone(),
-            prior_bytes,
+            prior,
         });
     }
 
@@ -823,18 +931,18 @@ fn collect_changed_transcript_writes(
                 max: limits.max_bytes,
             }));
         }
-        let prior_bytes = match resolve_project_asset_path(project_dir, asset_path) {
+        let prior = match resolve_project_asset_path(project_dir, asset_path) {
             Ok(resolved) => {
                 let existing_bytes = read_bounded_file(&resolved, limits)?;
                 if existing_bytes == next_json.as_bytes() {
                     continue;
                 }
-                Some(existing_bytes)
+                PriorTranscriptFile::Content(existing_bytes)
             }
             Err(DocError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
             {
-                None
+                PriorTranscriptFile::Absent
             }
             Err(err) => return Err(EngineError::Doc(err)),
         };
@@ -842,14 +950,14 @@ fn collect_changed_transcript_writes(
         updates.push(StagedTranscriptWrite {
             file_name,
             next_doc: restored_doc.clone(),
-            prior_bytes,
+            prior,
         });
     }
 
     Ok(updates)
 }
 
-fn rollback_transcript_writes(project_dir: &Path, backups: &[(String, Vec<u8>)]) {
+fn rollback_transcript_writes(project_dir: &Path, backups: &[(String, PriorTranscriptFile)]) {
     let Ok(Some(assets_dir)) = verify_existing_child_within_root(project_dir, "assets") else {
         return;
     };
@@ -858,7 +966,15 @@ fn rollback_transcript_writes(project_dir: &Path, backups: &[(String, Vec<u8>)])
     else {
         return;
     };
-    for (file_name, prior_bytes) in backups.iter().rev() {
-        let _ = write_atomic(&transcripts_dir, file_name, prior_bytes);
+    for (file_name, prior) in backups.iter().rev() {
+        match prior {
+            PriorTranscriptFile::Absent => {
+                let _ = fs::remove_file(transcripts_dir.join(file_name));
+            }
+            PriorTranscriptFile::Content(bytes) => {
+                let _ = write_atomic(&transcripts_dir, file_name, bytes);
+            }
+            PriorTranscriptFile::TooLarge => {}
+        }
     }
 }

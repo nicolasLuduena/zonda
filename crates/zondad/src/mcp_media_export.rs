@@ -8,14 +8,14 @@ use serde::Serialize;
 use serde_json::Value;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    CompositionKind, DocError, ExportFormat, MediaStorage, inspect_missing_media,
+    CompositionKind, DocError, ExportFormat, inspect_missing_media,
     resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
     validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
 };
 use zonda_engine::EngineError;
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media, extract_audio_to_wav,
-    relink_smart_media, smart_media_import,
+    MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media, extract_audio_to_wav,
+    relink_smart_media,
 };
 use zonda_plugin::{
     BUILTIN_WHISPER_TOOL_ID, CaptionLayoutOptions, MediaToolKind, PluginError,
@@ -25,16 +25,14 @@ use zonda_proto::{Command, Transaction};
 use zonda_time::Ticks;
 
 use crate::error::DaemonError;
+use crate::media_import::import_media_in_state;
 use crate::media_tool::{allocate_temp_audio_wav_path, run_media_tool_subprocess_with_secrets};
 use crate::secrets::UserSecretStore;
 use crate::protocol::{
-    ConsolidateMediaResponse, ExportStartRequest, ImportMediaResponse, MediaStatusResponse,
+    ConsolidateMediaResponse, ExportStartRequest, ImportMediaRequest, MediaStatusResponse,
     RelinkMediaResponse, TranscribeMediaResponse,
 };
-use crate::server::{
-    AppState, derive_media_id, describe_imported_font, generate_default_transcript_id, rollback_imported_asset_file,
-    snapshot_existing_asset_files,
-};
+use crate::server::{AppState, generate_default_transcript_id};
 use crate::tx_commit::commit_with_turn_context;
 
 const MAX_EXPORT_OUTPUT_NAME_BYTES: usize = 256;
@@ -115,140 +113,14 @@ pub(crate) async fn import_media_tool(
     media_id: Option<&str>,
     turn_context: Option<&TurnSnapshotContext>,
 ) -> Result<Value, DaemonError> {
-    if source_path.trim().is_empty() || source_path.contains('\0') {
-        return Err(DaemonError::InvalidMediaRequest {
-            reason: "source_path must be a non-empty valid path",
-        });
-    }
-    let source_path = PathBuf::from(source_path);
-    validate_no_traversal(&source_path)?;
-    if !source_path.is_absolute() {
-        return Err(DaemonError::InvalidMediaRequest {
-            reason: "source_path must be an absolute path",
-        });
-    }
-    if let Some(id) = media_id {
-        validate_identifier(id, "media_id")?;
-    }
-
-    // Reject symlinks explicitly before reading or importing any image/video/audio source.
-    let lstat = fs::symlink_metadata(&source_path).map_err(|source| {
-        if source.kind() == std::io::ErrorKind::NotFound {
-            DaemonError::Media(MediaError::Io {
-                path: source_path.clone(),
-                source,
-            })
-        } else {
-            DaemonError::Io {
-                path: source_path.clone(),
-                source,
-            }
-        }
-    })?;
-    if lstat.file_type().is_symlink() {
-        return Err(DaemonError::Doc(DocError::PathTraversal {
-            path: source_path,
-        }));
-    }
-    if !lstat.is_file() {
-        return Err(DaemonError::InvalidMediaRequest {
-            reason: "source_path must refer to a regular file",
-        });
-    }
-
-    let raw_dir = canonical_dir.to_string_lossy();
-    let (canonical_dir, session_lock) = state.get_or_open_session(&raw_dir).await?;
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let media_id = match media_id {
-        Some(id) => {
-            if session.engine.project().media.contains_key(id) {
-                return Err(DaemonError::Engine(EngineError::DuplicateId {
-                    kind: "smart_media",
-                    id: id.to_string(),
-                }));
-            }
-            id.to_string()
-        }
-        None => derive_media_id(&source_path, &session.engine.project().media),
+    let req = ImportMediaRequest {
+        project_dir: canonical_dir.to_string_lossy().into_owned(),
+        source_path: source_path.to_string(),
+        media_id: media_id.map(str::to_string),
+        asset_file_name: None,
+        is_ai_generated: false,
     };
-
-    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
-    let dir_for_import = canonical_dir.clone();
-    let src_for_import = source_path.clone();
-    let id_for_import = media_id.clone();
-    let imported = tokio::task::spawn_blocking(move || {
-        smart_media_import(
-            &dir_for_import,
-            &src_for_import,
-            &id_for_import,
-            ImportOptions::default(),
-        )
-    })
-    .await
-    .map_err(|err| DaemonError::Transport {
-        reason: format!("media import task failed: {err}"),
-    })?
-    .map_err(DaemonError::Media)?;
-
-    let newly_created_asset = match imported.storage {
-        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
-            let candidate = canonical_dir.join(&imported.asset_path);
-            let existed = existing_assets_before.contains(&candidate)
-                || fs::canonicalize(&candidate)
-                    .ok()
-                    .is_some_and(|canon| existing_assets_before.contains(&canon));
-            if existed { None } else { Some(candidate) }
-        }
-        MediaStorage::PathReference => None,
-    };
-
-    let tx = match Transaction::single(
-        format!("Import smart media `{}`", imported.id),
-        Command::AddSmartMedia {
-            media: imported.clone(),
-        },
-    ) {
-        Ok(tx) => tx,
-        Err(err) => {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(DaemonError::Proto(err));
-        }
-    };
-    let diff = match commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context)
-        .await
-    {
-        Ok(diff) => diff,
-        Err(err) => {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(err);
-        }
-    };
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-    let missing_media =
-        inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
-    let project = session.engine.project().clone();
-    let project_dir = canonical_dir.to_string_lossy().into_owned();
-    drop(session);
-    let font = describe_imported_font(canonical_dir, project, &imported).await;
-
-    serialize_response(&ImportMediaResponse {
-        project_dir,
-        media: imported,
-        missing_media,
-        base_revision,
-        revision,
-        diff,
-        font_usage: font.as_ref().map(|font| font.usage),
-        font_replaces: font.as_ref().map_or_else(Vec::new, |font| font.replaces.clone()),
-        font_family: font.map(|font| font.family_name),
-    })
+    serialize_response(&import_media_in_state(state, req, turn_context).await?)
 }
 
 /// Reports missing, broken, and path-referenced Smart Media records for a Project.

@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 
+use zonda_time::Ticks;
+
+use crate::source_bounds::ClipSourceKind;
 use crate::variables::{LayerProperty, VariableType};
 
 /// Structured errors returned by `zonda-doc` persistence, validation, and path guards.
@@ -44,6 +47,17 @@ pub enum DocError {
 
     #[error("missing {kind} reference `{id}`")]
     MissingReference { kind: &'static str, id: String },
+
+    #[error(
+        "clip `{clip_id}` reads past the end of {source_kind} `{source_id}`, which is {:.3} s long; shorten the clip or start it earlier in its source",
+        source_duration.to_seconds_f64()
+    )]
+    ClipPastSourceEnd {
+        clip_id: String,
+        source_kind: ClipSourceKind,
+        source_id: String,
+        source_duration: Ticks,
+    },
 
     #[error("variable `{variable_id}` has type `{actual}` (expected `{expected}`)")]
     VariableTypeMismatch {

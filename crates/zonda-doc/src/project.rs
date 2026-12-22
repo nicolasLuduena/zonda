@@ -625,64 +625,169 @@ impl Project {
     }
 }
 
-/// Initializes a new Zonda Project inside `dir` (creating `dir`, `zonda.json`, `.zonda/`, and `.gitignore`).
+/// A Project just written to disk, which is removed again on drop unless [`NewProject::keep`] is
+/// called.
+///
+/// Removing takes away only what creating it made: folders that were there before stay, with
+/// everything in them, and an existing `.gitignore` gets its content back.
+#[must_use = "the Project is removed again unless it is kept"]
+#[derive(Debug)]
+pub struct NewProject {
+    dir: PathBuf,
+    project: Project,
+    created: CreatedOnDisk,
+}
+
+impl NewProject {
+    /// Canonical path of the Project folder.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    /// Leaves the Project on disk.
+    pub fn keep(mut self) -> (PathBuf, Project) {
+        self.created.dirs.clear();
+        self.created.files.clear();
+        (self.dir, self.project)
+    }
+}
+
+/// What creating a Project has changed on disk so far. Undone on drop.
+#[derive(Debug, Default)]
+struct CreatedOnDisk {
+    /// Folders that did not exist, parents first.
+    dirs: Vec<PathBuf>,
+    /// Written files with their content before, `None` for a new file.
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl CreatedOnDisk {
+    fn create_dir_all(&mut self, dir: &Path) -> Result<(), DocError> {
+        let missing: Vec<&Path> = dir
+            .ancestors()
+            .take_while(|path| !path.as_os_str().is_empty() && !path.exists())
+            .collect();
+        for path in missing.into_iter().rev() {
+            match fs::create_dir(path) {
+                Ok(()) => self.dirs.push(path.to_path_buf()),
+                Err(_) if path.is_dir() => {}
+                Err(source) => {
+                    return Err(DocError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// TRUSTED: Drop only undoes file system changes, best effort; no verified code holds a CreatedOnDisk or
+// relies on what its drop does, and tests cover what it removes and what it keeps.
+impl Drop for CreatedOnDisk {
+    fn drop(&mut self) {
+        // Best effort: whatever made the creation fail is the error to report.
+        for (path, before) in self.files.drain(..).rev() {
+            let _ = match (
+                before,
+                path.parent(),
+                path.file_name().and_then(|n| n.to_str()),
+            ) {
+                (Some(bytes), Some(dir), Some(name)) => write_atomic(dir, name, &bytes).map(drop),
+                _ => fs::remove_file(&path).map_err(|source| DocError::Io { path, source }),
+            };
+        }
+        for dir in self.dirs.drain(..).rev() {
+            // Fails, as it should, when someone else has put a file in it.
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Initializes a new Zonda Project inside `dir` (creating `dir`, `zonda.json`, `.zonda/`, and
+/// `.gitignore`). On error `dir` is as it was before.
 pub fn init_project_in_dir(
     dir: &Path,
     title: &str,
     timestamp: &str,
 ) -> Result<(PathBuf, Project), DocError> {
+    create_project_in_dir(dir, title, timestamp).map(NewProject::keep)
+}
+
+/// Like [`init_project_in_dir`], for a caller with more steps that can fail.
+pub fn create_project_in_dir(
+    dir: &Path,
+    title: &str,
+    timestamp: &str,
+) -> Result<NewProject, DocError> {
+    create_project(dir, title, timestamp, CreatedOnDisk::default())
+}
+
+fn create_project(
+    dir: &Path,
+    title: &str,
+    timestamp: &str,
+    mut created: CreatedOnDisk,
+) -> Result<NewProject, DocError> {
     validate_no_traversal(dir)?;
     let project = Project::new(title, timestamp)?;
 
-    let canonical_dir = if dir.exists() {
-        let meta = fs::metadata(dir).map_err(|source| DocError::Io {
+    if dir.exists() && !dir.is_dir() {
+        return Err(DocError::NotADirectory {
             path: dir.to_path_buf(),
-            source,
-        })?;
-        if !meta.is_dir() {
-            return Err(DocError::NotADirectory {
-                path: dir.to_path_buf(),
-            });
-        }
-        let canonical = fs::canonicalize(dir).map_err(|source| DocError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        if verify_existing_child_within_root(&canonical, PROJECT_FILE_NAME)?.is_some() {
-            return Err(DocError::ProjectAlreadyExists { path: canonical });
-        }
-        canonical
-    } else {
-        fs::create_dir_all(dir).map_err(|source| DocError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-        fs::canonicalize(dir).map_err(|source| DocError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?
-    };
+        });
+    }
+    created.create_dir_all(dir)?;
+    let canonical_dir = fs::canonicalize(dir).map_err(|source| DocError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if verify_existing_child_within_root(&canonical_dir, PROJECT_FILE_NAME)?.is_some() {
+        return Err(DocError::ProjectAlreadyExists {
+            path: canonical_dir,
+        });
+    }
 
-    ensure_internals_dir(&canonical_dir)?;
-    ensure_gitignore_excludes_internals(&canonical_dir)?;
-    let _ = save_project_dir_canonical(&canonical_dir, &project)?;
+    if ensure_internals_dir(&canonical_dir)? {
+        created.dirs.push(canonical_dir.join(INTERNALS_DIR_NAME));
+    }
+    ensure_gitignore_excludes_internals(&canonical_dir, &mut created)?;
+    let project_file = save_project_dir_canonical(&canonical_dir, &project)?;
+    created.files.push((project_file, None));
 
-    Ok((canonical_dir, project))
+    Ok(NewProject {
+        dir: canonical_dir,
+        project,
+        created,
+    })
 }
 
-/// Initializes a new Zonda Project named `name` strictly inside `projects_root/<name>`.
+/// Initializes a new Zonda Project named `name` strictly inside `projects_root/<name>`. On error
+/// `projects_root` is as it was before.
 pub fn init_project_in_root(
     projects_root: &Path,
     name: &str,
     timestamp: &str,
 ) -> Result<(PathBuf, Project), DocError> {
+    create_project_in_root(projects_root, name, timestamp).map(NewProject::keep)
+}
+
+/// Like [`init_project_in_root`], for a caller with more steps that can fail.
+pub fn create_project_in_root(
+    projects_root: &Path,
+    name: &str,
+    timestamp: &str,
+) -> Result<NewProject, DocError> {
     let valid_name = validate_project_name(name)?;
     validate_no_traversal(projects_root)?;
 
-    fs::create_dir_all(projects_root).map_err(|source| DocError::Io {
-        path: projects_root.to_path_buf(),
-        source,
-    })?;
+    let mut created = CreatedOnDisk::default();
+    created.create_dir_all(projects_root)?;
     let canonical_root = fs::canonicalize(projects_root).map_err(|source| DocError::Io {
         path: projects_root.to_path_buf(),
         source,
@@ -692,12 +797,12 @@ pub fn init_project_in_root(
     let _ = verify_existing_child_within_root(&canonical_root, valid_name)?;
 
     let target_dir = canonical_root.join(valid_name);
-    let (canonical_dir, project) = init_project_in_dir(&target_dir, valid_name, timestamp)?;
-    if !canonical_dir.starts_with(&canonical_root) {
+    let new_project = create_project(&target_dir, valid_name, timestamp, created)?;
+    if !new_project.dir.starts_with(&canonical_root) {
         return Err(DocError::PathTraversal { path: target_dir });
     }
 
-    Ok((canonical_dir, project))
+    Ok(new_project)
 }
 
 /// Validates, loads, and returns `(canonical_dir, Project)` from an existing project folder
@@ -784,27 +889,32 @@ fn save_project_dir_canonical(
     write_atomic(canonical_dir, PROJECT_FILE_NAME, json.as_bytes())
 }
 
-fn ensure_internals_dir(canonical_dir: &Path) -> Result<(), DocError> {
-    match verify_existing_child_within_root(canonical_dir, INTERNALS_DIR_NAME)? {
-        Some(existing) => {
-            if !existing.is_dir() {
-                return Err(DocError::NotADirectory { path: existing });
-            }
-            Ok(())
-        }
-        None => {
-            let internals = canonical_dir.join(INTERNALS_DIR_NAME);
-            fs::create_dir(&internals).map_err(|source| DocError::Io {
+/// Returns whether it created the directory.
+fn ensure_internals_dir(canonical_dir: &Path) -> Result<bool, DocError> {
+    let internals = canonical_dir.join(INTERNALS_DIR_NAME);
+    let created = match fs::create_dir(&internals) {
+        Ok(()) => true,
+        // Also when another process that opens the same fresh clone was faster.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(source) => {
+            return Err(DocError::Io {
                 path: internals,
                 source,
-            })
+            });
         }
+    };
+    match verify_existing_child_within_root(canonical_dir, INTERNALS_DIR_NAME)? {
+        Some(existing) if existing.is_dir() => Ok(created),
+        _ => Err(DocError::NotADirectory { path: internals }),
     }
 }
 
-fn ensure_gitignore_excludes_internals(canonical_dir: &Path) -> Result<(), DocError> {
+fn ensure_gitignore_excludes_internals(
+    canonical_dir: &Path,
+    created: &mut CreatedOnDisk,
+) -> Result<(), DocError> {
     let existing = verify_existing_child_within_root(canonical_dir, GITIGNORE_FILE_NAME)?;
-    let updated_content = match existing {
+    let (before, updated_content) = match existing {
         Some(path) => {
             let raw = read_bounded_file(&path, ParseLimits::default())?;
             let text =
@@ -821,16 +931,17 @@ fn ensure_gitignore_excludes_internals(canonical_dir: &Path) -> Result<(), DocEr
             }
             content.push_str(GITIGNORE_INTERNALS_ENTRY);
             content.push('\n');
-            content
+            (Some(raw), content)
         }
-        None => format!("{GITIGNORE_INTERNALS_ENTRY}\n"),
+        None => (None, format!("{GITIGNORE_INTERNALS_ENTRY}\n")),
     };
 
-    let _ = write_atomic(
+    let written = write_atomic(
         canonical_dir,
         GITIGNORE_FILE_NAME,
         updated_content.as_bytes(),
     )?;
+    created.files.push((written, before));
     Ok(())
 }
 

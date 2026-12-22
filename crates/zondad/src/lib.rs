@@ -22,6 +22,7 @@ pub mod mcp_history;
 pub mod mcp_media_export;
 pub mod mcp_plugins;
 pub mod mcp_projects;
+pub(crate) mod media_import;
 pub mod media_job;
 pub mod media_tool;
 pub mod mirror;
@@ -53,6 +54,7 @@ pub use export::{
     ExportJobManager, TimedMp4ExportOutcome, TimedMp4ExportRequest, run_timed_mp4_export,
 };
 pub use mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH};
+pub use media_import::import_media;
 pub use media_job::{MediaJobId, MediaJobManager, MediaJobRecord, MediaJobState};
 pub use media_tool::run_media_tool_subprocess;
 pub use mirror::{DocumentMirror, MirrorSyncOutcome, apply_diff_ops};

@@ -23,16 +23,15 @@ use zonda_acp::{
     TurnSnapshotContext, validate_thread_id,
 };
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, INTERNALS_DIR_NAME, ImportedFont, MediaKind, MediaStorage,
-    PROJECT_FILE_NAME, ParseLimits, Project, SmartMedia, inspect_missing_media, load_project_dir,
-    load_project_dir_with_limits, read_bounded_file, read_copy_docs, resolve_smart_media_path,
-    sha256_bytes, validate_asset_file_name, validate_bcp47_language_tag, validate_identifier,
-    validate_label, validate_no_traversal, verify_existing_child_within_root,
+    ASSETS_DIR_NAME, DocError, PROJECT_FILE_NAME, ParseLimits, inspect_missing_media,
+    load_project_dir_with_limits, read_copy_docs, resolve_smart_media_path, sha256_bytes,
+    validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
+    verify_existing_child_within_root,
 };
-use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
+use zonda_engine::{EngineError, ProjectEngine};
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media,
-    relink_missing_media_from_dir, relink_smart_media, smart_media_import,
+    MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media,
+    relink_missing_media_from_dir, relink_smart_media,
 };
 use zonda_plugin::{
     BUILTIN_VIDEO_GEN_STARTER_TOOL_ID, GlobalSkillsState, HttpEndpointPolicy, MediaToolBackend,
@@ -44,7 +43,7 @@ use zonda_proto::{
     Command, DEFAULT_MAX_PROTO_JSON_BYTES, DiffOp, ImageGenRequest, ImageGenResult, Transaction,
     TurnDiffSummary, TurnSnapshotLink, compute_turn_diff_summary, validate_snapshot_id,
 };
-use zonda_render::{OffscreenGpu, RenderError, imported_font};
+use zonda_render::{OffscreenGpu, RenderError};
 
 use crate::chat::{ChatManager, PostTurnSnapshotCallback, resolve_chat_attachments};
 use crate::client::DaemonClient;
@@ -62,6 +61,7 @@ use crate::inpaint::{
     probe_image_dimensions_bounded, read_checked_cache_mask, resolve_inpaint_target_metadata,
 };
 use crate::mcp::{DaemonAgentHost, MCP_ENDPOINT_PATH, handle_mcp};
+use crate::media_import::import_media_in_state;
 use crate::media_job::{
     ImageGenJobOptions, MediaJobManager, resolve_image_gen_placement, resolve_matte_segment_target,
     resolve_optional_input_media, resolve_optional_reference_image, run_audio_synth_for_state,
@@ -191,80 +191,37 @@ impl RunningDaemon {
 
 pub(crate) struct ProjectSession {
     pub(crate) engine: ProjectEngine,
-    last_doc_sha256: String,
-    last_history_sha256: Option<String>,
     last_copy_docs_sha256: String,
 }
 
 impl ProjectSession {
     pub(crate) fn open(canonical_dir: &Path) -> Result<Self, DaemonError> {
-        let engine = ProjectEngine::open(canonical_dir)?;
-        let (last_doc_sha256, last_history_sha256, last_copy_docs_sha256) =
-            compute_project_hashes(canonical_dir)?;
+        // Hashed first, so that a Copy Doc written in between counts as changed.
+        let last_copy_docs_sha256 = hash_copy_docs(canonical_dir)?;
         Ok(Self {
-            engine,
-            last_doc_sha256,
-            last_history_sha256,
+            engine: ProjectEngine::open(canonical_dir)?,
             last_copy_docs_sha256,
         })
     }
 
     fn reload_if_modified_on_disk(&mut self) -> Result<bool, DaemonError> {
-        let dir = self.engine.project_dir().to_path_buf();
-        let (doc_hash, hist_hash, docs_hash) = compute_project_hashes(&dir)?;
-        if doc_hash != self.last_doc_sha256
-            || hist_hash != self.last_history_sha256
-            || docs_hash != self.last_copy_docs_sha256
-        {
-            self.engine = ProjectEngine::open(&dir)?;
-            self.last_doc_sha256 = doc_hash;
-            self.last_history_sha256 = hist_hash;
-            self.last_copy_docs_sha256 = docs_hash;
-            return Ok(true);
+        let copy_docs_sha256 = hash_copy_docs(self.engine.project_dir())?;
+        if self.engine.is_current()? && copy_docs_sha256 == self.last_copy_docs_sha256 {
+            return Ok(false);
         }
-        Ok(false)
+        self.engine = ProjectEngine::open(self.engine.project_dir())?;
+        self.last_copy_docs_sha256 = copy_docs_sha256;
+        Ok(true)
     }
 
+    /// Records the Copy Docs the engine has just written. It keeps track of its other files itself.
     pub(crate) fn refresh_hashes(&mut self) -> Result<(), DaemonError> {
-        let dir = self.engine.project_dir().to_path_buf();
-        let (doc_hash, hist_hash, docs_hash) = compute_project_hashes(&dir)?;
-        self.last_doc_sha256 = doc_hash;
-        self.last_history_sha256 = hist_hash;
-        self.last_copy_docs_sha256 = docs_hash;
+        self.last_copy_docs_sha256 = hash_copy_docs(self.engine.project_dir())?;
         Ok(())
     }
 }
 
-fn compute_project_hashes(
-    canonical_dir: &Path,
-) -> Result<(String, Option<String>, String), DaemonError> {
-    let limits = ParseLimits::default();
-    let doc_path = verify_existing_child_within_root(canonical_dir, PROJECT_FILE_NAME)?
-        .ok_or_else(|| DaemonError::Io {
-            path: canonical_dir.join(PROJECT_FILE_NAME),
-            source: std::io::Error::new(std::io::ErrorKind::NotFound, "zonda.json not found"),
-        })?;
-    if !doc_path.is_file() {
-        return Err(DaemonError::NotAFile { path: doc_path });
-    }
-    let doc_bytes = read_bounded_file(&doc_path, limits)?;
-    let doc_hash = sha256_bytes(&doc_bytes);
-
-    let hist_hash =
-        if let Some(internals) = verify_existing_child_within_root(canonical_dir, INTERNALS_DIR_NAME)?
-            && internals.is_dir()
-            && let Some(hist_path) =
-                verify_existing_child_within_root(&internals, UNDO_HISTORY_FILE_NAME)?
-        {
-            if !hist_path.is_file() {
-                return Err(DaemonError::NotAFile { path: hist_path });
-            }
-            let hist_bytes = read_bounded_file(&hist_path, limits)?;
-            Some(sha256_bytes(&hist_bytes))
-        } else {
-            None
-        };
-
+fn hash_copy_docs(canonical_dir: &Path) -> Result<String, DaemonError> {
     let copy_docs = read_copy_docs(canonical_dir)?;
     let mut docs_fingerprint = String::new();
     for (rel_path, content) in &copy_docs {
@@ -273,9 +230,7 @@ fn compute_project_hashes(
         docs_fingerprint.push_str(&sha256_bytes(content.as_bytes()));
         docs_fingerprint.push('\n');
     }
-    let docs_hash = sha256_bytes(docs_fingerprint.as_bytes());
-
-    Ok((doc_hash, hist_hash, docs_hash))
+    Ok(sha256_bytes(docs_fingerprint.as_bytes()))
 }
 
 #[derive(Default)]
@@ -1338,9 +1293,16 @@ async fn handle_create_time_travel_snapshot(
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
     let mut session = session_lock.lock().await;
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
-    let snapshot = session
-        .engine
-        .create_named_snapshot(req.label, now_rfc3339())?;
+    let snapshot = if req.auto {
+        session
+            .engine
+            .create_auto_snapshot(req.label.as_deref(), now_rfc3339())?
+    } else {
+        // Refuses an empty label, and so also a missing one.
+        session
+            .engine
+            .create_named_snapshot(req.label.unwrap_or_default(), now_rfc3339())?
+    };
     drop(session);
 
     Ok(Json(SnapshotCreateResponse {
@@ -1498,43 +1460,6 @@ async fn handle_transcript_cut(
     }))
 }
 
-pub(crate) fn derive_media_id(source: &Path, existing: &BTreeMap<String, SmartMedia>) -> String {
-    let raw_stem = source
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("asset");
-    let sanitized: String = raw_stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let trimmed = sanitized.trim_matches('-');
-    let slug: String = trimmed.chars().take(40).collect();
-    let slug = slug.trim_matches('-');
-    let base = if slug.is_empty() {
-        "media-asset".to_string()
-    } else {
-        format!("media-{slug}")
-    };
-
-    if !existing.contains_key(&base) {
-        return base;
-    }
-    let mut suffix: u32 = 2;
-    loop {
-        let candidate = format!("{base}-{suffix}");
-        if !existing.contains_key(&candidate) {
-            return candidate;
-        }
-        suffix = suffix.saturating_add(1);
-    }
-}
-
 pub(crate) fn snapshot_existing_asset_files(canonical_project: &Path) -> std::collections::BTreeSet<PathBuf> {
     let mut existing = std::collections::BTreeSet::new();
     let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
@@ -1550,219 +1475,12 @@ pub(crate) fn snapshot_existing_asset_files(canonical_project: &Path) -> std::co
     existing
 }
 
-pub(crate) fn rollback_imported_asset_file(canonical_project: &Path, created_file: &Path) {
-    let Ok((canon_proj, persisted)) = load_project_dir(canonical_project) else {
-        return;
-    };
-    let Ok(canon_assets) = fs::canonicalize(canon_proj.join(ASSETS_DIR_NAME)) else {
-        return;
-    };
-    let Ok(canon_created) = fs::canonicalize(created_file) else {
-        return;
-    };
-    if !canon_created.starts_with(&canon_assets) {
-        return;
-    }
-    let mut referenced = std::collections::BTreeSet::new();
-    for media in persisted.media.values() {
-        if matches!(
-            media.storage,
-            MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset
-        ) {
-            let candidate = canon_proj.join(&media.asset_path);
-            referenced.insert(candidate.clone());
-            if let Ok(canon) = fs::canonicalize(&candidate) {
-                referenced.insert(canon);
-            }
-        }
-    }
-    let is_referenced = referenced.contains(created_file) || referenced.contains(&canon_created);
-    if !is_referenced {
-        let _ = fs::remove_file(&canon_created);
-    }
-}
-
-fn commit_imported_smart_media(
-    canonical_project: &Path,
-    engine: &mut ProjectEngine,
-    imported: &SmartMedia,
-    newly_created_asset: Option<&Path>,
-    timestamp: String,
-) -> Result<zonda_proto::DocumentDiff, DaemonError> {
-    let tx = match Transaction::single(
-        format!("Import smart media `{}`", imported.id),
-        Command::AddSmartMedia {
-            media: imported.clone(),
-        },
-    ) {
-        Ok(tx) => tx,
-        Err(err) => {
-            if let Some(created) = newly_created_asset {
-                rollback_imported_asset_file(canonical_project, created);
-            }
-            return Err(DaemonError::Proto(err));
-        }
-    };
-    match engine.commit(tx, timestamp) {
-        Ok(diff) => Ok(diff),
-        Err(err) => {
-            if let Some(created) = newly_created_asset {
-                rollback_imported_asset_file(canonical_project, created);
-            }
-            Err(DaemonError::Engine(err))
-        }
-    }
-}
-
-/// Describes `media` when it is a font, for the caller that just imported it into `project`.
-pub(crate) async fn describe_imported_font(
-    canonical_dir: PathBuf,
-    project: Project,
-    media: &SmartMedia,
-) -> Option<ImportedFont> {
-    if media.kind != MediaKind::Font {
-        return None;
-    }
-    let media = media.clone();
-    tokio::task::spawn_blocking(move || imported_font(&canonical_dir, &project, &media))
-        .await
-        .ok()
-        .flatten()
-}
-
 async fn handle_media_import(
     State(state): State<AppState>,
     body: Body,
 ) -> Result<Json<ImportMediaResponse>, ApiError> {
     let req: ImportMediaRequest = read_bounded_body_json(body).await?;
-    if req.source_path.trim().is_empty() || req.source_path.contains('\0') {
-        return Err(ApiError(DaemonError::InvalidMediaRequest {
-            reason: "source_path must be a non-empty valid path",
-        }));
-    }
-    let source_path = PathBuf::from(&req.source_path);
-    validate_no_traversal(&source_path)?;
-    if !source_path.is_absolute() {
-        return Err(ApiError(DaemonError::InvalidMediaRequest {
-            reason: "source_path must be an absolute path",
-        }));
-    }
-    if let Some(ref media_id) = req.media_id {
-        validate_identifier(media_id, "media_id")?;
-    }
-    if let Some(ref asset_name) = req.asset_file_name {
-        let _ = validate_asset_file_name(asset_name)?;
-    }
-
-    // Reject symlinks explicitly before reading or importing any image/video/audio source.
-    let lstat = fs::symlink_metadata(&source_path).map_err(|err| {
-        if err.kind() == std::io::ErrorKind::NotFound {
-            ApiError(DaemonError::Media(MediaError::Io {
-                path: source_path.clone(),
-                source: err,
-            }))
-        } else {
-            ApiError(DaemonError::Io {
-                path: source_path.clone(),
-                source: err,
-            })
-        }
-    })?;
-    if lstat.file_type().is_symlink() {
-        return Err(ApiError(DaemonError::Doc(DocError::PathTraversal {
-            path: source_path,
-        })));
-    }
-    if !lstat.is_file() {
-        return Err(ApiError(DaemonError::InvalidMediaRequest {
-            reason: "source_path must refer to a regular file",
-        }));
-    }
-
-    let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-    let mut session = session_lock.lock().await;
-    state.reload_session_and_notify(&canonical_dir, &mut session)?;
-
-    let media_id = match req.media_id {
-        Some(id) => {
-            if session.engine.project().media.contains_key(&id) {
-                return Err(ApiError(DaemonError::Engine(EngineError::DuplicateId {
-                    kind: "smart_media",
-                    id,
-                })));
-            }
-            id
-        }
-        None => derive_media_id(&source_path, &session.engine.project().media),
-    };
-
-    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
-    let dir_for_import = canonical_dir.clone();
-    let src_for_import = source_path.clone();
-    let id_for_import = media_id.clone();
-    let options = ImportOptions {
-        asset_file_name: req.asset_file_name,
-        is_ai_generated: req.is_ai_generated,
-    };
-    let imported = tokio::task::spawn_blocking(move || {
-        smart_media_import(&dir_for_import, &src_for_import, &id_for_import, options)
-    })
-    .await
-    .map_err(|err| {
-        ApiError(DaemonError::Transport {
-            reason: format!("media import task failed: {err}"),
-        })
-    })?
-    .map_err(|err| ApiError(DaemonError::Media(err)))?;
-
-    let newly_created_asset = match imported.storage {
-        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
-            let candidate = canonical_dir.join(&imported.asset_path);
-            let existed = existing_assets_before.contains(&candidate)
-                || fs::canonicalize(&candidate)
-                    .ok()
-                    .is_some_and(|canon| existing_assets_before.contains(&canon));
-            if existed { None } else { Some(candidate) }
-        }
-        MediaStorage::PathReference => None,
-    };
-
-    let diff = commit_imported_smart_media(
-        &canonical_dir,
-        &mut session.engine,
-        &imported,
-        newly_created_asset.as_deref(),
-        now_rfc3339(),
-    )
-    .map_err(ApiError)?;
-    let base_revision = diff.base_revision;
-    let revision = diff.revision;
-    let _ = session.refresh_hashes();
-    let missing_media =
-        inspect_missing_media(&canonical_dir, session.engine.project()).unwrap_or_default();
-    let project = session.engine.project().clone();
-
-    let project_dir_str = canonical_dir.to_string_lossy().into_owned();
-    let _ = state.ws_tx.send(WsServerMessage::Diff {
-        project_dir: project_dir_str.clone(),
-        base_revision,
-        revision,
-        diff: diff.clone(),
-    });
-    drop(session);
-    let font = describe_imported_font(canonical_dir, project, &imported).await;
-
-    Ok(Json(ImportMediaResponse {
-        project_dir: project_dir_str,
-        media: imported,
-        missing_media,
-        base_revision,
-        revision,
-        diff,
-        font_usage: font.as_ref().map(|font| font.usage),
-        font_replaces: font.as_ref().map_or_else(Vec::new, |font| font.replaces.clone()),
-        font_family: font.map(|font| font.family_name),
-    }))
+    Ok(Json(import_media_in_state(&state, req, None).await?))
 }
 
 async fn handle_media_status(
@@ -3195,9 +2913,7 @@ pub(crate) async fn start_inpaint_job_for_state(
                 }
             }
             None => registry
-                .media_tools()
-                .into_iter()
-                .find(|t| matches!(t.tool.kind, MediaToolKind::InpaintEdit))
+                .preferred_media_tool(MediaToolKind::InpaintEdit)
                 .cloned()
                 .ok_or(DaemonError::InvalidMediaToolRequest {
                     reason: "no inpaint_edit media tool plugin is registered",
@@ -3340,22 +3056,8 @@ pub(crate) async fn start_video_gen_for_state(
         }
         resolved.tool
     } else {
-        let mut video_tools: Vec<_> = registry
-            .media_tools()
-            .into_iter()
-            .filter(|t| t.tool.kind == MediaToolKind::VideoGen)
-            .collect();
-        // Prefer higher-precedence PluginSource (ProjectLocal > Global > BuiltIn), then
-        // user-configured custom tools over the unconfigured built-in starter.
-        video_tools.sort_by_key(|t| {
-            (
-                std::cmp::Reverse(t.source),
-                u8::from(t.tool.id == BUILTIN_VIDEO_GEN_STARTER_TOOL_ID),
-                t.tool.id.clone(),
-            )
-        });
-        video_tools
-            .first()
+        registry
+            .preferred_media_tool(MediaToolKind::VideoGen)
             .map(|t| t.tool.clone())
             .ok_or_else(|| PluginError::ToolNotFound {
                 tool_id: BUILTIN_VIDEO_GEN_STARTER_TOOL_ID.to_string(),
@@ -3451,9 +3153,8 @@ pub(crate) async fn start_matte_segment_job_for_state(
         }
         resolved.tool
     } else {
-        let matte_tools = registry.media_tools_by_kind(MediaToolKind::MatteSegment);
-        matte_tools
-            .first()
+        registry
+            .preferred_media_tool(MediaToolKind::MatteSegment)
             .map(|resolved| resolved.tool.clone())
             .ok_or(DaemonError::InvalidMediaToolRequest {
                 reason: "no matte_segment media tool is configured",
@@ -4035,6 +3736,7 @@ impl IntoResponse for ApiError {
             {
                 StatusCode::NOT_FOUND
             }
+            DaemonError::Engine(EngineError::ProjectChangedOnDisk) => StatusCode::CONFLICT,
             DaemonError::Doc(_)
             | DaemonError::Proto(_)
             | DaemonError::Engine(_)
@@ -4144,80 +3846,7 @@ impl IntoResponse for ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zonda_doc::{MediaKind, init_project_in_dir, sha256_file};
-
-    #[test]
-    fn commit_imported_smart_media_rolls_back_orphan_asset_on_failure_and_preserves_referenced() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let (canonical_dir, mut project) = init_project_in_dir(
-            &tmp.path().join("rollback-import-proj"),
-            "Import Rollback",
-            "2026-12-16T08:00:00Z",
-        )
-        .expect("init project");
-
-        let assets_dir = canonical_dir.join(ASSETS_DIR_NAME);
-        fs::create_dir_all(&assets_dir).expect("mkdir assets");
-
-        let existing_file = assets_dir.join("existing.png");
-        fs::write(&existing_file, b"existing-asset-bytes").expect("write existing");
-        let existing_media = SmartMedia {
-            id: "media-dup".to_string(),
-            kind: MediaKind::Image,
-            storage: MediaStorage::CopiedAsset,
-            asset_path: format!("{ASSETS_DIR_NAME}/existing.png"),
-            sha256: sha256_file(&existing_file).expect("existing sha"),
-            size_bytes: 20,
-            width: 32,
-            height: 32,
-            duration: None,
-        };
-        project
-            .media
-            .insert(existing_media.id.clone(), existing_media.clone());
-        zonda_doc::save_project_dir(&canonical_dir, &project).expect("save project");
-
-        let mut engine = ProjectEngine::open(&canonical_dir).expect("open engine");
-
-        // 1. Newly created orphan file in assets/ must be removed when commit fails (DuplicateId).
-        let orphan_file = assets_dir.join("orphan.png");
-        fs::write(&orphan_file, b"orphan-asset-bytes").expect("write orphan");
-        let conflicting_media = SmartMedia {
-            id: "media-dup".to_string(),
-            kind: MediaKind::Image,
-            storage: MediaStorage::CopiedAsset,
-            asset_path: format!("{ASSETS_DIR_NAME}/orphan.png"),
-            sha256: sha256_file(&orphan_file).expect("orphan sha"),
-            size_bytes: 18,
-            width: 32,
-            height: 32,
-            duration: None,
-        };
-        let err = commit_imported_smart_media(
-            &canonical_dir,
-            &mut engine,
-            &conflicting_media,
-            Some(&orphan_file),
-            "2026-12-16T08:01:00Z".to_string(),
-        )
-        .expect_err("duplicate media_id commit must fail");
-        assert!(matches!(err, DaemonError::Engine(EngineError::DuplicateId { .. })));
-        assert!(
-            !orphan_file.exists(),
-            "newly created orphan asset must be removed on failed commit"
-        );
-        assert!(
-            existing_file.exists(),
-            "pre-existing referenced asset must never be deleted on failed commit"
-        );
-
-        // 2. Rollback helper must never delete a file that is referenced in persisted zonda.json.
-        rollback_imported_asset_file(&canonical_dir, &existing_file);
-        assert!(
-            existing_file.exists(),
-            "referenced asset in persisted zonda.json must stay intact"
-        );
-    }
+    use zonda_doc::init_project_in_dir;
 
     #[test]
     fn active_ws_project_guard_refcounts_subscribers_and_clears_on_drop() {

@@ -10,6 +10,9 @@ pub enum TimeError {
     #[error("frame rate must be strictly positive, got {num}/{den}")]
     NonPositiveFrameRate { num: u32, den: u32 },
 
+    #[error("time base must be strictly positive, got {num}/{den}")]
+    NonPositiveTimeBase { num: i64, den: i64 },
+
     #[error("time range start ({}) cannot exceed end ({})", start.as_i64(), end.as_i64())]
     InvalidRange { start: Ticks, end: Ticks },
 

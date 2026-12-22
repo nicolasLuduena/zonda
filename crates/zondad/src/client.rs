@@ -55,6 +55,7 @@ use crate::registry::ProjectRegistry;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const AUTO_SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Authenticated loopback HTTP + WebSocket client for `zondad`.
 #[derive(Clone)]
@@ -173,6 +174,17 @@ impl DaemonClient {
         Err(DaemonError::StartupTimeout {
             runtime_dir: runtime_dir.to_path_buf(),
         })
+    }
+
+    /// Connects to the `zondad` of `runtime_dir` if one runs and answers. Never spawns one.
+    ///
+    /// `None` also covers a `daemon.json` that a crashed daemon left behind, even when another
+    /// program that says nothing listens on its port by now.
+    pub async fn connect_if_running(runtime_dir: &Path) -> Option<Self> {
+        tokio::time::timeout(HEALTH_TIMEOUT, try_connect_healthy(runtime_dir))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Connects to an already-running healthy `zondad` in `runtime_dir` without spawning one.
@@ -372,10 +384,29 @@ impl DaemonClient {
         project_dir: &Path,
         label: &str,
     ) -> Result<SnapshotCreateResponse, DaemonError> {
+        self.create_snapshot(project_dir, Some(label), false).await
+    }
+
+    /// Creates an automatic snapshot, with a label of its own when `label` is `None`.
+    pub async fn create_auto_snapshot(
+        &self,
+        project_dir: &Path,
+        label: Option<&str>,
+    ) -> Result<SnapshotCreateResponse, DaemonError> {
+        self.create_snapshot(project_dir, label, true).await
+    }
+
+    async fn create_snapshot(
+        &self,
+        project_dir: &Path,
+        label: Option<&str>,
+        auto: bool,
+    ) -> Result<SnapshotCreateResponse, DaemonError> {
         validate_no_traversal(project_dir)?;
         let req = SnapshotCreateRequest {
             project_dir: project_dir.to_string_lossy().into_owned(),
-            label: label.to_string(),
+            label: label.map(str::to_string),
+            auto,
         };
         self.request_json(Method::POST, "/v1/projects/snapshots/create", &req)
             .await

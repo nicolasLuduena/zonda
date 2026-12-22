@@ -5,6 +5,7 @@ use zonda_time::{Rational, Ticks, TimeRange};
 
 use crate::document::{MediaKind, SmartMedia, validate_identifier, validate_label};
 use crate::error::DocError;
+use crate::source_bounds::{ClipSource, ClipSourceKind};
 
 /// Maximum linear amplitude gain accepted on an [`AudioTrack`] or [`AudioClip`] (`4.0` ≈ `+12 dB`).
 pub const MAX_AUDIO_GAIN: f32 = 4.0;
@@ -118,6 +119,15 @@ impl AudioClip {
         // Verify source_out computation cannot overflow i64 ticks.
         let scaled_dur = duration.checked_mul_rational(*playback_rate)?;
         let _ = source_in.checked_add(scaled_dur)?;
+        if let Some(source_duration) = asset.duration {
+            ClipSource {
+                clip_id: id,
+                kind: ClipSourceKind::Media,
+                source_id: media_id,
+                source_duration,
+            }
+            .check(*source_in, *duration, *playback_rate)?;
+        }
 
         Ok(range)
     }

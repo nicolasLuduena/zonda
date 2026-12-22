@@ -18,9 +18,9 @@ use crate::error::EngineError;
 use crate::history::{HistoryEntry, MAX_HISTORY_ENTRIES, derive_inverse_ops};
 use crate::timeline::{
     ClipMovedReplay, ClipSplitReplay, ClipSplitRevertedReplay, ClipTrimmedReplay, apply_move_clip,
-    apply_ripple_delete, apply_split_clip, apply_trim_clip, replay_clip_moved, replay_clip_split,
-    replay_clip_split_reverted, replay_clip_trimmed, replay_timeline_ripple_applied,
-    validate_audio_clip_source_bounds,
+    apply_ripple_delete, apply_split_clip, apply_trim_clip, past_source_end, replay_clip_moved,
+    replay_clip_split, replay_clip_split_reverted, replay_clip_trimmed,
+    replay_timeline_ripple_applied, validate_audio_clip_source_bounds,
 };
 use crate::transcript_cut::{
     TranscriptCutReplay, apply_transcript_cut, replay_transcript_cut_applied,
@@ -244,7 +244,13 @@ impl CommandBus {
                 &mut candidate_copy_docs,
                 &mut candidate_transcript_docs,
                 cmd,
-            )?;
+            )
+            .map_err(|err| match err {
+                EngineError::Doc(DocError::ClipPastSourceEnd { clip_id, .. }) => {
+                    past_source_end(clip_id)
+                }
+                other => other,
+            })?;
             forward_ops.push(fwd);
             inverse_ops.push(inv);
         }

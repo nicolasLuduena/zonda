@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zonda_doc::{
     AudioClip, Clip, Composition, CompositionKind, DocError, MAX_AUDIO_CLIPS_PER_TRACK, MediaKind,
     Project, SmartMedia, TimedShapeLayer, Timeline, Track, TrackKind, TranscriptAsset,
+    source_interval_fits,
 };
 use zonda_proto::{
     AudioTrackClipsTransition, DiffOp, RippleDeleteTarget, TimedShapeTransition,
@@ -70,6 +71,30 @@ pub(crate) struct SourceBoundsCheck<'a> {
     pub(crate) require_video_duration: bool,
 }
 
+/// The error of an edit that makes `clip_id` read past the end of its source.
+pub(crate) fn past_source_end(clip_id: String) -> EngineError {
+    EngineError::SourceBoundsOutOfRange {
+        clip_id,
+        reason: "source_out exceeds the duration of its source",
+    }
+}
+
+fn check_source_end(
+    clip_id: &str,
+    source_in: Ticks,
+    duration: Ticks,
+    playback_rate: Rational,
+    source_duration: Ticks,
+) -> Result<(), EngineError> {
+    if source_interval_fits(source_in, duration, playback_rate, source_duration)
+        .map_err(DocError::Time)?
+    {
+        Ok(())
+    } else {
+        Err(past_source_end(clip_id.to_string()))
+    }
+}
+
 pub(crate) fn validate_clip_source_bounds(
     check: &SourceBoundsCheck<'_>,
 ) -> Result<(), EngineError> {
@@ -135,26 +160,7 @@ pub(crate) fn validate_clip_source_bounds(
             }
             match asset.duration {
                 Some(media_duration) => {
-                    // Exact i128 rational inequality:
-                    // source_in + duration * (num / den) <= media_duration
-                    let den = i128::from(playback_rate.den());
-                    let lhs = i128::from(source_in.as_i64())
-                        .checked_mul(den)
-                        .and_then(|s| {
-                            i128::from(duration.as_i64())
-                                .checked_mul(i128::from(playback_rate.num()))
-                                .and_then(|d| s.checked_add(d))
-                        })
-                        .ok_or(DocError::Time(TimeError::Overflow))?;
-                    let rhs = i128::from(media_duration.as_i64())
-                        .checked_mul(den)
-                        .ok_or(DocError::Time(TimeError::Overflow))?;
-                    if lhs > rhs {
-                        return Err(EngineError::SourceBoundsOutOfRange {
-                            clip_id: clip_id.to_string(),
-                            reason: "source_out exceeds media_duration",
-                        });
-                    }
+                    check_source_end(clip_id, source_in, duration, playback_rate, media_duration)?;
                 }
                 None if require_video_duration => {
                     return Err(EngineError::SourceBoundsOutOfRange {
@@ -185,26 +191,13 @@ pub(crate) fn validate_clip_source_bounds(
                     id: media_id.to_string(),
                 }));
             };
-            if transcript.duration > Ticks::ZERO {
-                let den = i128::from(playback_rate.den());
-                let lhs = i128::from(source_in.as_i64())
-                    .checked_mul(den)
-                    .and_then(|s| {
-                        i128::from(duration.as_i64())
-                            .checked_mul(i128::from(playback_rate.num()))
-                            .and_then(|d| s.checked_add(d))
-                    })
-                    .ok_or(DocError::Time(TimeError::Overflow))?;
-                let rhs = i128::from(transcript.duration.as_i64())
-                    .checked_mul(den)
-                    .ok_or(DocError::Time(TimeError::Overflow))?;
-                if lhs > rhs {
-                    return Err(EngineError::SourceBoundsOutOfRange {
-                        clip_id: clip_id.to_string(),
-                        reason: "source_out exceeds transcript duration",
-                    });
-                }
-            }
+            check_source_end(
+                clip_id,
+                source_in,
+                duration,
+                playback_rate,
+                transcript.duration,
+            )?;
         }
     }
 
@@ -881,24 +874,7 @@ pub(crate) fn validate_audio_clip_source_bounds(
         }
     }
     if let Some(media_duration) = asset.duration {
-        let den = i128::from(playback_rate.den());
-        let lhs = i128::from(source_in.as_i64())
-            .checked_mul(den)
-            .and_then(|s| {
-                i128::from(duration.as_i64())
-                    .checked_mul(i128::from(playback_rate.num()))
-                    .and_then(|d| s.checked_add(d))
-            })
-            .ok_or(DocError::Time(TimeError::Overflow))?;
-        let rhs = i128::from(media_duration.as_i64())
-            .checked_mul(den)
-            .ok_or(DocError::Time(TimeError::Overflow))?;
-        if lhs > rhs {
-            return Err(EngineError::SourceBoundsOutOfRange {
-                clip_id: clip_id.to_string(),
-                reason: "source_out exceeds media_duration",
-            });
-        }
+        check_source_end(clip_id, source_in, duration, playback_rate, media_duration)?;
     }
     Ok(())
 }
