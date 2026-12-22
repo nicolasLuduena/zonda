@@ -902,6 +902,7 @@ fn measure_resolved_text_natural_size(
     // Only the size matters here: agents get the fallback from the layout diagnostics.
     if let Ok(TextMeasurement {
         size: [w, h],
+        visual_bounds: _,
         font_fallback: _,
     }) = zonda_render::measure_text(text, language, style, fonts)
         && w.is_finite()
@@ -1001,6 +1002,7 @@ pub(crate) fn evaluate_single_text_layer_overflow(
     let (natural_size, parley_ok) = match measured_result {
         Ok(TextMeasurement {
             size: [w, h],
+            visual_bounds: _,
             font_fallback: _,
         }) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 =>
         {

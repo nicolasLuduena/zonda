@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
 
 use parley::fontique::Blob;
 use skrifa::raw::FontRef;
@@ -11,6 +10,8 @@ use zonda_doc::{
     DocError, LOADED_FONT_TABLES, MediaKind, Project, SmartMedia, font_family_name, read_font_file,
     resolve_smart_media_path, sha256_bytes,
 };
+
+use crate::file_stamp::FileStamp;
 
 /// Bundled faces. Each family's licence sits next to the files in `fonts/`.
 pub(crate) const BUNDLED_SANS: [&[u8]; 2] = [
@@ -175,31 +176,6 @@ fn remember_loaded(project: &Project, fonts: &ProjectFonts) {
     projects.push(loaded);
     let excess = projects.len().saturating_sub(MAX_REMEMBERED_PROJECTS);
     projects.drain(..excess);
-}
-
-/// Identifies one state of a file on disk, so an edited or replaced font is read again.
-#[derive(Clone, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    /// `(device, inode, ctime seconds, ctime nanoseconds)`: unlike the modification time, a program
-    /// cannot set the change time back after swapping the bytes.
-    #[cfg(unix)]
-    change: (u64, u64, i64, i64),
-}
-
-impl FileStamp {
-    fn read(path: &Path) -> Option<Self> {
-        let meta = std::fs::metadata(path).ok()?;
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Some(Self {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            #[cfg(unix)]
-            change: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-        })
-    }
 }
 
 /// Outcome of reading one font file. `font` is `None` when the file is unusable, so a broken asset

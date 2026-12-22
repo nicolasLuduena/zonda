@@ -720,6 +720,105 @@ pub struct EvaluatedCaptionLayer {
     pub opacity: f32,
 }
 
+impl EvaluatedCaptionLayer {
+    /// Pixel box `[left, top, right, bottom]` of the background pill, or `None` when no pill is
+    /// painted.
+    ///
+    /// `phrase` is the box of all the words, and `active_word` the box of the word being spoken.
+    pub fn pill_rect(&self, phrase: [i32; 4], active_word: Option<[i32; 4]>) -> Option<[i32; 4]> {
+        let pill = self.background_pill.filter(|pill| pill.color.a > 0.0)?;
+        let words = match pill.scope {
+            CaptionPillScope::None => return None,
+            CaptionPillScope::Phrase => phrase,
+            CaptionPillScope::ActiveWord => active_word?,
+        };
+        let pad_x = pill.padding_x.round() as i32;
+        let pad_y = pill.padding_y.round() as i32;
+        Some(grow_rect(words, pad_x, pad_y))
+    }
+
+    /// Grows `bounds` to cover the background pill, outline and shadow painted around the words.
+    ///
+    /// The boxes are the ones of [`Self::pill_rect`], and `bounds` has the same form.
+    pub fn cover_decorations(
+        &self,
+        bounds: [i32; 4],
+        phrase: [i32; 4],
+        active_word: Option<[i32; 4]>,
+    ) -> [i32; 4] {
+        let outline = self.painted_outline().map(|outline| {
+            let width = outline.width_px.ceil() as i32;
+            grow_rect(phrase, width, width)
+        });
+        let shadow = self.painted_shadow().map(|shadow| {
+            let dx = shadow.offset_x.round() as i32;
+            let dy = shadow.offset_y.round() as i32;
+            let blur = shadow.blur_px.ceil() as i32;
+            let [left, top, right, bottom] = grow_rect(phrase, blur, blur);
+            [
+                left.saturating_add(dx),
+                top.saturating_add(dy),
+                right.saturating_add(dx),
+                bottom.saturating_add(dy),
+            ]
+        });
+        [self.pill_rect(phrase, active_word), outline, shadow]
+            .into_iter()
+            .flatten()
+            .fold(bounds, |a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            })
+    }
+
+    /// Estimates [`TextMeasurement::visual_bounds`](crate::TextMeasurement::visual_bounds) from the
+    /// size of the layout box alone, for when the boxes of the drawn words are not known.
+    ///
+    /// Takes the whole layout box for the words, so a decoration usually comes out too large.
+    pub fn estimate_visual_bounds(&self, size: [f32; 2]) -> [f32; 4] {
+        let [width, height] = size;
+        if !self.has_decorations() {
+            return [0.0, 0.0, width, height];
+        }
+        let layout_box = [0, 0, width.ceil() as i32, height.ceil() as i32];
+        let active_word = self.active_word_index.map(|_| layout_box);
+        self.cover_decorations(layout_box, layout_box, active_word)
+            .map(|edge| edge as f32)
+    }
+
+    /// Whether anything is painted around the words: a pill, an outline or a shadow.
+    pub fn has_decorations(&self) -> bool {
+        self.pill_rect([0; 4], Some([0; 4])).is_some()
+            || self.painted_outline().is_some()
+            || self.painted_shadow().is_some()
+    }
+
+    /// The outline, unless it is too thin or too transparent to be seen.
+    pub fn painted_outline(&self) -> Option<CaptionOutlineStyle> {
+        self.outline
+            .filter(|outline| outline.width_px > 0.0 && outline.color.a > 0.0)
+    }
+
+    /// The shadow, unless it is fully transparent.
+    pub fn painted_shadow(&self) -> Option<CaptionShadowStyle> {
+        self.shadow.filter(|shadow| shadow.color.a > 0.0)
+    }
+}
+
+fn grow_rect(rect: [i32; 4], by_x: i32, by_y: i32) -> [i32; 4] {
+    let [left, top, right, bottom] = rect;
+    [
+        left.saturating_sub(by_x),
+        top.saturating_sub(by_y),
+        right.saturating_add(by_x),
+        bottom.saturating_add(by_y),
+    ]
+}
+
 /// Computes exact integer basis-point progress (`0..=10_000`) from exact `zonda-time` ticks using
 /// `i128` arithmetic (zero floating-point timestamp accumulation).
 pub fn progress_bps_from_ticks(elapsed: Ticks, duration: Ticks) -> u16 {
