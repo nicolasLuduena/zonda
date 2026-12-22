@@ -32,7 +32,11 @@ use crate::theme::DirectionCTheme;
 use crate::turn_diff::{build_turn_receipt_view, should_show_turn_receipt};
 
 const PREVIEW_THUMB_W: f32 = 160.0;
+/// The height of a preview while it loads, once it has, and when it can't be shown, so that the
+/// rows below never move.
 const PREVIEW_THUMB_H: f32 = 120.0;
+/// The height of a step's row, which is that of the kit's regular disclosure header.
+const STEP_ROW_H: f32 = 24.0;
 const MAX_INLINE_THREAD_CHIPS: usize = 6;
 const MAX_THREADS_PER_OVERFLOW_ROW: usize = 3;
 
@@ -1771,6 +1775,7 @@ fn view_turn<S: ChatHost>(
 
     let mut prompt_col = col()
         .key(format!("chat-turn-prompt-{turn_idx}"))
+        .clip_y()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
@@ -2124,6 +2129,10 @@ fn view_step_card<S: ChatHost>(
     let header_row = row()
         .key(format!("chat-step-toggle-{safe_id}"))
         .w_full()
+        // Marks stacked on a letter reach past the line's box. Clipped here rather than on the
+        // card, whose focus ring is drawn outside it.
+        .h(STEP_ROW_H)
+        .clip_y()
         .min_w(0.0)
         .items_center()
         .justify_between()
@@ -2274,7 +2283,7 @@ fn view_preview_card<S: ChatHost>(
     } else if is_failed {
         let unavailable = catalog.lookup("chat-preview-unavailable");
         el().key(format!("chat-preview-error-{safe_step_id}-{preview_idx}"))
-            .size(PREVIEW_THUMB_W, 44.0)
+            .size(PREVIEW_THUMB_W, PREVIEW_THUMB_H)
             .fill(t.status_error_soft)
             .center()
             .child(zonda_selectable(
@@ -2287,7 +2296,6 @@ fn view_preview_card<S: ChatHost>(
             ))
     } else {
         let loading = catalog.lookup("chat-preview-loading");
-        // As tall as the image it stands in for, so that nothing moves when that arrives.
         el().key(format!("chat-preview-loading-{safe_step_id}-{preview_idx}"))
             .size(PREVIEW_THUMB_W, PREVIEW_THUMB_H)
             .fill(t.bg_input)
@@ -2313,6 +2321,7 @@ fn view_preview_card<S: ChatHost>(
 
     let mut meta_col = col()
         .key(format!("chat-preview-meta-{safe_step_id}-{preview_idx}"))
+        .clip_y()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)

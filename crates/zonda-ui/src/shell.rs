@@ -506,7 +506,8 @@ pub(crate) struct ShellState {
     /// A prompt was accepted since the last poll, so its turn comes into view even if it has
     /// already ended.
     chat_turn_just_sent: bool,
-    /// Whether the person has scrolled the chat since its followed turn came into view.
+    /// Whether the person has scrolled the chat away from its end since its followed turn came
+    /// into view.
     chat_scrolled_by_hand: Rc<Cell<bool>>,
     chat_pending_prompt: Option<String>,
     chat_pending_attachments: Vec<StagedChatAttachment>,
@@ -8357,12 +8358,16 @@ fn view_chat_pane(
         })
         .on_scroll_offset(move |pos: ScrollPos| {
             if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
-                scrolled_by_hand.set(true);
+                scrolled_by_hand.set(pos.offset[1] < pos.max[1] - 1.0);
             }
         })
         .px(16.0)
         .py(14.0)
         .gap(14.0);
+    if show_acp_chat {
+        // Previews arriving above someone who scrolled away leave what they are reading in place.
+        content = content.scroll_anchor();
+    }
     if let Some(turn) = followed_turn.filter(|turn| !turn.has_steps) {
         content = content.stick_bottom_stop_at(turn.reply_key(), CHAT_REPLY_STOP_TOP);
     }
