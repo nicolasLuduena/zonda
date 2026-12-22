@@ -1,12 +1,15 @@
 use rune::{El, Spring, Tx, col, el, row, text};
 use zonda_doc::{
-    ColorRgba, CompositionKind, GradientStop, Layer, LayerKind, LayerProperty, Page, Project,
-    ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, TextStyle, Transform2D, VariableValue,
+    ColorRgba, CompositionKind, GradientStop, Layer, LayerKind, LayerProperty, MAX_FONT_SIZE,
+    MIN_FONT_SIZE, Page, Project, ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, TextStyle,
+    Transform2D, VariableValue,
 };
 use zonda_proto::{Command, MatteApplyMode, MatteSegmentRequest, ShapeStrokeUpdate, Transaction};
 use zonda_render::ProjectFonts;
 
-use crate::canvas_transform::{StaticTextMeasurements, evaluate_single_text_layer_overflow};
+use crate::canvas_transform::{
+    MAX_LAYER_SCALE, MIN_LAYER_SCALE, StaticTextMeasurements, evaluate_single_text_layer_overflow,
+};
 use crate::daemon::ReadOnlyMirror;
 use crate::i18n::FluentArgs;
 use crate::playback::{format_frame_rate, format_timecode};
@@ -47,10 +50,6 @@ pub fn detect_text_layer_overflow(
     })
 }
 
-const MIN_SCALE: f32 = 0.05;
-const MAX_SCALE: f32 = 64.0;
-const MIN_FONT_SIZE: f32 = 8.0;
-const MAX_FONT_SIZE: f32 = 256.0;
 const STEP_POS_PX: f32 = 10.0;
 const STEP_SCALE_DELTA: f32 = 0.10;
 const STEP_ROT_DEG: f32 = 15.0;
@@ -175,6 +174,8 @@ pub fn build_inspector_matte_segment_request(
 }
 
 /// Builds a validated `Command::TransformLayer` transaction for a static page layer.
+///
+/// The scales are kept as given, sign included, so an edit of one axis never rewrites the other.
 pub fn build_inspector_transform_tx(
     composition_id: &str,
     page_id: &str,
@@ -193,8 +194,8 @@ pub fn build_inspector_transform_tx(
     let sanitized = Transform2D {
         x: transform.x,
         y: transform.y,
-        scale_x: transform.scale_x.clamp(MIN_SCALE, MAX_SCALE),
-        scale_y: transform.scale_y.clamp(MIN_SCALE, MAX_SCALE),
+        scale_x: transform.scale_x,
+        scale_y: transform.scale_y,
         rotation_deg: normalize_rotation_deg(transform.rotation_deg),
     };
     Transaction::single(
@@ -380,6 +381,18 @@ pub fn build_inspector_shape_corner_radius_tx(
         },
     )
     .ok()
+}
+
+/// Grows (`delta > 0`) or shrinks the size of `scale` within the Layer scale limits, keeping its
+/// sign. A scale already outside the limits never moves the opposite way.
+fn step_scale(scale: f32, delta: f32) -> f32 {
+    let size = scale.abs();
+    let next = if delta > 0.0 {
+        (size + delta).min(MAX_LAYER_SCALE).max(size)
+    } else {
+        (size + delta).max(MIN_LAYER_SCALE).min(size)
+    };
+    next.copysign(scale)
 }
 
 fn normalize_rotation_deg(deg: f32) -> f32 {
@@ -601,7 +614,7 @@ fn view_layer_inspector(
     let reset_transform_btn = inspector_quiet_btn(
         "inspector-transform-reset-btn",
         s.catalog.lookup("inspector-reset-btn"),
-        editable,
+        editable && effective_transform != Transform2D::identity(),
         t,
         move |s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
@@ -649,7 +662,7 @@ fn view_layer_inspector(
             "inspector-pos-x",
             s.catalog.lookup("inspector-pos-x-label"),
             format!("{:.0} px", effective_transform.x),
-            editable,
+            [editable; 2],
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -678,7 +691,7 @@ fn view_layer_inspector(
             "inspector-pos-y",
             s.catalog.lookup("inspector-pos-y-label"),
             format!("{:.0} px", effective_transform.y),
-            editable,
+            [editable; 2],
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -691,7 +704,7 @@ fn view_layer_inspector(
         ));
     }
 
-    // Scale stepper (uniform ±10%)
+    // Scale stepper (uniform ±10%, larger or smaller also on a mirrored axis)
     {
         let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
@@ -703,20 +716,20 @@ fn view_layer_inspector(
             format!("{sx_pct}% × {sy_pct}%")
         };
         let tr_dec = Transform2D {
-            scale_x: (effective_transform.scale_x - STEP_SCALE_DELTA).max(MIN_SCALE),
-            scale_y: (effective_transform.scale_y - STEP_SCALE_DELTA).max(MIN_SCALE),
+            scale_x: step_scale(effective_transform.scale_x, -STEP_SCALE_DELTA),
+            scale_y: step_scale(effective_transform.scale_y, -STEP_SCALE_DELTA),
             ..effective_transform
         };
         let tr_inc = Transform2D {
-            scale_x: (effective_transform.scale_x + STEP_SCALE_DELTA).min(MAX_SCALE),
-            scale_y: (effective_transform.scale_y + STEP_SCALE_DELTA).min(MAX_SCALE),
+            scale_x: step_scale(effective_transform.scale_x, STEP_SCALE_DELTA),
+            scale_y: step_scale(effective_transform.scale_y, STEP_SCALE_DELTA),
             ..effective_transform
         };
         transform_col = transform_col.child(stepper_row(
             "inspector-scale",
             s.catalog.lookup("inspector-scale-label"),
             scale_val,
-            editable,
+            [tr_dec, tr_inc].map(|next| editable && next != effective_transform),
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -745,7 +758,7 @@ fn view_layer_inspector(
             "inspector-rotation",
             s.catalog.lookup("inspector-rotation-label"),
             format!("{:.0}°", effective_transform.rotation_deg),
-            editable,
+            [editable; 2],
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -762,7 +775,13 @@ fn view_layer_inspector(
     {
         let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
-        let op = layer.opacity.clamp(0.0, 1.0);
+        let bound = bound_variable(proj, comp_id, &page.id, &layer.id, LayerProperty::Opacity);
+        let op = match &bound {
+            Some((_, Some(VariableValue::Scalar(opacity)))) => *opacity,
+            _ => layer.opacity,
+        }
+        .clamp(0.0, 1.0);
+        let can_edit = editable && bound.is_none();
         let op_dec = (op - STEP_OPACITY_DELTA).max(0.0);
         let op_inc = (op + STEP_OPACITY_DELTA).min(1.0);
         let op_pct = (op * 100.0).round() as i64;
@@ -771,7 +790,7 @@ fn view_layer_inspector(
                 "inspector-opacity",
                 s.catalog.lookup("inspector-opacity-label"),
                 format!("{op_pct}%"),
-                editable,
+                [op_dec, op_inc].map(|next| can_edit && next != op),
                 t,
                 move |s: &mut ShellState, tx: &mut Tx| {
                     tx.instant();
@@ -782,7 +801,8 @@ fn view_layer_inspector(
                     s.trigger_inspector_layer_opacity(c2.clone(), p2.clone(), l2.clone(), op_inc);
                 },
             ))
-            .child(opacity_meter("inspector-layer-opacity-meter", op, t));
+            .child(opacity_meter("inspector-layer-opacity-meter", op, t))
+            .children(bound_variable_row("inspector-opacity-var-row", s, bound));
     }
 
     panel = panel.child(transform_col);
@@ -798,9 +818,29 @@ fn view_layer_inspector(
             let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
             let (b1, lang1, st1) = (body.clone(), language.clone(), style.clone());
             let (b2, lang2, st2) = (body.clone(), language.clone(), style.clone());
+            let bound = |property| bound_variable(proj, comp_id, &page.id, &layer.id, property);
+            let bound_body = bound(LayerProperty::TextContent);
+            let bound_family = bound(LayerProperty::TextFontFamily);
+            let bound_size = bound(LayerProperty::TextFontSize);
+            let bound_color = bound(LayerProperty::TextColor);
+            // Only what is shown comes from Variables. An edit starts from the Layer's own values.
+            let shown_body = match &bound_body {
+                Some((_, Some(VariableValue::String(text)))) => text,
+                _ => body,
+            };
+            let shown_family = match &bound_family {
+                Some((_, Some(VariableValue::Font(family)))) => family,
+                _ => &style.font_family,
+            };
+            let shown_size = match &bound_size {
+                Some((_, Some(VariableValue::Scalar(size)))) => *size,
+                _ => style.font_size,
+            };
+            let shown_color = bound_color_value(&bound_color).unwrap_or(style.color);
+            let size_is_editable = editable && bound_size.is_none();
             let fs_dec = (style.font_size - STEP_FONT_SIZE_PT).max(MIN_FONT_SIZE);
             let fs_inc = (style.font_size + STEP_FONT_SIZE_PT).min(MAX_FONT_SIZE);
-            let swatch_color = doc_color_to_rune(style.color);
+            let swatch_color = doc_color_to_rune(shown_color);
             let overflow_summary = text_metrics
                 .get(&layer.id)
                 .and_then(|measured| measured.overflow)
@@ -860,15 +900,23 @@ fn view_layer_inspector(
             let text_group = text_group
                 .child(kv_row(
                     s.catalog.lookup("inspector-font-family-label"),
-                    style.font_family.clone(),
+                    shown_family.clone(),
                     false,
                     t,
+                ))
+                .children(bound_variable_row(
+                    "inspector-font-family-var-row",
+                    s,
+                    bound_family,
                 ))
                 .child(stepper_row(
                     "inspector-font-size",
                     s.catalog.lookup("inspector-font-size-label"),
-                    format!("{:.0} pt", style.font_size),
-                    editable,
+                    format!("{shown_size:.0} pt"),
+                    [
+                        size_is_editable && style.font_size > MIN_FONT_SIZE,
+                        size_is_editable && style.font_size < MAX_FONT_SIZE,
+                    ],
                     t,
                     move |s: &mut ShellState, tx: &mut Tx| {
                         tx.instant();
@@ -895,6 +943,11 @@ fn view_layer_inspector(
                         );
                     },
                 ))
+                .children(bound_variable_row(
+                    "inspector-font-size-var-row",
+                    s,
+                    bound_size,
+                ))
                 .child(
                     row()
                         .w_full()
@@ -917,12 +970,17 @@ fn view_layer_inspector(
                                         .a11y_hidden(),
                                 )
                                 .child(
-                                    text(format_hex_rgba(style.color))
+                                    text(format_hex_rgba(shown_color))
                                         .font(DirectionCTheme::mono_tabular(10.5, 500.0))
                                         .color(t.text_primary),
                                 ),
                         ),
                 )
+                .children(bound_variable_row(
+                    "inspector-text-color-var-row",
+                    s,
+                    bound_color,
+                ))
                 .child(kv_row(
                     s.catalog.lookup("inspector-language-label"),
                     language.clone(),
@@ -936,7 +994,7 @@ fn view_layer_inspector(
                         .py(6.0)
                         .fill(t.bg_surface)
                         .child(
-                            text(body.clone())
+                            text(shown_body.clone())
                                 .w_full()
                                 .min_w(0.0)
                                 .wrap()
@@ -944,7 +1002,12 @@ fn view_layer_inspector(
                                 .font(DirectionCTheme::sans(11.5, 400.0).lh(16.0))
                                 .color(t.accent_blush),
                         ),
-                );
+                )
+                .children(bound_variable_row(
+                    "inspector-text-content-var-row",
+                    s,
+                    bound_body,
+                ));
             panel = panel.child(text_group);
         }
         LayerKind::Image { media_id } => {
@@ -1080,27 +1143,26 @@ fn next_shape_fill_cycle(current: &ShapeFill) -> ShapeFill {
     }
 }
 
-fn resolve_shape_bound_variable(
-    proj: &Project,
+/// The Variable that overrides a property of a Layer: its ID, and its value if it still exists.
+type BoundVariable<'a> = (&'a str, Option<&'a VariableValue>);
+
+fn bound_variable<'a>(
+    proj: &'a Project,
     comp_id: &str,
     page_id: &str,
     layer_id: &str,
     property: LayerProperty,
-) -> Option<(String, Option<ColorRgba>)> {
-    let binding = proj.variable_bindings.iter().find(|b| {
-        b.composition_id == comp_id
-            && b.page_id == page_id
-            && b.layer_id == layer_id
-            && b.property == property
-    })?;
-    let color = proj
-        .variables
-        .get(&binding.variable_id)
-        .and_then(|v| match &v.value {
-            VariableValue::Color(c) => Some(*c),
-            VariableValue::String(_) | VariableValue::Scalar(_) | VariableValue::Font(_) => None,
-        });
-    Some((binding.variable_id.as_str().to_string(), color))
+) -> Option<BoundVariable<'a>> {
+    let variable_id = proj.layer_binding(comp_id, page_id, layer_id, property)?;
+    let value = proj.variables.get(variable_id).map(|v| &v.value);
+    Some((variable_id.as_str(), value))
+}
+
+fn bound_color_value(bound: &Option<BoundVariable<'_>>) -> Option<ColorRgba> {
+    match bound {
+        Some((_, Some(VariableValue::Color(color)))) => Some(*color),
+        _ => None,
+    }
 }
 
 fn view_shape_inspector_group(
@@ -1157,7 +1219,18 @@ fn view_shape_inspector_group(
     // Fill readout + mode button + curated color swatches & gradient angle stepper (closed shapes).
     let is_line = matches!(shape.geometry, ShapeGeometry::Line { x2: _, y2: _ });
     if !is_line {
-        let (fill_mode_label, fill_hex, fill_swatch_a, fill_swatch_b) = match &shape.fill {
+        let fill_bound = bound_variable(
+            proj,
+            comp_id,
+            &page.id,
+            &layer.id,
+            LayerProperty::ShapeFillColor,
+        );
+        // A bound color replaces the whole fill, whatever its mode, so none of its controls apply.
+        let fill_is_editable = editable && fill_bound.is_none();
+        let shown_fill =
+            bound_color_value(&fill_bound).map_or_else(|| shape.fill.clone(), ShapeFill::Solid);
+        let (fill_mode_label, fill_hex, fill_swatch_a, fill_swatch_b) = match &shown_fill {
             ShapeFill::None => (
                 s.catalog.lookup("inspector-shape-fill-none"),
                 None,
@@ -1216,7 +1289,7 @@ fn view_shape_inspector_group(
         fill_value_row = fill_value_row.child(inspector_small_btn(
             "inspector-shape-fill-cycle",
             fill_mode_label,
-            editable,
+            fill_is_editable,
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -1247,33 +1320,19 @@ fn view_shape_inspector_group(
                 .child(fill_value_row),
         );
 
-        let fill_bound = resolve_shape_bound_variable(
-            proj,
-            comp_id,
-            &page.id,
-            &layer.id,
-            LayerProperty::ShapeFillColor,
-        );
-        if let Some((var_id, resolved_col)) = &fill_bound {
-            shape_group = shape_group.child(bound_variable_row(
-                "inspector-shape-fill-var-row",
-                s.catalog.lookup("inspector-shape-var-bound-label"),
-                var_id.clone(),
-                *resolved_col,
-                t,
-            ));
-        }
+        shape_group = shape_group.children(bound_variable_row(
+            "inspector-shape-fill-var-row",
+            s,
+            fill_bound,
+        ));
 
         // Quick studio fill color swatches (updates Solid color or Gradient start stop).
-        // Disabled while a ShapeFillColor Variable binding overrides the fill color so clicking
-        // a swatch cannot emit a visually no-op undo entry.
-        let fill_swatches_enabled = editable && fill_bound.is_none();
         let current_fill = shape.fill.clone();
         let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         shape_group = shape_group.child(color_swatch_row(
             "inspector-shape-fill-swatches",
             "inspector-shape-fill-swatch",
-            fill_swatches_enabled,
+            fill_is_editable,
             t,
             move |s, tx, swatch_color| {
                 let target_fill = match &current_fill {
@@ -1290,11 +1349,13 @@ fn view_shape_inspector_group(
                     ShapeFill::None | ShapeFill::Solid(_) => ShapeFill::Solid(swatch_color),
                 };
                 tx.instant();
-                s.trigger_inspector_shape_fill(cs.clone(), ps.clone(), ls.clone(), target_fill);
+                if target_fill != current_fill {
+                    s.trigger_inspector_shape_fill(cs.clone(), ps.clone(), ls.clone(), target_fill);
+                }
             },
         ));
 
-        if let ShapeFill::LinearGradient { angle_deg, stops } = &shape.fill {
+        if let ShapeFill::LinearGradient { angle_deg, stops } = &shown_fill {
             let dec_angle = (*angle_deg - 45.0).rem_euclid(360.0);
             let inc_angle = (*angle_deg + 45.0).rem_euclid(360.0);
             let dec_fill = ShapeFill::LinearGradient {
@@ -1311,7 +1372,7 @@ fn view_shape_inspector_group(
                 "inspector-shape-gradient-angle",
                 s.catalog.lookup("inspector-shape-gradient-angle-label"),
                 format!("{angle_deg:.0}°"),
-                editable,
+                [editable; 2],
                 t,
                 move |s: &mut ShellState, tx: &mut Tx| {
                     tx.instant();
@@ -1336,12 +1397,23 @@ fn view_shape_inspector_group(
     }
 
     // Stroke readout + toggle + color swatches + width stepper.
+    let stroke_bound = bound_variable(
+        proj,
+        comp_id,
+        &page.id,
+        &layer.id,
+        LayerProperty::ShapeStrokeColor,
+    );
+    let stroke_color_is_editable = editable && stroke_bound.is_none();
     let (stroke_btn_label, next_stroke_toggle, stroke_swatch) = match &shape.stroke {
-        Some(st) => (
-            s.catalog.lookup("inspector-shape-stroke-clear"),
-            ShapeStrokeUpdate::Clear,
-            Some((doc_color_to_rune(st.color), format_hex_rgba(st.color))),
-        ),
+        Some(st) => {
+            let shown_color = bound_color_value(&stroke_bound).unwrap_or(st.color);
+            (
+                s.catalog.lookup("inspector-shape-stroke-clear"),
+                ShapeStrokeUpdate::Clear,
+                Some((doc_color_to_rune(shown_color), format_hex_rgba(shown_color))),
+            )
+        }
         None => (
             s.catalog.lookup("inspector-shape-stroke-add"),
             ShapeStrokeUpdate::Set {
@@ -1415,34 +1487,26 @@ fn view_shape_inspector_group(
             .child(stroke_right),
     );
 
-    let stroke_bound = resolve_shape_bound_variable(
-        proj,
-        comp_id,
-        &page.id,
-        &layer.id,
-        LayerProperty::ShapeStrokeColor,
-    );
-    if let Some((var_id, resolved_col)) = &stroke_bound {
-        shape_group = shape_group.child(bound_variable_row(
-            "inspector-shape-stroke-var-row",
-            s.catalog.lookup("inspector-shape-var-bound-label"),
-            var_id.clone(),
-            *resolved_col,
-            t,
-        ));
-    }
+    shape_group = shape_group.children(bound_variable_row(
+        "inspector-shape-stroke-var-row",
+        s,
+        stroke_bound,
+    ));
 
     if let Some(st) = &shape.stroke {
-        let stroke_swatches_enabled = editable && stroke_bound.is_none();
         let stroke_width = st.width;
+        let stroke_color = st.color;
         let (cs, ps, ls) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         shape_group = shape_group.child(color_swatch_row(
             "inspector-shape-stroke-swatches",
             "inspector-shape-stroke-swatch",
-            stroke_swatches_enabled,
+            stroke_color_is_editable,
             t,
             move |s, tx, swatch_color| {
                 tx.instant();
+                if swatch_color == stroke_color {
+                    return;
+                }
                 s.trigger_inspector_shape_stroke(
                     cs.clone(),
                     ps.clone(),
@@ -1459,23 +1523,21 @@ fn view_shape_inspector_group(
 
         let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
-        let dec_stroke = ShapeStrokeUpdate::Set {
+        let next_widths = [
+            decrement_stroke_width_px(st.width),
+            (st.width + STEP_STROKE_WIDTH_PX).min(zonda_doc::MAX_SHAPE_STROKE_WIDTH),
+        ];
+        let [dec_stroke, inc_stroke] = next_widths.map(|width| ShapeStrokeUpdate::Set {
             stroke: ShapeStroke {
                 color: st.color,
-                width: decrement_stroke_width_px(st.width),
+                width,
             },
-        };
-        let inc_stroke = ShapeStrokeUpdate::Set {
-            stroke: ShapeStroke {
-                color: st.color,
-                width: (st.width + STEP_STROKE_WIDTH_PX).min(zonda_doc::MAX_SHAPE_STROKE_WIDTH),
-            },
-        };
+        });
         shape_group = shape_group.child(stepper_row(
             "inspector-shape-stroke-width",
             s.catalog.lookup("inspector-shape-stroke-width-label"),
             format_stroke_width_px(st.width),
-            editable,
+            next_widths.map(|next| editable && next != st.width),
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -1505,8 +1567,9 @@ fn view_shape_inspector_group(
         corner_radius,
     } = &shape.geometry
     {
-        let (width, height, corner_radius) = (*width, *height, *corner_radius);
-        let max_radius = (width.min(height) * 0.5).max(0.0);
+        let max_radius = (width.min(*height) * 0.5).max(0.0);
+        // The renderer stops rounding here, so stepping starts from what is drawn.
+        let corner_radius = corner_radius.min(max_radius);
         let dec_r = (corner_radius - STEP_CORNER_RADIUS_PX).max(0.0);
         let inc_r = (corner_radius + STEP_CORNER_RADIUS_PX).min(max_radius);
         let (c1, p1, l1) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
@@ -1515,7 +1578,7 @@ fn view_shape_inspector_group(
             "inspector-shape-corner-radius",
             s.catalog.lookup("inspector-shape-corner-radius-label"),
             format!("{corner_radius:.0} px"),
-            editable,
+            [dec_r, inc_r].map(|next| editable && next != corner_radius),
             t,
             move |s: &mut ShellState, tx: &mut Tx| {
                 tx.instant();
@@ -1654,7 +1717,7 @@ fn view_selected_clip_inspector(s: &ShellState, proj: &Project) -> Option<El> {
                 "inspector-clip-opacity",
                 s.catalog.lookup("inspector-opacity-label"),
                 format!("{op_pct}%"),
-                true,
+                [op_dec, op_inc].map(|next| next != op),
                 t,
                 move |s: &mut ShellState, tx: &mut Tx| {
                     tx.instant();
@@ -1827,11 +1890,13 @@ fn kv_row(label: String, value: String, mono: bool, t: DirectionCTheme) -> El {
         )
 }
 
+/// A value between "−" and "+" buttons. `enabled` is `[dec, inc]`: a button whose press would
+/// change nothing, for example at a limit, should be disabled so it adds no undo step.
 fn stepper_row<FDec, FInc>(
     key_prefix: &str,
     label: String,
     value: String,
-    enabled: bool,
+    enabled: [bool; 2],
     t: DirectionCTheme,
     on_dec: FDec,
     on_inc: FInc,
@@ -1840,17 +1905,18 @@ where
     FDec: Fn(&mut ShellState, &mut Tx) + 'static,
     FInc: Fn(&mut ShellState, &mut Tx) + 'static,
 {
+    let [can_dec, can_inc] = enabled;
     let dec_btn = inspector_small_btn(
         format!("{key_prefix}-dec"),
         "−".to_string(),
-        enabled,
+        can_dec,
         t,
         on_dec,
     );
     let inc_btn = inspector_small_btn(
         format!("{key_prefix}-inc"),
         "+".to_string(),
-        enabled,
+        can_inc,
         t,
         on_inc,
     );
@@ -1864,7 +1930,7 @@ where
         .child(
             text(value)
                 .font(DirectionCTheme::mono_tabular(10.5, 500.0))
-                .color(if enabled {
+                .color(if can_dec || can_inc {
                     t.text_primary
                 } else {
                     t.text_muted
@@ -1977,13 +2043,15 @@ where
     }
 }
 
+/// Names the Variable that overrides the property shown above, or nothing when none does.
 fn bound_variable_row(
     key: &'static str,
-    bound_label: String,
-    var_id: String,
-    resolved_col: Option<ColorRgba>,
-    t: DirectionCTheme,
-) -> El {
+    s: &ShellState,
+    bound: Option<BoundVariable<'_>>,
+) -> Option<El> {
+    let t = s.theme;
+    let resolved_col = bound_color_value(&bound);
+    let (var_id, _) = bound?;
     let mut var_right = row().min_w(0.0).items_center().gap(6.0);
     if let Some(col_rgba) = resolved_col {
         var_right = var_right.child(
@@ -1994,13 +2062,13 @@ fn bound_variable_row(
         );
     }
     var_right = var_right.child(
-        text(var_id)
+        text(var_id.to_string())
             .min_w(0.0)
             .truncate()
             .font(DirectionCTheme::mono_tabular(10.5, 500.0))
             .color(t.text_secondary),
     );
-    row()
+    let bound_row = row()
         .key(key)
         .w_full()
         .min_w(0.0)
@@ -2008,13 +2076,14 @@ fn bound_variable_row(
         .justify_between()
         .gap(8.0)
         .child(
-            text(bound_label)
+            text(s.catalog.lookup("inspector-shape-var-bound-label"))
                 .min_w(0.0)
                 .truncate()
                 .font(DirectionCTheme::sans(11.0, 400.0))
                 .color(t.text_muted),
         )
-        .child(var_right)
+        .child(var_right);
+    Some(bound_row)
 }
 
 fn color_swatch_row<F>(
@@ -2088,7 +2157,7 @@ mod tests {
             Transform2D {
                 x: 40.0,
                 y: -20.0,
-                scale_x: 0.001,
+                scale_x: -0.001,
                 scale_y: 999.0,
                 rotation_deg: 270.0,
             },
@@ -2097,8 +2166,7 @@ mod tests {
         .expect("valid transform tx");
         match tx.commands.first() {
             Some(Command::TransformLayer { transform, .. }) => {
-                assert!((transform.scale_x - MIN_SCALE).abs() < 1e-6);
-                assert!((transform.scale_y - MAX_SCALE).abs() < 1e-6);
+                assert_eq!((transform.scale_x, transform.scale_y), (-0.001, 999.0));
                 assert!((transform.rotation_deg - (-90.0)).abs() < 1e-6);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -2139,6 +2207,23 @@ mod tests {
             Some(Command::UpdateClip { opacity, .. }) => assert_eq!(*opacity, Some(0.0)),
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn stepping_a_scale_keeps_its_sign_and_never_moves_the_wrong_way() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(near(step_scale(1.0, 0.1), 1.1));
+        assert!(near(step_scale(-1.0, 0.1), -1.1));
+        assert!(near(step_scale(-1.0, -0.1), -0.9));
+        // Stops at the limits without crossing zero.
+        assert_eq!(step_scale(-0.1, -0.1), -MIN_LAYER_SCALE);
+        assert_eq!(step_scale(63.95, 0.1), MAX_LAYER_SCALE);
+        assert_eq!(step_scale(-MAX_LAYER_SCALE, 0.1), -MAX_LAYER_SCALE);
+        // Already past a limit: stays, or comes back towards it.
+        assert_eq!(step_scale(-0.01, -0.1), -0.01);
+        assert_eq!(step_scale(100.0, 0.1), 100.0);
+        assert!(near(step_scale(100.0, -0.1), 99.9));
+        assert!(near(step_scale(-0.01, 0.1), -0.11));
     }
 
     #[test]

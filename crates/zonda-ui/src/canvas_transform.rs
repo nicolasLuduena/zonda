@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     ColorRgba, CompositionKind, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer,
-    EvaluatedVisualSource, Layer, LayerKind, LayerProperty, Page, Project, TextMeasurement, TextStyle,
-    Transform2D, VariableValue,
+    EvaluatedVisualSource, Layer, LayerKind, LayerProperty, Page, Project, ShapeFill,
+    ShapeGeometry, ShapeLayer, TextMeasurement, TextStyle, Transform2D, VariableValue,
 };
 use zonda_proto::{
     Command, LayoutDiagnostic, LayoutDiagnosticsConfig, Transaction,
@@ -23,6 +23,9 @@ pub const MAX_LAYER_SCALE: f32 = 64.0;
 pub const DEFAULT_HANDLE_HIT_RADIUS: f32 = 12.0;
 /// Minimum transform delta required on pointer release to commit a `TransformLayer` Transaction.
 pub const DRAG_COMMIT_EPSILON: f32 = 1e-3;
+
+/// How far (in canvas pixels) from a thin line or outline a click still picks it.
+const SHAPE_PICK_HALO_PX: f64 = 4.0;
 
 /// Visual square size (in logical points) of each rendered corner scale handle.
 pub const SELECTION_HANDLE_SIZE: f32 = 10.0;
@@ -1204,19 +1207,19 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             Some([media.width as f32, media.height as f32])
         }
         LayerKind::Shape(shape) => match &shape.geometry {
-            zonda_doc::ShapeGeometry::Rect {
+            ShapeGeometry::Rect {
                 width,
                 height,
                 corner_radius: _,
             }
-            | zonda_doc::ShapeGeometry::Ellipse { width, height } => {
+            | ShapeGeometry::Ellipse { width, height } => {
                 if width.is_finite() && height.is_finite() && *width > 0.0 && *height > 0.0 {
                     Some([*width, *height])
                 } else {
                     None
                 }
             }
-            zonda_doc::ShapeGeometry::Line { x2, y2 } => {
+            ShapeGeometry::Line { x2, y2 } => {
                 if !x2.is_finite() || !y2.is_finite() || (*x2 == 0.0 && *y2 == 0.0) {
                     return None;
                 }
@@ -1372,10 +1375,10 @@ fn hit_test_layer_at_canvas_point_in_composition(
         let ly = -dx * sin_t + dy * cos_t;
 
         if let LayerKind::Shape(shape) = &layer.content
-            && let zonda_doc::ShapeGeometry::Line { x2, y2 } = &shape.geometry
+            && let ShapeGeometry::Line { x2, y2 } = &shape.geometry
         {
             // Evaluate local-space point-to-segment distance against the rendered stroke capsule
-            // (matching `shape.wgsl`) plus a 4px canvas-space pick halo for thin lines so
+            // (matching `shape.wgsl`) plus a small canvas-space pick halo for thin lines so
             // anisotropic scaling never inflates the hit target perpendicular to the segment.
             let sx = f64::from(scale_x);
             let sy = f64::from(scale_y);
@@ -1406,18 +1409,85 @@ fn hit_test_layer_at_canvas_point_in_composition(
             let wdenom = (wbax * wbax + wbay * wbay).max(1e-6);
             let wh = (((lx - ax) * wbax + (ly - ay) * wbay) / wdenom).clamp(0.0, 1.0);
             let world_dist = ((lx - ax) - wbax * wh).hypot((ly - ay) - wbay * wh);
-            if world_dist <= 4.0 {
+            if world_dist <= SHAPE_PICK_HALO_PX {
                 return Some(layer.id.clone());
             }
             continue;
         }
 
-        if lx.abs() <= half_w && ly.abs() <= half_h {
+        let hit = match &layer.content {
+            LayerKind::Shape(shape) => {
+                let fill_is_bound = composition_id.is_some_and(|comp_id| {
+                    project
+                        .layer_binding(comp_id, &page.id, &layer.id, LayerProperty::ShapeFillColor)
+                        .is_some()
+                });
+                closed_shape_is_hit(shape, fill_is_bound, [lx, ly], [scale_x, scale_y])
+            }
+            LayerKind::Image { .. } | LayerKind::Text { .. } => {
+                lx.abs() <= half_w && ly.abs() <= half_h
+            }
+        };
+        if hit {
             return Some(layer.id.clone());
         }
     }
 
     None
+}
+
+/// Whether a Rect or Ellipse is drawn at `point`, given in canvas pixels from the Layer's center
+/// with its rotation undone. Uses the distance functions of `shape.wgsl`, so a click lands on what
+/// the renderer draws, stroke included.
+///
+/// Without a fill the middle is transparent and clicks fall through it. A thin outline is still
+/// easy to grab, because the first [`SHAPE_PICK_HALO_PX`] inside it count too.
+fn closed_shape_is_hit(
+    shape: &ShapeLayer,
+    fill_is_bound: bool,
+    point: [f64; 2],
+    scale: [f32; 2],
+) -> bool {
+    let (sx, sy) = (f64::from(scale[0]), f64::from(scale[1]));
+    let (x, y) = (point[0] / sx, point[1] / sy);
+    let distance = match shape.geometry {
+        ShapeGeometry::Rect {
+            width,
+            height,
+            corner_radius,
+        } => {
+            let (half_w, half_h) = (0.5 * f64::from(width), 0.5 * f64::from(height));
+            let radius = f64::from(corner_radius).min(half_w.min(half_h)).max(0.0);
+            let (qx, qy) = (x.abs() - (half_w - radius), y.abs() - (half_h - radius));
+            qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+        }
+        ShapeGeometry::Ellipse { width, height } => {
+            let a = (0.5 * f64::from(width)).max(1e-4);
+            let b = (0.5 * f64::from(height)).max(1e-4);
+            let k0 = (x / a).hypot(y / b);
+            if k0 < 1e-6 {
+                -a.min(b)
+            } else {
+                k0 * (k0 - 1.0) / (x / (a * a)).hypot(y / (b * b)).max(1e-6)
+            }
+        }
+        ShapeGeometry::Line { .. } => return false,
+    };
+    if !distance.is_finite() {
+        return false;
+    }
+    let stroke_half = shape
+        .stroke
+        .as_ref()
+        .map_or(0.0, |stroke| 0.5 * f64::from(stroke.width).max(0.0));
+    let has_fill = fill_is_bound || !matches!(shape.fill, ShapeFill::None);
+    if has_fill {
+        return distance <= stroke_half;
+    }
+    stroke_half > 0.0
+        && distance <= stroke_half
+        && (-distance <= stroke_half
+            || -distance * sx.abs().max(sy.abs()) <= SHAPE_PICK_HALO_PX)
 }
 
 /// Hit-tests the four corner scale handles of `bounds` in slot-local logical points, returning
@@ -1577,8 +1647,16 @@ fn compute_scaled_transform(
     let raw_w = 2.0 * hw0 + sx_sign * dlx;
     let raw_h = 2.0 * hh0 + sy_sign * dly;
 
-    let new_abs_sx = (raw_w / nw).clamp(f64::from(MIN_LAYER_SCALE), f64::from(MAX_LAYER_SCALE));
-    let new_abs_sy = (raw_h / nh).clamp(f64::from(MIN_LAYER_SCALE), f64::from(MAX_LAYER_SCALE));
+    // A Layer that already lies outside the limits keeps its scale until the drag changes it.
+    let limited = |scale: f64, start_scale: f32| {
+        let start_scale = f64::from(start_scale.abs());
+        scale.clamp(
+            f64::from(MIN_LAYER_SCALE).min(start_scale),
+            f64::from(MAX_LAYER_SCALE).max(start_scale),
+        )
+    };
+    let new_abs_sx = limited(raw_w / nw, start.scale_x);
+    let new_abs_sy = limited(raw_h / nh, start.scale_y);
 
     let hw1 = 0.5 * nw * new_abs_sx;
     let hh1 = 0.5 * nh * new_abs_sy;
@@ -1643,6 +1721,45 @@ mod tests {
         // Opposite corner (TopLeft, index 0) remains anchored after 90-degree rotated scale
         assert!((new_bounds.corners[0][0] - initial_bounds.corners[0][0]).abs() < 1e-3);
         assert!((new_bounds.corners[0][1] - initial_bounds.corners[0][1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pressing_a_scale_handle_without_moving_keeps_a_scale_outside_the_drag_limits() {
+        let start = Transform2D {
+            x: 200.0,
+            y: 150.0,
+            scale_x: -100.0,
+            scale_y: 0.01,
+            rotation_deg: 30.0,
+        };
+        for handle in ScaleHandle::ALL {
+            let pressed = compute_scaled_transform(start, [100.0, 80.0], handle, [0.0, 0.0])
+                .expect("pressed");
+            assert!((pressed.scale_x + 100.0).abs() < 1e-3, "{pressed:?}");
+            assert!((pressed.scale_y - 0.01).abs() < 1e-6, "{pressed:?}");
+        }
+    }
+
+    #[test]
+    fn clicks_fall_through_a_hollow_shape_but_a_thin_outline_is_easy_to_grab() {
+        let ring = ShapeLayer {
+            geometry: ShapeGeometry::Ellipse {
+                width: 100.0,
+                height: 100.0,
+            },
+            fill: ShapeFill::None,
+            stroke: Some(zonda_doc::ShapeStroke {
+                color: ColorRgba::from_u8(255, 255, 255, 255),
+                width: 1.0,
+            }),
+        };
+        // The ring is drawn 100 px from the center, because the Layer is scaled by two.
+        let hit = |distance: f64| closed_shape_is_hit(&ring, false, [-distance, 0.0], [2.0, -2.0]);
+        assert_eq!(
+            [0.0, 90.0, 97.0, 100.0, 102.0].map(hit),
+            [false, false, true, true, false]
+        );
+        assert!(closed_shape_is_hit(&ring, true, [0.0, 0.0], [2.0, -2.0]));
     }
 
     #[test]

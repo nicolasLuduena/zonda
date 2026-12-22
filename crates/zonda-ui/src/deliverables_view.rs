@@ -206,7 +206,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
                     col().w_full().min_w(0.0).gap(1.0).child(head).children(unsaved)
                 })
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
-                    s.select_deliverable(click_id.clone());
+                    s.choose_deliverable(click_id.clone());
                     tx.instant();
                 })
                 .build(&s.kit)

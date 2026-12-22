@@ -1,4 +1,7 @@
-use rune::{El, Spring, Tx, col, el, row, text};
+use std::path::{Path, PathBuf};
+
+use rune::shape::{LineCap, Shape};
+use rune::{El, Spring, TextEdit, Tx, canvas, col, el, row, text};
 use rune_kit_core::{ControlSize, TextInput};
 use zonda_doc::{CompositionKind, LayerKind, Project};
 use zonda_proto::{
@@ -38,6 +41,10 @@ pub const INPAINT_MASK_CANCEL_BTN_KEY: &str = "inpaint-mask-cancel-btn";
 pub const INPAINT_MASK_REGION_PREFIX: &str = "inpaint-mask-region-";
 
 const MIN_RECT_EXTENT: f32 = 1e-4;
+
+/// Tint of masked regions.
+const REGION_RGB: [u8; 3] = [235, 87, 115];
+const REGION_ALPHA: u8 = 82;
 
 /// Active drawing tool inside Mask Overlay Mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -95,6 +102,15 @@ pub struct InpaintMaskOverlayState {
     active_stroke: Option<Vec<NormalizedMaskPoint>>,
     prompt: String,
     apply_mode: InpaintApplyMode,
+    submission: Option<InpaintSubmission>,
+}
+
+/// Where a submitted mask was sent, and whether the daemon still has to answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InpaintSubmission {
+    project_dir: PathBuf,
+    /// `None` once the submission failed.
+    waiting_for: Option<u64>,
 }
 
 impl Default for InpaintMaskOverlayState {
@@ -120,11 +136,71 @@ impl InpaintMaskOverlayState {
             active_stroke: None,
             prompt: String::new(),
             apply_mode: InpaintApplyMode::ReplaceLayerAsset,
+            submission: None,
         }
     }
 
     pub const fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether this mask was submitted and the daemon has not answered yet. It cannot be edited or
+    /// submitted again until then.
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.submission
+            .as_ref()
+            .is_some_and(|sent| sent.waiting_for.is_some())
+    }
+
+    pub(crate) fn is_waiting_for(&self, request_id: u64) -> bool {
+        self.submission
+            .as_ref()
+            .is_some_and(|sent| sent.waiting_for == Some(request_id))
+    }
+
+    pub(crate) fn mark_submitted(&mut self, project_dir: PathBuf, request_id: u64) {
+        // Drops what is being drawn: it is not part of the request.
+        self.set_tool(self.tool);
+        self.submission = Some(InpaintSubmission {
+            project_dir,
+            waiting_for: Some(request_id),
+        });
+    }
+
+    pub(crate) fn mark_submission_failed(&mut self) {
+        if let Some(sent) = self.submission.as_mut() {
+            sent.waiting_for = None;
+        }
+    }
+
+    fn was_submitted_in(&self, project_dir: &Path) -> bool {
+        self.submission
+            .as_ref()
+            .is_some_and(|sent| sent.project_dir == project_dir)
+    }
+
+    fn target_layer<'a>(&self, project: &'a Project) -> Option<&'a zonda_doc::Layer> {
+        self.find_target_layer(
+            project,
+            self.composition_id.as_deref()?,
+            self.page_id.as_deref()?,
+        )
+    }
+
+    /// Whether the target Layer still shows the image this mask was drawn on.
+    fn image_is_unchanged(&self, project: &Project) -> bool {
+        self.target_layer(project).is_some_and(|layer| {
+            matches!(&layer.content, LayerKind::Image { media_id }
+                if self.asset_id.as_ref() == Some(media_id))
+        })
+    }
+
+    /// Whether this mask can be shown over its Layer: visible, unlocked, and the same image.
+    pub(crate) fn target_is_editable(&self, project: &Project) -> bool {
+        self.image_is_unchanged(project)
+            && self
+                .target_layer(project)
+                .is_some_and(|layer| layer.visible && !layer.locked)
     }
 
     pub fn has_mask(&self) -> bool {
@@ -272,6 +348,7 @@ impl InpaintMaskOverlayState {
         self.active_stroke = None;
         self.prompt.clear();
         self.apply_mode = InpaintApplyMode::ReplaceLayerAsset;
+        self.submission = None;
         Ok(())
     }
 
@@ -348,7 +425,7 @@ impl InpaintMaskOverlayState {
     }
 
     pub fn begin_drag(&mut self, uv: NormalizedMaskPoint) {
-        if !self.active {
+        if !self.active || self.is_waiting() {
             return;
         }
         let Some(clamped) = clamp_uv(uv) else {
@@ -453,6 +530,7 @@ impl InpaintMaskOverlayState {
         self.asset_id = None;
         self.clear_mask();
         self.prompt.clear();
+        self.submission = None;
     }
 
     fn build_mask(&self) -> Result<InpaintMask, InpaintMaskOverlayError> {
@@ -545,6 +623,67 @@ impl InpaintMaskOverlayState {
             .validate()
             .map_err(|_| InpaintMaskOverlayError::InvalidRequest)?;
         Ok(request)
+    }
+}
+
+/// Submitted masks that are not on screen, because the user went elsewhere before the daemon started
+/// the job. Each stays with its Project, Page and image until its submission succeeds.
+#[derive(Debug, Default)]
+pub(crate) struct KeptInpaintMasks(Vec<InpaintMaskOverlayState>);
+
+impl KeptInpaintMasks {
+    /// Closes the overlay. Keeps its mask and prompt if they were submitted without success so far.
+    pub(crate) fn close(&mut self, overlay: &mut InpaintMaskOverlayState, prompt: &mut TextEdit) {
+        if overlay.active && overlay.has_mask() && overlay.submission.is_some() {
+            overlay.set_prompt(prompt.text.clone());
+            self.0.push(overlay.clone());
+        }
+        overlay.cancel();
+        prompt.clear();
+    }
+
+    /// Applies the answer to `request_id`: forgets the mask when the job `started`, otherwise makes
+    /// it editable again. Returns whether a mask was made editable.
+    pub(crate) fn settle(&mut self, request_id: u64, started: bool) -> bool {
+        if started {
+            self.0.retain(|mask| !mask.is_waiting_for(request_id));
+            return false;
+        }
+        let failed = self
+            .0
+            .iter_mut()
+            .find(|mask| mask.is_waiting_for(request_id));
+        failed.map(|mask| mask.mark_submission_failed()).is_some()
+    }
+
+    pub(crate) fn has_mask_of(&self, project_dir: &Path) -> bool {
+        self.0.iter().any(|mask| mask.was_submitted_in(project_dir))
+    }
+
+    /// Takes the mask of `layer_id` on this Page, or of any of its Layers without one. Only a mask
+    /// whose Layer can be edited and still shows the same image is returned. Masks of `project`
+    /// whose image is gone are forgotten.
+    pub(crate) fn take(
+        &mut self,
+        project_dir: &Path,
+        project: &Project,
+        composition_id: &str,
+        page_id: &str,
+        layer_id: Option<&str>,
+    ) -> Option<InpaintMaskOverlayState> {
+        self.0.retain(|mask| {
+            !mask.was_submitted_in(project_dir)
+                || mask.is_waiting()
+                || mask.image_is_unchanged(project)
+        });
+        let idx = self.0.iter().position(|mask| {
+            mask.was_submitted_in(project_dir)
+                && mask.target_composition_id() == Some(composition_id)
+                && mask.target_page_id() == Some(page_id)
+                && layer_id.is_none_or(|id| mask.target_layer_id() == Some(id))
+                && mask.target_is_editable(project)
+        })?;
+        Some(self.0.remove(idx))
     }
 }
 
@@ -657,7 +796,8 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     }
 
     let mut region_index = 0usize;
-    let region_fill = rune::Color::srgba_u8(235, 87, 115, 82);
+    let [r, g, b] = REGION_RGB;
+    let region_fill = rune::Color::srgba_u8(r, g, b, REGION_ALPHA);
 
     for &rect in s.inpaint_mask.rects() {
         if let Some(([rx, ry, rw, rh], rot_rad)) =
@@ -698,47 +838,14 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         region_index = region_index.saturating_add(1);
     }
 
-    for stroke in s.inpaint_mask.strokes() {
-        if let Some(uv_box) = stroke_bounding_uv_rect(&stroke.points, stroke.radius)
-            && let Some(([rx, ry, rw, rh], rot_rad)) = oriented_slot_rect_for_uv_box(
-                &s.inpaint_mask,
-                project,
-                comp_id,
-                page_id,
-                vp,
-                uv_box,
-            )
-        {
-            viewport_layer = viewport_layer.child(
-                el().key(format!("{INPAINT_MASK_REGION_PREFIX}{region_index}"))
-                    .absolute(rx, ry)
-                    .size(rw, rh)
-                    .fill(region_fill)
-                    .border(1.5, t.accent_rose)
-                    .radius(4.0)
-                    .rotate(rot_rad)
-                    .motion(Spring::NONE),
-            );
-            region_index = region_index.saturating_add(1);
-        }
-    }
-
-    if let Some(live_pts) = s.inpaint_mask.active_stroke_preview()
-        && let Some(uv_box) = stroke_bounding_uv_rect(live_pts, s.inpaint_mask.brush_radius())
-        && let Some(([rx, ry, rw, rh], rot_rad)) =
-            oriented_slot_rect_for_uv_box(&s.inpaint_mask, project, comp_id, page_id, vp, uv_box)
-    {
-        viewport_layer = viewport_layer.child(
-            el().key(format!("{INPAINT_MASK_REGION_PREFIX}{region_index}"))
-                .absolute(rx, ry)
-                .size(rw, rh)
-                .fill(region_fill)
-                .border(1.5, t.accent_amber)
-                .radius(4.0)
-                .rotate(rot_rad)
-                .motion(Spring::NONE),
-        );
-    }
+    viewport_layer = viewport_layer.children(brush_strokes_overlay(
+        &s.inpaint_mask,
+        project,
+        comp_id,
+        page_id,
+        vp,
+        region_index,
+    ));
 
     // 2. Compact two-row floating toolbar strictly within `vp.slot_rect` so both wide
     // `editor-first` and narrow `chat-first` canvases (including Spanish copy) render with
@@ -759,7 +866,12 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     let fill_label = s.catalog.lookup("inpaint-mask-fill");
     let cancel_label = s.catalog.lookup("inpaint-mask-cancel");
     let prompt_placeholder = s.catalog.lookup("inpaint-mask-prompt-placeholder");
-    let hint_text = s.catalog.lookup("inpaint-mask-hint");
+    let is_waiting = s.inpaint_mask.is_waiting();
+    let hint_text = s.catalog.lookup(if is_waiting {
+        "inpaint-mask-sending-hint"
+    } else {
+        "inpaint-mask-hint"
+    });
 
     let rect_active = s.inpaint_mask.tool() == MaskToolKind::Rect;
     let brush_active = s.inpaint_mask.tool() == MaskToolKind::Brush;
@@ -772,6 +884,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         zonda_button_quiet(rect_label, kit)
     }
     .control_size(ControlSize::Small)
+    .disabled(is_waiting)
     .on_press(|s: &mut ShellState, tx: &mut Tx| {
         tx.instant();
         s.inpaint_mask.set_tool(MaskToolKind::Rect);
@@ -785,6 +898,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         zonda_button_quiet(brush_label, kit)
     }
     .control_size(ControlSize::Small)
+    .disabled(is_waiting)
     .on_press(|s: &mut ShellState, tx: &mut Tx| {
         tx.instant();
         s.inpaint_mask.set_tool(MaskToolKind::Brush);
@@ -794,7 +908,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
 
     let clear_btn = zonda_button_quiet(clear_label, kit)
         .control_size(ControlSize::Small)
-        .disabled(!has_mask)
+        .disabled(!has_mask || is_waiting)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
             s.inpaint_mask.clear_mask();
@@ -804,7 +918,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
 
     let erase_btn = zonda_button_primary(erase_label, kit)
         .control_size(ControlSize::Small)
-        .disabled(!has_mask)
+        .disabled(!has_mask || is_waiting)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
             s.submit_inpaint_mask_edit(false);
@@ -814,7 +928,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
 
     let fill_btn = zonda_button_quiet(fill_label, kit)
         .control_size(ControlSize::Small)
-        .disabled(!has_mask || !has_prompt)
+        .disabled(!has_mask || !has_prompt || is_waiting)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
             s.submit_inpaint_mask_edit(true);
@@ -826,7 +940,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         .control_size(ControlSize::Small)
         .on_press(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
-            s.cancel_inpaint_mask_overlay();
+            s.discard_inpaint_mask_overlay();
         })
         .build(kit)
         .key(INPAINT_MASK_CANCEL_BTN_KEY);
@@ -837,6 +951,7 @@ pub(crate) fn append_inpaint_mask_overlay_children(
         .text_style(DirectionCTheme::sans(11.5, 400.0))
         .height(26.0)
         .width(None)
+        .disabled(is_waiting)
         .on_edit(|s: &mut ShellState| &mut s.inpaint_prompt_edit)
         .on_submit(|s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
@@ -898,34 +1013,85 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     viewport_layer.child(toolbar)
 }
 
-fn stroke_bounding_uv_rect(
-    points: &[NormalizedMaskPoint],
-    radius: f32,
-) -> Option<NormalizedMaskRect> {
-    if points.is_empty() || !radius.is_finite() {
-        return None;
+/// Draws every brush stroke, also the one in progress, as the capsules the daemon rasterizes: the
+/// radius is in image pixels, so it stretches, mirrors and turns with the Layer.
+///
+/// The strokes are opaque inside one translucent group cut at the image's edges. So the tint is even
+/// where strokes overlap, and it costs the same few layers however many strokes there are.
+fn brush_strokes_overlay(
+    state: &InpaintMaskOverlayState,
+    project: &Project,
+    comp_id: &str,
+    page_id: &str,
+    vp: &CanvasViewportTransform,
+    first_region_index: usize,
+) -> Option<El> {
+    let live = state
+        .active_stroke_preview()
+        .map(|points| (points, state.brush_radius()));
+    let mut strokes = state
+        .strokes()
+        .iter()
+        .map(|stroke| (stroke.points.as_slice(), stroke.radius))
+        .chain(live)
+        .peekable();
+    strokes.peek()?;
+
+    let layer = state.find_target_layer(project, comp_id, page_id)?;
+    let [image_w, image_h] = layer_natural_size(project, layer)?;
+    let whole_image = NormalizedMaskRect {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+    let ([x, y, w, h], rotation) =
+        oriented_slot_rect_for_uv_box(state, project, comp_id, page_id, vp, whole_image)?;
+
+    // Drawn undistorted at the scale of the longer axis, then squeezed along the other one.
+    let [stretch_x, stretch_y] = [w / image_w, h / image_h];
+    let scale = stretch_x.max(stretch_y);
+    let [draw_w, draw_h] = [image_w * scale, image_h * scale];
+    let mut drawing = el()
+        .absolute((w - draw_w) * 0.5, (h - draw_h) * 0.5)
+        .size(draw_w, draw_h)
+        .scale_xy(
+            (stretch_x / scale).copysign(layer.transform.scale_x),
+            (stretch_y / scale).copysign(layer.transform.scale_y),
+        )
+        .motion(Spring::NONE);
+    let [r, g, b] = REGION_RGB;
+    let color = rune::Color::srgba_u8(r, g, b, 255);
+    for (index, (points, radius)) in strokes.enumerate() {
+        let mut path: Vec<[f32; 2]> = points
+            .iter()
+            .map(|point| [point.x * draw_w, point.y * draw_h])
+            .collect();
+        if let [dot] = path[..] {
+            path.push(dot);
+        }
+        let radius_px = (radius * image_w.min(image_h)).max(1.0);
+        let shape =
+            Shape::new().stroke_with(path, false, 2.0 * radius_px * scale, LineCap::Round, color);
+        drawing = drawing.child(
+            canvas(shape)
+                .key(format!(
+                    "{INPAINT_MASK_REGION_PREFIX}{}",
+                    first_region_index.saturating_add(index)
+                ))
+                .absolute(0.0, 0.0)
+                .size(draw_w, draw_h)
+                .motion(Spring::NONE),
+        );
     }
-    let mut min_x = 1.0f32;
-    let mut min_y = 1.0f32;
-    let mut max_x = 0.0f32;
-    let mut max_y = 0.0f32;
-    for pt in points {
-        min_x = min_x.min(pt.x);
-        min_y = min_y.min(pt.y);
-        max_x = max_x.max(pt.x);
-        max_y = max_y.max(pt.y);
-    }
-    let pad = radius.clamp(MIN_MASK_BRUSH_RADIUS, MAX_MASK_BRUSH_RADIUS);
-    let x0 = (min_x - pad).clamp(0.0, 1.0);
-    let y0 = (min_y - pad).clamp(0.0, 1.0);
-    let x1 = (max_x + pad).clamp(0.0, 1.0);
-    let y1 = (max_y + pad).clamp(0.0, 1.0);
-    let width = (x1 - x0).max(MIN_RECT_EXTENT).min(1.0 - x0);
-    let height = (y1 - y0).max(MIN_RECT_EXTENT).min(1.0 - y0);
-    Some(NormalizedMaskRect {
-        x: x0,
-        y: y0,
-        width,
-        height,
-    })
+    Some(
+        el().key("inpaint-mask-strokes")
+            .absolute(x, y)
+            .size(w, h)
+            .clip_rounded(0.0)
+            .opacity(f32::from(REGION_ALPHA) / 255.0)
+            .rotate(rotation)
+            .motion(Spring::NONE)
+            .child(drawing),
+    )
 }
