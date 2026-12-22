@@ -243,9 +243,11 @@ impl ShapeLayer {
 
     /// `[width, height]` that the Shape paints around its center, before the layer transform.
     ///
-    /// The stroke is centered on the outline, so it adds half its width on every side.
+    /// The stroke is centered on the outline, so it adds half its width on every side. A fully
+    /// transparent stroke adds nothing.
     pub fn painted_size(&self) -> [f32; 2] {
-        let stroke_width = self.stroke.as_ref().map_or(0.0, |s| s.width);
+        let painted_stroke = self.stroke.as_ref().filter(|s| s.color.a > 0.0);
+        let stroke_width = painted_stroke.map_or(0.0, |s| s.width);
         let (width, height) = match &self.geometry {
             ShapeGeometry::Rect {
                 width,

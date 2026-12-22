@@ -1561,9 +1561,10 @@ mod tests {
     use zonda_doc::{
         CaptionAnimationMode, CaptionWordState, ColorRgba, EvaluatedCaptionLayer,
         EvaluatedCaptionWord, EvaluatedFilteredLayer, EvaluatedFrame, EvaluatedImageLayer,
-        EvaluatedLayer, EvaluatedScene, EvaluatedShaderPass, EvaluatedTextLayer,
+        EvaluatedLayer, EvaluatedScene, EvaluatedShaderPass, EvaluatedShapeLayer, EvaluatedTextLayer,
         EvaluatedTransitionInput, EvaluatedTransitionLayer, EvaluatedVisualSource, ShaderKind,
-        ShaderSource, TextAlignment, TextStyle, Transform2D,
+        ShaderSource, ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, TextAlignment, TextStyle,
+        Transform2D,
     };
     use zonda_time::Ticks;
 
@@ -1595,6 +1596,42 @@ mod tests {
             },
             opacity: 1.0,
         }
+    }
+
+    #[test]
+    fn a_fully_transparent_stroke_does_not_put_a_full_bleed_shape_out_of_bounds() {
+        let diagnose = |alpha| {
+            let color = ColorRgba::from_u8(255, 255, 255, 255);
+            let shape = EvaluatedLayer::Shape(EvaluatedShapeLayer {
+                layer_id: "background".to_string(),
+                shape: ShapeLayer {
+                    geometry: ShapeGeometry::Rect {
+                        width: 400.0,
+                        height: 300.0,
+                        corner_radius: 0.0,
+                    },
+                    fill: ShapeFill::Solid(color),
+                    stroke: Some(ShapeStroke {
+                        color: ColorRgba { a: alpha, ..color },
+                        width: 8.0,
+                    }),
+                },
+                transform: Transform2D {
+                    x: 200.0,
+                    y: 150.0,
+                    ..Transform2D::identity()
+                },
+                opacity: 1.0,
+            });
+            let scene = sample_scene(400, 300, vec![shape]);
+            let config = LayoutDiagnosticsConfig::default();
+            evaluate_scene_layout_diagnostics(&scene, &config, |_, _, _| Ok([1.0, 1.0]))
+                .expect("evaluate diagnostics")
+                .diagnostics
+                .len()
+        };
+        assert_eq!(diagnose(0.0), 0);
+        assert_eq!(diagnose(1.0), 4);
     }
 
     fn sample_scene(width: u32, height: u32, layers: Vec<EvaluatedLayer>) -> EvaluatedScene {

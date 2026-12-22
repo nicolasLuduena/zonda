@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use bytemuck::{Pod, Zeroable};
 use zonda_doc::{
-    ColorRgba, EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer,
+    ColorRgba, DocError, EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer,
     EvaluatedScene, EvaluatedShaderPass, EvaluatedShapeLayer, EvaluatedTextLayer,
     EvaluatedTransitionInput, EvaluatedVideoLayer, EvaluatedVisualSource, MAX_CANVAS_DIMENSION,
     SHADER_EFFECT_UNIFORM_BYTES, ShaderKind, ShapeFill, ShapeGeometry, Transform2D,
@@ -13,7 +13,7 @@ use zonda_doc::{
 use crate::error::RenderError;
 use crate::file_stamp::FileStamp;
 use crate::fonts::ProjectFonts;
-use crate::image_io::decode_image_file_bounded;
+use crate::image_io::{decode_image_bytes_bounded, is_cut_off_jpeg, read_image_file_bounded};
 use crate::text::{
     RasterizedText, TextCacheKey, TextEngine, TextLayoutMetrics, validate_caption_layer,
     validate_text_layer,
@@ -63,6 +63,12 @@ const MAX_GUIDE_RECTS: usize = 64;
 /// Empty pixels kept around a filtered Shape, both sides together, for its antialiased edge.
 const SHAPE_AA_MARGIN: u32 = 6;
 const GUIDE_RECT_EPSILON: f32 = 1e-4;
+
+/// Format that effect pre-passes draw premultiplied color into. With 8 bits, the color of nearly
+/// transparent pixels would be too coarse to convert back to straight color.
+const PREMULTIPLIED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Format of the straight color that effect shaders read.
+const STRAIGHT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Generic normalized rectangular guide overlay drawn on top of a rendered canvas when preview
 /// guides are enabled (non-exported by default).
@@ -299,10 +305,13 @@ struct CachedTexture {
     bind_group: wgpu::BindGroup,
 }
 
-#[derive(PartialEq, Eq)]
 struct ImageSource {
+    /// Not resolved, so a symbolic link that now leads to another file counts as a change.
     path: PathBuf,
-    stamp: FileStamp,
+    /// The state of the file that needs no further reading: it was drawn, or it cannot be.
+    stamp: Option<FileStamp>,
+    /// The last state of the file that a failure was logged for. `Some(None)` is a missing file.
+    reported: Option<Option<FileStamp>>,
 }
 
 struct CachedYuvTexture {
@@ -423,6 +432,7 @@ pub struct SceneRenderer {
     device_key: Option<DeviceKey>,
     gpu: Option<GpuState>,
     text_engine: TextEngine,
+    keep_first_images: bool,
 }
 
 impl Default for SceneRenderer {
@@ -438,6 +448,16 @@ impl SceneRenderer {
             device_key: None,
             gpu: None,
             text_engine: TextEngine::new(),
+            keep_first_images: false,
+        }
+    }
+
+    /// Creates a renderer for one export. It reads each image file only once, so all frames and pages
+    /// show the same picture even when the file changes while the export runs.
+    pub fn for_export() -> Self {
+        Self {
+            keep_first_images: true,
+            ..Self::new()
         }
     }
 
@@ -1090,7 +1110,7 @@ impl SceneRenderer {
                             needed_prepass_pipes.insert(RuntimePipelineKey {
                                 shader_hash: hash.clone(),
                                 kind: ShaderKind::Filter,
-                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                format: PREMULTIPLIED_FORMAT,
                             });
                         }
                         hashes.push(hash);
@@ -1119,7 +1139,7 @@ impl SceneRenderer {
                         needed_prepass_pipes.insert(RuntimePipelineKey {
                             shader_hash: hash.clone(),
                             kind: ShaderKind::Filter,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            format: PREMULTIPLIED_FORMAT,
                         });
                         from_hashes.push(hash);
                     }
@@ -1136,7 +1156,7 @@ impl SceneRenderer {
                         needed_prepass_pipes.insert(RuntimePipelineKey {
                             shader_hash: hash.clone(),
                             kind: ShaderKind::Filter,
-                            format: wgpu::TextureFormat::Rgba8Unorm,
+                            format: PREMULTIPLIED_FORMAT,
                         });
                         to_hashes.push(hash);
                     }
@@ -1221,7 +1241,7 @@ impl SceneRenderer {
                         continue;
                     }
 
-                    // Render source (and filters 0..n-1) into a straight Rgba8Unorm texture.
+                    // Render source (and filters 0..n-1) into a straight-alpha texture.
                     let source_info = render_source_tight_to_rgba8(
                         gpu,
                         device,
@@ -1394,50 +1414,82 @@ impl SceneRenderer {
                 height: layer.source_height,
             });
         }
-        let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
-        // Read before the pixels: a file replaced while it is being decoded is then decoded again.
-        let source = FileStamp::read(&resolved).map(|stamp| ImageSource {
-            path: resolved.clone(),
-            stamp,
-        });
-        let already_loaded = source.is_some()
-            && self
-                .gpu
-                .as_ref()
-                .and_then(|state| state.textures.get(&layer.media_id))
-                .is_some_and(|tex| tex.source == source);
-        if already_loaded {
+        let path = project_dir.join(&layer.asset_path);
+        let last = self
+            .gpu
+            .as_ref()
+            .and_then(|state| state.textures.get(&layer.media_id))
+            .and_then(|tex| tex.source.as_ref())
+            .filter(|source| source.path == path);
+        let has_picture = last.is_some();
+        if has_picture && self.keep_first_images {
             return Ok(());
         }
 
-        let decoded = match decode_image_file_bounded(&resolved) {
-            Ok(decoded) => decoded,
-            Err(err) => {
-                // Most likely another program is still writing the file. Keep the last good picture,
-                // and read the file again only when it changes.
-                let cached = self
-                    .gpu
-                    .as_mut()
-                    .and_then(|state| state.textures.get_mut(&layer.media_id))
-                    .and_then(|tex| tex.source.as_mut())
-                    .filter(|cached| cached.path == resolved);
-                return match (cached, source) {
-                    (Some(cached), Some(source)) => {
-                        *cached = source;
-                        Ok(())
-                    }
-                    _ => Err(err),
-                };
-            }
+        let resolved = resolve_project_asset_path(project_dir, &layer.asset_path);
+        // Read before the pixels: a file replaced while it is being decoded is then decoded again.
+        let stamp = FileStamp::read(&path);
+        if resolved.is_ok() && stamp.is_some() && last.is_some_and(|last| last.stamp == stamp) {
+            return Ok(());
+        }
+
+        let source = ImageSource {
+            path,
+            stamp: stamp.clone(),
+            reported: None,
         };
-        self.upload_image_with_source(
-            device,
-            queue,
-            &layer.media_id,
-            source,
-            (decoded.width, decoded.height),
-            &decoded.pixels,
-        )
+        let loaded = resolved.map_err(RenderError::from).and_then(|file| {
+            let bytes = read_image_file_bounded(&file)?;
+            if has_picture && is_cut_off_jpeg(&bytes) {
+                return Err(RenderError::ImageDecode {
+                    message: "the JPEG ends before its last pixels".to_string(),
+                });
+            }
+            let decoded = decode_image_bytes_bounded(&bytes)?;
+            self.upload_image_with_source(
+                device,
+                queue,
+                &layer.media_id,
+                Some(source),
+                (decoded.width, decoded.height),
+                &decoded.pixels,
+            )
+        });
+        match loaded {
+            Err(err) if has_picture => {
+                self.keep_last_picture(&layer.media_id, stamp, &err);
+                Ok(())
+            }
+            loaded => loaded,
+        }
+    }
+
+    /// Goes on drawing the last picture of an image whose file, now in the state `stamp`, cannot be
+    /// used. Most likely another program is still replacing it.
+    fn keep_last_picture(&mut self, media_id: &str, stamp: Option<FileStamp>, err: &RenderError) {
+        let Some(source) = self
+            .gpu
+            .as_mut()
+            .and_then(|state| state.textures.get_mut(media_id))
+            .and_then(|tex| tex.source.as_mut())
+        else {
+            return;
+        };
+        if source.reported.as_ref() != Some(&stamp) {
+            eprintln!(
+                "zonda-render: still drawing the last picture of `{}`: {err}",
+                source.path.display()
+            );
+            source.reported = Some(stamp.clone());
+        }
+        // Bad contents stay bad until the file changes. A failed read may work the next time.
+        let failed_to_read = matches!(
+            err,
+            RenderError::Io { .. } | RenderError::Doc(DocError::Io { .. })
+        );
+        if stamp.is_some() && !failed_to_read {
+            source.stamp = stamp;
+        }
     }
 
     /// Returns `true` when an image file drawn by `layers` was edited or replaced since it was last
@@ -1454,7 +1506,7 @@ impl SceneRenderer {
                 .and_then(|tex| tex.source.as_ref())
                 .is_some_and(|source| {
                     // A file that is gone, maybe only while it is being replaced, keeps its picture.
-                    FileStamp::read(&source.path).is_some_and(|now| now != source.stamp)
+                    FileStamp::read(&source.path).is_some_and(|now| source.stamp != Some(now))
                 })
         };
         let source_changed =
@@ -2802,11 +2854,12 @@ impl GpuState {
         self.premultiplied_targets
             .entry((width, height))
             .or_insert_with(|| {
-                let (_, view, bind_group) = create_intermediate_rgba8_target(
+                let (_, view, bind_group) = create_intermediate_target(
                     device,
                     texture_bgl,
                     sampler,
                     "zonda-render premultiplied prepass target",
+                    PREMULTIPLIED_FORMAT,
                     width,
                     height,
                 );
@@ -3252,11 +3305,12 @@ fn create_effect_uniform_buffer(
     (buffer, bind_group)
 }
 
-fn create_intermediate_rgba8_target(
+fn create_intermediate_target(
     device: &wgpu::Device,
     texture_bgl: &wgpu::BindGroupLayout,
     sampler: &wgpu::Sampler,
     label: &str,
+    format: wgpu::TextureFormat,
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::TextureView, wgpu::BindGroup) {
@@ -3270,13 +3324,13 @@ fn create_intermediate_rgba8_target(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("zonda-render intermediate rgba8 bind group"),
+        label: Some("zonda-render intermediate bind group"),
         layout: texture_bgl,
         entries: &[
             wgpu::BindGroupEntry {
@@ -3345,7 +3399,7 @@ fn render_source_tight_to_rgba8(
         [-1.0, -1.0, 0.0, 1.0],
         [1.0, -1.0, 1.0, 1.0],
     ];
-    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let target_fmt = PREMULTIPLIED_FORMAT;
 
     match source {
         EvaluatedVisualSource::Image(img) => {
@@ -3436,13 +3490,14 @@ fn render_source_tight_to_rgba8(
                 };
                 (sf, rf)
             };
-            gpu.ensure_yuv_pipeline(device, target_fmt);
+            gpu.ensure_yuv_pipeline(device, STRAIGHT_FORMAT);
             // Drawn opaque, so its premultiplied color is also its straight color.
-            let (tex, view, bg) = create_intermediate_rgba8_target(
+            let (tex, view, bg) = create_intermediate_target(
                 device,
                 &gpu.texture_bgl,
                 &gpu.sampler,
                 "zonda-render filtered video yuv->rgba intermediate",
+                STRAIGHT_FORMAT,
                 vid.source_width,
                 vid.source_height,
             );
@@ -3455,7 +3510,7 @@ fn render_source_tight_to_rgba8(
             {
                 let mut pass =
                     begin_clear_pass(encoder, &view, "zonda-render filtered video yuv->rgba prepass");
-                if let Some(pipeline) = gpu.yuv_pipelines.get(&target_fmt) {
+                if let Some(pipeline) = gpu.yuv_pipelines.get(&STRAIGHT_FORMAT) {
                     pass.set_pipeline(pipeline);
                 }
                 let src_bg = &gpu
@@ -3661,7 +3716,7 @@ fn run_intermediate_filter_pass(
     height: u32,
     time_secs: f32,
 ) -> Result<(wgpu::Texture, wgpu::BindGroup), RenderError> {
-    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let target_fmt = PREMULTIPLIED_FORMAT;
     gpu.ensure_runtime_pipeline(device, shader_hash, ShaderKind::Filter, target_fmt)?;
     let (out_view, out_bg) = gpu.premultiplied_target(device, width, height);
     let full_quad: [[f32; 4]; 4] = [
@@ -3718,11 +3773,12 @@ fn convert_to_straight_alpha(
     width: u32,
     height: u32,
 ) -> (wgpu::Texture, wgpu::BindGroup) {
-    let (tex, view, bg) = create_intermediate_rgba8_target(
+    let (tex, view, bg) = create_intermediate_target(
         device,
         &gpu.texture_bgl,
         &gpu.sampler,
         "zonda-render straight alpha intermediate",
+        STRAIGHT_FORMAT,
         width,
         height,
     );
@@ -3765,7 +3821,7 @@ fn create_straight_alpha_pipeline(
             entry_point: Some("fs_main"),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             targets: &[Some(wgpu::ColorTargetState {
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: STRAIGHT_FORMAT,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })],
@@ -3816,7 +3872,7 @@ fn render_transition_input_to_canvas_rgba8(
 ) -> Result<wgpu::Texture, RenderError> {
     let cw = frame.canvas_width;
     let ch = frame.canvas_height;
-    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let target_fmt = PREMULTIPLIED_FORMAT;
     let canvas_params = ViewportDrawParams::full_target(cw, ch, target_fmt, true);
 
     let (view, premultiplied) = gpu.premultiplied_target(device, cw, ch);
@@ -3994,7 +4050,7 @@ fn draw_label_on_canvas(
     label: &PreparedLabel<'_>,
     canvas: [u32; 2],
 ) -> Result<(), RenderError> {
-    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let target_fmt = PREMULTIPLIED_FORMAT;
     let [canvas_width, canvas_height] = canvas;
     gpu.ensure_rgba_pipeline(device, target_fmt);
     let missing = || RenderError::MissingPreparedText {
@@ -4727,15 +4783,65 @@ mod tests {
         let path = project.path().join("assets/a.png");
         let layers = [EvaluatedLayer::Image(image.clone())];
 
-        let png = std::fs::read(&path).expect("read image");
-        std::fs::write(&path, &png[..40]).expect("write half an image");
-        assert!(renderer.image_files_changed(&layers));
-        assert!(prepare(&mut renderer, &gpu, project.path(), &image) == first);
-        assert!(!renderer.image_files_changed(&layers));
+        let pixels = [0, 255, 0, 255].repeat(64);
+        let new = crate::RgbaImageBuffer::new(8, 8, pixels).expect("image");
+        let png = crate::encode_png_bytes(&new).expect("encode png");
+        let jpeg = crate::encode_jpg_bytes(&new, 90).expect("encode jpeg");
+        let mut last = first;
+        for file in [png, jpeg] {
+            std::fs::write(&path, &file[..file.len() - 20]).expect("write part of an image");
+            assert!(renderer.image_files_changed(&layers));
+            assert!(prepare(&mut renderer, &gpu, project.path(), &image) == last);
+            assert!(!renderer.image_files_changed(&layers));
 
-        std::fs::write(&path, &png).expect("write the whole image");
+            std::fs::write(&path, &file).expect("write the whole image");
+            assert!(renderer.image_files_changed(&layers));
+            let next = prepare(&mut renderer, &gpu, project.path(), &image);
+            assert!(next != last, "the whole image was not read");
+            last = next;
+        }
+    }
+
+    #[test]
+    fn an_image_that_could_not_be_read_is_tried_again() {
+        let (project, _gpu, mut renderer, image) = prepared_image();
+        let path = project.path().join("assets/a.png");
+        write_solid_png(&path.with_extension("new"), [0, 255, 0, 255]);
+        std::fs::rename(path.with_extension("new"), &path).expect("replace image");
+        let layers = [EvaluatedLayer::Image(image)];
+
+        let too_many_files = RenderError::Io {
+            path: path.clone(),
+            source: std::io::Error::from_raw_os_error(24),
+        };
+        renderer.keep_last_picture("media", FileStamp::read(&path), &too_many_files);
         assert!(renderer.image_files_changed(&layers));
-        assert!(prepare(&mut renderer, &gpu, project.path(), &image) != first);
+
+        let too_large = RenderError::InvalidDimensions {
+            width: 9000,
+            height: 1,
+        };
+        renderer.keep_last_picture("media", FileStamp::read(&path), &too_large);
+        assert!(!renderer.image_files_changed(&layers));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symbolic_link_to_another_image_counts_as_changed() {
+        let (project, gpu, mut renderer, image) = prepared_image();
+        let assets = project.path().join("assets");
+        write_solid_png(&assets.join("b.png"), [0, 255, 0, 255]);
+        std::os::unix::fs::symlink("a.png", assets.join("link.png")).expect("link");
+        let linked = EvaluatedImageLayer {
+            asset_path: "assets/link.png".to_string(),
+            ..image
+        };
+        let first = prepare(&mut renderer, &gpu, project.path(), &linked);
+
+        std::fs::remove_file(assets.join("link.png")).expect("unlink");
+        std::os::unix::fs::symlink("b.png", assets.join("link.png")).expect("link");
+        assert!(renderer.image_files_changed(&[EvaluatedLayer::Image(linked.clone())]));
+        assert!(prepare(&mut renderer, &gpu, project.path(), &linked) != first);
     }
 
     #[test]

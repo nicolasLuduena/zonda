@@ -705,8 +705,8 @@ pub fn validate_raster_image_bytes(bytes: &[u8]) -> Result<(u32, u32, &'static s
     Ok((width, height, canonical_ext))
 }
 
-/// Reads and decodes a bounded image file (`<= 25 MiB`) from disk into straight RGBA8 pixels.
-pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, RenderError> {
+/// Reads a bounded image file (`<= 25 MiB`) from disk.
+pub(crate) fn read_image_file_bounded(path: &Path) -> Result<Vec<u8>, RenderError> {
     let file = File::open(path).map_err(|source| RenderError::Io {
         path: path.to_path_buf(),
         source,
@@ -744,10 +744,38 @@ pub(crate) fn decode_image_file_bounded(path: &Path) -> Result<RgbaImageBuffer, 
             max: MAX_COPY_IMPORT_BYTES,
         }));
     }
-    decode_image_bytes_bounded(&buf)
+    Ok(buf)
 }
 
-fn decode_image_bytes_bounded(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
+/// Returns `true` for a JPEG without its end marker, as when it is still being written.
+///
+/// The decoder accepts such a file and fills the missing part with gray.
+pub(crate) fn is_cut_off_jpeg(bytes: &[u8]) -> bool {
+    let Some(mut rest) = bytes.strip_prefix(&[0xFF, 0xD8]) else {
+        return false;
+    };
+    loop {
+        rest = match rest {
+            [0xFF, 0xD9, ..] => return false,
+            // Not a segment: an escaped 0xFF in the compressed pixels, or a marker without data.
+            [0xFF, 0x00 | 0x01 | 0xD0..=0xD7, after @ ..] => after,
+            [0xFF, 0xFF, ..] => rest.get(1..).unwrap_or_default(),
+            // Skipped by its length, because a thumbnail inside it has its own end marker.
+            [0xFF, _, after @ ..] => {
+                let [high, low, ..] = after else {
+                    return true;
+                };
+                let length = usize::from(u16::from_be_bytes([*high, *low]));
+                after.get(length..).unwrap_or_default()
+            }
+            [_, after @ ..] => after,
+            [] => return true,
+        };
+    }
+}
+
+/// Decodes a bounded image into straight RGBA8 pixels.
+pub(crate) fn decode_image_bytes_bounded(bytes: &[u8]) -> Result<RgbaImageBuffer, RenderError> {
     let header_reader = bounded_image_reader(bytes)?;
     let format = header_reader.format();
     let (hdr_w, hdr_h) = header_reader
@@ -815,6 +843,24 @@ pub(crate) fn linear_to_srgb_channel(c: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_jpeg_is_cut_off_until_its_last_byte_is_written() {
+        let pixels = (0..64 * 64).flat_map(|i| [(i % 251) as u8, (i / 64) as u8, 77, 255]);
+        let image = RgbaImageBuffer::new(64, 64, pixels.collect()).expect("valid buffer");
+        let mut jpeg = encode_jpg_bytes(&image, 90).expect("encode jpg");
+        // A metadata segment with a thumbnail, whose own end marker does not count.
+        let thumbnail = [0xFF, 0xE1, 0, 8, 0xFF, 0xD8, 0xFF, 0xD9, 0, 0];
+        jpeg.splice(2..2, thumbnail);
+
+        for written in 2..jpeg.len() {
+            assert!(is_cut_off_jpeg(&jpeg[..written]), "{written} of {}", jpeg.len());
+        }
+        assert!(!is_cut_off_jpeg(&jpeg));
+        jpeg.extend_from_slice(b"some cameras append data");
+        assert!(!is_cut_off_jpeg(&jpeg));
+        assert!(!is_cut_off_jpeg(b"\x89PNG"));
+    }
 
     #[test]
     fn f16_to_f32_handles_common_values() {

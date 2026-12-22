@@ -17,15 +17,18 @@ fn load(at: vec2<i32>) -> vec4<f32> {
     return textureLoad(premultiplied_tex, clamp(at, vec2<i32>(0, 0), last), 0);
 }
 
+// Less alpha than this is stored as 0 in the 8-bit target.
+const MIN_ALPHA: f32 = 0.5 / 255.0;
+
 @fragment
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = vec2<i32>(pos.xy);
     let texel = load(at);
-    if texel.a > 0.0 {
+    if texel.a >= MIN_ALPHA {
         return vec4<f32>(texel.rgb / texel.a, texel.a);
     }
 
-    // A transparent pixel has lost its color. Give it the color of the pixels around it, so linear
+    // A transparent pixel has no color of its own to keep. Give it the color of the pixels around it, so linear
     // sampling across an edge does not mix in black.
     var sum = vec4<f32>(0.0);
     for (var y = -1; y <= 1; y++) {

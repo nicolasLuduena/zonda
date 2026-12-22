@@ -798,6 +798,8 @@ impl ViewportCompositor {
         if self.prepared.as_ref() != Some(&key)
             || self.renderer.image_files_changed(&active.scene.layers)
         {
+            // A failure can leave the scene half prepared, so it must not count as prepared.
+            self.prepared = None;
             self.renderer.prepare_scene_from_project(
                 device,
                 queue,

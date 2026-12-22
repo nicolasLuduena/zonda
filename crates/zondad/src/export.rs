@@ -574,7 +574,7 @@ pub fn run_timed_mp4_export(
         None => open_project_h264_mp4_encoder(req.canonical_dir, req.rel_out, encode_config, None)?,
     };
 
-    let mut renderer = SceneRenderer::new();
+    let mut renderer = SceneRenderer::for_export();
     renderer.set_project_fonts(&ProjectFonts::load(req.canonical_dir, req.project));
     renderer.ensure_device(gpu.device_key(), gpu.device());
     let mut video_decoders: HashMap<PathBuf, VideoDecoderSession> = HashMap::new();
@@ -998,7 +998,7 @@ fn execute_static_export(
         }
     }
 
-    let mut renderer = SceneRenderer::new();
+    let mut renderer = SceneRenderer::for_export();
     renderer.set_project_fonts(&ProjectFonts::load(ctx.canonical_dir, ctx.project));
     let mut rendered_pages: Vec<RgbaImageBuffer> = Vec::with_capacity(scenes.len());
 
