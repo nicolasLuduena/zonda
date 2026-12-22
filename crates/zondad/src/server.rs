@@ -23,12 +23,12 @@ use zonda_acp::{
     TurnSnapshotContext, validate_thread_id,
 };
 use zonda_doc::{
-    ASSETS_DIR_NAME, DocError, PROJECT_FILE_NAME, ParseLimits, inspect_missing_media,
+    DocError, PROJECT_FILE_NAME, ParseLimits, inspect_missing_media,
     load_project_dir_with_limits, read_copy_docs, resolve_smart_media_path, sha256_bytes,
     validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
     verify_existing_child_within_root,
 };
-use zonda_engine::{EngineError, ProjectEngine};
+use zonda_engine::{EngineError, ProjectEngine, ProjectLock};
 use zonda_media::{
     MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media,
     relink_missing_media_from_dir, relink_smart_media,
@@ -206,10 +206,12 @@ impl ProjectSession {
 
     fn reload_if_modified_on_disk(&mut self) -> Result<bool, DaemonError> {
         let copy_docs_sha256 = hash_copy_docs(self.engine.project_dir())?;
-        if self.engine.is_current()? && copy_docs_sha256 == self.last_copy_docs_sha256 {
+        // Reopening also recreates a `.zonda/` that someone has deleted, or reports what is wrong.
+        let current = self.engine.is_current().unwrap_or(false);
+        if current && copy_docs_sha256 == self.last_copy_docs_sha256 {
             return Ok(false);
         }
-        self.engine = ProjectEngine::open(self.engine.project_dir())?;
+        self.engine.reload()?;
         self.last_copy_docs_sha256 = copy_docs_sha256;
         Ok(true)
     }
@@ -388,6 +390,19 @@ impl AppState {
             });
         }
         Ok(())
+    }
+
+    /// Keeps other processes from editing the Project until the lock is dropped, and brings the
+    /// session up to date with what they did before. Never hold the lock across an `await`: other
+    /// processes, and other sessions of this one, wait for it.
+    pub(crate) fn lock_session_for_edit(
+        &self,
+        canonical_dir: &Path,
+        session: &mut ProjectSession,
+    ) -> Result<Arc<ProjectLock>, DaemonError> {
+        let lock = session.engine.lock()?;
+        self.reload_session_and_notify(canonical_dir, session)?;
+        Ok(lock)
     }
 
     pub(crate) fn normalize_optional_project_dir(
@@ -1458,21 +1473,6 @@ async fn handle_transcript_cut(
         revision,
         diff,
     }))
-}
-
-pub(crate) fn snapshot_existing_asset_files(canonical_project: &Path) -> std::collections::BTreeSet<PathBuf> {
-    let mut existing = std::collections::BTreeSet::new();
-    let assets_dir = canonical_project.join(ASSETS_DIR_NAME);
-    if let Ok(entries) = fs::read_dir(&assets_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            existing.insert(path.clone());
-            if let Ok(canon) = fs::canonicalize(&path) {
-                existing.insert(canon);
-            }
-        }
-    }
-    existing
 }
 
 async fn handle_media_import(
@@ -3736,7 +3736,9 @@ impl IntoResponse for ApiError {
             {
                 StatusCode::NOT_FOUND
             }
-            DaemonError::Engine(EngineError::ProjectChangedOnDisk) => StatusCode::CONFLICT,
+            DaemonError::Engine(EngineError::ProjectChangedOnDisk | EngineError::ProjectBusy) => {
+                StatusCode::CONFLICT
+            }
             DaemonError::Doc(_)
             | DaemonError::Proto(_)
             | DaemonError::Engine(_)

@@ -4,9 +4,11 @@
 //! a Project is read. A [`DiskState`] tells whether the files an engine read are still the ones on
 //! disk.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use zonda_doc::{
     DocError, PROJECT_FILE_NAME, ParseLimits, read_bounded_file, sha256_bytes,
@@ -18,6 +20,11 @@ use crate::history::{UNDO_HISTORY_FILE_NAME, verified_internals_dir};
 
 /// Lock file inside the gitignored `<project>/.zonda/`. It holds no data and is never removed.
 pub const PROJECT_LOCK_FILE_NAME: &str = "project.lock";
+
+/// How long to wait for the edits of other processes. Each takes milliseconds, so one that takes
+/// longer hangs, and the daemon must not hang with it.
+const MAX_WAIT: Duration = Duration::from_secs(10);
+const RETRY_EVERY: Duration = Duration::from_millis(5);
 
 /// Exclusive hold on a Project folder. No other engine, in this process or another, writes the
 /// Project until it is dropped. The operating system also releases it when the process ends.
@@ -32,7 +39,7 @@ impl ProjectLock {
         let mut options = OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         let file = open_lock_file(canonical_dir, &options)?;
-        wait_for(&file, File::lock).map_err(|source| lock_error(canonical_dir, source))?;
+        wait_for(MAX_WAIT, || file.try_lock())?;
         Ok(Self { _file: file })
     }
 
@@ -50,7 +57,7 @@ impl ProjectLock {
             }
             Err(err) => return Err(err),
         };
-        wait_for(&file, File::lock_shared).map_err(|source| lock_error(canonical_dir, source))?;
+        wait_for(MAX_WAIT, || file.try_lock_shared())?;
         Ok(Some(Self { _file: file }))
     }
 
@@ -85,16 +92,22 @@ fn lock_error(canonical_dir: &Path, source: std::io::Error) -> EngineError {
 }
 
 fn wait_for(
-    file: &File,
-    lock: impl Fn(&File) -> Result<(), std::io::Error>,
-) -> Result<(), std::io::Error> {
+    max_wait: Duration,
+    try_lock: impl Fn() -> Result<(), TryLockError>,
+) -> Result<(), EngineError> {
+    let started = Instant::now();
     loop {
-        match lock(file) {
-            Err(err) if err.kind() == ErrorKind::Interrupted => {}
-            // Some network and removable drives have no locks. A changed `DiskState` still stops
-            // an edit there.
-            Err(err) if err.kind() == ErrorKind::Unsupported => return Ok(()),
-            other => return other,
+        match try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                if started.elapsed() >= max_wait {
+                    return Err(EngineError::ProjectBusy);
+                }
+                thread::sleep(RETRY_EVERY);
+            }
+            Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Interrupted => {}
+            // Some network and removable drives have no locks, and say so with different errors. A
+            // changed `DiskState` still stops an edit there.
+            Ok(()) | Err(TryLockError::Error(_)) => return Ok(()),
         }
     }
 }
@@ -145,6 +158,47 @@ impl DiskState {
         Self {
             project_sha256: sha256_bytes(project),
             history_sha256: history.map(sha256_bytes),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::Error;
+
+    use super::*;
+
+    #[test]
+    fn waiting_for_a_lock_ends() {
+        let result = wait_for(Duration::ZERO, || Err(TryLockError::WouldBlock));
+        assert!(
+            matches!(result, Err(EngineError::ProjectBusy)),
+            "{result:?}"
+        );
+
+        let tries = Cell::new(0);
+        wait_for(MAX_WAIT, || {
+            tries.set(tries.get() + 1);
+            match tries.get() {
+                1 => Err(TryLockError::WouldBlock),
+                2 => Err(TryLockError::Error(ErrorKind::Interrupted.into())),
+                _ => Ok(()),
+            }
+        })
+        .expect("free at the third try");
+        assert_eq!(tries.get(), 3);
+    }
+
+    #[test]
+    fn a_drive_without_locks_is_no_error() {
+        // Linux answers ENOLCK, which has no `ErrorKind`, for some NFS mounts.
+        for error in [Error::from(ErrorKind::Unsupported), Error::other("ENOLCK")] {
+            let error = Cell::new(Some(error));
+            wait_for(Duration::ZERO, || {
+                Err(TryLockError::Error(error.take().expect("tried once")))
+            })
+            .expect("no lock needed");
         }
     }
 }

@@ -38,7 +38,7 @@ pub struct ProjectEngine {
     bus: CommandBus,
     /// The files `bus` was read from or written to.
     disk: DiskState,
-    /// Set while the caller of `lock_for_edit` holds its lock.
+    /// Set while the caller of `lock` holds it.
     edit_lock: Weak<ProjectLock>,
 }
 
@@ -108,18 +108,39 @@ impl ProjectEngine {
         })
     }
 
-    /// Waits for the edits of other processes, reads the Project again, and keeps everyone else
-    /// from editing it until the returned lock is dropped.
+    /// Waits for the edits of other processes, reads the Project again if there were any, and
+    /// keeps everyone else from editing it until the returned lock is dropped.
     ///
     /// Hold it only for the edit itself: other processes wait for it even to open the Project.
     pub fn lock_for_edit(&mut self) -> Result<Arc<ProjectLock>, EngineError> {
+        let lock = self.lock()?;
+        if !self.is_current()? {
+            self.reload()?;
+        }
+        Ok(lock)
+    }
+
+    /// Like [`ProjectEngine::lock_for_edit`], but leaves it to the caller to
+    /// [`reload`](ProjectEngine::reload) a Project that is not current. Until then edits fail.
+    pub fn lock(&mut self) -> Result<Arc<ProjectLock>, EngineError> {
         if let Some(held) = self.edit_lock.upgrade() {
             return Ok(held);
         }
         let lock = Arc::new(ProjectLock::exclusive(&self.project_dir)?);
-        *self = Self::read(&self.project_dir, self.limits)?;
         self.edit_lock = Arc::downgrade(&lock);
         Ok(lock)
+    }
+
+    /// Reads the Project from disk again. On error the engine is as before.
+    pub fn reload(&mut self) -> Result<(), EngineError> {
+        match self.edit_lock.upgrade() {
+            Some(held) => {
+                *self = Self::read(&self.project_dir, self.limits)?;
+                self.edit_lock = Arc::downgrade(&held);
+            }
+            None => *self = Self::open_with_limits(&self.project_dir, self.limits)?,
+        }
+        Ok(())
     }
 
     /// Whether `zonda.json` and the undo history on disk are the ones this engine works on. False

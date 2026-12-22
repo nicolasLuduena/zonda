@@ -554,24 +554,25 @@ fn publish_staged_file_no_replace(
                     std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
                 ) =>
             {
-                if dst_path.exists() {
-                    if explicit_name {
-                        let _ = fs::remove_file(tmp_path);
-                        return Err(MediaError::Doc(DocError::InvalidField {
-                            field: "asset_file_name",
-                            reason: "asset name already in use with different content",
-                        }));
+                match rename_no_replace(tmp_path, &dst_path) {
+                    Ok(()) => return Ok((candidate, true)),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if explicit_name {
+                            let _ = fs::remove_file(tmp_path);
+                            return Err(MediaError::Doc(DocError::InvalidField {
+                                field: "asset_file_name",
+                                reason: "asset name already in use with different content",
+                            }));
+                        }
                     }
-                    continue;
+                    Err(source) => {
+                        let _ = fs::remove_file(tmp_path);
+                        return Err(MediaError::Io {
+                            path: dst_path,
+                            source,
+                        });
+                    }
                 }
-                if let Err(source) = fs::rename(tmp_path, &dst_path) {
-                    let _ = fs::remove_file(tmp_path);
-                    return Err(MediaError::Io {
-                        path: dst_path,
-                        source,
-                    });
-                }
-                return Ok((candidate, true));
             }
             Err(source) => {
                 let _ = fs::remove_file(tmp_path);
@@ -588,6 +589,15 @@ fn publish_staged_file_no_replace(
         field: "asset_file_name",
         reason: "disambiguated asset name already in use with different content",
     }))
+}
+
+/// Moves a file to a name that nobody uses, on a drive without hard links. An empty file holds the
+/// name until the move, so that two imports at once cannot both get it.
+fn rename_no_replace(from: &Path, to: &Path) -> Result<(), std::io::Error> {
+    OpenOptions::new().write(true).create_new(true).open(to)?;
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::remove_file(to);
+    })
 }
 
 fn reject_symlink_child(canonical_assets: &Path, child_name: &str) -> Result<(), MediaError> {
@@ -778,4 +788,27 @@ fn os_reflink_file(src: &Path, dst: &Path) -> ReflinkResult {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn os_reflink_file(_src: &Path, _dst: &Path) -> ReflinkResult {
     ReflinkResult::Unsupported
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moving_without_hard_links_never_replaces_a_file() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        fs::write(&from, b"new").expect("write");
+        fs::write(&to, b"old").expect("write");
+        let err = rename_no_replace(&from, &to).expect_err("the name is taken");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&to).expect("read"), b"old");
+
+        fs::remove_file(&to).expect("remove");
+        rename_no_replace(&from, &to).expect("move");
+        assert_eq!(fs::read(&to).expect("read"), b"new");
+
+        assert!(rename_no_replace(&from, &tmp.path().join("other")).is_err());
+        assert!(!tmp.path().join("other").exists(), "the name is free again");
+    }
 }

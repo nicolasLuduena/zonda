@@ -34,7 +34,7 @@ use zonda_doc::{
     sha256_bytes, validate_identifier, validate_json_depth, validate_label, validate_no_traversal,
 };
 use zonda_engine::EngineError;
-use zonda_media::{ImportOptions, probe_audio, probe_video, smart_media_import};
+use zonda_media::{ImportOptions, import_media_file, probe_audio, probe_video};
 use zonda_plugin::{
     ALLOWED_VIDEO_OUTPUT_EXTENSIONS, HttpAsyncBackendConfig, HttpEndpointPolicy, HttpMethod,
     MEDIA_PROVENANCE_EXT_NAMESPACE, MEDIA_PROVENANCE_SCHEMA_VERSION,
@@ -46,7 +46,7 @@ use zonda_plugin::{
     validate_http_endpoint_url, validate_video_gen_manifest,
 };
 use zonda_proto::{
-    AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, ImageGenPlacement,
+    AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, DocumentDiff, ImageGenPlacement,
     ImageGenRequest, ImageGenResult, InpaintApplyMode, MAX_AUDIO_SYNTH_TEXT_BYTES,
     MAX_VIDEO_GEN_DURATION_SECS, MAX_VIDEO_GEN_PROMPT_BYTES, MIN_VIDEO_GEN_DURATION_SECS,
     MatteApplyMode, MatteSegmentResult, Transaction, VideoGenRequest, VideoGenResult,
@@ -68,9 +68,9 @@ use crate::protocol::{
     MediaJobStartRequest, WsServerMessage,
 };
 use crate::secrets::{UserSecretStore, redact_secrets_in_text};
-use crate::server::{AppState, snapshot_existing_asset_files};
+use crate::server::{AppState, ProjectSession};
 use crate::time::now_rfc3339;
-use crate::tx_commit::commit_with_turn_context;
+use crate::tx_commit::{pre_turn_snapshot_label, record_turn_mutation_and_broadcast};
 
 const MAX_TRACKED_PROJECTS: usize = 64;
 const MAX_TRACKED_JOBS_PER_PROJECT: usize = 64;
@@ -2298,12 +2298,11 @@ async fn import_generated_media_with_rollback(
     asset_id: String,
     asset_file_name: String,
 ) -> Result<(SmartMedia, Option<PathBuf>), DaemonError> {
-    let existing_assets_before = snapshot_existing_asset_files(canonical_dir);
     let dir_for_import = canonical_dir.to_path_buf();
     let src_for_import = temp_artifact_path.to_path_buf();
 
-    let imported: SmartMedia = tokio::task::spawn_blocking(move || {
-        smart_media_import(
+    let imported = tokio::task::spawn_blocking(move || {
+        import_media_file(
             &dir_for_import,
             &src_for_import,
             &asset_id,
@@ -2319,19 +2318,48 @@ async fn import_generated_media_with_rollback(
     })?
     .map_err(DaemonError::Media)?;
 
-    let newly_created_asset = match imported.storage {
-        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
-            let candidate = canonical_dir.join(&imported.asset_path);
-            let existed = existing_assets_before.contains(&candidate)
-                || fs::canonicalize(&candidate)
-                    .ok()
-                    .is_some_and(|canon| existing_assets_before.contains(&canon));
-            if existed { None } else { Some(candidate) }
-        }
-        MediaStorage::PathReference => None,
-    };
+    let newly_created_asset = imported
+        .created_asset
+        .then(|| canonical_dir.join(&imported.media.asset_path));
+    Ok((imported.media, newly_created_asset))
+}
 
-    Ok((imported, newly_created_asset))
+/// Commits the edit that `build` makes for the Project as other processes have left it, or removes
+/// `created_asset`.
+async fn commit_generated_media<T>(
+    state: &AppState,
+    canonical_dir: &Path,
+    session: &mut ProjectSession,
+    created_asset: Option<&Path>,
+    turn_context: Option<&TurnSnapshotContext>,
+    build: impl FnOnce(&Project) -> Result<(Transaction, T), DaemonError>,
+) -> Result<(DocumentDiff, T), DaemonError> {
+    let discard = || {
+        if let Some(created) = created_asset {
+            rollback_imported_asset_file(canonical_dir, created);
+        }
+    };
+    let pre_label = pre_turn_snapshot_label(state, canonical_dir, turn_context).await;
+    let (diff, pre_snapshot, built) = {
+        let _lock = state
+            .lock_session_for_edit(canonical_dir, session)
+            .inspect_err(|_| discard())?;
+        build(session.engine.project())
+            .and_then(|(tx, built)| {
+                let (diff, pre_snapshot) = session.engine.commit_with_pre_snapshot(
+                    tx,
+                    now_rfc3339(),
+                    pre_label.as_deref(),
+                )?;
+                Ok((diff, pre_snapshot, built))
+            })
+            .inspect_err(|_| discard())?
+    };
+    let _ = session.refresh_hashes();
+    let pre_snapshot_id = pre_snapshot.map(|meta| meta.snapshot_id);
+    record_turn_mutation_and_broadcast(state, canonical_dir, &diff, pre_snapshot_id, turn_context)
+        .await;
+    Ok((diff, built))
 }
 
 fn build_provenance_ext_command(
@@ -2670,38 +2698,13 @@ async fn import_and_commit_generated_artifact(
     };
     let asset_file_name = format!("{asset_id}.{ext}");
 
-    let existing_assets_before = snapshot_existing_asset_files(&canonical_dir);
-    let dir_for_import = canonical_dir.clone();
-    let src_for_import = temp_artifact_path.to_path_buf();
-
-    let imported: SmartMedia = tokio::task::spawn_blocking(move || {
-        smart_media_import(
-            &dir_for_import,
-            &src_for_import,
-            &asset_id,
-            ImportOptions {
-                asset_file_name: Some(asset_file_name),
-                is_ai_generated: true,
-            },
-        )
-    })
-    .await
-    .map_err(|err| DaemonError::Transport {
-        reason: format!("Smart Media import task failed: {err}"),
-    })?
-    .map_err(DaemonError::Media)?;
-
-    let newly_created_asset = match imported.storage {
-        MediaStorage::CopiedAsset | MediaStorage::ReflinkedAsset => {
-            let candidate = canonical_dir.join(&imported.asset_path);
-            let existed = existing_assets_before.contains(&candidate)
-                || fs::canonicalize(&candidate)
-                    .ok()
-                    .is_some_and(|canon| existing_assets_before.contains(&canon));
-            if existed { None } else { Some(candidate) }
-        }
-        MediaStorage::PathReference => None,
-    };
+    let (imported, newly_created_asset) = import_generated_media_with_rollback(
+        &canonical_dir,
+        temp_artifact_path,
+        asset_id,
+        asset_file_name,
+    )
+    .await?;
 
     // Re-validate the imported destination file under `<project>/assets/` before committing so
     // any concurrent overwrite of `{output_path}` after initial validation cannot import non-RGBA bytes.
@@ -2759,8 +2762,7 @@ async fn import_and_commit_generated_artifact(
         Option<VideoGenResult>,
     );
 
-    let build_tx = || -> Result<BuiltMediaArtifactTx, DaemonError> {
-        let project = session.engine.project();
+    let build_tx = |project: &Project| -> Result<BuiltMediaArtifactTx, DaemonError> {
         if is_video_gen && imported.kind != MediaKind::Video {
             return Err(DaemonError::InvalidMediaToolRequest {
                 reason: "video_gen artifact did not import as a Video Smart Media asset",
@@ -3047,33 +3049,18 @@ async fn import_and_commit_generated_artifact(
         Ok((tx, placed_meta, prevalidated_matte, prevalidated_video))
     };
 
-    let (tx, placed_meta, mut matte_result, video_result) = match build_tx() {
-        Ok(quad) => quad,
-        Err(err) => {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(err);
-        }
-    };
-
-    let diff = match commit_with_turn_context(
+    let (diff, (placed_meta, mut matte_result, video_result)) = commit_generated_media(
         &ctx.state,
         &canonical_dir,
         &mut session,
-        tx,
+        newly_created_asset.as_deref(),
         turn_context,
+        |project| {
+            let (tx, placed_meta, matte, video) = build_tx(project)?;
+            Ok((tx, (placed_meta, matte, video)))
+        },
     )
-    .await
-    {
-        Ok(diff) => diff,
-        Err(err) => {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(err);
-        }
-    };
+    .await?;
 
     if let Some(res) = matte_result.as_mut() {
         res.revision = Some(diff.revision);
@@ -3798,8 +3785,7 @@ async fn import_and_commit_audio_synth_artifact(
         clip_id: String,
     }
 
-    let build_tx = || -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
-        let project = session.engine.project();
+    let build_tx = |project: &Project| -> Result<(Transaction, Option<PlacementMeta>), DaemonError> {
         let sanitized_params = build_audio_synth_provenance_params(
             &spec.request,
             spec.source_copy_doc_path.as_deref(),
@@ -3932,33 +3918,15 @@ async fn import_and_commit_audio_synth_artifact(
         Ok((tx, placement_meta))
     };
 
-    let (tx, placement_meta) = match build_tx() {
-        Ok(pair) => pair,
-        Err(err) => {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(err);
-        }
-    };
-
-    let diff = match commit_with_turn_context(
+    let (diff, placement_meta) = commit_generated_media(
         &ctx.state,
         &canonical_dir,
         &mut session,
-        tx,
+        newly_created_asset.as_deref(),
         spec.turn_context.as_ref(),
+        build_tx,
     )
-    .await
-    {
-        Ok(diff) => diff,
-        Err(err) => {
-            if let Some(created) = newly_created_asset.as_deref() {
-                rollback_imported_asset_file(&canonical_dir, created);
-            }
-            return Err(err);
-        }
-    };
+    .await?;
 
     let result = AudioSynthResult {
         job_id: ctx.job_id.as_str().to_string(),

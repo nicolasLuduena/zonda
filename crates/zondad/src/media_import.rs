@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MediaStorage, Project, SmartMedia, inspect_missing_media,
-    load_project_dir, validate_asset_file_name, validate_identifier, validate_no_traversal,
+    load_project_dir, sha256_file, validate_asset_file_name, validate_identifier,
+    validate_no_traversal,
 };
-use zonda_engine::{EngineError, ProjectEngine};
+use zonda_engine::{EngineError, ProjectEngine, SnapshotMetadata};
 use zonda_media::{ImportOptions, ImportedFile, MediaError, import_media_file};
 use zonda_proto::{Command, DocumentDiff, Transaction};
 use zonda_render::imported_font;
@@ -18,7 +19,7 @@ use crate::error::DaemonError;
 use crate::protocol::{ImportMediaRequest, ImportMediaResponse};
 use crate::server::AppState;
 use crate::time::now_rfc3339;
-use crate::tx_commit::commit_with_turn_context;
+use crate::tx_commit::{pre_turn_snapshot_label, record_turn_mutation_and_broadcast};
 
 /// Imports through the session of a running daemon and tells its clients.
 pub(crate) async fn import_media_in_state(
@@ -28,28 +29,41 @@ pub(crate) async fn import_media_in_state(
 ) -> Result<ImportMediaResponse, DaemonError> {
     check_request(&req)?;
     let (canonical_dir, session_lock) = state.get_or_open_session(&req.project_dir).await?;
-    let mut session = session_lock.lock().await;
+    let mut session = session_lock.lock_owned().await;
     state.reload_session_and_notify(&canonical_dir, &mut session)?;
 
     let media_id = choose_media_id(&req, session.engine.project())?;
+    let pre_label = pre_turn_snapshot_label(state, &canonical_dir, turn_context).await;
+    let worker_state = state.clone();
     let dir = canonical_dir.clone();
-    let imported = tokio::task::spawn_blocking(move || copy_media_file(&dir, &req, &media_id))
-        .await
-        .map_err(|err| DaemonError::Transport {
-            reason: format!("media import task failed: {err}"),
-        })??;
-
-    let committed = match add_media_transaction(&imported.media) {
-        Ok(tx) => {
-            commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await
-        }
-        Err(err) => Err(err),
-    };
-    let diff = committed.inspect_err(|_| discard_media_file(&canonical_dir, &imported))?;
+    let (session, media, diff, pre_snapshot) = tokio::task::spawn_blocking(move || {
+        let mut imported = copy_media_file(&dir, &req, &media_id)?;
+        let lock = worker_state
+            .lock_session_for_edit(&dir, &mut session)
+            .inspect_err(|_| discard_media_file(&dir, &imported))?;
+        let engine = &mut session.engine;
+        let (diff, pre_snapshot) =
+            commit_media_file(engine, &dir, &req, &mut imported, pre_label.as_deref())?;
+        drop(lock);
+        let _ = session.refresh_hashes();
+        Ok::<_, DaemonError>((session, imported.media, diff, pre_snapshot))
+    })
+    .await
+    .map_err(|err| DaemonError::Transport {
+        reason: format!("media import task failed: {err}"),
+    })??;
+    record_turn_mutation_and_broadcast(
+        state,
+        &canonical_dir,
+        &diff,
+        pre_snapshot.map(|meta| meta.snapshot_id),
+        turn_context,
+    )
+    .await;
     let project = session.engine.project().clone();
     drop(session);
 
-    tokio::task::spawn_blocking(move || describe(&canonical_dir, &project, imported.media, diff))
+    tokio::task::spawn_blocking(move || describe(&canonical_dir, &project, media, diff))
         .await
         .map_err(|err| DaemonError::Transport {
             reason: format!("the media was imported, but describing it failed: {err}"),
@@ -62,32 +76,40 @@ pub fn import_media(req: &ImportMediaRequest) -> Result<ImportMediaResponse, Dae
     check_request(req)?;
     let mut engine = ProjectEngine::open(Path::new(&req.project_dir))?;
     let dir = engine.project_dir().to_path_buf();
-    loop {
-        // Probing and copying can take long, so others may edit the Project meanwhile.
-        let media_id = choose_media_id(req, engine.project())?;
-        let mut imported = copy_media_file(&dir, req, &media_id)?;
+    let media_id = choose_media_id(req, engine.project())?;
+    let mut imported = copy_media_file(&dir, req, &media_id)?;
+    let lock = engine
+        .lock_for_edit()
+        .inspect_err(|_| discard_media_file(&dir, &imported))?;
+    let (diff, _) = commit_media_file(&mut engine, &dir, req, &mut imported, None)?;
+    drop(lock);
+    Ok(describe(&dir, engine.project(), imported.media, diff))
+}
 
-        // Held until a failed import has removed its file, or another import could start to use it.
-        let lock = engine
-            .lock_for_edit()
-            .inspect_err(|_| discard_media_file(&dir, &imported))?;
-        if imported.media.storage != MediaStorage::PathReference
-            && !dir.join(&imported.media.asset_path).is_file()
-        {
-            // The file was there already, from another import that failed and removed it.
-            continue;
+/// Adds a copied file to the Project, or removes it again. Copying can take long, so it happens
+/// without the lock that the caller holds here, and others may have edited the Project meanwhile.
+fn commit_media_file(
+    engine: &mut ProjectEngine,
+    canonical_dir: &Path,
+    req: &ImportMediaRequest,
+    imported: &mut ImportedFile,
+    pre_snapshot_label: Option<&str>,
+) -> Result<(DocumentDiff, Option<SnapshotMetadata>), DaemonError> {
+    let committed = (|| {
+        let media_id = choose_media_id(req, engine.project())?;
+        if !imported.created_asset && imported.media.storage != MediaStorage::PathReference {
+            // The file was there already. If it came from another import that failed, it is gone by
+            // now, and a third one may have taken its name.
+            let file = canonical_dir.join(&imported.media.asset_path);
+            if !sha256_file(&file).is_ok_and(|sha256| sha256 == imported.media.sha256) {
+                *imported = copy_media_file(canonical_dir, req, &media_id)?;
+            }
         }
-        let diff = choose_media_id(req, engine.project())
-            .map_err(DaemonError::from)
-            .and_then(|media_id| {
-                imported.media.id = media_id;
-                let tx = add_media_transaction(&imported.media)?;
-                Ok(engine.commit(tx, now_rfc3339())?)
-            })
-            .inspect_err(|_| discard_media_file(&dir, &imported))?;
-        drop(lock);
-        return Ok(describe(&dir, engine.project(), imported.media, diff));
-    }
+        imported.media.id = media_id;
+        let tx = add_media_transaction(&imported.media)?;
+        Ok(engine.commit_with_pre_snapshot(tx, now_rfc3339(), pre_snapshot_label)?)
+    })();
+    committed.inspect_err(|_| discard_media_file(canonical_dir, imported))
 }
 
 fn check_request(req: &ImportMediaRequest) -> Result<(), DaemonError> {
@@ -321,6 +343,45 @@ mod tests {
         let file = dir.join(&used.media.asset_path);
         rollback_imported_asset_file(&dir, &file);
         assert!(file.is_file(), "the saved Project uses the file");
+    }
+
+    #[test]
+    fn a_shared_file_that_is_gone_or_replaced_is_copied_again() {
+        let (_tmp, dir, req) = setup();
+        for replacement in [None, Some(b"another file".as_slice())] {
+            let first = copy_media_file(&dir, &req, "first").expect("copy");
+            let mut second = copy_media_file(&dir, &req, "second").expect("copy again");
+            assert!(!second.created_asset);
+            discard_media_file(&dir, &first);
+            if let Some(bytes) = replacement {
+                fs::write(dir.join(&first.media.asset_path), bytes).expect("replace");
+            }
+
+            let mut engine = ProjectEngine::open(&dir).expect("open");
+            let _lock = engine.lock_for_edit().expect("lock");
+            commit_media_file(&mut engine, &dir, &req, &mut second, None).expect("import");
+            let file = dir.join(&second.media.asset_path);
+            assert_eq!(sha256_file(&file).expect("read"), second.media.sha256);
+            engine.undo().expect("undo");
+            fs::remove_file(file).expect("clean up");
+        }
+    }
+
+    #[test]
+    fn a_failed_import_removes_its_file() {
+        let (_tmp, dir, mut req) = setup();
+        req.media_id = Some("taken".to_string());
+        let mut late = copy_media_file(&dir, &req, "taken").expect("copy");
+        let file = dir.join(&late.media.asset_path);
+        let mut engine = ProjectEngine::open(&dir).expect("open");
+        let mut other = late.media.clone();
+        other.asset_path = "assets/other.bmp".to_string();
+        fs::copy(&file, dir.join(&other.asset_path)).expect("copy");
+        engine
+            .commit(add_media_transaction(&other).expect("tx"), now_rfc3339())
+            .expect("another import takes the ID");
+        commit_media_file(&mut engine, &dir, &req, &mut late, None).expect_err("ID is taken");
+        assert!(!file.exists());
     }
 
     #[test]

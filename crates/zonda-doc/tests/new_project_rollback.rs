@@ -54,3 +54,25 @@ fn a_file_in_the_way_is_not_touched() {
     }
     assert_eq!(fs::read(&file).expect("file"), b"mine");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_gitignore_stays_a_link() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("proj");
+    fs::create_dir_all(dir.join("dotfiles")).expect("mkdir");
+    let target = dir.join("dotfiles/ignore");
+    fs::write(&target, b"target/\n").expect("write");
+    let link = dir.join(".gitignore");
+    std::os::unix::fs::symlink("dotfiles/ignore", &link).expect("symlink");
+
+    drop(create_project_in_dir(&dir, "Linked", TIMESTAMP).expect("create"));
+    assert_eq!(fs::read(&target).expect("read"), b"target/\n");
+    assert!(link.is_symlink());
+
+    create_project_in_dir(&dir, "Linked", TIMESTAMP)
+        .expect("create")
+        .keep();
+    assert_eq!(fs::read(&target).expect("read"), b"target/\n.zonda/\n");
+    assert!(link.is_symlink());
+}

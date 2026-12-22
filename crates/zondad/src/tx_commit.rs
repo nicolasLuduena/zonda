@@ -40,33 +40,30 @@ pub(crate) async fn commit_with_turn_context(
     transaction: Transaction,
     turn_context: Option<&TurnSnapshotContext>,
 ) -> Result<DocumentDiff, DaemonError> {
-    let pre_label = match turn_context {
-        Some(ctx) => {
-            state
-                .chats
-                .pre_turn_snapshot_label_if_needed(canonical_dir, ctx)
-                .await
-        }
-        None => None,
-    };
+    let pre_label = pre_turn_snapshot_label(state, canonical_dir, turn_context).await;
     let (diff, pre_snap) = session.engine.commit_with_pre_snapshot(
         transaction,
         now_rfc3339(),
         pre_label.as_deref(),
     )?;
     let _ = session.refresh_hashes();
-    if let Some(ctx) = turn_context {
-        state
-            .chats
-            .record_turn_mutation(
-                canonical_dir,
-                ctx,
-                pre_snap.map(|meta| meta.snapshot_id),
-            )
-            .await;
-    }
-    broadcast_diff(state, canonical_dir, &diff);
+    let pre_snapshot_id = pre_snap.map(|meta| meta.snapshot_id);
+    record_turn_mutation_and_broadcast(state, canonical_dir, &diff, pre_snapshot_id, turn_context)
+        .await;
     Ok(diff)
+}
+
+/// Label for the automatic snapshot to take with the next edit, if it is the first of its turn.
+pub(crate) async fn pre_turn_snapshot_label(
+    state: &AppState,
+    canonical_dir: &Path,
+    turn_context: Option<&TurnSnapshotContext>,
+) -> Option<String> {
+    let ctx = turn_context?;
+    state
+        .chats
+        .pre_turn_snapshot_label_if_needed(canonical_dir, ctx)
+        .await
 }
 
 /// Captures an automatic pre-turn snapshot before a non-transaction mutation (undo, redo,
@@ -77,14 +74,7 @@ pub(crate) async fn capture_pre_turn_snapshot(
     session: &mut ProjectSession,
     turn_context: Option<&TurnSnapshotContext>,
 ) -> Result<Option<String>, DaemonError> {
-    let Some(ctx) = turn_context else {
-        return Ok(None);
-    };
-    let Some(label) = state
-        .chats
-        .pre_turn_snapshot_label_if_needed(canonical_dir, ctx)
-        .await
-    else {
+    let Some(label) = pre_turn_snapshot_label(state, canonical_dir, turn_context).await else {
         return Ok(None);
     };
     let meta = session
@@ -93,7 +83,7 @@ pub(crate) async fn capture_pre_turn_snapshot(
     Ok(Some(meta.snapshot_id))
 }
 
-/// Records a committed non-transaction mutation for the active turn and broadcasts its diff.
+/// Records a committed mutation for the active turn and broadcasts its diff.
 pub(crate) async fn record_turn_mutation_and_broadcast(
     state: &AppState,
     canonical_dir: &Path,

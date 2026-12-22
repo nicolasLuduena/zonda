@@ -914,9 +914,14 @@ fn ensure_gitignore_excludes_internals(
     created: &mut CreatedOnDisk,
 ) -> Result<(), DocError> {
     let existing = verify_existing_child_within_root(canonical_dir, GITIGNORE_FILE_NAME)?;
-    let (before, updated_content) = match existing {
+    // `.gitignore` can be a link to a file elsewhere in the folder. Change that file, not the link.
+    let target = existing
+        .as_deref()
+        .and_then(|path| Some((path.parent()?, path.file_name()?.to_str()?)));
+    let (dir, file_name) = target.unwrap_or((canonical_dir, GITIGNORE_FILE_NAME));
+    let (before, updated_content) = match &existing {
         Some(path) => {
-            let raw = read_bounded_file(&path, ParseLimits::default())?;
+            let raw = read_bounded_file(path, ParseLimits::default())?;
             let text =
                 std::str::from_utf8(&raw).map_err(|source| DocError::InvalidUtf8 { source })?;
             if text
@@ -936,11 +941,7 @@ fn ensure_gitignore_excludes_internals(
         None => (None, format!("{GITIGNORE_INTERNALS_ENTRY}\n")),
     };
 
-    let written = write_atomic(
-        canonical_dir,
-        GITIGNORE_FILE_NAME,
-        updated_content.as_bytes(),
-    )?;
+    let written = write_atomic(dir, file_name, updated_content.as_bytes())?;
     created.files.push((written, before));
     Ok(())
 }

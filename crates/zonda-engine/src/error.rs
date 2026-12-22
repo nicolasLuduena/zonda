@@ -68,6 +68,9 @@ pub enum EngineError {
     )]
     ProjectChangedOnDisk,
 
+    #[error("another program has been editing the Project for too long; nothing was written")]
+    ProjectBusy,
+
     #[error("document revision counter overflowed u64")]
     RevisionOverflow,
 
