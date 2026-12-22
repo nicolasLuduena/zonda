@@ -19,6 +19,8 @@ pub(crate) const MAX_CACHED_RUNTIME_PIPELINES: usize = 256;
 
 /// Uniform payload exposed to runtime `.wgsl` filter and transition fragment shaders at
 /// `@group(0) @binding(0)` (96 bytes, 16-byte aligned).
+///
+/// The input textures of these shaders hold straight sRGB color. They return premultiplied color.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub(crate) struct EffectUniforms {

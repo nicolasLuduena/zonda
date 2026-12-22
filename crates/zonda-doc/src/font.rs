@@ -104,18 +104,23 @@ pub struct ImportedFont {
     pub replaces: Vec<String>,
 }
 
-/// Layout box of measured text, and the fallback it needed, if any.
+/// Layout box of measured text, what it paints, and the fallback it needed, if any.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextMeasurement {
-    /// `[width, height]` in canvas pixels.
+    /// `[width, height]` of the layout box in canvas pixels.
     pub size: [f32; 2],
+    /// `[left, top, right, bottom]` in canvas pixels from the top left corner of the layout box:
+    /// the layout box itself, grown to cover a caption's pill, outline and shadow.
+    pub visual_bounds: [f32; 4],
     pub font_fallback: Option<FontFallback>,
 }
 
 impl From<[f32; 2]> for TextMeasurement {
     fn from(size: [f32; 2]) -> Self {
+        let [width, height] = size;
         Self {
             size,
+            visual_bounds: [0.0, 0.0, width, height],
             font_fallback: None,
         }
     }

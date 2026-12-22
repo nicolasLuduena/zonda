@@ -5,7 +5,7 @@ use zonda_doc::{
     FontFallback,
     MAX_CANVAS_DIMENSION, MAX_CAPTION_SCALE, MAX_CAPTION_WORDS_PER_LINE, MAX_FONT_FAMILY_BYTES,
     MAX_FONT_SIZE, MAX_FONT_WEIGHT, MAX_TEXT_LAYER_BYTES, MIN_CAPTION_SCALE, MIN_FONT_SIZE,
-    MIN_FONT_WEIGHT, ShapeGeometry, TextMeasurement, TextStyle, Transform2D, validate_bcp47_language_tag,
+    MIN_FONT_WEIGHT, TextMeasurement, TextStyle, Transform2D, validate_bcp47_language_tag,
     validate_identifier,
 };
 
@@ -553,7 +553,12 @@ impl LayoutMeasurers<'_> {
                 let mut measure_size = |text: &str, language: &str, style: &TextStyle| {
                     (self.measure_text)(text, language, style).map(|measured| measured.size)
                 };
-                measure_caption_via_text_callback(cap, &mut measure_size).map(TextMeasurement::from)
+                let size = measure_caption_via_text_callback(cap, &mut measure_size)?;
+                let mut measured = TextMeasurement::from(size);
+                if cap.has_decorations() {
+                    measured.visual_bounds = estimate_caption_visual_bounds(cap, size);
+                }
+                Ok(measured)
             }
         }
     }
@@ -857,25 +862,15 @@ fn evaluate_shape_layer(
         field: "shape_layer.geometry",
         reason: "shape geometry must be finite, positive, and within canvas bounds",
     })?;
-    let natural_size = match shp.shape.geometry {
-        ShapeGeometry::Rect {
-            width,
-            height,
-            corner_radius: _,
-        }
-        | ShapeGeometry::Ellipse { width, height } => [width, height],
-        ShapeGeometry::Line { x2, y2 } => {
-            let stroke_w = shp
-                .shape
-                .stroke
-                .as_ref()
-                .map(|s| s.width)
-                .filter(|w| w.is_finite() && *w > 0.0)
-                .unwrap_or(1.0);
-            [x2.abs().max(stroke_w), y2.abs().max(stroke_w)]
-        }
-    };
-    let aabb = compute_layer_aabb(natural_size, shp.transform)?;
+    if let Some(stroke) = &shp.shape.stroke {
+        stroke.validate().map_err(|_| ProtoError::InvalidField {
+            field: "shape_layer.stroke",
+            reason: "shape stroke must have a finite, positive, and bounded width and a valid color",
+        })?;
+    }
+    // A horizontal or vertical Line without a stroke has no height or no width.
+    let [width, height] = shp.shape.painted_size();
+    let aabb = compute_rect_aabb(centered_rect(width, height), shp.transform)?;
     push_out_of_bounds(&shp.layer_id, aabb, ctx);
     push_foreground_safe_zone(&shp.layer_id, aabb, ctx);
     Ok(())
@@ -941,6 +936,7 @@ fn evaluate_text_layer(
     validate_diag_layer_id(&txt.layer_id, "text_layer.layer_id")?;
     let TextMeasurement {
         size: [mw, mh],
+        visual_bounds: _,
         font_fallback,
     } = ctx
         .measurers
@@ -985,13 +981,33 @@ fn evaluate_caption_layer(
 
     let TextMeasurement {
         size: [mw, mh],
+        visual_bounds: [left, top, right, bottom],
         font_fallback,
     } = ctx.measurers.measure_caption(cap)?;
     validate_measured_size([mw, mh])?;
     push_font_fallback(layer_id, font_fallback, ctx);
-    let aabb = compute_layer_aabb([mw, mh], cap.transform)?;
 
-    push_text_overflow(layer_id, [mw, mh], cap.max_width, cap.transform, aabb, ctx);
+    // Overflow is about the words. Every other check is about what the viewer sees, which includes
+    // the pill, outline and shadow.
+    let layout_aabb = compute_layer_aabb([mw, mh], cap.transform)?;
+    push_text_overflow(
+        layer_id,
+        [mw, mh],
+        cap.max_width,
+        cap.transform,
+        layout_aabb,
+        ctx,
+    );
+    let (half_w, half_h) = (0.5 * f64::from(mw), 0.5 * f64::from(mh));
+    let aabb = compute_rect_aabb(
+        [
+            f64::from(left) - half_w,
+            f64::from(top) - half_h,
+            f64::from(right) - half_w,
+            f64::from(bottom) - half_h,
+        ],
+        cap.transform,
+    )?;
     push_out_of_bounds(layer_id, aabb, ctx);
     push_title_safe_zone(layer_id, aabb, ctx);
     if !ctx.collector.is_truncated() {
@@ -1077,6 +1093,18 @@ fn validate_caption_bounds(cap: &EvaluatedCaptionLayer) -> Result<(), ProtoError
         });
     }
     Ok(())
+}
+
+/// Caption decorations drawn around the whole layout box.
+///
+/// A text-only callback cannot tell where the glyphs of a word are, so this can report more than
+/// what is drawn, never less.
+fn estimate_caption_visual_bounds(cap: &EvaluatedCaptionLayer, size: [f32; 2]) -> [f32; 4] {
+    let [width, height] = size.map(|side| side.ceil() as i32);
+    let layout_box = [0, 0, width, height];
+    let active_word = cap.active_word_index.map(|_| layout_box);
+    cap.cover_decorations(layout_box, layout_box, active_word)
+        .map(|edge| edge as f32)
 }
 
 fn measure_caption_via_text_callback(
@@ -1450,6 +1478,16 @@ fn compute_layer_aabb(natural_size: [f32; 2], transform: Transform2D) -> Result<
             reason: "layer natural dimensions must be finite and strictly positive",
         });
     }
+    compute_rect_aabb(centered_rect(nw, nh), transform)
+}
+
+fn centered_rect(width: f32, height: f32) -> [f64; 4] {
+    let (half_w, half_h) = (0.5 * f64::from(width), 0.5 * f64::from(height));
+    [-half_w, -half_h, half_w, half_h]
+}
+
+/// Box on the canvas around `[left, top, right, bottom]`, given from the layer's own center.
+fn compute_rect_aabb(rect: [f64; 4], transform: Transform2D) -> Result<Aabb, ProtoError> {
     let Transform2D {
         x,
         y,
@@ -1475,17 +1513,18 @@ fn compute_layer_aabb(natural_size: [f32; 2], transform: Transform2D) -> Result<
         });
     }
 
-    let half_w = 0.5 * f64::from(nw) * f64::from(scale_x.abs());
-    let half_h = 0.5 * f64::from(nh) * f64::from(scale_y.abs());
+    let [left, top, right, bottom] = rect;
+    let (left, right) = (left * f64::from(scale_x), right * f64::from(scale_x));
+    let (top, bottom) = (top * f64::from(scale_y), bottom * f64::from(scale_y));
     let (sin_t, cos_t) = exact_sin_cos_deg(f64::from(rotation_deg));
     let cx = f64::from(x);
     let cy = f64::from(y);
 
     let local_corners = [
-        (-half_w, -half_h),
-        (half_w, -half_h),
-        (-half_w, half_h),
-        (half_w, half_h),
+        (left, top),
+        (right, top),
+        (left, bottom),
+        (right, bottom),
     ];
 
     let mut min_x = f64::INFINITY;
@@ -2697,5 +2736,74 @@ mod tests {
             "wrapping non-word gap span `\" (\"` must NOT cause false TextOverflow: {:?}",
             report.diagnostics
         );
+    }
+
+    #[test]
+    fn caption_decorations_count_without_a_caption_measurer() {
+        use zonda_doc::{CaptionPillScope, CaptionPillStyle};
+
+        let caption = |pill_scope: CaptionPillScope, active_word_index: Option<usize>| {
+            EvaluatedLayer::Caption(EvaluatedCaptionLayer {
+                track_id: "captions".to_string(),
+                active_clip_id: None,
+                active_word_index,
+                full_text: "Hi".to_string(),
+                language: "en".to_string(),
+                mode: CaptionAnimationMode::Pop,
+                font_family: "Liberation Sans".to_string(),
+                font_size: 40.0,
+                alignment: TextAlignment::Center,
+                max_width: None,
+                base_color: ColorRgba::from_u8(255, 255, 255, 255),
+                active_color: ColorRgba::from_u8(255, 255, 255, 255),
+                spoken_color: ColorRgba::from_u8(255, 255, 255, 255),
+                background_pill: Some(CaptionPillStyle {
+                    scope: pill_scope,
+                    color: ColorRgba::from_u8(0, 0, 0, 255),
+                    padding_x: 30.0,
+                    padding_y: 4.0,
+                    corner_radius: 0.0,
+                }),
+                outline: None,
+                shadow: None,
+                words: Vec::new(),
+                // The 100 px wide layout box ends 20 px before the right edge.
+                transform: Transform2D {
+                    x: 930.0,
+                    y: 500.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                    rotation_deg: 0.0,
+                },
+                opacity: 1.0,
+            })
+        };
+        let overshoot = |layer: EvaluatedLayer| {
+            let frame = EvaluatedFrame {
+                composition_id: "comp".to_string(),
+                page_id: None,
+                time: Ticks::ZERO,
+                canvas_width: 1000,
+                canvas_height: 1000,
+                output_width: 1000,
+                output_height: 1000,
+                background: ColorRgba::from_u8(0, 0, 0, 255),
+                layers: vec![layer],
+            };
+            let config = LayoutDiagnosticsConfig::default();
+            evaluate_frame_layout_diagnostics(&frame, &config, |_, _, _| Ok([100.0, 50.0]))
+                .expect("diagnostics")
+                .diagnostics
+                .into_iter()
+                .find_map(|d| match d {
+                    LayoutDiagnostic::OutOfBounds { overshoot_px, .. } => Some(overshoot_px),
+                    _ => None,
+                })
+        };
+
+        assert_eq!(overshoot(caption(CaptionPillScope::Phrase, None)), Some(10.0));
+        assert_eq!(overshoot(caption(CaptionPillScope::ActiveWord, Some(0))), Some(10.0));
+        assert_eq!(overshoot(caption(CaptionPillScope::ActiveWord, None)), None);
+        assert_eq!(overshoot(caption(CaptionPillScope::None, None)), None);
     }
 }

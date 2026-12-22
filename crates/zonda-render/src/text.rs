@@ -19,7 +19,7 @@ use swash::scale::{
 };
 use swash::zeno::Format;
 use zonda_doc::{
-    CaptionAnimationMode, CaptionOutlineStyle, CaptionPillScope, CaptionPillStyle,
+    CaptionAnimationMode, CaptionOutlineStyle, CaptionPillScope,
     CaptionShadowStyle, CaptionWordState, ColorRgba, EvaluatedCaptionLayer, EvaluatedTextLayer,
     FontFallback, FontUsage, ImportedFont, MAX_CANVAS_DIMENSION, MAX_CAPTION_SCALE,
     MAX_CAPTION_WORDS_PER_LINE, MAX_FONT_FAMILY_BYTES, MAX_FONT_SIZE, MAX_FONT_WEIGHT,
@@ -532,8 +532,8 @@ impl TextEngine {
             });
         }
         Ok(TextMeasurement {
-            size: [layout_width, layout_height],
             font_fallback: self.find_font_fallback(&layout, text, &style.font_family),
+            ..TextMeasurement::from([layout_width, layout_height])
         })
     }
 
@@ -541,17 +541,38 @@ impl TextEngine {
         &mut self,
         layer: &EvaluatedCaptionLayer,
     ) -> Result<TextMeasurement, RenderError> {
-        let (layout, _metrics) = self.shape_caption_layout_inner(layer)?;
+        let (layout, metrics) = self.shape_caption_layout_inner(layer)?;
         let [layout_width, layout_height] = compute_text_layout_bounds(&layout, layer.max_width);
         if !layout_width.is_finite() || !layout_height.is_finite() {
             return Err(RenderError::InvalidTextLayer {
                 reason: "Parley produced non-finite caption layout dimensions".to_string(),
             });
         }
-        Ok(TextMeasurement {
-            size: [layout_width, layout_height],
+        let mut measured = TextMeasurement {
             font_fallback: self.find_font_fallback(&layout, &layer.full_text, &layer.font_family),
-        })
+            ..TextMeasurement::from([layout_width, layout_height])
+        };
+        // Decorations follow the drawn glyphs, not the layout box, so the glyphs have to be placed.
+        if layer.has_decorations() {
+            let glyphs = self.place_glyphs(
+                &layout,
+                metrics.glyph_count,
+                MAX_TEXT_TEXTURE_DIMENSION,
+                "caption",
+            )?;
+            if let Some(ink) = CaptionInk::new(layer, &glyphs) {
+                let [left, top, right, bottom] = layer
+                    .cover_decorations(ink.phrase, ink.phrase, ink.active_word(layer))
+                    .map(|edge| edge as f32);
+                measured.visual_bounds = [
+                    left.min(0.0),
+                    top.min(0.0),
+                    right.max(layout_width),
+                    bottom.max(layout_height),
+                ];
+            }
+        }
+        Ok(measured)
     }
 
     pub(crate) fn shape_caption_layer(
@@ -597,65 +618,19 @@ impl TextEngine {
         }
 
         let placed = self.place_glyphs(&layout, metrics.glyph_count, max_dim, "caption")?;
-        let mut word_bounds: Vec<Option<[i32; 4]>> = vec![None; layer.words.len()];
-        let mut phrase_bounds: Option<[i32; 4]> = None;
-        let mut min_x: i32 = 0;
-        let mut min_y: i32 = 0;
-        let mut max_x: i32 = layout_width.ceil() as i32;
-        let mut max_y: i32 = layout_height.ceil() as i32;
-        for glyph in &placed {
-            let word = glyph.word_index().and_then(|i| word_bounds.get_mut(i));
-            for bounds in [Some(&mut phrase_bounds), word].into_iter().flatten() {
-                update_bounds(bounds, glyph.left, glyph.top, glyph.right, glyph.bottom);
-            }
-            min_x = min_x.min(glyph.left);
-            min_y = min_y.min(glyph.top);
-            max_x = max_x.max(glyph.right);
-            max_y = max_y.max(glyph.bottom);
-        }
-
-        if placed.is_empty() {
+        let Some(ink) = CaptionInk::new(layer, &placed) else {
             return Ok(None);
-        }
-
-        // Expand raster texture extent for active pill, outline, and drop shadow.
-        let active_pill_rect = compute_caption_pill_rect(
-            layer.background_pill,
-            phrase_bounds,
-            layer.active_word_index,
-            &word_bounds,
-        );
-        if let Some([px0, py0, px1, py1]) = active_pill_rect {
-            min_x = min_x.min(px0);
-            min_y = min_y.min(py0);
-            max_x = max_x.max(px1);
-            max_y = max_y.max(py1);
-        }
-
-        if let Some(outline) = layer.outline
-            && outline.width_px > 0.0
-            && outline.color.a > 0.0
-            && let Some([gx0, gy0, gx1, gy1]) = phrase_bounds
-        {
-            let r = outline.width_px.ceil() as i32;
-            min_x = min_x.min(gx0.saturating_sub(r));
-            min_y = min_y.min(gy0.saturating_sub(r));
-            max_x = max_x.max(gx1.saturating_add(r));
-            max_y = max_y.max(gy1.saturating_add(r));
-        }
-
-        if let Some(shadow) = layer.shadow
-            && shadow.color.a > 0.0
-            && let Some([gx0, gy0, gx1, gy1]) = phrase_bounds
-        {
-            let ox = shadow.offset_x.round() as i32;
-            let oy = shadow.offset_y.round() as i32;
-            let blur_r = shadow.blur_px.ceil() as i32;
-            min_x = min_x.min(gx0.saturating_add(ox).saturating_sub(blur_r));
-            min_y = min_y.min(gy0.saturating_add(oy).saturating_sub(blur_r));
-            max_x = max_x.max(gx1.saturating_add(ox).saturating_add(blur_r));
-            max_y = max_y.max(gy1.saturating_add(oy).saturating_add(blur_r));
-        }
+        };
+        let [ink_x0, ink_y0, ink_x1, ink_y1] = ink.phrase;
+        let layout_and_glyphs = [
+            ink_x0.min(0),
+            ink_y0.min(0),
+            ink_x1.max(layout_width.ceil() as i32),
+            ink_y1.max(layout_height.ceil() as i32),
+        ];
+        let active_word = ink.active_word(layer);
+        let [min_x, min_y, max_x, max_y] =
+            layer.cover_decorations(layout_and_glyphs, ink.phrase, active_word);
 
         let origin_min_x = min_x.saturating_sub(RASTER_EDGE_PADDING);
         let origin_min_y = min_y.saturating_sub(RASTER_EDGE_PADDING);
@@ -705,9 +680,10 @@ impl TextEngine {
         let mut rgba8 = vec![0u8; total_bytes];
 
         // Pass 1: Background pill (behind phrase or behind active word).
-        if let (Some(pill), Some(rect)) = (layer.background_pill, active_pill_rect)
-            && pill.color.a > 0.0
-        {
+        if let (Some(pill), Some(rect)) = (
+            layer.background_pill,
+            layer.pill_rect(ink.phrase, active_word),
+        ) {
             draw_rounded_rect_over(
                 &mut rgba8,
                 tex_w as usize,
@@ -812,7 +788,7 @@ impl TextEngine {
             let karaoke_sweep_x = if is_karaoke_active {
                 let wb = glyph
                     .word_index()
-                    .and_then(|wi| word_bounds.get(wi))
+                    .and_then(|wi| ink.words.get(wi))
                     .and_then(|b| *b);
                 let prog = word_opt.map_or(0.0, |w| w.progress.clamp(0.0, 1.0));
                 wb.map(|[wx0, _, wx1, _]| {
@@ -1663,29 +1639,29 @@ fn update_bounds(bounds: &mut Option<[i32; 4]>, x0: i32, y0: i32, x1: i32, y1: i
     }
 }
 
-fn compute_caption_pill_rect(
-    pill: Option<CaptionPillStyle>,
-    phrase_bounds: Option<[i32; 4]>,
-    active_word_index: Option<usize>,
-    word_bounds: &[Option<[i32; 4]>],
-) -> Option<[i32; 4]> {
-    let pill = pill?;
-    let base = match pill.scope {
-        CaptionPillScope::None => return None,
-        CaptionPillScope::Phrase => phrase_bounds?,
-        CaptionPillScope::ActiveWord => {
-            let idx = active_word_index?;
-            *word_bounds.get(idx)?.as_ref()?
+/// Boxes `[left, top, right, bottom]` of a caption's drawn glyphs, from the layout origin.
+struct CaptionInk {
+    phrase: [i32; 4],
+    words: Vec<Option<[i32; 4]>>,
+}
+
+impl CaptionInk {
+    /// Returns `None` when no glyph is drawn.
+    fn new(layer: &EvaluatedCaptionLayer, glyphs: &[PlacedGlyph]) -> Option<Self> {
+        let mut phrase = None;
+        let mut words = vec![None; layer.words.len()];
+        for glyph in glyphs {
+            let word = glyph.word_index().and_then(|i| words.get_mut(i));
+            for bounds in [Some(&mut phrase), word].into_iter().flatten() {
+                update_bounds(bounds, glyph.left, glyph.top, glyph.right, glyph.bottom);
+            }
         }
-    };
-    let pad_x = pill.padding_x.round() as i32;
-    let pad_y = pill.padding_y.round() as i32;
-    Some([
-        base[0].saturating_sub(pad_x),
-        base[1].saturating_sub(pad_y),
-        base[2].saturating_add(pad_x),
-        base[3].saturating_add(pad_y),
-    ])
+        phrase.map(|phrase| Self { phrase, words })
+    }
+
+    fn active_word(&self, layer: &EvaluatedCaptionLayer) -> Option<[i32; 4]> {
+        *self.words.get(layer.active_word_index?)?
+    }
 }
 
 fn color_to_u8(c: ColorRgba) -> [u8; 4] {

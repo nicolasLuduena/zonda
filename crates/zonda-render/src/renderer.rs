@@ -11,6 +11,7 @@ use zonda_doc::{
 };
 
 use crate::error::RenderError;
+use crate::file_stamp::FileStamp;
 use crate::fonts::ProjectFonts;
 use crate::image_io::decode_image_file_bounded;
 use crate::text::{
@@ -27,6 +28,7 @@ const SHADER_SOURCE: &str = include_str!("shader.wgsl");
 const YUV420P_SHADER_SOURCE: &str = include_str!("yuv420p.wgsl");
 const EFFECT_VS_SHADER_SOURCE: &str = include_str!("effect_vs.wgsl");
 const SHAPE_SHADER_SOURCE: &str = include_str!("shape.wgsl");
+const STRAIGHT_ALPHA_SHADER_SOURCE: &str = include_str!("straight_alpha.wgsl");
 
 /// Returns the built-in analytic SDF WGSL shader source used to render geometric Shape layers.
 pub fn shape_wgsl_source() -> &'static str {
@@ -58,6 +60,8 @@ const MAX_TEXT_LAYERS_PER_SCENE: usize = 256;
 /// Total GPU memory budget across cached text layer textures (128 MiB).
 const MAX_TEXT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_GUIDE_RECTS: usize = 64;
+/// Empty pixels kept around a filtered Shape, both sides together, for its antialiased edge.
+const SHAPE_AA_MARGIN: u32 = 6;
 const GUIDE_RECT_EPSILON: f32 = 1e-4;
 
 /// Generic normalized rectangular guide overlay drawn on top of a rendered canvas when preview
@@ -289,11 +293,16 @@ struct ShapeUniforms {
 }
 
 struct CachedTexture {
-    width: u32,
-    height: u32,
-    source_path: Option<PathBuf>,
+    /// The file the pixels were read from, or `None` when the caller uploaded them.
+    source: Option<ImageSource>,
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+}
+
+#[derive(PartialEq, Eq)]
+struct ImageSource {
+    path: PathBuf,
+    stamp: FileStamp,
 }
 
 struct CachedYuvTexture {
@@ -375,6 +384,7 @@ struct GpuState {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     yuv_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     shape_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    straight_alpha_pipeline: Option<wgpu::RenderPipeline>,
     runtime_modules: HashMap<RuntimeShaderKey, wgpu::ShaderModule>,
     runtime_pipelines: HashMap<RuntimePipelineKey, wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
@@ -597,7 +607,7 @@ impl SceneRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         media_id: &str,
-        source_path: Option<PathBuf>,
+        source: Option<ImageSource>,
         (width, height): (u32, u32),
         rgba8_srgb: &[u8],
     ) -> Result<(), RenderError> {
@@ -674,9 +684,7 @@ impl SceneRenderer {
         gpu.textures.insert(
             media_id.to_string(),
             CachedTexture {
-                width,
-                height,
-                source_path,
+                source,
                 _texture: texture,
                 bind_group,
             },
@@ -1210,7 +1218,7 @@ impl SceneRenderer {
                         continue;
                     }
 
-                    // Render source (and filters 0..n-1) into an Rgba8Unorm intermediate texture.
+                    // Render source (and filters 0..n-1) into a straight Rgba8Unorm texture.
                     let source_info = render_source_tight_to_rgba8(
                         gpu,
                         device,
@@ -1302,7 +1310,6 @@ impl SceneRenderer {
                         &tr.from,
                         &from_hashes,
                         time_secs,
-                        max_dim,
                     )?;
                     let to_tex = render_transition_input_to_canvas_rgba8(
                         gpu,
@@ -1313,7 +1320,6 @@ impl SceneRenderer {
                         &tr.to,
                         &to_hashes,
                         time_secs,
-                        max_dim,
                     )?;
                     recorded_prepass = true;
 
@@ -1385,13 +1391,17 @@ impl SceneRenderer {
             });
         }
         let resolved = resolve_project_asset_path(project_dir, &layer.asset_path)?;
-        let already_loaded = self.gpu.as_ref().is_some_and(|state| {
-            state.textures.get(&layer.media_id).is_some_and(|tex| {
-                tex.width == layer.source_width
-                    && tex.height == layer.source_height
-                    && tex.source_path.as_deref() == Some(resolved.as_path())
-            })
+        // Read before the pixels: a file replaced while it is being decoded is then decoded again.
+        let source = FileStamp::read(&resolved).map(|stamp| ImageSource {
+            path: resolved.clone(),
+            stamp,
         });
+        let already_loaded = source.is_some()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(|state| state.textures.get(&layer.media_id))
+                .is_some_and(|tex| tex.source == source);
         if already_loaded {
             return Ok(());
         }
@@ -1401,10 +1411,43 @@ impl SceneRenderer {
             device,
             queue,
             &layer.media_id,
-            Some(resolved),
+            source,
             (decoded.width, decoded.height),
             &decoded.pixels,
         )
+    }
+
+    /// Returns `true` when an image file drawn by `layers` was edited or replaced since it was last
+    /// prepared, so callers that skip preparing an unchanged scene know to prepare it again.
+    ///
+    /// Only looks at file metadata, so it is cheap enough to call on every frame.
+    pub fn image_files_changed(&self, layers: &[EvaluatedLayer]) -> bool {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return false;
+        };
+        let changed = |img: &EvaluatedImageLayer| {
+            gpu.textures
+                .get(&img.media_id)
+                .and_then(|tex| tex.source.as_ref())
+                .is_some_and(|source| {
+                    // A file that is gone, maybe only while it is being replaced, keeps its picture.
+                    FileStamp::read(&source.path).is_some_and(|now| now != source.stamp)
+                })
+        };
+        let source_changed =
+            |source: &EvaluatedVisualSource| matches!(source, EvaluatedVisualSource::Image(img) if changed(img));
+        layers.iter().any(|layer| match layer {
+            EvaluatedLayer::Image(img) => changed(img),
+            EvaluatedLayer::Filtered(filtered) => source_changed(&filtered.source),
+            EvaluatedLayer::Transition(tr) => {
+                source_changed(&tr.from.source) || source_changed(&tr.to.source)
+            }
+            EvaluatedLayer::Video(_)
+            | EvaluatedLayer::Text(_)
+            | EvaluatedLayer::Caption(_)
+            | EvaluatedLayer::Shape(_)
+            | EvaluatedLayer::Audio(_) => false,
+        })
     }
 
     /// Shapes a styled multilingual text layer via Parley/HarfRust and returns its layout metrics
@@ -2689,6 +2732,7 @@ impl GpuState {
             pipelines: HashMap::new(),
             yuv_pipelines: HashMap::new(),
             shape_pipelines: HashMap::new(),
+            straight_alpha_pipeline: None,
             runtime_modules: HashMap::new(),
             runtime_pipelines: HashMap::new(),
             sampler,
@@ -3233,7 +3277,26 @@ fn resolve_yuv_lookup_key(
     }
 }
 
+/// Draws `source` alone into a straight-alpha texture of its own size, ready for a filter shader.
 fn render_source_tight_to_rgba8(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    frame: &EvaluatedFrame,
+    source: &EvaluatedVisualSource,
+    max_dim: u32,
+) -> Result<Option<TightSourceRender>, RenderError> {
+    let Some((_, premultiplied, w, h, text_box, transform, opacity)) =
+        draw_source_tight_premultiplied(gpu, device, queue, encoder, frame, source, max_dim)?
+    else {
+        return Ok(None);
+    };
+    let (tex, bg) = convert_to_straight_alpha(gpu, device, encoder, &premultiplied, w, h);
+    Ok(Some((tex, bg, w, h, text_box, transform, opacity)))
+}
+
+fn draw_source_tight_premultiplied(
     gpu: &mut GpuState,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -3565,12 +3628,16 @@ fn render_source_tight_to_rgba8(
         }
         EvaluatedVisualSource::Shape(shape_layer) => {
             shape_layer.validate()?;
-            let (bbox_w, bbox_h) = shape_tight_bbox_size(shape_layer);
-            let w = (bbox_w.ceil().max(1.0) as u32).min(max_dim);
-            let h = (bbox_h.ceil().max(1.0) as u32).min(max_dim);
-            if w == 0 || h == 0 || w > max_dim || h > max_dim {
-                return Err(RenderError::InvalidDimensions { width: w, height: h });
+            let [width, height] = shape_layer
+                .shape
+                .painted_size()
+                .map(|side| side.ceil().max(1.0) as u32);
+            if width > max_dim || height > max_dim {
+                return Err(RenderError::InvalidDimensions { width, height });
             }
+            // Only the empty margin around the Shape may be cut to fit the largest texture.
+            let w = width.saturating_add(SHAPE_AA_MARGIN).min(max_dim);
+            let h = height.saturating_add(SHAPE_AA_MARGIN).min(max_dim);
             gpu.ensure_shape_pipeline(device, target_fmt);
             let (tex, view, bg) = create_intermediate_rgba8_target(
                 device,
@@ -3647,7 +3714,7 @@ fn run_intermediate_filter_pass(
 ) -> Result<(wgpu::Texture, wgpu::BindGroup), RenderError> {
     let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
     gpu.ensure_runtime_pipeline(device, shader_hash, ShaderKind::Filter, target_fmt)?;
-    let (out_tex, out_view, out_bg) = create_intermediate_rgba8_target(
+    let (_, out_view, out_bg) = create_intermediate_rgba8_target(
         device,
         &gpu.texture_bgl,
         &gpu.sampler,
@@ -3706,9 +3773,109 @@ fn run_intermediate_filter_pass(
         pass.set_bind_group(2, &gpu.uniform_bind_group, &[v_offset]);
         pass.draw(0..6, 0..1);
     }
-    Ok((out_tex, out_bg))
+    Ok(convert_to_straight_alpha(
+        gpu, device, encoder, &out_bg, width, height,
+    ))
 }
 
+/// Copies a premultiplied `width` x `height` texture into a straight-alpha one.
+///
+/// Every pre-pass blends premultiplied color, but runtime `.wgsl` shaders sample straight color, as
+/// they do from an image, and premultiply it themselves. Each pre-pass target goes through here
+/// before a shader samples it.
+fn convert_to_straight_alpha(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    premultiplied: &wgpu::BindGroup,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::BindGroup) {
+    let (tex, view, bg) = create_intermediate_rgba8_target(
+        device,
+        &gpu.texture_bgl,
+        &gpu.sampler,
+        "zonda-render straight alpha intermediate",
+        width,
+        height,
+    );
+    let pipeline = gpu
+        .straight_alpha_pipeline
+        .get_or_insert_with(|| create_straight_alpha_pipeline(device, &gpu.texture_bgl));
+    {
+        let mut pass = begin_clear_pass(encoder, &view, "zonda-render straight alpha prepass");
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, premultiplied, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    (tex, bg)
+}
+
+fn create_straight_alpha_pipeline(
+    device: &wgpu::Device,
+    texture_bgl: &wgpu::BindGroupLayout,
+) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("zonda-render straight alpha shader"),
+        source: wgpu::ShaderSource::Wgsl(STRAIGHT_ALPHA_SHADER_SOURCE.into()),
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("zonda-render straight alpha pipeline layout"),
+        bind_group_layouts: &[Some(texture_bgl)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("zonda-render straight alpha pipeline"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Starts a pass that clears `view` to transparent.
+fn begin_clear_pass<'e>(
+    encoder: &'e mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    label: &str,
+) -> wgpu::RenderPass<'e> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Draws a transition input, with its filters, into a straight-alpha texture the size of the canvas.
 #[allow(clippy::too_many_arguments)]
 fn render_transition_input_to_canvas_rgba8(
     gpu: &mut GpuState,
@@ -3719,14 +3886,13 @@ fn render_transition_input_to_canvas_rgba8(
     input: &EvaluatedTransitionInput,
     filter_hashes: &[String],
     time_secs: f32,
-    max_dim: u32,
 ) -> Result<wgpu::Texture, RenderError> {
     let cw = frame.canvas_width;
     let ch = frame.canvas_height;
     let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
     let canvas_params = ViewportDrawParams::full_target(cw, ch, target_fmt, true);
 
-    let (mut cur_tex, view, mut cur_bg) = create_intermediate_rgba8_target(
+    let (_, view, premultiplied) = create_intermediate_rgba8_target(
         device,
         &gpu.texture_bgl,
         &gpu.sampler,
@@ -3884,27 +4050,32 @@ fn render_transition_input_to_canvas_rgba8(
                 pass.draw(0..6, 0..1);
             }
         }
-        EvaluatedVisualSource::Text(_) | EvaluatedVisualSource::Caption(_) => {
-            let _ = max_dim;
-            let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("zonda-render transition clear prepass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
+        EvaluatedVisualSource::Text(text) => {
+            let _ = validate_text_layer(text)?;
+            let label = PreparedLabel {
+                key: TextCacheKey::from_layer(text),
+                layer_id: &text.layer_id,
+                color: text.style.color,
+                transform: text.transform,
+                opacity: text.opacity,
+            };
+            draw_label_on_canvas(gpu, device, queue, encoder, &view, &label, [cw, ch])?;
+        }
+        EvaluatedVisualSource::Caption(caption) => {
+            let _ = validate_caption_layer(caption)?;
+            let label = PreparedLabel {
+                key: TextCacheKey::from_caption_layer(caption),
+                layer_id: &caption.track_id,
+                color: caption.base_color,
+                transform: caption.transform,
+                opacity: caption.opacity,
+            };
+            draw_label_on_canvas(gpu, device, queue, encoder, &view, &label, [cw, ch])?;
         }
     }
 
+    let (mut cur_tex, mut cur_bg) =
+        convert_to_straight_alpha(gpu, device, encoder, &premultiplied, cw, ch);
     for (filter_pass, hash) in input.filters.iter().zip(filter_hashes.iter()) {
         let (next_tex, next_bg) = run_intermediate_filter_pass(
             gpu,
@@ -3923,6 +4094,71 @@ fn render_transition_input_to_canvas_rgba8(
     }
 
     Ok(cur_tex)
+}
+
+/// A Text or Caption layer whose texture is in the text cache.
+struct PreparedLabel<'a> {
+    key: TextCacheKey,
+    layer_id: &'a str,
+    /// Used when the texture is a mask. Captions carry their colors in the texture.
+    color: ColorRgba,
+    transform: Transform2D,
+    opacity: f32,
+}
+
+/// Clears `view` and draws `label` where the plain layer would be on a canvas of `canvas` pixels.
+fn draw_label_on_canvas(
+    gpu: &mut GpuState,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    label: &PreparedLabel<'_>,
+    canvas: [u32; 2],
+) -> Result<(), RenderError> {
+    let target_fmt = wgpu::TextureFormat::Rgba8Unorm;
+    let [canvas_width, canvas_height] = canvas;
+    gpu.ensure_rgba_pipeline(device, target_fmt);
+    let missing = || RenderError::MissingPreparedText {
+        layer_id: label.layer_id.to_string(),
+    };
+
+    let uniform = match gpu.text_textures.get(&label.key).ok_or_else(missing)? {
+        CachedTextEntry::Empty => None,
+        CachedTextEntry::Texture(tex) => Some(LayerUniforms {
+            corners: compute_text_quad_ndc(
+                label.transform,
+                tex.layout_width,
+                tex.layout_height,
+                tex.offset_x,
+                tex.offset_y,
+                tex.width,
+                tex.height,
+                canvas_width,
+                canvas_height,
+                &ViewportDrawParams::full_target(canvas_width, canvas_height, target_fmt, true),
+            ),
+            tint: if tex.is_color {
+                [1.0, 1.0, 1.0, 1.0]
+            } else {
+                color_to_array(label.color)
+            },
+            flags: [label.opacity.clamp(0.0, 1.0), 1.0, 0.0, 0.0],
+        }),
+    };
+    let offset = uniform.map(|uniform| gpu.write_uniform_slot(queue, &uniform));
+
+    let mut pass = begin_clear_pass(encoder, view, "zonda-render transition text input prepass");
+    if let Some(offset) = offset
+        && let Some(CachedTextEntry::Texture(tex)) = gpu.text_textures.get(&label.key)
+        && let Some(pipeline) = gpu.pipelines.get(&target_fmt)
+    {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &gpu.uniform_bind_group, &[offset]);
+        pass.set_bind_group(1, &tex.bind_group, &[]);
+        pass.draw(0..6, 0..1);
+    }
+    Ok(())
 }
 
 fn create_uniform_buffer(
@@ -3979,24 +4215,6 @@ fn create_shape_uniform_buffer(
         }],
     });
     (buffer, bind_group)
-}
-
-fn shape_tight_bbox_size(shape_layer: &EvaluatedShapeLayer) -> (f32, f32) {
-    let stroke_pad = shape_layer.shape.stroke.as_ref().map_or(0.0, |s| s.width);
-    let aa_pad = 6.0;
-    match &shape_layer.shape.geometry {
-        ShapeGeometry::Rect {
-            width,
-            height,
-            corner_radius: _,
-        }
-        | ShapeGeometry::Ellipse { width, height } => {
-            (*width + stroke_pad + aa_pad, *height + stroke_pad + aa_pad)
-        }
-        ShapeGeometry::Line { x2, y2 } => {
-            (x2.abs() + stroke_pad + aa_pad, y2.abs() + stroke_pad + aa_pad)
-        }
-    }
 }
 
 fn build_shape_uniforms(
@@ -4541,5 +4759,93 @@ mod tests {
         assert_eq!(exact_sin_cos_deg(180.0), (0.0, -1.0));
         assert_eq!(exact_sin_cos_deg(270.0), (-1.0, 0.0));
         assert_eq!(exact_sin_cos_deg(-90.0), (-1.0, 0.0));
+    }
+
+    fn write_solid_png(path: &Path, color: [u8; 4]) {
+        let mut png = crate::encode_png_bytes(&crate::RgbaImageBuffer {
+            width: 8,
+            height: 8,
+            pixels: color.repeat(64),
+        })
+        .expect("encode png");
+        // Bytes after the end of a PNG are ignored. They give every color a file of the same size.
+        png.resize(256, 0);
+        std::fs::write(path, png).expect("write png");
+    }
+
+    fn prepared_image() -> (tempfile::TempDir, crate::OffscreenGpu, SceneRenderer, EvaluatedImageLayer)
+    {
+        let project = tempfile::TempDir::new().expect("tempdir");
+        std::fs::create_dir(project.path().join("assets")).expect("assets dir");
+        write_solid_png(&project.path().join("assets/a.png"), [255, 0, 0, 255]);
+        let image = EvaluatedImageLayer {
+            layer_id: "image".to_string(),
+            media_id: "media".to_string(),
+            asset_path: "assets/a.png".to_string(),
+            // Not the size of the file, as when it was replaced without being relinked.
+            source_width: 16,
+            source_height: 16,
+            transform: Transform2D::identity(),
+            opacity: 1.0,
+        };
+        let gpu = crate::OffscreenGpu::new().expect("gpu");
+        let mut renderer = SceneRenderer::new();
+        renderer.ensure_device(gpu.device_key(), gpu.device());
+        prepare(&mut renderer, &gpu, project.path(), &image);
+        (project, gpu, renderer, image)
+    }
+
+    fn prepare(
+        renderer: &mut SceneRenderer,
+        gpu: &crate::OffscreenGpu,
+        project_dir: &Path,
+        image: &EvaluatedImageLayer,
+    ) -> wgpu::Texture {
+        renderer
+            .prepare_single_image_layer(gpu.device(), gpu.queue(), project_dir, image, 4096)
+            .expect("prepare image");
+        let state = renderer.gpu.as_ref().expect("gpu state");
+        state.textures[&image.media_id]._texture.clone()
+    }
+
+    #[test]
+    fn an_unchanged_image_file_is_decoded_once() {
+        let (project, gpu, mut renderer, image) = prepared_image();
+        let first = prepare(&mut renderer, &gpu, project.path(), &image);
+        let second = prepare(&mut renderer, &gpu, project.path(), &image);
+        assert!(first == second, "the image was read and uploaded again");
+        assert!(!renderer.image_files_changed(&[EvaluatedLayer::Image(image)]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_replaced_by_one_of_the_same_size_and_time_is_decoded_again() {
+        let (project, gpu, mut renderer, image) = prepared_image();
+        let first = prepare(&mut renderer, &gpu, project.path(), &image);
+
+        let path = project.path().join("assets/a.png");
+        let before = std::fs::metadata(&path).expect("metadata");
+        let replacement = project.path().join("assets/b.png");
+        write_solid_png(&replacement, [0, 255, 0, 255]);
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .and_then(|file| file.set_modified(before.modified()?))
+            .expect("set modified time");
+        std::fs::rename(&replacement, &path).expect("replace image");
+        let after = std::fs::metadata(&path).expect("metadata");
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().ok(), before.modified().ok());
+
+        assert!(renderer.image_files_changed(&[EvaluatedLayer::Image(image.clone())]));
+        let second = prepare(&mut renderer, &gpu, project.path(), &image);
+        assert!(first != second, "the replaced image was not read");
+    }
+
+    #[test]
+    fn a_missing_image_file_does_not_count_as_changed() {
+        let (project, _gpu, renderer, image) = prepared_image();
+        std::fs::remove_file(project.path().join("assets/a.png")).expect("remove image");
+        assert!(!renderer.image_files_changed(&[EvaluatedLayer::Image(image)]));
     }
 }

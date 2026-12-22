@@ -795,7 +795,9 @@ impl ViewportCompositor {
             page_id: active.page_id.clone(),
             revision: active.revision,
         };
-        if self.prepared.as_ref() != Some(&key) {
+        if self.prepared.as_ref() != Some(&key)
+            || self.renderer.image_files_changed(&active.scene.layers)
+        {
             self.renderer.prepare_scene_from_project(
                 device,
                 queue,
