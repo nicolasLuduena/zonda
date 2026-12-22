@@ -3,10 +3,17 @@ use zonda_doc::MAX_CANVAS_DIMENSION;
 
 use crate::error::MediaError;
 
-/// Most pixels that the sample aspect ratio may stretch a picture to (8192x8192, or 100 MB per
-/// frame). A picture that would get larger is shown smaller instead, so that a tiny file with an
-/// absurd ratio cannot claim gigabytes.
+/// Longest side that the sample aspect ratio may stretch a picture to: the largest texture that the
+/// offline renderer can load. A picture that would get larger is shown smaller instead.
+const MAX_STRETCHED_SIDE: u32 = 8192;
+
+/// Most pixels that the sample aspect ratio may stretch a picture to, or 100 MB per frame. Pictures
+/// coded with a longer side have a longer limit too, and without this one a tiny file with an absurd
+/// ratio could claim gigabytes.
 const MAX_STRETCHED_PIXELS: u64 = 1 << 26;
+
+/// Most times that the sample aspect ratio may widen a picture. FFmpeg cannot scale much further.
+const MAX_STRETCH: u32 = 4096;
 
 /// Source rows that are turned together. Level 1 caches hold at least 8 lines per set.
 const TRANSPOSED_ROWS: usize = 8;
@@ -74,7 +81,7 @@ impl Orientation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayGeometry {
     /// Size after applying the sample aspect ratio and before applying `orientation`. Smaller than
-    /// that if it would exceed [`MAX_STRETCHED_PIXELS`] or [`MAX_CANVAS_DIMENSION`].
+    /// that if it would exceed [`MAX_STRETCHED_SIDE`] or [`MAX_STRETCHED_PIXELS`].
     pub(crate) square_width: u32,
     pub(crate) square_height: u32,
     pub(crate) orientation: Orientation,
@@ -128,11 +135,8 @@ impl DisplayGeometry {
             _ => (1, 1),
         };
         let stretched_width = ((u64::from(coded_width) * num + den / 2) / den).max(1);
-        let (square_width, square_height) = if num > den {
-            fit_stretched(stretched_width, coded_height)
-        } else {
-            (u32::try_from(stretched_width).unwrap_or(u32::MAX), coded_height)
-        };
+        let (square_width, square_height) =
+            fit_stretched(stretched_width, coded_width, coded_height);
         Ok(Self {
             square_width,
             square_height,
@@ -151,19 +155,26 @@ impl DisplayGeometry {
 }
 
 /// Shrinks a stretched size to the limits, keeping its proportions as far as whole pixels allow.
-fn fit_stretched(width: u64, height: u32) -> (u32, u32) {
-    let max_side = u64::from(MAX_CANVAS_DIMENSION);
-    let full_height = u64::from(height);
-    if width <= max_side && width * full_height <= MAX_STRETCHED_PIXELS {
-        return (u32::try_from(width).unwrap_or(MAX_CANVAS_DIMENSION), height);
+/// Pictures that are coded larger than the limits only have to stay within their coded size.
+fn fit_stretched(width: u64, coded_width: u32, coded_height: u32) -> (u32, u32) {
+    let max_width = MAX_STRETCHED_SIDE
+        .max(coded_width)
+        .max(coded_height)
+        .min(coded_width.saturating_mul(MAX_STRETCH));
+    let max_pixels = MAX_STRETCHED_PIXELS.max(u64::from(coded_width) * u64::from(coded_height));
+    if let Ok(width) = u32::try_from(width)
+        && width <= max_width
+        && u64::from(width) * u64::from(coded_height) <= max_pixels
+    {
+        return (width, coded_height);
     }
-    let (wide, tall) = (u128::from(width), u128::from(height.max(1)));
-    let widest = (u128::from(MAX_STRETCHED_PIXELS) * wide / tall).isqrt();
-    let fitted_width = widest.clamp(1, u128::from(max_side));
+    let (wide, tall) = (u128::from(width.max(1)), u128::from(coded_height.max(1)));
+    let widest = (u128::from(max_pixels) * wide / tall).isqrt();
+    let fitted_width = widest.clamp(1, u128::from(max_width));
     let fitted_height = (fitted_width * tall / wide).max(1);
     (
-        u32::try_from(fitted_width).unwrap_or(MAX_CANVAS_DIMENSION),
-        u32::try_from(fitted_height).unwrap_or(height),
+        u32::try_from(fitted_width).unwrap_or(max_width),
+        u32::try_from(fitted_height).unwrap_or(coded_height),
     )
 }
 
@@ -344,15 +355,23 @@ mod tests {
 
     #[test]
     fn pictures_stretched_past_the_limits_are_shown_smaller_in_the_same_shape() {
-        // 16384x4320 has too many pixels, and 24576x1080 is too wide.
-        assert_eq!(square_size(8192, 4320, (2, 1)), Some((15_953, 4206)));
-        assert_eq!(square_size(8192, 1080, (3, 1)), Some((16_384, 720)));
-        assert_eq!(square_size(16_384, 4096, (4, 3)), Some((16_384, 3072)));
+        // No side gets longer than the offline renderer can load.
+        assert_eq!(square_size(8192, 4320, (2, 1)), Some((8192, 2160)));
+        assert_eq!(square_size(7680, 4320, (4, 3)), Some((8192, 3456)));
+        assert_eq!(square_size(322, 182, (100, 1)), Some((8192, 46)));
         // Sizes within the limits are exact.
         assert_eq!(square_size(4096, 8192, (2, 1)), Some((8192, 8192)));
-        // Large pictures that are not stretched stay as they are.
+        assert_eq!(square_size(3840, 2160, (4, 3)), Some((5120, 2160)));
+    }
+
+    #[test]
+    fn pictures_coded_larger_than_the_limits_keep_their_longest_side() {
         assert_eq!(square_size(16_384, 8192, (1, 1)), Some((16_384, 8192)));
         assert_eq!(square_size(16_384, 8192, (3, 4)), Some((12_288, 8192)));
+        assert_eq!(square_size(16_384, 4096, (4, 3)), Some((16_384, 3072)));
+        // A ratio that adds no whole pixel changes nothing, and one that adds a few changes little.
+        assert_eq!(square_size(16_384, 8192, (100_001, 100_000)), Some((16_384, 8192)));
+        assert_eq!(square_size(16_384, 8192, (10_001, 10_000)), Some((16_384, 8191)));
     }
 
     #[test]
@@ -364,8 +383,9 @@ mod tests {
                 let allowed = 1..=MAX_CANVAS_DIMENSION;
                 assert!(allowed.contains(&shown_width) && allowed.contains(&shown_height));
                 let pixels = u64::from(shown_width) * u64::from(shown_height);
+                let coded_pixels = u64::from(width) * u64::from(height);
                 assert!(
-                    sar.0 < sar.1 || pixels <= MAX_STRETCHED_PIXELS,
+                    pixels <= MAX_STRETCHED_PIXELS.max(coded_pixels),
                     "{width}x{height} at {sar:?} became {shown_width}x{shown_height}"
                 );
             }

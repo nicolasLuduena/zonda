@@ -851,6 +851,8 @@ impl VideoPlaybackController {
                 self.deferred_open = false;
                 self.pending_open_target = None;
                 self.clear_pending_open_slot();
+                // The cancelled open may have been the one that works.
+                self.unopenable_path = None;
             }
             self.active_cache_key = None;
             self.active_clip_id = None;
@@ -1120,7 +1122,11 @@ mod tests {
     }
 
     /// A controller that starts at zero and plays when ticked.
-    fn playing_controller(project: &Project, headless: bool) -> VideoPlaybackController {
+    fn playing_controller(
+        project: &Project,
+        headless: bool,
+        settle_initial: bool,
+    ) -> VideoPlaybackController {
         VideoPlaybackController::open_for_project_with_settle(
             Path::new("/nonexistent/playback-unit-test"),
             project,
@@ -1131,7 +1137,7 @@ mod tests {
             true,
             WakeupSlot::new(),
             headless,
-            true,
+            settle_initial,
         )
         .expect("timed controller")
     }
@@ -1156,7 +1162,7 @@ mod tests {
     fn a_decoder_whose_worker_died_is_replaced_by_a_seek_and_not_by_playback() {
         let fixture = v1_fixture_path();
         let project = make_timed_video_project(&fixture);
-        let mut controller = playing_controller(&project, true);
+        let mut controller = playing_controller(&project, true, true);
         controller.decoder = Some(dead_decoder(&fixture));
         let opens = controller.stream_generation;
 
@@ -1171,14 +1177,20 @@ mod tests {
         assert_eq!(frame.pts, Ticks::from_millis(500).expect("500ms"));
     }
 
-    #[test]
-    fn a_file_that_does_not_open_is_tried_again_by_a_seek_and_not_by_playback() {
-        let tmp = tempfile::TempDir::new().expect("tempdir");
+    /// Copies a file that no decoder opens. Tests repair it by copying a good one over it.
+    fn unopenable_clip(tmp: &tempfile::TempDir) -> PathBuf {
         let clip = std::fs::canonicalize(tmp.path()).expect("tmp").join("clip.mkv");
         let far_start = v1_fixture_path().with_file_name("media_far_start.mkv");
         std::fs::copy(far_start, &clip).expect("copy clip");
+        clip
+    }
+
+    #[test]
+    fn a_file_that_does_not_open_is_tried_again_by_a_seek_and_not_by_playback() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let clip = unopenable_clip(&tmp);
         let project = make_timed_video_project(&clip);
-        let mut controller = playing_controller(&project, false);
+        let mut controller = playing_controller(&project, false, true);
         assert!(controller.last_error().is_some());
 
         // From now on every attempt to open the file works, and so would be counted.
@@ -1191,6 +1203,57 @@ mod tests {
         assert_eq!(controller.last_error(), None);
         tick_for_a_while(&mut controller, &project);
         assert_eq!(controller.stream_generation, 1);
+    }
+
+    #[test]
+    fn a_file_that_does_not_open_in_the_background_is_not_tried_again_by_playback() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let clip = unopenable_clip(&tmp);
+        let project = make_timed_video_project(&clip);
+        let mut controller = playing_controller(&project, false, false);
+        controller.pause();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while controller.last_error().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the open never failed");
+            controller.tick(&project, 0.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        std::fs::copy(v1_fixture_path(), &clip).expect("repair clip");
+        controller.play();
+        tick_for_a_while(&mut controller, &project);
+        assert_eq!(controller.stream_generation, 0, "opened during playback");
+    }
+
+    #[test]
+    fn a_repaired_file_plays_after_a_gap_cancelled_its_open() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let clip = unopenable_clip(&tmp);
+        let mut project = make_timed_video_project(&clip);
+        // The clip fills the first of two seconds.
+        let composition = project.compositions.get_mut("comp-timed").expect("composition");
+        let zonda_doc::CompositionKind::Timed { timeline } = &mut composition.body else {
+            panic!("expected a timed composition");
+        };
+        timeline.tracks[0].clips[0].duration = Ticks::from_seconds(1).expect("1s");
+        let mut controller = playing_controller(&project, false, true);
+        assert!(controller.last_error().is_some());
+
+        std::fs::copy(v1_fixture_path(), &clip).expect("repair clip");
+        assert!(controller.sync_project(Path::new("/nonexistent"), &project, 2));
+        assert!(controller.pending_open_target.is_some());
+        // As if a thread were still opening the file.
+        controller.deferred_open = false;
+
+        controller.tick(&project, 0.0);
+        controller.tick(&project, 1.5);
+        assert!(controller.pending_open_target.is_none(), "the gap cancels the open");
+        assert_eq!(controller.stream_generation, 0);
+
+        // Playback starts over at two seconds.
+        controller.tick(&project, 2.1);
+        assert_eq!(controller.stream_generation, 1);
+        assert_eq!(controller.last_error(), None);
     }
 
     #[test]

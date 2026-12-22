@@ -1541,6 +1541,24 @@ mod tests {
     }
 
     #[test]
+    fn tiny_pictures_with_absurd_aspect_ratios_still_convert() {
+        for (width, height) in [(1, 1), (2, 2), (3, 2), (1, 16), (2, 16)] {
+            for sar in [(100_000, 1), (i32::MAX, 1), (1, i32::MAX)] {
+                let geometry = DisplayGeometry::new(width, height, sar, Default::default())
+                    .expect("in bounds");
+                let picture = DecodedPicture {
+                    pts: Ticks::ZERO,
+                    av_frame: solid_frame(Pixel::YUV420P, width, height, 90),
+                };
+                let frame = FrameConverter::new(&probe(ColorRange::Limited), geometry)
+                    .convert_new(&picture)
+                    .unwrap_or_else(|err| panic!("{width}x{height} at {sar:?}: {err}"));
+                assert_eq!((frame.width, frame.height), geometry.display_size());
+            }
+        }
+    }
+
+    #[test]
     fn picture_squeezed_to_a_single_column_still_converts() {
         let geometry =
             DisplayGeometry::new(16, 16, (1, i32::MAX), Default::default()).expect("in bounds");

@@ -90,8 +90,8 @@ fn clip_stretched_past_the_size_limit_imports_and_shows_smaller() {
 
     let media = smart_media_import(&project_dir, &clip, "wide", ImportOptions::default())
         .expect("import 8192x4320 with 2:1 samples");
-    // 16384x4320, made smaller to stay within 8192x8192 pixels.
-    assert_eq!((media.width, media.height), (15_953, 4206));
+    // 16384x4320, made smaller so that no side is longer than 8192.
+    assert_eq!((media.width, media.height), (8192, 2160));
 
     let frame = decode_frame_at(&clip, Ticks::ZERO).expect("decode");
     assert_eq!((frame.width, frame.height), (media.width, media.height));
