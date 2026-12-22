@@ -170,9 +170,9 @@ const BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long a headless run waits for an agent install; the daemon gives npm ten minutes.
 const AGENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(630);
-const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
-/// Longest a `--settle` capture waits for the shell to settle. Then the run fails.
-const HEADLESS_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a headless run waits for `zondad` to answer. The daemon writes to disk before it answers,
+/// and a busy disk can take seconds. A `--settle` capture that still waits after this fails the run.
+const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCARD_REPEAT_GUARD: Duration = Duration::from_millis(500);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_TIMELINE_PIXELS: usize = 256;
@@ -10844,7 +10844,7 @@ fn on_quit_cleanup(s: &mut ShellState, cleanup: QuitCleanup, _tx: &mut Tx) {
 
 /// The readiness check behind `--settle`. Rune captures anyway when its own limit passes, which
 /// would show up as an unrelated failure later on, so this ends the run at
-/// [`HEADLESS_SETTLE_TIMEOUT`] and says what did not arrive. Rune calls it only for headless
+/// [`HEADLESS_ACTION_TIMEOUT`] and says what did not arrive. Rune calls it only for headless
 /// `--settle` runs.
 fn settle_or_fail() -> impl FnMut(&ShellState) -> bool {
     let mut waiting_since: Option<Instant> = None;
@@ -10854,10 +10854,10 @@ fn settle_or_fail() -> impl FnMut(&ShellState) -> bool {
             waiting_since = None;
             return true;
         }
-        if waiting_since.get_or_insert_with(Instant::now).elapsed() >= HEADLESS_SETTLE_TIMEOUT {
+        if waiting_since.get_or_insert_with(Instant::now).elapsed() >= HEADLESS_ACTION_TIMEOUT {
             eprintln!(
                 "zonda-ui: --settle gave up after {} s, still waiting for: {}",
-                HEADLESS_SETTLE_TIMEOUT.as_secs(),
+                HEADLESS_ACTION_TIMEOUT.as_secs(),
                 waiting_for.join(", ")
             );
             std::process::exit(1);
@@ -10906,7 +10906,7 @@ pub fn run_shell() {
             updater.set_app_focused(focused);
         }
     })
-    .settle_ready(HEADLESS_SETTLE_TIMEOUT * 2, settle_or_fail())
+    .settle_ready(HEADLESS_ACTION_TIMEOUT * 2, settle_or_fail())
     .on_quit_request_with_reason(on_quit_request)
     .on_quit_cleanup(Duration::from_secs(10), on_quit_cleanup);
 
