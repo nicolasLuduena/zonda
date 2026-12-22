@@ -43,7 +43,7 @@ use zonda_plugin::{
     ParsedHttpEndpointUrl, SubprocessBackendConfig, is_forbidden_endpoint_ip,
     is_sensitive_key_name, is_supported_audio_synth_extension, parse_validated_download_url,
     parse_validated_http_endpoint_url, read_media_provenance_ext, validate_http_download_url,
-    validate_video_gen_manifest,
+    validate_http_endpoint_url, validate_video_gen_manifest,
 };
 use zonda_proto::{
     AudioSynthRequest, AudioSynthResult, Command as ProtoCommand, ImageGenPlacement,
@@ -2093,14 +2093,15 @@ where
         }
     };
 
-    let (submit_url, submit_url_mode) = if cfg.submit.url.contains("{voice_id}") {
+    let submit_url = if cfg.submit.url.contains("{voice_id}") {
         let encoded_voice =
             validate_url_path_voice_id(params.get("voice_id").and_then(Value::as_str))?;
         let expanded = cfg.submit.url.replace("{voice_id}", &encoded_voice);
+        validate_http_endpoint_url(&expanded, http_policy)?;
         validate_no_dot_url_path_segments(&expanded)?;
-        (expanded, HttpUrlMode::ExpandedEndpoint)
+        expanded
     } else {
-        (cfg.submit.url.clone(), HttpUrlMode::ManifestEndpoint)
+        cfg.submit.url.clone()
     };
 
     if env.is_cancelled() {
@@ -2109,7 +2110,7 @@ where
 
     let submit_bytes = match send_bounded_http_request(
         &submit_url,
-        submit_url_mode,
+        HttpUrlMode::ManifestEndpoint,
         cfg.submit.method,
         &submit_headers,
         submit_body_bytes,
@@ -2141,7 +2142,7 @@ where
             validate_remote_job_id(&remote_job_id)?;
             (
                 poll_spec.url_template.replace("{job_id}", &remote_job_id),
-                HttpUrlMode::ExpandedEndpoint,
+                HttpUrlMode::PollWithJobId,
             )
         } else {
             (
@@ -4830,9 +4831,10 @@ fn render_body_template_inner(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HttpUrlMode {
     ManifestEndpoint,
-    /// A manifest endpoint with `{voice_id}` or `{job_id}` filled in. Its literal text passed the
-    /// credential check when the manifest loaded; an id that resembles a token must not fail a job.
-    ExpandedEndpoint,
+    /// A poll endpoint with the provider's `{job_id}` filled in. Its literal text passed the
+    /// credential check when the manifest loaded; an id that resembles a key must not fail a job
+    /// that was already submitted.
+    PollWithJobId,
     PresignedDownload,
 }
 
@@ -4936,7 +4938,7 @@ async fn send_bounded_http_request_with_tls(
     }
     let parsed = match url_mode {
         HttpUrlMode::ManifestEndpoint => parse_validated_http_endpoint_url(url, policy)?,
-        HttpUrlMode::ExpandedEndpoint | HttpUrlMode::PresignedDownload => {
+        HttpUrlMode::PollWithJobId | HttpUrlMode::PresignedDownload => {
             parse_validated_download_url(url, policy)?
         }
     };
@@ -7725,16 +7727,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_async_voice_and_job_ids_resembling_credentials_do_not_fail_the_job() {
+    async fn http_async_accepts_slovak_voice_ids_and_key_shaped_provider_job_ids() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
         let addr = listener.local_addr().expect("local addr");
         let router = axum::Router::new()
             .route(
                 "/tts/sk-lukas",
-                axum::routing::post(|| async { axum::Json(json!({ "id": "sk-job-1" })) }),
+                axum::routing::post(|| async {
+                    axum::Json(json!({ "id": "sk-0123456789abcdef0123456789abcdef" }))
+                }),
             )
             .route(
-                "/jobs/sk-job-1",
+                "/jobs/sk-0123456789abcdef0123456789abcdef",
                 axum::routing::get(|| async {
                     axum::Json(json!({ "status": "done", "audio": "UklGRg==" }))
                 }),
@@ -7796,9 +7800,62 @@ mod tests {
         server.abort();
         assert!(
             matches!(outcome, Ok(ExecutionOutcome::Artifact(_))),
-            "ids resembling credentials must not fail the job: {:?}",
+            "these ids must not fail the job: {:?}",
             outcome.err()
         );
+    }
+
+    #[tokio::test]
+    async fn http_async_refuses_to_send_a_key_pasted_as_voice_id() {
+        for url in [
+            "http://127.0.0.1:9/tts/{voice_id}",
+            "http://127.0.0.1:9/tts?voice={voice_id}",
+        ] {
+            let cfg = HttpAsyncBackendConfig {
+                submit: zonda_plugin::HttpSubmitSpec {
+                    url: url.to_string(),
+                    method: HttpMethod::Post,
+                    headers: BTreeMap::new(),
+                    body_template: json!({}),
+                    job_id_path: None,
+                },
+                poll: None,
+                result: zonda_plugin::HttpResultSpec {
+                    result_url_path: None,
+                    result_base64_path: Some("audio".to_string()),
+                    output_extension: "wav".to_string(),
+                },
+                timeout_ms: 10_000,
+                max_response_bytes: 1024 * 1024,
+                max_download_bytes: 1024 * 1024,
+            };
+            let project = tempfile::TempDir::new().expect("tempdir");
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let mut env = HttpAsyncExecEnv {
+                canonical_dir: project.path(),
+                http_policy: HttpEndpointPolicy::allow_loopback_for_tests(),
+                cancel_rx,
+                on_progress: |_| true,
+            };
+            let outcome = execute_http_async_job_with_env(
+                &mut env,
+                MediaToolKind::AudioSynth,
+                &cfg,
+                &BTreeMap::from([(
+                    "voice_id".to_string(),
+                    json!("sk-live-FAKE0000FAKE0000FAKE"),
+                )]),
+                None,
+                ResolvedVideoRefPaths::default(),
+                &UserSecretStore::new(),
+                &mut Vec::new(),
+            )
+            .await;
+            // A request that was sent would fail with `Transport` instead: nothing listens there.
+            let err = outcome.err().expect("key-shaped voice_id must be refused");
+            assert!(matches!(err, DaemonError::Plugin(_)), "`{url}`: {err:?}");
+            assert!(!err.to_string().contains("FAKE0000"), "error echoed the key");
+        }
     }
 
     #[tokio::test]

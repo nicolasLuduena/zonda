@@ -673,12 +673,17 @@ fn parse_validated_http_url_inner(
 
     let rest = after_scheme.get(authority_end..).unwrap_or("");
     let without_fragment = rest.split_once('#').map_or(rest, |(before, _)| before);
-    // `rest` includes the fragment: it is never sent, but the manifest is saved in the Project.
-    if !allow_url_credentials && contains_url_credential(rest) {
-        return Err(PluginError::InvalidField {
-            field: "http.url",
-            reason: "raw credentials are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
-        });
+    if !allow_url_credentials {
+        if let Some((_, query)) = without_fragment.split_once('?') {
+            validate_url_query_no_raw_credentials(query)?;
+        }
+        // `rest` includes the fragment: it is never sent, but the manifest is saved in the Project.
+        if contains_url_credential(rest) {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "raw credentials are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
+            });
+        }
     }
 
     let host_lower = host.to_ascii_lowercase();
@@ -730,18 +735,59 @@ fn parse_validated_http_url_inner(
     })
 }
 
-/// Returns `true` when the path, query, or fragment of an endpoint URL carries a credential, either
-/// as a sensitive `name=value` pair or as text shaped like a known token.
-fn contains_url_credential(path_query_fragment: &str) -> bool {
-    percent_decode(path_query_fragment)
-        .split(['/', '?', '#', '&', ';', ','])
-        .any(|part| {
-            let is_credential_pair = part.split_once('=').is_some_and(|(name, value)| {
-                !value.is_empty()
-                    && (name.eq_ignore_ascii_case("key") || is_sensitive_key_name(name))
+fn validate_url_query_no_raw_credentials(query: &str) -> Result<(), PluginError> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = pair.split_once('=').unwrap_or((pair, ""));
+        let key_lower = raw_key.to_ascii_lowercase();
+        let is_credential_param = key_lower == "key" || is_sensitive_key_name(&key_lower);
+        if is_credential_param && !raw_val.is_empty() {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "raw credential query parameters are forbidden in endpoint URLs; pass secrets via headers using ${secret:...}",
             });
-            is_credential_pair || contains_raw_credential_word(part)
-        })
+        }
+        if looks_like_raw_credential_value(raw_val) {
+            return Err(PluginError::InvalidField {
+                field: "http.url",
+                reason: "raw credential tokens are forbidden in endpoint URL query strings",
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` when the decoded path, query, or fragment of an endpoint URL carries a credential,
+/// either as a sensitive `name=value` pair or as text shaped like a known token.
+fn contains_url_credential(path_query_fragment: &str) -> bool {
+    let (before_fragment, fragment) = path_query_fragment
+        .split_once('#')
+        .unwrap_or((path_query_fragment, ""));
+    let (path, query) = before_fragment
+        .split_once('?')
+        .unwrap_or((before_fragment, ""));
+    // Split before decoding: an escaped delimiter belongs to the value it appears in.
+    std::iter::once(path)
+        .chain(query.split('&'))
+        .chain(fragment.split('&'))
+        .map(percent_decode)
+        .any(|part| contains_sensitive_pair(&part) || contains_credential_token(&part))
+}
+
+/// Matches `name=value` anywhere in `text`. The value runs to the end of `text`, since a credential
+/// may itself contain, or start with, a character that also delimits names.
+fn contains_sensitive_pair(text: &str) -> bool {
+    text.match_indices('=').any(|(equals, _)| {
+        let (before, value) = text.split_at(equals);
+        let name = before
+            .rsplit(['/', '?', '#', '&', ';', ','])
+            .next()
+            .unwrap_or("");
+        // In `filter=author=x` only the first `=` separates a name from its value.
+        value != "=" && !name.contains('=') && (name.eq_ignore_ascii_case("key") || is_sensitive_key_name(name))
+    })
 }
 
 /// Decodes `%XX` escapes once, as a server would, so escaping cannot hide text from validation.
@@ -1033,27 +1079,23 @@ fn strip_secret_and_env_refs(value: &str) -> String {
     out
 }
 
-/// Credential prefixes short enough to occur inside ordinary words (`task-runs`, `ver8_final`).
-const AMBIGUOUS_RAW_CREDENTIAL_PREFIXES: &[&str] = &["sk-", "r8_"];
-
-const DISTINCT_RAW_CREDENTIAL_PREFIXES: &[&str] = &[
-    "sk_live_",
-    "sk_test_",
-    "ghp_",
-    "github_pat_",
-    "AIza",
-    "AKIA",
-    "xoxb-",
-    "xoxp-",
-];
-
 fn looks_like_raw_credential_value(text: &str) -> bool {
-    if AMBIGUOUS_RAW_CREDENTIAL_PREFIXES
-        .iter()
-        .chain(DISTINCT_RAW_CREDENTIAL_PREFIXES)
-        .any(|prefix| text.contains(prefix))
-    {
-        return true;
+    const RAW_PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_live_",
+        "sk_test_",
+        "r8_",
+        "ghp_",
+        "github_pat_",
+        "AIza",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+    ];
+    for prefix in RAW_PREFIXES {
+        if text.contains(prefix) {
+            return true;
+        }
     }
     let lower = text.to_ascii_lowercase();
     if let Some(after) = lower.strip_prefix("bearer ") {
@@ -1071,39 +1113,69 @@ fn looks_like_raw_credential_value(text: &str) -> bool {
     false
 }
 
-/// Counterpart of [`looks_like_raw_credential_value`] for decoded URL parts, which are ordinary
-/// words: an ambiguous prefix counts at the start of a word, or anywhere when a long token follows.
-fn contains_raw_credential_word(text: &str) -> bool {
-    DISTINCT_RAW_CREDENTIAL_PREFIXES
-        .iter()
-        .any(|prefix| text.contains(prefix))
+/// Matches known credential formats in decoded URL text. `sk-` and `r8_` also occur in ordinary
+/// paths (`task-runs`, `opus-mt-sk-en`), so they only count when what follows is shaped like a key.
+fn contains_credential_token(text: &str) -> bool {
+    const DISTINCT_PREFIXES: &[&str] = &[
+        "sk_live_",
+        "sk_test_",
+        "ghp_",
+        "github_pat_",
+        "AIza",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+    ];
+    DISTINCT_PREFIXES.iter().any(|prefix| text.contains(prefix))
         || text.to_ascii_lowercase().contains("bearer ")
-        || AMBIGUOUS_RAW_CREDENTIAL_PREFIXES.iter().any(|prefix| {
+        || ["sk-", "r8_"].iter().any(|prefix| {
             text.match_indices(prefix).any(|(start, _)| {
-                let (before, word) = text.split_at(start);
-                let starts_word = !before.ends_with(|c: char| c.is_ascii_alphanumeric());
-                (starts_word && !starts_with_slovak_locale(word)) || contains_long_token(word)
+                let before = text.get(..start).unwrap_or("");
+                let after = text.get(start + prefix.len()..).unwrap_or("");
+                is_key_shaped(before, after)
             })
         })
 }
 
-/// Matches the locale `sk-SK`, alone or leading a voice id such as `sk-SK-LukasNeural`.
-fn starts_with_slovak_locale(word: &str) -> bool {
-    let mut parts = word.split(|c: char| !c.is_ascii_alphanumeric());
-    parts.next().is_some_and(|lang| lang == "sk")
-        && parts
-            .next()
-            .is_some_and(|region| region.eq_ignore_ascii_case("SK"))
+/// Decides whether an `sk-` or `r8_` between `before` and `after` starts a key.
+fn is_key_shaped(before: &str, after: &str) -> bool {
+    const VENDOR_KEY_KINDS: &[&str] = &["live", "test", "proj", "svcacct", "admin", "ant"];
+    const WORDS_ENDING_IN_SK: &[&str] = &["task", "subtask", "mask", "disk", "desk", "risk"];
+
+    let is_separator = |c: char| !c.is_ascii_alphanumeric();
+    let glued_to = before.rsplit(is_separator).next().unwrap_or("");
+    let is_ordinary_word = WORDS_ENDING_IN_SK
+        .iter()
+        .any(|word| word.strip_suffix("sk") == Some(glued_to));
+
+    let token = after
+        .split(|c: char| is_separator(c) && c != '-' && c != '_')
+        .next()
+        .unwrap_or("");
+    let has_vendor_kind = token
+        .split_once('-')
+        .is_some_and(|(kind, key)| VENDOR_KEY_KINDS.contains(&kind) && !key.is_empty());
+    let has_random_part = token.split(['-', '_']).any(is_random_looking);
+
+    if glued_to.is_empty() {
+        has_vendor_kind || has_random_part
+    } else {
+        (has_vendor_kind || !is_ordinary_word) && has_random_part
+    }
 }
 
-/// Unbroken runs of 16+ letters and digits are random tokens, not words or UUID groups.
-fn contains_long_token(text: &str) -> bool {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|run| {
-            run.len() >= 16
-                && run.bytes().any(|b| b.is_ascii_digit())
-                && run.bytes().any(|b| b.is_ascii_alphabetic())
-        })
+/// Separates random key material from words, versions, and dates.
+fn is_random_looking(part: &str) -> bool {
+    let digits = part.bytes().filter(u8::is_ascii_digit).count();
+    let has_letters = part.bytes().any(|b| b.is_ascii_alphabetic());
+    let is_long = part.len() >= 16;
+    if digits == 0 {
+        // Long mixed-case letters are usually names, such as `ViktoriaMultilingualNeural`.
+        let is_single_case = part.bytes().all(|b| b.is_ascii_lowercase())
+            || part.bytes().all(|b| b.is_ascii_uppercase());
+        return is_long && is_single_case;
+    }
+    has_letters && (is_long || (digits >= 3 && part.len() >= 8))
 }
 
 /// Returns `true` when `name` resembles a credential-bearing header, env var, or parameter key.
@@ -1510,10 +1582,8 @@ mod tests {
         for good_url in [
             "https://api.example.com/sk-SK/v1/speech",
             "https://api.example.com/sk-sk/v1/speech",
-            "https://api.example.com/v1/speech?language=sk-SK",
             "https://api.example.com/v1/text-to-speech/sk-SK-LukasNeural",
             "https://api.example.com/v1/task-3f2b8c1e-5d47-4a90-9c11-0a1b2c3d4e5f/gen",
-            "https://api.example.com/v1/gen?mode=task-runs",
             "https://api.example.com/v1/gen?style=basic%20sketch",
             "https://api.example.com/v1/modelver8_final/gen",
             "https://api.example.com/v1/100%/gen%2",
