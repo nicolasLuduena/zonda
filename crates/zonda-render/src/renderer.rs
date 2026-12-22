@@ -1482,12 +1482,15 @@ impl SceneRenderer {
             );
             source.reported = Some(stamp.clone());
         }
-        // Bad contents stay bad until the file changes. A failed read may work the next time.
-        let failed_to_read = matches!(
+        // Bad contents stay bad until the file changes. A failed read or a rejected path may work the
+        // next time.
+        let bad_contents = matches!(
             err,
-            RenderError::Io { .. } | RenderError::Doc(DocError::Io { .. })
+            RenderError::ImageDecode { .. }
+                | RenderError::InvalidDimensions { .. }
+                | RenderError::Doc(DocError::AssetTooLarge { .. })
         );
-        if stamp.is_some() && !failed_to_read {
+        if stamp.is_some() && bad_contents {
             source.stamp = stamp;
         }
     }
@@ -4815,8 +4818,11 @@ mod tests {
             path: path.clone(),
             source: std::io::Error::from_raw_os_error(24),
         };
-        renderer.keep_last_picture("media", FileStamp::read(&path), &too_many_files);
-        assert!(renderer.image_files_changed(&layers));
+        let outside_the_project = RenderError::Doc(DocError::PathTraversal { path: path.clone() });
+        for err in [too_many_files, outside_the_project] {
+            renderer.keep_last_picture("media", FileStamp::read(&path), &err);
+            assert!(renderer.image_files_changed(&layers), "{err}");
+        }
 
         let too_large = RenderError::InvalidDimensions {
             width: 9000,

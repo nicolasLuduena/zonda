@@ -14,7 +14,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
 
 fn load(at: vec2<i32>) -> vec4<f32> {
     let last = vec2<i32>(textureDimensions(premultiplied_tex)) - vec2<i32>(1, 1);
-    return textureLoad(premultiplied_tex, clamp(at, vec2<i32>(0, 0), last), 0);
+    let texel = textureLoad(premultiplied_tex, clamp(at, vec2<i32>(0, 0), last), 0);
+    // A shader may return more than 1. Unlike an 8-bit target, a float target does not cut that off.
+    return clamp(texel, vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
 // Less alpha than this is stored as 0 in the 8-bit target.
