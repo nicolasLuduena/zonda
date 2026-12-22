@@ -4,14 +4,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use rune::wgpu;
+use rune::wgpu::{self, RenderPass};
 use tempfile::TempDir;
 use zonda_doc::{
-    ColorRgba, Composition, CompositionKind, Layer, LayerKind, MediaKind, MediaStorage, Page,
-    Project, SmartMedia, TextAlignment, TextStyle, Transform2D, init_project_in_dir, sha256_bytes,
+    ColorRgba, Composition, CompositionKind, EvaluatedLayer, EvaluatedTextLayer, Layer, LayerKind,
+    MediaKind, MediaStorage, Page, Project, SmartMedia, TextAlignment, TextStyle, Timeline,
+    Transform2D, init_project_in_dir, sha256_bytes,
 };
-use zonda_render::{OffscreenGpu, ViewportDrawParams};
+use zonda_render::{OffscreenGpu, RenderError, ViewportDrawParams};
+use zonda_time::{FrameRate, Ticks};
 use zonda_ui::canvas_transform::layer_natural_size;
+use zonda_ui::playback::{VideoPlaybackController, WakeupSlot};
 use zonda_ui::viewport::{ActiveStaticCanvas, ViewportCompositor, evaluate_active_static_canvas};
 
 const SIZE: u32 = 256;
@@ -90,25 +93,43 @@ fn project_with_text(dir: &Path) -> (PathBuf, Project) {
     (dir, project)
 }
 
-/// Draws the canvas like the viewport does and returns how many pixels are lit.
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Draws the static canvas like the viewport does and returns how many pixels are lit.
 fn lit_pixels(
     gpu: &OffscreenGpu,
     compositor: &mut ViewportCompositor,
     canvas: &ActiveStaticCanvas,
+) -> usize {
+    lit_pixels_of(gpu, |pass| {
+        compositor.render_scene_into_pass(
+            gpu.device_key(),
+            gpu.device(),
+            gpu.queue(),
+            pass,
+            canvas,
+            &ViewportDrawParams::full_target(SIZE, SIZE, FORMAT, true),
+        )
+    })
+}
+
+/// Draws into a black target and returns how many pixels are lit.
+fn lit_pixels_of(
+    gpu: &OffscreenGpu,
+    draw: impl FnOnce(&mut RenderPass<'_>) -> Result<(), RenderError>,
 ) -> usize {
     let extent = wgpu::Extent3d {
         width: SIZE,
         height: SIZE,
         depth_or_array_layers: 1,
     };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
     let target = gpu.device().create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: extent,
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format,
+        format: FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     });
@@ -140,16 +161,7 @@ fn lit_pixels(
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        compositor
-            .render_scene_into_pass(
-                gpu.device_key(),
-                gpu.device(),
-                gpu.queue(),
-                &mut pass,
-                canvas,
-                &ViewportDrawParams::full_target(SIZE, SIZE, format, true),
-            )
-            .expect("render canvas");
+        draw(&mut pass).expect("render canvas");
     }
     encoder.copy_texture_to_buffer(
         target.as_image_copy(),
@@ -213,4 +225,93 @@ fn the_canvas_draws_and_measures_text_in_an_imported_font() {
         fallback
     );
     assert_eq!(lit_pixels(&gpu, &mut compositor, &with_font), blocks);
+}
+
+#[test]
+fn the_timed_canvas_draws_text_in_a_font_imported_while_it_is_open() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) =
+        init_project_in_dir(&tmp.path().join("timed"), "Timed", "2026-12-21T10:00:00Z")
+            .expect("init project");
+    project.compositions.insert(
+        "comp".to_string(),
+        Composition {
+            id: "comp".to_string(),
+            name: "Comp".to_string(),
+            body: CompositionKind::Timed {
+                timeline: Timeline {
+                    width: SIZE,
+                    height: SIZE,
+                    background: ColorRgba::from_u8(0, 0, 0, 255),
+                    frame_rate: FrameRate::FPS_30,
+                    duration: Ticks::from_seconds(1).expect("1s"),
+                    tracks: Vec::new(),
+                },
+            },
+        },
+    );
+    let mut playback = VideoPlaybackController::open_for_project(
+        &dir,
+        &project,
+        1,
+        None,
+        Some("comp"),
+        Ticks::ZERO,
+        false,
+        WakeupSlot::new(),
+        true,
+    )
+    .expect("open timed composition");
+
+    let gpu = OffscreenGpu::new().expect("offscreen gpu");
+    let mut compositor = ViewportCompositor::new();
+    let mut lit = |playback: &VideoPlaybackController| {
+        let mut snapshot = playback.viewport_snapshot();
+        let layer = text_layer();
+        let LayerKind::Text {
+            text,
+            language,
+            style,
+        } = layer.content
+        else {
+            unreachable!("text_layer makes a text layer")
+        };
+        snapshot
+            .frame
+            .layers
+            .push(EvaluatedLayer::Text(EvaluatedTextLayer {
+                layer_id: layer.id,
+                text,
+                language,
+                style,
+                transform: layer.transform,
+                opacity: layer.opacity,
+            }));
+        lit_pixels_of(&gpu, |pass| {
+            compositor
+                .render_video_into_pass(
+                    gpu.device_key(),
+                    gpu.device(),
+                    gpu.queue(),
+                    pass,
+                    &snapshot,
+                    &ViewportDrawParams::full_target(SIZE, SIZE, FORMAT, true),
+                )
+                .map(drop)
+        })
+    };
+    let blocks = 2 * 100 * 70;
+    let fallback = lit(&playback);
+    assert!(
+        fallback > 0 && fallback < blocks / 2,
+        "{fallback} lit pixels"
+    );
+
+    add_font(&dir, &mut project);
+    assert!(playback.sync_project(&dir, &project, 2));
+    let with_font = lit(&playback);
+    assert!(
+        with_font.abs_diff(blocks) < 400,
+        "expected two solid blocks, got {with_font} lit pixels"
+    );
 }

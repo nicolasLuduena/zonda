@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
-use zonda_doc::{MediaKind, MediaStorage, MissingMedia, MissingMediaReason, Project};
+use zonda_doc::{FontUsage, MediaKind, MediaStorage, MissingMedia, MissingMediaReason, Project};
 
 /// Localized storage badge classification for a [`zonda_doc::SmartMedia`] asset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -49,6 +49,15 @@ pub const fn missing_media_reason_key(reason: MissingMediaReason) -> &'static st
         MissingMediaReason::UnsafePath => "media-missing-reason-unsafe-path",
         MissingMediaReason::NotAFile => "media-missing-reason-not-a-file",
         MissingMediaReason::Unreadable => "media-missing-reason-unreadable",
+    }
+}
+
+/// Returns the Fluent `.ftl` key explaining why text does not use an imported font, if it does not.
+pub(crate) const fn font_problem_key(usage: FontUsage) -> Option<&'static str> {
+    match usage {
+        FontUsage::Used => None,
+        FontUsage::Shadowed => Some("media-font-shadowed-tooltip"),
+        FontUsage::NotLoaded => Some("media-font-not-loaded-tooltip"),
     }
 }
 
@@ -190,6 +199,7 @@ pub(crate) struct MediaRowKeys {
     pub(crate) name: String,
     pub(crate) storage_badge: String,
     pub(crate) missing_badge: String,
+    pub(crate) font_badge: String,
     pub(crate) path: String,
 }
 
@@ -222,6 +232,7 @@ pub(crate) fn allocate_media_row_keys(items: &[SmartMediaListItem]) -> Vec<Media
             name: format!("media-name-{seg}"),
             storage_badge: format!("media-storage-badge-{seg}"),
             missing_badge: format!("media-missing-badge-{seg}"),
+            font_badge: format!("media-font-badge-{seg}"),
             path: format!("media-path-{seg}"),
         });
     }

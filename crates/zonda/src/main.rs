@@ -19,9 +19,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use serde::Serialize;
 use zonda_doc::{
-    CompositionKind, DocError, ExportFormat, MediaKind, ParseLimits, eval, eval_deliverable_at,
+    CompositionKind, DocError, ExportFormat, FontUsage, ParseLimits, eval, eval_deliverable_at,
     eval_deliverable_pages, eval_static_composition_pages, format_export_page_rel_path,
-    load_project_dir, probe_font_file, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
+    load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
     resolve_smart_media_path, save_project_dir, validate_no_traversal,
 };
 use zonda_engine::{ProjectEngine, SnapshotMetadata};
@@ -35,7 +35,7 @@ use zonda_proto::{
 };
 use zonda_render::{
     OffscreenGpu, ProjectFonts, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
-    yuv_layer_cache_key,
+    imported_font, yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
 use zondad::{
@@ -209,20 +209,25 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 },
             )?;
             let asset_path = media.asset_path.clone();
-            let details = match media.kind {
-                MediaKind::Font => {
-                    let asset = resolve_smart_media_path(&canonical_dir, &media)?;
-                    format!("font family `{}`", probe_font_file(&asset)?.family_name)
-                }
-                MediaKind::Image | MediaKind::Video | MediaKind::Audio => {
-                    format!("{}x{}", media.width, media.height)
-                }
-            };
-            doc.media.insert(media.id.clone(), media);
+            doc.media.insert(media.id.clone(), media.clone());
+            let font = imported_font(&canonical_dir, &doc, &media);
+            let details = font.as_ref().map_or_else(
+                || format!("{}x{}", media.width, media.height),
+                |font| format!("font family `{}`", font.family_name),
+            );
             doc.updated_at = now_rfc3339();
             let _ = save_project_dir(&canonical_dir, &doc)?;
 
             println!("Imported media `{media_id}` -> {asset_path} ({details})");
+            match font.map(|font| font.usage) {
+                Some(FontUsage::Shadowed) => eprintln!(
+                    "warning: text uses another font of this family first, so it may never use this one"
+                ),
+                Some(FontUsage::NotLoaded) => eprintln!(
+                    "warning: text cannot use this font, because the Project has too many fonts"
+                ),
+                Some(FontUsage::Used) | None => {}
+            }
             Ok(())
         }
         TopCommand::Media(MediaArgs { command }) => match command {

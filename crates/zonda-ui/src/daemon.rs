@@ -23,7 +23,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zonda_doc::{
-    AudioClip, AudioTrack, CompositionKind, DocError, ExportFormat, MAX_STATIC_PAGES,
+    AudioClip, AudioTrack, CompositionKind, DocError, ExportFormat, FontUsage, MAX_STATIC_PAGES,
     MAX_TIMED_SHAPES_PER_COMPOSITION, MissingMedia, Page, ParseLimits, Project, SmartMedia,
     Timeline, TranscriptDocument, read_bounded_file, sha256_bytes, validate_bcp47_language_tag,
     validate_identifier, validate_json_depth, validate_no_traversal,
@@ -37,7 +37,7 @@ use zonda_proto::{
     apply_track_clips_delta,
     apply_transcript_words_delta,
 };
-use zonda_render::decode_png_bytes;
+use zonda_render::{ProjectFonts, decode_png_bytes};
 use zonda_time::Ticks;
 
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
@@ -997,6 +997,12 @@ pub struct ImportMediaResponse {
     pub base_revision: u64,
     pub revision: u64,
     pub diff: DocumentDiff,
+    /// Family name a text style uses to select the imported font. Set for fonts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// Whether text in that family is drawn with the imported font. Set for fonts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_usage: Option<FontUsage>,
 }
 
 /// Response returned by `POST /v1/projects/media/relink`.
@@ -3248,14 +3254,24 @@ impl ReadOnlyMirror {
         let canonical_dir = PathBuf::from(&snapshot.project_dir);
         let transcript_docs =
             fetch_transcript_docs_bounded(conn, &canonical_dir, &snapshot.project).await?;
-        Ok(Self {
+        let mirror = Self {
             project_dir: canonical_dir,
             revision: snapshot.revision,
             project: snapshot.project,
             copy_docs: snapshot.copy_docs,
             missing_media: snapshot.missing_media,
             transcript_docs,
-        })
+        };
+        mirror.preload_fonts();
+        Ok(mirror)
+    }
+
+    /// Reads the Project's font files into the process-wide font cache.
+    ///
+    /// Mirrors change on the bridge thread, so the UI thread finds new fonts already read and
+    /// hashed.
+    fn preload_fonts(&self) {
+        let _ = ProjectFonts::load(&self.project_dir, &self.project);
     }
 
     pub fn from_parts(project_dir: PathBuf, revision: u64, project: Project) -> Self {
@@ -3339,7 +3355,12 @@ impl ReadOnlyMirror {
     /// Returns `true` when `tx` targets this project, is contiguous with `self.revision`, and
     /// applies cleanly to the local mirror.
     pub fn apply_tx_result(&mut self, tx: &TxResult) -> bool {
-        self.try_apply_contiguous_diff(&tx.project_dir, tx.base_revision, tx.revision, &tx.diff)
+        let applied =
+            self.try_apply_contiguous_diff(&tx.project_dir, tx.base_revision, tx.revision, &tx.diff);
+        if applied {
+            self.preload_fonts();
+        }
+        applied
     }
 
     fn try_apply_contiguous_diff(
@@ -3390,10 +3411,14 @@ impl ReadOnlyMirror {
         conn: &DaemonConnection,
         event: &WsEvent,
     ) -> Result<bool, DaemonError> {
-        Ok(self
+        let changed = self
             .reconcile_ws_event_detailed(conn, event)
             .await?
-            .is_some())
+            .is_some();
+        if changed {
+            self.preload_fonts();
+        }
+        Ok(changed)
     }
 
     /// Reconciles an incoming [`WsEvent`], distinguishing incremental diff application from
@@ -6904,6 +6929,7 @@ async fn baseline_or_fallback(c: &DaemonConnection, info: ProjectInfo) -> ReadOn
         .unwrap_or_else(|_| {
             let mut m = ReadOnlyMirror::from_parts(canonical_dir, info.revision, info.project);
             m.set_missing_media(info.missing_media);
+            m.preload_fonts();
             m
         })
 }

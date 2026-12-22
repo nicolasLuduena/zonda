@@ -86,6 +86,10 @@ The non-destructive ingestion workflow in `zonda-media` that creates a **Smart M
 - **OS Reflink**: large video assets (> 25 MB) use zero-byte copy-on-write clones (`clonefile` on APFS, `FICLONE` on Btrfs/XFS) into `assets/` when supported on the same filesystem.
 - **Path Reference (Fallback)**: on filesystems without reflinks (ext4/NTFS) or across devices, Zonda stores a **path reference** (never a hardlink or symlink, preventing accidental source mutation) paired with 1-click **Relink Missing Media** and **Consolidate Into Project** workflows.
 
+## Project Font
+
+A `.ttf` or `.otf` font imported into a Project as **Smart Media** and stored in `assets/`. A text style selects it by its family name, next to the bundled families (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`). When another font of the same family is used first, the Project Font is **shadowed** and reported as not used. Fonts installed on the machine are never Project Fonts.
+
 ## Export Job
 
 A tracked, asynchronous render/encode task coordinated by `zondad` (executing via `zonda-render` and `zonda-media`) that materializes a Deliverable into output files under `exports/` (PNG, JPG, WebP, PDF, or H.264/AAC MP4) with structured progress, cancellation, and error reporting.

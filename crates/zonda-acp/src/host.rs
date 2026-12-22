@@ -1173,7 +1173,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_IMPORT_MEDIA.to_string(),
-            description: "Non-destructively import a source image, video, audio, or font (`.ttf`, `.otf`) file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated). Importing a font returns its `font_family`, the name to use in text styles.".to_string(),
+            description: "Non-destructively import a source image, video, audio, or font (`.ttf`, `.otf`) file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated). Importing a font returns its `font_family`, the name to use in text styles, and its `font_usage`: `used`, `shadowed` (another font of that family is used first) or `not_loaded` (the Project has too many fonts).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

@@ -9,7 +9,7 @@ use zonda_acp::{
     PromptCapabilities, RedactedExternalMcpServer, RenderFrameTarget, SessionConfigState,
 };
 use zonda_doc::{
-    ExportFormat, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
+    ExportFormat, FontUsage, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
     TranscriptDocument,
 };
 use zonda_engine::SnapshotMetadata;
@@ -1019,6 +1019,12 @@ pub struct ImportMediaResponse {
     pub base_revision: u64,
     pub revision: u64,
     pub diff: DocumentDiff,
+    /// Family name a text style uses to select the imported font. Set for fonts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_family: Option<String>,
+    /// Whether text in that family is drawn with the imported font. Set for fonts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_usage: Option<FontUsage>,
 }
 
 /// Response returned by `POST /v1/projects/media/status`.
