@@ -415,12 +415,15 @@ fn headless_export_drawer_renders_cancel_error_multipage_outputs_and_modal_isola
         r#"[
             {"t": 0.06, "type": "tap", "key": "btn-open-export-drawer", "hold": 0.02},
             {"t": 0.14, "type": "tap", "key": "btn-start-export", "hold": 0.02},
+            {"t": 0.50, "type": "move", "key": "export-job-output-path-0-1", "wait_s": 20},
             {"t": 0.70, "type": "tap", "key": "export-deliverable-check-deliv-deck", "hold": 0.02},
             {"t": 0.76, "type": "tap", "key": "export-deliverable-check-deliv-fail", "hold": 0.02},
             {"t": 0.82, "type": "tap", "key": "btn-start-export", "hold": 0.02},
+            {"t": 1.00, "type": "move", "key": "export-job-error-0", "wait_s": 20},
             {"t": 1.30, "type": "tap", "key": "export-deliverable-check-deliv-fail", "hold": 0.02},
             {"t": 1.36, "type": "tap", "key": "export-deliverable-check-deliv-long", "hold": 0.02},
             {"t": 1.42, "type": "tap", "key": "btn-start-export", "hold": 0.02},
+            {"t": 1.50, "type": "move", "key": "btn-cancel-export-job-0", "wait_s": 20},
             {"t": 1.65, "type": "tap", "key": "btn-cancel-export-job-0", "hold": 0.02}
         ]"#,
     )
@@ -436,6 +439,7 @@ fn headless_export_drawer_renders_cancel_error_multipage_outputs_and_modal_isola
             tree_base.to_str().expect("tree str"),
             "--tree-at",
             "0.64,1.24,1.58",
+            "--settle",
             "--fps",
             "60",
             "--at",

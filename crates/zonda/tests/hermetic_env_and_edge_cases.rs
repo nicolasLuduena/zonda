@@ -21,6 +21,7 @@ fn cli_works_without_home_env_when_config_dir_and_explicit_paths_are_given() {
             .env_remove("USERPROFILE")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("ZONDA_CONFIG_DIR")
+            .env("ZONDA_RUNTIME_DIR", tmp.path().join("runtime"))
             .env_remove("ZONDA_PROJECTS_DIR")
             .output()
             .expect("run zonda without HOME")
@@ -89,6 +90,7 @@ fn cli_rejects_directory_named_projects_json() {
     let out = Command::new(zonda_bin())
         .args(["project", "ls"])
         .env("ZONDA_CONFIG_DIR", &config_dir)
+        .env("ZONDA_RUNTIME_DIR", tmp.path().join("runtime"))
         .output()
         .expect("run zonda");
 
@@ -114,6 +116,7 @@ fn project_new_does_not_write_to_disk_when_registry_fails_to_load() {
     let out_root = Command::new(zonda_bin())
         .args(["project", "new", "Retryable"])
         .env("ZONDA_CONFIG_DIR", &config_dir)
+        .env("ZONDA_RUNTIME_DIR", tmp.path().join("runtime"))
         .env("ZONDA_PROJECTS_DIR", &projects_dir)
         .output()
         .expect("run zonda project new");
@@ -133,6 +136,7 @@ fn project_new_does_not_write_to_disk_when_registry_fails_to_load() {
             explicit_dir.to_string_lossy().as_ref(),
         ])
         .env("ZONDA_CONFIG_DIR", &config_dir)
+        .env("ZONDA_RUNTIME_DIR", tmp.path().join("runtime"))
         .output()
         .expect("run zonda project new --dir");
     assert!(!out_dir.status.success());
@@ -146,6 +150,7 @@ fn project_new_does_not_write_to_disk_when_registry_fails_to_load() {
     let retry = Command::new(zonda_bin())
         .args(["project", "new", "Retryable"])
         .env("ZONDA_CONFIG_DIR", &config_dir)
+        .env("ZONDA_RUNTIME_DIR", tmp.path().join("runtime"))
         .env("ZONDA_PROJECTS_DIR", &projects_dir)
         .output()
         .expect("retry zonda project new");

@@ -13,6 +13,7 @@ fn run_zonda(args: &[&str], config_dir: &Path, projects_dir: &Path) -> Output {
     Command::new(zonda_bin())
         .args(args)
         .env("ZONDA_CONFIG_DIR", config_dir)
+        .env("ZONDA_RUNTIME_DIR", config_dir.join("runtime"))
         .env("ZONDA_PROJECTS_DIR", projects_dir)
         .output()
         .expect("execute zonda binary")

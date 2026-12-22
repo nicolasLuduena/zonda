@@ -171,6 +171,8 @@ const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long a headless run waits for an agent install; the daemon gives npm ten minutes.
 const AGENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(630);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+/// Longest a `--settle` capture waits for the shell to settle. Then the run fails.
+const HEADLESS_SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
 const DISCARD_REPEAT_GUARD: Duration = Duration::from_millis(500);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_TIMELINE_PIXELS: usize = 256;
@@ -5841,10 +5843,20 @@ impl ShellState {
         true
     }
 
-    /// Whether a daemon reply that changes the Copy Doc editor is still pending. Headless
-    /// `--settle` captures wait for it.
-    fn is_copy_doc_work_in_flight(&self) -> bool {
-        !self.copy_doc_requests.is_empty() || self.restore_in_flight
+    /// What a headless `--settle` capture still waits for: requests `zondad` has not answered, and
+    /// answers the view does not show yet. Work that an answered request started, such as an
+    /// Export Job or a chat turn, is not included.
+    fn unsettled(&self) -> Vec<String> {
+        // An answer reaches the inbox before its request leaves this list, so look here first.
+        let mut waiting_for = self.bridge.unanswered_requests();
+        if self.bridge.has_undrained_events() || self.pending_canvas_refresh {
+            waiting_for.push("view update".to_string());
+        }
+        if !self.pending_timeline_cache_jobs.is_empty() || !self.timeline_cache_in_flight.is_empty()
+        {
+            waiting_for.push("timeline thumbnails".to_string());
+        }
+        waiting_for
     }
 
     fn copy_doc_tx_in_flight(&self) -> bool {
@@ -10830,6 +10842,30 @@ fn on_quit_cleanup(s: &mut ShellState, cleanup: QuitCleanup, _tx: &mut Tx) {
     cleanup.finish();
 }
 
+/// The readiness check behind `--settle`. Rune captures anyway when its own limit passes, which
+/// would show up as an unrelated failure later on, so this ends the run at
+/// [`HEADLESS_SETTLE_TIMEOUT`] and says what did not arrive. Rune calls it only for headless
+/// `--settle` runs.
+fn settle_or_fail() -> impl FnMut(&ShellState) -> bool {
+    let mut waiting_since: Option<Instant> = None;
+    move |s| {
+        let waiting_for = s.unsettled();
+        if waiting_for.is_empty() {
+            waiting_since = None;
+            return true;
+        }
+        if waiting_since.get_or_insert_with(Instant::now).elapsed() >= HEADLESS_SETTLE_TIMEOUT {
+            eprintln!(
+                "zonda-ui: --settle gave up after {} s, still waiting for: {}",
+                HEADLESS_SETTLE_TIMEOUT.as_secs(),
+                waiting_for.join(", ")
+            );
+            std::process::exit(1);
+        }
+        false
+    }
+}
+
 /// Launches the native 120Hz `anomalyco/rune` Zonda desktop shell (or headless tooling run).
 pub fn run_shell() {
     let headless = rune::is_headless();
@@ -10870,9 +10906,7 @@ pub fn run_shell() {
             updater.set_app_focused(focused);
         }
     })
-    .settle_ready(HEADLESS_ACTION_TIMEOUT, |s| {
-        !s.is_copy_doc_work_in_flight()
-    })
+    .settle_ready(HEADLESS_SETTLE_TIMEOUT * 2, settle_or_fail())
     .on_quit_request_with_reason(on_quit_request)
     .on_quit_cleanup(Duration::from_secs(10), on_quit_cleanup);
 
@@ -12413,23 +12447,21 @@ mod tests {
     }
 
     #[test]
-    fn headless_captures_wait_for_every_copy_doc_request() {
+    fn each_copy_doc_request_waits_for_its_own_answer() {
         let mirror = build_test_mirror(1, "Initial", "Script", false);
         let (mut state, _rec) = build_test_shell("en", mirror.clone());
-        assert!(!state.is_copy_doc_work_in_flight());
 
-        // Each request waits for its own answer, and somebody else's edit is not one of them.
+        // Somebody else's edit is not an answer.
         state.trigger_undo_action();
-        assert!(state.is_copy_doc_work_in_flight());
         type_copy(&mut state, "Saved");
         state.trigger_save_copy_doc();
         state.apply_bridge_event(mirror_synced(mirror.clone(), false));
         state.apply_bridge_event(mirror_synced(mirror.clone(), true));
         assert_eq!(state.copy_doc_requests.len(), 2);
         answer_copy_doc_request(&mut state, mirror_synced(mirror.clone(), true));
-        assert!(state.is_copy_doc_work_in_flight());
+        assert_eq!(state.copy_doc_requests.len(), 1);
         answer_copy_doc_request(&mut state, mirror_synced(mirror.clone(), false));
-        assert!(!state.is_copy_doc_work_in_flight());
+        assert!(state.copy_doc_requests.is_empty());
 
         state.trigger_redo_action();
         answer_copy_doc_request(
@@ -12439,12 +12471,39 @@ mod tests {
                 reason: "nothing to redo".to_string(),
             },
         );
-        assert!(!state.is_copy_doc_work_in_flight());
+        assert!(state.copy_doc_requests.is_empty());
 
         // Nothing waits for a bridge that cannot answer.
         state.bridge = DaemonBridge::disconnected();
         state.trigger_undo_action();
-        assert!(!state.is_copy_doc_work_in_flight());
+        assert!(state.copy_doc_requests.is_empty());
+    }
+
+    #[test]
+    fn a_settled_shell_has_no_unanswered_request_and_no_work_left_to_show() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror);
+        rec.drain_commands();
+        state.pending_canvas_refresh = false;
+        state.pending_timeline_cache_jobs.clear();
+        state.timeline_cache_in_flight.clear();
+        assert_eq!(state.unsettled(), Vec::<String>::new());
+
+        state.trigger_undo_action();
+        state.trigger_redo_action();
+        assert_eq!(state.unsettled(), ["Undo", "Redo"]);
+        // The recorder drops the requests, as the bridge does once it has delivered the answers.
+        rec.drain_commands();
+        assert_eq!(state.unsettled(), Vec::<String>::new());
+
+        state.pending_canvas_refresh = true;
+        assert_eq!(state.unsettled(), ["view update"]);
+
+        // Nothing waits for a bridge that cannot answer.
+        state.pending_canvas_refresh = false;
+        state.bridge = DaemonBridge::disconnected();
+        state.trigger_undo_action();
+        assert_eq!(state.unsettled(), Vec::<String>::new());
     }
 
     #[test]
@@ -13351,7 +13410,7 @@ mod tests {
             state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
             Some(Path::new("/tmp/copy-doc-other-proj"))
         );
-        assert!(state.is_copy_doc_work_in_flight());
+        assert_eq!(state.copy_doc_requests.len(), 1);
     }
 
     #[test]

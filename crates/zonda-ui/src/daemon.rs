@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -6087,8 +6087,80 @@ pub enum BridgeActionErrorKind {
 
 struct BridgeRequest {
     cmd: BridgeCommand,
-    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    reply: ReplyTo,
     request_id: Option<u64>,
+}
+
+/// Where the answer to a request goes. Goes with the request to whatever answers it.
+struct ReplyTo {
+    /// The caller blocked on the answer. Without one the answer is an event in the inbox.
+    caller: Option<mpsc::SyncSender<BridgeEvent>>,
+    unanswered: UnansweredRequest,
+}
+
+impl ReplyTo {
+    /// Delivers the answer, to the inbox when the caller has stopped waiting. Only then does the
+    /// request stop being unanswered.
+    fn deliver(self, inbox: &Arc<Mutex<Vec<BridgeEvent>>>, waker: &SharedWaker, ev: BridgeEvent) {
+        let undelivered = match self.caller {
+            Some(caller) => match caller.try_send(ev) {
+                Ok(()) => None,
+                Err(
+                    mpsc::TrySendError::Full(unsent) | mpsc::TrySendError::Disconnected(unsent),
+                ) => Some(unsent),
+            },
+            None => Some(ev),
+        };
+        if let Some(ev) = undelivered {
+            push_event(inbox, waker, ev);
+        }
+        drop(self.unanswered);
+    }
+}
+
+type UnansweredNames = Arc<Mutex<Vec<String>>>;
+
+/// Lists a request as unanswered for as long as it lives, however the request ends.
+struct UnansweredRequest {
+    name: String,
+    names: UnansweredNames,
+}
+
+impl UnansweredRequest {
+    fn new(name: String, names: &UnansweredNames) -> Self {
+        names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(name.clone());
+        Self {
+            name,
+            names: Arc::clone(names),
+        }
+    }
+}
+
+impl Drop for UnansweredRequest {
+    fn drop(&mut self) {
+        let mut names = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = names.iter().position(|name| *name == self.name) {
+            names.remove(at);
+        }
+    }
+}
+
+/// The kind of a command without its contents, which can hold secrets.
+fn command_name(cmd: &BridgeCommand) -> String {
+    /// Keeps the first piece a derived `Debug` writes, the variant's name, and stops it there.
+    struct FirstPiece(String);
+    impl fmt::Write for FirstPiece {
+        fn write_str(&mut self, piece: &str) -> fmt::Result {
+            self.0.push_str(piece);
+            Err(fmt::Error)
+        }
+    }
+    let mut name = FirstPiece(String::new());
+    let _ = fmt::write(&mut name, format_args!("{cmd:?}"));
+    name.0
 }
 
 #[cfg(test)]
@@ -6116,6 +6188,7 @@ pub struct DaemonBridge {
     tx: tokio_mpsc::UnboundedSender<BridgeRequest>,
     inbox: Arc<Mutex<Vec<BridgeEvent>>>,
     waker: SharedWaker,
+    unanswered: UnansweredNames,
 }
 
 impl DaemonBridge {
@@ -6126,6 +6199,7 @@ impl DaemonBridge {
             tx,
             inbox: Arc::new(Mutex::new(Vec::new())),
             waker: Arc::new(Mutex::new(None)),
+            unanswered: UnansweredNames::default(),
         }
     }
 
@@ -6137,6 +6211,7 @@ impl DaemonBridge {
                 tx,
                 inbox: Arc::new(Mutex::new(Vec::new())),
                 waker: Arc::new(Mutex::new(None)),
+                unanswered: UnansweredNames::default(),
             },
             TestBridgeRecorder { rx },
         )
@@ -6164,6 +6239,8 @@ impl DaemonBridge {
 
         let inbox_bg = Arc::clone(&inbox);
         let waker_bg = Arc::clone(&waker);
+        let unanswered = UnansweredNames::default();
+        let connecting = UnansweredRequest::new("Connect".to_string(), &unanswered);
 
         let _ = std::thread::Builder::new()
             .name("zonda-ui-daemon-bridge".to_string())
@@ -6264,6 +6341,7 @@ impl DaemonBridge {
                         };
                         deliver_boot_event(&mut boot_tx, &inbox_bg, &waker_bg, boot_ev);
                     }
+                    drop(connecting);
 
                     let (audio_synth_done_tx, mut audio_synth_done_rx) =
                         tokio_mpsc::unbounded_channel::<AudioSynthTaskCompletion>();
@@ -6274,7 +6352,7 @@ impl DaemonBridge {
                                 let Some(done) = maybe_done else {
                                     continue;
                                 };
-                                let has_reply = done.reply.is_some();
+                                let has_reply = done.reply.caller.is_some();
                                 let (maybe_response_ev, transport_lost) = finalize_audio_synth_task(
                                     &mut conn,
                                     &paths,
@@ -6297,17 +6375,7 @@ impl DaemonBridge {
                                     );
                                 }
                                 if let Some(response_ev) = maybe_response_ev {
-                                    if let Some(reply_tx) = done.reply {
-                                        match reply_tx.try_send(response_ev) {
-                                            Ok(()) => {}
-                                            Err(mpsc::TrySendError::Full(unsent))
-                                            | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                                push_event(&inbox_bg, &waker_bg, unsent);
-                                            }
-                                        }
-                                    } else {
-                                        push_event(&inbox_bg, &waker_bg, response_ev);
-                                    }
+                                    done.reply.deliver(&inbox_bg, &waker_bg, response_ev);
                                 }
                             }
                             maybe_req = rx.recv() => {
@@ -6436,17 +6504,7 @@ impl DaemonBridge {
                                                 request_id,
                                                 reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
                                             };
-                                            if let Some(reply_tx) = req.reply {
-                                                match reply_tx.try_send(stale_ev) {
-                                                    Ok(()) => {}
-                                                    Err(mpsc::TrySendError::Full(unsent))
-                                                    | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                                        push_event(&inbox_bg, &waker_bg, unsent);
-                                                    }
-                                                }
-                                            } else {
-                                                push_event(&inbox_bg, &waker_bg, stale_ev);
-                                            }
+                                            req.reply.deliver(&inbox_bg, &waker_bg, stale_ev);
                                             continue;
                                         }
                                         spawn_audio_synth_task(
@@ -6498,17 +6556,7 @@ impl DaemonBridge {
                                     },
                                     None => response_ev,
                                 };
-                                if let Some(reply_tx) = req.reply {
-                                    match reply_tx.try_send(response_ev) {
-                                        Ok(()) => {}
-                                        Err(mpsc::TrySendError::Full(unsent))
-                                        | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                            push_event(&inbox_bg, &waker_bg, unsent);
-                                        }
-                                    }
-                                } else {
-                                    push_event(&inbox_bg, &waker_bg, response_ev);
-                                }
+                                req.reply.deliver(&inbox_bg, &waker_bg, response_ev);
                             }
                             maybe_ws = next_ws_event(&mut ws_stream) => {
                                 match maybe_ws {
@@ -6761,7 +6809,13 @@ impl DaemonBridge {
             });
 
         let initial_event = boot_rx.and_then(|brx| brx.recv_timeout(bootstrap_timeout).ok());
-        (Self { tx, inbox, waker }, initial_event)
+        let bridge = Self {
+            tx,
+            inbox,
+            waker,
+            unanswered,
+        };
+        (bridge, initial_event)
     }
 
     /// Registers an opaque UI wake callback (wrapping the UI waker inside `shell.rs`).
@@ -6773,11 +6827,7 @@ impl DaemonBridge {
 
     /// Dispatches a command asynchronously without blocking the UI thread.
     pub fn send_async(&self, cmd: BridgeCommand) {
-        let _ = self.tx.send(BridgeRequest {
-            cmd,
-            reply: None,
-            request_id: None,
-        });
+        let _ = self.tx.send(self.request(cmd, None, None));
     }
 
     /// Like [`Self::send_async`], but the answer arrives as [`BridgeEvent::Reply`], so it cannot be
@@ -6785,11 +6835,7 @@ impl DaemonBridge {
     /// when there is no bridge thread to answer.
     pub(crate) fn send_tracked(&self, request_id: u64, cmd: BridgeCommand) -> bool {
         self.tx
-            .send(BridgeRequest {
-                cmd,
-                reply: None,
-                request_id: Some(request_id),
-            })
+            .send(self.request(cmd, None, Some(request_id)))
             .is_ok()
     }
 
@@ -6797,14 +6843,40 @@ impl DaemonBridge {
     /// headless `--script` verification so virtual frames observe state immediately).
     pub fn send_blocking(&self, cmd: BridgeCommand, timeout: Duration) -> Option<BridgeEvent> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(BridgeRequest {
-                cmd,
-                reply: Some(reply_tx),
-                request_id: None,
-            })
-            .ok()?;
+        self.tx.send(self.request(cmd, Some(reply_tx), None)).ok()?;
         reply_rx.recv_timeout(timeout).ok()
+    }
+
+    fn request(
+        &self,
+        cmd: BridgeCommand,
+        caller: Option<mpsc::SyncSender<BridgeEvent>>,
+        request_id: Option<u64>,
+    ) -> BridgeRequest {
+        let unanswered = UnansweredRequest::new(command_name(&cmd), &self.unanswered);
+        BridgeRequest {
+            cmd,
+            reply: ReplyTo { caller, unanswered },
+            request_id,
+        }
+    }
+
+    /// The kinds of the requests, oldest first, whose answer has not been delivered yet. A request
+    /// that starts longer work, such as an Export Job, is answered when the work has started.
+    pub(crate) fn unanswered_requests(&self) -> Vec<String> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether [`Self::drain_events`] has something to return.
+    pub(crate) fn has_undrained_events(&self) -> bool {
+        !self
+            .inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Drains all pending [`BridgeEvent`] updates from the background thread.
@@ -8870,7 +8942,7 @@ struct AudioSynthTaskCompletion {
     project_dir: Option<PathBuf>,
     tracked_id: Option<u64>,
     outcome: Result<AudioSynthResponse, DaemonError>,
-    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    reply: ReplyTo,
 }
 
 /// Runs `POST /v1/media-tools/audio-synth` on its own background Tokio task so the single-task
@@ -8882,7 +8954,7 @@ fn spawn_audio_synth_task(
     config_dir: PathBuf,
     request: AudioSynthRequest,
     done_tx: tokio_mpsc::UnboundedSender<AudioSynthTaskCompletion>,
-    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    reply: ReplyTo,
 ) {
     tokio::spawn(async move {
         let outcome = match (conn, project_dir.as_deref()) {
@@ -9457,7 +9529,7 @@ fn spawn_render_snapshot_frame_task(
     target: SnapshotRenderTarget,
     inbox: Arc<Mutex<Vec<BridgeEvent>>>,
     waker: SharedWaker,
-    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    reply: ReplyTo,
 ) {
     let scope = SnapshotRenderScope {
         project_dir: project_dir.clone(),
@@ -9485,17 +9557,7 @@ fn spawn_render_snapshot_frame_task(
         if cancel_guard.is_cancelled() {
             return;
         }
-        match reply {
-            Some(reply_tx) => {
-                if let Err(
-                    mpsc::TrySendError::Full(unsent) | mpsc::TrySendError::Disconnected(unsent),
-                ) = reply_tx.try_send(ev)
-                {
-                    push_event(&inbox, &waker, unsent);
-                }
-            }
-            None => push_event(&inbox, &waker, ev),
-        }
+        reply.deliver(&inbox, &waker, ev);
     });
     limiter.track(scope, snapshot_id_key, cancelled, handle);
 }
@@ -9565,21 +9627,11 @@ fn spawn_chat_agent_task(
     task: ChatAgentTask,
     inbox: Arc<Mutex<Vec<BridgeEvent>>>,
     waker: SharedWaker,
-    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    reply: ReplyTo,
 ) {
     tokio::spawn(async move {
         let ev = run_chat_agent_task(conn.as_ref(), project_dir.as_deref(), profile, task).await;
-        match reply {
-            Some(reply_tx) => {
-                if let Err(
-                    mpsc::TrySendError::Full(unsent) | mpsc::TrySendError::Disconnected(unsent),
-                ) = reply_tx.try_send(ev)
-                {
-                    push_event(&inbox, &waker, unsent);
-                }
-            }
-            None => push_event(&inbox, &waker, ev),
-        }
+        reply.deliver(&inbox, &waker, ev);
     });
 }
 
