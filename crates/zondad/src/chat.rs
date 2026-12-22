@@ -2795,6 +2795,14 @@ mod tests {
     use serde_json::json;
     use zonda_acp::{ChatParseLimits, EntityDiffIds};
 
+    #[test]
+    fn progress_is_saved_less_often_the_longer_the_chat_file_is() {
+        assert_eq!(progress_pause(0), Duration::from_millis(500));
+        assert_eq!(progress_pause(100 * 1024), Duration::from_millis(500));
+        let full = DEFAULT_MAX_CHAT_FILE_BYTES as u64;
+        assert_eq!(progress_pause(full), Duration::from_secs(4));
+    }
+
     /// A chat can be cut off so close to the size limit that the reason does not fit any more.
     #[test]
     fn an_abandoned_turn_in_a_full_chat_file_is_saved_ended_with_its_text() {
