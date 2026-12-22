@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -715,6 +716,10 @@ pub struct ChatToolCallRecord {
     pub raw_input: Option<Value>,
     #[serde(default)]
     pub raw_output: Option<Value>,
+    /// How many bytes of the turn's `assistant_text` came before this step was first reported.
+    /// `None` in threads saved by v0.3.0 and earlier, which did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<u64>,
 }
 
 /// Persisted or streaming record of one prompt/response turn inside a [`ChatThread`].
@@ -743,6 +748,42 @@ pub struct ChatTurn {
     pub snapshot_link: Option<TurnSnapshotLink>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_summary: Option<TurnDiffSummary>,
+}
+
+/// One entry of a [`ChatTurn`] as it reads from top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatTurnItem<'a> {
+    /// Assistant text written between two steps, or before the first or after the last one.
+    Text(&'a str),
+    /// Index into [`ChatTurn::steps`].
+    Step(usize),
+}
+
+impl ChatTurn {
+    /// The turn's steps with the assistant text that came between them, in order. Blank text is
+    /// left out. A turn without recorded offsets lists its steps first, then all of its text.
+    ///
+    /// Offsets come from a file anyone can edit, so one that runs backwards, past the end or
+    /// into the middle of a character is moved to the nearest place that makes sense.
+    pub fn ordered_items(&self) -> Vec<ChatTurnItem<'_>> {
+        let text = self.assistant_text.as_str();
+        let mut items = Vec::with_capacity(self.steps.len().saturating_add(1));
+        let segment = |range: Range<usize>| {
+            text.get(range)
+                .filter(|segment| !segment.trim().is_empty())
+                .map(ChatTurnItem::Text)
+        };
+        let mut from = 0usize;
+        for (step_idx, step) in self.steps.iter().enumerate() {
+            let offset = usize::try_from(step.text_offset.unwrap_or(0)).unwrap_or(usize::MAX);
+            let at = text.floor_char_boundary(offset).max(from);
+            items.extend(segment(from..at));
+            items.push(ChatTurnItem::Step(step_idx));
+            from = at;
+        }
+        items.extend(segment(from..text.len()));
+        items
+    }
 }
 
 /// Persisted project-scoped ACP chat thread stored under `<project>/.zonda/chats/<id>.json`.
@@ -2399,6 +2440,7 @@ impl ChatPaneState {
                         status: step.status,
                         raw_input: step.raw_input,
                         raw_output: None,
+                        text_offset: Some(turn.assistant_text.len() as u64),
                     });
                 }
             }
@@ -2425,6 +2467,7 @@ impl ChatPaneState {
                         status: update.status.unwrap_or(ChatToolCallStatus::InProgress),
                         raw_input: None,
                         raw_output: update.raw_output,
+                        text_offset: Some(turn.assistant_text.len() as u64),
                     });
                 }
             }
@@ -3325,6 +3368,7 @@ mod tests {
             status: ChatToolCallStatus::Completed,
             raw_input: None,
             raw_output: None,
+            text_offset: None,
         };
         let long_prefix = "a".repeat(64);
         let turns = vec![
