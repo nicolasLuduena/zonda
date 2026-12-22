@@ -236,6 +236,12 @@ fn rows_mark_unsaved_text_and_the_recoverable_list_leaves_room_for_the_editor() 
 
     let other_deliverable = tree_at(2);
     assert!(element(&other_deliverable, DELIV_1).is_some());
+    let name_w = |tree: &Value| rect(tree, "deliverable-name-deliv-1")[2];
+    assert_eq!(
+        name_w(&other_deliverable),
+        name_w(&typing),
+        "the mark takes no room from the name"
+    );
     assert!(element(&other_deliverable, "deliverable-unsaved-deliv-2").is_none());
 
     // Two drafts, one with a very long title: both listed, and the editor is still on screen.

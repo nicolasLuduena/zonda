@@ -170,7 +170,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
                 .control_size(ControlSize::Small)
                 .selected(is_active)
                 .title_with(move |_font, _ink| {
-                    row()
+                    let head = row()
                         .w_full()
                         .min_w(0.0)
                         .items_center()
@@ -194,7 +194,6 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
                                 .selectable(true)
                                 .selection_color(selection_color),
                         )
-                        .children(unsaved)
                         .child(
                             el().key(badge_key).shrink().min_w(0.0).child(
                                 text(badge_text)
@@ -203,7 +202,8 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
                                     .font(DirectionCTheme::sans(11.0, 500.0))
                                     .color(kind_color),
                             ),
-                        )
+                        );
+                    col().w_full().min_w(0.0).gap(1.0).child(head).children(unsaved)
                 })
                 .on_press(move |s: &mut ShellState, tx: &mut Tx| {
                     s.select_deliverable(click_id.clone());
