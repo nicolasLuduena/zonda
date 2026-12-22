@@ -875,7 +875,10 @@ impl VideoPlaybackController {
         };
 
         let cache_key = yuv_layer_cache_key(&vid.track_id, &vid.clip_id);
-        let needs_reopen = self.decoder.is_none()
+        let needs_reopen = self
+            .decoder
+            .as_ref()
+            .is_none_or(AsyncVideoDecoder::has_failed)
             || self.active_source_path.as_deref() != Some(resolved_path.as_path());
         let cache_key_changed = self.active_cache_key.as_deref() != Some(cache_key.as_str());
 
@@ -1102,6 +1105,38 @@ mod tests {
             .join("tests")
             .join("fixtures")
             .join("v1_bt709_quads.mp4")
+    }
+
+    #[test]
+    fn seeking_replaces_a_decoder_whose_worker_died() {
+        let fixture = v1_fixture_path();
+        let project = make_timed_video_project(&fixture);
+        let mut controller = VideoPlaybackController::open_for_project_with_settle(
+            Path::new("/tmp/playback-dead-worker-test"),
+            &project,
+            1,
+            None,
+            Some("comp-timed"),
+            Ticks::ZERO,
+            false,
+            WakeupSlot::new(),
+            true,
+            true,
+        )
+        .expect("timed controller");
+
+        let dead = AsyncVideoDecoder::open(&fixture, Box::new(|| panic!("worker dies on purpose")))
+            .expect("open fixture");
+        dead.request_seek(Ticks::ZERO);
+        assert!(dead.wait_until_settled(HEADLESS_DECODE_SETTLE_TIMEOUT));
+        assert!(dead.has_failed());
+        controller.decoder = Some(dead);
+
+        controller.seek_to(&project, Ticks::from_millis(500).expect("500ms"));
+        let decoder = controller.decoder.as_ref().expect("new decoder");
+        assert!(!decoder.has_failed());
+        let frame = decoder.handoff().try_take_newer(0).expect("new frame");
+        assert_eq!(frame.pts, Ticks::from_millis(500).expect("500ms"));
     }
 
     #[test]

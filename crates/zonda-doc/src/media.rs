@@ -32,12 +32,12 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Streams a file read-only from disk and returns its lowercase SHA-256 hex digest.
+/// Streams a regular file (never a symlink) read-only from disk and returns its lowercase SHA-256
+/// hex digest.
 pub fn sha256_file(path: &Path) -> Result<String, DocError> {
-    validate_no_traversal(path)?;
-    let mut file = File::open(path).map_err(|source| DocError::Io {
-        path: path.to_path_buf(),
-        source,
+    let (mut file, _) = open_regular_file(path)?.ok_or(DocError::InvalidField {
+        field: "path",
+        reason: "only regular files have a checksum",
     })?;
     let mut hasher = Sha256::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -434,6 +434,9 @@ fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), Do
         if total_expected < 16 || bytes.len() < total_expected {
             return Err(invalid("truncated WebP payload"));
         }
+        if !bytes.get(..total_expected).is_some_and(webp_has_picture) {
+            return Err(invalid("WebP has no complete picture data"));
+        }
         return Ok(());
     }
 
@@ -471,16 +474,16 @@ fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), Do
 fn jpeg_picture_data(bytes: &[u8]) -> Option<&[u8]> {
     let mut at: usize = 2;
     loop {
-        while bytes.get(at) == Some(&0xFF) {
-            at = at.checked_add(1)?;
-        }
+        // Decoders skip stray bytes before a marker, and any number of fill bytes.
+        at += bytes.get(at..)?.iter().position(|byte| *byte == 0xFF)?;
+        at += bytes.get(at..)?.iter().position(|byte| *byte != 0xFF)?;
         let marker = *bytes.get(at)?;
         at = at.checked_add(1)?;
         let segment_len = match marker {
             0xDA => return bytes.get(at..),
             0xD9 => return None,
-            // Markers without a segment.
-            0x01 | 0xD0..=0xD7 => continue,
+            // Markers without a segment, and `FF 00`, which is no marker.
+            0x00 | 0x01 | 0xD0..=0xD7 => continue,
             _ => usize::from(u16::from_be_bytes(
                 bytes.get(at..at.checked_add(2)?)?.try_into().ok()?,
             )),
@@ -509,6 +512,30 @@ fn bmp_pixel_bytes(bytes: &[u8]) -> Option<u64> {
     }
 }
 
+/// Whether a RIFF container of WebP type holds a complete still picture or animation frame.
+fn webp_has_picture(riff: &[u8]) -> bool {
+    let mut chunks = riff.get(12..).unwrap_or_default();
+    while let Some((header, rest)) = chunks.split_at_checked(8) {
+        let (Some(kind), Some(len)) = (header.first_chunk::<4>(), header.last_chunk::<4>()) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(u32::from_le_bytes(*len)) else {
+            return false;
+        };
+        if rest.len() < len {
+            return false;
+        }
+        if len > 0 && matches!(kind, b"VP8 " | b"VP8L" | b"ANMF") {
+            return true;
+        }
+        // Chunks are padded to an even size.
+        chunks = rest
+            .get(len.saturating_add(len % 2)..)
+            .unwrap_or_default();
+    }
+    false
+}
+
 /// Walks the blocks of a GIF. `None` means that the file ends in the middle of one.
 fn gif_has_picture_and_trailer(bytes: &[u8]) -> Option<bool> {
     let color_table_len = |flags: u8| {
@@ -530,6 +557,8 @@ fn gif_has_picture_and_trailer(bytes: &[u8]) -> Option<bool> {
     let mut has_picture = false;
     loop {
         match *bytes.get(at)? {
+            // Some encoders write an extra block terminator, which decoders skip.
+            0x00 => at = at.checked_add(1)?,
             0x21 => at = skip_sub_blocks(at.checked_add(2)?)?,
             0x2C => {
                 let flags = *bytes.get(at.checked_add(9)?)?;

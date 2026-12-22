@@ -3,6 +3,10 @@ use zonda_doc::MAX_CANVAS_DIMENSION;
 
 use crate::error::MediaError;
 
+/// Most pixels that the sample aspect ratio may stretch a picture to (8192x8192, or 100 MB per
+/// frame). Without it, a tiny file with an absurd ratio could claim gigabytes.
+const MAX_STRETCHED_PIXELS: u64 = 1 << 26;
+
 /// Turn or mirror that a container asks players to apply to the coded picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Orientation {
@@ -25,8 +29,10 @@ impl Orientation {
         const MAX_SKEW: u64 = 64;
 
         let mut cells = bytes
-            .chunks_exact(4)
-            .filter_map(|cell| cell.try_into().ok().map(i32::from_ne_bytes));
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|cell| i32::from_ne_bytes(*cell));
         let (Some(a), Some(b), Some(_), Some(c), Some(d)) = (
             cells.next(),
             cells.next(),
@@ -116,10 +122,12 @@ impl DisplayGeometry {
             orientation,
         };
         let allowed = 1..=MAX_CANVAS_DIMENSION;
-        if ![coded_width, geometry.square_width, geometry.square_height]
+        let sides_fit = [coded_width, geometry.square_width, geometry.square_height]
             .iter()
-            .all(|side| allowed.contains(side))
-        {
+            .all(|side| allowed.contains(side));
+        let is_stretched_too_far = geometry.square_width > coded_width
+            && u64::from(geometry.square_width) * u64::from(coded_height) > MAX_STRETCHED_PIXELS;
+        if !sides_fit || is_stretched_too_far {
             return Err(MediaError::InvalidDimensions {
                 width: geometry.square_width,
                 height: geometry.square_height,
@@ -262,6 +270,22 @@ mod tests {
         assert_eq!(Orientation::from_display_matrix(&[0xFF; 19]), upright);
         // Rounding noise in the cells that should be zero does not hide a quarter turn.
         assert_eq!(orientation(1, ONE, -ONE, -1), orientation(0, ONE, -ONE, 0));
+    }
+
+    #[test]
+    fn aspect_ratios_cannot_stretch_a_small_picture_into_a_huge_one() {
+        let size = |width, height, sar| {
+            DisplayGeometry::new(width, height, sar, Orientation::default())
+                .map(|geometry| geometry.display_size())
+                .ok()
+        };
+        // 16x16384 would become 16384x16384, more than FFmpeg allocates.
+        assert_eq!(size(16, 16_384, (1024, 1)), None);
+        assert_eq!(size(16, 16_000, (1000, 1)), None);
+        assert_eq!(size(4096, 8192, (2, 1)), Some((8192, 8192)));
+        // Large pictures that are not stretched stay allowed.
+        assert_eq!(size(16_384, 8192, (1, 1)), Some((16_384, 8192)));
+        assert_eq!(size(16_384, 8192, (3, 4)), Some((12_288, 8192)));
     }
 
     #[test]

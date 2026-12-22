@@ -77,4 +77,30 @@ fn images_that_declare_more_data_than_they_hold_are_refused_without_panicking() 
     let gif = fixture_bytes("image_quad.gif");
     let no_image = [&gif[..10], &[0, 0, 0, 0x3B]].concat();
     assert_refused(&source, &no_image, "GIF without a picture");
+
+    // Only the extended header, which holds the size.
+    let webp = b"RIFF\x16\0\0\0WEBPVP8X\x0A\0\0\0\0\0\0\0\x0F\0\0\x05\0\0";
+    assert_refused(&source, webp, "WebP without a picture");
+}
+
+#[test]
+fn harmless_stray_bytes_do_not_make_an_image_incomplete() {
+    let tmp = TempDir::new().expect("tempdir");
+    let source = tmp.path().join("odd");
+
+    let jpeg = fixture_bytes("image_quad.jpg");
+    let scan = jpeg
+        .windows(2)
+        .position(|pair| pair == [0xFF, 0xDA])
+        .expect("start of scan");
+    let padded_jpeg = [&jpeg[..scan], &[0x20, 0x20, 0xFF, 0xFF], &jpeg[scan..]].concat();
+
+    let gif = fixture_bytes("image_quad.gif");
+    let padded_gif = [&gif[..gif.len() - 1], &[0, 0x3B]].concat();
+
+    for bytes in [padded_jpeg, padded_gif] {
+        fs::write(&source, bytes).expect("write source");
+        let probe = probe_image_file(&source).expect("decoders accept this image");
+        assert_eq!((probe.0, probe.1), (16, 6));
+    }
 }

@@ -220,8 +220,8 @@ pub struct VideoDecoderSession {
     stream_start_ticks: Ticks,
     decoder: ffmpeg::decoder::Video,
     converter: FrameConverter,
-    current: Option<VideoFrame>,
-    buffered_ahead: VecDeque<VideoFrame>,
+    current: Option<DecodedPicture>,
+    buffered_ahead: VecDeque<DecodedPicture>,
     last_decoded_pts: Option<Ticks>,
     at_eof: bool,
     seek_count: u64,
@@ -297,7 +297,7 @@ impl VideoDecoderSession {
                 }
                 if let Some(cur) = self.current.as_ref() {
                     if cur.pts == target {
-                        return Ok(cur.clone());
+                        return self.converter.convert_new(cur);
                     }
                     // If the next decoded frame overshoots `target`, `cur` is exact (cur.pts <= target < next.pts).
                     if self
@@ -305,11 +305,11 @@ impl VideoDecoderSession {
                         .front()
                         .is_some_and(|next| next.pts > target)
                     {
-                        return Ok(cur.clone());
+                        return self.converter.convert_new(cur);
                     }
                     // At EOF with no buffered frames ahead, hold the final frame of the stream.
                     if self.at_eof {
-                        return Ok(cur.clone());
+                        return self.converter.convert_new(cur);
                     }
                     let delta = target.as_i64().saturating_sub(cur.pts.as_i64());
                     delta > forward_window.as_i64()
@@ -329,18 +329,16 @@ impl VideoDecoderSession {
 
         self.decode_forward_to(target)?;
 
-        if let Some(cur) = self.current.as_ref() {
-            Ok(cur.clone())
-        } else if let Some(first) = self.buffered_ahead.pop_front() {
-            // If every frame in the stream had PTS > target (e.g., stream starts after target),
-            // match `decode_frame_at` by returning the first decodable frame.
-            let out = first.clone();
-            self.current = Some(first);
-            Ok(out)
-        } else {
-            Err(MediaError::DecodeFailed {
+        // If every frame in the stream had PTS > target (e.g., stream starts after target),
+        // match `decode_frame_at` by returning the first decodable frame.
+        if self.current.is_none() {
+            self.current = self.buffered_ahead.pop_front();
+        }
+        match self.current.as_ref() {
+            Some(cur) => self.converter.convert_new(cur),
+            None => Err(MediaError::DecodeFailed {
                 message: "stream produced no decodable video frames".to_string(),
-            })
+            }),
         }
     }
 
@@ -384,7 +382,6 @@ impl VideoDecoderSession {
             tb_den,
             self.stream_start_ticks,
             frame_step,
-            &mut self.converter,
             target,
             &mut self.current,
             &mut self.buffered_ahead,
@@ -410,7 +407,6 @@ impl VideoDecoderSession {
                 tb_den,
                 self.stream_start_ticks,
                 frame_step,
-                &mut self.converter,
                 target,
                 &mut self.current,
                 &mut self.buffered_ahead,
@@ -433,7 +429,6 @@ impl VideoDecoderSession {
                 tb_den,
                 self.stream_start_ticks,
                 frame_step,
-                &mut self.converter,
                 target,
                 &mut self.current,
                 &mut self.buffered_ahead,
@@ -447,6 +442,13 @@ impl VideoDecoderSession {
     }
 }
 
+/// A picture as FFmpeg decoded it. Turning and scaling cost more than decoding, so only pictures
+/// that are shown go through [`FrameConverter`].
+struct DecodedPicture {
+    pts: Ticks,
+    av_frame: FfVideoFrame,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_session_frames(
     decoder: &mut ffmpeg::decoder::Video,
@@ -455,10 +457,9 @@ fn drain_session_frames(
     tb_den: i64,
     stream_start_ticks: Ticks,
     frame_step: Ticks,
-    converter: &mut FrameConverter,
     target: Ticks,
-    current: &mut Option<VideoFrame>,
-    buffered_ahead: &mut VecDeque<VideoFrame>,
+    current: &mut Option<DecodedPicture>,
+    buffered_ahead: &mut VecDeque<DecodedPicture>,
     last_decoded_pts: &mut Option<Ticks>,
     decoded_frame_count: &mut u64,
     draining_eof: bool,
@@ -477,11 +478,13 @@ fn drain_session_frames(
         *last_decoded_pts = Some(pts_ticks);
         *decoded_frame_count = decoded_frame_count.saturating_add(1);
 
+        let picture = DecodedPicture {
+            pts: pts_ticks,
+            av_frame: std::mem::replace(decoded, FfVideoFrame::empty()),
+        };
         if current.is_none() || pts_ticks <= target {
-            let mut slot = current.take().unwrap_or_else(VideoFrame::empty);
-            converter.convert(decoded, &mut slot, pts_ticks)?;
             let first_overshot = pts_ticks > target;
-            *current = Some(slot);
+            *current = Some(picture);
             if pts_ticks == target || first_overshot {
                 reached_target = true;
                 if !draining_eof {
@@ -493,9 +496,7 @@ fn drain_session_frames(
         } else {
             // Frame overshot `target`: hold it in `buffered_ahead` so the next forward call can
             // reuse it without re-decoding.
-            let mut overshoot = VideoFrame::empty();
-            converter.convert(decoded, &mut overshoot, pts_ticks)?;
-            buffered_ahead.push_back(overshoot);
+            buffered_ahead.push_back(picture);
             reached_target = true;
             if !draining_eof {
                 break;
@@ -598,6 +599,8 @@ impl SeekMailbox {
             }
             if let Some(req) = guard.pending_seek.take() {
                 guard.in_flight = true;
+                // An error of the request before may have arrived after this one was queued.
+                guard.last_error = None;
                 return Some(req);
             }
             guard = self
@@ -661,6 +664,14 @@ impl SeekMailbox {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.fatal_error.as_ref().or(guard.last_error.as_ref()).cloned()
+    }
+
+    fn has_failed(&self) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.fatal_error.is_some()
     }
 
     fn coalesced_seek_count(&self) -> u64 {
@@ -767,6 +778,12 @@ impl AsyncVideoDecoder {
         self.mailbox.last_error()
     }
 
+    /// Whether the background thread is gone because of a fatal error. Only a new decoder can show
+    /// this file again.
+    pub fn has_failed(&self) -> bool {
+        self.mailbox.has_failed()
+    }
+
     /// Cleanly signals shutdown and joins the background decode worker thread.
     pub fn stop(&mut self) {
         self.mailbox.signal_shutdown();
@@ -839,26 +856,9 @@ pub fn decode_frame_at(path: &Path, target: Ticks) -> Result<VideoFrame, MediaEr
     result
 }
 
-fn copy_video_frame_into(src: &VideoFrame, dst: &mut VideoFrame) {
-    dst.ensure_yuv420p_layout(src.width, src.height);
-    dst.pts = src.pts;
-    dst.color_space = src.color_space;
-    dst.color_range = src.color_range;
-    if dst.y_plane.len() == src.y_plane.len() {
-        dst.y_plane.copy_from_slice(&src.y_plane);
-    }
-    if dst.u_plane.len() == src.u_plane.len() {
-        dst.u_plane.copy_from_slice(&src.u_plane);
-    }
-    if dst.v_plane.len() == src.v_plane.len() {
-        dst.v_plane.copy_from_slice(&src.v_plane);
-    }
-}
-
 struct WorkerDecodeState {
-    converter: FrameConverter,
-    current: Option<VideoFrame>,
-    buffered_ahead: VecDeque<VideoFrame>,
+    current: Option<DecodedPicture>,
+    buffered_ahead: VecDeque<DecodedPicture>,
     last_decoded_pts: Option<Ticks>,
     last_published_pts: Option<Ticks>,
     at_eof: bool,
@@ -870,9 +870,8 @@ struct WorkerDecodeState {
 }
 
 impl WorkerDecodeState {
-    fn new(converter: FrameConverter) -> Self {
+    fn new() -> Self {
         Self {
-            converter,
             current: None,
             buffered_ahead: VecDeque::new(),
             last_decoded_pts: None,
@@ -925,7 +924,8 @@ fn run_decode_worker(
 ) -> Result<(), MediaError> {
     let source = VideoSource::open(path)?;
     let (time_base, stream_start_ticks) = source.timing(path)?;
-    let mut state = WorkerDecodeState::new(FrameConverter::new(probe, source.geometry));
+    let mut converter = FrameConverter::new(probe, source.geometry);
+    let mut state = WorkerDecodeState::new();
     let VideoSource {
         mut ictx,
         stream_index: video_stream_idx,
@@ -934,7 +934,7 @@ fn run_decode_worker(
     } = source;
 
     while let Some((target, kind)) = mailbox.wait_for_work() {
-        match decode_worker_target(
+        let outcome = decode_worker_target(
             &mut ictx,
             video_stream_idx,
             &mut decoder,
@@ -944,34 +944,34 @@ fn run_decode_worker(
             &mut state,
             target,
             mailbox,
-        ) {
-            Ok(SeekOutcome::Decoded) => {
-                if let Some(cur) = state.current.as_ref() {
-                    let suppress_duplicate = kind == DecodeRequestKind::Playback
-                        && state.last_published_pts == Some(cur.pts);
-                    if !suppress_duplicate {
-                        let mut out_frame = handoff.checkout_write_buffer();
-                        copy_video_frame_into(cur, &mut out_frame);
-                        let _ = handoff.publish(out_frame);
-                        state.last_published_pts = Some(cur.pts);
-                        wakeup();
-                    }
+        )
+        .and_then(|outcome| match (outcome, state.current.as_ref()) {
+            // A preempted request keeps `state` intact: frames were only consumed via
+            // `drain_session_frames` and preemption is checked before pulling the next packet, so
+            // `current`/`buffered_ahead` and `needs_resync` still match the exact demuxer/decoder
+            // position.
+            (SeekOutcome::Preempted, _) | (SeekOutcome::Decoded, None) => Ok(()),
+            (SeekOutcome::Decoded, Some(cur)) => {
+                let suppress_duplicate = kind == DecodeRequestKind::Playback
+                    && state.last_published_pts == Some(cur.pts);
+                if !suppress_duplicate {
+                    let mut out_frame = handoff.checkout_write_buffer();
+                    converter.convert(cur, &mut out_frame)?;
+                    let _ = handoff.publish(out_frame);
+                    state.last_published_pts = Some(cur.pts);
+                    wakeup();
                 }
+                Ok(())
             }
-            Ok(SeekOutcome::Preempted) => {
-                // Keep `state` intact: frames were only consumed via `drain_session_frames` and
-                // preemption is checked before pulling the next packet, so `current`/`buffered_ahead`
-                // and `needs_resync` still match the exact demuxer/decoder position.
-            }
-            Err(err) => {
-                state.reset_stream_state();
-                state.needs_resync = true;
-                // The viewer was told about the error, so the next frame is news even when it is
-                // the one shown before.
-                state.last_published_pts = None;
-                mailbox.set_error(err.to_string());
-                wakeup();
-            }
+        });
+        if let Err(err) = outcome {
+            state.reset_stream_state();
+            state.needs_resync = true;
+            // The viewer was told about the error, so the next frame is news even when it is the
+            // one shown before.
+            state.last_published_pts = None;
+            mailbox.set_error(err.to_string());
+            wakeup();
         }
     }
     Ok(())
@@ -1065,7 +1065,6 @@ fn decode_worker_target(
         tb_den,
         stream_start_ticks,
         frame_step,
-        &mut state.converter,
         clamped_target,
         &mut state.current,
         &mut state.buffered_ahead,
@@ -1103,7 +1102,6 @@ fn decode_worker_target(
                 tb_den,
                 stream_start_ticks,
                 frame_step,
-                &mut state.converter,
                 clamped_target,
                 &mut state.current,
                 &mut state.buffered_ahead,
@@ -1133,7 +1131,6 @@ fn decode_worker_target(
             tb_den,
             stream_start_ticks,
             frame_step,
-            &mut state.converter,
             clamped_target,
             &mut state.current,
             &mut state.buffered_ahead,
@@ -1219,11 +1216,16 @@ impl FrameConverter {
         }
     }
 
+    fn convert_new(&mut self, picture: &DecodedPicture) -> Result<VideoFrame, MediaError> {
+        let mut frame = VideoFrame::empty();
+        self.convert(picture, &mut frame)?;
+        Ok(frame)
+    }
+
     fn convert(
         &mut self,
-        av_frame: &FfVideoFrame,
+        DecodedPicture { pts, av_frame }: &DecodedPicture,
         dst: &mut VideoFrame,
-        pts: Ticks,
     ) -> Result<(), MediaError> {
         let src_width = av_frame.width();
         let src_height = av_frame.height();
@@ -1242,7 +1244,7 @@ impl FrameConverter {
         };
         let color_range = match av_frame.color_range() {
             FfRange::Unspecified => {
-                if frame_format == Pixel::YUVJ420P {
+                if is_full_range_format(frame_format) {
                     ColorRange::Full
                 } else {
                     self.default_range
@@ -1267,7 +1269,7 @@ impl FrameConverter {
 
         let (display_width, display_height) = geometry.display_size();
         dst.ensure_yuv420p_layout(display_width, display_height);
-        dst.pts = pts;
+        dst.pts = *pts;
         dst.color_space = color_space;
         dst.color_range = color_range;
 
@@ -1303,7 +1305,7 @@ impl FrameConverter {
             Some(scaler) => scaler,
             None => {
                 // Full-range pictures stay full range, as the frame's `color_range` says.
-                let dst_format = if src_format == Pixel::YUVJ420P {
+                let dst_format = if is_full_range_format(src_format) {
                     Pixel::YUVJ420P
                 } else {
                     Pixel::YUV420P
@@ -1325,10 +1327,21 @@ impl FrameConverter {
                     src_width,
                     src_height,
                     ctx,
-                    scratch: FfVideoFrame::empty(),
+                    scratch: FfVideoFrame::new(
+                        dst_format,
+                        self.geometry.square_width,
+                        self.geometry.square_height,
+                    ),
                 }
             }
         };
+        // FFmpeg refuses to allocate very large pictures, which `ffmpeg-next` does not report.
+        if scaler.scratch.planes() < 3 {
+            return Err(MediaError::InvalidDimensions {
+                width: self.geometry.square_width,
+                height: self.geometry.square_height,
+            });
+        }
         scaler
             .ctx
             .run(av_frame, &mut scaler.scratch)
@@ -1413,12 +1426,19 @@ fn map_color_space(space: FfSpace) -> ColorSpace {
     }
 }
 
+fn is_full_range_format(format: Pixel) -> bool {
+    matches!(
+        format,
+        Pixel::YUVJ411P | Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ440P | Pixel::YUVJ444P
+    )
+}
+
 fn map_color_range(range: FfRange, pixel_format: Pixel) -> ColorRange {
     match range {
         FfRange::JPEG => ColorRange::Full,
         FfRange::MPEG => ColorRange::Limited,
         _ => {
-            if pixel_format == Pixel::YUVJ420P {
+            if is_full_range_format(pixel_format) {
                 ColorRange::Full
             } else {
                 ColorRange::Limited
@@ -1454,25 +1474,29 @@ mod tests {
         frame
     }
 
-    fn converted(color_range: ColorRange, frame: &FfVideoFrame) -> VideoFrame {
+    fn converted(color_range: ColorRange, av_frame: FfVideoFrame) -> VideoFrame {
         // Coded 16x16 with 2:1 samples.
         let geometry =
             DisplayGeometry::new(16, 16, (2, 1), Default::default()).expect("valid geometry");
-        let mut dst = VideoFrame::empty();
+        let picture = DecodedPicture {
+            pts: Ticks::ZERO,
+            av_frame,
+        };
         FrameConverter::new(&probe(color_range), geometry)
-            .convert(frame, &mut dst, Ticks::ZERO)
-            .expect("convert");
-        dst
+            .convert_new(&picture)
+            .expect("convert")
     }
 
     #[test]
     fn scaling_to_square_pixels_keeps_the_declared_color_range() {
         for (format, color_range) in [
             (Pixel::YUVJ420P, ColorRange::Full),
+            (Pixel::YUVJ422P, ColorRange::Full),
+            (Pixel::YUVJ444P, ColorRange::Full),
             (Pixel::YUV420P, ColorRange::Full),
             (Pixel::YUV420P, ColorRange::Limited),
         ] {
-            let frame = converted(color_range, &solid_frame(format, 16, 16, 250));
+            let frame = converted(color_range, solid_frame(format, 16, 16, 250));
             assert_eq!((frame.width, frame.height), (32, 16));
             assert_eq!(frame.color_range, color_range);
             assert!(
@@ -1488,7 +1512,7 @@ mod tests {
         for (width, height) in [(16, 16), (32, 16), (48, 64), (7, 5)] {
             let frame = converted(
                 ColorRange::Limited,
-                &solid_frame(Pixel::YUV420P, width, height, 90),
+                solid_frame(Pixel::YUV420P, width, height, 90),
             );
             assert_eq!(
                 (frame.width, frame.height, frame.y_plane.len()),
@@ -1496,6 +1520,30 @@ mod tests {
                 "coded {width}x{height}"
             );
         }
+    }
+
+    #[test]
+    fn size_that_ffmpeg_cannot_allocate_is_an_error_and_not_a_panic() {
+        let geometry =
+            DisplayGeometry::new(16_384, 16_384, (1, 1), Default::default()).expect("in bounds");
+        let picture = DecodedPicture {
+            pts: Ticks::ZERO,
+            av_frame: solid_frame(Pixel::YUV420P, 16, 16, 90),
+        };
+        let result =
+            FrameConverter::new(&probe(ColorRange::Limited), geometry).convert_new(&picture);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn late_error_of_one_request_is_not_blamed_on_the_next() {
+        let mailbox = SeekMailbox::new();
+        mailbox.request_seek(Ticks::ZERO);
+        assert!(mailbox.wait_for_work().is_some());
+        mailbox.request_seek(Ticks::ZERO);
+        mailbox.set_error("first request failed".to_string());
+        assert!(mailbox.wait_for_work().is_some());
+        assert_eq!(mailbox.last_error(), None);
     }
 
     #[test]
