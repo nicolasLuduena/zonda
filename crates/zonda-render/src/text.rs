@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 
 use parley::fontique::{
@@ -12,7 +13,7 @@ use parley::{
 };
 use swash::FontRef;
 use swash::scale::{
-    Render, ScaleContext, Scaler, Source, StrikeWith,
+    Render, ScaleContext, Scaler, Source,
     image::{Content, Image},
 };
 use swash::zeno::Format;
@@ -39,7 +40,11 @@ pub const MAX_TEXT_TEXTURE_DIMENSION: u32 = 4_096;
 /// Maximum RGBA8 rasterization memory permitted for a single text layer (64 MiB).
 const MAX_TEXT_RASTER_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum distance in pixels between a Project font glyph's origin and any edge of its outline.
+/// Maximum rasterization work permitted for a single text layer, in outline points times glyph
+/// extent in pixels. A page of dense CJK text needs about a tenth of this.
+const MAX_TEXT_RASTER_WORK: f32 = 1.0e9;
+
+/// Maximum distance in pixels between a glyph's origin and any edge of its outline.
 const MAX_GLYPH_OFFSET: f32 = 65_536.0;
 
 /// 1-pixel transparent margin around rasterized text quads to prevent edge clamping artifacts
@@ -327,6 +332,58 @@ impl TextEngine {
         &self.project_fonts
     }
 
+    /// Reads a style's font family.
+    ///
+    /// Styles use CSS names, but a Project font is selected by the exact name reported at import,
+    /// even when CSS would read that name as a list, a quoted string, or a generic family.
+    fn resolve_family(&mut self, font_family: &str) -> FontFamilyName<'static> {
+        let name = font_family.trim();
+        let id = self.font_cx.collection.family_id(name);
+        let is_project_family = self
+            .faces
+            .iter()
+            .any(|face| !face.is_bundled && Some(face.family) == id);
+        if is_project_family {
+            return FontFamilyName::Named(Cow::Owned(name.to_string()));
+        }
+        FontFamilyName::parse(name).map_or_else(
+            || FontFamilyName::Named(Cow::Owned(name.to_string())),
+            FontFamilyName::into_owned,
+        )
+    }
+
+    /// Resolves the families to shape `text` with: the requested one, then the bundled sans face.
+    ///
+    /// A Project font can expand every character into hundreds of glyphs, and the glyph limit only
+    /// applies once shaping is done, so text for one is limited up front.
+    fn font_family_stack(
+        &mut self,
+        text: &str,
+        font_family: &str,
+    ) -> Result<Vec<FontFamilyName<'static>>, RenderError> {
+        let mut families = vec![self.resolve_family(font_family)];
+        let fallback = FontFamilyName::Generic(GenericFamily::SansSerif);
+        if !families.contains(&fallback) {
+            families.push(fallback);
+        }
+
+        let collection = &mut self.font_cx.collection;
+        let uses_project_font = families.iter().any(|family| {
+            let ids = family_ids(collection, family);
+            self.faces
+                .iter()
+                .any(|face| !face.is_bundled && ids.contains(&face.family))
+        });
+        if uses_project_font && text.chars().nth(MAX_TEXT_GLYPHS).is_some() {
+            return Err(RenderError::TextLayoutExceededLimits {
+                reason: format!(
+                    "text in a Project font exceeds maximum supported characters ({MAX_TEXT_GLYPHS})"
+                ),
+            });
+        }
+        Ok(families)
+    }
+
     fn is_bundled(&self, blob_id: u64) -> bool {
         self.faces
             .iter()
@@ -340,11 +397,9 @@ impl TextEngine {
         text: &str,
         requested: &str,
     ) -> Option<FontFallback> {
+        let requested_family = self.resolve_family(requested);
         let collection = &mut self.font_cx.collection;
-        let requested_ids: Vec<FamilyId> = match parse_font_family(requested) {
-            FontFamilyName::Named(name) => collection.family_id(&name).into_iter().collect(),
-            FontFamilyName::Generic(generic) => collection.generic_families(generic).collect(),
-        };
+        let requested_ids = family_ids(collection, &requested_family);
 
         for line in layout.lines() {
             for item in line.items() {
@@ -466,6 +521,8 @@ impl TextEngine {
         let mut word_bounds: Vec<Option<[i32; 4]>> = vec![None; layer.words.len()];
         let mut phrase_bounds: Option<[i32; 4]> = None;
         let mut total_glyph_bytes: usize = 0;
+        let mut rasters = GlyphRasters::default();
+        let mut raster_work: f32 = 0.0;
 
         let mut min_x: i32 = 0;
         let mut min_y: i32 = 0;
@@ -502,14 +559,20 @@ impl TextEngine {
                     .iter()
                     .map(|c| c.to_bits())
                     .collect();
+                // Hinting runs programs stored in the font, so only bundled fonts are hinted.
                 let is_bundled = self.is_bundled(font_data.data.id());
                 let mut scaler = self
                     .scale_cx
                     .builder(font_ref)
                     .size(run.font_size())
-                    .hint(true)
+                    .hint(is_bundled)
                     .normalized_coords(&coords)
                     .build();
+                let glyph_images = rasters.for_run(
+                    font_data.data.id(),
+                    run.font_size(),
+                    coords,
+                );
 
                 for glyph in glyph_run.positioned_glyphs() {
                     let glyph_id = u16::try_from(glyph.id).map_err(|_| {
@@ -518,13 +581,18 @@ impl TextEngine {
                         }
                     })?;
 
-                    let Some(image) = render_glyph(&mut scaler, glyph_id, is_bundled, max_dim)?
-                    else {
+                    let image = match glyph_images.entry(glyph_id) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(new) => new.insert(render_glyph(
+                            &mut scaler,
+                            glyph_id,
+                            max_dim,
+                            &mut raster_work,
+                        )?),
+                    };
+                    let Some(image) = image else {
                         continue;
                     };
-                    if image.placement.width == 0 || image.placement.height == 0 {
-                        continue;
-                    }
 
                     let left = (glyph.x.round() as i32).saturating_add(image.placement.left);
                     let top = (glyph.y.round() as i32).saturating_sub(image.placement.top);
@@ -568,7 +636,7 @@ impl TextEngine {
                         height: image.placement.height,
                         word_index,
                         is_color,
-                        data: image.data,
+                        data: image.data.clone(),
                     });
                 }
             }
@@ -902,6 +970,8 @@ impl TextEngine {
         let mut placed: Vec<PlacedGlyph> = Vec::with_capacity(metrics.glyph_count);
         let mut has_color_glyph = false;
         let mut total_glyph_bytes: usize = 0;
+        let mut rasters = GlyphRasters::default();
+        let mut raster_work: f32 = 0.0;
 
         let mut min_x: i32 = 0;
         let mut min_y: i32 = 0;
@@ -924,14 +994,20 @@ impl TextEngine {
                 };
 
                 let coords: Vec<i16> = run.normalized_coords().iter().map(|c| c.to_bits()).collect();
+                // Hinting runs programs stored in the font, so only bundled fonts are hinted.
                 let is_bundled = self.is_bundled(font_data.data.id());
                 let mut scaler = self
                     .scale_cx
                     .builder(font_ref)
                     .size(run.font_size())
-                    .hint(true)
+                    .hint(is_bundled)
                     .normalized_coords(&coords)
                     .build();
+                let glyph_images = rasters.for_run(
+                    font_data.data.id(),
+                    run.font_size(),
+                    coords,
+                );
 
                 for glyph in glyph_run.positioned_glyphs() {
                     let glyph_id = u16::try_from(glyph.id).map_err(|_| {
@@ -940,13 +1016,18 @@ impl TextEngine {
                         }
                     })?;
 
-                    let Some(image) = render_glyph(&mut scaler, glyph_id, is_bundled, max_dim)?
-                    else {
+                    let image = match glyph_images.entry(glyph_id) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(new) => new.insert(render_glyph(
+                            &mut scaler,
+                            glyph_id,
+                            max_dim,
+                            &mut raster_work,
+                        )?),
+                    };
+                    let Some(image) = image else {
                         continue;
                     };
-                    if image.placement.width == 0 || image.placement.height == 0 {
-                        continue;
-                    }
 
                     let left = (glyph.x.round() as i32).saturating_add(image.placement.left);
                     let top = (glyph.y.round() as i32).saturating_sub(image.placement.top);
@@ -998,7 +1079,7 @@ impl TextEngine {
                         width: image.placement.width,
                         height: image.placement.height,
                         is_color,
-                        data: image.data,
+                        data: image.data.clone(),
                     });
                 }
             }
@@ -1160,7 +1241,7 @@ impl TextEngine {
         canonical_language: String,
         shaping_locale: Option<Language>,
     ) -> Result<(Layout<[u8; 4]>, TextLayoutMetrics), RenderError> {
-        let families = build_font_family_stack(&style.font_family);
+        let families = self.font_family_stack(text, &style.font_family)?;
         let mut builder = self
             .layout_cx
             .ranged_builder(&mut self.font_cx, text, 1.0, true);
@@ -1228,7 +1309,7 @@ impl TextEngine {
     ) -> Result<(Layout<[u8; 4]>, TextLayoutMetrics), RenderError> {
         let (canonical_language, shaping_locale) = validate_caption_layer(layer)?;
 
-        let families = build_font_family_stack(&layer.font_family);
+        let families = self.font_family_stack(&layer.full_text, &layer.font_family)?;
         let default_weight = layer
             .words
             .first()
@@ -1329,26 +1410,35 @@ fn register_bundled(
     families
 }
 
-/// Rasterizes one glyph.
+/// Glyphs already rasterized for one text layer, so a repeated glyph is drawn only once.
+#[derive(Default)]
+struct GlyphRasters(HashMap<(u64, u32, Vec<i16>), HashMap<u16, Option<Image>>>);
+
+impl GlyphRasters {
+    /// Returns the glyphs of one font at one size and variation, by glyph id.
+    fn for_run(
+        &mut self,
+        blob_id: u64,
+        font_size: f32,
+        coords: Vec<i16>,
+    ) -> &mut HashMap<u16, Option<Image>> {
+        self.0
+            .entry((blob_id, font_size.to_bits(), coords))
+            .or_default()
+    }
+}
+
+/// Rasterizes the outline of one glyph, or returns `None` when it draws nothing.
 ///
-/// Project fonts are untrusted, so only their plain outlines are drawn (no embedded bitmaps, whose
-/// decoding and stated size this crate cannot bound), and only once the outline is known to fit.
+/// Project fonts are untrusted, so the outline is drawn only once it is known to fit and to stay
+/// within the layer's [`MAX_TEXT_RASTER_WORK`]. Embedded bitmaps are never read, because their
+/// decoding and stated size cannot be bounded here.
 fn render_glyph(
     scaler: &mut Scaler<'_>,
     glyph_id: u16,
-    is_bundled: bool,
     max_dim: u32,
+    raster_work: &mut f32,
 ) -> Result<Option<Image>, RenderError> {
-    if is_bundled {
-        return Ok(Render::new(&[
-            Source::ColorOutline(0),
-            Source::ColorBitmap(StrikeWith::BestFit),
-            Source::Outline,
-        ])
-        .format(Format::Alpha)
-        .render(scaler, glyph_id));
-    }
-
     let Some(outline) = scaler.scale_outline(glyph_id) else {
         return Ok(None);
     };
@@ -1369,9 +1459,16 @@ fn render_glyph(
             reason: format!("glyph outline exceeds maximum raster dimension ({max_dim})"),
         });
     }
+    *raster_work += outline.points().len() as f32 * (bounds.width() + bounds.height() + 1.0);
+    if *raster_work > MAX_TEXT_RASTER_WORK {
+        return Err(RenderError::TextLayoutExceededLimits {
+            reason: "glyph outlines are too complex to rasterize".to_string(),
+        });
+    }
     Ok(Render::new(&[Source::Outline])
         .format(Format::Alpha)
-        .render(scaler, glyph_id))
+        .render(scaler, glyph_id)
+        .filter(|image| image.placement.width > 0 && image.placement.height > 0))
 }
 
 thread_local! {
@@ -1420,13 +1517,6 @@ pub fn measure_text_layout_bounds(
     style: &TextStyle,
 ) -> Result<[f32; 2], RenderError> {
     measure_text(text, language, style, &ProjectFonts::default()).map(|measured| measured.size)
-}
-
-/// Measures an animated caption layer with the bundled fonts only. See [`measure_caption`].
-pub fn measure_caption_layout_bounds(
-    layer: &EvaluatedCaptionLayer,
-) -> Result<[f32; 2], RenderError> {
-    measure_caption(layer, &ProjectFonts::default()).map(|measured| measured.size)
 }
 
 fn compute_text_layout_bounds(layout: &Layout<[u8; 4]>, max_width: Option<f32>) -> [f32; 2] {
@@ -2057,21 +2147,11 @@ fn resolve_bcp47_tag(tag: &str) -> Result<(String, Option<Language>), RenderErro
     Ok((canonical, None))
 }
 
-fn parse_font_family(font_family: &str) -> FontFamilyName<'static> {
-    let trimmed = font_family.trim();
-    FontFamilyName::parse(trimmed).map_or_else(
-        || FontFamilyName::Named(Cow::Owned(trimmed.to_string())),
-        FontFamilyName::into_owned,
-    )
-}
-
-fn build_font_family_stack(font_family: &str) -> Vec<FontFamilyName<'static>> {
-    let mut families = vec![parse_font_family(font_family)];
-    let fallback = FontFamilyName::Generic(GenericFamily::SansSerif);
-    if !families.contains(&fallback) {
-        families.push(fallback);
+fn family_ids(collection: &mut Collection, family: &FontFamilyName<'_>) -> Vec<FamilyId> {
+    match family {
+        FontFamilyName::Named(name) => collection.family_id(name).into_iter().collect(),
+        FontFamilyName::Generic(generic) => collection.generic_families(*generic).collect(),
     }
-    families
 }
 
 fn map_alignment(alignment: TextAlignment) -> Alignment {
@@ -2314,7 +2394,7 @@ mod tests {
     }
 
     #[test]
-    fn measure_caption_layout_bounds_respects_per_word_scale_and_weight_with_raster_parity() {
+    fn measure_caption_respects_per_word_scale_and_weight_with_raster_parity() {
         use zonda_doc::{CaptionAnimationMode, CaptionWordState, EvaluatedCaptionWord};
         use zonda_time::Ticks;
 
@@ -2382,8 +2462,12 @@ mod tests {
         let base = make_caption(1.0, 400);
         let popped = make_caption(2.0, 900);
 
-        let base_bounds = measure_caption_layout_bounds(&base).expect("measure base caption");
-        let popped_bounds = measure_caption_layout_bounds(&popped).expect("measure popped caption");
+        let base_bounds = measure_caption(&base, &ProjectFonts::default())
+            .expect("measure base caption")
+            .size;
+        let popped_bounds = measure_caption(&popped, &ProjectFonts::default())
+            .expect("measure popped caption")
+            .size;
         assert!(
             popped_bounds[0] > base_bounds[0] && popped_bounds[1] > base_bounds[1],
             "per-word 2x scaled heavy caption ({popped_bounds:?}) must measure strictly larger than base ({base_bounds:?})"
@@ -2455,11 +2539,11 @@ mod tests {
                 matches!(val_cap_err, RenderError::TextLayoutExceededLimits { .. }),
                 "validate_caption_layer `{label}` expected TextLayoutExceededLimits, got {val_cap_err:?}"
             );
-            let meas_cap_err = measure_caption_layout_bounds(&cap)
-                .expect_err("measure_caption_layout_bounds must reject before Parley shaping");
+            let meas_cap_err = measure_caption(&cap, &ProjectFonts::default())
+                .expect_err("measure_caption must reject before Parley shaping");
             assert!(
                 matches!(meas_cap_err, RenderError::TextLayoutExceededLimits { .. }),
-                "measure_caption_layout_bounds `{label}` expected TextLayoutExceededLimits, got {meas_cap_err:?}"
+                "measure_caption `{label}` expected TextLayoutExceededLimits, got {meas_cap_err:?}"
             );
 
             let txt = sample_text_layer(&payload, "en", Some(400.0));

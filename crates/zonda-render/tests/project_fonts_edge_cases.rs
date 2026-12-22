@@ -190,6 +190,98 @@ fn a_project_loads_a_bounded_number_of_fonts() {
 }
 
 #[test]
+fn unusable_font_records_count_against_the_project_limit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    let font = [font_bytes("zonda-fixture-block.ttf"), b"limit".to_vec()].concat();
+    for index in 0..MAX_PROJECT_FONTS {
+        let id = format!("broken-{index:03}");
+        add_font(
+            &dir,
+            &mut project,
+            &id,
+            format!("not a font {index}").as_bytes(),
+        );
+    }
+    add_font(&dir, &mut project, "usable", &font);
+    assert_eq!(
+        ProjectFonts::load(&dir, &project).content_hashes().count(),
+        0
+    );
+
+    project.media.remove("broken-000");
+    assert_eq!(
+        ProjectFonts::load(&dir, &project).content_hashes().count(),
+        1
+    );
+}
+
+#[test]
+fn a_corrected_record_is_loaded_without_touching_the_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    add_font(
+        &dir,
+        &mut project,
+        "block",
+        &font_bytes("zonda-fixture-block.ttf"),
+    );
+    let correct = project.media.clone();
+    project.media.get_mut("block").expect("record").size_bytes += 1;
+    assert_eq!(
+        ProjectFonts::load(&dir, &project).content_hashes().count(),
+        0
+    );
+
+    project.media = correct;
+    assert_eq!(
+        ProjectFonts::load(&dir, &project).content_hashes().count(),
+        1
+    );
+}
+
+#[test]
+fn a_font_is_selected_by_the_name_reported_at_import_even_when_css_reads_it_otherwise() {
+    let tmp = TempDir::new().expect("tempdir");
+    for name in [
+        "Zonda, Fixture Bloc",
+        "\"Zonda Fixture Bl\"",
+        "fantasy",
+        "Math",
+        "Serif",
+    ] {
+        let (dir, mut project) = init_project_in_dir(
+            &tmp.path().join(sha256_bytes(name.as_bytes())),
+            "Names",
+            "2026-12-21T10:00:00Z",
+        )
+        .expect("init project");
+        // Pads with spaces, which the importer trims.
+        let font = renamed(
+            &font_bytes("zonda-fixture-block.ttf"),
+            BLOCK,
+            &format!("{name:<width$}", width = BLOCK.len()),
+        );
+        assert_eq!(font_family_name(&font).expect("renamed font"), name);
+        add_font(&dir, &mut project, "named", &font);
+        let measured = measure_text(
+            "ii",
+            "en",
+            &style(name),
+            &ProjectFonts::load(&dir, &project),
+        )
+        .expect("measure");
+        assert_eq!(measured.font_fallback, None, "`{name}`");
+        // Every fixture glyph is 1 em wide.
+        assert!(
+            (measured.size[0] - 96.0).abs() <= 1.0,
+            "`{name}`: {:?}",
+            measured.size
+        );
+    }
+}
+
+#[test]
 fn switching_project_fonts_redraws_text_with_the_new_face() {
     let tmp = TempDir::new().expect("tempdir");
     let (dir, mut project) = new_project(&tmp);
@@ -230,17 +322,18 @@ impl XorShift {
     }
 }
 
-/// A Liberation font under another family name, so the bundled face does not win over it.
-fn renamed_liberation(name: &str) -> Vec<u8> {
-    let mut bytes = font_bytes(name);
+/// Replaces a family name with another of the same length in every name record.
+fn renamed(font: &[u8], from: &str, to: &str) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let mut bytes = font.to_vec();
     let utf16 = |text: &str| {
         text.encode_utf16()
             .flat_map(u16::to_be_bytes)
             .collect::<Vec<u8>>()
     };
     for (from, to) in [
-        (b"Liberation".to_vec(), b"Damagedfon".to_vec()),
-        (utf16("Liberation"), utf16("Damagedfon")),
+        (from.as_bytes().to_vec(), to.as_bytes().to_vec()),
+        (utf16(from), utf16(to)),
     ] {
         for at in 0..bytes.len() - from.len() {
             if bytes[at..].starts_with(&from) {
@@ -248,6 +341,12 @@ fn renamed_liberation(name: &str) -> Vec<u8> {
             }
         }
     }
+    bytes
+}
+
+/// A Liberation font under another family name, so the bundled face does not win over it.
+fn renamed_liberation(file: &str) -> Vec<u8> {
+    let bytes = renamed(&font_bytes(file), "Liberation", "Damagedfon");
     let family = font_family_name(&bytes).expect("renamed font is valid");
     assert!(family.starts_with("Damagedfon"), "{family}");
     bytes
@@ -278,10 +377,6 @@ fn damage(bytes: &mut [u8], rng: &mut XorShift) {
 
 #[test]
 fn damaged_fonts_that_pass_validation_never_panic_while_shaping_or_rendering() {
-    let rounds: usize = std::env::var("ZONDA_FONT_FUZZ_ROUNDS")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(120);
     let sources = [
         renamed_liberation("LiberationMono-Regular.ttf"),
         renamed_liberation("LiberationSerif-Bold.ttf"),
@@ -290,7 +385,7 @@ fn damaged_fonts_that_pass_validation_never_panic_while_shaping_or_rendering() {
     let gpu = OffscreenGpu::new().expect("offscreen gpu");
     let mut renderer = SceneRenderer::new();
     let mut rendered = 0_usize;
-    for round in 0..rounds {
+    for round in 0..120_usize {
         let mut rng = XorShift(0x9e37_79b9_7f4a_7c15 ^ (round as u64 + 1));
         let mut bytes = sources[round % sources.len()].clone();
         damage(&mut bytes, &mut rng);

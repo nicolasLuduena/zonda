@@ -6,8 +6,8 @@ use std::time::SystemTime;
 
 use parley::fontique::Blob;
 use zonda_doc::{
-    MediaKind, Project, SmartMedia, font_family_name, read_font_file, resolve_smart_media_path,
-    sha256_bytes,
+    DocError, MediaKind, Project, SmartMedia, font_family_name, read_font_file,
+    resolve_smart_media_path, sha256_bytes,
 };
 
 /// Bundled faces. Each family's licence sits next to the files in `fonts/`.
@@ -24,11 +24,11 @@ pub(crate) const BUNDLED_MONO: [&[u8]; 2] = [
     include_bytes!("../fonts/LiberationMono-Bold.ttf"),
 ];
 
-/// Maximum number of font files loaded for one Project.
+/// Maximum number of font files loaded for one Project. Unusable files count too.
 pub const MAX_PROJECT_FONTS: usize = 64;
 
 /// Maximum combined size of the font files loaded for one Project.
-pub const MAX_PROJECT_FONT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_PROJECT_FONT_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Bounds of the process-wide cache of validated font files.
 const MAX_CACHED_FONTS: usize = 256;
@@ -88,6 +88,8 @@ impl ProjectFonts {
         mut load: impl FnMut(&SmartMedia) -> Option<ProjectFont>,
     ) -> Self {
         let mut fonts: Vec<ProjectFont> = Vec::new();
+        // Charged before each load, so records for files that turn out unusable are bounded too.
+        let mut attempts = 0;
         let mut remaining_bytes = MAX_PROJECT_FONT_BYTES;
         // `Project.media` iterates by id, so the fonts kept at the limits are always the same.
         for media in project
@@ -95,7 +97,7 @@ impl ProjectFonts {
             .values()
             .filter(|media| media.kind == MediaKind::Font)
         {
-            if fonts.len() >= MAX_PROJECT_FONTS {
+            if attempts >= MAX_PROJECT_FONTS {
                 break;
             }
             if media.size_bytes > remaining_bytes
@@ -103,10 +105,9 @@ impl ProjectFonts {
             {
                 continue;
             }
-            if let Some(font) = load(media) {
-                remaining_bytes = remaining_bytes.saturating_sub(media.size_bytes);
-                fonts.push(font);
-            }
+            attempts += 1;
+            remaining_bytes = remaining_bytes.saturating_sub(media.size_bytes);
+            fonts.extend(load(media));
         }
         Self {
             fonts: fonts.into(),
@@ -160,12 +161,14 @@ impl FileStamp {
 struct CachedFont {
     path: PathBuf,
     stamp: FileStamp,
+    /// The import record the file was checked against.
     sha256: String,
+    size_bytes: u64,
     font: Option<ProjectFont>,
 }
 
 impl CachedFont {
-    fn size_bytes(&self) -> u64 {
+    fn cached_bytes(&self) -> u64 {
         self.font.as_ref().map_or(0, |_| self.stamp.len)
     }
 }
@@ -193,10 +196,11 @@ fn load_cached(project_dir: &Path, media: &SmartMedia) -> Option<ProjectFont> {
 
     {
         let mut cache = lock_cache();
-        if let Some(index) = cache
-            .iter()
-            .position(|entry| entry.path == path && entry.sha256 == media.sha256)
-        {
+        if let Some(index) = cache.iter().position(|entry| {
+            entry.path == path
+                && entry.sha256 == media.sha256
+                && entry.size_bytes == media.size_bytes
+        }) {
             let entry = cache.remove(index);
             if entry.stamp == stamp {
                 let font = entry.font.clone();
@@ -207,7 +211,13 @@ fn load_cached(project_dir: &Path, media: &SmartMedia) -> Option<ProjectFont> {
     }
 
     // Read without holding the lock: a 25 MiB font must not stall other Projects.
-    let font = read_verified(&path, media);
+    let font = match read_verified(&path, media) {
+        Ok(font) => Some(font),
+        // A failed read may work next time. Any other failure stays until the file or its record
+        // changes.
+        Err(DocError::Io { .. }) => return None,
+        Err(_) => None,
+    };
     let mut cache = lock_cache();
     // The same file content keeps one `Blob`, and so one entry in the shaping and raster caches.
     let font = font.map(|font| {
@@ -222,6 +232,7 @@ fn load_cached(project_dir: &Path, media: &SmartMedia) -> Option<ProjectFont> {
         path,
         stamp,
         sha256: media.sha256.clone(),
+        size_bytes: media.size_bytes,
         font: font.clone(),
     });
     evict_oldest(&mut cache);
@@ -229,27 +240,29 @@ fn load_cached(project_dir: &Path, media: &SmartMedia) -> Option<ProjectFont> {
 }
 
 fn evict_oldest(cache: &mut Vec<CachedFont>) {
-    let mut total: u64 = cache.iter().map(CachedFont::size_bytes).sum();
+    let mut total: u64 = cache.iter().map(CachedFont::cached_bytes).sum();
     let mut evicted = 0;
     for entry in cache.iter() {
         if cache.len().saturating_sub(evicted) <= MAX_CACHED_FONTS && total <= MAX_CACHED_FONT_BYTES
         {
             break;
         }
-        total = total.saturating_sub(entry.size_bytes());
+        total = total.saturating_sub(entry.cached_bytes());
         evicted = evicted.saturating_add(1);
     }
     cache.drain(..evicted);
 }
 
 /// Reads a font file and checks it is still the file that was imported.
-fn read_verified(path: &Path, media: &SmartMedia) -> Option<ProjectFont> {
-    let bytes = read_font_file(path, Some(media.size_bytes)).ok()?;
+fn read_verified(path: &Path, media: &SmartMedia) -> Result<ProjectFont, DocError> {
+    let bytes = read_font_file(path, Some(media.size_bytes))?;
     if sha256_bytes(&bytes) != media.sha256 {
-        return None;
+        return Err(DocError::InvalidFont {
+            reason: "font file differs from its Smart Media record",
+        });
     }
-    Some(ProjectFont {
-        family_name: font_family_name(&bytes).ok()?,
+    Ok(ProjectFont {
+        family_name: font_family_name(&bytes)?,
         data: Blob::new(Arc::new(bytes)),
         sha256: media.sha256.clone(),
     })
