@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zonda_acp::{
     AgentEvent, AgentProfileKind, CHATS_DIR_NAME, ChatTurn, ExternalMcpServer, McpTransport,
-    REDACTED_VALUE, TurnStatus,
+    REDACTED_VALUE, ToolCallStatus, TurnStatus,
 };
 use zondad::{
     ChatPromptRequest, ChatStartRequest, DaemonClient, DaemonConfig, RunningDaemon,
@@ -306,6 +306,66 @@ async fn daemon_persists_where_each_step_fell_in_the_text() {
             " Done.",
         ]
     );
+    studio.stop().await;
+}
+
+/// `text_offset` marks where a step was first reported. An agent may announce the same step again
+/// with a second `tool_call`; that changes the step, not its place, and never makes a second one.
+///
+/// `zonda-ui`'s `step_announced_again_shows_once_in_its_first_place_with_its_last_status` streams
+/// the same turn and expects the same result, so a reload shows what the person saw live.
+#[tokio::test]
+async fn step_announced_again_is_one_step_in_its_first_place_with_its_last_status() {
+    let call_again = |id: &str, status: &str| {
+        json!({
+            "sessionUpdate": "tool_call", "toolCallId": id, "title": format!("Step {id} again"),
+            "status": status
+        })
+    };
+    let studio = Studio::start().await;
+    let turn = studio
+        .run_turn(
+            "thread-again",
+            true,
+            &[
+                say("One."),
+                call("a"),
+                say("Two."),
+                call("b"),
+                say("Three."),
+                call("a"),
+                update("a"),
+                // Announced again after it finished, already in its final state.
+                call("c"),
+                update("c"),
+                say("Four."),
+                update("b"),
+                call_again("c", "failed"),
+                say("Five."),
+            ],
+        )
+        .await;
+    assert_eq!(step_ids(&turn), ["a", "b", "c"], "each step shows once");
+    assert_eq!(
+        text_around_steps(&turn),
+        ["One.", "Two.", "Three.", "Four.Five."],
+        "a step stays where it was first reported"
+    );
+    let statuses: Vec<ToolCallStatus> = turn.steps.iter().map(|s| s.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            ToolCallStatus::Completed,
+            ToolCallStatus::Completed,
+            ToolCallStatus::Failed,
+        ],
+        "each step has the last status the agent reported"
+    );
+    assert_eq!(turn.steps[2].title, "Step c again");
+    // What a later announcement leaves out is still there.
+    assert_eq!(turn.steps[2].kind.as_deref(), Some("execute"));
+    assert_eq!(turn.steps[2].raw_input, Some(json!({ "command": "c" })));
+    assert_eq!(turn.steps[2].raw_output, Some(json!({ "ok": true })));
     studio.stop().await;
 }
 

@@ -114,8 +114,9 @@ impl Studio {
         fs::write(path, raw).expect("write chat thread");
     }
 
-    /// An ACP stdio agent that answers a prompt by streaming `part-1.ndjson`, then (after a pause)
-    /// `part-2.ndjson` when it exists. It ends the turn unless `hold-turn` exists.
+    /// An ACP stdio agent that answers a prompt by streaming `part-1.ndjson`, then `part-2.ndjson`
+    /// and so on while they exist. Before each later part it waits for the file `gate-<part>`
+    /// names, or pauses when there is no such gate. It ends the turn unless `hold-turn` exists.
     fn write_agent(&self) {
         let script = r#"#!/bin/sh
 dir='DIR'
@@ -129,7 +130,17 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-171"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       cat "$dir/part-1.ndjson"
-      if [ -f "$dir/part-2.ndjson" ]; then sleep 2; cat "$dir/part-2.ndjson"; fi
+      part=2
+      while [ -f "$dir/part-$part.ndjson" ]; do
+        if [ -f "$dir/gate-$part" ]; then
+          gate=$(cat "$dir/gate-$part")
+          until [ -f "$gate" ]; do sleep 0.05; done
+        else
+          sleep 2
+        fi
+        cat "$dir/part-$part.ndjson"
+        part=$((part + 1))
+      done
       if [ ! -f "$dir/hold-turn" ]; then
         printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       fi ;;
@@ -154,6 +165,18 @@ done
             .collect();
         fs::write(self.tmp.path().join(format!("part-{part}.ndjson")), lines)
             .expect("write agent part");
+    }
+
+    /// Makes the agent hold `part` back until the run `name` has captured its tree number `look`,
+    /// so what the script did before that look has happened when the part arrives.
+    fn gate_agent_part(&self, part: u32, name: &str, look: usize) {
+        let dir = self.tmp.path();
+        let tree = dir.join(format!("{name}.{look}.json"));
+        fs::write(
+            dir.join(format!("gate-{part}")),
+            tree.to_string_lossy().as_bytes(),
+        )
+        .expect("write agent gate");
     }
 
     /// Runs the real UI headless on `thread`, driven by `script`, and returns the element tree at
@@ -588,6 +611,38 @@ fn assert_ink_stays_in_boxes(snap: &RgbaImage, tree: &Tree) {
     );
 }
 
+/// Compares `snap` with a golden under `tests/snapshots/`, within the cross-adapter tolerance of
+/// `docs/agents/verification.md`. `ZONDA_UPDATE_GOLDENS=1` records it instead.
+fn assert_matches_golden(snap: &RgbaImage, name: &str) {
+    let path = repo_root().join("tests/snapshots").join(name);
+    if std::env::var("ZONDA_UPDATE_GOLDENS")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        snap.save(&path).expect("write snapshot golden");
+    }
+    let golden = image::open(&path)
+        .unwrap_or_else(|err| panic!("open golden {}: {err}", path.display()))
+        .to_rgba8();
+    assert_eq!(snap.dimensions(), golden.dimensions(), "size of `{name}`");
+    let mut max_delta = 0u8;
+    let mut squares = 0.0f64;
+    for (a, b) in snap.as_raw().iter().zip(golden.as_raw()) {
+        let delta = a.abs_diff(*b);
+        max_delta = max_delta.max(delta);
+        squares += f64::from(delta).powi(2);
+    }
+    let mse = squares / golden.as_raw().len() as f64;
+    let psnr = if mse > 0.0 {
+        10.0 * (255.0f64.powi(2) / mse).log10()
+    } else {
+        f64::INFINITY
+    };
+    assert!(
+        max_delta <= 2 || psnr >= 45.0,
+        "snapshot `{name}` drifted from golden: max_delta={max_delta}, psnr={psnr:.2} dB"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Turns
 // ---------------------------------------------------------------------------------------------
@@ -947,6 +1002,7 @@ fn long_turn_with_previews_and_expanded_steps_never_overlaps_and_reads_in_order(
     tree.assert_fully_visible("chat-preview-image-s01-0");
     assert_eq!(details(tree).iter().filter(|id| *id == "s01").count(), 1);
     assert_ink_stays_in_boxes(&shot.snap, tree);
+    assert_matches_golden(&shot.snap, "chat_long_turn_en_golden.png");
 
     // And one from the middle of the turn.
     let mut script = Script::default();
@@ -1120,6 +1176,157 @@ fn newest_step_stays_above_the_composer_when_opened_mid_turn() {
     let opened = shot.trees.last().expect("final tree");
     assert!(opened.find("chat-step-details-live-39").is_some());
     assert_newest_step_visible(opened);
+}
+
+/// The step cards wholly inside the message list, with where they are.
+fn cards_in_view(tree: &Tree) -> Vec<(String, Area)> {
+    tree.nodes
+        .iter()
+        .filter(|n| n.key.starts_with("chat-step-card-") && tree.content.contains(n.rect))
+        .map(|n| (n.key.clone(), n.rect))
+        .collect()
+}
+
+/// What the person was reading in `before` is still exactly where it was in `after`.
+fn assert_reader_left_alone(before: &Tree, after: &Tree, what: &str) {
+    let reading = cards_in_view(before);
+    assert!(
+        reading.len() >= 3,
+        "{}: the person is not reading steps: {reading:?}",
+        before.at
+    );
+    for (key, was) in reading {
+        let now = after.get(&key).rect;
+        assert!(
+            (0..4).all(|side| (now.0[side] - was.0[side]).abs() <= SLACK),
+            "{}: {what} moved `{key}` from {was:?} to {now:?} under a person who had scrolled away",
+            after.at
+        );
+    }
+    after.assert_no_overlap();
+}
+
+/// Following the newest step is for a person at the end of the conversation. One who scrolled up
+/// while the turn runs stays where they are, both when the turn takes its first step and when more
+/// arrive; scrolling back to the end picks the newest step up again.
+#[test]
+fn scrolling_up_mid_turn_is_respected_and_scrolling_back_follows_the_newest_step_again() {
+    let studio = Studio::new();
+    let mut history = LongTurn::default();
+    for _ in 0..40 {
+        history.step(&[]);
+    }
+    history.say("Earlier turn.");
+    studio.write_thread(
+        "thread-reader",
+        &history.thread_json("thread-reader").to_string(),
+    );
+
+    // No previews, so nothing but the pane's own scrolling can move a card.
+    let steps = |range: std::ops::Range<usize>| -> Vec<Value> {
+        range
+            .flat_map(|idx| {
+                let id = format!("live-{idx:02}");
+                [
+                    agent_say(&format!("Note before step {idx}.")),
+                    agent_call(&id, &title(idx)),
+                ]
+            })
+            .collect()
+    };
+    let mut parts = [
+        vec![agent_say("LIVE-START Looking around first.")],
+        steps(0..1),
+        steps(1..13),
+        steps(13..25),
+        steps(25..37),
+    ];
+    // Each part shows one composer control and takes the other away, so that waiting for the
+    // control waits for that part.
+    let controls = ["model", "effort"];
+    for (idx, part) in parts.iter_mut().enumerate() {
+        part.push(agent_checkpoint(&[controls[idx % 2]]));
+        studio.write_agent_part(idx as u32 + 1, part);
+    }
+    fs::write(studio.tmp.path().join("hold-turn"), b"").expect("hold the turn open");
+
+    let arrived = |part: usize| format!("chat-{}-picker-btn", controls[(part - 1) % 2]);
+    let mut script = Script::default();
+    script
+        .wait_for("chat-turn-0")
+        .tap("chat-send-btn")
+        .wait_for(&arrived(1))
+        .look(0.5);
+    // Into the earlier turn before this one takes a step.
+    script.scroll(-500.0).look(0.8);
+    studio.gate_agent_part(2, "reader", 1);
+    script.wait_for(&arrived(2)).look(0.8);
+    studio.gate_agent_part(3, "reader", 2);
+    script.wait_for(&arrived(3)).look(0.8);
+    // Back to the end.
+    script.scroll(FAR).look(0.8);
+    studio.gate_agent_part(4, "reader", 4);
+    script.wait_for(&arrived(4)).look(0.8);
+    // And a little way up within the running turn.
+    script.scroll(-150.0).look(0.8);
+    studio.gate_agent_part(5, "reader", 6);
+    script.wait_for(&arrived(5)).look(0.8);
+
+    let shot = studio.run(
+        "reader",
+        "thread-reader",
+        Some("Now render every slide"),
+        &script.events,
+        &script.looks,
+        script.t + 0.1,
+    );
+    let [
+        started,
+        away,
+        first_step,
+        more_steps,
+        back,
+        followed,
+        nudged,
+        still_nudged,
+        _,
+    ] = shot.trees.as_slice()
+    else {
+        panic!("expected 9 trees, got {}", shot.trees.len());
+    };
+    for tree in &shot.trees {
+        assert!(
+            tree.find("chat-cancel-btn").is_some(),
+            "{}: the turn must still be running",
+            tree.at
+        );
+    }
+
+    // The person sees their turn start, then scrolls up into the earlier one.
+    let start = |tree: &Tree| {
+        tree.nodes
+            .iter()
+            .any(|n| n.is_text && n.text.contains("LIVE-START") && !n.painted.is_empty())
+    };
+    assert!(start(started) && !start(away));
+    assert_reader_left_alone(away, first_step, "the turn's first step");
+    assert_reader_left_alone(away, more_steps, "a later step");
+
+    let newest = |tree: &Tree, idx: usize| {
+        assert_newest_step_visible(tree);
+        tree.assert_fully_visible(&format!("chat-step-card-live-{idx:02}"));
+    };
+    newest(back, 12);
+    newest(followed, 24);
+
+    assert!(
+        !cards_in_view(nudged)
+            .iter()
+            .any(|(key, _)| key == "chat-step-card-live-24"),
+        "{}: the newest step must be scrolled out of view",
+        nudged.at
+    );
+    assert_reader_left_alone(nudged, still_nudged, "a later step");
 }
 
 /// Text the agent writes between tool calls is shown between them, as the turn streams and again

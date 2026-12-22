@@ -157,6 +157,52 @@ fn streamed_text_stays_between_the_steps_it_arrived_between() {
     assert_eq!(ids, ["a", "b", "c", "d"]);
 }
 
+/// The live half of `zondad`'s
+/// `step_announced_again_is_one_step_in_its_first_place_with_its_last_status`: same turn, same
+/// result.
+#[test]
+fn step_announced_again_shows_once_in_its_first_place_with_its_last_status() {
+    let pane = stream(vec![
+        say("One."),
+        call("a"),
+        say("Two."),
+        call("b"),
+        say("Three."),
+        call("a"),
+        update("a"),
+        // Announced again after it finished, already in its final state.
+        call("c"),
+        update("c"),
+        say("Four."),
+        update("b"),
+        ChatAgentEvent::ToolCall(ChatToolCallStep {
+            tool_call_id: "c".to_string(),
+            title: "Step c again".to_string(),
+            kind: None,
+            status: ChatToolCallStatus::Failed,
+            raw_input: None,
+        }),
+        say("Five."),
+    ]);
+    let turn = only_turn(&pane);
+    assert_eq!(
+        shown(turn),
+        ["One.", "#a", "Two.", "#b", "Three.", "#c", "Four.Five."]
+    );
+    let statuses: Vec<ChatToolCallStatus> = turn.steps.iter().map(|s| s.status).collect();
+    assert_eq!(
+        statuses,
+        [
+            ChatToolCallStatus::Completed,
+            ChatToolCallStatus::Completed,
+            ChatToolCallStatus::Failed,
+        ]
+    );
+    assert_eq!(turn.steps[2].title, "Step c again");
+    assert_eq!(turn.steps[2].raw_input, Some(json!({ "id": "c" })));
+    assert_eq!(turn.steps[2].raw_output, Some(json!({ "ok": true })));
+}
+
 #[test]
 fn order_is_right_at_every_moment_while_the_turn_streams() {
     let mut pane = stream(vec![]);
