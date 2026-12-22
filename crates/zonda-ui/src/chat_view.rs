@@ -17,8 +17,9 @@ use zonda_proto::TurnSnapshotLink;
 use crate::chat::{
     ChatAgentProfile, ChatAgentStatus, ChatFallbackPermissionPolicy, ChatPaneState,
     ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatStopReason,
-    ChatThreadSummary, ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnStatus,
-    ProjectAttachableAsset, RenderFramePreviewRef, StagedChatAttachment, StepRenderKeys,
+    ChatThreadSummary, ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnItem,
+    ChatTurnStatus, ProjectAttachableAsset, RenderFramePreviewRef, StagedChatAttachment,
+    StepRenderKeys,
     compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
@@ -31,7 +32,11 @@ use crate::theme::DirectionCTheme;
 use crate::turn_diff::{build_turn_receipt_view, should_show_turn_receipt};
 
 const PREVIEW_THUMB_W: f32 = 160.0;
+/// The height of a preview while it loads, once it has, and when it can't be shown, so that the
+/// rows below never move.
 const PREVIEW_THUMB_H: f32 = 120.0;
+/// The height of a step's row, which is that of the kit's regular disclosure header.
+const STEP_ROW_H: f32 = 24.0;
 const MAX_INLINE_THREAD_CHIPS: usize = 6;
 const MAX_THREADS_PER_OVERFLOW_ROW: usize = 3;
 
@@ -1744,8 +1749,8 @@ fn view_empty_thread_card(catalog: &I18nCatalog, t: DirectionCTheme, kit: &Kit) 
     )
 }
 
-/// One conversation turn, read top to bottom: the person's prompt, the tool-call steps the agent
-/// took (indented, with any `render_frame` previews), then the agent's reply with its status.
+/// One conversation turn, read top to bottom: the person's prompt, then the agent's text and
+/// tool-call steps in the order they happened, with the turn's status beside the speaker label.
 fn view_turn<S: ChatHost>(
     s: &S,
     kit: &Kit,
@@ -1770,6 +1775,7 @@ fn view_turn<S: ChatHost>(
 
     let mut prompt_col = col()
         .key(format!("chat-turn-prompt-{turn_idx}"))
+        .clip_y()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
@@ -1795,7 +1801,7 @@ fn view_turn<S: ChatHost>(
             .collect::<Vec<_>>()
             .join(" · ");
         prompt_col = prompt_col.child(zonda_selectable(
-            text(attachment_names)
+            text(single_line(&attachment_names))
                 .key(format!("chat-turn-attachments-{turn_idx}"))
                 .w_full()
                 .min_w(0.0)
@@ -1819,68 +1825,8 @@ fn view_turn<S: ChatHost>(
         .selection_group(true)
         .child(prompt_header);
 
-    if !turn.steps.is_empty() {
-        let mut count_args = FluentArgs::new();
-        count_args.set("count", turn.steps.len() as i64);
-        let step_count_label = catalog.lookup_args("chat-step-count", &count_args);
-
-        let mut steps_col = col()
-            .key(format!("chat-turn-steps-{turn_idx}"))
-            .w_full()
-            .min_w(0.0)
-            .child(
-                text(step_count_label)
-                    .w_full()
-                    .min_w(0.0)
-                    .px(8.0)
-                    .pb(2.0)
-                    .truncate()
-                    .font(DirectionCTheme::sans(11.0, 600.0))
-                    .color(t.text_muted),
-            );
-
-        for (step_idx, step) in turn.steps.iter().enumerate() {
-            let fallback;
-            let keys = match step_keys.get(step_idx) {
-                Some(k) => k,
-                None => {
-                    fallback = StepRenderKeys {
-                        element_key: format!("step-{turn_idx}-{step_idx}"),
-                        expand_key: format!("{}@{turn_idx}:{step_idx}", step.tool_call_id),
-                    };
-                    &fallback
-                }
-            };
-            steps_col = steps_col.child(view_step_card(s, kit, step, keys));
-        }
-        turn_col = turn_col.child(steps_col);
-    }
-
-    // Inline visual QA previews extracted from any completed render_frame step in this turn.
-    for (step_idx, step) in turn.steps.iter().enumerate() {
-        if let Some(raw_output) = step.raw_output.as_ref() {
-            let previews = extract_render_frame_previews(raw_output);
-            if !previews.is_empty() {
-                let fallback_key = format!("step-{turn_idx}-{step_idx}");
-                let safe_step_id = step_keys
-                    .get(step_idx)
-                    .map(|k| k.element_key.as_str())
-                    .unwrap_or(fallback_key.as_str());
-                for (preview_idx, preview) in previews.iter().enumerate() {
-                    turn_col = turn_col.child(view_preview_card(
-                        s,
-                        kit,
-                        safe_step_id,
-                        preview_idx,
-                        preview,
-                    ));
-                }
-            }
-        }
-    }
-
     // The status word sits beside the speaker label, so a reply with no text yet needs no body.
-    let mut reply = col()
+    let reply_header = col()
         .key(format!("chat-turn-reply-{turn_idx}"))
         .w_full()
         .min_w(0.0)
@@ -1911,20 +1857,43 @@ fn view_turn<S: ChatHost>(
                     ),
                 ),
         );
-    if !turn.assistant_text.is_empty() {
-        reply = reply.child(
-            Markdown::new(turn.assistant_text.clone())
+
+    // Steps with no text between them share one block; the first text goes under the speaker
+    // label. Until there is any, the label closes the turn.
+    let mut reply = Some(reply_header);
+    let items = turn.ordered_items();
+    let blocks = items.chunk_by(|a, b| {
+        matches!((a, b), (ChatTurnItem::Step(_), ChatTurnItem::Step(_)))
+    });
+    for (block_idx, block) in blocks.enumerate() {
+        // Counted from the first block of its kind, so that a turn's keys stay put as it grows.
+        let suffix = match block_idx / 2 {
+            0 => String::new(),
+            nth => format!("-{nth}"),
+        };
+        if let [ChatTurnItem::Text(segment)] = block {
+            let body = Markdown::new((*segment).to_string())
                 .selectable(true)
                 .wrap_anywhere(true)
-                .key(format!("chat-turn-markdown-{turn_idx}"))
+                .key(format!("chat-turn-markdown-{turn_idx}{suffix}"))
                 .style(zonda_markdown_style(kit, &t))
                 .build(kit)
                 .w_full()
-                .min_w(0.0),
+                .min_w(0.0);
+            turn_col = turn_col.child(match reply.take() {
+                Some(reply) => reply.child(body),
+                None => body,
+            });
+            continue;
+        }
+        turn_col = turn_col.child(
+            view_step_block(s, kit, turn_idx, turn, block, step_keys)
+                .key(format!("chat-turn-steps-{turn_idx}{suffix}")),
         );
     }
-    if let Some(err) = turn.error.as_ref().filter(|e| !e.trim().is_empty()) {
-        reply = reply.child(zonda_selectable(
+
+    let error = turn.error.as_ref().filter(|e| !e.trim().is_empty()).map(|err| {
+        zonda_selectable(
             text(err.clone())
                 .key(format!("chat-turn-error-{turn_idx}"))
                 .w_full()
@@ -1933,10 +1902,12 @@ fn view_turn<S: ChatHost>(
                 .font(DirectionCTheme::sans(12.5, 400.0).lh(18.0))
                 .color(t.status_error),
             kit,
-        ));
-    }
-
-    let mut out = turn_col.child(reply);
+        )
+    });
+    let mut out = match reply {
+        Some(reply) => turn_col.child(reply.children(error)),
+        None => turn_col.children(error),
+    };
     if should_show_turn_receipt(turn)
         && let Some(link) = turn.snapshot_link.as_ref()
         && let Some(thread_id) = s.chat_state().active_thread().map(|th| th.id.clone())
@@ -1951,6 +1922,94 @@ fn view_turn<S: ChatHost>(
         ));
     }
     out
+}
+
+/// Consecutive tool-call steps under their count, each followed by its `render_frame` previews.
+fn view_step_block<S: ChatHost>(
+    s: &S,
+    kit: &Kit,
+    turn_idx: usize,
+    turn: &ChatTurn,
+    block: &[ChatTurnItem<'_>],
+    step_keys: &[StepRenderKeys],
+) -> El {
+    let t = s.chat_theme();
+    let catalog = s.chat_catalog();
+    let mut count_args = FluentArgs::new();
+    count_args.set("count", block.len() as i64);
+    let step_count_label = catalog.lookup_args("chat-step-count", &count_args);
+
+    let mut steps_col = col().w_full().min_w(0.0).child(
+        text(step_count_label)
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .pb(2.0)
+            .truncate()
+            .font(DirectionCTheme::sans(11.0, 600.0))
+            .color(t.text_muted),
+    );
+
+    let mut follows_preview = false;
+    for item in block {
+        let ChatTurnItem::Step(step_idx) = *item else {
+            continue;
+        };
+        let Some(step) = turn.steps.get(step_idx) else {
+            continue;
+        };
+        let fallback;
+        let keys = match step_keys.get(step_idx) {
+            Some(k) => k,
+            None => {
+                fallback = StepRenderKeys {
+                    element_key: format!("step-{turn_idx}-{step_idx}"),
+                    expand_key: format!("{}@{turn_idx}:{step_idx}", step.tool_call_id),
+                };
+                &fallback
+            }
+        };
+        if follows_preview {
+            steps_col = steps_col.child(el().h(8.0).a11y_hidden());
+        }
+        steps_col = steps_col.child(view_step_card(s, kit, step, keys));
+
+        let previews = step
+            .raw_output
+            .as_ref()
+            .map(extract_render_frame_previews)
+            .unwrap_or_default();
+        follows_preview = !previews.is_empty();
+        for (preview_idx, preview) in previews.iter().enumerate() {
+            steps_col = steps_col.child(
+                view_preview_card(s, kit, &keys.element_key, preview_idx, preview).pt(8.0),
+            );
+        }
+    }
+    steps_col
+}
+
+/// Longest text shown on a one-line row, in bytes: more than the widest pane has room for.
+const MAX_SINGLE_LINE_BYTES: usize = 1_024;
+
+/// `value` on one line, for text from outside. Agents title a step with the whole command it
+/// runs, line breaks included, and truncated text still draws every line a break starts, over
+/// the rows below.
+fn single_line(value: &str) -> String {
+    let mut line = String::new();
+    for word in value.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let room = MAX_SINGLE_LINE_BYTES.saturating_sub(line.len());
+        if word.len() > room {
+            line.push_str(word.get(..word.floor_char_boundary(room)).unwrap_or_default());
+            line.push('…');
+            break;
+        }
+        line.push_str(word);
+    }
+    line
 }
 
 /// Compact Turn Receipt strip under a mutating AI turn showing `Rev A → B`, a localized summary
@@ -2064,11 +2123,16 @@ fn view_step_card<S: ChatHost>(
     });
     let status_fg = step_status_color(step.status, t);
     let click_key = keys.expand_key.clone();
-    let accessible_title = format!("{} · {}", step.title, toggle_action);
+    let title = single_line(&step.title);
+    let accessible_title = format!("{title} · {toggle_action}");
 
     let header_row = row()
         .key(format!("chat-step-toggle-{safe_id}"))
         .w_full()
+        // Marks stacked on a letter reach past the line's box. Clipped here rather than on the
+        // card, whose focus ring is drawn outside it.
+        .h(STEP_ROW_H)
+        .clip_y()
         .min_w(0.0)
         .items_center()
         .justify_between()
@@ -2088,7 +2152,7 @@ fn view_step_card<S: ChatHost>(
                     ),
                 )
                 .child(
-                    text(step.title.clone())
+                    text(title)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()
@@ -2104,6 +2168,8 @@ fn view_step_card<S: ChatHost>(
 
     let mut collapsible = Collapsible::new(accessible_title, is_expanded)
         .control_size(ControlSize::Regular)
+        // Lets the title shrink to the pane, so a long one truncates before the expand control.
+        .grow_header()
         .title_with(move |_, _| header_row)
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
@@ -2217,7 +2283,7 @@ fn view_preview_card<S: ChatHost>(
     } else if is_failed {
         let unavailable = catalog.lookup("chat-preview-unavailable");
         el().key(format!("chat-preview-error-{safe_step_id}-{preview_idx}"))
-            .size(PREVIEW_THUMB_W, 44.0)
+            .size(PREVIEW_THUMB_W, PREVIEW_THUMB_H)
             .fill(t.status_error_soft)
             .center()
             .child(zonda_selectable(
@@ -2231,7 +2297,7 @@ fn view_preview_card<S: ChatHost>(
     } else {
         let loading = catalog.lookup("chat-preview-loading");
         el().key(format!("chat-preview-loading-{safe_step_id}-{preview_idx}"))
-            .size(PREVIEW_THUMB_W, 44.0)
+            .size(PREVIEW_THUMB_W, PREVIEW_THUMB_H)
             .fill(t.bg_input)
             .center()
             .child(
@@ -2255,6 +2321,7 @@ fn view_preview_card<S: ChatHost>(
 
     let mut meta_col = col()
         .key(format!("chat-preview-meta-{safe_step_id}-{preview_idx}"))
+        .clip_y()
         .grow(1.0)
         .min_w(0.0)
         .gap(2.0)
@@ -2270,7 +2337,7 @@ fn view_preview_card<S: ChatHost>(
 
     if let Some(deliv_id) = preview.deliverable_id.as_deref() {
         meta_col = meta_col.child(zonda_selectable(
-            text(deliv_id.to_string())
+            text(single_line(deliv_id))
                 .w_full()
                 .min_w(0.0)
                 .truncate()
@@ -2369,5 +2436,21 @@ mod tests {
         assert_ne!(k0, k1);
         assert_ne!(k1, k2);
         assert_ne!(k0, k2);
+    }
+
+    #[test]
+    fn outside_text_is_one_bounded_line_however_it_is_broken() {
+        assert_eq!(
+            single_line(" cat <<'EOF'\r\n## What\u{2028}\thappens\u{85}EOF\n"),
+            "cat <<'EOF' ## What happens EOF"
+        );
+        assert_eq!(single_line(" \n"), "");
+        let full = "a".repeat(MAX_SINGLE_LINE_BYTES);
+        assert_eq!(single_line(&full), full);
+        assert_eq!(single_line(&format!("{full}b")), format!("{full}…"));
+        // Cut before a character that does not fit whole.
+        let cut = single_line(&"✓".repeat(MAX_SINGLE_LINE_BYTES));
+        assert_eq!(cut, format!("{}…", "✓".repeat(MAX_SINGLE_LINE_BYTES / 3)));
+        assert!(single_line(&"a ".repeat(MAX_SINGLE_LINE_BYTES)).ends_with('…'));
     }
 }

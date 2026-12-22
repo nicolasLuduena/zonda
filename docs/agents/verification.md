@@ -143,6 +143,10 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-proto/tests/acceptance_turn_diff_proto.rs`
 - `crates/zondad/tests/acceptance_turn_diff_and_snapshot_render.rs`
 - `crates/zonda-ui/tests/acceptance_turn_diff_ui.rs`
+- `crates/zonda-acp/tests/acceptance_chat_step_order_store.rs`
+- `crates/zondad/tests/acceptance_chat_step_order_persistence.rs`
+- `crates/zonda-ui/tests/acceptance_chat_turn_order.rs`
+- `crates/zonda-ui/tests/acceptance_chat_long_turn_layout.rs`
 - `crates/zondad/tests/acceptance_secrets_config_dir_guard.rs`
 - `crates/zonda-plugin/tests/acceptance_media_tool_url_credentials.rs`
 
