@@ -2732,6 +2732,7 @@ impl ShellState {
                 self.canvas_manipulation.clear_selection();
             }
             let mut inspected_layer_id = None;
+            let mut layer_is_editable_again = false;
             if let Some((_, _, pages)) = resolve_active_static_composition(
                 proj,
                 selected_deliv.as_deref(),
@@ -2745,7 +2746,9 @@ impl ShellState {
                     && !canvas_target_changed
                     && let Some(layer_id) = self.layout.selection().selected_layer_id.clone()
                 {
-                    self.canvas_manipulation.select_layer(active_page, &layer_id);
+                    layer_is_editable_again = self
+                        .canvas_manipulation
+                        .select_layer(active_page, &layer_id);
                     inspected_layer_id = active_page
                         .layers
                         .iter()
@@ -2777,7 +2780,7 @@ impl ShellState {
                 .reconcile_with_project(proj, self.selected_composition_id.as_deref());
             self.transcript_panel.reconcile_with_view(None, 0);
             self.reconcile_inpaint_mask_overlay();
-            if !page_was_open {
+            if (!page_was_open || layer_is_editable_again) && !self.turn_compare.is_active() {
                 self.reopen_kept_inpaint_mask();
             }
             self.refresh_active_safe_zone_preset();
@@ -3172,12 +3175,6 @@ impl ShellState {
     }
 
     pub(crate) fn select_layer_from_tree(&mut self, page_id: String, layer_id: String) {
-        if self.inpaint_mask.is_active()
-            && (self.inpaint_mask.target_page_id() != Some(page_id.as_str())
-                || self.inpaint_mask.target_layer_id() != Some(layer_id.as_str()))
-        {
-            self.cancel_inpaint_mask_overlay();
-        }
         if self.selected_page_id.as_deref() != Some(page_id.as_str()) {
             self.selected_page_id = Some(page_id);
             self.canvas_manipulation.clear_selection();
@@ -3186,6 +3183,10 @@ impl ShellState {
             self.layout.selection_mut().selected_layer_id = None;
             self.refresh_active_canvas();
             self.refresh_turn_compare_for_active_target();
+        }
+        // Also a mask that the Page just brought back.
+        if self.inpaint_mask.target_layer_id() != Some(layer_id.as_str()) {
+            self.cancel_inpaint_mask_overlay();
         }
         if self.canvas_manipulation.is_dragging() {
             self.restore_committed_canvas_scene();
@@ -4029,8 +4030,7 @@ impl ShellState {
                 else {
                     return;
                 };
-                let id = self.next_tracked_request_id;
-                self.next_tracked_request_id = id.wrapping_add(1);
+                let id = self.next_tracked_request_id();
                 self.inpaint_mask.mark_submitted(project_dir.clone(), id);
                 let cmd = BridgeCommand::StartInpaintEdit {
                     project_dir,
@@ -6178,6 +6178,8 @@ impl ShellState {
         if let Some((deliverable_id, _)) = self.copy_doc_editor.first_reachable_kept_draft() {
             let deliverable_id = deliverable_id.to_string();
             self.select_deliverable(deliverable_id);
+            // It closes the mask that the Project came back with, also when nothing else changes.
+            self.reopen_kept_inpaint_mask();
         }
     }
 
@@ -6204,9 +6206,14 @@ impl ShellState {
             .any(|(_, request)| *request != CopyDocRequest::History)
     }
 
-    fn send_copy_doc_request(&mut self, request: CopyDocRequest, cmd: BridgeCommand) {
+    fn next_tracked_request_id(&mut self) -> u64 {
         let id = self.next_tracked_request_id;
         self.next_tracked_request_id = id.wrapping_add(1);
+        id
+    }
+
+    fn send_copy_doc_request(&mut self, request: CopyDocRequest, cmd: BridgeCommand) {
+        let id = self.next_tracked_request_id();
         if self.bridge.send_tracked(id, cmd) {
             self.copy_doc_requests.push((id, request));
         }
@@ -13111,20 +13118,77 @@ mod tests {
 
     #[test]
     fn a_kept_mask_never_moves_to_another_image() {
-        let (mut state, _rec, command) = shell_waiting_for_inpaint("en");
-        state.apply_bridge_event(projects_updated(None));
-        answer_inpaint(&mut state, refused(command));
-        state.apply_bridge_event(projects_updated(Some(photo_mirror(MASK_DIR, "media-b"))));
-        assert!(!state.inpaint_mask.is_active());
-        state.select_layer_from_tree("page-1".to_string(), "photo".to_string());
-        state.enter_inpaint_mask_overlay();
-        assert!(!state.inpaint_mask.has_mask());
+        let original = || photo_mirror(MASK_DIR, "media-a");
+        let relinked = altered_mirror(&original(), MASK_DIR, |project| {
+            let media = project.media.get_mut("media-a").expect("media");
+            media.sha256 = "1".repeat(64);
+        });
+        for changed in [photo_mirror(MASK_DIR, "media-b"), relinked] {
+            // Kept while its Project was closed.
+            let (mut state, _rec, command) = shell_waiting_for_inpaint("en");
+            state.apply_bridge_event(projects_updated(None));
+            answer_inpaint(&mut state, refused(command));
+            state.apply_bridge_event(projects_updated(Some(changed.clone())));
+            assert!(!state.inpaint_mask.is_active());
+            state.select_layer_from_tree("page-1".to_string(), "photo".to_string());
+            state.enter_inpaint_mask_overlay();
+            assert!(!state.inpaint_mask.has_mask());
+            state.discard_inpaint_mask_overlay();
 
-        // The same while the overlay is open.
+            // The image changes under the open overlay, then Undo brings it back.
+            let (mut state, _rec, _) = shell_waiting_for_inpaint("en");
+            answer_inpaint(&mut state, inpaint_failed());
+            state.inpaint_mask.begin_drag(uv(0.5, 0.5));
+            state.inpaint_mask.update_drag(uv(0.9, 0.9));
+            state.apply_bridge_event(mirror_synced(changed, false));
+            assert!(!state.inpaint_mask.is_active());
+            state.apply_bridge_event(mirror_synced(original(), false));
+            state.enter_inpaint_mask_overlay();
+            assert_mask_is_editable(&state);
+            assert_eq!(state.inpaint_mask.active_rect_preview(), None);
+        }
+    }
+
+    #[test]
+    fn a_failed_mask_returns_when_its_layer_is_unlocked() {
         let (mut state, _rec, _) = shell_waiting_for_inpaint("en");
         answer_inpaint(&mut state, inpaint_failed());
-        state.apply_bridge_event(mirror_synced(photo_mirror(MASK_DIR, "media-b"), false));
+        let locked = altered_mirror(&photo_mirror(MASK_DIR, "media-a"), MASK_DIR, |project| {
+            if let Some(comp) = project.compositions.get_mut("comp")
+                && let CompositionKind::Static { pages } = &mut comp.body
+            {
+                pages[0].layers[0].locked = true;
+            }
+        });
+        state.apply_bridge_event(mirror_synced(locked, false));
         assert!(!state.inpaint_mask.is_active());
+        state.apply_bridge_event(mirror_synced(photo_mirror(MASK_DIR, "media-a"), false));
+        assert_mask_is_editable(&state);
+    }
+
+    #[test]
+    fn a_kept_mask_returns_together_with_an_unsaved_copy_draft() {
+        let mirror = |dir: &str| {
+            let copy_docs = build_test_mirror(1, "Initial", "Script", false);
+            let mut project = photo_mirror(dir, "media-a").project().clone();
+            project.deliverables.get_mut("deliv").expect("deliverable").copy_docs =
+                copy_docs.project().deliverables["deliv-social"].copy_docs.clone();
+            ReadOnlyMirror::from_parts_with_copy_docs(
+                PathBuf::from(dir),
+                1,
+                project,
+                copy_docs.copy_docs().clone(),
+            )
+        };
+        let (mut state, _rec, command) = shell_waiting_for_inpaint("en");
+        state.apply_bridge_event(mirror_synced(mirror(MASK_DIR), false));
+        state.select_copy_doc_tab("copy-script".to_string());
+        type_copy(&mut state, "Unsaved script");
+        state.apply_bridge_event(projects_updated(Some(mirror("/tmp/zonda-shell-mask-b"))));
+        answer_inpaint(&mut state, refused(command));
+        state.apply_bridge_event(projects_updated(Some(mirror(MASK_DIR))));
+        assert_eq!(state.copy_doc_edit.text, "Unsaved script");
+        assert_mask_is_editable(&state);
     }
 
     #[test]
@@ -13147,6 +13211,38 @@ mod tests {
         assert_eq!(state.selected_static_layer_id(), Some("logo"));
         state.select_layer_from_tree("page-1".to_string(), "photo".to_string());
         state.enter_inpaint_mask_overlay();
+        assert_mask_is_editable(&state);
+
+        // Another Layer of its Page, chosen from a third place: that Layer wins.
+        let (mut state, _rec, _) = shell_waiting_for_inpaint("en");
+        state.select_slide_page("page-2".to_string());
+        answer_inpaint(&mut state, inpaint_failed());
+        state.select_layer_from_tree("page-1".to_string(), "logo".to_string());
+        assert!(!state.inpaint_mask.is_active());
+        assert_eq!(state.selected_static_layer_id(), Some("logo"));
+        state.select_slide_page("page-2".to_string());
+        state.select_layer_from_tree("page-1".to_string(), "photo".to_string());
+        assert_mask_is_editable(&state);
+
+        // Turn compare covers the canvas, so the mask stays away until it is asked for.
+        state.select_slide_page("page-2".to_string());
+        assert!(state.turn_compare.toggle_turn(
+            "thread".to_string(),
+            "turn".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "pre_snapshot_id": SNAPSHOT_ID,
+                "post_snapshot_id": "snap-fedcba9876543210",
+                "pre_revision": 1,
+                "post_revision": 2,
+            }))
+            .expect("link"),
+        ));
+        state.select_slide_page("page-1".to_string());
+        assert!(state.turn_compare.is_active());
+        assert!(!state.inpaint_mask.is_active());
+        state.select_layer_from_tree("page-1".to_string(), "photo".to_string());
+        state.enter_inpaint_mask_overlay();
+        assert!(!state.turn_compare.is_active());
         assert_mask_is_editable(&state);
 
         // Started in the meantime: nothing to come back to.

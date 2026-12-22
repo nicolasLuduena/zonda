@@ -777,7 +777,7 @@ fn view_layer_inspector(
         let (c2, p2, l2) = (comp_id.to_string(), page.id.clone(), layer.id.clone());
         let bound = bound_variable(proj, comp_id, &page.id, &layer.id, LayerProperty::Opacity);
         let op = match &bound {
-            Some((_, Some(VariableValue::Scalar(opacity)))) => *opacity,
+            Some((_, VariableValue::Scalar(opacity))) => *opacity,
             _ => layer.opacity,
         }
         .clamp(0.0, 1.0);
@@ -825,15 +825,15 @@ fn view_layer_inspector(
             let bound_color = bound(LayerProperty::TextColor);
             // Only what is shown comes from Variables. An edit starts from the Layer's own values.
             let shown_body = match &bound_body {
-                Some((_, Some(VariableValue::String(text)))) => text,
+                Some((_, VariableValue::String(text))) => text,
                 _ => body,
             };
             let shown_family = match &bound_family {
-                Some((_, Some(VariableValue::Font(family)))) => family,
+                Some((_, VariableValue::Font(family))) => family,
                 _ => &style.font_family,
             };
             let shown_size = match &bound_size {
-                Some((_, Some(VariableValue::Scalar(size)))) => *size,
+                Some((_, VariableValue::Scalar(size))) => *size,
                 _ => style.font_size,
             };
             let shown_color = bound_color_value(&bound_color).unwrap_or(style.color);
@@ -1143,8 +1143,8 @@ fn next_shape_fill_cycle(current: &ShapeFill) -> ShapeFill {
     }
 }
 
-/// The Variable that overrides a property of a Layer: its ID, and its value if it still exists.
-type BoundVariable<'a> = (&'a str, Option<&'a VariableValue>);
+/// The ID and value of the Variable that overrides a property of a Layer.
+type BoundVariable<'a> = (&'a str, &'a VariableValue);
 
 fn bound_variable<'a>(
     proj: &'a Project,
@@ -1154,13 +1154,13 @@ fn bound_variable<'a>(
     property: LayerProperty,
 ) -> Option<BoundVariable<'a>> {
     let variable_id = proj.layer_binding(comp_id, page_id, layer_id, property)?;
-    let value = proj.variables.get(variable_id).map(|v| &v.value);
-    Some((variable_id.as_str(), value))
+    let variable = proj.variables.get(variable_id)?;
+    Some((variable_id.as_str(), &variable.value))
 }
 
 fn bound_color_value(bound: &Option<BoundVariable<'_>>) -> Option<ColorRgba> {
     match bound {
-        Some((_, Some(VariableValue::Color(color)))) => Some(*color),
+        Some((_, VariableValue::Color(color))) => Some(*color),
         _ => None,
     }
 }

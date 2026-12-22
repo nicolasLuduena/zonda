@@ -1440,8 +1440,8 @@ fn hit_test_layer_at_canvas_point_in_composition(
 /// with its rotation undone. Uses the distance functions of `shape.wgsl`, so a click lands on what
 /// the renderer draws, stroke included.
 ///
-/// Without a fill the middle is transparent and clicks fall through it. A thin outline is still
-/// easy to grab, because the first [`SHAPE_PICK_HALO_PX`] inside it count too.
+/// Without a fill the middle is transparent and clicks fall through it. Like for a thin line, the
+/// first [`SHAPE_PICK_HALO_PX`] inside an outline count too, so that it can be grabbed.
 fn closed_shape_is_hit(
     shape: &ShapeLayer,
     fill_is_bound: bool,

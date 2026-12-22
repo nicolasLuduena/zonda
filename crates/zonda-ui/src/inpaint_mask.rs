@@ -46,6 +46,9 @@ const MIN_RECT_EXTENT: f32 = 1e-4;
 const REGION_RGB: [u8; 3] = [235, 87, 115];
 const REGION_ALPHA: u8 = 82;
 
+/// Longest side, in points, of a stroke drawing that is scaled unevenly.
+const MAX_STRETCHED_DRAWING: f32 = 2048.0;
+
 /// Active drawing tool inside Mask Overlay Mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MaskToolKind {
@@ -93,6 +96,8 @@ pub struct InpaintMaskOverlayState {
     page_id: Option<String>,
     layer_id: Option<String>,
     asset_id: Option<String>,
+    /// Content hash of the asset: relinking puts another file behind the same ID.
+    asset_sha256: Option<String>,
     tool: MaskToolKind,
     brush_radius: f32,
     rects: Vec<NormalizedMaskRect>,
@@ -127,6 +132,7 @@ impl InpaintMaskOverlayState {
             page_id: None,
             layer_id: None,
             asset_id: None,
+            asset_sha256: None,
             tool: MaskToolKind::Rect,
             brush_radius: DEFAULT_MASK_BRUSH_RADIUS,
             rects: Vec::new(),
@@ -191,7 +197,8 @@ impl InpaintMaskOverlayState {
     fn image_is_unchanged(&self, project: &Project) -> bool {
         self.target_layer(project).is_some_and(|layer| {
             matches!(&layer.content, LayerKind::Image { media_id }
-                if self.asset_id.as_ref() == Some(media_id))
+                if self.asset_id.as_ref() == Some(media_id)
+                    && self.asset_sha256 == media_sha256(project, media_id))
         })
     }
 
@@ -340,6 +347,7 @@ impl InpaintMaskOverlayState {
         self.composition_id = Some(composition_id.to_string());
         self.page_id = Some(page_id.to_string());
         self.layer_id = Some(layer_id.to_string());
+        self.asset_sha256 = media_sha256(project, &media_id);
         self.asset_id = Some(media_id);
         self.rects.clear();
         self.strokes.clear();
@@ -528,6 +536,7 @@ impl InpaintMaskOverlayState {
         self.page_id = None;
         self.layer_id = None;
         self.asset_id = None;
+        self.asset_sha256 = None;
         self.clear_mask();
         self.prompt.clear();
         self.submission = None;
@@ -626,6 +635,10 @@ impl InpaintMaskOverlayState {
     }
 }
 
+fn media_sha256(project: &Project, media_id: &str) -> Option<String> {
+    project.media.get(media_id).map(|media| media.sha256.clone())
+}
+
 /// Submitted masks that are not on screen, because the user went elsewhere before the daemon started
 /// the job. Each stays with its Project, Page and image until its submission succeeds.
 #[derive(Debug, Default)]
@@ -636,6 +649,8 @@ impl KeptInpaintMasks {
     pub(crate) fn close(&mut self, overlay: &mut InpaintMaskOverlayState, prompt: &mut TextEdit) {
         if overlay.active && overlay.has_mask() && overlay.submission.is_some() {
             overlay.set_prompt(prompt.text.clone());
+            // Drops what is being drawn: only finished regions are submitted.
+            overlay.set_tool(overlay.tool);
             self.0.push(overlay.clone());
         }
         overlay.cancel();
@@ -661,8 +676,7 @@ impl KeptInpaintMasks {
     }
 
     /// Takes the mask of `layer_id` on this Page, or of any of its Layers without one. Only a mask
-    /// whose Layer can be edited and still shows the same image is returned. Masks of `project`
-    /// whose image is gone are forgotten.
+    /// whose Layer can be edited and still shows the same image is returned.
     pub(crate) fn take(
         &mut self,
         project_dir: &Path,
@@ -671,11 +685,6 @@ impl KeptInpaintMasks {
         page_id: &str,
         layer_id: Option<&str>,
     ) -> Option<InpaintMaskOverlayState> {
-        self.0.retain(|mask| {
-            !mask.was_submitted_in(project_dir)
-                || mask.is_waiting()
-                || mask.image_is_unchanged(project)
-        });
         let idx = self.0.iter().position(|mask| {
             mask.was_submitted_in(project_dir)
                 && mask.target_composition_id() == Some(composition_id)
@@ -1013,6 +1022,21 @@ pub(crate) fn append_inpaint_mask_overlay_children(
     viewport_layer.child(toolbar)
 }
 
+/// How large to draw strokes of an `image`, in points per image pixel, and how to scale the drawing
+/// per axis so that it fills an image shown at `stretch` points per image pixel.
+///
+/// Strokes are round in image pixels, so an unevenly stretched image needs an uneven scale. Rune
+/// draws that through a texture and drops the scale when the texture gets too large.
+fn stroke_drawing_scale(image: [f32; 2], stretch: [f32; 2]) -> (f32, [f32; 2]) {
+    let [x, y] = stretch;
+    let larger = x.max(y);
+    if (x - y).abs() <= larger * 1e-4 {
+        return (larger, [1.0, 1.0]);
+    }
+    let scale = larger.min(MAX_STRETCHED_DRAWING / image[0].max(image[1]));
+    (scale, [x / scale, y / scale])
+}
+
 /// Draws every brush stroke, also the one in progress, as the capsules the daemon rasterizes: the
 /// radius is in image pixels, so it stretches, mirrors and turns with the Layer.
 ///
@@ -1048,24 +1072,25 @@ fn brush_strokes_overlay(
     let ([x, y, w, h], rotation) =
         oriented_slot_rect_for_uv_box(state, project, comp_id, page_id, vp, whole_image)?;
 
-    // Drawn undistorted at the scale of the longer axis, then squeezed along the other one.
-    let [stretch_x, stretch_y] = [w / image_w, h / image_h];
-    let scale = stretch_x.max(stretch_y);
+    let (scale, squeeze) = stroke_drawing_scale([image_w, image_h], [w / image_w, h / image_h]);
     let [draw_w, draw_h] = [image_w * scale, image_h * scale];
     let mut drawing = el()
         .absolute((w - draw_w) * 0.5, (h - draw_h) * 0.5)
         .size(draw_w, draw_h)
-        .scale_xy(
-            (stretch_x / scale).copysign(layer.transform.scale_x),
-            (stretch_y / scale).copysign(layer.transform.scale_y),
-        )
+        .scale_xy(squeeze[0], squeeze[1])
         .motion(Spring::NONE);
     let [r, g, b] = REGION_RGB;
     let color = rune::Color::srgba_u8(r, g, b, 255);
+    let flip_x = layer.transform.scale_x < 0.0;
+    let flip_y = layer.transform.scale_y < 0.0;
     for (index, (points, radius)) in strokes.enumerate() {
         let mut path: Vec<[f32; 2]> = points
             .iter()
-            .map(|point| [point.x * draw_w, point.y * draw_h])
+            .map(|point| {
+                let x = if flip_x { 1.0 - point.x } else { point.x };
+                let y = if flip_y { 1.0 - point.y } else { point.y };
+                [x * draw_w, y * draw_h]
+            })
             .collect();
         if let [dot] = path[..] {
             path.push(dot);
@@ -1094,4 +1119,26 @@ fn brush_strokes_overlay(
             .motion(Spring::NONE)
             .child(drawing),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stroke_drawing_is_scaled_only_when_uneven_and_never_too_large() {
+        let image = [240.0, 80.0];
+        assert_eq!(
+            stroke_drawing_scale(image, [150.0, 150.0]),
+            (150.0, [1.0, 1.0])
+        );
+        for stretch in [[2.0, 3.0], [150.0, 2.0], [0.1, 150.0]] {
+            let (scale, squeeze) = stroke_drawing_scale(image, stretch);
+            assert!(240.0 * scale <= MAX_STRETCHED_DRAWING + 0.1, "{stretch:?}");
+            for axis in [0, 1] {
+                let shown = scale * squeeze[axis];
+                assert!((shown / stretch[axis] - 1.0).abs() < 1e-5, "{stretch:?}");
+            }
+        }
+    }
 }
