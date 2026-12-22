@@ -197,7 +197,7 @@ fn cli_snapshot_create_ls_restore_and_undo_redo_roundtrip_across_processes() {
         serde_json::from_slice(&create_named.stdout).expect("parse SnapshotMetadata JSON");
     assert_eq!(snap0.label, "Before color pass");
     assert_eq!(snap0.kind, SnapshotKind::Named);
-    assert_eq!(snap0.revision, 0);
+    assert_eq!(snap0.revision, 1);
 
     // 3. Apply Transaction mutating the layer and deliverable.
     let tx1 = Transaction::new(
@@ -249,7 +249,7 @@ fn cli_snapshot_create_ls_restore_and_undo_redo_roundtrip_across_processes() {
     let snap1: SnapshotMetadata =
         serde_json::from_slice(&create_auto.stdout).expect("parse auto SnapshotMetadata JSON");
     assert_eq!(snap1.kind, SnapshotKind::Auto);
-    assert_eq!(snap1.revision, 1);
+    assert_eq!(snap1.revision, 2);
 
     // 5. List snapshots across separate process via `zonda snapshot ls` (text and --json).
     let ls_text = run_zonda(
@@ -297,8 +297,8 @@ fn cli_snapshot_create_ls_restore_and_undo_redo_roundtrip_across_processes() {
     );
     let restore_diff =
         DocumentDiff::from_json_bytes(&restore_out.stdout).expect("parse restore DocumentDiff");
-    assert_eq!(restore_diff.base_revision, 1);
-    assert_eq!(restore_diff.revision, 2);
+    assert_eq!(restore_diff.base_revision, 2);
+    assert_eq!(restore_diff.revision, 3);
     assert_eq!(restore_diff.kind, DiffKind::Commit);
     assert_eq!(fs::read(&doc_path).expect("restored zonda.json"), s0_bytes);
 

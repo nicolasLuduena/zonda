@@ -176,6 +176,13 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda/tests/acceptance_media_orientation_cli.rs`
 - `crates/zondad/tests/acceptance_media_orientation_mcp.rs`
 - `crates/zonda-ui/tests/acceptance_filmstrip_orientation.rs`
+- `crates/zonda-time/tests/acceptance_time_base_domain.rs`
+- `crates/zonda-doc/tests/acceptance_clip_source_bounds.rs`
+- `crates/zonda-engine/tests/acceptance_transcript_rollback.rs`
+- `crates/zonda-engine/tests/acceptance_source_bounds_errors.rs`
+- `crates/zondad/tests/acceptance_media_tool_precedence.rs`
+- `crates/zondad/tests/acceptance_project_lifecycle_rollback.rs`
+- `crates/zonda/tests/acceptance_cli_project_edits.rs`
 
 ## Threat model and adversarial checks
 
