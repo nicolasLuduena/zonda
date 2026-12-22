@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rune::tok::motion;
 use rune::{
-    App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
+    App, AppSpec, Color, CopyError, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
     QuitCleanup, QuitReason, QuitResponse, ScrollPos, ScrollSource, ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx,
     Waker, col, effect, el, icon, row, text, text_input,
 };
@@ -44,6 +44,7 @@ use crate::chat_view::{
 use crate::copy_doc_editor::{
     CopyDocEditorState, CopyDocMetricsCache, SocialCopyCatalog, build_copy_doc_audio_synth_request,
     is_copy_doc_save_shortcut, resolve_active_deliverable_id, view_copy_doc_editor_pane,
+    view_recoverable_drafts,
 };
 use crate::daemon::{
     BridgeActionErrorKind, BridgeCommand, BridgeEvent, ChatAttachmentInput,
@@ -170,6 +171,7 @@ const AGENT_CHECK_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long a headless run waits for an agent install; the daemon gives npm ten minutes.
 const AGENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(630);
 const HEADLESS_ACTION_TIMEOUT: Duration = Duration::from_secs(3);
+const DISCARD_REPEAT_GUARD: Duration = Duration::from_millis(500);
 const HEADLESS_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_IN_MEMORY_TIMELINE_PIXELS: usize = 256;
 const MAX_IN_MEMORY_CHAT_PREVIEW_PIXELS: usize = 64;
@@ -369,14 +371,64 @@ enum DaemonStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PendingCopyNotice {
-    Saved {
-        path: String,
-        expected_content: String,
+struct PendingSaveNotice {
+    path: String,
+    expected_content: String,
+}
+
+/// A request of the Copy Doc editor. It stays pending until its own answer arrives, because other
+/// requests and other clients' edits update the mirror in the meantime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CopyDocRequest {
+    History,
+    Save,
+    Create {
+        deliverable_id: String,
+        copy_doc_id: String,
     },
-    TemplateInserted {
+    Template {
+        deliverable_id: String,
+        /// `None` when the template makes a new doc.
+        copy_doc_id: Option<String>,
         template_name: String,
     },
+}
+
+impl CopyDocRequest {
+    /// `(deliverable_id, copy_doc_id)` of each doc this request made or filled, given the mirror
+    /// before and after its answer.
+    fn written_docs(
+        &self,
+        before: Option<&ReadOnlyMirror>,
+        after: &ReadOnlyMirror,
+    ) -> Vec<(String, String)> {
+        let (deliverable_id, requested) = match self {
+            Self::History | Self::Save => return Vec::new(),
+            Self::Create {
+                deliverable_id,
+                copy_doc_id,
+            } => return vec![(deliverable_id.clone(), copy_doc_id.clone())],
+            Self::Template {
+                deliverable_id,
+                copy_doc_id,
+                template_name: _,
+            } => (deliverable_id, copy_doc_id.as_ref()),
+        };
+        let docs = |mirror: &ReadOnlyMirror| -> Vec<String> {
+            mirror
+                .project()
+                .deliverables
+                .get(deliverable_id)
+                .map(|d| d.copy_docs.iter().map(|doc| doc.id.clone()).collect())
+                .unwrap_or_default()
+        };
+        let old = before.map(docs).unwrap_or_default();
+        docs(after)
+            .into_iter()
+            .filter(|id| requested == Some(id) || !old.contains(id))
+            .map(|id| (deliverable_id.clone(), id))
+            .collect()
+    }
 }
 
 pub(crate) struct ShellState {
@@ -397,8 +449,11 @@ pub(crate) struct ShellState {
     pub(crate) copy_doc_edit_pending_sync: bool,
     pub(crate) copy_doc_metrics_cache: RefCell<CopyDocMetricsCache>,
     pending_select_copy_doc_id: Option<String>,
-    pending_copy_notice: Option<PendingCopyNotice>,
-    copy_doc_tx_in_flight: bool,
+    pending_copy_notice: Option<PendingSaveNotice>,
+    /// Requests the daemon has not answered yet, oldest first.
+    copy_doc_requests: Vec<(u64, CopyDocRequest)>,
+    next_copy_doc_request_id: u64,
+    last_draft_discard: Option<Instant>,
     next_audio_synth_request_id: u64,
     pub(crate) pending_audio_synth: Option<(u64, PathBuf)>,
     switcher_expanded: bool,
@@ -687,7 +742,9 @@ impl ShellState {
             copy_doc_metrics_cache: RefCell::new(CopyDocMetricsCache::default()),
             pending_select_copy_doc_id: None,
             pending_copy_notice: None,
-            copy_doc_tx_in_flight: false,
+            copy_doc_requests: Vec::new(),
+            next_copy_doc_request_id: 0,
+            last_draft_discard: None,
             next_audio_synth_request_id: 1,
             pending_audio_synth: None,
             switcher_expanded: true,
@@ -1019,12 +1076,33 @@ impl ShellState {
     }
 
     fn apply_bridge_event(&mut self, event: BridgeEvent) {
+        match event {
+            BridgeEvent::Reply { request_id, event } => {
+                let answered = self
+                    .copy_doc_requests
+                    .iter()
+                    .position(|(id, _)| *id == request_id)
+                    .map(|idx| self.copy_doc_requests.remove(idx).1);
+                self.apply_unwrapped_bridge_event(*event, answered);
+            }
+            event => self.apply_unwrapped_bridge_event(event, None),
+        }
+    }
+
+    fn apply_unwrapped_bridge_event(
+        &mut self,
+        event: BridgeEvent,
+        answered: Option<CopyDocRequest>,
+    ) {
+        // An event can switch the Project or remove the Copy Doc under text typed this very frame.
+        self.sync_copy_doc_draft_from_input();
         let prev_dir = self
             .active_mirror
             .as_ref()
             .map(|m| m.project_dir().to_path_buf());
         let mut force_copy_sync = false;
         let mut confirmed_copy_notice: Option<String> = None;
+        let mut written_docs = Vec::new();
         match event {
             BridgeEvent::Connected {
                 pid,
@@ -1053,7 +1131,6 @@ impl ShellState {
                 self.transcript_panel.set_cut_pending(false);
                 self.pending_transcript_cut = None;
                 self.transcript_undo_pending = false;
-                self.copy_doc_tx_in_flight = false;
                 self.pending_audio_synth = None;
                 let new_dir = self
                     .active_mirror
@@ -1065,6 +1142,7 @@ impl ShellState {
                     self.skills_panel.reset_for_project_switch(new_dir.clone());
                 }
                 if prev_dir != new_dir {
+                    self.copy_doc_requests.clear();
                     self.reset_media_panel_state();
                     self.time_travel.clear_for_project_switch();
                     self.dismiss_turn_compare();
@@ -1176,7 +1254,6 @@ impl ShellState {
                 self.pending_layer_preview = None;
                 self.pending_select_copy_doc_id = None;
                 self.pending_copy_notice = None;
-                self.copy_doc_tx_in_flight = false;
                 self.pending_audio_synth = None;
                 self.restore_in_flight = false;
                 self.dismiss_turn_compare();
@@ -1277,7 +1354,7 @@ impl ShellState {
                     self.copy_doc_edit_pending_sync = false;
                     self.pending_select_copy_doc_id = None;
                     self.pending_copy_notice = None;
-                    self.copy_doc_tx_in_flight = false;
+                    self.copy_doc_requests.clear();
                     self.pending_audio_synth = None;
                     self.canvas_manipulation.clear_selection();
                     self.pending_layer_preview = None;
@@ -1399,6 +1476,7 @@ impl ShellState {
                 }
                 return;
             }
+            BridgeEvent::Reply { .. } => return,
             BridgeEvent::MirrorSynced {
                 mirror,
                 ws_live,
@@ -1412,31 +1490,17 @@ impl ShellState {
                 {
                     return;
                 }
-                match self.pending_copy_notice.as_ref() {
-                    Some(PendingCopyNotice::Saved {
-                        path,
-                        expected_content,
-                    }) if mirror.copy_docs().get(path).map(String::as_str)
-                        == Some(expected_content.as_str()) =>
-                    {
-                        let mut args = FluentArgs::new();
-                        args.set("path", path.clone());
-                        confirmed_copy_notice =
-                            Some(self.catalog.lookup_args("copy-doc-saved-notice", &args));
-                        self.pending_copy_notice = None;
-                    }
-                    Some(PendingCopyNotice::TemplateInserted { template_name })
-                        if event_force_copy_sync =>
-                    {
-                        let mut args = FluentArgs::new();
-                        args.set("name", template_name.clone());
-                        confirmed_copy_notice = Some(
-                            self.catalog
-                                .lookup_args("copy-doc-template-inserted-notice", &args),
-                        );
-                        self.pending_copy_notice = None;
-                    }
-                    _ => {}
+                if let Some(saved) = &self.pending_copy_notice
+                    && mirror.copy_docs().get(&saved.path) == Some(&saved.expected_content)
+                {
+                    let mut args = FluentArgs::new();
+                    args.set("path", saved.path.clone());
+                    confirmed_copy_notice =
+                        Some(self.catalog.lookup_args("copy-doc-saved-notice", &args));
+                    self.pending_copy_notice = None;
+                }
+                if let Some(request) = &answered {
+                    written_docs = request.written_docs(self.active_mirror.as_ref(), &mirror);
                 }
                 let prev_skills_ext = self
                     .active_mirror
@@ -1460,7 +1524,6 @@ impl ShellState {
                     ));
                 }
                 self.transcript_undo_pending = false;
-                self.copy_doc_tx_in_flight = false;
                 self.active_mirror = Some(mirror);
                 self.ws_live = ws_live;
                 self.command_registry = command_registry;
@@ -2247,14 +2310,6 @@ impl ShellState {
                 ) {
                     self.restore_in_flight = false;
                 }
-                let was_copy_doc_tx_in_flight = self.copy_doc_tx_in_flight;
-                if matches!(
-                    kind,
-                    BridgeActionErrorKind::Transaction
-                        | BridgeActionErrorKind::InstantiateCopyTemplate
-                ) {
-                    self.copy_doc_tx_in_flight = false;
-                }
                 let localized_reason = if matches!(
                     kind,
                     BridgeActionErrorKind::FetchSkills | BridgeActionErrorKind::ToggleSkill
@@ -2410,9 +2465,7 @@ impl ShellState {
                 if kind == BridgeActionErrorKind::UndoChatTurn {
                     self.chat.set_chat_error(Some(msg.clone()));
                 }
-                if kind == BridgeActionErrorKind::InstantiateCopyTemplate
-                    || (kind == BridgeActionErrorKind::Transaction && was_copy_doc_tx_in_flight)
-                {
+                if answered.as_ref().is_some_and(|request| *request != CopyDocRequest::History) {
                     self.copy_doc_editor.set_error_message(Some(msg));
                 }
                 self.pending_select_page_id = None;
@@ -2435,6 +2488,29 @@ impl ShellState {
             self.refresh_active_canvas();
         }
         self.sync_copy_doc_editor(force_copy_sync);
+        // The user asked to see the new content, also when it equals the committed content (so the
+        // sync saw no change) or when the new doc took over the ID and path of a removed one.
+        for (deliverable_id, copy_doc_id) in &written_docs {
+            if let Some(text) = self
+                .copy_doc_editor
+                .replace_draft_of(deliverable_id, copy_doc_id)
+            {
+                self.set_copy_doc_edit_text(text);
+            }
+            if self.copy_doc_editor.is_open(deliverable_id, copy_doc_id)
+                && let Some(CopyDocRequest::Template { template_name, .. }) = &answered
+            {
+                let mut args = FluentArgs::new();
+                args.set("name", template_name.clone());
+                confirmed_copy_notice = Some(
+                    self.catalog
+                        .lookup_args("copy-doc-template-inserted-notice", &args),
+                );
+            }
+        }
+        if self.active_mirror.as_ref().map(ReadOnlyMirror::project_dir) != prev_dir.as_deref() {
+            self.open_deliverable_with_unsaved_draft();
+        }
         if let Some(notice) = confirmed_copy_notice {
             self.copy_doc_editor.set_status_notice(Some(notice));
         }
@@ -4004,7 +4080,6 @@ impl ShellState {
         }
         self.time_travel.set_notice(Some(notice));
         self.pending_copy_notice = None;
-        self.copy_doc_tx_in_flight = false;
         self.restore_in_flight = false;
         self.dismiss_turn_compare();
     }
@@ -5578,7 +5653,8 @@ impl ShellState {
             return;
         }
         self.force_sync_copy_doc_draft_from_input();
-        if self.copy_doc_editor.has_any_dirty_draft() {
+        if self.copy_doc_editor.has_unsaved_draft_in_current_project() {
+            self.show_blocking_copy_doc_draft();
             let reason = self.catalog.lookup("time-travel-err-unsaved-copy-doc");
             let mut args = FluentArgs::new();
             args.set("reason", reason);
@@ -5613,7 +5689,7 @@ impl ShellState {
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
         self.pending_copy_notice = None;
-        self.bridge.send_async(BridgeCommand::Undo);
+        self.send_copy_doc_request(CopyDocRequest::History, BridgeCommand::Undo);
     }
 
     pub(crate) fn trigger_redo_action(&mut self) {
@@ -5626,7 +5702,7 @@ impl ShellState {
         self.time_travel.set_error(None);
         self.time_travel.set_notice(None);
         self.pending_copy_notice = None;
-        self.bridge.send_async(BridgeCommand::Redo);
+        self.send_copy_doc_request(CopyDocRequest::History, BridgeCommand::Redo);
     }
 
     fn set_copy_doc_edit_text(&mut self, text: String) {
@@ -5635,6 +5711,69 @@ impl ShellState {
         self.copy_doc_edit.anchor = end;
         self.copy_doc_edit.focus = end;
         self.copy_doc_edit_pending_sync = false;
+    }
+
+    /// Brings up the unsaved draft that blocks an action when it is not the visible one, so the
+    /// user can save, revert or discard it without having to search for it.
+    fn show_blocking_copy_doc_draft(&mut self) {
+        if !self.copy_doc_editor.is_dirty()
+            && let Some((deliverable_id, copy_doc_id)) = self
+                .copy_doc_editor
+                .first_reachable_kept_draft()
+                .map(|(deliv, doc)| (deliv.to_string(), doc.to_string()))
+        {
+            if self.copy_doc_editor.active_deliverable_id() != Some(deliverable_id.as_str()) {
+                if self.inpaint_mask.is_active() {
+                    // Leaving this Deliverable would throw the mask and its prompt away.
+                    return;
+                }
+                self.select_deliverable(deliverable_id);
+            }
+            self.select_copy_doc_tab(copy_doc_id);
+        }
+        self.layout.selection_mut().active_chat_tab = ChatPaneTab::CopyDoc;
+    }
+
+    /// A Project that opens again no longer lists its drafts as recoverable, so it opens on one.
+    fn open_deliverable_with_unsaved_draft(&mut self) {
+        if self.copy_doc_editor.is_dirty() {
+            return;
+        }
+        if let Some((deliverable_id, _)) = self.copy_doc_editor.first_reachable_kept_draft() {
+            let deliverable_id = deliverable_id.to_string();
+            self.select_deliverable(deliverable_id);
+        }
+    }
+
+    /// Quitting for an update loses unsaved text of every Project, so any of it blocks the quit.
+    fn unsaved_copy_doc_blocks_update_quit(&mut self) -> bool {
+        self.force_sync_copy_doc_draft_from_input();
+        if !self.copy_doc_editor.has_any_dirty_draft() {
+            return false;
+        }
+        self.show_blocking_copy_doc_draft();
+        self.error_banner = Some(self.catalog.lookup("updater-unsaved-copy-doc"));
+        true
+    }
+
+    /// Whether a daemon reply that changes the Copy Doc editor is still pending. Headless
+    /// `--settle` captures wait for it.
+    fn is_copy_doc_work_in_flight(&self) -> bool {
+        !self.copy_doc_requests.is_empty() || self.restore_in_flight
+    }
+
+    fn copy_doc_tx_in_flight(&self) -> bool {
+        self.copy_doc_requests
+            .iter()
+            .any(|(_, request)| *request != CopyDocRequest::History)
+    }
+
+    fn send_copy_doc_request(&mut self, request: CopyDocRequest, cmd: BridgeCommand) {
+        let id = self.next_copy_doc_request_id;
+        self.next_copy_doc_request_id = id.wrapping_add(1);
+        if self.bridge.send_tracked(id, cmd) {
+            self.copy_doc_requests.push((id, request));
+        }
     }
 
     fn sync_copy_doc_editor(&mut self, force_replace_draft: bool) {
@@ -5731,7 +5870,7 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_save_copy_doc(&mut self) {
-        if self.copy_doc_tx_in_flight {
+        if self.copy_doc_tx_in_flight() {
             return;
         }
         self.force_sync_copy_doc_draft_from_input();
@@ -5749,14 +5888,15 @@ impl ShellState {
                     .active_copy_doc_path()
                     .map(str::to_string);
                 let expected_content = self.copy_doc_editor.draft_content().to_string();
-                self.pending_copy_notice = saved_path.map(|path| PendingCopyNotice::Saved {
+                self.pending_copy_notice = saved_path.map(|path| PendingSaveNotice {
                     path,
                     expected_content,
                 });
-                self.copy_doc_tx_in_flight = true;
                 self.dismiss_turn_compare();
-                self.bridge
-                    .send_async(BridgeCommand::DispatchTx { transaction: tx });
+                self.send_copy_doc_request(
+                    CopyDocRequest::Save,
+                    BridgeCommand::DispatchTx { transaction: tx },
+                );
             }
             Err(err_key) => {
                 self.pending_copy_notice = None;
@@ -5770,6 +5910,38 @@ impl ShellState {
         self.pending_copy_notice = None;
         let restored = self.copy_doc_editor.revert_draft();
         self.set_copy_doc_edit_text(restored);
+    }
+
+    /// Copies a recoverable draft. It stays listed until the user discards it, so a clipboard that
+    /// refuses the text or loses it later costs nothing.
+    pub(crate) fn copy_recoverable_draft(&mut self, id: u64, tx: &mut Tx) {
+        let Some(text) = self.copy_doc_editor.recoverable_draft_text(id) else {
+            return;
+        };
+        tx.copy_then(text.to_string(), |s: &mut ShellState, result, _tx| {
+            s.finish_draft_copy(result);
+        });
+    }
+
+    /// A newer copy (a double click, for example) is not a failure of this one.
+    fn finish_draft_copy(&mut self, result: Result<(), CopyError>) {
+        if let Err(CopyError::Failed(_)) = result {
+            self.error_banner = Some(self.catalog.lookup("copy-doc-recoverable-copy-failed"));
+        }
+    }
+
+    /// The next draft moves up under the pointer, so a double click must not discard it as well.
+    pub(crate) fn discard_recoverable_draft(&mut self, id: u64) {
+        let now = Instant::now();
+        if self
+            .last_draft_discard
+            .is_some_and(|last| now.duration_since(last) < DISCARD_REPEAT_GUARD)
+        {
+            return;
+        }
+        if self.copy_doc_editor.discard_recoverable_draft(id) {
+            self.last_draft_discard = Some(now);
+        }
     }
 
     pub(crate) fn accept_external_copy_doc_update(&mut self) {
@@ -5840,7 +6012,7 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_copy_doc(&mut self) {
-        if self.copy_doc_tx_in_flight {
+        if self.copy_doc_tx_in_flight() {
             return;
         }
         let Some(mirror) = self.active_mirror.as_ref() else {
@@ -5876,11 +6048,13 @@ impl ShellState {
                 self.copy_doc_editor.set_error_message(None);
                 self.copy_doc_editor.set_status_notice(None);
                 self.pending_copy_notice = None;
+                let request = CopyDocRequest::Create {
+                    deliverable_id: deliv_id.to_string(),
+                    copy_doc_id: doc.id.clone(),
+                };
                 self.pending_select_copy_doc_id = Some(doc.id);
-                self.copy_doc_tx_in_flight = true;
                 self.dismiss_turn_compare();
-                self.bridge
-                    .send_async(BridgeCommand::DispatchTx { transaction: tx });
+                self.send_copy_doc_request(request, BridgeCommand::DispatchTx { transaction: tx });
             }
             Err(err_key) => {
                 self.pending_copy_notice = None;
@@ -5897,9 +6071,10 @@ impl ShellState {
         platform_id: String,
         template_name: String,
     ) {
-        if self.copy_doc_tx_in_flight {
+        if self.copy_doc_tx_in_flight() {
             return;
         }
+        self.force_sync_copy_doc_draft_from_input();
         let active_doc_id = self
             .copy_doc_editor
             .active_copy_doc_id()
@@ -5909,15 +6084,21 @@ impl ShellState {
         self.copy_doc_editor.set_error_message(None);
         self.copy_doc_editor.set_status_notice(None);
         self.error_banner = None;
-        self.pending_copy_notice = Some(PendingCopyNotice::TemplateInserted { template_name });
-        self.copy_doc_tx_in_flight = true;
+        self.pending_copy_notice = None;
         self.dismiss_turn_compare();
-        self.bridge.send_async(BridgeCommand::InstantiateCopyTemplate {
-            deliverable_id,
-            template_id,
-            copy_doc_id: active_doc_id,
-            language,
-        });
+        self.send_copy_doc_request(
+            CopyDocRequest::Template {
+                deliverable_id: deliverable_id.clone(),
+                copy_doc_id: active_doc_id.clone(),
+                template_name,
+            },
+            BridgeCommand::InstantiateCopyTemplate {
+                deliverable_id,
+                template_id,
+                copy_doc_id: active_doc_id,
+                language,
+            },
+        );
     }
 
     pub(crate) fn has_open_drawer(&self) -> bool {
@@ -7145,10 +7326,13 @@ impl ChatHost for ShellState {
             .filter(|l| l.validate().is_ok());
         let guard = check_turn_undo_guard(
             self.chat.is_turn_running() || self.chat_submit_pending,
-            self.copy_doc_editor.has_any_dirty_draft(),
+            self.copy_doc_editor.has_unsaved_draft_in_current_project(),
             turn_link.is_some(),
         );
         if guard != TurnUndoGuard::Allowed {
+            if guard == TurnUndoGuard::UnsavedCopyDocDrafts {
+                self.show_blocking_copy_doc_draft();
+            }
             if let Some(reason) = localize_turn_undo_guard(&self.catalog, guard) {
                 let mut args = FluentArgs::new();
                 args.set("reason", reason);
@@ -8442,6 +8626,8 @@ fn view_chat_pane(
             content = content.child(view_inspector_pane(s, mirror, text_metrics));
         }
     } else {
+        // Without an open Project this is the only place left to reach unsaved Copy Doc text.
+        content = content.children(view_recoverable_drafts(s));
         content = content.child(
             col()
                 .key("stage-empty-card")
@@ -10535,9 +10721,7 @@ fn on_quit_request(s: &mut ShellState, reason: QuitReason, tx: &mut Tx) -> QuitR
             tx.cancel_quit();
             return QuitResponse::Defer;
         }
-        s.force_sync_copy_doc_draft_from_input();
-        if s.copy_doc_editor.has_any_dirty_draft() {
-            s.error_banner = Some(s.catalog.lookup("updater-unsaved-copy-doc"));
+        if s.unsaved_copy_doc_blocks_update_quit() {
             tx.cancel_quit();
             return QuitResponse::Defer;
         }
@@ -10600,6 +10784,9 @@ pub fn run_shell() {
         if let Some(updater) = s.updater.as_mut() {
             updater.set_app_focused(focused);
         }
+    })
+    .settle_ready(HEADLESS_ACTION_TIMEOUT, |s| {
+        !s.is_copy_doc_work_in_flight()
     })
     .on_quit_request_with_reason(on_quit_request)
     .on_quit_cleanup(Duration::from_secs(10), on_quit_cleanup);
@@ -11344,14 +11531,7 @@ mod tests {
         let _ = state.sync_copy_doc_draft_from_input();
 
         // Save's MirrorSynced arrives with `force_copy_sync: false` and committed "Saved v1".
-        state.apply_bridge_event(BridgeEvent::MirrorSynced {
-            mirror: build_test_mirror(2, "Saved v1", "Script", false),
-            ws_live: true,
-            command_registry: None,
-            snapshots: None,
-            force_copy_sync: false,
-            transcript_cut_request_id: None,
-        });
+        answer_copy_doc_request(&mut state, mirror_synced(build_test_mirror(2, "Saved v1", "Script", false), false));
         assert_eq!(
             state.copy_doc_edit.text, "Saved v1 + more",
             "post-Save typing must NOT be overwritten when Save MirrorSynced returns"
@@ -11383,14 +11563,7 @@ mod tests {
             "TikTok Hook & Caption".to_string(),
         );
         assert_eq!(rec.drain_commands().len(), 1);
-        state.apply_bridge_event(BridgeEvent::MirrorSynced {
-            mirror: build_test_mirror(4, "# TikTok Template Body", "Script", false),
-            ws_live: true,
-            command_registry: None,
-            snapshots: None,
-            force_copy_sync: true,
-            transcript_cut_request_id: None,
-        });
+        answer_copy_doc_request(&mut state, mirror_synced(build_test_mirror(4, "# TikTok Template Body", "Script", false), true));
         assert_eq!(state.copy_doc_edit.text, "# TikTok Template Body");
         assert!(!state.copy_doc_editor.is_dirty());
         assert_eq!(
@@ -11403,14 +11576,7 @@ mod tests {
         state.copy_doc_edit_pending_sync = true;
         state.trigger_save_copy_doc();
         assert_eq!(state.copy_doc_editor.status_notice(), None);
-        state.apply_bridge_event(BridgeEvent::MirrorSynced {
-            mirror: build_test_mirror(5, "# Confirmed Saved Body", "Script", false),
-            ws_live: true,
-            command_registry: None,
-            snapshots: None,
-            force_copy_sync: false,
-            transcript_cut_request_id: None,
-        });
+        answer_copy_doc_request(&mut state, mirror_synced(build_test_mirror(5, "# Confirmed Saved Body", "Script", false), false));
         assert!(!state.copy_doc_editor.is_dirty());
         assert_eq!(
             state.copy_doc_editor.status_notice(),
@@ -11438,6 +11604,605 @@ mod tests {
         state.select_deliverable("deliv-zz-other".to_string());
         assert_eq!(state.pending_select_copy_doc_id, None);
         assert_eq!(state.copy_doc_editor.active_copy_doc_id(), Some("copy-other"));
+    }
+
+    /// [`build_test_mirror`] of another Project directory, or with changed Deliverables.
+    fn altered_mirror(
+        base: &ReadOnlyMirror,
+        dir: &str,
+        alter: impl FnOnce(&mut Project),
+    ) -> ReadOnlyMirror {
+        let mut project = base.project().clone();
+        alter(&mut project);
+        ReadOnlyMirror::from_parts_with_copy_docs(
+            PathBuf::from(dir),
+            base.revision() + 1,
+            project,
+            base.copy_docs().clone(),
+        )
+    }
+
+    /// Delivers `event` as the answer to the oldest Copy Doc request.
+    fn answer_copy_doc_request(state: &mut ShellState, event: BridgeEvent) {
+        let request_id = state.copy_doc_requests[0].0;
+        state.apply_bridge_event(BridgeEvent::Reply {
+            request_id,
+            event: Box::new(event),
+        });
+    }
+
+    fn mirror_synced(mirror: ReadOnlyMirror, force_copy_sync: bool) -> BridgeEvent {
+        BridgeEvent::MirrorSynced {
+            mirror,
+            ws_live: true,
+            command_registry: None,
+            snapshots: None,
+            force_copy_sync,
+            transcript_cut_request_id: None,
+        }
+    }
+
+    fn projects_updated(active_mirror: Option<ReadOnlyMirror>) -> BridgeEvent {
+        BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror,
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        }
+    }
+
+    fn connected(active_mirror: Option<ReadOnlyMirror>) -> BridgeEvent {
+        BridgeEvent::Connected {
+            pid: 2,
+            port: 7778,
+            recent_projects: Vec::new(),
+            active_mirror,
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        }
+    }
+
+    const UNIT_TEST_DIR: &str = "/tmp/zonda-shell-unit-test";
+    const SNAPSHOT_ID: &str = "snap-0123456789abcdef";
+
+    /// Text typed this frame, which `poll` has not copied into the editor state yet.
+    fn type_copy(state: &mut ShellState, text: &str) {
+        state.copy_doc_edit.text = text.to_string();
+        state.copy_doc_edit_pending_sync = true;
+    }
+
+    fn restore_is_allowed(state: &mut ShellState, rec: &mut TestBridgeRecorder) -> bool {
+        let _ = rec.drain_commands();
+        state.trigger_restore_time_travel_snapshot(SNAPSHOT_ID.to_string());
+        let sent = rec
+            .drain_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BridgeCommand::RestoreSnapshot { .. }));
+        assert_eq!(sent, state.time_travel.error().is_none());
+        state.restore_in_flight = false;
+        sent
+    }
+
+    fn turn_undo_is_allowed(state: &mut ShellState, rec: &mut TestBridgeRecorder) -> bool {
+        let mut thread = make_test_thread(
+            Path::new(UNIT_TEST_DIR),
+            "thread-undo",
+            ChatAgentProfile::Mock,
+        );
+        thread.turns.push(
+            serde_json::from_value(serde_json::json!({
+                "turn_id": "turn-1",
+                "turn_index": 1,
+                "prompt": "Edit",
+                "assistant_text": "Done",
+                "status": "completed",
+                "started_at": "2026-12-15T00:00:00Z",
+                "snapshot_link": {
+                    "pre_snapshot_id": "snap-0123456789abcdef",
+                    "post_snapshot_id": "snap-fedcba9876543210",
+                    "pre_revision": 1,
+                    "post_revision": 2,
+                },
+            }))
+            .expect("turn"),
+        );
+        state.chat.select_loaded_thread(thread);
+        let _ = rec.drain_commands();
+        state.chat_undo_turn("thread-undo".to_string(), "turn-1".to_string());
+        let sent = rec
+            .drain_commands()
+            .iter()
+            .any(|cmd| matches!(cmd, BridgeCommand::UndoChatTurn { .. }));
+        state.restore_in_flight = false;
+        sent
+    }
+
+    #[test]
+    fn project_switches_and_reconnects_keep_text_typed_in_the_same_frame() {
+        let a = build_test_mirror(1, "Initial", "Script", false);
+        let b = altered_mirror(&a, "/tmp/zonda-shell-unit-test-b", |p| {
+            p.title = "Project B".to_string();
+        });
+        for switch in [projects_updated, connected] {
+            for other in [Some(b.clone()), None] {
+                let (mut state, _rec) = build_test_shell("en", a.clone());
+                type_copy(&mut state, "Typed in A");
+                state.apply_bridge_event(switch(other.clone()));
+                let shown = other.as_ref().map_or("", |_| "Initial");
+                assert_eq!(state.copy_doc_edit.text, shown);
+                assert!(!state.copy_doc_editor.is_dirty());
+                let listed = state.copy_doc_editor.recoverable_drafts();
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].text, "Typed in A");
+                assert!(view_recoverable_drafts(&state).is_some());
+
+                state.apply_bridge_event(switch(Some(a.clone())));
+                assert_eq!(state.copy_doc_edit.text, "Typed in A");
+                assert!(state.copy_doc_editor.is_dirty());
+                assert!(view_recoverable_drafts(&state).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_draft_whose_copy_doc_was_removed_frees_restore_and_turn_undo_and_can_be_discarded_to_quit()
+    {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, mut rec) = build_test_shell("en", mirror.clone());
+        type_copy(&mut state, "Unsaved");
+        assert!(!restore_is_allowed(&mut state, &mut rec));
+        assert!(!turn_undo_is_allowed(&mut state, &mut rec));
+
+        let removed = altered_mirror(&mirror, UNIT_TEST_DIR, |p| {
+            let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+            deliv.copy_docs.retain(|doc| doc.id != "copy-caption");
+        });
+        state.apply_bridge_event(mirror_synced(removed, false));
+        assert_eq!(state.copy_doc_edit.text, "Script");
+        assert!(restore_is_allowed(&mut state, &mut rec));
+        assert!(turn_undo_is_allowed(&mut state, &mut rec));
+
+        // The blocked quit opens the pane that holds the only way out.
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::Chat;
+        assert!(state.unsaved_copy_doc_blocks_update_quit());
+        assert!(state.error_banner.is_some());
+        assert_eq!(
+            state.layout.selection().active_chat_tab,
+            ChatPaneTab::CopyDoc
+        );
+        let draft = state.copy_doc_editor.recoverable_drafts().remove(0);
+        assert!(state.copy_doc_editor.discard_recoverable_draft(draft.id));
+        assert!(!state.unsaved_copy_doc_blocks_update_quit());
+    }
+
+    #[test]
+    fn a_blocked_restore_turn_undo_or_quit_brings_up_the_draft_in_the_way() {
+        let mirror = altered_mirror(
+            &build_test_mirror(1, "Initial", "Script", true),
+            UNIT_TEST_DIR,
+            |p| {
+                let mut empty = p.deliverables["deliv-social"].clone();
+                empty.id = "deliv-empty".to_string();
+                empty.copy_docs.clear();
+                p.deliverables.insert(empty.id.clone(), empty);
+            },
+        );
+        let blocked: [fn(&mut ShellState, &mut TestBridgeRecorder) -> bool; 3] = [
+            |state, rec| !restore_is_allowed(state, rec),
+            |state, rec| !turn_undo_is_allowed(state, rec),
+            |state, _| state.unsaved_copy_doc_blocks_update_quit(),
+        ];
+        for is_blocked in blocked {
+            let (mut state, mut rec) = build_test_shell("en", mirror.clone());
+            state.select_deliverable("deliv-social".to_string());
+            state.select_copy_doc_tab("copy-script".to_string());
+            type_copy(&mut state, "Unsaved script");
+            state.select_deliverable("deliv-empty".to_string());
+            assert_eq!(state.copy_doc_edit.text, "");
+
+            assert!(is_blocked(&mut state, &mut rec));
+            assert_eq!(state.copy_doc_edit.text, "Unsaved script");
+            assert_eq!(
+                state.layout.selection().selected_deliverable_id.as_deref(),
+                Some("deliv-social")
+            );
+            assert_eq!(
+                state.layout.selection().active_chat_tab,
+                ChatPaneTab::CopyDoc
+            );
+
+            // The draft is open, but another tab covers it.
+            state.layout.selection_mut().active_chat_tab = ChatPaneTab::Chat;
+            assert!(is_blocked(&mut state, &mut rec));
+            assert_eq!(
+                state.layout.selection().active_chat_tab,
+                ChatPaneTab::CopyDoc
+            );
+
+            // An inpaint mask is unsaved work too: a refused action must not close it.
+            state.select_deliverable("deliv-empty".to_string());
+            state
+                .inpaint_mask
+                .enter_for_selected_layer(&image_layer_project(), "comp", "page", "layer")
+                .expect("mask");
+            state.inpaint_prompt_edit.text = "Remove the lamp".to_string();
+            assert!(is_blocked(&mut state, &mut rec));
+            assert!(state.inpaint_mask.is_active());
+            assert_eq!(state.inpaint_prompt_edit.text, "Remove the lamp");
+            state.cancel_inpaint_mask_overlay();
+
+            assert!(is_blocked(&mut state, &mut rec));
+            state.revert_copy_doc_draft();
+            assert!(!is_blocked(&mut state, &mut rec));
+        }
+    }
+
+    fn image_layer_project() -> Project {
+        let mut project = Project::new("Mask", "en").expect("project");
+        project.compositions.insert(
+            "comp".to_string(),
+            zonda_doc::Composition {
+                id: "comp".to_string(),
+                name: "Canvas".to_string(),
+                body: zonda_doc::CompositionKind::Static {
+                    pages: vec![zonda_doc::Page {
+                        id: "page".to_string(),
+                        name: "Page".to_string(),
+                        width: 320,
+                        height: 240,
+                        background: zonda_doc::ColorRgba::from_u8(0, 0, 0, 255),
+                        layers: vec![zonda_doc::Layer {
+                            id: "layer".to_string(),
+                            name: "Photo".to_string(),
+                            visible: true,
+                            locked: false,
+                            opacity: 1.0,
+                            transform: zonda_doc::Transform2D {
+                                x: 0.0,
+                                y: 0.0,
+                                scale_x: 1.0,
+                                scale_y: 1.0,
+                                rotation_deg: 0.0,
+                            },
+                            content: zonda_doc::LayerKind::Image {
+                                media_id: "photo".to_string(),
+                            },
+                        }],
+                    }],
+                },
+            },
+        );
+        project
+    }
+
+    #[test]
+    fn coming_back_opens_the_unsaved_draft_instead_of_the_first_tab() {
+        let a = altered_mirror(
+            &build_test_mirror(1, "Initial", "Script", true),
+            UNIT_TEST_DIR,
+            |p| {
+                let mut empty = p.deliverables["deliv-social"].clone();
+                empty.id = "deliv-empty".to_string();
+                empty.copy_docs.clear();
+                p.deliverables.insert(empty.id.clone(), empty);
+            },
+        );
+        let b = altered_mirror(&a, "/tmp/zonda-shell-unit-test-b", |_| {});
+
+        let (mut state, _rec) = build_test_shell("en", a.clone());
+        state.select_deliverable("deliv-social".to_string());
+        state.select_copy_doc_tab("copy-script".to_string());
+        type_copy(&mut state, "Unsaved script");
+        state.select_deliverable("deliv-empty".to_string());
+        state.select_deliverable("deliv-social".to_string());
+        assert_eq!(state.copy_doc_edit.text, "Unsaved script");
+        state.revert_copy_doc_draft();
+
+        // The recoverable list stops showing the draft when its Project opens again, so the draft
+        // itself has to be on screen, even on a Deliverable that does not open by default.
+        for switch in [projects_updated, connected] {
+            state.select_deliverable("deliv-zz-other".to_string());
+            type_copy(&mut state, "Unsaved elsewhere");
+            state.apply_bridge_event(switch(Some(b.clone())));
+            state.layout.selection_mut().selected_deliverable_id = None;
+            state.apply_bridge_event(switch(Some(a.clone())));
+            assert!(state.copy_doc_editor.recoverable_drafts().is_empty());
+            assert_eq!(state.copy_doc_edit.text, "Unsaved elsewhere");
+            state.revert_copy_doc_draft();
+        }
+    }
+
+    #[test]
+    fn an_inserted_template_is_shown_and_the_draft_it_covers_is_kept() {
+        let insert = |state: &mut ShellState| {
+            state.trigger_insert_copy_template(
+                "deliv-social".to_string(),
+                "copy-caption".to_string(),
+                "tiktok".to_string(),
+                "Hook".to_string(),
+            );
+        };
+        let assert_template_shown = |state: &ShellState| {
+            assert_eq!(state.copy_doc_edit.text, "Template");
+            assert!(!state.copy_doc_editor.is_dirty());
+            assert!(state.copy_doc_editor.status_notice().is_some());
+            let listed = state.copy_doc_editor.recoverable_drafts();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].text, "Edited template");
+        };
+        let inserted = build_test_mirror(1, "Template", "Script", false);
+
+        // Inserted again over its own edited copy: the committed text does not change.
+        let (mut state, _rec) = build_test_shell("en", inserted.clone());
+        type_copy(&mut state, "Edited template");
+        insert(&mut state);
+        answer_copy_doc_request(&mut state, mirror_synced(inserted.clone(), true));
+        assert_template_shown(&state);
+
+        // Inserted again after Undo removed the doc: the daemon reuses the doc ID.
+        let removed = altered_mirror(&inserted, UNIT_TEST_DIR, |p| {
+            let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+            deliv.copy_docs.clear();
+        });
+        let (mut state, _rec) = build_test_shell("en", inserted.clone());
+        type_copy(&mut state, "Edited template");
+        state.apply_bridge_event(mirror_synced(removed.clone(), true));
+        insert(&mut state);
+        answer_copy_doc_request(&mut state, mirror_synced(inserted.clone(), true));
+        assert_template_shown(&state);
+
+        // The same, but the user looks at another Deliverable when the answer arrives.
+        let with_other = |mirror: &ReadOnlyMirror| {
+            altered_mirror(mirror, UNIT_TEST_DIR, |p| {
+                let mut other = p.deliverables["deliv-social"].clone();
+                other.id = "deliv-other".to_string();
+                other.copy_docs.clear();
+                p.deliverables.insert(other.id.clone(), other);
+            })
+        };
+        let (mut state, _rec) = build_test_shell("en", with_other(&inserted));
+        state.select_deliverable("deliv-social".to_string());
+        type_copy(&mut state, "Edited template");
+        state.apply_bridge_event(mirror_synced(with_other(&removed), true));
+        insert(&mut state);
+        state.select_deliverable("deliv-other".to_string());
+        answer_copy_doc_request(&mut state, mirror_synced(with_other(&inserted), true));
+        assert_eq!(state.copy_doc_editor.status_notice(), None);
+        state.select_deliverable("deliv-social".to_string());
+        assert_eq!(state.copy_doc_edit.text, "Template");
+        assert!(!state.copy_doc_editor.is_dirty());
+        assert_eq!(
+            state.copy_doc_editor.recoverable_drafts()[0].text,
+            "Edited template"
+        );
+    }
+
+    #[test]
+    fn a_template_answer_only_touches_the_draft_of_its_own_doc() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let insert = |state: &mut ShellState| {
+            state.trigger_insert_copy_template(
+                "deliv-social".to_string(),
+                "tiktok-hook".to_string(),
+                "tiktok".to_string(),
+                "Hook".to_string(),
+            );
+        };
+
+        // An Undo that was already on its way is answered first, and the template then fails.
+        let (mut state, _rec) = build_test_shell("en", mirror.clone());
+        state.trigger_undo_action();
+        type_copy(&mut state, "Unsaved caption");
+        insert(&mut state);
+        answer_copy_doc_request(&mut state, mirror_synced(mirror.clone(), true));
+        assert_eq!(state.copy_doc_editor.status_notice(), None);
+        answer_copy_doc_request(
+            &mut state,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::InstantiateCopyTemplate,
+                reason: "no such template".to_string(),
+            },
+        );
+        assert_eq!(state.copy_doc_edit.text, "Unsaved caption");
+        assert!(state.copy_doc_editor.is_dirty());
+        assert!(state.copy_doc_editor.recoverable_drafts().is_empty());
+
+        // An agent removes the target first, so the editor shows another doc's draft.
+        let (mut state, _rec) = build_test_shell("en", mirror.clone());
+        state.select_copy_doc_tab("copy-script".to_string());
+        type_copy(&mut state, "Unsaved script");
+        state.select_copy_doc_tab("copy-caption".to_string());
+        insert(&mut state);
+        state.apply_bridge_event(mirror_synced(
+            altered_mirror(&mirror, UNIT_TEST_DIR, |p| {
+                let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+                deliv.copy_docs.remove(0);
+            }),
+            false,
+        ));
+        assert_eq!(state.copy_doc_edit.text, "Unsaved script");
+        let recreated = altered_mirror(&mirror, UNIT_TEST_DIR, |p| {
+            let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+            deliv.copy_docs.reverse();
+        });
+        answer_copy_doc_request(&mut state, mirror_synced(recreated, true));
+        assert_eq!(state.copy_doc_edit.text, "Unsaved script");
+        assert!(state.copy_doc_editor.is_dirty());
+        assert!(state.copy_doc_editor.recoverable_drafts().is_empty());
+        assert_eq!(state.copy_doc_editor.status_notice(), None);
+    }
+
+    #[test]
+    fn a_failed_copy_of_a_draft_is_reported_in_the_users_language() {
+        let (mut state, _rec) =
+            build_test_shell("es", build_test_mirror(1, "Initial", "Script", false));
+        state.finish_draft_copy(Err(CopyError::Superseded));
+        assert_eq!(state.error_banner, None);
+        state.finish_draft_copy(Err(CopyError::Failed("clipboard owner died".to_string())));
+        assert_eq!(
+            state.error_banner,
+            Some(state.catalog.lookup("copy-doc-recoverable-copy-failed"))
+        );
+        assert!(
+            !state
+                .error_banner
+                .as_deref()
+                .is_some_and(|banner| banner.contains("clipboard owner died"))
+        );
+    }
+
+    #[test]
+    fn a_double_click_discards_only_one_recoverable_draft() {
+        let a = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", a);
+        type_copy(&mut state, "First");
+        state.select_copy_doc_tab("copy-script".to_string());
+        type_copy(&mut state, "Second");
+        state.apply_bridge_event(projects_updated(None));
+        let ids: Vec<u64> = state
+            .copy_doc_editor
+            .recoverable_drafts()
+            .iter()
+            .map(|draft| draft.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        state.discard_recoverable_draft(ids[0]);
+        state.discard_recoverable_draft(ids[1]);
+        assert_eq!(state.copy_doc_editor.recoverable_drafts()[0].id, ids[1]);
+
+        state.last_draft_discard = Instant::now().checked_sub(DISCARD_REPEAT_GUARD);
+        state.discard_recoverable_draft(ids[1]);
+        assert!(!state.copy_doc_editor.has_any_dirty_draft());
+    }
+
+    #[test]
+    fn a_new_copy_doc_does_not_take_over_the_draft_of_a_removed_one() {
+        let with_doc = altered_mirror(
+            &build_test_mirror(1, "Initial", "Script", false),
+            UNIT_TEST_DIR,
+            |p| {
+                let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+                deliv.copy_docs[0].id = "copy-doc-1".to_string();
+                deliv.copy_docs[0].path = "docs/copy.md".to_string();
+            },
+        );
+        let without_doc = altered_mirror(&with_doc, UNIT_TEST_DIR, |p| {
+            let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+            deliv.copy_docs.remove(0);
+        });
+        let shell_with_removed_doc = || {
+            let (mut state, rec) = build_test_shell("en", with_doc.clone());
+            type_copy(&mut state, "Draft of the removed doc");
+            state.apply_bridge_event(mirror_synced(without_doc.clone(), false));
+            state.trigger_create_copy_doc();
+            assert_eq!(
+                state.pending_select_copy_doc_id.as_deref(),
+                Some("copy-doc-1")
+            );
+            (state, rec)
+        };
+
+        // The new doc reuses both the ID and the path.
+        let (mut state, _rec) = shell_with_removed_doc();
+        answer_copy_doc_request(&mut state, mirror_synced(with_doc.clone(), false));
+        assert_eq!(
+            state.copy_doc_editor.active_copy_doc_id(),
+            Some("copy-doc-1")
+        );
+        assert!(!state.copy_doc_editor.is_dirty());
+        assert_eq!(
+            state.copy_doc_editor.recoverable_drafts()[0].text,
+            "Draft of the removed doc"
+        );
+
+        // When it cannot be made, the removed doc keeps its draft for when it comes back.
+        let (mut state, _rec) = shell_with_removed_doc();
+        answer_copy_doc_request(
+            &mut state,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::Transaction,
+                reason: "refused".to_string(),
+            },
+        );
+        state.apply_bridge_event(mirror_synced(with_doc.clone(), false));
+        state.select_copy_doc_tab("copy-doc-1".to_string());
+        assert_eq!(state.copy_doc_edit.text, "Draft of the removed doc");
+    }
+
+    #[test]
+    fn a_draft_never_opens_in_another_file_that_reuses_its_copy_doc_id() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let moved = altered_mirror(&mirror, UNIT_TEST_DIR, |p| {
+            let deliv = p.deliverables.get_mut("deliv-social").expect("deliverable");
+            deliv.copy_docs[0].path = "docs/caption-2.md".to_string();
+        });
+        let removed = altered_mirror(&mirror, UNIT_TEST_DIR, |p| {
+            p.deliverables.clear();
+        });
+        // With and without a mirror in between that shows the removal.
+        for steps in [vec![removed, moved.clone()], vec![moved]] {
+            let (mut state, _rec) = build_test_shell("en", mirror.clone());
+            type_copy(&mut state, "Unsaved caption");
+            for step in steps {
+                state.apply_bridge_event(mirror_synced(step, false));
+            }
+            assert_eq!(
+                state.copy_doc_editor.active_copy_doc_path(),
+                Some("docs/caption-2.md")
+            );
+            assert!(!state.copy_doc_editor.is_dirty());
+            let listed = state.copy_doc_editor.recoverable_drafts();
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].text, "Unsaved caption");
+            assert_eq!(listed[0].copy_doc_path, "docs/caption.md");
+
+            // The original file is back, and with it the draft.
+            state.apply_bridge_event(mirror_synced(mirror.clone(), false));
+            assert_eq!(state.copy_doc_edit.text, "Unsaved caption");
+        }
+    }
+
+    #[test]
+    fn headless_captures_wait_for_every_copy_doc_request() {
+        let mirror = build_test_mirror(1, "Initial", "Script", false);
+        let (mut state, _rec) = build_test_shell("en", mirror.clone());
+        assert!(!state.is_copy_doc_work_in_flight());
+
+        // Each request waits for its own answer, and somebody else's edit is not one of them.
+        state.trigger_undo_action();
+        assert!(state.is_copy_doc_work_in_flight());
+        type_copy(&mut state, "Saved");
+        state.trigger_save_copy_doc();
+        state.apply_bridge_event(mirror_synced(mirror.clone(), false));
+        state.apply_bridge_event(mirror_synced(mirror.clone(), true));
+        assert_eq!(state.copy_doc_requests.len(), 2);
+        answer_copy_doc_request(&mut state, mirror_synced(mirror.clone(), true));
+        assert!(state.is_copy_doc_work_in_flight());
+        answer_copy_doc_request(&mut state, mirror_synced(mirror.clone(), false));
+        assert!(!state.is_copy_doc_work_in_flight());
+
+        state.trigger_redo_action();
+        answer_copy_doc_request(
+            &mut state,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::Redo,
+                reason: "nothing to redo".to_string(),
+            },
+        );
+        assert!(!state.is_copy_doc_work_in_flight());
+
+        // Nothing waits for a bridge that cannot answer.
+        state.bridge = DaemonBridge::disconnected();
+        state.trigger_undo_action();
+        assert!(!state.is_copy_doc_work_in_flight());
     }
 
     #[test]
@@ -12228,13 +12993,13 @@ mod tests {
     fn copy_doc_tx_in_flight_blocks_double_submit_and_clears_on_completion_or_error() {
         let mirror = build_test_mirror(1, "Initial", "Script", false);
         let (mut state, mut rec) = build_test_shell("en", mirror);
-        assert!(!state.copy_doc_tx_in_flight);
+        assert!(!state.copy_doc_tx_in_flight());
 
         // Save sets copy_doc_tx_in_flight and dispatches 1 command.
         state.copy_doc_edit.text = "Draft v2".to_string();
         state.copy_doc_edit_pending_sync = true;
         state.trigger_save_copy_doc();
-        assert!(state.copy_doc_tx_in_flight);
+        assert!(state.copy_doc_tx_in_flight());
         assert_eq!(rec.drain_commands().len(), 1);
 
         // While in flight, Save / Create / Insert Template are all blocked.
@@ -12259,14 +13024,29 @@ mod tests {
             kind: BridgeActionErrorKind::FetchPlugins,
             reason: "unrelated".to_string(),
         });
-        assert!(state.copy_doc_tx_in_flight);
+        assert!(state.copy_doc_tx_in_flight());
 
-        // ActionError::Transaction clears copy_doc_tx_in_flight.
+        // Neither does another client's edit or another panel's failed transaction.
+        state.apply_bridge_event(mirror_synced(
+            build_test_mirror(2, "Initial", "Script", false),
+            false,
+        ));
         state.apply_bridge_event(BridgeEvent::ActionError {
             kind: BridgeActionErrorKind::Transaction,
-            reason: "tx failed".to_string(),
+            reason: "layer locked".to_string(),
         });
-        assert!(!state.copy_doc_tx_in_flight);
+        assert!(state.copy_doc_tx_in_flight());
+        assert_eq!(state.copy_doc_editor.error_message(), None);
+
+        // Its own error clears it.
+        answer_copy_doc_request(
+            &mut state,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::Transaction,
+                reason: "tx failed".to_string(),
+            },
+        );
+        assert!(!state.copy_doc_tx_in_flight());
 
         // Insert template sets guard; ActionError::InstantiateCopyTemplate clears it.
         state.trigger_insert_copy_template(
@@ -12275,59 +13055,61 @@ mod tests {
             "tiktok".to_string(),
             "TikTok".to_string(),
         );
-        assert!(state.copy_doc_tx_in_flight);
+        assert!(state.copy_doc_tx_in_flight());
         assert_eq!(rec.drain_commands().len(), 1);
-        state.apply_bridge_event(BridgeEvent::ActionError {
-            kind: BridgeActionErrorKind::InstantiateCopyTemplate,
-            reason: "template failed".to_string(),
-        });
-        assert!(!state.copy_doc_tx_in_flight);
+        answer_copy_doc_request(
+            &mut state,
+            BridgeEvent::ActionError {
+                kind: BridgeActionErrorKind::InstantiateCopyTemplate,
+                reason: "template failed".to_string(),
+            },
+        );
+        assert!(!state.copy_doc_tx_in_flight());
 
-        // Create sets guard; MirrorSynced clears it.
+        // Create sets guard; its own MirrorSynced clears it.
         state.trigger_create_copy_doc();
-        assert!(state.copy_doc_tx_in_flight);
+        assert!(state.copy_doc_tx_in_flight());
         assert_eq!(rec.drain_commands().len(), 1);
-        state.apply_bridge_event(BridgeEvent::MirrorSynced {
-            mirror: build_test_mirror(2, "Draft v2", "Script", false),
-            ws_live: true,
-            command_registry: None,
-            snapshots: None,
-            force_copy_sync: false,
-            transcript_cut_request_id: None,
-        });
-        assert!(!state.copy_doc_tx_in_flight);
+        answer_copy_doc_request(&mut state, mirror_synced(build_test_mirror(2, "Draft v2", "Script", false), false));
+        assert!(!state.copy_doc_tx_in_flight());
 
-        // SnapshotRestored clears guard.
-        state.copy_doc_tx_in_flight = true;
+        // A restore or a lost connection is not its answer: the bridge answers every request.
+        type_copy(&mut state, "Draft v4");
+        state.trigger_save_copy_doc();
         state.apply_bridge_event(BridgeEvent::SnapshotRestored {
             mirror: build_test_mirror(3, "Initial", "Script", false),
             ws_live: true,
             command_registry: None,
             snapshot_id: "snap-1".to_string(),
         });
-        assert!(!state.copy_doc_tx_in_flight);
-
-        // Project switch (ProjectsUpdated with different dir) clears guard.
-        state.copy_doc_tx_in_flight = true;
-        let other_dir = PathBuf::from("/tmp/copy-doc-other-proj");
-        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
-            recent_projects: Vec::new(),
-            active_mirror: Some(make_test_mirror(&other_dir, "Other")),
-            ws_live: true,
-            command_registry: None,
-            plugins_catalog: None,
-            social_copy_catalog: None,
-            skills_catalog: None,
-            snapshots: None,
-        });
-        assert!(!state.copy_doc_tx_in_flight);
-
-        // Disconnected clears guard.
-        state.copy_doc_tx_in_flight = true;
-        state.apply_bridge_event(BridgeEvent::Disconnected {
+        let offline = || BridgeEvent::Disconnected {
             reason: "offline".to_string(),
+        };
+        state.apply_bridge_event(offline());
+        assert!(state.copy_doc_tx_in_flight());
+        answer_copy_doc_request(&mut state, offline());
+        assert!(!state.copy_doc_tx_in_flight());
+
+        // Another Project does not wait for this one's request, whose late answer is ignored.
+        type_copy(&mut state, "Draft v5");
+        state.trigger_save_copy_doc();
+        let late_id = state.copy_doc_requests[0].0;
+        let other = make_test_mirror(Path::new("/tmp/copy-doc-other-proj"), "Other");
+        state.apply_bridge_event(projects_updated(Some(other)));
+        assert!(!state.copy_doc_tx_in_flight());
+        state.trigger_undo_action();
+        state.apply_bridge_event(BridgeEvent::Reply {
+            request_id: late_id,
+            event: Box::new(mirror_synced(
+                build_test_mirror(4, "Draft v5", "Script", false),
+                false,
+            )),
         });
-        assert!(!state.copy_doc_tx_in_flight);
+        assert_eq!(
+            state.active_mirror.as_ref().map(ReadOnlyMirror::project_dir),
+            Some(Path::new("/tmp/copy-doc-other-proj"))
+        );
+        assert!(state.is_copy_doc_work_in_flight());
     }
 
     #[test]
@@ -13682,14 +14464,14 @@ mod tests {
         assert!(state.turn_compare.is_active());
         state.trigger_save_copy_doc();
         assert!(!state.turn_compare.is_active());
-        state.copy_doc_tx_in_flight = false;
+        state.copy_doc_requests.clear();
 
         // 3. Creating Copy Doc dismisses Compare.
         state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());
         assert!(state.turn_compare.is_active());
         state.trigger_create_copy_doc();
         assert!(!state.turn_compare.is_active());
-        state.copy_doc_tx_in_flight = false;
+        state.copy_doc_requests.clear();
 
         // 4. Submitting a chat prompt dismisses Compare.
         state.chat_toggle_compare_turn("t1".to_string(), "turn-1".to_string(), link.clone());

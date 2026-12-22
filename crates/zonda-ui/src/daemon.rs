@@ -5799,6 +5799,11 @@ pub enum BridgeEvent {
         catalog: SkillsCatalog,
         request_gen: u64,
     },
+    /// The answer to a request sent with [`DaemonBridge::send_tracked`].
+    Reply {
+        request_id: u64,
+        event: Box<BridgeEvent>,
+    },
     MirrorSynced {
         mirror: ReadOnlyMirror,
         ws_live: bool,
@@ -6040,6 +6045,7 @@ pub enum BridgeActionErrorKind {
 struct BridgeRequest {
     cmd: BridgeCommand,
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    request_id: Option<u64>,
 }
 
 #[cfg(test)]
@@ -6442,6 +6448,13 @@ impl DaemonBridge {
                                         },
                                     );
                                 }
+                                let response_ev = match req.request_id {
+                                    Some(request_id) => BridgeEvent::Reply {
+                                        request_id,
+                                        event: Box::new(response_ev),
+                                    },
+                                    None => response_ev,
+                                };
                                 if let Some(reply_tx) = req.reply {
                                     match reply_tx.try_send(response_ev) {
                                         Ok(()) => {}
@@ -6710,7 +6723,24 @@ impl DaemonBridge {
 
     /// Dispatches a command asynchronously without blocking the UI thread.
     pub fn send_async(&self, cmd: BridgeCommand) {
-        let _ = self.tx.send(BridgeRequest { cmd, reply: None });
+        let _ = self.tx.send(BridgeRequest {
+            cmd,
+            reply: None,
+            request_id: None,
+        });
+    }
+
+    /// Like [`Self::send_async`], but the answer arrives as [`BridgeEvent::Reply`], so it cannot be
+    /// taken for another request's. Not for commands that run as background tasks. Returns `false`
+    /// when there is no bridge thread to answer.
+    pub(crate) fn send_tracked(&self, request_id: u64, cmd: BridgeCommand) -> bool {
+        self.tx
+            .send(BridgeRequest {
+                cmd,
+                reply: None,
+                request_id: Some(request_id),
+            })
+            .is_ok()
     }
 
     /// Dispatches a command and waits up to `timeout` for the completion event (used in deterministic
@@ -6721,6 +6751,7 @@ impl DaemonBridge {
             .send(BridgeRequest {
                 cmd,
                 reply: Some(reply_tx),
+                request_id: None,
             })
             .ok()?;
         reply_rx.recv_timeout(timeout).ok()
