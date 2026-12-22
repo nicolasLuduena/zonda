@@ -1003,7 +1003,7 @@ pub struct ImportMediaResponse {
     /// Whether text in that family is drawn with the imported font. Set for fonts only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_usage: Option<FontUsage>,
-    /// Media ids of the fonts that text used first until this one was imported.
+    /// Media ids of the fonts that text used, at one weight or more, until this one was imported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub font_replaces: Vec<String>,
 }
@@ -10511,5 +10511,53 @@ mod tests {
             conn_slot.is_some(),
             "stale project error must never tear down newly active project's DaemonConnection"
         );
+    }
+
+    #[tokio::test]
+    async fn a_project_opened_without_a_baseline_still_has_its_fonts_ready() {
+        use zonda_doc::{MediaKind, MediaStorage, init_project_in_dir, sha256_bytes};
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (dir, mut project) =
+            init_project_in_dir(&tmp.path().join("p"), "Fonts", "2026-12-22T10:00:00Z")
+                .expect("init project");
+        let bytes = include_bytes!("../../../tests/fixtures/fonts/zonda-fixture-block.ttf");
+        std::fs::create_dir_all(dir.join("assets")).expect("assets dir");
+        std::fs::write(dir.join("assets/block.ttf"), bytes).expect("write font");
+        project.media.insert(
+            "font-without-baseline".to_string(),
+            SmartMedia {
+                id: "font-without-baseline".to_string(),
+                kind: MediaKind::Font,
+                storage: MediaStorage::CopiedAsset,
+                asset_path: "assets/block.ttf".to_string(),
+                sha256: sha256_bytes(bytes),
+                size_bytes: bytes.len() as u64,
+                width: 0,
+                height: 0,
+                duration: None,
+            },
+        );
+        let info = ProjectInfo {
+            project_dir: dir.to_string_lossy().into_owned(),
+            title: "Fonts".to_string(),
+            revision: 1,
+            project,
+            missing_media: Vec::new(),
+        };
+        // A port that was free a moment ago, so the snapshot request is refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        let unreachable = DaemonConnection::from_discovery(DiscoveryRecord {
+            pid: 1,
+            port,
+            token: "a".repeat(64),
+            protocol_version: 1,
+        });
+
+        let mirror = baseline_or_fallback(&unreachable, info).await;
+        let ready = ProjectFonts::already_loaded(mirror.project());
+        assert_eq!(ready.content_hashes().count(), 1);
     }
 }

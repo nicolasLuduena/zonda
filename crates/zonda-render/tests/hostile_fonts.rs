@@ -425,7 +425,7 @@ fn accented_characters_use_up_the_outline_budget_for_the_tables_they_search() {
 #[test]
 fn accents_that_are_not_in_the_font_use_up_the_outline_budget() {
     // A format 1 character set runs to the end of the table, so a missing accent reads all of it.
-    const CHARSET_LEN: usize = 3_000_000;
+    const CHARSET_LEN: usize = 12_000_000;
     let missing = vec![139, 139, 139 + b'A', 139 + b'B', 14];
     let glyphs = vec![missing; 94];
     let charset_at = |start: usize| {
@@ -464,10 +464,10 @@ fn composite_glyphs_made_of_empty_glyphs_still_use_up_the_outline_budget() {
 fn empty_components_at_the_deepest_level_use_up_the_outline_budget() {
     // Each glyph draws the next one, down to the deepest level the scaler reads.
     let mut glyphs: Vec<_> = (0..63).map(|level| composite_glyph(level + 3, 1)).collect();
-    glyphs.push(composite_glyph(2 + 64, 1_000));
-    glyphs.push(composite_glyph(0, 1_000));
+    glyphs.push(composite_glyph(2 + 64, 1_900));
+    glyphs.push(composite_glyph(0, 8_000));
     let font = font_with_glyphs(&glyphs);
-    assert_limit(render_quickly(&font, "!", 20.0), "outlines");
+    assert_limit(render_quickly(&font, "!\"#", 20.0), "outlines");
 }
 
 /// An `fvar` table with a weight axis from 100 to 900 whose default is 100.
@@ -479,17 +479,27 @@ fn weight_axis() -> Vec<u8> {
     fvar
 }
 
-/// A `gvar` table that varies the last of `glyph_count` mapped glyphs `tuples` times.
+/// The peak of a variation that applies at weight 900, and of one that never applies.
+const AT_900: u16 = 0x4000;
+const NEVER: u16 = 0xc000;
+
+/// A `gvar` table that varies the last of `glyph_count` mapped glyphs once for each of `peaks`.
 ///
-/// Each tuple peaks at weight 900 and applies the packed `deltas` to the packed `points`.
-fn last_glyph_variations(glyph_count: usize, tuples: u16, points: &[u8], deltas: &[u8]) -> Vec<u8> {
+/// Each variation applies the packed `deltas` to the packed `points`.
+fn last_glyph_variations(
+    glyph_count: usize,
+    peaks: &[u16],
+    points: &[u8],
+    deltas: &[u8],
+) -> Vec<u8> {
+    let tuples = peaks.len() as u16;
     let mut variations = Vec::new();
     push_u16(&mut variations, &[0x8000 | tuples, 4 + 6 * tuples]);
-    for _ in 0..tuples {
-        push_u16(&mut variations, &[deltas.len() as u16, 0x8000, 0x4000]);
+    for peak in peaks {
+        push_u16(&mut variations, &[deltas.len() as u16, 0x8000, *peak]);
     }
     variations.extend_from_slice(points);
-    variations.extend(deltas.repeat(usize::from(tuples)));
+    variations.extend(deltas.repeat(peaks.len()));
     variations.resize(variations.len().next_multiple_of(2), 0);
 
     let glyph_count = glyph_count as u16 + 2;
@@ -518,18 +528,19 @@ fn contours_use_up_the_outline_budget_each_time_a_variation_applies() {
     dot.resize(dot.len() + 2 * usize::from(CONTOURS), 0);
     push_u16(&mut dot, &[0]); // No instructions.
     dot.extend([1, 0, 0, 0, 0]);
-    let mut tables = glyf_tables(&[dot]);
+    let mut glyphs = vec![composite_glyph(2 + 94, 1); 94];
+    glyphs.push(dot);
+    let mut tables = glyf_tables(&glyphs);
     tables.insert(*b"fvar", weight_axis());
     // No change for point 0 only, so the scaler looks for the other points of every contour.
-    let gvar = last_glyph_variations(1, 4_000, &[1, 0, 0], &[0x80, 0x80]);
+    let gvar = last_glyph_variations(glyphs.len(), &[AT_900; 4_000], &[1, 0, 0], &[0x80, 0x80]);
     tables.insert(*b"gvar", gvar);
     let font = write_font(&tables);
-    assert_limit(render_quickly(&font, "!", 20.0), "outlines");
+    assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
 }
 
 #[test]
 fn outline_variations_use_up_the_outline_budget_each_time_they_apply() {
-    const TUPLES: u16 = 4_000;
     // Glyph 96 is used 2,000 times by each of the 94 characters. All its points are at the origin.
     let mut glyphs = vec![composite_glyph(2 + 94, 2_000); 94];
     let mut dot = simple_glyph(4, &[]);
@@ -540,11 +551,38 @@ fn outline_variations_use_up_the_outline_budget_each_time_they_apply() {
     tables.insert(*b"fvar", weight_axis());
 
     // No change (two runs of zeros) for all 8 points.
-    let gvar = last_glyph_variations(glyphs.len(), TUPLES, &[0], &[0x80 | 7; 2]);
+    let gvar = last_glyph_variations(glyphs.len(), &[AT_900; 4_000], &[0], &[0x80 | 7; 2]);
     tables.insert(*b"gvar", gvar);
 
     let font = write_font(&tables);
     assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+}
+
+#[test]
+fn text_in_a_font_made_of_many_varied_components_is_drawn() {
+    // Handjet draws every character with about 20 pixels, and varies each pixel about 160 times.
+    // Hardly any of those variations apply at one weight.
+    const POINTS: u16 = 200;
+    let mut glyphs = vec![composite_glyph(2 + 94, 20); 94];
+    glyphs.push(simple_glyph(POINTS, &[]));
+    let mut tables = glyf_tables(&glyphs);
+    tables.insert(*b"fvar", weight_axis());
+
+    let mut peaks = [NEVER; 160];
+    peaks[..3].fill(AT_900);
+    // One byte for each coordinate of every point, in runs of up to 64.
+    let coordinates = vec![1; usize::from(POINTS) + 4];
+    let mut deltas = Vec::new();
+    for run in coordinates.chunks(64).chain(coordinates.chunks(64)) {
+        deltas.push(run.len() as u8 - 1);
+        deltas.extend_from_slice(run);
+    }
+    let gvar = last_glyph_variations(glyphs.len(), &peaks, &[0], &deltas);
+    tables.insert(*b"gvar", gvar);
+
+    let font = write_font(&tables);
+    let image = render_quickly(&font, &ascii_lines(), 20.0).expect("render varied components");
+    assert!(has_light_pixel(&image), "expected the text to be drawn");
 }
 
 #[test]

@@ -135,8 +135,8 @@ fn only_a_loaded_project_font_resolves_by_name() {
 fn a_font_that_changes_or_disappears_on_disk_is_no_longer_used() {
     let tmp = TempDir::new().expect("tempdir");
     let (dir, mut project) = new_project(&tmp);
-    // Trailing bytes are ignored by the format. They keep this font apart from the copies other
-    // tests in this process load, which `already_loaded` would find by content.
+    // Trailing bytes are ignored by the format. They keep this font record apart from those of other
+    // tests in this process, because `already_loaded` tells Projects apart by their records.
     let imported = [font_bytes("zonda-fixture-block.ttf"), b"changes".to_vec()].concat();
     let swapped = [
         font_bytes("zonda-fixture-block-alt.ttf"),
@@ -450,7 +450,11 @@ fn an_imported_font_that_another_one_hides_is_reported() {
         ("d-italic", FontUsage::Shadowed),
     ] {
         let font = usage_of(&dir, &project, id);
-        assert_eq!((font.family_name.as_str(), font.usage), (BLOCK, usage), "{id}");
+        assert_eq!(
+            (font.family_name.as_str(), font.usage),
+            (BLOCK, usage),
+            "{id}"
+        );
     }
 
     project.media.remove("a-regular");
@@ -469,13 +473,58 @@ fn an_import_that_takes_over_from_an_older_font_is_reported() {
     };
     let older = import("z-older", &font_bytes("zonda-fixture-block.ttf"));
     assert_eq!((older.usage, older.replaces), (FontUsage::Used, vec![]));
-    // Another weight adds a style and leaves the regular text alone.
-    let bold = import("b-bold", &restyled(&alt, 700, false));
-    assert_eq!((bold.usage, bold.replaces), (FontUsage::Used, vec![]));
-
-    let newer = import("a-newer", &restyled(&alt, 400, false));
     let replaced = vec!["z-older".to_string()];
+    // Bold text was drawn with the only font there was.
+    let bold = import("b-bold", &restyled(&alt, 700, false));
+    assert_eq!(
+        (bold.usage, bold.replaces),
+        (FontUsage::Used, replaced.clone())
+    );
+    let newer = import("a-newer", &restyled(&alt, 400, false));
     assert_eq!((newer.usage, newer.replaces), (FontUsage::Used, replaced));
+    let hidden = [restyled(&alt, 700, false), b"hidden".to_vec()].concat();
+    let hidden = import("c-hidden", &hidden);
+    assert_eq!(
+        (hidden.usage, hidden.replaces),
+        (FontUsage::Shadowed, vec![])
+    );
+}
+
+#[test]
+fn a_regular_font_imported_after_its_bold_takes_over_regular_text() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    let regular = font_bytes("zonda-fixture-block.ttf");
+    add_font(&dir, &mut project, "bold", &restyled(&regular, 700, false));
+    add_font(&dir, &mut project, "regular", &regular);
+    let imported = usage_of(&dir, &project, "regular");
+    assert_eq!(imported.replaces, ["bold"]);
+
+    // A family of its own changes no text.
+    add_font(
+        &dir,
+        &mut project,
+        "slab",
+        &font_bytes("zonda-fixture-slab.otf"),
+    );
+    assert!(usage_of(&dir, &project, "slab").replaces.is_empty());
+}
+
+#[test]
+fn text_is_measured_with_the_font_it_is_drawn_with_when_a_duplicate_is_missing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    let twice = [font_bytes("zonda-fixture-block.ttf"), b"twice".to_vec()].concat();
+    let other = [font_bytes("zonda-fixture-block-alt.ttf"), b"other".to_vec()].concat();
+    for (id, font) in [("a", &twice), ("b", &other), ("c", &twice)] {
+        add_font(&dir, &mut project, id, font);
+    }
+    fs::remove_file(dir.join("assets/a.ttf")).expect("remove font");
+
+    let drawn = ProjectFonts::load(&dir, &project);
+    let expected = [sha256_bytes(&other), sha256_bytes(&twice)];
+    assert!(drawn.content_hashes().eq(&expected));
+    assert_eq!(ProjectFonts::already_loaded(&project), drawn);
 }
 
 #[test]

@@ -1025,7 +1025,7 @@ pub struct ImportMediaResponse {
     /// Whether text in that family is drawn with the imported font. Set for fonts only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_usage: Option<FontUsage>,
-    /// Media ids of the fonts that text used first until this one was imported.
+    /// Media ids of the fonts that text used, at one weight or more, until this one was imported.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub font_replaces: Vec<String>,
 }

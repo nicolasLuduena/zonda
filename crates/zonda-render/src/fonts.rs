@@ -63,47 +63,6 @@ impl ProjectFonts {
     /// out: text that names it renders in the fallback face and measures with a
     /// [`FontFallback`](zonda_doc::FontFallback).
     pub fn load(project_dir: &Path, project: &Project) -> Self {
-        let fonts = Self::collect(project, |media| load_cached(project_dir, media));
-        remember_loaded(project, &fonts);
-        fonts
-    }
-
-    /// Returns what the last [`load`](Self::load) of `project` found, without touching the disk.
-    ///
-    /// For callers that measure text but do not know the Project folder. Projects are told apart by
-    /// their font records, so another Project's copy of a font never stands in for one that is
-    /// missing here. Copies of one Project have the same records, and get the fonts of the copy
-    /// loaded last.
-    pub fn already_loaded(project: &Project) -> Self {
-        let usable = lock(&LOADED_PROJECTS)
-            .iter()
-            .find(|loaded| loaded.records.iter().eq(font_records(project)))
-            .map(|loaded| loaded.usable.clone())
-            .unwrap_or_default();
-        Self::collect(project, |media| {
-            if !usable.contains(&media.sha256) {
-                return None;
-            }
-            lock(&FONT_CACHE)
-                .iter()
-                .find(|entry| entry.sha256 == media.sha256 && entry.font.is_some())
-                .and_then(|entry| entry.font.clone())
-        })
-    }
-
-    /// Content hashes of the loaded fonts, in registration order.
-    pub fn content_hashes(&self) -> impl Iterator<Item = &str> {
-        self.fonts.iter().map(|font| font.sha256.as_str())
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &ProjectFont> {
-        self.fonts.iter()
-    }
-
-    fn collect(
-        project: &Project,
-        mut load: impl FnMut(&SmartMedia) -> Option<ProjectFont>,
-    ) -> Self {
         let mut fonts: Vec<ProjectFont> = Vec::new();
         // Charged before each load, so records for files that turn out unusable are bounded too.
         let mut attempts = 0;
@@ -120,11 +79,45 @@ impl ProjectFonts {
             }
             attempts += 1;
             remaining_bytes = remaining_bytes.saturating_sub(media.size_bytes);
-            fonts.extend(load(media));
+            fonts.extend(load_cached(project_dir, media));
         }
-        Self {
+        let fonts = Self {
             fonts: fonts.into(),
+        };
+        remember_loaded(project, &fonts);
+        fonts
+    }
+
+    /// Returns what the last [`load`](Self::load) of `project` found, without touching the disk.
+    ///
+    /// For callers that measure text but do not know the Project folder. Projects are told apart by
+    /// their font records, so another Project's copy of a font never stands in for one that is
+    /// missing here. Copies of one Project have the same records, and get the fonts of the copy
+    /// loaded last.
+    pub fn already_loaded(project: &Project) -> Self {
+        let usable = lock(&LOADED_PROJECTS)
+            .iter()
+            .find(|loaded| loaded.records.iter().eq(font_records(project)))
+            .map(|loaded| loaded.usable.clone())
+            .unwrap_or_default();
+        // In the order they were loaded in, which decides between fonts of the same style.
+        let cache = lock(&FONT_CACHE);
+        let cached = |sha256: &String| {
+            let mut fonts = cache.iter().filter_map(|entry| entry.font.as_ref());
+            fonts.find(|font| font.sha256 == *sha256).cloned()
+        };
+        Self {
+            fonts: usable.iter().filter_map(cached).collect(),
         }
+    }
+
+    /// Content hashes of the loaded fonts, in registration order.
+    pub fn content_hashes(&self) -> impl Iterator<Item = &str> {
+        self.fonts.iter().map(|font| font.sha256.as_str())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &ProjectFont> {
+        self.fonts.iter()
     }
 }
 
@@ -154,7 +147,7 @@ fn font_records(project: &Project) -> impl Iterator<Item = &SmartMedia> {
 /// The outcome of loading the fonts of one Project.
 struct LoadedProject {
     records: Vec<SmartMedia>,
-    /// Content hashes of the fonts that could be loaded.
+    /// Content hashes of the fonts that could be loaded, in registration order.
     usable: Vec<String>,
 }
 

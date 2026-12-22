@@ -88,7 +88,7 @@ The non-destructive ingestion workflow in `zonda-media` that creates a **Smart M
 
 ## Project Font
 
-A `.ttf` or `.otf` font imported into a Project as **Smart Media** and stored in `assets/`. A text style selects it by its family name, next to the bundled families (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`). When another font of the same family is used first, the Project Font is **shadowed** and reported as not used. Fonts installed on the machine are never Project Fonts.
+A `.ttf` or `.otf` font imported into a Project as **Smart Media** and stored in `assets/`. A text style selects it by its family name, next to the bundled families (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`). When another font of the same family is used first, the Project Font is **shadowed**: text rarely or never uses it. Fonts installed on the machine are never Project Fonts.
 
 ## Export Job
 

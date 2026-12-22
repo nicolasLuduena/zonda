@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -51,8 +51,8 @@ const MAX_TEXT_RASTER_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TEXT_OUTLINE_LENGTH: f32 = 16_777_216.0;
 
 /// Maximum work a font may cause while the outlines of a single text layer are read, in units of
-/// about one byte of an ordinary outline program.
-const MAX_OUTLINE_WORK: u64 = 100_000_000;
+/// about a nanosecond of an optimized build.
+const MAX_OUTLINE_WORK: u64 = 1_000_000_000;
 
 /// Maximum distance in pixels between a glyph's origin and any edge of its outline.
 const MAX_GLYPH_OFFSET: f32 = 65_536.0;
@@ -427,19 +427,8 @@ impl TextEngine {
             .weight()
             .value()
             .clamp(f32::from(MIN_FONT_WEIGHT), f32::from(MAX_FONT_WEIGHT));
-        let mut query = self
-            .font_cx
-            .collection
-            .query(&mut self.font_cx.source_cache);
-        query.set_families([face.family]);
-        query.set_attributes(Attributes::new(
-            FontWidth::NORMAL,
-            FontStyle::Normal,
-            FontWeight::new(weight),
-        ));
-        let is_first = query
-            .first_available_font()
-            .is_some_and(|first| first.blob.id() == face.blob_id);
+        let (family, blob_id) = (face.family, face.blob_id);
+        let is_first = self.first_font(family, weight) == Some(blob_id);
         Some(ImportedFont {
             family_name: font.family_name,
             usage: if is_first {
@@ -449,6 +438,35 @@ impl TextEngine {
             },
             replaces: Vec::new(),
         })
+    }
+
+    /// Returns the font data that text in `family` uses first at `weight`.
+    fn first_font(&mut self, family: FamilyId, weight: f32) -> Option<u64> {
+        let mut query = self
+            .font_cx
+            .collection
+            .query(&mut self.font_cx.source_cache);
+        query.set_families([family]);
+        query.set_attributes(Attributes::new(
+            FontWidth::NORMAL,
+            FontStyle::Normal,
+            FontWeight::new(weight),
+        ));
+        query.first_available_font().map(|font| font.blob.id())
+    }
+
+    /// Content hash of the Project font that text in `family_name` uses first, for every weight a
+    /// style can have. `None` stands for a bundled font, or no font of that name.
+    fn first_project_fonts(&mut self, family_name: &str) -> Vec<Option<String>> {
+        let family = self.font_cx.collection.family_id(family_name);
+        (MIN_FONT_WEIGHT..=MAX_FONT_WEIGHT)
+            .map(|weight| {
+                let first = self.first_font(family?, f32::from(weight))?;
+                let mut fonts = self.project_fonts.iter();
+                let font = fonts.find(|font| font.data.id() == first)?;
+                Some(font.sha256.clone())
+            })
+            .collect()
     }
 
     /// Reports the first visible run of `layout` drawn in a family other than `requested`.
@@ -1421,27 +1439,27 @@ pub fn imported_font(
     };
     let mut before = project.clone();
     before.media.remove(&media.id);
-    let used_now = used_fonts(&fonts, &before);
-    font.replaces = used_fonts(&ProjectFonts::load(project_dir, &before), &before);
-    font.replaces.retain(|id| !used_now.contains(id));
+    let fonts_before = ProjectFonts::load(project_dir, &before);
+    let families: BTreeSet<_> = fonts_before.iter().map(|font| &font.family_name).collect();
+    let first_fonts = |fonts| {
+        with_measure_engine(fonts, |engine| {
+            let by_weight = |family: &&String| engine.first_project_fonts(family);
+            families.iter().flat_map(by_weight).collect::<Vec<_>>()
+        })
+    };
+    let replaced: BTreeSet<_> = first_fonts(&fonts_before)
+        .into_iter()
+        .zip(first_fonts(&fonts))
+        .filter(|(before, now)| before != now)
+        .filter_map(|(before, _)| before)
+        .collect();
+    font.replaces = before
+        .media
+        .into_values()
+        .filter(|media| media.kind == MediaKind::Font && replaced.contains(&media.sha256))
+        .map(|media| media.id)
+        .collect();
     Some(font)
-}
-
-/// Media ids of the fonts of `project` that text uses when `fonts` are loaded.
-fn used_fonts(fonts: &ProjectFonts, project: &Project) -> Vec<String> {
-    with_measure_engine(fonts, |engine| {
-        project
-            .media
-            .values()
-            .filter(|media| media.kind == MediaKind::Font)
-            .filter(|media| {
-                engine
-                    .loaded_font(&media.sha256)
-                    .is_some_and(|font| font.usage == FontUsage::Used)
-            })
-            .map(|media| media.id.clone())
-            .collect()
-    })
 }
 
 /// Measures styled text with the bundled fonts only. See [`measure_text`].

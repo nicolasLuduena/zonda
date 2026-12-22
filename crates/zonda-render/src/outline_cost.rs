@@ -14,29 +14,53 @@ use skrifa::raw::ps::charstring::{self, CharstringContext, CharstringKind, NullS
 use skrifa::raw::tables::glyf::{Glyf, Glyph};
 use skrifa::raw::tables::gvar::Gvar;
 use skrifa::raw::tables::loca::Loca;
-use skrifa::raw::tables::variations::ItemVariationStore;
+use skrifa::raw::tables::variations::{ItemVariationStore, PackedPointNumbers};
 use skrifa::raw::types::{F2Dot14, GlyphId};
 use skrifa::raw::{FontRead, FontRef, TableProvider, limits, model};
 
+// The charges are in units of about a nanosecond. They come from timing fonts that are full of one
+// kind of work, in an optimized build, so that no kind of outline has a much smaller budget than
+// another.
+
 /// Charged for every glyph and every component, even an empty one.
-const GLYPH_COST: usize = 128;
+const GLYPH_COST: usize = 40;
 
-/// Charged for every point of a `glyf` outline.
+/// Charged for every point and every contour of a `glyf` outline.
 const POINT_COST: usize = 8;
+const CONTOUR_COST: usize = 3;
 
-/// Charged for a two-byte charstring operator, on top of its bytes. The slowest of them (`roll`,
-/// `sqrt`) take about this many times longer than reading a byte.
-const ESCAPE_COST: usize = 64;
+/// Charged for every variation of a glyph, and again for one that applies at the font's weight.
+const TUPLE_COST: usize = 8;
+const ACTIVE_TUPLE_COST: usize = 20;
+
+/// Charged for every point, contour or component of a glyph when a variation applies to it.
+const VARIED_PART_COST: usize = 2;
+
+/// Charged for every axis of a variation or a region.
+const AXIS_COST: usize = 6;
+
+/// Charged for every point that a variation lists by number, to read it once for each coordinate.
+const LISTED_POINT_COST: usize = 10;
+
+/// Charged for every byte of a charstring or a DICT.
+const PROGRAM_BYTE_COST: usize = 10;
+
+/// Charged for a two-byte charstring operator, on top of its bytes. This is what the slowest of
+/// them (`roll`) takes with a full stack.
+const ESCAPE_COST: usize = 1_000;
 
 /// Charged for every subroutine call, on top of what the subroutine does.
-const CALL_COST: usize = 8;
+const CALL_COST: usize = 40;
+
+/// Charged for every region that a CFF2 variation or an advance reads, on top of its axes.
+const REGION_COST: usize = 8;
 
 /// Region scalars that a CFF2 variation keeps. It computes any others again for each use.
 const KEPT_REGIONS: usize = 16;
 
 /// Work units left for the outlines of one text layer. Once a cost does not fit, nothing does.
 ///
-/// A unit is about the time taken to read one byte of an ordinary charstring.
+/// A unit is about a nanosecond of an optimized build.
 pub(crate) struct OutlineBudget(Cell<Option<u64>>);
 
 impl OutlineBudget {
@@ -125,6 +149,7 @@ impl<'a> OutlineCosts<'a> {
                     glyf,
                     loca,
                     gvar: gvar.as_ref().filter(|_| !self.coords.is_empty()),
+                    coords: self.coords,
                     budget,
                 };
                 walk.charge(glyph_id, 0, &mut 0).map(drop)
@@ -139,6 +164,7 @@ struct GlyfWalk<'a, 'b> {
     glyf: &'b Glyf<'a>,
     loca: &'b Loca<'a>,
     gvar: Option<&'b Gvar<'a>>,
+    coords: &'b [F2Dot14],
     budget: &'b OutlineBudget,
 }
 
@@ -161,7 +187,7 @@ impl GlyfWalk<'_, '_> {
                 let points = simple.num_points();
                 self.budget.spend(points * POINT_COST)?;
                 let contours = simple.end_pts_of_contours().len();
-                self.budget.spend(contours)?;
+                self.budget.spend(contours * CONTOUR_COST)?;
                 // Each variation visits every contour again.
                 self.charge_variations(glyph_id, points + contours, true)?;
                 Some(points)
@@ -194,6 +220,7 @@ impl GlyfWalk<'_, '_> {
     /// Charges the variations of a glyph's `parts`: its points and contours, or its components when
     /// it is not simple.
     fn charge_variations(&self, glyph_id: GlyphId, parts: usize, is_simple: bool) -> Option<()> {
+        const SHARED_POINTS: u16 = 0x8000;
         const TUPLE_COUNT_MASK: u16 = 0x0fff;
         const PHANTOM_POINTS: usize = 4;
 
@@ -203,31 +230,44 @@ impl GlyfWalk<'_, '_> {
         let Ok(Some(data)) = gvar.data_for_gid(glyph_id) else {
             return Some(());
         };
-        self.budget.spend(data.len())?;
-        let tuples = data
-            .read_at::<u16>(0)
-            .map_or(0, |count| usize::from(count & TUPLE_COUNT_MASK));
-        let tuple_cost = usize::from(gvar.axis_count()) + parts + PHANTOM_POINTS;
-        self.budget.spend(tuples * tuple_cost)?;
+        let count = data.read_at::<u16>(0).unwrap_or(0);
+        if count & SHARED_POINTS != 0 {
+            // The scaler finds the end of this list even when no variation applies.
+            let points = data
+                .read_at::<u16>(2)
+                .ok()
+                .and_then(|start| data.split_off(usize::from(start)))
+                .map_or(0, |list| {
+                    PackedPointNumbers::split_off_front(list).0.count()
+                });
+            self.budget.spend(usize::from(points) * LISTED_POINT_COST)?;
+        }
+        let axes = usize::from(gvar.axis_count());
+        self.budget
+            .spend(usize::from(count & TUPLE_COUNT_MASK) * (TUPLE_COST + axes * AXIS_COST))?;
 
         let Ok(Some(variations)) = gvar.glyph_variation_data(glyph_id) else {
             return Some(());
         };
         for tuple in variations.tuples() {
-            if !tuple.has_deltas_for_all_points() {
-                let mut last = 0;
-                for point in tuple.point_numbers() {
-                    self.budget.spend(1)?;
-                    last = last.max(point);
-                }
-                // Outside simple glyphs, the points in between are stepped over one by one.
-                if !is_simple {
-                    self.budget.spend(usize::from(last))?;
+            if tuple.compute_scalar(self.coords).is_none() {
+                continue;
+            }
+            self.budget
+                .spend(ACTIVE_TUPLE_COST + (parts + PHANTOM_POINTS) * VARIED_PART_COST)?;
+            // A tuple that lists no points applies to all of them.
+            let points = tuple.point_numbers();
+            self.budget.spend(points.len() * LISTED_POINT_COST)?;
+            if tuple.has_deltas_for_all_points() {
+                // Without parts, the scaler still reads every delta to find the phantom points.
+                if parts == 0 {
+                    for _ in tuple.deltas() {
+                        self.budget.spend(LISTED_POINT_COST)?;
+                    }
                 }
             } else if !is_simple {
-                for _ in tuple.deltas() {
-                    self.budget.spend(1)?;
-                }
+                // Outside simple glyphs, the points in between are stepped over one by one.
+                self.budget.spend(points.last().map_or(0, usize::from))?;
             }
         }
         Some(())
@@ -484,7 +524,9 @@ impl<'a> CffOutlines<'a> {
             .variation_region_list()
             .map_or(0, |regions| usize::from(regions.axis_count()));
         match store.item_variation_data().get(outer) {
-            Some(Ok(data)) => usize::from(data.region_index_count()) * (axes + 1),
+            Some(Ok(data)) => {
+                usize::from(data.region_index_count()) * (REGION_COST + axes * AXIS_COST)
+            }
             _ => 0,
         }
     }
@@ -495,7 +537,7 @@ impl<'a> CffVariations<'a> {
         let axes = store
             .variation_region_list()
             .map_or(0, |regions| usize::from(regions.axis_count()));
-        budget.spend(usize::from(store.item_variation_data_count()))?;
+        budget.spend(usize::from(store.item_variation_data_count()) * PROGRAM_BYTE_COST)?;
         let regions = store
             .item_variation_data()
             .iter()
@@ -504,10 +546,11 @@ impl<'a> CffVariations<'a> {
             .map(|data| usize::from(data.region_index_count()))
             .max()
             .unwrap_or(0);
+        let region_cost = REGION_COST + axes * AXIS_COST;
         Some(Self {
             store,
-            select_cost: 16 + regions.min(KEPT_REGIONS) * axes,
-            blend_cost: 8 + regions + regions.saturating_sub(KEPT_REGIONS) * axes,
+            select_cost: regions.min(KEPT_REGIONS) * region_cost,
+            blend_cost: regions + regions.saturating_sub(KEPT_REGIONS) * region_cost,
         })
     }
 }
@@ -524,7 +567,7 @@ struct ChargedContext<'a> {
 impl ChargedContext<'_> {
     /// Charges for every byte of `charstring`, and more for those that may be slow operators.
     fn charge(&self, charstring: &[u8]) -> Result<(), model::Error> {
-        self.spend(charstring.len())?;
+        self.spend(charstring.len().saturating_mul(PROGRAM_BYTE_COST))?;
         self.spend(count_bytes(charstring, 12).saturating_mul(ESCAPE_COST))?;
         if let Some(variations) = self.variations {
             self.spend(count_bytes(charstring, 15).saturating_mul(variations.select_cost))?;
@@ -578,5 +621,7 @@ fn count_bytes(data: &[u8], wanted: u8) -> usize {
 /// Work units to read a DICT. Each `FontMatrix` operator in it may read the rest again.
 fn dict_cost(dict: &[u8]) -> usize {
     let matrices = dict.windows(2).filter(|pair| *pair == [12, 7]).count();
-    dict.len().saturating_mul(matrices + 1)
+    dict.len()
+        .saturating_mul(PROGRAM_BYTE_COST)
+        .saturating_mul(matrices + 1)
 }

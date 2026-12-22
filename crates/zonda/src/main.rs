@@ -223,7 +223,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 && !font.replaces.is_empty()
             {
                 eprintln!(
-                    "warning: this import changes the font of text that used `{}`",
+                    "warning: this import changes the font of text that used `{}`, at some weights or all",
                     font.replaces.join("`, `")
                 );
             }
@@ -232,7 +232,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
                     "warning: text uses another font of this family first, so it may never use this one"
                 ),
                 Some(FontUsage::NotLoaded) => eprintln!(
-                    "warning: text cannot use this font, because the Project has too many fonts"
+                    "warning: text cannot use this font, because the fonts of the Project are too many or too large together"
                 ),
                 Some(FontUsage::Used) | None => {}
             }

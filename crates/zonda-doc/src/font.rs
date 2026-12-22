@@ -92,8 +92,9 @@ pub struct ImportedFont {
     /// Family name a text style uses to select the font.
     pub family_name: String,
     pub usage: FontUsage,
-    /// Media ids of the fonts that text used first until this one was imported. Among fonts of the
-    /// same family and style the lowest media id wins, so a new font can hide an older one.
+    /// Media ids of the fonts that text used first, at one weight or more, until this one was
+    /// imported. A new font takes over the weights that it matches better. Among fonts of the same
+    /// family and style the lowest media id wins, so it can also hide an older one completely.
     ///
     /// Only filled in right after an import.
     pub replaces: Vec<String>,
