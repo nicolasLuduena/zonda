@@ -6191,6 +6191,18 @@ pub enum BridgeActionErrorKind {
     ListMediaTools,
 }
 
+impl BridgeEvent {
+    /// Whether this event replaces the Project at `open_dir` with another one, or with none.
+    pub(crate) fn leaves_project(&self, open_dir: Option<&Path>) -> bool {
+        match self {
+            Self::Connected { active_mirror, .. } | Self::ProjectsUpdated { active_mirror, .. } => {
+                active_mirror.as_ref().map(|m| m.project_dir()) != open_dir
+            }
+            _ => false,
+        }
+    }
+}
+
 struct BridgeRequest {
     cmd: BridgeCommand,
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
@@ -6410,17 +6422,13 @@ impl DaemonBridge {
                                     );
                                 }
                                 if let Some(response_ev) = maybe_response_ev {
-                                    if let Some(reply_tx) = done.reply {
-                                        match reply_tx.try_send(response_ev) {
-                                            Ok(()) => {}
-                                            Err(mpsc::TrySendError::Full(unsent))
-                                            | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                                push_event(&inbox_bg, &waker_bg, unsent);
-                                            }
-                                        }
-                                    } else {
-                                        push_event(&inbox_bg, &waker_bg, response_ev);
-                                    }
+                                    deliver_response(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        done.reply,
+                                        None,
+                                        response_ev,
+                                    );
                                 }
                             }
                             maybe_req = rx.recv() => {
@@ -6900,10 +6908,20 @@ impl DaemonBridge {
 
     /// Drains all pending [`BridgeEvent`] updates from the background thread.
     pub fn drain_events(&self) -> Vec<BridgeEvent> {
-        match self.inbox.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
+        self.drain_events_unless(|_| false).unwrap_or_default()
+    }
+
+    /// Like [`Self::drain_events`], but leaves all of them pending and returns `None` when `wait`
+    /// says so.
+    pub(crate) fn drain_events_unless(
+        &self,
+        wait: impl FnOnce(&[BridgeEvent]) -> bool,
+    ) -> Option<Vec<BridgeEvent>> {
+        let mut inbox = match self.inbox.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (!wait(&inbox)).then(|| std::mem::take(&mut *inbox))
     }
 }
 

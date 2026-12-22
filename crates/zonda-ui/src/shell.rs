@@ -431,6 +431,16 @@ impl CopyDocRequest {
     }
 }
 
+/// The last message about an edit that was refused because its Project was no longer open.
+struct RefusedEditNotice {
+    project_dir: PathBuf,
+    message: String,
+    /// The message says that the text of a Copy Doc save is kept as a draft.
+    draft_is_kept: bool,
+    /// The view rebuild count when it was set. The user has not seen it while this is unchanged.
+    view_rebuilds: u64,
+}
+
 pub(crate) struct ShellState {
     pub(crate) catalog: I18nCatalog,
     pub(crate) theme: DirectionCTheme,
@@ -509,11 +519,9 @@ pub(crate) struct ShellState {
     matte_start_in_flight: bool,
     next_untitled_index: u32,
     error_banner: Option<String>,
-    /// The last message about a refused edit, to tell it from other text in `error_banner`.
-    refused_edit_notice: Option<String>,
-    /// The Project still on screen after `poll` applied a switch to another one, and the view
-    /// rebuild count at that time. Input waiting in the same frame was aimed at this Project.
-    left_project: Option<(PathBuf, u64)>,
+    refused_edit_notice: Option<RefusedEditNotice>,
+    /// The time of the `poll` that found a switch to another Project and left it for the next one.
+    held_switch_at: Option<f64>,
     pub(crate) headless: bool,
     pub(crate) layout: WorkspaceLayout,
     dragging_splitter: Option<SplitterHandle>,
@@ -808,7 +816,7 @@ impl ShellState {
             next_untitled_index: 1,
             error_banner: None,
             refused_edit_notice: None,
-            left_project: None,
+            held_switch_at: None,
             headless,
             layout,
             dragging_splitter: None,
@@ -1184,6 +1192,9 @@ impl ShellState {
                 }
                 if prev_dir != new_dir {
                     self.copy_doc_requests.clear();
+                    self.restore_in_flight = false;
+                    self.pending_select_page_id = None;
+                    self.pending_select_clip = None;
                     self.reset_media_panel_state();
                     self.time_travel.clear_for_project_switch();
                     self.dismiss_turn_compare();
@@ -1392,8 +1403,13 @@ impl ShellState {
                     self.social_copy_catalog = social_copy_catalog;
                 }
                 // A refused edit can be followed at once by another update (a second switch, or the
-                // list refresh after an agent's switch), which must not hide it unread.
-                if self.error_banner != self.refused_edit_notice {
+                // list refresh after an agent's switch), which must not hide it unread. Once read, it
+                // goes when the Project it asks for is open again.
+                let keep_notice = self.shown_refused_edit().is_some_and(|notice| {
+                    next_dir.as_ref() != Some(&notice.project_dir)
+                        || notice.view_rebuilds == self.view_rebuilds.count()
+                });
+                if !keep_notice {
                     self.error_banner = None;
                 }
                 self.time_travel.set_error(None);
@@ -3030,9 +3046,6 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_deliverable(&mut self, kind: DeliverableCompositionKind) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -3082,9 +3095,6 @@ impl ShellState {
     }
 
     pub(crate) fn confirm_rename_deliverable(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -3182,9 +3192,6 @@ impl ShellState {
         page_id: String,
         layer_id: String,
     ) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -3214,9 +3221,6 @@ impl ShellState {
         page_id: String,
         layer_id: String,
     ) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -3247,9 +3251,6 @@ impl ShellState {
         layer_id: String,
         direction: LayerReorderDirection,
     ) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -3290,9 +3291,6 @@ impl ShellState {
     }
 
     fn trigger_timeline_split(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
             return;
         };
@@ -3323,9 +3321,6 @@ impl ShellState {
     }
 
     fn trigger_timeline_trim_in(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
             return;
         };
@@ -3364,9 +3359,6 @@ impl ShellState {
     }
 
     fn trigger_timeline_trim_out(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
             return;
         };
@@ -3405,9 +3397,6 @@ impl ShellState {
     }
 
     fn trigger_timeline_move(&mut self, direction: i64) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
             return;
         };
@@ -3446,9 +3435,6 @@ impl ShellState {
     }
 
     fn trigger_timeline_ripple_delete(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let (Some(mirror), Some(video)) = (&self.active_mirror, &self.video_playback) else {
             return;
         };
@@ -3666,9 +3652,6 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_insert_shape_layer(&mut self, preset: QuickShapePreset) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let layer_name = self.catalog.lookup(preset.title_key());
         let tx_label = self.catalog.lookup("layers-tx-insert-shape");
         if let Some((project, active, page)) = self.active_static_page() {
@@ -3942,9 +3925,6 @@ impl ShellState {
     }
 
     pub(crate) fn submit_inpaint_mask_edit(&mut self, use_prompt: bool) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         self.inpaint_mask
             .set_prompt(self.inpaint_prompt_edit.text.clone());
         let built = if use_prompt {
@@ -4127,9 +4107,6 @@ impl ShellState {
     }
 
     fn trigger_add_page(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -4161,9 +4138,6 @@ impl ShellState {
     }
 
     fn trigger_reorder_active_page(&mut self, delta: isize) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
@@ -4504,22 +4478,13 @@ impl ShellState {
     }
 
     /// The Project an edit made now belongs to: the one on screen, which the bridge may already
-    /// have left. Every edit takes its Project from here. An edit aimed at a Project that this very
-    /// frame replaces is refused, before it leaves anything pending in the new one.
-    fn open_project_dir_for_edit(&mut self) -> Option<PathBuf> {
-        if self.refuse_edit_of_left_project() {
-            return None;
-        }
-        self.active_mirror
-            .as_ref()
-            .map(|m| m.project_dir().to_path_buf())
-    }
-
-    /// Like [`Self::open_project_dir_for_edit`]. Without an open Project, the edit fails here like
-    /// any other failed `kind`.
+    /// have left. Without one, the edit fails here like any other failed `kind`.
     fn edited_project_dir(&mut self, kind: BridgeActionErrorKind) -> Option<PathBuf> {
-        let project_dir = self.open_project_dir_for_edit();
-        if project_dir.is_none() && self.left_project.is_none() {
+        let project_dir = self
+            .active_mirror
+            .as_ref()
+            .map(|m| m.project_dir().to_path_buf());
+        if project_dir.is_none() {
             self.apply_bridge_event(BridgeEvent::ActionError {
                 kind,
                 reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
@@ -4528,33 +4493,24 @@ impl ShellState {
         project_dir
     }
 
-    /// Refuses an edit when the screen still shows a Project that `poll` has just replaced. Edits
-    /// that read the open Project, or a selection in it, call this first: that is the new one's.
-    fn refuse_edit_of_left_project(&mut self) -> bool {
-        let Some((left_dir, _)) = self.left_project.clone() else {
-            return false;
-        };
-        // The new Project had nothing pending yet, so these are the refused edit's.
-        self.pending_select_page_id = None;
-        self.pending_select_clip = None;
-        self.pending_layer_preview = None;
-        self.deliverables_panel.reset();
-        self.show_refused_edit(&left_dir, "edit-refused-other-project");
-        true
-    }
-
-    /// Notes which Project the screen still shows when `poll` replaced `prev_dir`.
-    fn note_left_project(&mut self, prev_dir: Option<PathBuf>) {
-        let active_dir = self.active_mirror.as_ref().map(|m| m.project_dir());
-        if let Some((left_dir, _)) = &self.left_project {
-            if active_dir == Some(left_dir.as_path()) {
-                self.left_project = None;
-            }
-        } else if let Some(prev_dir) = prev_dir
-            && active_dir != Some(prev_dir.as_path())
-        {
-            self.left_project = Some((prev_dir, self.view_rebuilds.count()));
+    /// Takes what the bridge has sent, or returns `None` while a switch to another Project waits.
+    ///
+    /// Rune polls before it runs the input that was aimed at the screen of the last frame. A switch
+    /// applied then would hand that input to a Project the user has not seen. So a switch waits for
+    /// the poll that Rune runs again after the input of the same frame.
+    fn drain_bridge_events(&mut self, t: f64, tx: &mut Tx) -> Option<Vec<BridgeEvent>> {
+        let input_has_run = self
+            .held_switch_at
+            .is_some_and(|held_at| held_at == t || !tx.input_waiting());
+        let on_screen = self.active_mirror.as_ref().map(|m| m.project_dir());
+        let events = self.bridge.drain_events_unless(|events| {
+            !input_has_run && events.iter().any(|ev| ev.leaves_project(on_screen))
+        });
+        self.held_switch_at = events.is_none().then_some(t);
+        if events.is_none() {
+            tx.request_poll();
         }
+        events
     }
 
     fn dispatch_tx(&mut self, transaction: zonda_proto::Transaction) {
@@ -4581,12 +4537,9 @@ impl ShellState {
                     .iter()
                     .any(|cmd| matches!(cmd, zonda_proto::Command::UpdateCopyDoc { .. }))
         );
-        let message_key = if is_copy_doc_save {
-            "copy-doc-save-refused-other-project"
-        } else {
-            "edit-refused-other-project"
-        };
-        self.show_refused_edit(project_dir, message_key);
+        // The user may have reverted the text after the Save.
+        let draft_is_kept = is_copy_doc_save && self.copy_doc_editor.keeps_draft_of(project_dir);
+        self.show_refused_edit(project_dir, draft_is_kept);
         // The composer was emptied when the prompt was sent, and it is the same for every Project.
         if let BridgeCommand::SendChatPrompt { prompt, .. } = command
             && self.chat_input.text.is_empty()
@@ -4596,7 +4549,22 @@ impl ShellState {
         }
     }
 
-    fn show_refused_edit(&mut self, project_dir: &Path, message_key: &str) {
+    /// The refused edit that `error_banner` shows now.
+    fn shown_refused_edit(&self) -> Option<&RefusedEditNotice> {
+        self.refused_edit_notice
+            .as_ref()
+            .filter(|notice| self.error_banner.as_ref() == Some(&notice.message))
+    }
+
+    fn show_refused_edit(&mut self, project_dir: &Path, draft_is_kept: bool) {
+        // An Undo refused right after a Save must not hide where the text went.
+        if !draft_is_kept
+            && self
+                .shown_refused_edit()
+                .is_some_and(|shown| shown.draft_is_kept && shown.project_dir == project_dir)
+        {
+            return;
+        }
         let title = self
             .recent_projects
             .iter()
@@ -4612,9 +4580,19 @@ impl ShellState {
             .unwrap_or_default();
         let mut args = FluentArgs::new();
         args.set("project", title);
-        let msg = self.catalog.lookup_args(message_key, &args);
-        self.refused_edit_notice = Some(msg.clone());
-        self.error_banner = Some(msg);
+        let message_key = if draft_is_kept {
+            "copy-doc-save-refused-other-project"
+        } else {
+            "edit-refused-other-project"
+        };
+        let message = self.catalog.lookup_args(message_key, &args);
+        self.error_banner = Some(message.clone());
+        self.refused_edit_notice = Some(RefusedEditNotice {
+            project_dir: project_dir.to_path_buf(),
+            message,
+            draft_is_kept,
+            view_rebuilds: self.view_rebuilds.count(),
+        });
     }
 
     fn dispatch_bridge_command(&mut self, cmd: BridgeCommand) {
@@ -4720,12 +4698,13 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_import_media(&mut self) {
-        if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
+        if self.media_requests_in_flight > 0 {
             return;
         }
-        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ImportMedia) else {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let raw_input = self.media_import_input.text.trim().to_string();
         let used_typed = !raw_input.is_empty();
         let candidate_raw = if used_typed {
@@ -4757,12 +4736,13 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_relink_missing_media(&mut self) {
-        if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
+        if self.media_requests_in_flight > 0 {
             return;
         }
-        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::RelinkMedia) else {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let raw_input = self.media_relink_input.text.trim().to_string();
         let used_typed = !raw_input.is_empty();
         let candidate_raw = if used_typed {
@@ -4795,13 +4775,13 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_consolidate_media(&mut self) {
-        if self.active_mirror.is_none() || self.media_requests_in_flight > 0 {
+        if self.media_requests_in_flight > 0 {
             return;
         }
-        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ConsolidateMedia)
-        else {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         self.dispatch_media_bridge_command(BridgeCommand::ConsolidateMedia {
             project_dir,
             media_ids: Vec::new(),
@@ -5114,9 +5094,6 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_start_image_gen(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         self.image_gen_drawer
             .set_prompt_input(self.image_gen_prompt_edit.text.clone());
         self.image_gen_drawer
@@ -5259,9 +5236,6 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_start_video_gen(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         self.video_gen_drawer
             .set_prompt(self.video_gen_prompt_edit.text.clone());
         self.video_gen_drawer
@@ -5304,12 +5278,6 @@ impl ShellState {
         }
     }
     fn trigger_start_planned_exports(&mut self) {
-        if self.active_mirror.is_none() {
-            return;
-        }
-        let Some(project_dir) = self.edited_project_dir(BridgeActionErrorKind::ExportJob) else {
-            return;
-        };
         let Some(mirror) = &self.active_mirror else {
             return;
         };
@@ -5319,7 +5287,7 @@ impl ShellState {
         for (deliverable_id, profile) in planned {
             // Keep UI thread strictly non-blocking so 120Hz frame budget (<= 8.33 ms) holds.
             self.bridge.send_async(BridgeCommand::StartExportJob {
-                project_dir: project_dir.clone(),
+                project_dir: mirror.project_dir().to_path_buf(),
                 deliverable_id,
                 format: profile.format(),
                 output_name: None,
@@ -5631,11 +5599,6 @@ impl ShellState {
         let scope = self
             .skills_panel
             .effective_toggle_scope(&skill_id, self.active_mirror.is_some());
-        if scope == SkillToggleScope::Project
-            && self.refuse_edit_of_left_project()
-        {
-            return;
-        }
         let Some(request_gen) = self.skills_panel.begin_toggle(&skill_id) else {
             return;
         };
@@ -5930,12 +5893,10 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_time_travel_checkpoint(&mut self) {
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
-            return;
-        };
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let raw = self.time_travel_label_input.text.clone();
         let label = if raw.trim().is_empty() && !raw.chars().any(char::is_control) {
             let mut args = FluentArgs::new();
@@ -5961,7 +5922,7 @@ impl ShellState {
         if self.restore_in_flight {
             return;
         }
-        if self.active_mirror.is_none() {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             let reason = self.catalog.lookup("time-travel-err-no-active-project");
             let mut args = FluentArgs::new();
             args.set("reason", reason);
@@ -5971,10 +5932,8 @@ impl ShellState {
             self.error_banner = Some(msg.clone());
             self.time_travel.set_error(Some(msg));
             return;
-        }
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
-            return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         if let Some(err_key) = snapshot_id_error_key(&snapshot_id) {
             let reason = self.catalog.lookup(err_key);
             let mut args = FluentArgs::new();
@@ -6226,12 +6185,6 @@ impl ShellState {
         if self.copy_doc_tx_in_flight() {
             return;
         }
-        if let Some((left_dir, _)) = self.left_project.clone() {
-            if self.copy_doc_editor.keeps_draft_of(&left_dir) {
-                self.show_refused_edit(&left_dir, "copy-doc-save-refused-other-project");
-            }
-            return;
-        }
         self.force_sync_copy_doc_draft_from_input();
         if !self.copy_doc_editor.is_dirty() {
             return;
@@ -6272,9 +6225,6 @@ impl ShellState {
     }
 
     pub(crate) fn revert_copy_doc_draft(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         self.pending_copy_notice = None;
         let restored = self.copy_doc_editor.revert_draft();
         self.set_copy_doc_edit_text(restored);
@@ -6313,9 +6263,6 @@ impl ShellState {
     }
 
     pub(crate) fn accept_external_copy_doc_update(&mut self) {
-        if self.refuse_edit_of_left_project() {
-            return;
-        }
         self.pending_copy_notice = None;
         let latest = self.copy_doc_editor.accept_external_update();
         self.set_copy_doc_edit_text(latest);
@@ -6334,9 +6281,6 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_generate_voiceover(&mut self) {
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
-            return;
-        };
         if self.pending_audio_synth.is_some() {
             return;
         }
@@ -6344,6 +6288,7 @@ impl ShellState {
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let default_tool_id = self
             .social_copy_catalog
             .as_ref()
@@ -6385,15 +6330,13 @@ impl ShellState {
     }
 
     pub(crate) fn trigger_create_copy_doc(&mut self) {
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
-            return;
-        };
         if self.copy_doc_tx_in_flight() {
             return;
         }
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let selected_deliv = self.layout.selection().selected_deliverable_id.as_deref();
         let Some(deliv_id) = resolve_active_deliverable_id(mirror.project(), selected_deliv) else {
             return;
@@ -6964,7 +6907,7 @@ fn handle_non_palette_key(s: &mut ShellState, ev: &KeyEvent, mut tx: Option<&mut
             PaletteAction::Redo => "edit.redo",
             _ => return false,
         };
-        if s.left_project.is_some() || s.is_daemon_command_enabled(command_id) {
+        if s.is_daemon_command_enabled(command_id) {
             instant_tx!();
             s.execute_palette_action(action, None);
             return true;
@@ -7145,9 +7088,6 @@ impl TranscriptHost for ShellState {
     }
 
     fn transcript_dispatch_cut(&mut self) {
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
-            return;
-        };
         if self.transcript_panel.is_cut_pending() {
             return;
         }
@@ -7157,6 +7097,7 @@ impl TranscriptHost for ShellState {
         let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let Some(view) = self.transcript_active_view() else {
             return;
         };
@@ -7214,9 +7155,10 @@ impl TranscriptHost for ShellState {
         if !matches!(self.status, DaemonStatus::Connected { .. }) {
             return;
         }
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         self.dismiss_turn_compare();
         self.transcript_panel.set_error(None);
         self.transcript_panel.set_notice(None);
@@ -7372,9 +7314,10 @@ fn send_chat_config_update(
     if !matches!(s.status, DaemonStatus::Connected { .. }) {
         return;
     }
-    let Some(project_dir) = s.open_project_dir_for_edit() else {
+    let Some(mirror) = s.active_mirror.as_ref() else {
         return;
     };
+    let project_dir = mirror.project_dir().to_path_buf();
     let thread_id = match s.chat.active_thread().map(|t| t.id.clone()) {
         Some(thread_id) => thread_id,
         None => match s.chat.preferred_thread_id().map(ToOwned::to_owned) {
@@ -7613,9 +7556,10 @@ impl ChatHost for ShellState {
         if self.chat.is_turn_running() || self.chat_submit_pending {
             return;
         }
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         let trimmed = self.chat_input.text.trim().to_string();
         if !self.chat.can_submit_prompt(&self.chat_input.text) {
             return;
@@ -7722,7 +7666,7 @@ impl ChatHost for ShellState {
         if self.restore_in_flight {
             return;
         }
-        if self.active_mirror.is_none() {
+        let Some(mirror) = self.active_mirror.as_ref() else {
             let reason = self.catalog.lookup("time-travel-err-no-active-project");
             let mut args = FluentArgs::new();
             args.set("reason", reason);
@@ -7730,10 +7674,8 @@ impl ChatHost for ShellState {
             self.error_banner = Some(msg.clone());
             self.chat.set_chat_error(Some(msg));
             return;
-        }
-        let Some(project_dir) = self.open_project_dir_for_edit() else {
-            return;
         };
+        let project_dir = mirror.project_dir().to_path_buf();
         self.force_sync_copy_doc_draft_from_input();
         let turn_link = self
             .chat
@@ -7853,11 +7795,6 @@ const CHAT_REPLY_STOP_TOP: f32 = 14.0;
 
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
-    if let Some((_, rebuilds)) = &s.left_project
-        && *rebuilds != s.view_rebuilds.count()
-    {
-        s.left_project = None;
-    }
     let prev_updater_key = updater_top_bar_key(s);
     if let Some(updater) = s.updater.as_mut() {
         if updater.poll() {
@@ -7917,13 +7854,15 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     if s.drain_chat_preview_results() {
         changed = true;
     }
-    let mut events = s.bridge.drain_events();
-    if events.is_empty() && s.headless {
+    let drained = s.drain_bridge_events(t, tx);
+    let switch_is_held = drained.is_none();
+    let mut events = drained.unwrap_or_default();
+    if events.is_empty() && !switch_is_held && s.headless {
         if s.smart_media_panel.busy() {
             // Yield briefly (<= 3 ms, well under the 8.33 ms 120Hz budget) only while a background
             // media import/relink/consolidate request is in flight during scripted headless runs.
             std::thread::sleep(Duration::from_millis(3));
-            events = s.bridge.drain_events();
+            events = s.drain_bridge_events(t, tx).unwrap_or_default();
         } else if s.export_starts_pending > 0
             || s.export_drawer.has_active_jobs()
             || s.transcript_panel.is_cut_pending()
@@ -7932,18 +7871,13 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
             // Yield briefly (<= 2 ms, well under the 8.33 ms 120Hz budget) while an async daemon
             // job or transcript cut/undo is in flight so WS updates land during scripted headless runs.
             std::thread::sleep(Duration::from_millis(2));
-            events = s.bridge.drain_events();
+            events = s.drain_bridge_events(t, tx).unwrap_or_default();
         }
     }
     if !events.is_empty() {
-        let prev_dir = s
-            .active_mirror
-            .as_ref()
-            .map(|m| m.project_dir().to_path_buf());
         for ev in events {
             s.apply_bridge_event(ev);
         }
-        s.note_left_project(prev_dir);
         changed = true;
     }
     if s.follow_running_chat_turn() {
@@ -11247,7 +11181,9 @@ mod tests {
     use crate::chat::{
         ChatAgentEvent, ChatStopReason, ChatThreadSnapshot, ChatToolCallStatus, ChatToolCallStep,
     };
+    use crate::copy_doc_editor::COPY_DOC_EDITOR_INPUT_KEY;
     use crate::daemon::{ChatPromptAck, TestBridgeRecorder};
+    use crate::skills::{SkillItem, SkillProvenance, SkillsCatalog};
     use zonda_doc::{
         ColorRgba, Composition, CompositionKind, CopyDoc, Deliverable, ExportFormat, Layer,
         LayerKind, Page, Project, TextAlignment, TextStyle, Timeline, Track, TrackKind,
@@ -12410,12 +12346,8 @@ mod tests {
             assert_eq!(state.error_banner.as_ref(), Some(&banner));
 
             state.apply_bridge_event(projects_updated(Some(a)));
-            assert_eq!(state.error_banner.as_ref(), Some(&banner));
             assert_eq!(state.copy_doc_edit.text, "Typed in A");
             assert!(state.copy_doc_editor.is_dirty());
-            // The next edit clears it, like any other message.
-            state.trigger_save_copy_doc();
-            assert!(state.error_banner.is_none());
         }
     }
 
@@ -12449,86 +12381,234 @@ mod tests {
         }
     }
 
+    /// Edits as the user makes them, one per button of [`edits_view`].
+    const EDITS: [fn(&mut ShellState); 10] = [
+        ShellState::trigger_save_copy_doc,
+        ShellState::trigger_undo_action,
+        ShellState::trigger_redo_action,
+        ShellState::trigger_create_copy_doc,
+        ShellState::trigger_create_time_travel_checkpoint,
+        |s| s.trigger_apply_brand_kit("brand-kit".to_string()),
+        |s| s.trigger_cancel_media_job("job-1".to_string()),
+        |s| s.trigger_toggle_skill("hook-writer".to_string()),
+        ShellState::revert_copy_doc_draft,
+        ShellState::trigger_timeline_split,
+    ];
+
+    fn edits_view(s: &ShellState, _cx: &mut Cx<ShellState>) -> El {
+        let _ = s.view_rebuilds.record_rebuild();
+        EDITS.iter().enumerate().fold(col(), |list, (idx, edit)| {
+            list.child(
+                el().key(format!("edit-{idx}"))
+                    .w(20.0)
+                    .h(20.0)
+                    .on_press(move |s: &mut ShellState, _tx: &mut Tx| edit(s)),
+            )
+        })
+    }
+
+    /// Runs `state` in real Rune frames, with the shell's own `poll` and `on_key`.
+    fn run_in_frames(
+        state: ShellState,
+        view: fn(&ShellState, &mut Cx<ShellState>) -> El,
+    ) -> rune::Runtime<ShellState> {
+        let spec = AppSpec {
+            poll: Some(poll),
+            on_key: Some(on_key),
+            ..AppSpec::without_init("Test", (WINDOW_W, WINDOW_H), view)
+        };
+        let mut rt = App::new_with(spec, move || state)
+            .headless_runtime((WINDOW_W, WINDOW_H), rune::Env::default());
+        rt.frame(0.0);
+        rt.frame(0.1);
+        rt
+    }
+
+    fn skills_with_hook_writer(disabled_by_project: Option<bool>) -> SkillsCatalog {
+        SkillsCatalog {
+            skills: vec![SkillItem {
+                id: "hook-writer".to_string(),
+                name: "Hook Writer".to_string(),
+                description: None,
+                source: SkillProvenance::Builtin,
+                enabled: disabled_by_project != Some(true),
+                disabled_by_global: false,
+                disabled_by_project,
+                localized: BTreeMap::new(),
+            }],
+            warning_count: 0,
+        }
+    }
+
+    fn switch_to(mirror: ReadOnlyMirror, skills: SkillsCatalog) -> BridgeEvent {
+        let mut event = projects_updated(Some(mirror));
+        if let BridgeEvent::ProjectsUpdated { skills_catalog, .. } = &mut event {
+            *skills_catalog = Some(skills);
+        }
+        event
+    }
+
     #[test]
-    fn input_waiting_in_the_frame_that_applies_a_switch_does_not_edit_the_new_project() {
-        type Edit = fn(&mut ShellState);
-        let edits: [(&str, Edit); 14] = [
-            ("Not saved", ShellState::trigger_save_copy_doc),
-            ("Not applied", |s| {
-                // The command list is already the new Project's, where there is nothing to undo.
-                let ev = KeyEvent {
-                    key: Key::Text("z".to_string()),
-                    mods: Mods {
-                        ctrl: true,
-                        ..Mods::default()
-                    },
-                };
-                assert!(handle_non_palette_key(s, &ev, None));
-            }),
-            ("Not applied", ShellState::trigger_redo_action),
-            ("Not applied", ShellState::revert_copy_doc_draft),
-            ("Not applied", ShellState::accept_external_copy_doc_update),
-            ("Not applied", ShellState::trigger_create_copy_doc),
-            ("Not applied", ShellState::trigger_timeline_split),
-            ("Not applied", ShellState::trigger_start_image_gen),
-            ("Not applied", |s| s.submit_inpaint_mask_edit(true)),
-            ("Not applied", |s| {
-                s.trigger_toggle_layer_lock("comp".into(), "page".into(), "layer".into());
-            }),
-            (
-                "Not applied",
-                ShellState::trigger_create_time_travel_checkpoint,
-            ),
-            ("Not applied", |s| {
-                s.trigger_restore_time_travel_snapshot(SNAPSHOT_ID.to_string());
-            }),
-            ("Not applied", |s| {
-                s.trigger_apply_brand_kit("brand-kit".to_string());
-            }),
-            ("Not applied", |s| {
-                s.trigger_cancel_media_job("job-1".to_string());
-            }),
-        ];
+    fn input_in_the_frame_that_applies_a_switch_still_belongs_to_the_project_on_screen() {
         let (a, b) = projects_a_and_b();
-        for (idx, (saying, edit)) in edits.into_iter().enumerate() {
+        for idx in 0..EDITS.len() {
             let (mut state, mut rec) = build_test_shell("en", b.clone());
             type_copy(&mut state, "Older draft in B");
-            state.apply_bridge_event(projects_updated(Some(a.clone())));
-            let _ = state.view_rebuilds.record_rebuild();
+            // Project A overrides the Skill, and Project B does not.
+            state.apply_bridge_event(switch_to(a.clone(), skills_with_hook_writer(Some(true))));
             type_copy(&mut state, "Typed in A");
+            let mut rt = run_in_frames(state, edits_view);
             assert!(sent_edit(&mut rec).is_none());
 
-            // Rune polls first, then runs the input that was aimed at the old screen.
-            rec.push_event(projects_updated(Some(b.clone())));
-            assert!(poll(&mut state, 1.0, &mut Tx::default()));
-            edit(&mut state);
-            assert!(sent_edit(&mut rec).is_none(), "edit {idx}");
-            let banner = state.error_banner.as_deref().expect("visible message");
-            assert!(banner.contains(saying), "edit {idx}: got {banner}");
-            assert!(banner.contains("zonda-shell-unit-test"), "got {banner}");
-            assert!(state.copy_doc_requests.is_empty());
-            assert!(!state.restore_in_flight);
+            rec.push_event(switch_to(b.clone(), skills_with_hook_writer(None)));
+            let (x, y) = rt.find(&format!("edit-{idx}")).expect("edit button");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+
+            let sent = sent_edit(&mut rec);
+            match idx {
+                8 | 9 => assert!(sent.is_none(), "edit {idx} sent {sent:?}"),
+                _ => {
+                    let sent = sent.expect("edit of A");
+                    assert_eq!(sent.project_dir(), Some(Path::new(UNIT_TEST_DIR)), "{sent:?}");
+                    if let BridgeCommand::ToggleSkill { enabled, scope, .. } = sent {
+                        assert_eq!((enabled, scope), (true, SkillToggleScope::Project));
+                    }
+                }
+            }
+            // The switch is applied in that same frame, and B is as the user left it.
+            let state = &rt.state;
+            assert_eq!(
+                state.active_mirror.as_ref().map(|m| m.project_dir()),
+                Some(Path::new(DIR_B))
+            );
             assert_eq!(state.copy_doc_edit.text, "Older draft in B", "edit {idx}");
             assert!(state.copy_doc_editor.is_dirty());
+            assert!(state.copy_doc_requests.is_empty());
             let listed = state.copy_doc_editor.recoverable_drafts();
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].text, "Typed in A");
+            let kept: Vec<_> = listed.iter().map(|draft| draft.text.as_str()).collect();
+            let expected: &[&str] = if idx == 8 { &[] } else { &["Typed in A"] };
+            assert_eq!(kept, expected, "edit {idx}");
 
-            // B is on screen from the next frame on.
-            let _ = state.view_rebuilds.record_rebuild();
-            poll(&mut state, 1.1, &mut Tx::default());
-            state.trigger_save_copy_doc();
+            // From the next frame on, the same button edits B.
+            rt.click("edit-0");
             let save = sent_edit(&mut rec).expect("save in B");
             assert_eq!(save.project_dir(), Some(Path::new(DIR_B)));
         }
+    }
 
-        // A save of unchanged text does nothing, so there is nothing to say about it either.
+    #[test]
+    fn text_typed_in_the_frame_that_applies_a_switch_stays_in_its_project() {
+        let (a, b) = projects_a_and_b();
         let (mut state, mut rec) = build_test_shell("en", a);
+        state.layout.selection_mut().active_chat_tab = ChatPaneTab::CopyDoc;
+        let mut rt = run_in_frames(state, view);
+        rt.click(COPY_DOC_EDITOR_INPUT_KEY);
+        rt.frame(0.1);
+        let _ = rec.drain_commands();
+
+        rec.push_event(projects_updated(Some(b)));
+        rt.key(KeyEvent {
+            key: Key::Text("x".to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(0.1);
+        assert_eq!(rt.state.copy_doc_edit.text, "Initial");
+        assert!(!rt.state.copy_doc_editor.is_dirty());
+        let listed = rt.state.copy_doc_editor.recoverable_drafts();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].text.replace('x', ""), "Initial");
+        assert_eq!(listed[0].text.len(), "Initial".len() + 1);
+    }
+
+    #[test]
+    fn a_switch_is_applied_without_input_and_waits_for_input_that_arrives_after_a_lone_poll() {
+        let (a, b) = projects_a_and_b();
+        let project = |rt: &rune::Runtime<ShellState>| {
+            rt.state
+                .active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+        };
+        let (state, rec) = build_test_shell("en", a.clone());
+        let mut rt = run_in_frames(state, edits_view);
+        rec.push_event(projects_updated(Some(b.clone())));
+        rt.frame(0.1);
+        assert_eq!(project(&rt), Some(PathBuf::from(DIR_B)), "in the same frame");
+
+        // A hidden window is only polled, each time at a later clock.
+        let (mut state, rec) = build_test_shell("en", a);
         rec.push_event(projects_updated(Some(b)));
         poll(&mut state, 1.0, &mut Tx::default());
-        state.trigger_save_copy_doc();
-        assert!(sent_edit(&mut rec).is_none());
-        assert_eq!(state.error_banner, None);
+        assert!(state.held_switch_at.is_some());
+        poll(&mut state, 2.0, &mut Tx::default());
+        assert!(state.held_switch_at.is_none());
+        assert_eq!(
+            state.active_mirror.as_ref().map(|m| m.project_dir()),
+            Some(Path::new(DIR_B))
+        );
+    }
+
+    #[test]
+    fn an_undo_refused_after_a_save_does_not_hide_where_the_text_went() {
+        for (reverted, saying) in [(false, "Not saved"), (true, "Not applied")] {
+            let (a, b) = projects_a_and_b();
+            let (mut state, mut rec) = build_test_shell("en", a);
+            type_copy(&mut state, "Typed in A");
+            state.trigger_save_copy_doc();
+            let save = sent_edit(&mut rec).expect("save");
+            state.trigger_undo_action();
+            let undo = sent_edit(&mut rec).expect("undo");
+            if reverted {
+                state.revert_copy_doc_draft();
+            }
+            state.apply_bridge_event(projects_updated(Some(b)));
+            assert_eq!(
+                state.copy_doc_editor.recoverable_drafts().is_empty(),
+                reverted
+            );
+            state.apply_bridge_event(refused(save));
+            state.apply_bridge_event(refused(undo));
+            let banner = state.error_banner.as_deref().expect("visible message");
+            assert!(banner.contains(saying), "got {banner}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_goes_when_its_project_is_open_again_but_not_before_it_was_seen() {
+        for seen in [true, false] {
+            let (a, b) = projects_a_and_b();
+            let (mut state, mut rec) = build_test_shell("en", a.clone());
+            state.trigger_undo_action();
+            let undo = sent_edit(&mut rec).expect("undo");
+            state.apply_bridge_event(projects_updated(Some(b)));
+            state.apply_bridge_event(refused(undo));
+            if seen {
+                let _ = state.view_rebuilds.record_rebuild();
+            }
+            state.apply_bridge_event(projects_updated(Some(a.clone())));
+            assert_eq!(state.error_banner.is_none(), seen);
+
+            let _ = state.view_rebuilds.record_rebuild();
+            state.apply_bridge_event(projects_updated(Some(a)));
+            assert_eq!(state.error_banner, None);
+        }
+    }
+
+    #[test]
+    fn what_a_refused_edit_was_going_to_select_is_not_selected_in_another_project() {
+        for switch in [projects_updated, connected] {
+            let (a, b) = projects_a_and_b();
+            let (mut state, _rec) = build_test_shell("en", a);
+            state.pending_select_page_id = Some("page-2".to_string());
+            state.pending_select_clip = Some(("track-1".to_string(), "clip-2".to_string()));
+            state.restore_in_flight = true;
+            state.apply_bridge_event(switch(Some(b)));
+            assert_eq!(state.pending_select_page_id, None);
+            assert_eq!(state.pending_select_clip, None);
+            assert!(!state.restore_in_flight);
+        }
     }
 
     #[test]
@@ -13156,7 +13236,7 @@ mod tests {
 
     #[test]
     fn skills_panel_resets_across_project_switches_and_disconnect_and_guards_stale_or_duplicate_actions() {
-        use crate::skills::{SkillItem, SkillLocalizedMeta, SkillProvenance, SkillsCatalog};
+        use crate::skills::SkillLocalizedMeta;
 
         let proj_a = PathBuf::from("/tmp/zonda-skills-proj-a");
         let proj_b = PathBuf::from("/tmp/zonda-skills-proj-b");
