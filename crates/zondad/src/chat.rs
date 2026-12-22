@@ -2241,8 +2241,8 @@ async fn load_current_thread(
     Ok((thread, live_sequence))
 }
 
-/// Saves a thread whose turns at `ended` were abandoned and are now ended. When that cannot be done the caller still has
-/// the thread, and the next read tries again.
+/// Saves a thread whose turns at `ended` were abandoned and are now ended. When that cannot be
+/// done the caller still has the thread, and the next read tries again.
 fn save_reconciled_thread(store: &ChatStore, thread: &ChatThread, ended: &[usize]) {
     let saved = match store.save_thread(thread) {
         Err(AcpError::FileTooLarge { .. }) => {
@@ -2729,6 +2729,56 @@ mod tests {
     use zonda_acp::{ToolCallRecord, ToolCallStatus};
     use serde_json::json;
     use zonda_acp::{ChatParseLimits, EntityDiffIds};
+
+    /// A chat can be cut off so close to the size limit that the reason does not fit any more.
+    #[test]
+    fn an_abandoned_turn_in_a_full_chat_file_is_saved_ended_with_its_text() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let turn = |id: &str, status, text: &str, error: Option<&str>| ChatTurn {
+            turn_id: id.to_string(),
+            turn_index: 1,
+            prompt: "go".to_string(),
+            attachments: Vec::new(),
+            status,
+            stop_reason: None,
+            assistant_text: text.to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: error.map(str::to_string),
+            snapshot_link: None,
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: None,
+        };
+        let mut thread = ChatThread::new(
+            "thread-full".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+            AgentProfileKind::Mock,
+            Some("Full".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        thread.turns = vec![
+            turn("turn-1", TurnStatus::Failed, "First.", Some("agent exited")),
+            turn("turn-2", TurnStatus::Running, "Every word counts ✓.", None),
+        ];
+        let probe = ChatStore::new(tmp.path()).expect("probe store");
+        let path = probe.save_thread(&thread).expect("seed");
+        let limits = ChatParseLimits {
+            max_bytes: std::fs::metadata(path).expect("meta").len() as usize,
+            ..ChatParseLimits::default()
+        };
+        let store = ChatStore::with_limits(tmp.path(), limits).expect("store");
+
+        let ended = end_abandoned_turns(&mut thread, None);
+        assert_eq!(ended, [1]);
+        save_reconciled_thread(&store, &thread, &ended);
+
+        let saved = store.load_thread("thread-full").expect("reload").turns;
+        assert_eq!(saved[0].error.as_deref(), Some("agent exited"));
+        assert_eq!(saved[1].status, TurnStatus::Failed);
+        assert_eq!(saved[1].assistant_text, "Every word counts ✓.");
+    }
 
     #[test]
     fn persist_terminal_turn_clears_oversized_diff_summary_on_fallback_and_reports_error() {

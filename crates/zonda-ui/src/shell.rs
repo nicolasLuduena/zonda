@@ -10930,6 +10930,102 @@ mod tests {
         }
     }
 
+    /// A shell showing `thread-a` with a running turn, and the commands it sends.
+    fn make_streaming_shell(project_dir: &Path) -> (ShellState, TestBridgeRecorder) {
+        let mut state = make_disconnected_shell(None);
+        let (bridge, mut recorder) = DaemonBridge::mock_for_test();
+        state.bridge = bridge;
+        state.active_mirror = Some(make_test_mirror(project_dir, "Streaming"));
+        let thread = make_test_thread(project_dir, "thread-a", ChatAgentProfile::Mock);
+        state.chat.select_loaded_thread(thread);
+        state.chat.begin_optimistic_turn("thread-a", "turn-1", 1, "go".into(), String::new());
+        recorder.drain_commands();
+        (state, recorder)
+    }
+
+    fn stream_event(state: &mut ShellState, project_dir: &Path, sequence: u64, event: ChatAgentEvent) {
+        state.apply_bridge_event(BridgeEvent::ChatAgentEvent {
+            project_dir: project_dir.to_path_buf(),
+            thread_id: "thread-a".to_string(),
+            turn_id: "turn-1".to_string(),
+            sequence,
+            event,
+        });
+    }
+
+    fn refreshed_threads(recorder: &mut TestBridgeRecorder) -> Vec<String> {
+        let commands = recorder.drain_commands().into_iter();
+        commands
+            .filter_map(|command| match command {
+                BridgeCommand::RefreshChatThread { thread_id } => Some(thread_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_open_chat_is_read_again_after_a_gap_and_at_the_end_but_not_for_each_chunk() {
+        let dir = PathBuf::from("/tmp/zonda-test-refresh");
+        let (mut state, mut recorder) = make_streaming_shell(&dir);
+        let say = |text: &str| ChatAgentEvent::MessageChunk { text: text.to_string() };
+
+        for sequence in 1..=20 {
+            stream_event(&mut state, &dir, sequence, say("a"));
+        }
+        assert!(refreshed_threads(&mut recorder).is_empty(), "nothing was missed");
+
+        stream_event(&mut state, &dir, 25, say("b"));
+        stream_event(&mut state, &dir, 30, say("c"));
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a"], "one read at a time");
+
+        state.apply_bridge_event(BridgeEvent::ChatThreadRefreshed {
+            project_dir: dir.clone(),
+            result: Err("busy".to_string()),
+        });
+        assert!(state.chat.is_turn_running(), "a failed read takes nothing away");
+        let stop_reason = ChatStopReason::EndTurn;
+        stream_event(&mut state, &dir, 31, ChatAgentEvent::TurnCompleted { stop_reason });
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a"]);
+    }
+
+    #[test]
+    fn a_late_answer_for_the_first_chat_does_not_close_the_one_opened_since() {
+        let dir = PathBuf::from("/tmp/zonda-test-late-state");
+        let (mut state, _recorder) = make_streaming_shell(&dir);
+        let other = make_test_thread(&dir, "thread-b", ChatAgentProfile::Mock);
+        state.apply_bridge_event(BridgeEvent::ChatStateLoaded {
+            project_dir: dir.clone(),
+            listing: None,
+            active_thread: Some(ChatThreadSnapshot {
+                thread: other,
+                live_sequence: None,
+            }),
+            active_skills: Vec::new(),
+            error: None,
+        });
+        let open = state.chat.active_thread().map(|thread| thread.id.as_str());
+        assert_eq!(open, Some("thread-a"));
+        assert!(state.chat.is_turn_running());
+    }
+
+    #[test]
+    fn a_chat_joins_the_list_on_screen_when_the_list_cannot_be_read() {
+        let dir = PathBuf::from("/tmp/zonda-test-unlisted");
+        let (mut state, _recorder) = make_streaming_shell(&dir);
+        for id in ["thread-a", "thread-b", "thread-b"] {
+            state.apply_bridge_event(BridgeEvent::ChatThreadSelected {
+                project_dir: dir.clone(),
+                snapshot: ChatThreadSnapshot {
+                    thread: make_test_thread(&dir, id, ChatAgentProfile::Mock),
+                    live_sequence: None,
+                },
+                listing: None,
+            });
+        }
+        let listed: Vec<&str> = state.chat.threads().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(listed, ["thread-b", "thread-a"]);
+    }
+
     #[test]
     fn disconnect_clears_streaming_pending_submit_and_in_flight_previews_and_reconnect_resets_project()
     {
