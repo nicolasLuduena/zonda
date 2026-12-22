@@ -1079,20 +1079,23 @@ fn strip_secret_and_env_refs(value: &str) -> String {
     out
 }
 
+/// Key prefixes that do not occur in ordinary text.
+const DISTINCT_KEY_PREFIXES: &[&str] = &[
+    "sk_live_",
+    "sk_test_",
+    "ghp_",
+    "github_pat_",
+    "AIza",
+    "AKIA",
+    "xoxb-",
+    "xoxp-",
+];
+
+/// Key prefixes that also occur in ordinary paths, such as `task-runs` or `opus-mt-sk-en`.
+const AMBIGUOUS_KEY_PREFIXES: &[&str] = &["sk-", "r8_"];
+
 fn looks_like_raw_credential_value(text: &str) -> bool {
-    const RAW_PREFIXES: &[&str] = &[
-        "sk-",
-        "sk_live_",
-        "sk_test_",
-        "r8_",
-        "ghp_",
-        "github_pat_",
-        "AIza",
-        "AKIA",
-        "xoxb-",
-        "xoxp-",
-    ];
-    for prefix in RAW_PREFIXES {
+    for prefix in DISTINCT_KEY_PREFIXES.iter().chain(AMBIGUOUS_KEY_PREFIXES) {
         if text.contains(prefix) {
             return true;
         }
@@ -1113,69 +1116,114 @@ fn looks_like_raw_credential_value(text: &str) -> bool {
     false
 }
 
-/// Matches known credential formats in decoded URL text. `sk-` and `r8_` also occur in ordinary
-/// paths (`task-runs`, `opus-mt-sk-en`), so they only count when what follows is shaped like a key.
+/// Matches known credential formats in decoded URL text.
 fn contains_credential_token(text: &str) -> bool {
-    const DISTINCT_PREFIXES: &[&str] = &[
-        "sk_live_",
-        "sk_test_",
-        "ghp_",
-        "github_pat_",
-        "AIza",
-        "AKIA",
-        "xoxb-",
-        "xoxp-",
-    ];
-    DISTINCT_PREFIXES.iter().any(|prefix| text.contains(prefix))
+    DISTINCT_KEY_PREFIXES
+        .iter()
+        .any(|prefix| text.contains(prefix))
         || text.to_ascii_lowercase().contains("bearer ")
-        || ["sk-", "r8_"].iter().any(|prefix| {
+        || AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
             text.match_indices(prefix).any(|(start, _)| {
                 let before = text.get(..start).unwrap_or("");
                 let after = text.get(start + prefix.len()..).unwrap_or("");
-                is_key_shaped(before, after)
+                let is_ordinary_word = *prefix == "sk-" && ends_word_in_sk(before);
+                is_key_after_prefix(after, is_ordinary_word)
             })
         })
 }
 
-/// Decides whether an `sk-` or `r8_` between `before` and `after` starts a key.
-fn is_key_shaped(before: &str, after: &str) -> bool {
+/// Treats what follows an ambiguous prefix as a key unless all of it reads as words, as in
+/// `sk-SK-LukasNeural`. After an ordinary word such as `task-`, ids are expected, so only a vendor
+/// key format such as `sk-live-<key>` counts.
+fn is_key_after_prefix(after: &str, is_ordinary_word: bool) -> bool {
     const VENDOR_KEY_KINDS: &[&str] = &["live", "test", "proj", "svcacct", "admin", "ant"];
-    const WORDS_ENDING_IN_SK: &[&str] = &["task", "subtask", "mask", "disk", "desk", "risk"];
-
-    let is_separator = |c: char| !c.is_ascii_alphanumeric();
-    let glued_to = before.rsplit(is_separator).next().unwrap_or("");
-    let is_ordinary_word = WORDS_ENDING_IN_SK
-        .iter()
-        .any(|word| word.strip_suffix("sk") == Some(glued_to));
 
     let token = after
-        .split(|c: char| is_separator(c) && c != '-' && c != '_')
+        .split(['/', '?', '#', '&', ';', ',', '='])
         .next()
         .unwrap_or("");
-    let has_vendor_kind = token
-        .split_once('-')
-        .is_some_and(|(kind, key)| VENDOR_KEY_KINDS.contains(&kind) && !key.is_empty());
-    let has_random_part = token.split(['-', '_']).any(is_random_looking);
+    let mut pieces = token
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|piece| !piece.is_empty())
+        .peekable();
+    let reads_as_words = pieces.clone().all(is_word_shaped);
+    let has_vendor_kind = pieces
+        .next()
+        .is_some_and(|kind| VENDOR_KEY_KINDS.contains(&kind))
+        && pieces.peek().is_some();
 
-    if glued_to.is_empty() {
-        has_vendor_kind || has_random_part
+    if is_ordinary_word {
+        has_vendor_kind && !reads_as_words
     } else {
-        (has_vendor_kind || !is_ordinary_word) && has_random_part
+        has_vendor_kind || !reads_as_words
     }
 }
 
-/// Separates random key material from words, versions, and dates.
-fn is_random_looking(part: &str) -> bool {
-    let digits = part.bytes().filter(u8::is_ascii_digit).count();
-    let has_letters = part.bytes().any(|b| b.is_ascii_alphabetic());
-    let is_long = part.len() >= 16;
-    if digits == 0 {
-        // Long mixed-case letters are usually names, such as `ViktoriaMultilingualNeural`.
-        let is_single_case = part.bytes().all(|b| b.is_ascii_lowercase())
-            || part.bytes().all(|b| b.is_ascii_uppercase());
-        return is_long && is_single_case;
+/// Returns `true` when `before` followed by `sk` ends in an ordinary word: `task`, or the last part
+/// of `videoTask`. A longer word that merely ends the same way, such as `datask`, does not count.
+fn ends_word_in_sk(before: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "ask",
+        "task",
+        "subtask",
+        "multitask",
+        "mask",
+        "bitmask",
+        "disk",
+        "desk",
+        "helpdesk",
+        "risk",
+        "flask",
+        "kiosk",
+    ];
+    let lowercase_tail = before
+        .rsplit(|c: char| !c.is_ascii_lowercase())
+        .next()
+        .unwrap_or("");
+    let capital = before
+        .strip_suffix(lowercase_tail)
+        .and_then(|rest| rest.chars().next_back())
+        .filter(char::is_ascii_uppercase);
+    let word: String = capital
+        .iter()
+        .map(char::to_ascii_lowercase)
+        .chain(lowercase_tail.chars())
+        .chain("sk".chars())
+        .collect();
+    WORDS.contains(&word.as_str())
+}
+
+/// Matches one piece of a readable name: a word or camel-case name with a short number (`female001`,
+/// `LukasNeural`), a version (`v2`), an abbreviation (`HD`), or a number up to a date (`20200616`).
+fn is_word_shaped(piece: &str) -> bool {
+    let letters = piece.trim_end_matches(|c: char| c.is_ascii_digit());
+    let digit_count = piece.len() - letters.len();
+    if letters.is_empty() {
+        return digit_count <= 8;
     }
-    has_letters && (is_long || (digits >= 3 && part.len() >= 8))
+    if letters.bytes().all(|b| b.is_ascii_uppercase()) {
+        return letters.len() <= 3 && digit_count == 0;
+    }
+    if !letters.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // A number much longer than its word is an id: `abc123`.
+    let is_short_number =
+        digit_count <= 3 && (letters.len() >= 2 * digit_count || (letters == "v" && digit_count <= 2));
+    is_short_number && is_name_cased(letters)
+}
+
+/// Matches `word`, `Word`, and camel case such as `LukasNeural`: at most three capitals, each
+/// followed by three or more small letters. Random letters switch case far more often.
+fn is_name_cased(letters: &str) -> bool {
+    let inner = letters.get(1..).unwrap_or("");
+    let capitals = letters.bytes().filter(u8::is_ascii_uppercase).count();
+    inner.bytes().all(|b| b.is_ascii_lowercase())
+        || (capitals <= 3
+            && letters
+                .split(|c: char| c.is_ascii_uppercase())
+                .skip_while(|word| word.is_empty())
+                .all(|word| word.len() >= 3))
 }
 
 /// Returns `true` when `name` resembles a credential-bearing header, env var, or parameter key.
