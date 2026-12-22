@@ -969,7 +969,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RENDER_FRAME.to_string(),
-            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays and optional read-only `snapshot_id` rendering. Automatically returns deterministic layout `diagnostics` (`font_fallback` when a text layer's `font_family` is not bundled or imported, `text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays and optional read-only `snapshot_id` rendering. Automatically returns deterministic layout `diagnostics` (`font_fallback` when a text layer's `font_family` is not bundled or imported, or lacks a character, `text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
             input_schema: render_frame_target_input_schema(
                 "Deliverable identifier to render.",
                 true,
@@ -1173,7 +1173,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_IMPORT_MEDIA.to_string(),
-            description: "Non-destructively import a source image, video, audio, or font (`.ttf`, `.otf`) file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated). Importing a font returns its `font_family`, the name to use in text styles, and its `font_usage`: `used`, `shadowed` (another font of that family is used first) or `not_loaded` (the Project has too many fonts).".to_string(),
+            description: "Non-destructively import a source image, video, audio, or font (`.ttf`, `.otf`) file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated). Importing a font returns its `font_family`, the name to use in text styles, and its `font_usage`: `used`, `shadowed` (another font of that family is used first) or `not_loaded` (the Project has too many fonts). `font_replaces` lists the media ids of fonts whose text changes because of this import.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

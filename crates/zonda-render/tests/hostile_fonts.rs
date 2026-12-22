@@ -355,12 +355,18 @@ fn cff_index(items: &[Vec<u8>]) -> Vec<u8> {
 
 /// A CFF font with these charstrings for the characters from `!` on.
 fn cff_font(subroutines: &[Vec<u8>], glyphs: &[Vec<u8>]) -> Vec<u8> {
+    font_with_cff(cff_table(&[], subroutines, glyphs), glyphs.len())
+}
+
+/// The `CFF ` table of a [`cff_font`], with `entries` at the start of its Top DICT.
+fn cff_table(entries: &[u8], subroutines: &[Vec<u8>], glyphs: &[Vec<u8>]) -> Vec<u8> {
     let mut charstrings = vec![vec![14]; 2]; // endchar
     charstrings.extend_from_slice(glyphs);
     let mut cff = vec![1, 0, 4, 4];
     cff.extend(cff_index(&[b"Fixture".to_vec()]));
     let top_dict = |charstrings: u32| {
-        let mut dict = vec![29];
+        let mut dict = entries.to_vec();
+        dict.push(29);
         dict.extend_from_slice(&charstrings.to_be_bytes());
         dict.extend([17, 139, 139, 18]); // CharStrings, then an empty Private dict.
         dict
@@ -371,10 +377,13 @@ fn cff_font(subroutines: &[Vec<u8>], glyphs: &[Vec<u8>]) -> Vec<u8> {
     cff.extend(cff_index(&[]));
     cff.extend(subroutines);
     cff.extend(cff_index(&charstrings));
+    cff
+}
 
+fn font_with_cff(cff: Vec<u8>, glyph_count: usize) -> Vec<u8> {
     let mut tables = fixture_tables("zonda-fixture-slab.otf");
     tables.insert(*b"CFF ", cff);
-    map_glyphs(&mut tables, glyphs.len());
+    map_glyphs(&mut tables, glyph_count);
     write_font(&tables)
 }
 
@@ -398,12 +407,67 @@ fn outline_programs_that_draw_nothing_still_use_up_the_outline_budget() {
 }
 
 #[test]
+fn accented_characters_use_up_the_outline_budget_for_the_tables_they_search() {
+    // Draws `A` with `B` as its accent, which reads the whole Top DICT to find both.
+    let accented = vec![139, 139, 139 + b'A', 139 + b'B', 14];
+    let version = [139, 0].repeat(30_000);
+    let mut glyphs = vec![vec![14]; 94]; // endchar
+    glyphs[0] = [32, 29].repeat(4_000); // Global subroutine 0, 4,000 times.
+    let cff = cff_table(&version, std::slice::from_ref(&accented), &glyphs);
+    let font = font_with_cff(cff, glyphs.len());
+    assert_limit(render_quickly(&font, "!", 20.0), "outlines");
+
+    // The same work is fine when the tables are small.
+    let font = cff_font(&[accented], &glyphs);
+    render_quickly(&font, "!", 20.0).expect("render accented characters");
+}
+
+#[test]
+fn accents_that_are_not_in_the_font_use_up_the_outline_budget() {
+    // A format 1 character set runs to the end of the table, so a missing accent reads all of it.
+    const CHARSET_LEN: usize = 3_000_000;
+    let missing = vec![139, 139, 139 + b'A', 139 + b'B', 14];
+    let glyphs = vec![missing; 94];
+    let charset_at = |start: usize| {
+        let mut entry = vec![29];
+        entry.extend_from_slice(&(start as u32).to_be_bytes());
+        entry.push(15);
+        entry
+    };
+    let subroutine = vec![11];
+    let without_charset = |start| {
+        cff_table(
+            &charset_at(start),
+            std::slice::from_ref(&subroutine),
+            &glyphs,
+        )
+    };
+    let start = without_charset(0).len();
+    let mut cff = without_charset(start);
+    cff.push(1);
+    // Every range holds only the last string id.
+    cff.extend([0xff, 0xff, 0].repeat(CHARSET_LEN / 3));
+    let font = font_with_cff(cff, glyphs.len());
+    assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+}
+
+#[test]
 fn composite_glyphs_made_of_empty_glyphs_still_use_up_the_outline_budget() {
     // Glyph 0 is empty, and the scaler puts no limit on how often it is used.
     let mut glyphs = vec![composite_glyph(2 + 94, 2_000); 94];
     glyphs.push(composite_glyph(0, 4_000));
     let font = font_with_glyphs(&glyphs);
     assert_limit(render_quickly(&font, &ascii_lines(), 20.0), "outlines");
+}
+
+#[test]
+fn empty_components_at_the_deepest_level_use_up_the_outline_budget() {
+    // Each glyph draws the next one, down to the deepest level the scaler reads.
+    let mut glyphs: Vec<_> = (0..63).map(|level| composite_glyph(level + 3, 1)).collect();
+    glyphs.push(composite_glyph(2 + 64, 1_000));
+    glyphs.push(composite_glyph(0, 1_000));
+    let font = font_with_glyphs(&glyphs);
+    assert_limit(render_quickly(&font, "!", 20.0), "outlines");
 }
 
 /// An `fvar` table with a weight axis from 100 to 900 whose default is 100.
@@ -413,6 +477,54 @@ fn weight_axis() -> Vec<u8> {
     fvar.extend_from_slice(b"wght");
     push_u16(&mut fvar, &[100, 0, 100, 0, 900, 0, 0, 256]);
     fvar
+}
+
+/// A `gvar` table that varies the last of `glyph_count` mapped glyphs `tuples` times.
+///
+/// Each tuple peaks at weight 900 and applies the packed `deltas` to the packed `points`.
+fn last_glyph_variations(glyph_count: usize, tuples: u16, points: &[u8], deltas: &[u8]) -> Vec<u8> {
+    let mut variations = Vec::new();
+    push_u16(&mut variations, &[0x8000 | tuples, 4 + 6 * tuples]);
+    for _ in 0..tuples {
+        push_u16(&mut variations, &[deltas.len() as u16, 0x8000, 0x4000]);
+    }
+    variations.extend_from_slice(points);
+    variations.extend(deltas.repeat(usize::from(tuples)));
+    variations.resize(variations.len().next_multiple_of(2), 0);
+
+    let glyph_count = glyph_count as u16 + 2;
+    let mut gvar = Vec::new();
+    push_u16(&mut gvar, &[1, 0, 1, 0, 0, 0, glyph_count, 1]);
+    let data_offset = 20 + 4 * (u32::from(glyph_count) + 1);
+    gvar.extend_from_slice(&data_offset.to_be_bytes());
+    for glyph in 0..=glyph_count {
+        let end = if glyph == glyph_count {
+            variations.len() as u32
+        } else {
+            0
+        };
+        gvar.extend_from_slice(&end.to_be_bytes());
+    }
+    gvar.extend(variations);
+    gvar
+}
+
+#[test]
+fn contours_use_up_the_outline_budget_each_time_a_variation_applies() {
+    const CONTOURS: u16 = 32_000;
+    // Every contour ends at the only point.
+    let mut dot = Vec::new();
+    push_u16(&mut dot, &[CONTOURS, 0, 0, 10, 10]);
+    dot.resize(dot.len() + 2 * usize::from(CONTOURS), 0);
+    push_u16(&mut dot, &[0]); // No instructions.
+    dot.extend([1, 0, 0, 0, 0]);
+    let mut tables = glyf_tables(&[dot]);
+    tables.insert(*b"fvar", weight_axis());
+    // No change for point 0 only, so the scaler looks for the other points of every contour.
+    let gvar = last_glyph_variations(1, 4_000, &[1, 0, 0], &[0x80, 0x80]);
+    tables.insert(*b"gvar", gvar);
+    let font = write_font(&tables);
+    assert_limit(render_quickly(&font, "!", 20.0), "outlines");
 }
 
 #[test]
@@ -427,29 +539,8 @@ fn outline_variations_use_up_the_outline_budget_each_time_they_apply() {
     let mut tables = glyf_tables(&glyphs);
     tables.insert(*b"fvar", weight_axis());
 
-    // Each tuple peaks at weight 900, and has no change (two runs of zeros) for all 8 points.
-    let mut variations = Vec::new();
-    push_u16(&mut variations, &[0x8000 | TUPLES, 4 + 6 * TUPLES]);
-    for _ in 0..TUPLES {
-        push_u16(&mut variations, &[2, 0x8000, 0x4000]);
-    }
-    variations.push(0); // Shared point numbers: every point.
-    variations.extend(vec![0x80 | 7; 2 * usize::from(TUPLES)]);
-    variations.push(0);
-    let glyph_count = glyphs.len() as u16 + 2;
-    let mut gvar = Vec::new();
-    push_u16(&mut gvar, &[1, 0, 1, 0, 0, 0, glyph_count, 1]);
-    let data_offset = 20 + 4 * (u32::from(glyph_count) + 1);
-    gvar.extend_from_slice(&data_offset.to_be_bytes());
-    for glyph in 0..=glyph_count {
-        let end = if glyph == glyph_count {
-            variations.len() as u32
-        } else {
-            0
-        };
-        gvar.extend_from_slice(&end.to_be_bytes());
-    }
-    gvar.extend(variations);
+    // No change (two runs of zeros) for all 8 points.
+    let gvar = last_glyph_variations(glyphs.len(), TUPLES, &[0], &[0x80 | 7; 2]);
     tables.insert(*b"gvar", gvar);
 
     let font = write_font(&tables);
@@ -583,6 +674,25 @@ fn variations_that_slow_down_the_whole_font_are_refused_at_import() {
 }
 
 #[test]
+fn tables_that_share_data_are_refused_when_loading_would_multiply_it() {
+    let font = font_with_glyphs(&[simple_glyph(4, &[])]);
+    let shared_from = |tags: &[&[u8; 4]]| {
+        let mut font = font.clone();
+        let everything = [12, font.len() as u32 - 12]; // Offset and length, without the header.
+        for record in (12..12 + 16 * usize::from(font[5])).step_by(16) {
+            if tags.iter().any(|tag| font[record..].starts_with(*tag)) {
+                font[record + 8..record + 16]
+                    .copy_from_slice(&everything.map(u32::to_be_bytes).concat());
+            }
+        }
+        font_family_name(&font).err().map(|err| err.to_string())
+    };
+    assert_eq!(shared_from(&[]), None);
+    let message = shared_from(&[b"OS/2", b"post"]).unwrap_or_default();
+    assert!(message.contains("overlap"), "{message}");
+}
+
+#[test]
 fn a_family_name_with_hidden_or_reordering_characters_is_not_usable() {
     let named = |last: char| {
         let mut tables = fixture_tables("zonda-fixture-block.ttf");
@@ -606,7 +716,10 @@ fn a_family_name_with_hidden_or_reordering_characters_is_not_usable() {
     assert_eq!(named('é').expect("ordinary name"), "Zonda Fixture Blocé");
     // Persian names use the zero-width non-joiner.
     assert!(named('\u{200C}').is_ok());
-    for hidden in ['\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}', '\u{00AD}'] {
+    for hidden in [
+        '\u{202E}', '\u{2066}', '\u{200B}', '\u{FEFF}', '\u{00AD}', '\u{3164}', '\u{115F}',
+        '\u{FE0F}',
+    ] {
         assert!(named(hidden).is_err(), "U+{:04X}", u32::from(hidden));
     }
 }

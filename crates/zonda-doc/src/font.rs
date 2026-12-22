@@ -30,6 +30,16 @@ pub const MAX_FONT_FILE_BYTES: u64 = MAX_COPY_IMPORT_BYTES;
 /// Maximum entries accepted in a font's table directory (real fonts stay below 40).
 const MAX_FONT_TABLES: usize = 128;
 
+/// The tables shaping and rasterizing need. Everything else is left out of a loaded font: hinting
+/// programs, bitmaps, colour glyphs, SVG, and Apple's layout tables (`morx`, `kerx`, `trak`).
+///
+/// This does not make shaping safe: `GSUB` and `GPOS` can still describe unbounded work (#193).
+pub const LOADED_FONT_TABLES: [&[u8; 4]; 23] = [
+    b"BASE", b"CFF ", b"CFF2", b"GDEF", b"GPOS", b"GSUB", b"HVAR", b"MVAR", b"OS/2", b"STAT",
+    b"avar", b"cmap", b"fvar", b"glyf", b"gvar", b"head", b"hhea", b"hmtx", b"kern", b"loca",
+    b"maxp", b"name", b"post",
+];
+
 /// Maximum variation axes and `kern` subtables. Shaping visits all of them for every glyph.
 const MAX_FONT_AXES: u16 = 64;
 const MAX_KERN_SUBTABLES: usize = 64;
@@ -82,6 +92,11 @@ pub struct ImportedFont {
     /// Family name a text style uses to select the font.
     pub family_name: String,
     pub usage: FontUsage,
+    /// Media ids of the fonts that text used first until this one was imported. Among fonts of the
+    /// same family and style the lowest media id wins, so a new font can hide an older one.
+    ///
+    /// Only filled in right after an import.
+    pub replaces: Vec<String>,
 }
 
 /// Layout box of measured text, and the fallback it needed, if any.
@@ -196,6 +211,16 @@ pub fn font_family_name(bytes: &[u8]) -> Result<String, DocError> {
         }
     }
 
+    // Loading a font copies each of these tables, so tables that share data must not add up to more
+    // than the file.
+    let loaded_bytes = LOADED_FONT_TABLES
+        .into_iter()
+        .filter_map(|tag| font.table_data(Tag::new(tag)))
+        .fold(0_usize, |total, table| total.saturating_add(table.len()));
+    if loaded_bytes > bytes.len() {
+        return Err(invalid("tables overlap"));
+    }
+
     let has = |tag: &[u8; 4]| font.table_data(Tag::new(tag)).is_some();
     if !(has(b"glyf") && has(b"loca") || has(b"CFF ") || has(b"CFF2")) {
         return Err(invalid("font has no scalable outlines"));
@@ -301,7 +326,8 @@ fn usable_name(names: &Name<'_>, id: NameId) -> Option<String> {
             && name.len() <= MAX_FONT_FAMILY_BYTES
             && !name
                 .chars()
-                .any(|ch| ch.is_control() || is_invisible(ch) || ch == char::REPLACEMENT_CHARACTER);
+                .any(|ch| ch.is_control() || is_invisible(ch) || ch == char::REPLACEMENT_CHARACTER)
+            && !name.chars().all(is_joiner);
         if is_usable {
             best = Some((rank, name.to_string()));
         }
@@ -309,23 +335,31 @@ fn usable_name(names: &Name<'_>, id: NameId) -> Option<String> {
     best.map(|(_, name)| name)
 }
 
+/// Zero-width characters that names in Persian and Indic scripts need between their letters.
+fn is_joiner(ch: char) -> bool {
+    matches!(ch, '\u{200C}' | '\u{200D}')
+}
+
 /// Characters that hide or reorder the text around them, so two different names could look alike.
 ///
-/// The zero-width joiners U+200C and U+200D are not in the list: names in Persian and Indic scripts
-/// need them.
+/// [Joiners](is_joiner) are not in the list.
 fn is_invisible(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
             | '\u{034F}'
             | '\u{061C}'
-            | '\u{180E}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180B}'..='\u{180F}'
             | '\u{200B}'
             | '\u{200E}'
             | '\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
             | '\u{FEFF}'
-            | '\u{E0000}'..='\u{E007F}'
+            | '\u{FFA0}'
+            | '\u{E0000}'..='\u{E01EF}'
     )
 }

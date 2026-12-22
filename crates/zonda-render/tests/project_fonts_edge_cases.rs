@@ -392,7 +392,6 @@ fn damaged_fonts_that_pass_validation_never_panic_while_shaping_or_rendering() {
         let Ok(family) = font_family_name(&bytes) else {
             continue;
         };
-        eprintln!("round {round}");
         let tmp = TempDir::new().expect("tempdir");
         let (dir, mut project) = new_project(&tmp);
         add_font(&dir, &mut project, "damaged", &bytes);
@@ -450,16 +449,59 @@ fn an_imported_font_that_another_one_hides_is_reported() {
         ("c-bold", FontUsage::Used),
         ("d-italic", FontUsage::Shadowed),
     ] {
-        let expected = ImportedFont {
-            family_name: BLOCK.to_string(),
-            usage,
-        };
-        assert_eq!(usage_of(&dir, &project, id), expected, "{id}");
+        let font = usage_of(&dir, &project, id);
+        assert_eq!((font.family_name.as_str(), font.usage), (BLOCK, usage), "{id}");
     }
 
     project.media.remove("a-regular");
     let duplicate = usage_of(&dir, &project, "b-duplicate");
     assert_eq!(duplicate.usage, FontUsage::Used, "nothing hides it now");
+}
+
+#[test]
+fn an_import_that_takes_over_from_an_older_font_is_reported() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (dir, mut project) = new_project(&tmp);
+    let alt = font_bytes("zonda-fixture-block-alt.ttf");
+    let mut import = |id: &str, font: &[u8]| {
+        add_font(&dir, &mut project, id, font);
+        usage_of(&dir, &project, id)
+    };
+    let older = import("z-older", &font_bytes("zonda-fixture-block.ttf"));
+    assert_eq!((older.usage, older.replaces), (FontUsage::Used, vec![]));
+    // Another weight adds a style and leaves the regular text alone.
+    let bold = import("b-bold", &restyled(&alt, 700, false));
+    assert_eq!((bold.usage, bold.replaces), (FontUsage::Used, vec![]));
+
+    let newer = import("a-newer", &restyled(&alt, 400, false));
+    let replaced = vec!["z-older".to_string()];
+    assert_eq!((newer.usage, newer.replaces), (FontUsage::Used, replaced));
+}
+
+#[test]
+fn a_font_missing_from_one_project_is_not_measured_with_the_copy_in_another() {
+    let tmp = TempDir::new().expect("tempdir");
+    let font = [font_bytes("zonda-fixture-block.ttf"), b"shared".to_vec()].concat();
+    let open = |name: &str| {
+        let (dir, mut project) =
+            init_project_in_dir(&tmp.path().join(name), name, "2026-12-21T10:00:00Z")
+                .expect("init project");
+        add_font(&dir, &mut project, name, &font);
+        (dir, project)
+    };
+    let (complete_dir, complete) = open("complete");
+    let (broken_dir, broken) = open("broken");
+    fs::remove_file(broken_dir.join("assets/broken.ttf")).expect("remove font");
+
+    for _ in 0..2 {
+        for (dir, project, usable) in [(&complete_dir, &complete, 1), (&broken_dir, &broken, 0)] {
+            let drawn = ProjectFonts::load(dir, project);
+            assert_eq!(drawn.content_hashes().count(), usable);
+            assert_eq!(ProjectFonts::already_loaded(project), drawn);
+        }
+    }
+    let measured = ProjectFonts::already_loaded(&complete);
+    assert_eq!(measured.content_hashes().count(), 1, "each keeps its own");
 }
 
 #[test]

@@ -52,12 +52,17 @@ pub const fn missing_media_reason_key(reason: MissingMediaReason) -> &'static st
     }
 }
 
-/// Returns the Fluent `.ftl` key explaining why text does not use an imported font, if it does not.
-pub(crate) const fn font_problem_key(usage: FontUsage) -> Option<&'static str> {
+/// Returns the Fluent `.ftl` keys of the badge and tooltip for an imported font that text does not
+/// use first, if it does not.
+pub(crate) const fn font_problem_keys(usage: FontUsage) -> Option<(&'static str, &'static str)> {
     match usage {
         FontUsage::Used => None,
-        FontUsage::Shadowed => Some("media-font-shadowed-tooltip"),
-        FontUsage::NotLoaded => Some("media-font-not-loaded-tooltip"),
+        FontUsage::Shadowed => {
+            Some(("media-font-shadowed-badge", "media-font-shadowed-tooltip"))
+        }
+        FontUsage::NotLoaded => {
+            Some(("media-font-not-loaded-badge", "media-font-not-loaded-tooltip"))
+        }
     }
 }
 

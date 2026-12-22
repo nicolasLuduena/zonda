@@ -219,6 +219,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
             let _ = save_project_dir(&canonical_dir, &doc)?;
 
             println!("Imported media `{media_id}` -> {asset_path} ({details})");
+            if let Some(font) = &font
+                && !font.replaces.is_empty()
+            {
+                eprintln!(
+                    "warning: this import changes the font of text that used `{}`",
+                    font.replaces.join("`, `")
+                );
+            }
             match font.map(|font| font.usage) {
                 Some(FontUsage::Shadowed) => eprintln!(
                     "warning: text uses another font of this family first, so it may never use this one"

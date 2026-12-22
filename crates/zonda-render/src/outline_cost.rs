@@ -2,13 +2,14 @@
 //!
 //! An outline is a small program: `CFF` charstrings call each other, `glyf` composites nest, and
 //! variations apply many times over. A few kilobytes can keep the scaler busy for minutes and still
-//! draw nothing, so each glyph is charged here, before it is scaled and whatever it draws.
+//! draw nothing, so each glyph is charged here before it is scaled. The charges are estimates of the
+//! work that is known to get out of hand, not a model of everything the scaler does.
 
 use std::cell::Cell;
 use std::collections::HashMap;
 
 use skrifa::outline::{OutlineGlyphCollection, OutlineGlyphFormat};
-use skrifa::raw::ps::cff::{blend::BlendState, dict, fd_select::FdSelect, index::Index};
+use skrifa::raw::ps::cff::{blend::BlendState, dict, fd_select::FdSelect, index::Index, v1::Cff};
 use skrifa::raw::ps::charstring::{self, CharstringContext, CharstringKind, NullSink};
 use skrifa::raw::tables::glyf::{Glyf, Glyph};
 use skrifa::raw::tables::gvar::Gvar;
@@ -144,7 +145,8 @@ struct GlyfWalk<'a, 'b> {
 impl GlyfWalk<'_, '_> {
     /// Charges one glyph and its components, and returns the points they add up to.
     ///
-    /// `edges` counts components with an outline. The scaler gives up at the same depth and count.
+    /// `edges` counts components with an outline. The scaler gives up at the same depth and count,
+    /// but reads every component without an outline on the way.
     fn charge(&self, glyph_id: GlyphId, depth: usize, edges: &mut usize) -> Option<usize> {
         self.budget.spend(GLYPH_COST)?;
         let Some(glyph) = self.loca.get(glyph_id, self.glyf) else {
@@ -158,8 +160,10 @@ impl GlyfWalk<'_, '_> {
             Some(Glyph::Simple(simple)) => {
                 let points = simple.num_points();
                 self.budget.spend(points * POINT_COST)?;
-                self.budget.spend(simple.end_pts_of_contours().len())?;
-                self.charge_variations(glyph_id, points, true)?;
+                let contours = simple.end_pts_of_contours().len();
+                self.budget.spend(contours)?;
+                // Each variation visits every contour again.
+                self.charge_variations(glyph_id, points + contours, true)?;
                 Some(points)
             }
             Some(Glyph::Composite(composite)) => {
@@ -172,8 +176,8 @@ impl GlyfWalk<'_, '_> {
                         .get(component, self.glyf)
                         .is_some_and(|glyph| glyph.glyph().is_some());
                     *edges += usize::from(has_outline);
-                    if depth >= limits::MAX_RECURSION_DEPTH || *edges > limits::MAX_COMPOSITE_EDGES
-                    {
+                    let is_too_deep = has_outline && depth >= limits::MAX_RECURSION_DEPTH;
+                    if is_too_deep || *edges > limits::MAX_COMPOSITE_EDGES {
                         break;
                     }
                     let added = self.charge(component, depth + 1, edges)?;
@@ -187,8 +191,9 @@ impl GlyfWalk<'_, '_> {
         }
     }
 
-    /// Charges the variations of a glyph's `points`, or of its components when it is not simple.
-    fn charge_variations(&self, glyph_id: GlyphId, points: usize, is_simple: bool) -> Option<()> {
+    /// Charges the variations of a glyph's `parts`: its points and contours, or its components when
+    /// it is not simple.
+    fn charge_variations(&self, glyph_id: GlyphId, parts: usize, is_simple: bool) -> Option<()> {
         const TUPLE_COUNT_MASK: u16 = 0x0fff;
         const PHANTOM_POINTS: usize = 4;
 
@@ -202,7 +207,7 @@ impl GlyfWalk<'_, '_> {
         let tuples = data
             .read_at::<u16>(0)
             .map_or(0, |count| usize::from(count & TUPLE_COUNT_MASK));
-        let tuple_cost = usize::from(gvar.axis_count()) + points + PHANTOM_POINTS;
+        let tuple_cost = usize::from(gvar.axis_count()) + parts + PHANTOM_POINTS;
         self.budget.spend(tuples * tuple_cost)?;
 
         let Ok(Some(variations)) = gvar.glyph_variation_data(glyph_id) else {
@@ -239,6 +244,8 @@ struct CffOutlines<'a> {
     fd_select: Option<FdSelect<'a>>,
     private_dict: std::ops::Range<usize>,
     variations: Option<CffVariations<'a>>,
+    /// Work units to look up the two characters that `seac` combines.
+    seac_cost: usize,
     subfonts: HashMap<u16, Subfont>,
     font: FontRef<'a>,
 }
@@ -287,6 +294,7 @@ impl<'a> CffOutlines<'a> {
             fd_select: None,
             private_dict: 0..0,
             variations: None,
+            seac_cost: 0,
             subfonts: HashMap::new(),
             font: font.clone(),
         };
@@ -311,6 +319,15 @@ impl<'a> CffOutlines<'a> {
                 _ => {}
             }
         }
+        // Every `seac` reads the first Top DICT again and searches the character set twice. A `CFF2`
+        // table gets here too, and is read as if it were `CFF`.
+        const PREDEFINED_CHARSET_LEN: usize = 256;
+        let dict_cost = Cff::read(data.into())
+            .ok()
+            .and_then(|table| table.top_dicts().get(0))
+            .map_or(0, dict_cost);
+        let charset_len = (cff.charstrings.count() as usize).max(PREDEFINED_CHARSET_LEN);
+        cff.seac_cost = dict_cost.saturating_add(2 * charset_len);
         Some(cff)
     }
 
@@ -368,6 +385,7 @@ impl<'a> CffOutlines<'a> {
         let context = ChargedContext {
             programs: (self.data, &self.charstrings, &self.global_subrs, &subrs),
             variations: self.variations.as_ref(),
+            seac_cost: self.seac_cost,
             budget,
         };
         context.charge(charstring).ok()?;
@@ -499,6 +517,7 @@ struct ChargedContext<'a> {
     /// The CFF table, its charstrings, and the global and local subroutines.
     programs: (&'a [u8], &'a Index<'a>, &'a Index<'a>, &'a Index<'a>),
     variations: Option<&'a CffVariations<'a>>,
+    seac_cost: usize,
     budget: &'a OutlineBudget,
 }
 
@@ -531,9 +550,15 @@ impl CharstringContext for ChargedContext<'_> {
     }
 
     fn seac_components(&self, base: i32, accent: i32) -> Result<[&[u8]; 2], model::Error> {
-        // Finding each component searches the whole character set.
-        self.spend(self.programs.1.count() as usize * 2)?;
-        let [base, accent] = self.programs.seac_components(base, accent)?;
+        self.spend(self.seac_cost)?;
+        let [base, accent] = match self.programs.seac_components(base, accent) {
+            Ok(components) => components,
+            Err(err) => {
+                // Looking for a character that is not there can read on to the end of the table.
+                self.spend(self.programs.0.len())?;
+                return Err(err);
+            }
+        };
         Ok([self.call(base)?, self.call(accent)?])
     }
 

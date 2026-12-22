@@ -228,6 +228,31 @@ fn the_canvas_draws_and_measures_text_in_an_imported_font() {
 }
 
 #[test]
+fn selection_bounds_follow_the_canvas_when_only_another_project_has_the_font() {
+    let tmp = TempDir::new().expect("tempdir");
+    let open = |name: &str| {
+        let (dir, mut project) = project_with_text(&tmp.path().join(name));
+        add_font(&dir, &mut project);
+        // Media ids differ between Projects that import the same file.
+        let mut media = project.media.remove("font").expect("font");
+        media.id = name.to_string();
+        project.media.insert(media.id.clone(), media);
+        (dir, project)
+    };
+    let (complete_dir, complete) = open("complete");
+    let (broken_dir, broken) = open("broken");
+    fs::remove_file(broken_dir.join("assets/block.ttf")).expect("remove font");
+    let _ = canvas(&complete_dir, &complete, 1);
+    let _ = canvas(&broken_dir, &broken, 1);
+
+    let width = |project| layer_natural_size(project, &text_layer()).expect("natural size")[0];
+    assert!((width(&complete) - 200.0).abs() <= 1.0);
+    let (_, plain) = project_with_text(&tmp.path().join("plain"));
+    let fallback = width(&plain);
+    assert_eq!(width(&broken), fallback, "the canvas draws the fallback face");
+}
+
+#[test]
 fn the_timed_canvas_draws_text_in_a_font_imported_while_it_is_open() {
     let tmp = TempDir::new().expect("tempdir");
     let (dir, mut project) =

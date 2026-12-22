@@ -1,4 +1,4 @@
-//! The Smart Media panel names each imported font and marks the ones text does not use.
+//! The app reads Project fonts before drawing with them, and the Smart Media panel names each imported font and marks the ones text uses another font before.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,8 @@ use serde_json::Value;
 use tempfile::TempDir;
 use zonda_doc::{init_project_in_dir, save_project_dir};
 use zonda_media::{ImportOptions, smart_media_import};
-use zonda_ui::daemon::DaemonConnection;
+use zonda_render::ProjectFonts;
+use zonda_ui::daemon::{DaemonConnection, DaemonPaths, ReadOnlyMirror, WsEvent};
 use zonda_ui::i18n::I18nCatalog;
 
 fn font_fixture(name: &str) -> PathBuf {
@@ -78,8 +79,61 @@ fn text_in(tree: &Value, key: &str) -> String {
     texts.join(" ")
 }
 
+#[tokio::test]
+async fn fonts_are_read_when_a_project_opens_and_when_another_client_imports_one() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = |name: &str| tmp.path().join(name);
+    let (dir, mut project) =
+        init_project_in_dir(&path("projects/Open"), "Open", "2026-12-22T10:00:00Z")
+            .expect("init project");
+    let block = smart_media_import(
+        &dir,
+        &font_fixture("zonda-fixture-block.ttf"),
+        "opened-font",
+        ImportOptions::default(),
+    )
+    .expect("import font");
+    project.media.insert(block.id.clone(), block);
+    save_project_dir(&dir, &project).expect("save project");
+
+    // The daemon is another process, so only the mirror can fill this process's font cache.
+    let daemon = DaemonConnection::connect_or_spawn(&DaemonPaths {
+        runtime_dir: path("runtime"),
+        config_dir: path("config"),
+        projects_dir: path("projects"),
+        daemon_bin_override: Some(zondad_binary(Path::new(env!("CARGO_BIN_EXE_zonda-ui")))),
+    })
+    .await
+    .expect("start daemon");
+    let loaded = |mirror: &ReadOnlyMirror| {
+        ProjectFonts::already_loaded(mirror.project())
+            .content_hashes()
+            .count()
+    };
+    let mut mirror = ReadOnlyMirror::baseline(&daemon, &dir)
+        .await
+        .expect("open project");
+    assert_eq!(loaded(&mirror), 1, "read when the Project opens");
+
+    let mut events = daemon.connect_ws(Some(&dir)).await.expect("websocket");
+    daemon
+        .import_media(&dir, &font_fixture("zonda-fixture-slab.otf"), None, None, false)
+        .await
+        .expect("import font");
+    let imported = loop {
+        let event = events.next_event().await.expect("open").expect("event");
+        if matches!(event, WsEvent::Diff { .. }) {
+            break event;
+        }
+    };
+    let changed = mirror.reconcile_ws_event(&daemon, &imported).await;
+    assert!(changed.expect("apply import"));
+    assert_eq!(loaded(&mirror), 2, "read when the import arrives");
+    daemon.shutdown().await.expect("shutdown daemon");
+}
+
 #[test]
-fn importing_a_font_in_the_app_shows_its_family_and_marks_it_when_unused() {
+fn importing_a_font_in_the_app_shows_its_family_and_marks_it_when_another_comes_first() {
     let tmp = TempDir::new().expect("tempdir");
     let path = |name: &str| tmp.path().join(name);
     let (dir, mut project) =
@@ -142,7 +196,7 @@ fn importing_a_font_in_the_app_shows_its_family_and_marks_it_when_unused() {
     let tree: Value =
         serde_json::from_slice(&fs::read(path("panel.json")).expect("read tree")).expect("tree");
     let catalog = I18nCatalog::bundled().expect("catalog");
-    let unused = catalog.lookup("media-font-unused-badge");
+    let unused = catalog.lookup("media-font-shadowed-badge");
     let imported = text_in(&tree, "media-item-media-other-block");
     assert!(imported.contains("Zonda Fixture Block"), "{imported}");
     assert!(imported.contains(&unused), "{imported}");

@@ -246,6 +246,7 @@ pub(crate) async fn import_media_tool(
         revision,
         diff,
         font_usage: font.as_ref().map(|font| font.usage),
+        font_replaces: font.as_ref().map_or_else(Vec::new, |font| font.replaces.clone()),
         font_family: font.map(|font| font.family_name),
     })
 }

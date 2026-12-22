@@ -447,6 +447,7 @@ impl TextEngine {
             } else {
                 FontUsage::Shadowed
             },
+            replaces: Vec::new(),
         })
     }
 
@@ -1409,12 +1410,37 @@ pub fn imported_font(
     if media.kind != MediaKind::Font {
         return None;
     }
-    loaded_font(&ProjectFonts::load(project_dir, project), media).or_else(|| {
+    let fonts = ProjectFonts::load(project_dir, project);
+    let Some(mut font) = loaded_font(&fonts, media) else {
         let path = resolve_smart_media_path(project_dir, media).ok()?;
-        Some(ImportedFont {
+        return Some(ImportedFont {
             family_name: probe_font_file(&path).ok()?.family_name,
             usage: FontUsage::NotLoaded,
-        })
+            replaces: Vec::new(),
+        });
+    };
+    let mut before = project.clone();
+    before.media.remove(&media.id);
+    let used_now = used_fonts(&fonts, &before);
+    font.replaces = used_fonts(&ProjectFonts::load(project_dir, &before), &before);
+    font.replaces.retain(|id| !used_now.contains(id));
+    Some(font)
+}
+
+/// Media ids of the fonts of `project` that text uses when `fonts` are loaded.
+fn used_fonts(fonts: &ProjectFonts, project: &Project) -> Vec<String> {
+    with_measure_engine(fonts, |engine| {
+        project
+            .media
+            .values()
+            .filter(|media| media.kind == MediaKind::Font)
+            .filter(|media| {
+                engine
+                    .loaded_font(&media.sha256)
+                    .is_some_and(|font| font.usage == FontUsage::Used)
+            })
+            .map(|media| media.id.clone())
+            .collect()
     })
 }
 

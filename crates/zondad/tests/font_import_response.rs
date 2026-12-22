@@ -57,5 +57,23 @@ async fn importing_a_font_returns_its_family_and_whether_it_is_used() {
         assert_eq!(response.font_family.as_deref(), family, "{file}");
         assert_eq!(response.font_usage, usage, "{file}");
     }
+
+    // Sorts before the first font, so text switches to it.
+    let source = std::fs::canonicalize(fixtures.join("fonts/zonda-fixture-block-alt.ttf"));
+    let font = [std::fs::read(source.expect("fixture")).expect("read"), vec![0]].concat();
+    let other = tmp.path().join("other.ttf");
+    std::fs::write(&other, font).expect("write font");
+    let response = client
+        .import_media(&ImportMediaRequest {
+            project_dir: dir.to_string_lossy().into_owned(),
+            source_path: other.to_string_lossy().into_owned(),
+            media_id: Some("a-font".to_string()),
+            asset_file_name: None,
+            is_ai_generated: false,
+        })
+        .await
+        .expect("import");
+    assert_eq!(response.font_usage, Some(FontUsage::Used));
+    assert_eq!(response.font_replaces, ["media-zonda-fixture-block"]);
     daemon.shutdown().await.expect("shutdown daemon");
 }

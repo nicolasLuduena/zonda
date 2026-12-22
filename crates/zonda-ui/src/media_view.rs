@@ -9,7 +9,7 @@ use crate::kit::{
     zonda_scroll_bar_style, zonda_selectable,
 };
 use crate::media::{
-    allocate_media_row_keys, count_linked_media, display_media_path, font_problem_key,
+    allocate_media_row_keys, count_linked_media, display_media_path, font_problem_keys,
     format_media_size,
     list_project_smart_media, media_kind_label_key, missing_media_reason_key,
 };
@@ -356,7 +356,6 @@ pub(crate) fn view_smart_media_sidebar_panel(
         );
     } else {
         let missing_item_badge = s.catalog.lookup("media-missing-item-badge");
-        let unused_font_badge = s.catalog.lookup("media-font-unused-badge");
         let fonts = ProjectFonts::already_loaded(project);
         let row_keys = allocate_media_row_keys(&items);
         for (item, keys) in items.into_iter().zip(row_keys) {
@@ -411,10 +410,10 @@ pub(crate) fn view_smart_media_sidebar_panel(
                     t.status_error,
                 ))
             } else if item.kind == MediaKind::Font {
-                font_problem_key(font_usage).map(|tip_key| {
+                font_problem_keys(font_usage).map(|(badge, tip_key)| {
                     (
                         font_badge_key,
-                        unused_font_badge.clone(),
+                        s.catalog.lookup(badge),
                         tip_key,
                         t.text_primary,
                     )

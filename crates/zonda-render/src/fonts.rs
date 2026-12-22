@@ -8,7 +8,7 @@ use parley::fontique::Blob;
 use skrifa::raw::FontRef;
 use skrifa::raw::types::Tag;
 use zonda_doc::{
-    DocError, MediaKind, Project, SmartMedia, font_family_name, read_font_file,
+    DocError, LOADED_FONT_TABLES, MediaKind, Project, SmartMedia, font_family_name, read_font_file,
     resolve_smart_media_path, sha256_bytes,
 };
 
@@ -36,15 +36,8 @@ const MAX_PROJECT_FONT_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CACHED_FONTS: usize = 256;
 const MAX_CACHED_FONT_BYTES: u64 = 256 * 1024 * 1024;
 
-/// The tables shaping and rasterizing need. Everything else is left out of a loaded font: hinting
-/// programs, bitmaps, colour glyphs, SVG, and Apple's layout tables (`morx`, `kerx`, `trak`).
-///
-/// This does not make shaping safe: `GSUB` and `GPOS` can still describe unbounded work (#193).
-const LOADED_TABLES: [&[u8; 4]; 23] = [
-    b"BASE", b"CFF ", b"CFF2", b"GDEF", b"GPOS", b"GSUB", b"HVAR", b"MVAR", b"OS/2", b"STAT",
-    b"avar", b"cmap", b"fvar", b"glyf", b"gvar", b"head", b"hhea", b"hmtx", b"kern", b"loca",
-    b"maxp", b"name", b"post",
-];
+/// Projects whose usable fonts are remembered for [`ProjectFonts::already_loaded`].
+const MAX_REMEMBERED_PROJECTS: usize = 32;
 
 /// A validated font file. Cloning shares the bytes.
 #[derive(Clone)]
@@ -70,16 +63,28 @@ impl ProjectFonts {
     /// out: text that names it renders in the fallback face and measures with a
     /// [`FontFallback`](zonda_doc::FontFallback).
     pub fn load(project_dir: &Path, project: &Project) -> Self {
-        Self::collect(project, |media| load_cached(project_dir, media))
+        let fonts = Self::collect(project, |media| load_cached(project_dir, media));
+        remember_loaded(project, &fonts);
+        fonts
     }
 
-    /// Returns the fonts of `project` that this process already loaded, without touching the disk.
+    /// Returns what the last [`load`](Self::load) of `project` found, without touching the disk.
     ///
-    /// For callers that measure text but do not know the Project folder. Fonts match by content
-    /// hash, so another Project's font is never returned under the same family name.
+    /// For callers that measure text but do not know the Project folder. Projects are told apart by
+    /// their font records, so another Project's copy of a font never stands in for one that is
+    /// missing here. Copies of one Project have the same records, and get the fonts of the copy
+    /// loaded last.
     pub fn already_loaded(project: &Project) -> Self {
+        let usable = lock(&LOADED_PROJECTS)
+            .iter()
+            .find(|loaded| loaded.records.iter().eq(font_records(project)))
+            .map(|loaded| loaded.usable.clone())
+            .unwrap_or_default();
         Self::collect(project, |media| {
-            lock_cache()
+            if !usable.contains(&media.sha256) {
+                return None;
+            }
+            lock(&FONT_CACHE)
                 .iter()
                 .find(|entry| entry.sha256 == media.sha256 && entry.font.is_some())
                 .and_then(|entry| entry.font.clone())
@@ -104,11 +109,7 @@ impl ProjectFonts {
         let mut attempts = 0;
         let mut remaining_bytes = MAX_PROJECT_FONT_BYTES;
         // `Project.media` iterates by id, so the fonts kept at the limits are always the same.
-        for media in project
-            .media
-            .values()
-            .filter(|media| media.kind == MediaKind::Font)
-        {
+        for media in font_records(project) {
             if attempts >= MAX_PROJECT_FONTS {
                 break;
             }
@@ -141,6 +142,46 @@ impl std::fmt::Debug for ProjectFonts {
             .entries(self.fonts.iter().map(|font| &font.family_name))
             .finish()
     }
+}
+
+fn font_records(project: &Project) -> impl Iterator<Item = &SmartMedia> {
+    project
+        .media
+        .values()
+        .filter(|media| media.kind == MediaKind::Font)
+}
+
+/// The outcome of loading the fonts of one Project.
+struct LoadedProject {
+    records: Vec<SmartMedia>,
+    /// Content hashes of the fonts that could be loaded.
+    usable: Vec<String>,
+}
+
+/// Most recently loaded last.
+static LOADED_PROJECTS: Mutex<Vec<LoadedProject>> = Mutex::new(Vec::new());
+
+fn remember_loaded(project: &Project, fonts: &ProjectFonts) {
+    if font_records(project).next().is_none() {
+        return;
+    }
+    let mut projects = lock(&LOADED_PROJECTS);
+    let known = projects
+        .iter()
+        .position(|loaded| loaded.records.iter().eq(font_records(project)));
+    let mut loaded = match known {
+        Some(index) => projects.remove(index),
+        None => LoadedProject {
+            records: font_records(project).cloned().collect(),
+            usable: Vec::new(),
+        },
+    };
+    if !fonts.content_hashes().eq(&loaded.usable) {
+        loaded.usable = fonts.content_hashes().map(str::to_string).collect();
+    }
+    projects.push(loaded);
+    let excess = projects.len().saturating_sub(MAX_REMEMBERED_PROJECTS);
+    projects.drain(..excess);
 }
 
 /// Identifies one state of a file on disk, so an edited or replaced font is read again.
@@ -181,33 +222,26 @@ struct CachedFont {
 
 impl CachedFont {
     fn cached_bytes(&self) -> u64 {
-        self.font.as_ref().map_or(0, |_| self.stamp.len)
+        self.font
+            .as_ref()
+            .map_or(0, |font| font.data.data().len() as u64)
     }
 }
 
 /// Least recently used entry first.
 static FONT_CACHE: Mutex<Vec<CachedFont>> = Mutex::new(Vec::new());
 
-fn lock_cache() -> MutexGuard<'static, Vec<CachedFont>> {
+fn lock<T>(list: &Mutex<Vec<T>>) -> MutexGuard<'_, Vec<T>> {
     // Entries are inserted whole, so a panic elsewhere cannot leave one half-written.
-    FONT_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+    list.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn load_cached(project_dir: &Path, media: &SmartMedia) -> Option<ProjectFont> {
-    let located = resolve_smart_media_path(project_dir, media)
-        .ok()
-        .and_then(|path| FileStamp::read(&path).map(|stamp| (path, stamp)));
-    let Some((path, stamp)) = located else {
-        // Keeps `already_loaded` from measuring with a font that rendering can no longer use.
-        if let Ok(root) = std::fs::canonicalize(project_dir) {
-            let path = root.join(&media.asset_path);
-            lock_cache().retain(|entry| entry.path != path);
-        }
-        return None;
-    };
+    let path = resolve_smart_media_path(project_dir, media).ok()?;
+    let stamp = FileStamp::read(&path)?;
 
     {
-        let mut cache = lock_cache();
+        let mut cache = lock(&FONT_CACHE);
         if let Some(index) = cache.iter().position(|entry| {
             entry.path == path
                 && entry.sha256 == media.sha256
@@ -230,7 +264,7 @@ fn load_cached(project_dir: &Path, media: &SmartMedia) -> Option<ProjectFont> {
         Err(DocError::Io { .. }) => return None,
         Err(_) => None,
     };
-    let mut cache = lock_cache();
+    let mut cache = lock(&FONT_CACHE);
     // The same file content keeps one `Blob`, and so one entry in the shaping and raster caches.
     let font = font.map(|font| {
         cache
@@ -280,7 +314,9 @@ fn read_verified(path: &Path, media: &SmartMedia) -> Result<ProjectFont, DocErro
     })
 }
 
-/// Rebuilds a validated font with only its [`LOADED_TABLES`].
+/// Rebuilds a validated font with only its [`LOADED_FONT_TABLES`].
+///
+/// [`font_family_name`] has checked that they add up to at most the size of the file.
 fn loaded_tables(bytes: &[u8]) -> Result<Vec<u8>, DocError> {
     const HEADER_LEN: usize = 12;
     const RECORD_LEN: usize = 16;
@@ -288,7 +324,7 @@ fn loaded_tables(bytes: &[u8]) -> Result<Vec<u8>, DocError> {
     let font = FontRef::new(bytes).map_err(|_| DocError::InvalidFont {
         reason: "table directory is malformed",
     })?;
-    let mut tables: Vec<(&[u8; 4], &[u8])> = LOADED_TABLES
+    let mut tables: Vec<(&[u8; 4], &[u8])> = LOADED_FONT_TABLES
         .into_iter()
         .filter_map(|tag| Some((tag, font.table_data(Tag::new(tag))?.as_bytes())))
         .collect();
@@ -315,4 +351,58 @@ fn loaded_tables(bytes: &[u8]) -> Result<Vec<u8>, DocError> {
         font.resize(font.len().next_multiple_of(4), 0);
     }
     Ok(font)
+}
+
+#[cfg(test)]
+mod tests {
+    use zonda_doc::init_project_in_dir;
+
+    use super::*;
+
+    #[test]
+    fn a_loaded_font_keeps_only_the_tables_that_drawing_text_needs() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (dir, _) = init_project_in_dir(&tmp.path().join("p"), "Fonts", "2026-12-22T10:00:00Z")
+            .expect("init project");
+        let [file, _] = BUNDLED_SANS;
+        std::fs::create_dir_all(dir.join("assets")).expect("assets dir");
+        std::fs::write(dir.join("assets/sans.ttf"), file).expect("write font");
+        let media = SmartMedia {
+            id: "sans".to_string(),
+            kind: MediaKind::Font,
+            storage: zonda_doc::MediaStorage::CopiedAsset,
+            asset_path: "assets/sans.ttf".to_string(),
+            sha256: sha256_bytes(file),
+            size_bytes: file.len() as u64,
+            width: 0,
+            height: 0,
+            duration: None,
+        };
+        let loaded = load_cached(&dir, &media).expect("load font");
+
+        let file = FontRef::new(file).expect("font file");
+        let font = FontRef::new(loaded.data.data()).expect("loaded font");
+        let tags = |font: &FontRef<'_>| -> Vec<Tag> {
+            font.table_directory()
+                .table_records()
+                .iter()
+                .map(|record| record.tag())
+                .collect()
+        };
+        assert!(
+            tags(&file).contains(&Tag::new(b"fpgm")),
+            "the file has hinting"
+        );
+        // The empty table that keeps Parley from checking the layout tables.
+        let marker = Tag::new(b"mort");
+        assert!(font.table_data(marker).is_some_and(|data| data.is_empty()));
+        for tag in tags(&font).into_iter().filter(|tag| *tag != marker) {
+            assert!(LOADED_FONT_TABLES.contains(&&tag.to_be_bytes()), "{tag}");
+        }
+        for tag in LOADED_FONT_TABLES.map(Tag::new) {
+            let bytes =
+                |font: &FontRef<'_>| font.table_data(tag).map(|data| data.as_bytes().to_vec());
+            assert!(bytes(&font) == bytes(&file), "{tag}");
+        }
+    }
 }
