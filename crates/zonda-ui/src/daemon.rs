@@ -43,8 +43,9 @@ use zonda_time::Ticks;
 use crate::brand_presets::{BrandPresetsCatalog, validate_pack_id};
 use crate::chat::{
     ActiveSkillBadge, ChatAgentEvent, ChatAgentProfile, ChatAgentStatus,
-    ChatFallbackPermissionPolicy, ChatPermissionRequest, ChatPromptCapabilities,
-    ChatSessionConfigState, ChatThread, ChatThreadPreferences, ChatThreadSummary,
+    ChatFallbackPermissionPolicy, ChatListing, ChatPermissionRequest, ChatPromptCapabilities,
+    ChatSessionConfigState, ChatThread, ChatThreadPreferences, ChatThreadSnapshot,
+    ChatThreadSummary, UnreadableChat,
 };
 use crate::copy_doc_editor::SocialCopyCatalog;
 use crate::external_mcp::ExternalMcpServerEntry;
@@ -726,6 +727,8 @@ struct ChatThreadWireResponse {
     #[allow(dead_code)]
     project_dir: String,
     thread: ChatThread,
+    #[serde(default)]
+    live_sequence: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -734,6 +737,10 @@ struct ChatThreadListWireResponse {
     #[allow(dead_code)]
     project_dir: String,
     threads: Vec<ChatThreadSummary>,
+    #[serde(default)]
+    unreadable: Vec<UnreadableChat>,
+    #[serde(default)]
+    more_unreadable: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2849,11 +2856,16 @@ impl DaemonConnection {
         Ok(resp.thread)
     }
 
-    /// Lists all persisted `.zonda/chats/` threads for `project_dir`.
+    /// Lists all readable `.zonda/chats/` threads for `project_dir`.
     pub async fn list_chats(
         &self,
         project_dir: &Path,
     ) -> Result<Vec<ChatThreadSummary>, DaemonError> {
+        Ok(self.chat_listing(project_dir).await?.threads)
+    }
+
+    /// Lists the `.zonda/chats/` threads for `project_dir` and the files that could not be read.
+    pub async fn chat_listing(&self, project_dir: &Path) -> Result<ChatListing, DaemonError> {
         validate_no_traversal(project_dir)?;
         let body = ProjectDirBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
@@ -2861,15 +2873,28 @@ impl DaemonConnection {
         let resp: ChatThreadListWireResponse = self
             .request_json(Method::POST, "/v1/chats/list", &body)
             .await?;
-        Ok(resp.threads)
+        Ok(ChatListing {
+            threads: resp.threads,
+            unreadable: resp.unreadable,
+            more_unreadable: resp.more_unreadable,
+        })
     }
 
-    /// Loads one persisted `.zonda/chats/<thread_id>.json` thread from `zondad`.
+    /// Loads one `.zonda/chats/<thread_id>.json` thread from `zondad`.
     pub async fn get_chat(
         &self,
         project_dir: &Path,
         thread_id: &str,
     ) -> Result<ChatThread, DaemonError> {
+        Ok(self.chat_snapshot(project_dir, thread_id).await?.thread)
+    }
+
+    /// Loads one thread with a running turn as streamed so far, and how far that is.
+    pub async fn chat_snapshot(
+        &self,
+        project_dir: &Path,
+        thread_id: &str,
+    ) -> Result<ChatThreadSnapshot, DaemonError> {
         validate_no_traversal(project_dir)?;
         let body = ChatThreadRefBody {
             project_dir: project_dir.to_string_lossy().into_owned(),
@@ -2878,7 +2903,10 @@ impl DaemonConnection {
         let resp: ChatThreadWireResponse = self
             .request_json(Method::POST, "/v1/chats/get", &body)
             .await?;
-        Ok(resp.thread)
+        Ok(ChatThreadSnapshot {
+            thread: resp.thread,
+            live_sequence: resp.live_sequence,
+        })
     }
 
     /// Submits a conversational prompt turn to `zondad` (`POST /v1/chats/prompt`).
@@ -5649,6 +5677,10 @@ pub enum BridgeCommand {
     SelectChatThread {
         thread_id: String,
     },
+    /// Reads the thread on screen again; answered by [`BridgeEvent::ChatThreadRefreshed`].
+    RefreshChatThread {
+        thread_id: String,
+    },
     StartChatThread {
         profile: ChatAgentProfile,
         thread_id: Option<String>,
@@ -5878,19 +5910,30 @@ pub enum BridgeEvent {
     },
     ChatStateLoaded {
         project_dir: PathBuf,
-        threads: Vec<ChatThreadSummary>,
-        active_thread: Option<ChatThread>,
+        /// `None` when the list could not be read; what is on screen stays.
+        listing: Option<ChatListing>,
+        active_thread: Option<ChatThreadSnapshot>,
         active_skills: Vec<ActiveSkillBadge>,
+        /// Why the list or the thread is missing.
+        error: Option<String>,
     },
     ChatThreadSelected {
         project_dir: PathBuf,
-        thread: ChatThread,
-        threads: Vec<ChatThreadSummary>,
+        snapshot: ChatThreadSnapshot,
+        listing: Option<ChatListing>,
     },
+    ChatThreadRefreshed {
+        project_dir: PathBuf,
+        thread_id: String,
+        result: Result<ChatThreadSnapshot, String>,
+    },
+    /// Stream events may not have reached this client: its WebSocket was replaced, or fell too
+    /// far behind.
+    ChatEventsMissed,
     ChatPromptSubmitted {
         project_dir: PathBuf,
-        thread: ChatThread,
-        threads: Vec<ChatThreadSummary>,
+        snapshot: ChatThreadSnapshot,
+        listing: Option<ChatListing>,
         ack: ChatPromptAck,
         prompt: String,
     },
@@ -6586,6 +6629,13 @@ impl DaemonBridge {
                                         push_event(&inbox_bg, &waker_bg, response_ev);
                                     }
                                     Some(Ok(ws_ev)) => {
+                                        if matches!(ws_ev, WsEvent::ResyncRequired { .. }) {
+                                            push_event(
+                                                &inbox_bg,
+                                                &waker_bg,
+                                                BridgeEvent::ChatEventsMissed,
+                                            );
+                                        }
                                         if consume_local_tx_echo(&mut recent_local_tx_echoes, &ws_ev)
                                         {
                                             // Already applied locally by the originating HTTP call.
@@ -6839,6 +6889,7 @@ async fn handle_ws_disconnect(
                         transcript_cut_request_id: None,
                     },
                 );
+                push_event(inbox, waker, BridgeEvent::ChatEventsMissed);
             }
             Err(err @ DaemonError::Transport { .. }) => {
                 *conn = None;
@@ -6864,6 +6915,7 @@ async fn handle_ws_disconnect(
                         transcript_cut_request_id: None,
                     },
                 );
+                push_event(inbox, waker, BridgeEvent::ChatEventsMissed);
             }
         }
     } else {
@@ -7869,37 +7921,43 @@ async fn handle_bridge_command(
                 return (BridgeEvent::ActiveSkillsLoaded { active_skills }, None);
             };
 
-            let threads = match c.list_chats(&project_dir).await {
-                Ok(list) => list,
-                Err(err) => {
-                    let reason = err.to_string();
-                    let transport_lost = if matches!(err, DaemonError::Transport { .. }) {
-                        *conn = None;
-                        *ws_stream = None;
-                        Some(reason.clone())
-                    } else {
-                        None
-                    };
-                    return (
-                        BridgeEvent::ActionError {
-                            kind: BridgeActionErrorKind::Chat,
-                            reason,
-                        },
-                        transport_lost,
-                    );
+            let mut error = None;
+            let listing = match c.chat_listing(&project_dir).await {
+                Ok(listing) => Some(listing),
+                Err(err @ DaemonError::Transport { .. }) => {
+                    return bridge_action_error(conn, ws_stream, BridgeActionErrorKind::Chat, err);
                 }
-            };
-
-            let active_thread = if let Some(preferred) = preferred_thread_id.as_deref() {
-                if threads.iter().any(|t| t.id == preferred) {
-                    c.get_chat(&project_dir, preferred).await.ok()
-                } else {
+                Err(err) => {
+                    error = Some(err.to_string());
                     None
                 }
-            } else if let Some(first) = threads.first() {
-                c.get_chat(&project_dir, &first.id).await.ok()
-            } else {
-                None
+            };
+            let is_listed =
+                |id: &str| listing.as_ref().is_none_or(|l| l.threads.iter().any(|t| t.id == id));
+            let wanted = match preferred_thread_id {
+                Some(preferred) => Some(preferred).filter(|id| is_listed(id)),
+                None => listing
+                    .as_ref()
+                    .and_then(|l| l.threads.first())
+                    .map(|first| first.id.clone()),
+            };
+            let active_thread = match wanted {
+                Some(id) => match c.chat_snapshot(&project_dir, &id).await {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(err @ DaemonError::Transport { .. }) => {
+                        return bridge_action_error(
+                            conn,
+                            ws_stream,
+                            BridgeActionErrorKind::Chat,
+                            err,
+                        );
+                    }
+                    Err(err) => {
+                        error.get_or_insert_with(|| err.to_string());
+                        None
+                    }
+                },
+                None => None,
             };
 
             let active_skills = c
@@ -7910,9 +7968,10 @@ async fn handle_bridge_command(
             (
                 BridgeEvent::ChatStateLoaded {
                     project_dir,
-                    threads,
+                    listing,
                     active_thread,
                     active_skills,
+                    error,
                 },
                 None,
             )
@@ -7930,14 +7989,14 @@ async fn handle_bridge_command(
                     None,
                 );
             };
-            match c.get_chat(&project_dir, &thread_id).await {
-                Ok(thread) => {
-                    let threads = c.list_chats(&project_dir).await.unwrap_or_default();
+            match c.chat_snapshot(&project_dir, &thread_id).await {
+                Ok(snapshot) => {
+                    let listing = c.chat_listing(&project_dir).await.ok();
                     (
                         BridgeEvent::ChatThreadSelected {
                             project_dir,
-                            thread,
-                            threads,
+                            snapshot,
+                            listing,
                         },
                         None,
                     )
@@ -7960,6 +8019,36 @@ async fn handle_bridge_command(
                     )
                 }
             }
+        }
+        BridgeCommand::RefreshChatThread { thread_id } => {
+            let Some(project_dir) = active_mirror
+                .as_ref()
+                .map(|m| m.project_dir().to_path_buf())
+            else {
+                return (
+                    BridgeEvent::ActionError {
+                        kind: BridgeActionErrorKind::Chat,
+                        reason: "no active project".to_string(),
+                    },
+                    None,
+                );
+            };
+            let (result, transport_lost) = match c.chat_snapshot(&project_dir, &thread_id).await {
+                Ok(snapshot) => (Ok(snapshot), None),
+                Err(err) => {
+                    let (reason, transport_lost) =
+                        record_transport_disconnect(conn, ws_stream, &err);
+                    (Err(reason), transport_lost)
+                }
+            };
+            (
+                BridgeEvent::ChatThreadRefreshed {
+                    project_dir,
+                    thread_id,
+                    result,
+                },
+                transport_lost,
+            )
         }
         BridgeCommand::StartChatThread {
             profile,
@@ -7988,12 +8077,15 @@ async fn handle_bridge_command(
                 .await
             {
                 Ok(thread) => {
-                    let threads = c.list_chats(&project_dir).await.unwrap_or_default();
+                    let listing = c.chat_listing(&project_dir).await.ok();
                     (
                         BridgeEvent::ChatThreadSelected {
                             project_dir,
-                            thread,
-                            threads,
+                            snapshot: ChatThreadSnapshot {
+                                thread,
+                                live_sequence: None,
+                            },
+                            listing,
                         },
                         None,
                     )
@@ -8094,16 +8186,19 @@ async fn handle_bridge_command(
                 Ok(ack) => {
                     // Re-read the thread after the daemon persisted the new turn so the pane
                     // receives the saved attachment metadata alongside the optimistic turn.
-                    let thread = c
-                        .get_chat(&project_dir, &ack.thread_id)
+                    let snapshot = c
+                        .chat_snapshot(&project_dir, &ack.thread_id)
                         .await
-                        .unwrap_or(thread);
-                    let threads = c.list_chats(&project_dir).await.unwrap_or_default();
+                        .unwrap_or(ChatThreadSnapshot {
+                            thread,
+                            live_sequence: None,
+                        });
+                    let listing = c.chat_listing(&project_dir).await.ok();
                     (
                         BridgeEvent::ChatPromptSubmitted {
                             project_dir,
-                            thread,
-                            threads,
+                            snapshot,
+                            listing,
                             ack,
                             prompt,
                         },

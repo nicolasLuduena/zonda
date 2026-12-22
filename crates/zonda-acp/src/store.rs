@@ -25,6 +25,11 @@ const INTERNALS_DIR_NAME: &str = ".zonda";
 /// Schema version for persisted `.zonda/chats/<thread-id>.json` files.
 pub const CHAT_SCHEMA_VERSION: u32 = 1;
 
+const MAX_UNREADABLE_REASON_CHARS: usize = 300;
+
+/// How many unreadable chats [`ChatStore::scan_threads`] describes. It only counts the others.
+const MAX_UNREADABLE_CHATS: usize = 100;
+
 /// Persisted record of a tool-call step within a [`ChatTurn`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -156,6 +161,24 @@ pub struct ChatThreadSummary {
     pub turn_count: usize,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// A chat file under `.zonda/chats/` that exists but could not be read as a [`ChatThread`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadableChat {
+    /// The file's name without `.json`.
+    pub id: String,
+    pub reason: String,
+}
+
+/// Everything [`ChatStore::scan_threads`] found under `.zonda/chats/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatThreadScan {
+    pub threads: Vec<ChatThreadSummary>,
+    pub unreadable: Vec<UnreadableChat>,
+    /// How many unreadable chats there are besides those in `unreadable`.
+    pub more_unreadable: usize,
 }
 
 /// Validates a chat thread identifier so it can never contain path separators, relative segments,
@@ -375,25 +398,31 @@ impl ChatStore {
         Ok(thread)
     }
 
-    /// Lists all persisted chat threads under `.zonda/chats/`, sorted deterministically by
-    /// `updated_at` descending then `id` ascending.
+    /// Lists the persisted chat threads under `.zonda/chats/` that can be read, sorted
+    /// deterministically by `updated_at` descending then `id` ascending.
     pub fn list_threads(&self) -> Result<Vec<ChatThreadSummary>, AcpError> {
+        Ok(self.scan_threads()?.threads)
+    }
+
+    /// Like [`Self::list_threads`], also naming the chat files that could not be read. One bad
+    /// file never hides the other chats, and is left on disk as it is.
+    pub fn scan_threads(&self) -> Result<ChatThreadScan, AcpError> {
         let Some(internals) =
             verify_existing_child_within_root(&self.canonical_project_dir, INTERNALS_DIR_NAME)?
         else {
-            return Ok(Vec::new());
+            return Ok(ChatThreadScan::default());
         };
         if !internals.is_dir() {
             return Err(AcpError::NotADirectory { path: internals });
         }
         let Some(chats_dir) = verify_existing_child_within_root(&internals, CHATS_DIR_NAME)? else {
-            return Ok(Vec::new());
+            return Ok(ChatThreadScan::default());
         };
         if !chats_dir.is_dir() {
             return Err(AcpError::NotADirectory { path: chats_dir });
         }
 
-        let mut summaries = Vec::new();
+        let mut scan = ChatThreadScan::default();
         let entries = fs::read_dir(&chats_dir).map_err(|source| AcpError::Io {
             path: chats_dir.clone(),
             source,
@@ -417,16 +446,27 @@ impl ChatStore {
             if validate_thread_id(stem).is_err() {
                 continue;
             }
-            let thread = self.load_thread(stem)?;
-            summaries.push(thread.summary());
+            match self.load_thread(stem) {
+                Ok(thread) => scan.threads.push(thread.summary()),
+                // Deleted since the folder was read.
+                Err(AcpError::ThreadNotFound { .. }) => {}
+                // The error can quote the file, so it can be as long as that.
+                Err(err) => scan.unreadable.push(UnreadableChat {
+                    id: stem.to_string(),
+                    reason: err.to_string().chars().take(MAX_UNREADABLE_REASON_CHARS).collect(),
+                }),
+            }
         }
 
-        summaries.sort_by(|a, b| {
+        scan.threads.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(summaries)
+        scan.unreadable.sort_by(|a, b| a.id.cmp(&b.id));
+        scan.more_unreadable = scan.unreadable.len().saturating_sub(MAX_UNREADABLE_CHATS);
+        scan.unreadable.truncate(MAX_UNREADABLE_CHATS);
+        Ok(scan)
     }
 
     /// Deletes a persisted chat thread file inside `.zonda/chats/`. Returns `Ok(true)` if removed,

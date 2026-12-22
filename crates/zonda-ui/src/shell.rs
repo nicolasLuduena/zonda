@@ -34,8 +34,8 @@ use crate::canvas_transform::{
 };
 use crate::chat::{
     BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatAttachmentBlockKind,
-    ChatAttachmentRecord, ChatAttachmentSourceKind, ChatPaneState, ChatPreviewKey,
-    ChatPreviewWorker, ChatTurnStatus, ProjectAttachableAsset, StagedChatAttachment,
+    ChatAttachmentRecord, ChatAttachmentSourceKind, ChatListing, ChatPaneState, ChatPreviewKey,
+    ChatPreviewWorker, ChatThread, ChatTurnStatus, ProjectAttachableAsset, StagedChatAttachment,
 };
 use crate::chat_view::{
     ChatComposerUiState, ChatHost, view_acp_chat_body, view_acp_chat_composer,
@@ -565,6 +565,8 @@ pub(crate) struct ShellState {
     /// into view.
     chat_scrolled_by_hand: Rc<Cell<bool>>,
     chat_pending_prompt: Option<String>,
+    /// The thread that is being read again and has not arrived yet.
+    chat_refresh_pending: Option<String>,
     chat_pending_attachments: Vec<StagedChatAttachment>,
     chat_preview_wakeup: WakeupSlot,
     chat_preview_worker: ChatPreviewWorker,
@@ -849,6 +851,7 @@ impl ShellState {
             chat_turn_just_sent: false,
             chat_scrolled_by_hand: Rc::default(),
             chat_pending_prompt: None,
+            chat_refresh_pending: None,
             chat_pending_attachments: Vec::new(),
             chat_preview_wakeup,
             chat_preview_worker,
@@ -978,6 +981,36 @@ impl ShellState {
         } else {
             self.bridge.send_async(cmd);
         }
+    }
+
+    /// Reads the thread on screen from the daemon again. One read at a time is enough: its answer
+    /// is always newer than any event already handled here, because the bridge puts events and
+    /// answers in one queue.
+    fn request_chat_refresh(&mut self) {
+        let Some(thread_id) = self.chat.active_thread().map(|thread| thread.id.clone()) else {
+            return;
+        };
+        if self.chat_refresh_pending.as_ref() == Some(&thread_id) {
+            return;
+        }
+        self.chat_refresh_pending = Some(thread_id.clone());
+        self.bridge
+            .send_async(BridgeCommand::RefreshChatThread { thread_id });
+    }
+
+    /// Shows the project's chats, or adds `thread` to those shown when they could not be listed.
+    fn apply_chat_listing(&mut self, listing: Option<ChatListing>, thread: &ChatThread) {
+        match listing {
+            Some(listing) => self.chat.set_listing(listing),
+            None => self.chat.list_thread(thread),
+        }
+    }
+
+    fn show_chat_error(&mut self, reason: &str) {
+        let mut args = FluentArgs::new();
+        args.set("reason", localize_client_error_reason(&self.catalog, reason));
+        self.chat
+            .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
     }
 
     fn sync_chat_previews(&mut self, settle_headless: bool) {
@@ -1126,6 +1159,7 @@ impl ShellState {
                 self.error_banner = None;
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
+                self.chat_refresh_pending = None;
                 self.chat_pending_attachments.clear();
                 self.chat_preview_cache.clear_in_flight();
                 self.transcript_panel.set_cut_pending(false);
@@ -1225,6 +1259,7 @@ impl ShellState {
                 self.media_tools_pending_projects.clear();
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
+                self.chat_refresh_pending = None;
                 self.chat_pending_attachments.clear();
                 self.chat_mock_config_check_pending = false;
                 self.transcript_find_open = false;
@@ -1300,6 +1335,9 @@ impl ShellState {
                     self.transcript_undo_pending = false;
                     self.transcript_panel.set_error(None);
                     self.transcript_panel.set_notice(None);
+                    // Opening the open Project again replaces the WebSocket, and what the agent
+                    // streamed in between is not sent again.
+                    self.request_chat_refresh();
                 }
                 self.recent_projects = recent_projects;
                 self.active_mirror = active_mirror;
@@ -1367,6 +1405,7 @@ impl ShellState {
                     self.transcript_find_active_match = None;
                     self.chat_submit_pending = false;
                     self.chat_pending_prompt = None;
+                    self.chat_refresh_pending = None;
                     self.chat_pending_attachments.clear();
                     self.chat_mock_config_check_pending = false;
                     self.chat_preview_cache.clear_all();
@@ -1843,19 +1882,32 @@ impl ShellState {
             }
             BridgeEvent::ChatStateLoaded {
                 project_dir,
-                threads,
+                listing,
                 active_thread,
                 active_skills,
+                error,
             } => {
                 if self
                     .active_mirror
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    self.chat.set_threads(threads);
+                    if let Some(listing) = listing {
+                        self.chat.set_listing(listing);
+                    }
                     self.chat.set_active_skills(active_skills);
-                    if let Some(thread) = active_thread {
-                        self.chat.select_loaded_thread(thread);
+                    // The person may have opened another thread since this one was asked for.
+                    if let Some(snapshot) = active_thread
+                        && self
+                            .chat
+                            .active_thread()
+                            .is_none_or(|active| active.id == snapshot.thread.id)
+                    {
+                        self.chat
+                            .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
+                    }
+                    if let Some(reason) = error {
+                        self.show_chat_error(&reason);
                     }
                     self.sync_chat_previews(false);
                     self.request_chat_agent_check(false);
@@ -1917,24 +1969,58 @@ impl ShellState {
             }
             BridgeEvent::ChatThreadSelected {
                 project_dir,
-                thread,
-                threads,
+                snapshot,
+                listing,
             } => {
                 if self
                     .active_mirror
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    self.chat.set_threads(threads);
-                    self.chat.select_loaded_thread(thread);
+                    self.apply_chat_listing(listing, &snapshot.thread);
+                    self.chat
+                        .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
                     self.sync_chat_previews(false);
                 }
                 return;
             }
+            BridgeEvent::ChatThreadRefreshed {
+                project_dir,
+                thread_id,
+                result,
+            } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                {
+                    if self.chat_refresh_pending.as_ref() == Some(&thread_id) {
+                        self.chat_refresh_pending = None;
+                    }
+                    let is_open = self
+                        .chat
+                        .active_thread()
+                        .is_some_and(|active| active.id == thread_id);
+                    match result {
+                        Ok(snapshot) => {
+                            if self.chat.refresh_active_thread(snapshot) {
+                                self.sync_chat_previews(false);
+                            }
+                        }
+                        Err(reason) if is_open => self.show_chat_error(&reason),
+                        Err(_) => {}
+                    }
+                }
+                return;
+            }
+            BridgeEvent::ChatEventsMissed => {
+                self.request_chat_refresh();
+                return;
+            }
             BridgeEvent::ChatPromptSubmitted {
                 project_dir,
-                thread,
-                threads,
+                snapshot,
+                listing,
                 ack,
                 prompt,
             } => {
@@ -1946,21 +2032,17 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    let persisted_attachments = thread
-                        .turns
-                        .iter()
-                        .find(|turn| turn.turn_id == ack.turn_id)
-                        .map(|turn| turn.attachments.clone())
-                        .unwrap_or_default();
-                    let thread_profile = thread.profile;
-                    let needs_select = self
+                    self.apply_chat_listing(listing, &snapshot.thread);
+                    let thread_profile = snapshot.thread.profile;
+                    if self
                         .chat
                         .active_thread()
-                        .is_none_or(|existing| existing.id != thread.id);
-                    self.chat.set_threads(threads);
-                    if needs_select {
-                        self.chat.select_loaded_thread(thread);
+                        .is_none_or(|existing| existing.id != snapshot.thread.id)
+                    {
+                        self.chat
+                            .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
                     } else {
+                        self.chat.refresh_active_thread(snapshot);
                         self.chat.sync_active_thread_profile(thread_profile);
                     }
                     self.chat.begin_optimistic_turn(
@@ -1971,10 +2053,6 @@ impl ShellState {
                         String::new(),
                     );
                     self.chat_turn_just_sent = true;
-                    if !needs_select {
-                        self.chat
-                            .merge_turn_attachments(&ack.turn_id, persisted_attachments);
-                    }
                     if !pending_attachments.is_empty() {
                         let records: Vec<ChatAttachmentRecord> = pending_attachments
                             .iter()
@@ -1989,7 +2067,7 @@ impl ShellState {
             }
             BridgeEvent::ChatCancelAck {
                 project_dir,
-                thread_id: _,
+                thread_id,
                 cancelled,
             } => {
                 if self
@@ -1997,8 +2075,14 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                     && !cancelled
+                    && self
+                        .chat
+                        .active_thread()
+                        .is_some_and(|active| active.id == thread_id)
                 {
+                    // Nothing was running, whatever the pane shows.
                     self.chat.set_cancel_requested(false);
+                    self.request_chat_refresh();
                 }
                 return;
             }
@@ -2039,6 +2123,9 @@ impl ShellState {
                         .apply_agent_event(&thread_id, &turn_id, sequence, event)
                 {
                     self.sync_chat_previews(false);
+                }
+                if self.chat.take_refresh_request() {
+                    self.request_chat_refresh();
                 }
                 return;
             }
@@ -2339,8 +2426,7 @@ impl ShellState {
                     return;
                 }
                 if kind == BridgeActionErrorKind::ChatConfig {
-                    self.chat
-                        .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
+                    self.show_chat_error(&reason);
                     return;
                 }
                 if kind == BridgeActionErrorKind::Chat {
@@ -2359,8 +2445,7 @@ impl ShellState {
                         .restore_pending_attachments(pending_attachments);
                     self.chat_pending_attachments.clear();
                     self.chat.set_cancel_requested(false);
-                    self.chat
-                        .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
+                    self.show_chat_error(&reason);
                     return;
                 }
                 if kind == BridgeActionErrorKind::ListMediaTools {
@@ -10816,7 +10901,7 @@ mod tests {
 
     use super::*;
     use crate::chat::{
-        ChatAgentEvent, ChatStopReason, ChatThread, ChatToolCallStatus, ChatToolCallStep,
+        ChatAgentEvent, ChatStopReason, ChatThreadSnapshot, ChatToolCallStatus, ChatToolCallStep,
     };
     use crate::daemon::{ChatPromptAck, TestBridgeRecorder};
     use zonda_doc::{
@@ -10852,6 +10937,160 @@ mod tests {
             updated_at: "2026-12-15T00:00:00Z".to_string(),
             turns: Vec::new(),
         }
+    }
+
+    /// A shell showing `thread-a` with a running turn, and the commands it sends.
+    fn make_streaming_shell(project_dir: &Path) -> (ShellState, TestBridgeRecorder) {
+        let mut state = make_disconnected_shell(None);
+        let (bridge, mut recorder) = DaemonBridge::mock_for_test();
+        state.bridge = bridge;
+        state.active_mirror = Some(make_test_mirror(project_dir, "Streaming"));
+        let thread = make_test_thread(project_dir, "thread-a", ChatAgentProfile::Mock);
+        state.chat.select_loaded_thread(thread);
+        state.chat.begin_optimistic_turn("thread-a", "turn-1", 1, "go".into(), String::new());
+        recorder.drain_commands();
+        (state, recorder)
+    }
+
+    fn stream_event(state: &mut ShellState, project_dir: &Path, sequence: u64, event: ChatAgentEvent) {
+        state.apply_bridge_event(BridgeEvent::ChatAgentEvent {
+            project_dir: project_dir.to_path_buf(),
+            thread_id: "thread-a".to_string(),
+            turn_id: "turn-1".to_string(),
+            sequence,
+            event,
+        });
+    }
+
+    fn refreshed_threads(recorder: &mut TestBridgeRecorder) -> Vec<String> {
+        let commands = recorder.drain_commands().into_iter();
+        commands
+            .filter_map(|command| match command {
+                BridgeCommand::RefreshChatThread { thread_id } => Some(thread_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_open_chat_is_read_again_after_a_gap_and_at_the_end_but_not_for_each_chunk() {
+        let dir = PathBuf::from("/tmp/zonda-test-refresh");
+        let (mut state, mut recorder) = make_streaming_shell(&dir);
+        let say = |text: &str| ChatAgentEvent::MessageChunk { text: text.to_string() };
+
+        for sequence in 1..=20 {
+            stream_event(&mut state, &dir, sequence, say("a"));
+        }
+        assert!(refreshed_threads(&mut recorder).is_empty(), "nothing was missed");
+
+        stream_event(&mut state, &dir, 25, say("b"));
+        stream_event(&mut state, &dir, 30, say("c"));
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a"], "one read at a time");
+
+        state.apply_bridge_event(BridgeEvent::ChatThreadRefreshed {
+            project_dir: dir.clone(),
+            thread_id: "thread-a".to_string(),
+            result: Err("busy".to_string()),
+        });
+        assert!(state.chat.is_turn_running(), "a failed read takes nothing away");
+        assert!(state.chat.chat_error().is_some_and(|error| error.contains("busy")));
+        let stop_reason = ChatStopReason::EndTurn;
+        stream_event(&mut state, &dir, 31, ChatAgentEvent::TurnCompleted { stop_reason });
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a"]);
+    }
+
+    /// It comes over a new WebSocket, and the turn may have ended in between.
+    #[test]
+    fn the_open_chat_is_read_again_when_its_project_is_opened_again() {
+        let dir = PathBuf::from("/tmp/zonda-test-reopen");
+        let (mut state, mut recorder) = make_streaming_shell(&dir);
+        state.apply_bridge_event(BridgeEvent::ProjectsUpdated {
+            recent_projects: Vec::new(),
+            active_mirror: Some(make_test_mirror(&dir, "Streaming")),
+            ws_live: true,
+            command_registry: None,
+            plugins_catalog: None,
+            social_copy_catalog: None,
+            skills_catalog: None,
+            snapshots: None,
+        });
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a"]);
+        assert!(state.chat.is_turn_running(), "nothing is known until the answer");
+    }
+
+    #[test]
+    fn known_reasons_of_chat_errors_are_translated() {
+        let dir = PathBuf::from("/tmp/zonda-test-chat-error");
+        for kind in [BridgeActionErrorKind::Chat, BridgeActionErrorKind::ChatConfig] {
+            let (mut state, _recorder) = make_streaming_shell(&dir);
+            let reason = "no active project".to_string();
+            state.apply_bridge_event(BridgeEvent::ActionError { kind, reason });
+            let known = state.catalog.lookup("time-travel-err-no-active-project");
+            let shown = state.chat.chat_error().unwrap_or_default();
+            assert!(shown.contains(&known), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_failed_read_of_one_chat_says_nothing_about_another() {
+        let dir = PathBuf::from("/tmp/zonda-test-refresh-error");
+        let (mut state, mut recorder) = make_streaming_shell(&dir);
+        let failed = || BridgeEvent::ChatThreadRefreshed {
+            project_dir: dir.clone(),
+            thread_id: "thread-a".to_string(),
+            result: Err("busy".to_string()),
+        };
+        state.apply_bridge_event(BridgeEvent::ChatEventsMissed);
+        let other = make_test_thread(&dir, "thread-b", ChatAgentProfile::Mock);
+        state.chat.select_loaded_thread(other);
+        state.apply_bridge_event(BridgeEvent::ChatEventsMissed);
+        assert_eq!(refreshed_threads(&mut recorder), ["thread-a", "thread-b"]);
+
+        state.apply_bridge_event(failed());
+        assert_eq!(state.chat.chat_error(), None);
+        state.apply_bridge_event(BridgeEvent::ChatEventsMissed);
+        assert!(
+            refreshed_threads(&mut recorder).is_empty(),
+            "the open chat is still being read"
+        );
+    }
+
+    #[test]
+    fn a_late_answer_for_the_first_chat_does_not_close_the_one_opened_since() {
+        let dir = PathBuf::from("/tmp/zonda-test-late-state");
+        let (mut state, _recorder) = make_streaming_shell(&dir);
+        let other = make_test_thread(&dir, "thread-b", ChatAgentProfile::Mock);
+        state.apply_bridge_event(BridgeEvent::ChatStateLoaded {
+            project_dir: dir.clone(),
+            listing: None,
+            active_thread: Some(ChatThreadSnapshot {
+                thread: other,
+                live_sequence: None,
+            }),
+            active_skills: Vec::new(),
+            error: None,
+        });
+        let open = state.chat.active_thread().map(|thread| thread.id.as_str());
+        assert_eq!(open, Some("thread-a"));
+        assert!(state.chat.is_turn_running());
+    }
+
+    #[test]
+    fn a_chat_joins_the_list_on_screen_when_the_list_cannot_be_read() {
+        let dir = PathBuf::from("/tmp/zonda-test-unlisted");
+        let (mut state, _recorder) = make_streaming_shell(&dir);
+        for id in ["thread-a", "thread-b", "thread-b"] {
+            state.apply_bridge_event(BridgeEvent::ChatThreadSelected {
+                project_dir: dir.clone(),
+                snapshot: ChatThreadSnapshot {
+                    thread: make_test_thread(&dir, id, ChatAgentProfile::Mock),
+                    live_sequence: None,
+                },
+                listing: None,
+            });
+        }
+        let listed: Vec<&str> = state.chat.threads().iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(listed, ["thread-b", "thread-a"]);
     }
 
     #[test]
@@ -11052,8 +11291,11 @@ mod tests {
         let thread = make_test_thread(&proj, "thread-1", ChatAgentProfile::Mock);
         state.apply_bridge_event(BridgeEvent::ChatPromptSubmitted {
             project_dir: proj.clone(),
-            thread,
-            threads: Vec::new(),
+            snapshot: ChatThreadSnapshot {
+                thread,
+                live_sequence: None,
+            },
+            listing: None,
             ack: ChatPromptAck {
                 project_dir: proj.to_string_lossy().into_owned(),
                 thread_id: "thread-1".to_string(),

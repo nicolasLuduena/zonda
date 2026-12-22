@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, broadcast};
@@ -14,7 +15,7 @@ use zonda_acp::{
     ExternalMcpRegistry, FallbackPermissionPolicy, MAX_ATTACHMENTS_PER_PROMPT, McpServerConfig,
     PermissionDecision, PermissionOptionKind, PermissionRequest, PromptContentBlock,
     REDACTED_VALUE, RenderedSessionContext, SecretRefKind, SessionConfigCategory,
-    SessionConfigState, StopReason, ToolCallRecord, ToolCallStatus, TurnDiffSummary, TurnItem,
+    SessionConfigState, StopReason, ToolCallRecord, TurnDiffSummary, TurnItem,
     TurnSnapshotContext, TurnSnapshotLink, TurnStatus, build_zonda_mcp_server_config,
     encode_attachment_from_path, encode_text_attachment, estimate_file_attachment_wire_bytes,
     estimate_text_attachment_wire_bytes, generate_thread_id, install_managed_agent,
@@ -27,6 +28,9 @@ use zonda_doc::{
 use zonda_media::MediaError;
 
 use crate::error::DaemonError;
+use crate::live_turn::{
+    EndedTurn, LiveTurn, LiveTurnSlot, TurnEnd, TurnStream, UnsavedTurn, end_abandoned_turns,
+};
 use crate::mcp::MCP_ENDPOINT_PATH;
 use crate::protocol::{
     ChatAgentInstallRequest, ChatAgentState, ChatAgentStatusRequest, ChatAgentStatusResponse,
@@ -35,11 +39,18 @@ use crate::protocol::{
     ChatSetConfigResponse, ChatStartRequest, ChatThreadListResponse, ChatThreadResponse,
     WsServerMessage,
 };
-use crate::security::SecurityState;
+use crate::security::{McpSessionToken, SecurityState};
 use crate::time::now_rfc3339;
 
 const CLOSE_TASK_GRACE: Duration = Duration::from_secs(2);
-const MAX_STEPS_PER_TURN: usize = 512;
+
+/// How long the chat file may trail a running turn: what is streamed in that time is lost if the
+/// daemon is killed. Every save writes the whole chat, so a long one waits longer and saving
+/// never writes more than [`PROGRESS_BYTES_PER_SEC`]; at the 4 MiB limit that is 4 seconds.
+const PROGRESS_SAVE_PAUSE: Duration = Duration::from_millis(500);
+const PROGRESS_BYTES_PER_SEC: u64 = 1024 * 1024;
+/// Room a running turn leaves in its chat file for how it ends.
+const TURN_END_BYTES: usize = 1024;
 
 /// Async callback invoked by [`ChatManager`] upon completion of a mutating AI turn to capture
 /// the automatic post-turn `.zonda/history.db` Time Travel Snapshot and compute its structured
@@ -91,12 +102,26 @@ struct InFlightTurn {
 struct ActiveThreadRuntime {
     turn_start_lock: Mutex<()>,
     profile: Mutex<Option<AgentProfile>>,
-    acp: Mutex<Option<Arc<AcpSession>>>,
+    acp: StdMutex<Option<Arc<AcpSession>>>,
+    /// Lets the agent in `acp`, or the one being started, use Zonda's tools.
+    mcp_token: StdMutex<Option<McpSessionToken>>,
     last_external_mcp_configs: Mutex<Option<Vec<McpServerConfig>>>,
     active_external_mcp_secrets: Mutex<Vec<String>>,
     in_flight: Mutex<Option<InFlightTurn>>,
     turn_mutation: Mutex<Option<TurnMutationState>>,
-    store_lock: Mutex<()>,
+    /// Held to read or write the chat file. Whoever holds it sees file and running turn agree:
+    /// `live_turn` is set and ended only while holding it. [`AbandonedTurnGuard`] alone does not,
+    /// because it saves nothing.
+    store_lock: Arc<Mutex<()>>,
+    live_turn: LiveTurnSlot,
+    /// A turn that ended but could not be written to the chat file. Reads get it from here, and
+    /// each of them tries to write it again.
+    unsaved_turn: Mutex<Option<UnsavedTurn>>,
+    /// Set for good when the chat is closed: the runtime starts nothing any more, and the chat's
+    /// next use gets a new one.
+    is_closing: AtomicBool,
+    /// Held while the runtime is torn down, so that whoever closes the chat as well waits.
+    teardown_lock: Mutex<()>,
 }
 
 impl ActiveThreadRuntime {
@@ -104,12 +129,69 @@ impl ActiveThreadRuntime {
         Self {
             turn_start_lock: Mutex::new(()),
             profile: Mutex::new(profile),
-            acp: Mutex::new(None),
+            acp: StdMutex::new(None),
+            mcp_token: StdMutex::new(None),
             last_external_mcp_configs: Mutex::new(None),
             active_external_mcp_secrets: Mutex::new(Vec::new()),
             in_flight: Mutex::new(None),
             turn_mutation: Mutex::new(None),
-            store_lock: Mutex::new(()),
+            store_lock: Arc::default(),
+            live_turn: LiveTurnSlot::default(),
+            unsaved_turn: Mutex::new(None),
+            is_closing: AtomicBool::new(false),
+            teardown_lock: Mutex::new(()),
+        }
+    }
+
+    fn acp(&self) -> StdMutexGuard<'_, Option<Arc<AcpSession>>> {
+        self.acp.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_mcp_token(&self, token: Option<McpSessionToken>) {
+        *self
+            .mcp_token
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = token;
+    }
+
+    /// Forgets the agent session and what belongs to it. The caller shuts it down.
+    async fn take_session(&self) -> Option<Arc<AcpSession>> {
+        let session = self.acp().take();
+        self.set_mcp_token(None);
+        *self.last_external_mcp_configs.lock().await = None;
+        self.active_external_mcp_secrets.lock().await.clear();
+        session
+    }
+
+    fn ensure_open(&self) -> Result<(), DaemonError> {
+        if self.is_closing.load(Ordering::SeqCst) {
+            return Err(DaemonError::Acp(AcpError::SessionClosed));
+        }
+        Ok(())
+    }
+}
+
+/// Forgets the running turn when the task that starts or drives it goes away without ending it
+/// (the client hung up on a slow start, or a panic). The next read then finds a turn nobody runs
+/// and ends it. The agent goes as well: it may have the prompt, or half of it.
+struct AbandonedTurnGuard {
+    runtime: Arc<ActiveThreadRuntime>,
+    turn_id: String,
+}
+
+impl Drop for AbandonedTurnGuard {
+    fn drop(&mut self) {
+        if self.runtime.live_turn.take(&self.turn_id).is_none() {
+            return;
+        }
+        drop(self.runtime.acp().take());
+        self.runtime.set_mcp_token(None);
+        if let Ok(mut mutation) = self.runtime.turn_mutation.try_lock()
+            && mutation
+                .as_ref()
+                .is_some_and(|m| m.turn_id == self.turn_id)
+        {
+            *mutation = None;
         }
     }
 }
@@ -155,35 +237,18 @@ impl ChatManager {
     /// Shuts down cached idle ACP sessions (without interrupting active turns) so updated
     /// External MCP Server configurations apply cleanly on the next prompt.
     pub async fn invalidate_idle_sessions(&self) {
-        let entries: Vec<((PathBuf, String), Arc<ActiveThreadRuntime>)> = {
+        let runtimes: Vec<Arc<ActiveThreadRuntime>> = {
             let map = self.threads.lock().await;
-            map.iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
+            map.values().cloned().collect()
         };
-        for ((canonical_project, thread_id), runtime) in entries {
+        for runtime in runtimes {
             let Ok(_start_guard) = runtime.turn_start_lock.try_lock() else {
                 continue;
             };
             if has_active_turn(&runtime).await {
                 continue;
             }
-            let cached = {
-                let mut guard = runtime.acp.lock().await;
-                guard.take()
-            };
-            {
-                let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
-                *cfg_guard = None;
-            }
-            {
-                let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
-                sec_guard.clear();
-            }
-            if let Some(session) = cached {
-                if let Some(sec) = &self.mcp_security {
-                    sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
-                }
+            if let Some(session) = runtime.take_session().await {
                 let _ = session.shutdown().await;
             }
         }
@@ -483,6 +548,7 @@ impl ChatManager {
         Ok(ChatThreadResponse {
             project_dir: project_str,
             thread,
+            live_sequence: None,
         })
     }
 
@@ -491,10 +557,12 @@ impl ChatManager {
         canonical_project: &Path,
     ) -> Result<ChatThreadListResponse, DaemonError> {
         let store = ChatStore::new(canonical_project)?;
-        let threads = store.list_threads()?;
+        let scan = store.scan_threads()?;
         Ok(ChatThreadListResponse {
             project_dir: canonical_project.to_string_lossy().into_owned(),
-            threads,
+            threads: scan.threads,
+            unreadable: scan.unreadable,
+            more_unreadable: scan.more_unreadable,
         })
     }
 
@@ -503,13 +571,39 @@ impl ChatManager {
         canonical_project: &Path,
         thread_id: &str,
     ) -> Result<ChatThreadResponse, DaemonError> {
-        validate_thread_id(thread_id)?;
         let store = ChatStore::new(canonical_project)?;
-        let thread = store.load_thread(thread_id)?;
+        let (thread, live_sequence) = self
+            .load_thread_as_running(canonical_project, &store, thread_id)
+            .await?;
         Ok(ChatThreadResponse {
             project_dir: canonical_project.to_string_lossy().into_owned(),
             thread,
+            live_sequence,
         })
+    }
+
+    /// Like [`load_current_thread`], for a thread that may have no runtime.
+    async fn load_thread_as_running(
+        &self,
+        canonical_project: &Path,
+        store: &ChatStore,
+        thread_id: &str,
+    ) -> Result<(ChatThread, Option<u64>), DaemonError> {
+        validate_thread_id(thread_id)?;
+        let key = (canonical_project.to_path_buf(), thread_id.to_string());
+        let existing = self.threads.lock().await.get(&key).cloned();
+        let runtime = match existing {
+            Some(runtime) => runtime,
+            None => {
+                let thread = store.load_thread(thread_id)?;
+                if thread.turns.iter().all(|t| t.status != TurnStatus::Running) {
+                    return Ok((thread, None));
+                }
+                self.get_or_insert_runtime(canonical_project, thread_id, None)
+                    .await
+            }
+        };
+        Ok(load_current_thread(&runtime, store, thread_id).await?)
     }
 
     /// Updates a thread's live ACP session config option and/or fallback permission policy,
@@ -549,6 +643,7 @@ impl ChatManager {
             .await;
         // Serialize config updates with prompt setup and other config updates on this thread.
         let _start_guard = runtime.turn_start_lock.lock().await;
+        runtime.ensure_open()?;
 
         let thread = {
             let _store_guard = runtime.store_lock.lock().await;
@@ -705,14 +800,7 @@ impl ChatManager {
         let (session, mut session_config, preferences) = match outcome {
             Ok(triple) => triple,
             Err(err) => {
-                rollback_respawned_session(
-                    &runtime,
-                    self.mcp_security.as_ref(),
-                    canonical_project,
-                    &req.thread_id,
-                    force_respawn,
-                )
-                .await;
+                rollback_respawned_session(&runtime, force_respawn).await;
                 return Err(scrub_daemon_error_secrets(err, &scrub_secrets));
             }
         };
@@ -831,6 +919,7 @@ impl ChatManager {
         {
             let key = (canonical_project.to_path_buf(), req.thread_id.clone());
             let mut map = self.threads.lock().await;
+            runtime.ensure_open()?;
             map.entry(key).or_insert_with(|| Arc::clone(&runtime));
         }
 
@@ -845,11 +934,7 @@ impl ChatManager {
             }
         }
 
-        // Load persisted thread under per-thread store lock so restarts reload cleanly.
-        let mut thread = {
-            let _store_guard = runtime.store_lock.lock().await;
-            store.load_thread(&req.thread_id)?
-        };
+        let (mut thread, _) = load_current_thread(&runtime, &store, &req.thread_id).await?;
 
         // Resolve user-scoped External MCP Servers strictly in memory BEFORE saving the Running
         // turn so missing secrets fail cleanly without mutating the thread or crashing zondad.
@@ -916,22 +1001,43 @@ impl ChatManager {
             diff_summary: None,
         };
 
-        let saved_bytes = {
+        let stream = TurnStream {
+            store: store.clone(),
+            project_dir: project_str.clone(),
+            thread_id: req.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            ws_tx,
+        };
+        let (saved_bytes, abandoned_guard) = {
             let _store_guard = runtime.store_lock.lock().await;
+            // Closing ends the running turn under this lock, so it either sees this one or is seen.
+            runtime.ensure_open()?;
             thread.profile = effective_profile.kind;
             thread.updated_at = now_rfc3339();
             thread.turns.push(initial_turn.clone());
             let _ = store.save_thread(&thread)?;
-            serde_json::to_string_pretty(&thread)
+            let saved_bytes = serde_json::to_string_pretty(&thread)
                 .map(|s| s.len().saturating_add(1))
-                .unwrap_or(DEFAULT_MAX_CHAT_FILE_BYTES)
+                .unwrap_or(DEFAULT_MAX_CHAT_FILE_BYTES);
+            runtime.live_turn.set(LiveTurn::new(
+                initial_turn,
+                DEFAULT_MAX_CHAT_FILE_BYTES
+                    .saturating_sub(saved_bytes)
+                    .saturating_sub(TURN_END_BYTES),
+                scrub_secrets.clone(),
+                stream.clone(),
+            ));
+            let abandoned_guard = AbandonedTurnGuard {
+                runtime: Arc::clone(&runtime),
+                turn_id: turn_id.clone(),
+            };
+            (saved_bytes, abandoned_guard)
         };
         // Commit the candidate profile only after the turn was saved within thread limits.
         {
             let mut profile_guard = runtime.profile.lock().await;
             *profile_guard = Some(effective_profile.clone());
         }
-        let mut turn_byte_budget = DEFAULT_MAX_CHAT_FILE_BYTES.saturating_sub(saved_bytes);
 
         // Initialize turn mutation tracking BEFORE starting the ACP turn so immediate MCP tool
         // calls correlate cleanly with this turn.
@@ -1008,53 +1114,52 @@ impl ChatManager {
                         *mut_guard = None;
                     }
                 }
-                rollback_respawned_session(
-                    &runtime,
-                    self.mcp_security.as_ref(),
-                    canonical_project,
-                    &req.thread_id,
-                    force_respawn,
-                )
-                .await;
+                rollback_respawned_session(&runtime, force_respawn).await;
                 let _store_guard = runtime.store_lock.lock().await;
-                let _ = store.save_thread(&previous_thread);
+                // A turn that is no longer there was closed meanwhile and is saved as ended.
+                if runtime.live_turn.take(&turn_id).is_some() {
+                    let _ = store.save_thread(&previous_thread);
+                }
                 let mut profile_guard = runtime.profile.lock().await;
                 *profile_guard = previous_profile;
                 return Err(scrub_daemon_error_secrets(err, &scrub_secrets));
             }
         };
         let turn_secrets = active_and_resolved_secrets(&runtime, &external_mcp_secrets).await;
-        let mut initial_turn = initial_turn;
-        turn_byte_budget =
-            turn_byte_budget.saturating_sub(json_pretty_byte_cost(&attachment_records));
-        initial_turn.attachments = attachment_records;
+        let is_wanted = runtime
+            .live_turn
+            .with(&turn_id, |live| {
+                live.max_output_bytes = live
+                    .max_output_bytes
+                    .saturating_sub(json_pretty_byte_cost(&attachment_records));
+                live.turn.attachments = attachment_records;
+                live.secrets.clone_from(&turn_secrets);
+            })
+            .is_some();
+        if !is_wanted {
+            // The chat was closed while the agent was starting.
+            drop(turn_handle);
+            teardown_runtime(&runtime).await;
+            return Err(DaemonError::Acp(AcpError::SessionClosed));
+        }
 
         let runtime_bg = Arc::clone(&runtime);
         let session_bg = Arc::clone(&session);
         let project_path_bg = canonical_project.to_path_buf();
-        let project_dir_bg = project_str.clone();
-        let thread_id_bg = req.thread_id.clone();
-        let turn_id_bg = turn_id.clone();
-        let mcp_security_bg = self.mcp_security.clone();
 
         // Hold `in_flight` across `tokio::spawn` (non-blocking) so a fast-completing turn task
         // cannot clear `in_flight` before this slot is populated.
         {
             let mut in_flight = runtime.in_flight.lock().await;
             let task = tokio::spawn(async move {
+                let _abandoned_guard = abandoned_guard;
                 drive_turn_stream(
                     runtime_bg,
                     session_bg,
-                    store,
+                    stream,
                     project_path_bg,
-                    project_dir_bg,
-                    thread_id_bg,
-                    turn_id_bg,
-                    initial_turn,
-                    turn_byte_budget,
+                    progress_pause(saved_bytes as u64),
                     turn_handle,
-                    ws_tx,
-                    mcp_security_bg,
                     turn_secrets,
                     post_turn_snapshot,
                 )
@@ -1111,7 +1216,8 @@ impl ChatManager {
 
         // Verify thread exists on disk so missing threads return 404 consistently.
         let store = ChatStore::new(canonical_project)?;
-        let _ = store.load_thread(thread_id)?;
+        self.load_thread_as_running(canonical_project, &store, thread_id)
+            .await?;
         Ok(ChatCancelResponse {
             project_dir: project_str,
             thread_id: thread_id.to_string(),
@@ -1184,6 +1290,7 @@ impl ChatManager {
         })
     }
 
+    /// Has to run to its end: a chat that is only half closed starts nothing any more.
     pub async fn close_thread(
         &self,
         canonical_project: &Path,
@@ -1191,17 +1298,31 @@ impl ChatManager {
     ) -> Result<ChatCloseResponse, DaemonError> {
         validate_thread_id(thread_id)?;
         let key = (canonical_project.to_path_buf(), thread_id.to_string());
+        // The runtime stays in the map until its turn is saved, so that nobody reading the chat
+        // meanwhile takes the turn for one that a dead daemon left behind.
         let runtime_opt = {
-            let mut map = self.threads.lock().await;
-            map.remove(&key)
+            let map = self.threads.lock().await;
+            map.get(&key).cloned().inspect(|runtime| {
+                runtime.is_closing.store(true, Ordering::SeqCst);
+            })
         };
 
         let project_str = canonical_project.to_string_lossy().into_owned();
         if let Some(runtime) = runtime_opt {
-            if let Some(sec) = &self.mcp_security {
-                sec.revoke_mcp_session_tokens(canonical_project, thread_id);
-            }
             teardown_runtime(&runtime).await;
+            let unsaved_turn = runtime.unsaved_turn.lock().await.take();
+            {
+                let mut map = self.threads.lock().await;
+                if map.get(&key).is_some_and(|known| Arc::ptr_eq(known, &runtime)) {
+                    map.remove(&key);
+                }
+                if unsaved_turn.is_some() {
+                    let runtime = map
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(ActiveThreadRuntime::new(None)));
+                    *runtime.unsaved_turn.lock().await = unsaved_turn;
+                }
+            }
             return Ok(ChatCloseResponse {
                 project_dir: project_str,
                 thread_id: thread_id.to_string(),
@@ -1249,7 +1370,7 @@ impl ChatManager {
             if runtime_has_active_turn(&runtime).await {
                 return true;
             }
-            if runtime.acp.lock().await.is_some() {
+            if runtime.acp().is_some() {
                 return true;
             }
         }
@@ -1257,7 +1378,7 @@ impl ChatManager {
     }
 
     /// Removes idle cached thread runtime entries for `canonical_project` (only those with no
-    /// active/starting turn and no live ACP subprocess).
+    /// active/starting turn, no live ACP subprocess and no turn that still has to be saved).
     pub async fn cleanup_idle_threads_for_project(&self, canonical_project: &Path) {
         let candidates: Vec<((PathBuf, String), Arc<ActiveThreadRuntime>)> = {
             let map = self.threads.lock().await;
@@ -1269,8 +1390,9 @@ impl ChatManager {
         let mut removable = Vec::new();
         for (key, runtime) in candidates {
             let has_active_turn = runtime_has_active_turn(&runtime).await;
-            let has_acp = runtime.acp.lock().await.is_some();
-            if !has_active_turn && !has_acp {
+            let has_acp = runtime.acp().is_some();
+            let has_unsaved_turn = runtime.unsaved_turn.lock().await.is_some();
+            if !has_active_turn && !has_acp && !has_unsaved_turn {
                 removable.push(key);
             }
         }
@@ -1299,12 +1421,16 @@ impl ChatManager {
             sec.revoke_all_mcp_session_tokens();
         }
         let runtimes: Vec<Arc<ActiveThreadRuntime>> = {
-            let mut map = self.threads.lock().await;
-            std::mem::take(&mut *map).into_values().collect()
+            let map = self.threads.lock().await;
+            map.values()
+                .inspect(|runtime| runtime.is_closing.store(true, Ordering::SeqCst))
+                .cloned()
+                .collect()
         };
         for runtime in runtimes {
             teardown_runtime(&runtime).await;
         }
+        self.threads.lock().await.clear();
         self.project_turn_gates.lock().await.clear();
     }
 }
@@ -1331,22 +1457,9 @@ fn resolve_profile(
     Ok(profile)
 }
 
-async fn rollback_respawned_session(
-    runtime: &ActiveThreadRuntime,
-    mcp_security: Option<&SecurityState>,
-    canonical_project: &Path,
-    thread_id: &str,
-    force_respawn: bool,
-) {
-    if force_respawn {
-        if let Some(stale) = runtime.acp.lock().await.take() {
-            let _ = stale.shutdown().await;
-        }
-        *runtime.last_external_mcp_configs.lock().await = None;
-        runtime.active_external_mcp_secrets.lock().await.clear();
-        if let Some(sec) = mcp_security {
-            sec.revoke_mcp_session_tokens(canonical_project, thread_id);
-        }
+async fn rollback_respawned_session(runtime: &ActiveThreadRuntime, force_respawn: bool) {
+    if force_respawn && let Some(stale) = runtime.take_session().await {
+        let _ = stale.shutdown().await;
     }
 }
 
@@ -1364,7 +1477,7 @@ async fn ensure_live_session(
     force_respawn: bool,
 ) -> Result<Arc<AcpSession>, DaemonError> {
     let old_session = {
-        let mut guard = runtime.acp.lock().await;
+        let mut guard = runtime.acp();
         if !force_respawn && let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
@@ -1385,12 +1498,16 @@ async fn ensure_live_session(
         Some(sec) => {
             let session_token =
                 sec.issue_mcp_session_token(canonical_project.to_path_buf(), thread_id.to_string())?;
+            let server_token = session_token.as_str().to_string();
+            runtime.set_mcp_token(Some(session_token));
+            // Closing revokes the token it finds; it may have looked before there was one.
+            runtime.ensure_open().inspect_err(|_| runtime.set_mcp_token(None))?;
             let url = format!(
                 "http://127.0.0.1:{}{}",
                 sec.expected_port(),
                 MCP_ENDPOINT_PATH
             );
-            let cfg = build_zonda_mcp_server_config(&url, &session_token)?;
+            let cfg = build_zonda_mcp_server_config(&url, &server_token)?;
             vec![cfg]
         }
         None => Vec::new(),
@@ -1403,18 +1520,14 @@ async fn ensure_live_session(
         {
         Ok(session) => Arc::new(session),
         Err(err) => {
-            if let Some(sec) = mcp_security {
-                sec.revoke_mcp_session_tokens(canonical_project, thread_id);
-            }
+            runtime.set_mcp_token(None);
             let scrub = merge_secret_lists(&prior_secrets, external_mcp_secrets);
             return Err(DaemonError::Acp(scrub_acp_error_secrets(err, &scrub)));
         }
     };
     replay_saved_preferences(&spawned, preferences).await;
-    if !spawned.initialize_result().supports_mcp_http
-        && let Some(sec) = mcp_security
-    {
-        sec.revoke_mcp_session_tokens(canonical_project, thread_id);
+    if !spawned.initialize_result().supports_mcp_http {
+        runtime.set_mcp_token(None);
     }
     {
         let mut cfg_guard = runtime.last_external_mcp_configs.lock().await;
@@ -1424,8 +1537,13 @@ async fn ensure_live_session(
         let mut sec_guard = runtime.active_external_mcp_secrets.lock().await;
         *sec_guard = external_mcp_secrets.to_vec();
     }
-    let mut guard = runtime.acp.lock().await;
-    *guard = Some(Arc::clone(&spawned));
+    *runtime.acp() = Some(Arc::clone(&spawned));
+    if let Err(closed) = runtime.ensure_open() {
+        // Closing may have looked for a session before there was one.
+        let _ = runtime.take_session().await;
+        let _ = spawned.shutdown().await;
+        return Err(closed);
+    }
     Ok(spawned)
 }
 
@@ -1495,6 +1613,64 @@ fn offset_after_redaction(redactions: &[Redaction], offset: usize) -> usize {
 
 fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
     redact_string_secrets(text, secrets);
+}
+
+/// How much of a secret has to be at the end of a text to be taken for its start: this many
+/// bytes, or half of a short secret. Less gives nothing away, and most texts end in the first
+/// letter of some secret.
+const MIN_PARTIAL_SECRET_BYTES: usize = 4;
+
+/// Cuts the start of a secret off the end of `text`: the agent may still be streaming the rest.
+/// This has to happen before secrets are redacted. The start of one may be the whole of another,
+/// and with a marker in its place nobody would recognise what follows.
+fn hold_back_partial_secret(text: &mut String, secrets: &[String]) {
+    let is_partial = |start: usize| {
+        let tail = text.get(start..).unwrap_or("");
+        secrets.iter().any(|secret| {
+            secret.len() > tail.len()
+                && tail.len() >= MIN_PARTIAL_SECRET_BYTES.min(secret.len().div_ceil(2))
+                && secret.starts_with(tail)
+        })
+    };
+    let longest = secrets.iter().map(String::len).max().unwrap_or(0);
+    let from = text.len().saturating_sub(longest);
+    let Some(mut cut) = (from..text.len()).find(|&start| is_partial(start)) else {
+        return;
+    };
+    // A whole secret that ends in the start of another one must not be cut in two: what is left
+    // would not be recognised either.
+    let whole_secret_across = |cut: usize| {
+        (cut.saturating_sub(longest)..cut).find(|&start| {
+            let rest = text.get(start..).unwrap_or("");
+            secrets.iter().any(|secret| {
+                start.saturating_add(secret.len()) > cut && rest.starts_with(secret.as_str())
+            })
+        })
+    };
+    while let Some(start) = whole_secret_across(cut) {
+        cut = start;
+    }
+    text.truncate(cut);
+}
+
+/// Prepares a running turn for the disk: without secrets, and without the start of one that is
+/// still arriving.
+pub(crate) fn scrub_unfinished_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
+    if secrets.is_empty() {
+        return;
+    }
+    hold_back_partial_secret(&mut turn.assistant_text, secrets);
+    if let Some(thought) = turn.thought_text.as_mut() {
+        hold_back_partial_secret(thought, secrets);
+    }
+    let end = turn.assistant_text.len() as u64;
+    for step in &mut turn.steps {
+        if let Some(offset) = step.text_offset.as_mut() {
+            *offset = end.min(*offset);
+        }
+        for_each_step_text(step, &mut |text| hold_back_partial_secret(text, secrets));
+    }
+    scrub_turn_secrets(turn, secrets);
 }
 
 /// Replaces every secret in `text` and returns what was replaced, in text order.
@@ -1567,18 +1743,23 @@ fn redact_string_secrets(text: &mut String, secrets: &[String]) -> Vec<Redaction
 }
 
 fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
+    for_each_json_text(value, &mut |text| scrub_string_secrets(text, secrets));
+}
+
+/// Changes every string in `value`, object keys included.
+fn for_each_json_text(value: &mut serde_json::Value, change: &mut impl FnMut(&mut String)) {
     match value {
-        serde_json::Value::String(s) => scrub_string_secrets(s, secrets),
+        serde_json::Value::String(s) => change(s),
         serde_json::Value::Array(arr) => {
             for item in arr {
-                scrub_json_value_secrets(item, secrets);
+                for_each_json_text(item, change);
             }
         }
         serde_json::Value::Object(map) => {
             let old = std::mem::take(map);
             for (mut k, mut v) in old {
-                scrub_string_secrets(&mut k, secrets);
-                scrub_json_value_secrets(&mut v, secrets);
+                change(&mut k);
+                for_each_json_text(&mut v, change);
                 map.insert(k, v);
             }
         }
@@ -1586,7 +1767,19 @@ fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
     }
 }
 
-fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
+/// Changes every text in `step` but its id, which later updates of the step refer to.
+fn for_each_step_text(step: &mut ToolCallRecord, change: &mut impl FnMut(&mut String)) {
+    change(&mut step.title);
+    if let Some(kind) = step.kind.as_mut() {
+        change(kind);
+    }
+    let payloads = [step.raw_input.as_mut(), step.raw_output.as_mut()];
+    for payload in payloads.into_iter().flatten() {
+        for_each_json_text(payload, change);
+    }
+}
+
+pub(crate) fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
     if secrets.is_empty() {
         return;
     }
@@ -1604,16 +1797,7 @@ fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
     }
     for step in &mut turn.steps {
         scrub_string_secrets(&mut step.tool_call_id, secrets);
-        scrub_string_secrets(&mut step.title, secrets);
-        if let Some(kind) = step.kind.as_mut() {
-            scrub_string_secrets(kind, secrets);
-        }
-        if let Some(raw_in) = step.raw_input.as_mut() {
-            scrub_json_value_secrets(raw_in, secrets);
-        }
-        if let Some(raw_out) = step.raw_output.as_mut() {
-            scrub_json_value_secrets(raw_out, secrets);
-        }
+        for_each_step_text(step, &mut |text| scrub_string_secrets(text, secrets));
     }
 }
 
@@ -1741,7 +1925,7 @@ fn scrub_session_config_secrets(config: &mut SessionConfigState, secrets: &[Stri
     }
 }
 
-fn scrub_non_message_agent_event(event: AgentEvent, secrets: &[String]) -> AgentEvent {
+pub(crate) fn scrub_non_message_agent_event(event: AgentEvent, secrets: &[String]) -> AgentEvent {
     if secrets.is_empty() {
         return event;
     }
@@ -2135,11 +2319,119 @@ async fn sync_preferences_from_session_config(
     thread.preferences
 }
 
+/// Loads a thread as it is right now: with the running turn as streamed so far, together with the
+/// sequence of the last event in it, with a turn that could not be saved, and with turns that a
+/// dead daemon left running ended.
+async fn load_current_thread(
+    runtime: &ActiveThreadRuntime,
+    store: &ChatStore,
+    thread_id: &str,
+) -> Result<(ChatThread, Option<u64>), AcpError> {
+    let _store_guard = runtime.store_lock.lock().await;
+    let mut thread = store.load_thread(thread_id)?;
+    {
+        let mut unsaved = runtime.unsaved_turn.lock().await;
+        if let Some(turn) = unsaved.take() {
+            *unsaved = turn.save_into(store, &mut thread);
+        }
+    }
+    let live = runtime.live_turn.snapshot();
+    let live_turn_id = live.as_ref().map(|(turn, _)| turn.turn_id.as_str());
+    let ended = end_abandoned_turns(&mut thread, live_turn_id);
+    if !ended.is_empty() {
+        save_reconciled_thread(store, &thread, &ended);
+    }
+    let live_sequence = live.map(|(turn, sequence)| {
+        upsert_turn(&mut thread, turn);
+        sequence
+    });
+    Ok((thread, live_sequence))
+}
+
+/// Saves a thread whose turns at `ended` were abandoned and are now ended. When that cannot be
+/// done the caller still has the thread, and the next read tries again.
+fn save_reconciled_thread(store: &ChatStore, thread: &ChatThread, ended: &[usize]) {
+    let saved = match store.save_thread(thread) {
+        Err(AcpError::FileTooLarge { .. }) => {
+            // `failed` alone is shorter than `running`, so this always fits. The text stays.
+            let mut compact = thread.clone();
+            for idx in ended {
+                if let Some(turn) = compact.turns.get_mut(*idx) {
+                    turn.stop_reason = None;
+                    turn.error = None;
+                    turn.completed_at = None;
+                }
+            }
+            store.save_thread(&compact)
+        }
+        other => other,
+    };
+    if let Err(err) = saved {
+        eprintln!(
+            "zondad error: failed to save interrupted turns of thread `{}`: {err}",
+            thread.id
+        );
+    }
+}
+
+fn progress_pause(chat_file_bytes: u64) -> Duration {
+    let millis = chat_file_bytes.saturating_mul(1000) / PROGRESS_BYTES_PER_SEC;
+    PROGRESS_SAVE_PAUSE.max(Duration::from_millis(millis))
+}
+
+/// Writes the running turn, as streamed so far, to the chat file. Returns the file's size.
+async fn save_progress(
+    runtime: &ActiveThreadRuntime,
+    stream: &TurnStream,
+) -> Result<u64, AcpError> {
+    // The write goes on when the turn is aborted, so it keeps the lock until it is done.
+    let store_guard = Arc::clone(&runtime.store_lock).lock_owned().await;
+    let Some(turn) = runtime.live_turn.checkpoint() else {
+        return Ok(0);
+    };
+    let stream = stream.clone();
+    let write = move || {
+        let _store_guard = store_guard;
+        let mut thread = stream.store.load_thread(&stream.thread_id)?;
+        upsert_turn(&mut thread, turn);
+        thread.updated_at = now_rfc3339();
+        let path = stream.store.save_thread(&thread)?;
+        std::fs::metadata(&path)
+            .map(|meta| meta.len())
+            .map_err(|source| AcpError::Io { path, source })
+    };
+    match tokio::task::spawn_blocking(write).await {
+        Ok(saved) => saved,
+        Err(err) => Err(AcpError::Io {
+            path: PathBuf::new(),
+            source: std::io::Error::other(err),
+        }),
+    }
+}
+
+/// Ends the running turn that `take` takes and saves it, as `end` unless the agent had already
+/// ended it. `None` means somebody else did so first.
+async fn end_live_turn(
+    runtime: &ActiveThreadRuntime,
+    take: impl FnOnce(&LiveTurnSlot) -> Option<LiveTurn>,
+    end: TurnEnd,
+) -> Option<EndedTurn> {
+    let _store_guard = runtime.store_lock.lock().await;
+    let mut ended = take(&runtime.live_turn)?.save_ended(end);
+    if let Some(turn) = ended.unsaved.take() {
+        *runtime.unsaved_turn.lock().await = Some(turn);
+    }
+    Some(ended)
+}
+
 async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
+    let _teardown_guard = runtime.teardown_lock.lock().await;
+    runtime.set_mcp_token(None);
     let in_flight = {
         let mut guard = runtime.in_flight.lock().await;
         guard.take()
     };
+    let mut unfinished = None;
     if let Some(active) = in_flight {
         let _ = active.session.cancel().await;
         let _ = active.session.shutdown().await;
@@ -2148,9 +2440,18 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
             .await
             .is_err()
         {
-            task.abort();
-            let _ = task.await;
+            unfinished = Some(task);
         }
+    }
+    // Still there when the turn did not stop in time or had not really started. Nobody else will
+    // save it now.
+    let cancelled = TurnEnd::stopped(StopReason::Cancelled);
+    if let Some(ended) = end_live_turn(runtime, LiveTurnSlot::take_any, cancelled).await {
+        ended.announce();
+    }
+    if let Some(task) = unfinished {
+        task.abort();
+        let _ = task.await;
     }
 
     {
@@ -2158,13 +2459,7 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
         *mut_guard = None;
     }
 
-    let cached_session = {
-        let mut guard = runtime.acp.lock().await;
-        guard.take()
-    };
-    *runtime.last_external_mcp_configs.lock().await = None;
-    runtime.active_external_mcp_secrets.lock().await.clear();
-    if let Some(session) = cached_session {
+    if let Some(session) = runtime.take_session().await {
         let _ = session.shutdown().await;
     }
 }
@@ -2173,56 +2468,75 @@ async fn teardown_runtime(runtime: &ActiveThreadRuntime) {
 async fn drive_turn_stream(
     runtime: Arc<ActiveThreadRuntime>,
     session: Arc<AcpSession>,
-    store: ChatStore,
+    stream: TurnStream,
     canonical_project: PathBuf,
-    project_dir: String,
-    thread_id: String,
-    turn_id: String,
-    mut turn: ChatTurn,
-    turn_byte_budget: usize,
+    mut save_pause: Duration,
     mut handle: zonda_acp::PromptTurnHandle,
-    ws_tx: broadcast::Sender<WsServerMessage>,
-    mcp_security: Option<SecurityState>,
     external_mcp_secrets: Vec<String>,
     post_turn_snapshot: Option<PostTurnSnapshotCallback>,
 ) {
-    let mut sequence: u64 = 0;
-    let mut accumulated_bytes: usize = 0;
-    let mut terminal_event: Option<AgentEvent> = None;
-    let mut drop_session = false;
+    let TurnStream {
+        store,
+        project_dir,
+        thread_id,
+        turn_id,
+        ws_tx,
+    } = &stream;
+    let mut next_save = tokio::time::Instant::now() + save_pause;
+    // The attachments are not in the file yet.
+    let mut has_unsaved = runtime
+        .live_turn
+        .with(turn_id, |live| !live.turn.attachments.is_empty())
+        .unwrap_or(false);
+    let mut save_failed = false;
 
-    while let Some(item) = handle.next_item().await {
-        let item = match item {
-            Ok(TurnItem::Permission(mut request)) => {
+    let end = loop {
+        let item = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(next_save), if has_unsaved => {
+                match save_progress(&runtime, &stream).await {
+                    Ok(bytes) => {
+                        save_pause = progress_pause(bytes);
+                        has_unsaved = false;
+                    }
+                    Err(err) => {
+                        if !save_failed {
+                            eprintln!(
+                                "zondad error: failed to save progress of thread `{thread_id}`: {err}"
+                            );
+                        }
+                        save_failed = true;
+                    }
+                }
+                next_save = tokio::time::Instant::now() + save_pause;
+                continue;
+            }
+            item = handle.next_item() => item,
+        };
+        let event = match item {
+            Some(Ok(TurnItem::Permission(mut request))) => {
                 // Agents may leave the title out of the question; the step they announced for
                 // the same tool call carries it.
                 if request.title.is_none() {
-                    request.title = turn
-                        .steps
-                        .iter()
-                        .find(|step| step.tool_call_id == request.tool_call_id)
-                        .map(|step| step.title.clone());
+                    request.title = runtime
+                        .live_turn
+                        .with(turn_id, |live| {
+                            live.step(&request.tool_call_id)
+                                .map(|step| step.title.clone())
+                        })
+                        .flatten();
                 }
                 match try_cautious_auto_approve(
                     runtime.as_ref(),
-                    &store,
+                    store,
                     session.as_ref(),
-                    &thread_id,
+                    thread_id,
                     &request,
                 )
                 .await
                 {
                     AutoApproveOutcome::Approved => continue,
-                    AutoApproveOutcome::Failed(err) => {
-                        let err_msg = err.to_string();
-                        turn.status = TurnStatus::Failed;
-                        turn.stop_reason = Some(StopReason::Error);
-                        turn.error = Some(err_msg.clone());
-                        turn.completed_at = Some(now_rfc3339());
-                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                        drop_session = true;
-                        break;
-                    }
+                    AutoApproveOutcome::Failed(err) => break TurnEnd::failed(err.to_string()),
                     AutoApproveOutcome::Ask => {}
                 }
                 scrub_permission_request_secrets(&mut request, &external_mcp_secrets);
@@ -2234,289 +2548,51 @@ async fn drive_turn_stream(
                 });
                 continue;
             }
-            Ok(TurnItem::Event(event)) => Ok(event),
-            Err(err) => Err(err),
-        };
-        match item {
-            Ok(event) => match &event {
-                AgentEvent::MessageChunk { text } => {
-                    let delta = json_value_byte_cost(text);
-                    let next_total = accumulated_bytes.saturating_add(delta);
-                    if next_total > turn_byte_budget {
-                        let err_msg = format!(
-                            "ACP turn output exceeded remaining chat file budget ({turn_byte_budget} bytes)"
-                        );
-                        turn.status = TurnStatus::Failed;
-                        turn.stop_reason = Some(StopReason::Error);
-                        turn.error = Some(err_msg.clone());
-                        turn.completed_at = Some(now_rfc3339());
-                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                        drop_session = true;
-                        break;
-                    }
-                    accumulated_bytes = next_total;
-                    turn.assistant_text.push_str(text);
-                    sequence = sequence.saturating_add(1);
-                    let _ = ws_tx.send(WsServerMessage::AgentEvent {
-                        project_dir: project_dir.clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        sequence,
-                        event,
-                    });
-                }
-                AgentEvent::ThoughtChunk { text } => {
-                    let delta = json_value_byte_cost(text);
-                    let next_total = accumulated_bytes.saturating_add(delta);
-                    if next_total > turn_byte_budget {
-                        let err_msg = format!(
-                            "ACP turn output exceeded remaining chat file budget ({turn_byte_budget} bytes)"
-                        );
-                        turn.status = TurnStatus::Failed;
-                        turn.stop_reason = Some(StopReason::Error);
-                        turn.error = Some(err_msg.clone());
-                        turn.completed_at = Some(now_rfc3339());
-                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                        drop_session = true;
-                        break;
-                    }
-                    accumulated_bytes = next_total;
-                    turn.thought_text
-                        .get_or_insert_with(String::new)
-                        .push_str(text);
-                    sequence = sequence.saturating_add(1);
-                    let _ = ws_tx.send(WsServerMessage::AgentEvent {
-                        project_dir: project_dir.clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        sequence,
-                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
-                    });
-                }
-                AgentEvent::ToolCall(step) => {
-                    // An agent may announce a step again to change it; the step stays where it is.
-                    let known = turn
-                        .steps
-                        .iter()
-                        .position(|s| s.tool_call_id == step.tool_call_id);
-                    if known.is_none() && turn.steps.len() >= MAX_STEPS_PER_TURN {
-                        let err_msg = format!(
-                            "ACP turn exceeded maximum allowed tool-call steps ({MAX_STEPS_PER_TURN})"
-                        );
-                        turn.status = TurnStatus::Failed;
-                        turn.stop_reason = Some(StopReason::Error);
-                        turn.error = Some(err_msg.clone());
-                        turn.completed_at = Some(now_rfc3339());
-                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                        drop_session = true;
-                        break;
-                    }
-                    let previous = known.and_then(|idx| turn.steps.get(idx));
-                    let record = ToolCallRecord {
-                        tool_call_id: step.tool_call_id.clone(),
-                        title: step.title.clone(),
-                        kind: step
-                            .kind
-                            .clone()
-                            .or_else(|| previous.and_then(|p| p.kind.clone())),
-                        status: step.status,
-                        raw_input: step
-                            .raw_input
-                            .clone()
-                            .or_else(|| previous.and_then(|p| p.raw_input.clone())),
-                        raw_output: previous.and_then(|p| p.raw_output.clone()),
-                        text_offset: match previous {
-                            Some(p) => p.text_offset,
-                            None => Some(turn.assistant_text.len() as u64),
-                        },
-                    };
-                    let delta = json_pretty_byte_cost(&record)
-                        .saturating_sub(previous.map_or(0, json_pretty_byte_cost));
-                    let next_total = accumulated_bytes.saturating_add(delta);
-                    if next_total > turn_byte_budget {
-                        let err_msg = format!(
-                            "ACP turn step payload exceeded remaining chat file budget ({turn_byte_budget} bytes)"
-                        );
-                        turn.status = TurnStatus::Failed;
-                        turn.stop_reason = Some(StopReason::Error);
-                        turn.error = Some(err_msg.clone());
-                        turn.completed_at = Some(now_rfc3339());
-                        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                        drop_session = true;
-                        break;
-                    }
-                    accumulated_bytes = next_total;
-                    match known.and_then(|idx| turn.steps.get_mut(idx)) {
-                        Some(existing) => *existing = record,
-                        None => turn.steps.push(record),
-                    }
-                    sequence = sequence.saturating_add(1);
-                    let _ = ws_tx.send(WsServerMessage::AgentEvent {
-                        project_dir: project_dir.clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        sequence,
-                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
-                    });
-                }
-                AgentEvent::ToolCallUpdate(upd) => {
-                    if let Some(existing) = turn
-                        .steps
-                        .iter_mut()
-                        .find(|s| s.tool_call_id == upd.tool_call_id)
-                    {
-                        let old_cost = json_pretty_byte_cost(existing);
-                        let mut updated = existing.clone();
-                        if let Some(title) = &upd.title {
-                            updated.title = title.clone();
-                        }
-                        if let Some(status) = upd.status {
-                            updated.status = status;
-                        }
-                        if let Some(raw_output) = &upd.raw_output {
-                            updated.raw_output = Some(raw_output.clone());
-                        }
-                        let new_cost = json_pretty_byte_cost(&updated);
-                        let delta = new_cost.saturating_sub(old_cost);
-                        let next_total = accumulated_bytes.saturating_add(delta);
-                        if next_total > turn_byte_budget {
-                            let err_msg = format!(
-                                "ACP turn step update exceeded remaining chat file budget ({turn_byte_budget} bytes)"
-                            );
-                            turn.status = TurnStatus::Failed;
-                            turn.stop_reason = Some(StopReason::Error);
-                            turn.error = Some(err_msg.clone());
-                            turn.completed_at = Some(now_rfc3339());
-                            terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                            drop_session = true;
-                            break;
-                        }
-                        accumulated_bytes = next_total;
-                        *existing = updated;
-                    } else {
-                        if turn.steps.len() >= MAX_STEPS_PER_TURN {
-                            let err_msg = format!(
-                                "ACP turn exceeded maximum allowed tool-call steps ({MAX_STEPS_PER_TURN})"
-                            );
-                            turn.status = TurnStatus::Failed;
-                            turn.stop_reason = Some(StopReason::Error);
-                            turn.error = Some(err_msg.clone());
-                            turn.completed_at = Some(now_rfc3339());
-                            terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                            drop_session = true;
-                            break;
-                        }
-                        let record = ToolCallRecord {
-                            tool_call_id: upd.tool_call_id.clone(),
-                            title: upd
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Tool call".to_string()),
-                            kind: None,
-                            status: upd.status.unwrap_or(ToolCallStatus::InProgress),
-                            raw_input: None,
-                            raw_output: upd.raw_output.clone(),
-                            text_offset: Some(turn.assistant_text.len() as u64),
-                        };
-                        let delta = json_pretty_byte_cost(&record);
-                        let next_total = accumulated_bytes.saturating_add(delta);
-                        if next_total > turn_byte_budget {
-                            let err_msg = format!(
-                                "ACP turn step update exceeded remaining chat file budget ({turn_byte_budget} bytes)"
-                            );
-                            turn.status = TurnStatus::Failed;
-                            turn.stop_reason = Some(StopReason::Error);
-                            turn.error = Some(err_msg.clone());
-                            turn.completed_at = Some(now_rfc3339());
-                            terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                            drop_session = true;
-                            break;
-                        }
-                        accumulated_bytes = next_total;
-                        turn.steps.push(record);
-                    }
-                    sequence = sequence.saturating_add(1);
-                    let _ = ws_tx.send(WsServerMessage::AgentEvent {
-                        project_dir: project_dir.clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        sequence,
-                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
-                    });
-                }
-                AgentEvent::ConfigOptionsUpdated { .. } | AgentEvent::CurrentModeUpdated { .. } => {
-                    let mut session_config = session.session_config().await;
-                    scrub_session_config_secrets(&mut session_config, &external_mcp_secrets);
-                    let preferences = sync_preferences_from_session_config(
-                        &runtime,
-                        &store,
-                        &thread_id,
-                        &session_config,
-                    )
-                    .await;
-                    let prompt_capabilities =
-                        session.initialize_result().prompt_capabilities;
-                    sequence = sequence.saturating_add(1);
-                    let _ = ws_tx.send(WsServerMessage::AgentEvent {
-                        project_dir: project_dir.clone(),
-                        thread_id: thread_id.clone(),
-                        turn_id: turn_id.clone(),
-                        sequence,
-                        event: scrub_non_message_agent_event(event, &external_mcp_secrets),
-                    });
-                    let _ = ws_tx.send(WsServerMessage::ChatSessionConfigUpdated {
-                        project_dir: project_dir.clone(),
-                        thread_id: thread_id.clone(),
-                        session_config,
-                        preferences,
-                        prompt_capabilities,
-                    });
-                }
-                AgentEvent::TurnCompleted { stop_reason } => {
-                    turn.status = match stop_reason {
-                        StopReason::Cancelled => TurnStatus::Cancelled,
-                        StopReason::Error => TurnStatus::Failed,
-                        StopReason::EndTurn | StopReason::MaxTokens | StopReason::Refusal => {
-                            TurnStatus::Completed
-                        }
-                    };
-                    turn.stop_reason = Some(*stop_reason);
-                    turn.completed_at = Some(now_rfc3339());
-                    terminal_event = Some(event);
-                    break;
-                }
-                AgentEvent::TurnFailed { error } => {
-                    turn.status = TurnStatus::Failed;
-                    turn.stop_reason = Some(StopReason::Error);
-                    turn.error = Some(error.clone());
-                    turn.completed_at = Some(now_rfc3339());
-                    terminal_event = Some(event);
-                    drop_session = true;
-                    break;
-                }
-            },
-            Err(err) => {
-                let err_msg = err.to_string();
-                turn.status = TurnStatus::Failed;
-                turn.stop_reason = Some(StopReason::Error);
-                turn.error = Some(err_msg.clone());
-                turn.completed_at = Some(now_rfc3339());
-                terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-                drop_session = true;
-                break;
+            Some(Ok(TurnItem::Event(event))) => event,
+            Some(Err(err)) => break TurnEnd::failed(err.to_string()),
+            None => {
+                break TurnEnd::failed("ACP session closed before turn completion".to_string());
             }
+        };
+        match event {
+            AgentEvent::MessageChunk { .. }
+            | AgentEvent::ThoughtChunk { .. }
+            | AgentEvent::ToolCall(_)
+            | AgentEvent::ToolCallUpdate(_) => {
+                match runtime.live_turn.with(turn_id, |live| live.record(event)) {
+                    Some(Ok(())) => has_unsaved = true,
+                    Some(Err(reason)) => break TurnEnd::failed(reason),
+                    // Closing the chat ended the turn.
+                    None => return,
+                }
+            }
+            AgentEvent::ConfigOptionsUpdated { .. } | AgentEvent::CurrentModeUpdated { .. } => {
+                let mut session_config = session.session_config().await;
+                scrub_session_config_secrets(&mut session_config, &external_mcp_secrets);
+                let preferences = sync_preferences_from_session_config(
+                    &runtime,
+                    store,
+                    thread_id,
+                    &session_config,
+                )
+                .await;
+                let prompt_capabilities = session.initialize_result().prompt_capabilities;
+                runtime.live_turn.with(turn_id, |live| live.send(event));
+                let _ = ws_tx.send(WsServerMessage::ChatSessionConfigUpdated {
+                    project_dir: project_dir.clone(),
+                    thread_id: thread_id.clone(),
+                    session_config,
+                    preferences,
+                    prompt_capabilities,
+                });
+            }
+            AgentEvent::TurnCompleted { stop_reason } => break TurnEnd::stopped(stop_reason),
+            AgentEvent::TurnFailed { error } => break TurnEnd::failed(error),
         }
-    }
-
-    if terminal_event.is_none() {
-        let err_msg = "ACP session closed before turn completion".to_string();
-        turn.status = TurnStatus::Failed;
-        turn.stop_reason = Some(StopReason::Error);
-        turn.error = Some(err_msg.clone());
-        turn.completed_at = Some(now_rfc3339());
-        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-        drop_session = true;
-    }
+    };
+    runtime
+        .live_turn
+        .with(turn_id, |live| live.end = Some(end.clone()));
 
     // If this AI turn performed at least one mutation via Zonda MCP, capture an automatic
     // post-turn Time Travel Snapshot in `.zonda/history.db` and compute its structured
@@ -2524,7 +2600,7 @@ async fn drive_turn_stream(
     // the terminal WebSocket event so durable `.zonda/chats/` state includes the Turn Receipt.
     let mutation_info = {
         let mut mut_guard = runtime.turn_mutation.lock().await;
-        if mut_guard.as_ref().is_some_and(|m| m.turn_id == turn_id) {
+        if mut_guard.as_ref().is_some_and(|m| m.turn_id == *turn_id) {
             mut_guard
                 .take()
                 .filter(|m| m.mutation_count > 0)
@@ -2536,11 +2612,18 @@ async fn drive_turn_stream(
     let mut turn_receipt: Option<(TurnSnapshotLink, TurnDiffSummary)> = None;
     if let Some(pre_snap_id) = mutation_info
         && let Some(hook) = post_turn_snapshot
-        && let Some((link, summary)) =
-            hook(canonical_project.clone(), thread_id.clone(), turn_id.clone(), pre_snap_id).await
+        && let Some((link, summary)) = hook(
+            canonical_project.clone(),
+            thread_id.clone(),
+            turn_id.clone(),
+            pre_snap_id,
+        )
+        .await
     {
-        turn.snapshot_link = Some(link.clone());
-        turn.diff_summary = Some(summary.clone());
+        runtime.live_turn.with(turn_id, |live| {
+            live.turn.snapshot_link = Some(link.clone());
+            live.turn.diff_summary = Some(summary.clone());
+        });
         turn_receipt = Some((link, summary));
     }
 
@@ -2548,35 +2631,19 @@ async fn drive_turn_stream(
     // WebSocket event so subscribers observe durable `.zonda/chats/` state immediately.
     // Never silently drop a save error: fall back to a compact truncated Failed turn so the
     // thread never remains stuck with a permanent `Running` turn on disk.
-    let persist_error: Option<String> = {
-        let _store_guard = runtime.store_lock.lock().await;
-        persist_terminal_turn(&store, &thread_id, turn, &external_mcp_secrets)
+    let Some(ended) = end_live_turn(&runtime, |slot| slot.take(turn_id), end).await else {
+        return;
     };
-
-    if let Some(err_msg) = persist_error {
+    if !ended.is_saved {
         turn_receipt = None;
-        terminal_event = Some(AgentEvent::TurnFailed { error: err_msg });
-        drop_session = true;
     }
 
-    if drop_session {
-        let should_shutdown = {
-            let mut guard = runtime.acp.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|existing| Arc::ptr_eq(existing, &session))
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(broken) = should_shutdown {
-            *runtime.last_external_mcp_configs.lock().await = None;
-            runtime.active_external_mcp_secrets.lock().await.clear();
-            if let Some(sec) = &mcp_security {
-                sec.revoke_mcp_session_tokens(&canonical_project, &thread_id);
-            }
+    if ended.end.is_failure() {
+        let is_current = runtime
+            .acp()
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &session));
+        if is_current && let Some(broken) = runtime.take_session().await {
             let _ = broken.shutdown().await;
         }
     }
@@ -2584,7 +2651,7 @@ async fn drive_turn_stream(
     // Clear in-flight state BEFORE sending terminal WS frame so immediate follow-up turns succeed.
     {
         let mut guard = runtime.in_flight.lock().await;
-        if guard.as_ref().is_some_and(|t| t.turn_id == turn_id) {
+        if guard.as_ref().is_some_and(|t| t.turn_id == *turn_id) {
             *guard = None;
         }
     }
@@ -2598,17 +2665,7 @@ async fn drive_turn_stream(
             diff_summary: Box::new(diff_summary),
         });
     }
-
-    if let Some(final_ev) = terminal_event {
-        sequence = sequence.saturating_add(1);
-        let _ = ws_tx.send(WsServerMessage::AgentEvent {
-            project_dir,
-            thread_id,
-            turn_id,
-            sequence,
-            event: scrub_non_message_agent_event(final_ev, &external_mcp_secrets),
-        });
-    }
+    ended.announce();
 }
 
 async fn runtime_has_active_turn(runtime: &ActiveThreadRuntime) -> bool {
@@ -2623,115 +2680,86 @@ async fn runtime_has_active_turn(runtime: &ActiveThreadRuntime) -> bool {
     guard.as_ref().is_some_and(|t| !t.task.is_finished())
 }
 
-fn persist_terminal_turn(
+/// Saves a turn that ended. When it does not fit into the chat file it is saved as failed, with as
+/// little taken away as possible: its text and steps go only when nothing else helps. Returns why
+/// the turn was not saved whole.
+pub(crate) fn persist_terminal_turn(
     store: &ChatStore,
     thread_id: &str,
-    turn: ChatTurn,
+    mut turn: ChatTurn,
     external_mcp_secrets: &[String],
 ) -> Option<String> {
-    match store.load_thread(thread_id) {
-        Ok(mut persisted) => {
-            let mut turn_to_save = turn;
-            scrub_turn_secrets(&mut turn_to_save, external_mcp_secrets);
-            upsert_turn(&mut persisted, turn_to_save.clone());
-            persisted.updated_at = now_rfc3339();
+    let mut persisted = match store.load_thread(thread_id) {
+        Ok(thread) => thread,
+        Err(load_err) => {
+            return Some(format!(
+                "failed to reload chat thread for terminal save: {load_err}"
+            ));
+        }
+    };
+    scrub_turn_secrets(&mut turn, external_mcp_secrets);
+    upsert_turn(&mut persisted, turn.clone());
+    persisted.updated_at = now_rfc3339();
+    let save_err = store.save_thread(&persisted).err()?;
+    let reason = format!("failed to persist turn output: {save_err}");
+    if !matches!(save_err, AcpError::FileTooLarge { .. }) {
+        // Never compact or prune historical turns on non-size errors (e.g. ENOSPC, EACCES,
+        // read-only filesystem, or validation errors).
+        eprintln!(
+            "zondad error: failed to persist terminal turn for thread `{thread_id}`: {save_err}"
+        );
+        return Some(reason);
+    }
 
-            match store.save_thread(&persisted) {
-                Ok(_) => None,
-                Err(save_err @ AcpError::FileTooLarge { .. }) => {
-                    let reason = format!("failed to persist turn output: {save_err}");
-                    turn_to_save.status = TurnStatus::Failed;
-                    turn_to_save.stop_reason = Some(StopReason::Error);
-                    turn_to_save.error = Some(reason.clone());
-                    turn_to_save.assistant_text.clear();
-                    turn_to_save.thought_text = None;
-                    turn_to_save.steps.clear();
-                    // Never leave a stale Turn Receipt on a failed turn whose receipt broadcast
-                    // is suppressed.
-                    turn_to_save.snapshot_link = None;
-                    turn_to_save.diff_summary = None;
-                    if turn_to_save.completed_at.is_none() {
-                        turn_to_save.completed_at = Some(now_rfc3339());
-                    }
-                    upsert_turn(&mut persisted, turn_to_save.clone());
-                    persisted.updated_at = now_rfc3339();
-
-                    match store.save_thread(&persisted) {
-                        Ok(_) => Some(reason),
-                        Err(AcpError::FileTooLarge { .. }) => {
-                            // If even the compact error message exceeded the 4 MiB boundary,
-                            // strip optional fields and shorten prompt/error cleanly so the
-                            // Failed state still persists without retaining a stale receipt.
-                            turn_to_save.attachments.clear();
-                            turn_to_save.error =
-                                Some("turn output exceeded chat file size limit".to_string());
-                            truncate_utf8_in_place(&mut turn_to_save.prompt, 128);
-                            upsert_turn(&mut persisted, turn_to_save.clone());
-                            persisted.updated_at = now_rfc3339();
-
-                            match store.save_thread(&persisted) {
-                                Ok(_) => Some(reason),
-                                Err(AcpError::FileTooLarge { .. }) => {
-                                    // Near the hard file-size ceiling (e.g. a Running turn saved
-                                    // within a few bytes of the cap), adding error/stop_reason/
-                                    // completed_at fields can still overflow. Shrink to a minimal
-                                    // Failed turn (strictly smaller than Running because `"failed"`
-                                    // is shorter than `"running"` and prompt + all optional fields
-                                    // are cleared), preserving every prior historical turn intact.
-                                    turn_to_save.prompt.clear();
-                                    turn_to_save.error = None;
-                                    turn_to_save.stop_reason = None;
-                                    turn_to_save.completed_at = None;
-                                    upsert_turn(&mut persisted, turn_to_save);
-                                    persisted.updated_at = now_rfc3339();
-
-                                    if let Err(retry_err) = store.save_thread(&persisted) {
-                                        eprintln!(
-                                            "zondad error: failed to persist fallback failed turn for thread `{thread_id}`: {retry_err}"
-                                        );
-                                        return Some(format!(
-                                            "{reason} (fallback persistence failed: {retry_err})"
-                                        ));
-                                    }
-                                    Some(reason)
-                                }
-                                Err(retry_err) => {
-                                    eprintln!(
-                                        "zondad error: failed to persist fallback failed turn for thread `{thread_id}`: {retry_err}"
-                                    );
-                                    Some(format!(
-                                        "{reason} (fallback persistence failed: {retry_err})"
-                                    ))
-                                }
-                            }
-                        }
-                        Err(retry_err) => {
-                            eprintln!(
-                                "zondad error: failed to persist fallback failed turn for thread `{thread_id}`: {retry_err}"
-                            );
-                            Some(format!(
-                                "{reason} (fallback persistence failed: {retry_err})"
-                            ))
-                        }
-                    }
-                }
-                Err(save_err) => {
-                    // Never compact or prune historical turns on non-size errors (e.g. ENOSPC,
-                    // EACCES, read-only filesystem, or validation errors).
-                    eprintln!(
-                        "zondad error: failed to persist terminal turn for thread `{thread_id}`: {save_err}"
-                    );
-                    Some(format!("failed to persist turn output: {save_err}"))
-                }
+    turn.status = TurnStatus::Failed;
+    turn.stop_reason = Some(StopReason::Error);
+    turn.error = Some(reason.clone());
+    turn.completed_at.get_or_insert_with(now_rfc3339);
+    let shrink_steps: [fn(&mut ChatTurn); 5] = [
+        // Never leave a stale Turn Receipt on a failed turn whose receipt broadcast is suppressed.
+        |turn| {
+            turn.snapshot_link = None;
+            turn.diff_summary = None;
+        },
+        |turn| turn.error = Some("turn output exceeded chat file size limit".to_string()),
+        |turn| {
+            turn.assistant_text.clear();
+            turn.thought_text = None;
+            turn.steps.clear();
+        },
+        |turn| {
+            turn.attachments.clear();
+            truncate_utf8_in_place(&mut turn.prompt, 128);
+        },
+        // Strictly smaller than the saved Running turn, because `failed` is shorter than
+        // `running`, so this always fits and every earlier turn stays intact.
+        |turn| {
+            turn.prompt.clear();
+            turn.error = None;
+            turn.stop_reason = None;
+            turn.completed_at = None;
+        },
+    ];
+    let mut last_err = save_err;
+    for shrink in shrink_steps {
+        shrink(&mut turn);
+        upsert_turn(&mut persisted, turn.clone());
+        match store.save_thread(&persisted) {
+            Ok(_) => return Some(reason),
+            Err(err @ AcpError::FileTooLarge { .. }) => last_err = err,
+            Err(err) => {
+                last_err = err;
+                break;
             }
         }
-        Err(load_err) => Some(format!(
-            "failed to reload chat thread for terminal save: {load_err}"
-        )),
     }
+    eprintln!(
+        "zondad error: failed to persist fallback failed turn for thread `{thread_id}`: {last_err}"
+    );
+    Some(format!("{reason} (fallback persistence failed: {last_err})"))
 }
 
-fn upsert_turn(thread: &mut ChatThread, turn: ChatTurn) {
+pub(crate) fn upsert_turn(thread: &mut ChatThread, turn: ChatTurn) {
     if let Some(slot) = thread.turns.iter_mut().find(|t| t.turn_id == turn.turn_id) {
         *slot = turn;
     } else {
@@ -2739,12 +2767,18 @@ fn upsert_turn(thread: &mut ChatThread, turn: ChatTurn) {
     }
 }
 
-fn json_value_byte_cost<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+pub(crate) fn json_value_byte_cost<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_string(value).map_or(0, |s| s.len())
 }
 
-fn json_pretty_byte_cost<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    serde_json::to_string_pretty(value).map_or(0, |s| s.len().saturating_add(8))
+/// What a step or attachment list of a turn adds to the chat file, where each of its lines is
+/// indented further than on its own.
+pub(crate) fn json_pretty_byte_cost<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    const INDENT: usize = 10;
+    serde_json::to_string_pretty(value).map_or(0, |s| {
+        let lines = s.lines().count();
+        s.len().saturating_add(lines.saturating_mul(INDENT))
+    })
 }
 
 fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
@@ -2761,8 +2795,67 @@ fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zonda_acp::ToolCallStatus;
     use serde_json::json;
     use zonda_acp::{ChatParseLimits, EntityDiffIds};
+
+    #[test]
+    fn progress_is_saved_less_often_the_longer_the_chat_file_is() {
+        assert_eq!(progress_pause(0), Duration::from_millis(500));
+        assert_eq!(progress_pause(100 * 1024), Duration::from_millis(500));
+        let full = DEFAULT_MAX_CHAT_FILE_BYTES as u64;
+        assert_eq!(progress_pause(full), Duration::from_secs(4));
+    }
+
+    /// A chat can be cut off so close to the size limit that the reason does not fit any more.
+    #[test]
+    fn an_abandoned_turn_in_a_full_chat_file_is_saved_ended_with_its_text() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let turn = |id: &str, status, text: &str, error: Option<&str>| ChatTurn {
+            turn_id: id.to_string(),
+            turn_index: 1,
+            prompt: "go".to_string(),
+            attachments: Vec::new(),
+            status,
+            stop_reason: None,
+            assistant_text: text.to_string(),
+            thought_text: None,
+            steps: Vec::new(),
+            error: error.map(str::to_string),
+            snapshot_link: None,
+            diff_summary: None,
+            started_at: "2026-12-20T00:00:00Z".to_string(),
+            completed_at: None,
+        };
+        let mut thread = ChatThread::new(
+            "thread-full".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+            AgentProfileKind::Mock,
+            Some("Full".to_string()),
+            "2026-12-20T00:00:00Z".to_string(),
+        )
+        .expect("new thread");
+        thread.turns = vec![
+            turn("turn-1", TurnStatus::Failed, "First.", Some("agent exited")),
+            turn("turn-2", TurnStatus::Running, "Every word counts ✓.", None),
+        ];
+        let probe = ChatStore::new(tmp.path()).expect("probe store");
+        let path = probe.save_thread(&thread).expect("seed");
+        let limits = ChatParseLimits {
+            max_bytes: std::fs::metadata(path).expect("meta").len() as usize,
+            ..ChatParseLimits::default()
+        };
+        let store = ChatStore::with_limits(tmp.path(), limits).expect("store");
+
+        let ended = end_abandoned_turns(&mut thread, None);
+        assert_eq!(ended, [1]);
+        save_reconciled_thread(&store, &thread, &ended);
+
+        let saved = store.load_thread("thread-full").expect("reload").turns;
+        assert_eq!(saved[0].error.as_deref(), Some("agent exited"));
+        assert_eq!(saved[1].status, TurnStatus::Failed);
+        assert_eq!(saved[1].assistant_text, "Every word counts ✓.");
+    }
 
     #[test]
     fn persist_terminal_turn_clears_oversized_diff_summary_on_fallback_and_reports_error() {
@@ -2946,6 +3039,25 @@ mod tests {
         let mut text = "header=super-secret-token tail=ED-ok".to_string();
         scrub_string_secrets(&mut text, &secrets);
         assert_eq!(text, "header=[REDACTED] tail=[REDACTED]-ok");
+    }
+
+    #[test]
+    fn only_what_may_become_a_secret_is_held_back() {
+        let secrets = ["token-abcd", "abcd-more-of-it", "k9"].map(str::to_string);
+        for (text, kept) in [
+            ("The token-ab", "The "),
+            // Half of a short secret counts, the first letters of a long one do not.
+            ("Press k", "Press "),
+            ("Not yet abc", "Not yet abc"),
+            ("The token-abx", "The token-abx"),
+            // The whole of one secret and the start of the next.
+            ("The token-abcd", "The "),
+            ("é", "é"),
+        ] {
+            let mut held = text.to_string();
+            hold_back_partial_secret(&mut held, &secrets);
+            assert_eq!(held, kept, "{text}");
+        }
     }
 
     #[test]
@@ -3622,9 +3734,7 @@ mod tests {
             .get_or_insert_runtime(&canonical_project, "thread-mid-turn", None)
             .await;
         let live_session = runtime
-            .acp
-            .lock()
-            .await
+            .acp()
             .clone()
             .expect("live session must be cached");
         {

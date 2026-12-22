@@ -39,6 +39,9 @@ const PREVIEW_THUMB_H: f32 = 120.0;
 const STEP_ROW_H: f32 = 24.0;
 const MAX_INLINE_THREAD_CHIPS: usize = 6;
 const MAX_THREADS_PER_OVERFLOW_ROW: usize = 3;
+const MAX_NAMED_UNREADABLE_CHATS: usize = 3;
+/// What `zondad` saves as the error of a turn it did not live to finish.
+const INTERRUPTED_TURN_ERROR: &str = "Zonda stopped before this turn finished";
 
 /// Transient open/search state for the chat composer's overlays (popovers, pickers, search).
 #[derive(Default)]
@@ -190,6 +193,15 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
         body = body.child(thread_bar);
     }
 
+    if !chat.unreadable_chats().is_empty() {
+        body = body.child(zonda_callout_banner(
+            "chat-unreadable-notice",
+            CalloutVariant::Warning,
+            unreadable_chats_notice(catalog, chat),
+            &kit,
+        ));
+    }
+
     if let Some(err) = chat.chat_error() {
         body = body.child(zonda_callout_banner(
             "chat-error-banner",
@@ -201,6 +213,19 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
 
     body = body.child(view_messages(s, catalog, t, &kit));
     body
+}
+
+fn unreadable_chats_notice(catalog: &I18nCatalog, chat: &ChatPaneState) -> String {
+    let count = chat.unreadable_chat_count();
+    let named = chat.unreadable_chats().iter().take(MAX_NAMED_UNREADABLE_CHATS);
+    let mut names: Vec<&str> = named.map(|chat| chat.id.as_str()).collect();
+    if count > names.len() {
+        names.push("…");
+    }
+    let mut args = FluentArgs::new();
+    args.set("count", count);
+    args.set("names", names.join(", "));
+    catalog.lookup_args("chat-unreadable-notice", &args)
 }
 
 /// Renders the interactive ACP Chat composer dock: drop target, staged attachment strip,
@@ -1893,8 +1918,13 @@ fn view_turn<S: ChatHost>(
     }
 
     let error = turn.error.as_ref().filter(|e| !e.trim().is_empty()).map(|err| {
+        let message = if err == INTERRUPTED_TURN_ERROR {
+            s.chat_catalog().lookup("chat-turn-interrupted")
+        } else {
+            err.clone()
+        };
         zonda_selectable(
-            text(err.clone())
+            text(message)
                 .key(format!("chat-turn-error-{turn_idx}"))
                 .w_full()
                 .min_w(0.0)
@@ -2393,6 +2423,35 @@ fn step_status_color(status: ChatToolCallStatus, t: DirectionCTheme) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat::{ChatListing, UnreadableChat};
+
+    /// The daemon writes this text into chat files, and nothing else ties the two together.
+    #[test]
+    fn the_daemon_ends_abandoned_turns_with_the_error_that_is_translated_here() {
+        let daemon = include_str!("../../zondad/src/live_turn.rs");
+        assert!(daemon.contains(&format!("\"{INTERRUPTED_TURN_ERROR}\"")));
+    }
+
+    #[test]
+    fn the_notice_counts_every_unreadable_chat_and_names_a_few() {
+        let unreadable = |id: &str| UnreadableChat {
+            id: id.to_string(),
+            reason: "broken".to_string(),
+        };
+        let mut chat = ChatPaneState::new(ChatAgentProfile::Mock);
+        let mut notice = |ids: &[&str], more_unreadable| {
+            chat.set_listing(ChatListing {
+                threads: Vec::new(),
+                unreadable: ids.iter().map(|id| unreadable(id)).collect(),
+                more_unreadable,
+            });
+            unreadable_chats_notice(&I18nCatalog::bundled().expect("catalog"), &chat)
+        };
+        let few = notice(&["a", "b"], 0);
+        assert!(few.contains('2') && few.contains("a, b") && !few.contains('…'), "{few}");
+        let many = notice(&["a", "b", "c", "d"], 38);
+        assert!(many.contains("42") && many.contains("a, b, c, …"), "{many}");
+    }
 
     fn make_summary(id: &str) -> ChatThreadSummary {
         ChatThreadSummary {

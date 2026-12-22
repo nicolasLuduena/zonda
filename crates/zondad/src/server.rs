@@ -2468,6 +2468,18 @@ pub(crate) fn generate_default_transcript_id(language: &str) -> String {
     }
 }
 
+/// Runs `work` to its end even if the client hangs up, which drops its handler: for work that
+/// must not stop halfway.
+async fn run_to_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, DaemonError>> + Send + 'static,
+) -> Result<T, DaemonError> {
+    tokio::spawn(work).await.unwrap_or_else(|err| {
+        Err(DaemonError::Transport {
+            reason: format!("request handler stopped: {err}"),
+        })
+    })
+}
+
 async fn handle_chat_start(
     State(state): State<AppState>,
     body: Body,
@@ -2557,10 +2569,13 @@ async fn handle_chat_config(
 ) -> Result<Json<ChatSetConfigResponse>, ApiError> {
     let req: ChatSetConfigRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
-    let resp = state
-        .chats
-        .set_config(&canonical_dir, &req, state.ws_tx.clone())
-        .await?;
+    let resp = run_to_end(async move {
+        state
+            .chats
+            .set_config(&canonical_dir, &req, state.ws_tx.clone())
+            .await
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2570,7 +2585,10 @@ async fn handle_chat_cancel(
 ) -> Result<Json<ChatCancelResponse>, ApiError> {
     let req: ChatThreadRefRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
-    let resp = state.chats.cancel_turn(&canonical_dir, &req.thread_id).await?;
+    let resp = run_to_end(async move {
+        state.chats.cancel_turn(&canonical_dir, &req.thread_id).await
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2580,7 +2598,10 @@ async fn handle_chat_close(
 ) -> Result<Json<ChatCloseResponse>, ApiError> {
     let req: ChatThreadRefRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
-    let resp = state.chats.close_thread(&canonical_dir, &req.thread_id).await?;
+    let resp = run_to_end(async move {
+        state.chats.close_thread(&canonical_dir, &req.thread_id).await
+    })
+    .await?;
     Ok(Json(resp))
 }
 
@@ -2610,7 +2631,10 @@ async fn handle_chat_permission(
 ) -> Result<Json<ChatPermissionAnswerResponse>, ApiError> {
     let req: ChatPermissionAnswerRequest = read_bounded_body_json(body).await?;
     let (canonical_dir, _) = state.get_or_open_session(&req.project_dir).await?;
-    let resp = state.chats.answer_permission(&canonical_dir, &req).await?;
+    let resp = run_to_end(async move {
+        state.chats.answer_permission(&canonical_dir, &req).await
+    })
+    .await?;
     Ok(Json(resp))
 }
 
