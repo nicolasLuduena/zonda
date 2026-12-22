@@ -674,6 +674,7 @@ async fn daemon_connection_bridge_and_headless_tree_wire_audio_synth_without_bre
     };
     let ev = bridge.send_blocking(
         BridgeCommand::AudioSynth {
+            project_dir: with_tts_proj.clone(),
             request: bridge_req,
         },
         Duration::from_secs(10),
@@ -695,6 +696,7 @@ async fn daemon_connection_bridge_and_headless_tree_wire_audio_synth_without_bre
 
     let bad_ev = bridge.send_blocking(
         BridgeCommand::AudioSynth {
+            project_dir: with_tts_proj.clone(),
             request: AudioSynthRequest {
                 text: Some("Missing tool".to_string()),
                 copy_doc_path: None,

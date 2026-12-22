@@ -535,6 +535,7 @@ async fn daemon_bridge_persists_secrets_with_0600_masked_responses_and_rejects_t
     }
     let cancel_err = bridge.send_blocking(
         BridgeCommand::CancelMediaJob {
+            project_dir: proj_dir.clone(),
             job_id: "nonexistent-job".to_string(),
         },
         Duration::from_secs(3),

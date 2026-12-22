@@ -540,6 +540,7 @@ async fn daemon_bridge_and_connection_roundtrip_start_and_cancel_video_gen_jobs(
     // 3. Start fast video_gen job via BridgeCommand::StartVideoGen -> BridgeEvent::VideoGenStarted.
     let started_ev = bridge.send_blocking(
         BridgeCommand::StartVideoGen {
+            project_dir: proj_dir.clone(),
             request: sample_req.clone(),
         },
         Duration::from_secs(5),
@@ -588,7 +589,10 @@ async fn daemon_bridge_and_connection_roundtrip_start_and_cancel_video_gen_jobs(
         ..sample_req.clone()
     };
     let slow_started_ev = bridge.send_blocking(
-        BridgeCommand::StartVideoGen { request: slow_req },
+        BridgeCommand::StartVideoGen {
+            project_dir: proj_dir.clone(),
+            request: slow_req,
+        },
         Duration::from_secs(5),
     );
     let slow_job = match slow_started_ev {
@@ -599,6 +603,7 @@ async fn daemon_bridge_and_connection_roundtrip_start_and_cancel_video_gen_jobs(
     tokio::time::sleep(Duration::from_millis(60)).await;
     let cancel_ev = bridge.send_blocking(
         BridgeCommand::CancelMediaJob {
+            project_dir: proj_dir.clone(),
             job_id: slow_job.job_id.clone(),
         },
         Duration::from_secs(5),
@@ -631,6 +636,7 @@ async fn daemon_bridge_and_connection_roundtrip_start_and_cancel_video_gen_jobs(
     // 5. Invalid VideoGenRequest via BridgeCommand returns structured ActionError(MediaJob).
     let invalid_ev = bridge.send_blocking(
         BridgeCommand::StartVideoGen {
+            project_dir: proj_dir.clone(),
             request: VideoGenRequest {
                 tool_id: Some("mock.ui.video-fast".to_string()),
                 prompt: String::new(),
