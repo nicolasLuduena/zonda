@@ -4,8 +4,12 @@ use zonda_doc::MAX_CANVAS_DIMENSION;
 use crate::error::MediaError;
 
 /// Most pixels that the sample aspect ratio may stretch a picture to (8192x8192, or 100 MB per
-/// frame). Without it, a tiny file with an absurd ratio could claim gigabytes.
+/// frame). A picture that would get larger is shown smaller instead, so that a tiny file with an
+/// absurd ratio cannot claim gigabytes.
 const MAX_STRETCHED_PIXELS: u64 = 1 << 26;
+
+/// Source rows that are turned together. Level 1 caches hold at least 8 lines per set.
+const TRANSPOSED_ROWS: usize = 8;
 
 /// Turn or mirror that a container asks players to apply to the coded picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,7 +73,8 @@ impl Orientation {
 /// How a coded picture of a video stream is shown: scaled to square pixels, then turned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DisplayGeometry {
-    /// Size after applying the sample aspect ratio and before applying `orientation`.
+    /// Size after applying the sample aspect ratio and before applying `orientation`. Smaller than
+    /// that if it would exceed [`MAX_STRETCHED_PIXELS`] or [`MAX_CANVAS_DIMENSION`].
     pub(crate) square_width: u32,
     pub(crate) square_height: u32,
     pub(crate) orientation: Orientation,
@@ -110,30 +115,29 @@ impl DisplayGeometry {
         (sar_num, sar_den): (i32, i32),
         orientation: Orientation,
     ) -> Result<Self, MediaError> {
+        let allowed = 1..=MAX_CANVAS_DIMENSION;
+        if !allowed.contains(&coded_width) || !allowed.contains(&coded_height) {
+            return Err(MediaError::InvalidDimensions {
+                width: coded_width,
+                height: coded_height,
+            });
+        }
         // An unknown or invalid aspect ratio means square pixels.
         let (num, den) = match (u64::try_from(sar_num), u64::try_from(sar_den)) {
             (Ok(num), Ok(den)) if num > 0 && den > 0 => (num, den),
             _ => (1, 1),
         };
-        let scaled = (u64::from(coded_width) * num + den / 2) / den;
-        let geometry = Self {
-            square_width: u32::try_from(scaled).unwrap_or(u32::MAX),
-            square_height: coded_height,
-            orientation,
+        let stretched_width = ((u64::from(coded_width) * num + den / 2) / den).max(1);
+        let (square_width, square_height) = if num > den {
+            fit_stretched(stretched_width, coded_height)
+        } else {
+            (u32::try_from(stretched_width).unwrap_or(u32::MAX), coded_height)
         };
-        let allowed = 1..=MAX_CANVAS_DIMENSION;
-        let sides_fit = [coded_width, geometry.square_width, geometry.square_height]
-            .iter()
-            .all(|side| allowed.contains(side));
-        let is_stretched_too_far = geometry.square_width > coded_width
-            && u64::from(geometry.square_width) * u64::from(coded_height) > MAX_STRETCHED_PIXELS;
-        if !sides_fit || is_stretched_too_far {
-            return Err(MediaError::InvalidDimensions {
-                width: geometry.square_width,
-                height: geometry.square_height,
-            });
-        }
-        Ok(geometry)
+        Ok(Self {
+            square_width,
+            square_height,
+            orientation,
+        })
     }
 
     /// Displayed `(width, height)`, which every probe result and decoded frame reports.
@@ -144,6 +148,23 @@ impl DisplayGeometry {
             (self.square_width, self.square_height)
         }
     }
+}
+
+/// Shrinks a stretched size to the limits, keeping its proportions as far as whole pixels allow.
+fn fit_stretched(width: u64, height: u32) -> (u32, u32) {
+    let max_side = u64::from(MAX_CANVAS_DIMENSION);
+    let full_height = u64::from(height);
+    if width <= max_side && width * full_height <= MAX_STRETCHED_PIXELS {
+        return (u32::try_from(width).unwrap_or(MAX_CANVAS_DIMENSION), height);
+    }
+    let (wide, tall) = (u128::from(width), u128::from(height.max(1)));
+    let widest = (u128::from(MAX_STRETCHED_PIXELS) * wide / tall).isqrt();
+    let fitted_width = widest.clamp(1, u128::from(max_side));
+    let fitted_height = (fitted_width * tall / wide).max(1);
+    (
+        u32::try_from(fitted_width).unwrap_or(MAX_CANVAS_DIMENSION),
+        u32::try_from(fitted_height).unwrap_or(height),
+    )
 }
 
 /// Copies a `width` x `height` plane into the tightly packed `dst`, applying `orientation`.
@@ -179,14 +200,28 @@ pub(crate) fn copy_plane_oriented(
         reverse_rows,
     } = orientation;
     if transpose {
-        for (row, dst_row) in dst.chunks_exact_mut(height).enumerate() {
-            let column = if reverse_columns { width - 1 - row } else { row };
-            let samples = src
-                .get(column..)
-                .unwrap_or_default()
-                .iter()
-                .step_by(src_stride);
-            copy_samples(samples, reverse_rows, dst_row);
+        // A few source rows at a time: a whole column at once misses the CPU cache on every sample
+        // when the stride is a multiple of 4096, which makes 4K pictures six times slower.
+        for first_row in (0..height).step_by(TRANSPOSED_ROWS) {
+            let rows = TRANSPOSED_ROWS.min(height - first_row);
+            let dst_start = if reverse_rows {
+                height - first_row - rows
+            } else {
+                first_row
+            };
+            let block = src.get(first_row * src_stride..).unwrap_or_default();
+            for (row, dst_row) in dst.chunks_exact_mut(height).enumerate() {
+                let column = if reverse_columns { width - 1 - row } else { row };
+                let samples = block
+                    .get(column..)
+                    .unwrap_or_default()
+                    .iter()
+                    .step_by(src_stride);
+                let dst_part = dst_row
+                    .get_mut(dst_start..dst_start + rows)
+                    .unwrap_or_default();
+                copy_samples(samples, reverse_rows, dst_part);
+            }
         }
     } else {
         for (row, dst_row) in dst.chunks_exact_mut(width).enumerate() {
@@ -273,19 +308,71 @@ mod tests {
     }
 
     #[test]
-    fn aspect_ratios_cannot_stretch_a_small_picture_into_a_huge_one() {
-        let size = |width, height, sar| {
-            DisplayGeometry::new(width, height, sar, Orientation::default())
-                .map(|geometry| geometry.display_size())
-                .ok()
-        };
-        // 16x16384 would become 16384x16384, more than FFmpeg allocates.
-        assert_eq!(size(16, 16_384, (1024, 1)), None);
-        assert_eq!(size(16, 16_000, (1000, 1)), None);
-        assert_eq!(size(4096, 8192, (2, 1)), Some((8192, 8192)));
-        // Large pictures that are not stretched stay allowed.
-        assert_eq!(size(16_384, 8192, (1, 1)), Some((16_384, 8192)));
-        assert_eq!(size(16_384, 8192, (3, 4)), Some((12_288, 8192)));
+    fn planes_of_any_height_are_turned_whole() {
+        // Heights around the number of rows that are turned together.
+        for (width, height) in [(3, 7), (5, 8), (4, 9), (2, 16), (7, 21)] {
+            let stride = width + 3;
+            let src: Vec<u8> = (0..stride * height).map(|at| at as u8).collect();
+            for turn in [
+                orientation(0, ONE, -ONE, 0),
+                orientation(0, -ONE, ONE, 0),
+                orientation(0, ONE, ONE, 0),
+                orientation(0, -ONE, -ONE, 0),
+            ] {
+                let mut dst = vec![0u8; width * height];
+                copy_plane_oriented(&src, stride, width, height, turn, &mut dst).expect("turn");
+                for y in 0..height {
+                    for x in 0..width {
+                        let shown_y = if turn.reverse_columns { width - 1 - x } else { x };
+                        let shown_x = if turn.reverse_rows { height - 1 - y } else { y };
+                        assert_eq!(
+                            dst[shown_y * height + shown_x],
+                            src[y * stride + x],
+                            "{width}x{height} {turn:?}: coded sample {x},{y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn square_size(width: u32, height: u32, sar: (i32, i32)) -> Option<(u32, u32)> {
+        DisplayGeometry::new(width, height, sar, Orientation::default())
+            .map(|geometry| geometry.display_size())
+            .ok()
+    }
+
+    #[test]
+    fn pictures_stretched_past_the_limits_are_shown_smaller_in_the_same_shape() {
+        // 16384x4320 has too many pixels, and 24576x1080 is too wide.
+        assert_eq!(square_size(8192, 4320, (2, 1)), Some((15_953, 4206)));
+        assert_eq!(square_size(8192, 1080, (3, 1)), Some((16_384, 720)));
+        assert_eq!(square_size(16_384, 4096, (4, 3)), Some((16_384, 3072)));
+        // Sizes within the limits are exact.
+        assert_eq!(square_size(4096, 8192, (2, 1)), Some((8192, 8192)));
+        // Large pictures that are not stretched stay as they are.
+        assert_eq!(square_size(16_384, 8192, (1, 1)), Some((16_384, 8192)));
+        assert_eq!(square_size(16_384, 8192, (3, 4)), Some((12_288, 8192)));
+    }
+
+    #[test]
+    fn hostile_aspect_ratios_stay_within_the_limits() {
+        for (width, height) in [(1, 1), (16, 16_384), (16_384, 1), (16_384, 16_384)] {
+            for sar in [(i32::MAX, 1), (1, i32::MAX), (1024, 1), (i32::MAX, i32::MAX - 1)] {
+                let (shown_width, shown_height) =
+                    square_size(width, height, sar).expect("a size that fits");
+                let allowed = 1..=MAX_CANVAS_DIMENSION;
+                assert!(allowed.contains(&shown_width) && allowed.contains(&shown_height));
+                let pixels = u64::from(shown_width) * u64::from(shown_height);
+                assert!(
+                    sar.0 < sar.1 || pixels <= MAX_STRETCHED_PIXELS,
+                    "{width}x{height} at {sar:?} became {shown_width}x{shown_height}"
+                );
+            }
+        }
+        for (width, height) in [(0, 16), (16, 0), (16_385, 16), (16, 16_385)] {
+            assert_eq!(square_size(width, height, (1, 2)), None);
+        }
     }
 
     #[test]

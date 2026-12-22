@@ -298,6 +298,8 @@ pub struct VideoPlaybackController {
     active_source_path: Option<PathBuf>,
     active_media_key: Option<(u64, String, String)>,
     active_clip_id: Option<String>,
+    /// The file that could not be opened last. Only a seek or a new revision tries it again.
+    unopenable_path: Option<PathBuf>,
     decoder: Option<AsyncVideoDecoder>,
     open_generation: Arc<AtomicU64>,
     pending_open: Arc<Mutex<Option<PendingDecoderOpen>>>,
@@ -380,6 +382,7 @@ impl VideoPlaybackController {
             active_source_path: None,
             active_media_key: None,
             active_clip_id: None,
+            unopenable_path: None,
             decoder: None,
             open_generation: Arc::new(AtomicU64::new(0)),
             pending_open: Arc::new(Mutex::new(None)),
@@ -805,6 +808,7 @@ impl VideoPlaybackController {
                     .frame_rate
                     .ticks_to_frame_floor(target.source_time)
                     .unwrap_or(0);
+                self.unopenable_path = None;
                 self.decoder = Some(dec);
                 self.stream_generation = self.stream_generation.saturating_add(1);
                 self.active_source_path = Some(target.source_path);
@@ -815,6 +819,7 @@ impl VideoPlaybackController {
             }
             Err(err) => {
                 self.last_error = Some(err);
+                self.unopenable_path = Some(target.source_path);
                 self.active_source_path = None;
                 self.active_media_key = None;
                 self.active_cache_key = None;
@@ -875,10 +880,15 @@ impl VideoPlaybackController {
         };
 
         let cache_key = yuv_layer_cache_key(&vid.track_id, &vid.clip_id);
+        // Opening blocks the UI thread, so a file that does not work is not opened again on every
+        // tick of playback.
+        if !force_seek && self.unopenable_path.as_deref() == Some(resolved_path.as_path()) {
+            return;
+        }
         let needs_reopen = self
             .decoder
             .as_ref()
-            .is_none_or(AsyncVideoDecoder::has_failed)
+            .is_none_or(|decoder| force_seek && decoder.has_failed())
             || self.active_source_path.as_deref() != Some(resolved_path.as_path());
         let cache_key_changed = self.active_cache_key.as_deref() != Some(cache_key.as_str());
 
@@ -927,6 +937,7 @@ impl VideoPlaybackController {
             self.clear_pending_open_slot();
             match AsyncVideoDecoder::open(&resolved_path, self.wakeup_slot.decoder_callback()) {
                 Ok(dec) => {
+                    self.unopenable_path = None;
                     self.decoder = Some(dec);
                     self.stream_generation = self.stream_generation.saturating_add(1);
                     self.active_source_path = Some(resolved_path);
@@ -942,6 +953,7 @@ impl VideoPlaybackController {
                 }
                 Err(err) => {
                     self.last_error = Some(err.to_string());
+                    self.unopenable_path = Some(resolved_path);
                     self.active_source_path = None;
                     self.active_media_key = None;
                     self.active_cache_key = None;
@@ -1107,36 +1119,78 @@ mod tests {
             .join("v1_bt709_quads.mp4")
     }
 
-    #[test]
-    fn seeking_replaces_a_decoder_whose_worker_died() {
-        let fixture = v1_fixture_path();
-        let project = make_timed_video_project(&fixture);
-        let mut controller = VideoPlaybackController::open_for_project_with_settle(
-            Path::new("/tmp/playback-dead-worker-test"),
-            &project,
+    /// A controller that starts at zero and plays when ticked.
+    fn playing_controller(project: &Project, headless: bool) -> VideoPlaybackController {
+        VideoPlaybackController::open_for_project_with_settle(
+            Path::new("/nonexistent/playback-unit-test"),
+            project,
             1,
             None,
             Some("comp-timed"),
             Ticks::ZERO,
-            false,
-            WakeupSlot::new(),
             true,
+            WakeupSlot::new(),
+            headless,
             true,
         )
-        .expect("timed controller");
+        .expect("timed controller")
+    }
 
-        let dead = AsyncVideoDecoder::open(&fixture, Box::new(|| panic!("worker dies on purpose")))
+    /// Plays 1.5 s in steps of a 120 Hz display. The clip lasts 2 s, so it does not start over.
+    fn tick_for_a_while(controller: &mut VideoPlaybackController, project: &Project) {
+        for step in 0..180 {
+            assert!(controller.tick(project, f64::from(step) / 120.0));
+        }
+    }
+
+    fn dead_decoder(path: &Path) -> AsyncVideoDecoder {
+        let dead = AsyncVideoDecoder::open(path, Box::new(|| panic!("worker dies on purpose")))
             .expect("open fixture");
         dead.request_seek(Ticks::ZERO);
         assert!(dead.wait_until_settled(HEADLESS_DECODE_SETTLE_TIMEOUT));
         assert!(dead.has_failed());
-        controller.decoder = Some(dead);
+        dead
+    }
+
+    #[test]
+    fn a_decoder_whose_worker_died_is_replaced_by_a_seek_and_not_by_playback() {
+        let fixture = v1_fixture_path();
+        let project = make_timed_video_project(&fixture);
+        let mut controller = playing_controller(&project, true);
+        controller.decoder = Some(dead_decoder(&fixture));
+        let opens = controller.stream_generation;
+
+        tick_for_a_while(&mut controller, &project);
+        assert_eq!(controller.stream_generation, opens, "opened during playback");
 
         controller.seek_to(&project, Ticks::from_millis(500).expect("500ms"));
+        assert_eq!(controller.stream_generation, opens + 1);
         let decoder = controller.decoder.as_ref().expect("new decoder");
         assert!(!decoder.has_failed());
         let frame = decoder.handoff().try_take_newer(0).expect("new frame");
         assert_eq!(frame.pts, Ticks::from_millis(500).expect("500ms"));
+    }
+
+    #[test]
+    fn a_file_that_does_not_open_is_tried_again_by_a_seek_and_not_by_playback() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let clip = std::fs::canonicalize(tmp.path()).expect("tmp").join("clip.mkv");
+        let far_start = v1_fixture_path().with_file_name("media_far_start.mkv");
+        std::fs::copy(far_start, &clip).expect("copy clip");
+        let project = make_timed_video_project(&clip);
+        let mut controller = playing_controller(&project, false);
+        assert!(controller.last_error().is_some());
+
+        // From now on every attempt to open the file works, and so would be counted.
+        std::fs::copy(v1_fixture_path(), &clip).expect("replace clip");
+        tick_for_a_while(&mut controller, &project);
+        assert_eq!(controller.stream_generation, 0, "opened during playback");
+
+        controller.seek_to(&project, Ticks::ZERO);
+        assert_eq!(controller.stream_generation, 1);
+        assert_eq!(controller.last_error(), None);
+        tick_for_a_while(&mut controller, &project);
+        assert_eq!(controller.stream_generation, 1);
     }
 
     #[test]

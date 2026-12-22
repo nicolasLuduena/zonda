@@ -83,6 +83,58 @@ fn images_that_declare_more_data_than_they_hold_are_refused_without_panicking() 
     assert_refused(&source, webp, "WebP without a picture");
 }
 
+/// A 6x3 BMP with two colours. `declared` is the pixel data size that its header claims.
+fn rle_bmp(compression: u8, runs: &[u8], declared: u32) -> Vec<u8> {
+    let bits_per_pixel = if compression == 2 { 4 } else { 8 };
+    let mut bmp = b"BM".to_vec();
+    bmp.extend_from_slice(&u32::try_from(62 + runs.len()).expect("size").to_le_bytes());
+    for field in [0, 62, 40, 6, 3] {
+        bmp.extend_from_slice(&u32::to_le_bytes(field));
+    }
+    bmp.extend_from_slice(&[1, 0, bits_per_pixel, 0, compression, 0, 0, 0]);
+    bmp.extend_from_slice(&declared.to_le_bytes());
+    for field in [2835, 2835, 2, 0] {
+        bmp.extend_from_slice(&u32::to_le_bytes(field));
+    }
+    bmp.extend_from_slice(&[0, 0, 0, 0, 255, 255, 255, 0]);
+    bmp.extend_from_slice(runs);
+    bmp
+}
+
+#[test]
+fn compressed_bmp_is_judged_by_its_pixels_and_not_by_the_size_it_declares() {
+    let tmp = TempDir::new().expect("tempdir");
+    let source = tmp.path().join("rle.bmp");
+    const END_OF_ROW: [u8; 2] = [0, 0];
+    const END_OF_PICTURE: [u8; 2] = [0, 1];
+
+    // The last row starts with pixels that are not compressed, padded to an even number of bytes.
+    let rle8 = [&[6, 1][..], &END_OF_ROW, &[6, 0], &END_OF_ROW, &[0, 3, 0, 1, 0, 0], &[3, 1]];
+    let rle4 = [&[6, 0x11][..], &END_OF_ROW, &[6, 0], &END_OF_ROW, &[0, 3, 0x01, 0x00], &[3, 0x11]];
+    for (compression, runs) in [(1, rle8.concat()), (2, rle4.concat())] {
+        let whole = [&runs[..], &END_OF_PICTURE].concat();
+        for declared in [0, u32::try_from(whole.len()).expect("size"), 5000, u32::MAX] {
+            for complete in [&whole, &runs] {
+                fs::write(&source, rle_bmp(compression, complete, declared)).expect("write source");
+                let probe = probe_image_file(&source).expect("complete compressed BMP");
+                assert_eq!((probe.0, probe.1), (6, 3));
+            }
+            for len in 0..runs.len() - 1 {
+                let cut = rle_bmp(compression, &runs[..len], declared);
+                let label = format!("compression {compression}, cut to {len}, says {declared}");
+                assert_refused(&source, &cut, &label);
+            }
+        }
+    }
+
+    // A jump over the rest of the picture, and an end marker in the first row.
+    for runs in [&[0, 2, 0, 3][..], &[2, 1, 0, 1]] {
+        fs::write(&source, rle_bmp(1, runs, 5000)).expect("write source");
+        assert!(probe_image_file(&source).is_ok(), "{runs:?}");
+    }
+    assert_refused(&source, &rle_bmp(1, &[0, 2, 0], 5000), "jump cut short");
+}
+
 #[test]
 fn harmless_stray_bytes_do_not_make_an_image_incomplete() {
     let tmp = TempDir::new().expect("tempdir");

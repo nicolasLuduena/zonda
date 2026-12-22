@@ -11,7 +11,7 @@ use zonda_doc::{
 };
 use zonda_time::Ticks;
 
-use crate::audio::probe_audio;
+use crate::audio::{AudioProbe, probe_audio};
 use crate::decode::probe_video;
 use crate::error::MediaError;
 
@@ -117,7 +117,7 @@ pub fn smart_media_import(
             (MediaKind::Video, probe.width, probe.height, duration)
         }
         Err(MediaError::NoVideoStream { .. }) => {
-            let audio_probe = probe_audio(source_path)?;
+            let audio_probe = probe_file_without_video(source_path)?;
             let duration = if audio_probe.duration > Ticks::ZERO {
                 Some(audio_probe.duration)
             } else {
@@ -186,6 +186,18 @@ pub fn smart_media_import(
     };
     media.validate()?;
     Ok(media)
+}
+
+/// Probes the audio of a file that has no video, for import and relink.
+pub(crate) fn probe_file_without_video(path: &Path) -> Result<AudioProbe, MediaError> {
+    probe_audio(path).map_err(|err| match err {
+        MediaError::NoAudioStream { path } => MediaError::OpenFailed {
+            path,
+            message: "no video or audio stream found (embedded cover art does not count)"
+                .to_string(),
+        },
+        other => other,
+    })
 }
 
 /// Opens a media file without following a symlink or blocking on a named pipe.

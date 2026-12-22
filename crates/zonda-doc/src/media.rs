@@ -450,11 +450,15 @@ fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), Do
                 .map_err(|_| invalid("invalid BMP pixel offset"))?,
         ))
         .map_err(|_| invalid("BMP pixel offset overflow"))?;
-        if pixel_offset < 54 || bytes.len() <= pixel_offset {
+        let Some(pixels) = bytes
+            .get(pixel_offset..)
+            .filter(|pixels| pixel_offset >= 54 && !pixels.is_empty())
+        else {
             return Err(invalid("truncated BMP pixel payload"));
-        }
-        let pixel_bytes = bmp_pixel_bytes(bytes).ok_or_else(|| invalid("invalid BMP header"))?;
-        if ((bytes.len() - pixel_offset) as u64) < pixel_bytes {
+        };
+        let is_complete =
+            bmp_has_all_pixels(bytes, pixels).ok_or_else(|| invalid("invalid BMP header"))?;
+        if !is_complete {
             return Err(invalid("truncated BMP pixel payload"));
         }
         return Ok(());
@@ -495,21 +499,57 @@ fn jpeg_picture_data(bytes: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Returns how many bytes of pixels the header of a BMP announces.
-fn bmp_pixel_bytes(bytes: &[u8]) -> Option<u64> {
+/// Whether `pixels`, the end of a BMP, holds its whole picture. `None` means a broken header.
+fn bmp_has_all_pixels(bytes: &[u8], pixels: &[u8]) -> Option<bool> {
     let (width, height) = probe_bmp(bytes)?;
     let bits_per_pixel = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?);
     let compression = u32::from_le_bytes(bytes.get(30..34)?.try_into().ok()?);
-    if matches!(compression, 0 | 3 | 6) {
-        let row_bits = u64::from(width).checked_mul(u64::from(bits_per_pixel))?;
-        row_bits
+    let expected = match compression {
+        // RLE8 and RLE4. The size in their header is often wrong, and decoders do not read it.
+        1 | 2 => return Some(bmp_rle_is_complete(pixels, width, height, compression == 2)),
+        0 | 3 | 6 => u64::from(width)
+            .checked_mul(u64::from(bits_per_pixel))?
             .div_ceil(32)
             .checked_mul(4)?
-            .checked_mul(u64::from(height))
-    } else {
-        let compressed_bytes = u32::from_le_bytes(bytes.get(34..38)?.try_into().ok()?);
-        Some(u64::from(compressed_bytes))
+            .checked_mul(u64::from(height))?,
+        _ => u64::from(u32::from_le_bytes(bytes.get(34..38)?.try_into().ok()?)),
+    };
+    Some(pixels.len() as u64 >= expected)
+}
+
+/// Walks the runs of a compressed BMP up to its end marker or its last pixel.
+fn bmp_rle_is_complete(mut runs: &[u8], width: u32, height: u32, is_rle4: bool) -> bool {
+    let (width, height) = (u64::from(width), u64::from(height));
+    let (mut x, mut y) = (0_u64, 0_u64);
+    while y < height && !(y + 1 == height && x >= width) {
+        let Some((&[count, value], rest)) = runs.split_first_chunk::<2>() else {
+            return false;
+        };
+        runs = rest;
+        match (count, value) {
+            (0, 0) => (x, y) = (0, y + 1),
+            (0, 1) => return true,
+            (0, 2) => {
+                let Some((&[right, up], rest)) = runs.split_first_chunk::<2>() else {
+                    return false;
+                };
+                runs = rest;
+                (x, y) = (x + u64::from(right), y + u64::from(up));
+            }
+            // Pixels that are not compressed, padded to an even number of bytes.
+            (0, literal) => {
+                let pixels = usize::from(literal);
+                let len = if is_rle4 { pixels.div_ceil(2) } else { pixels };
+                let Some(rest) = runs.get(len.next_multiple_of(2)..) else {
+                    return false;
+                };
+                runs = rest;
+                x += u64::from(literal);
+            }
+            (count, _) => x += u64::from(count),
+        }
     }
+    true
 }
 
 /// Whether a RIFF container of WebP type holds a complete still picture or animation frame.

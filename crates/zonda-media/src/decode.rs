@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -71,12 +72,15 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, MediaError> {
         });
     }
 
+    let source = VideoSource::open(path)?;
+    // Every decoder needs the timing, so a clip without a usable one must not be imported.
+    source.timing(path)?;
     let VideoSource {
         mut ictx,
         stream_index,
         decoder,
         geometry,
-    } = VideoSource::open(path)?;
+    } = source;
     let (frame_rate, duration, stream_frames) = {
         let stream = video_stream(&ictx, stream_index, path)?;
         let frame_rate = extract_frame_rate(&stream);
@@ -644,18 +648,21 @@ impl SeekMailbox {
 
     /// Records that the worker is gone: every later request fails with `message`, and nothing
     /// waits for the worker any more. The first reason is kept.
-    fn set_fatal_error(&self, message: String) {
+    ///
+    /// Returns whether this is news, which it is not after a shutdown or an earlier fatal error.
+    fn set_fatal_error(&self, message: String) -> bool {
         let mut guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if guard.shutdown || guard.fatal_error.is_some() {
-            return;
+            return false;
         }
         guard.fatal_error = Some(message);
         guard.pending_seek = None;
         guard.in_flight = false;
         self.condvar.notify_all();
+        true
     }
 
     fn last_error(&self) -> Option<String> {
@@ -891,12 +898,24 @@ impl WorkerDecodeState {
 }
 
 /// Marks the worker as stopped when its thread ends for any reason, including a panic.
-struct WorkerExitGuard<'a>(&'a SeekMailbox);
+struct WorkerExitGuard<'a> {
+    mailbox: &'a SeekMailbox,
+    wakeup: &'a WakeupCallback,
+}
+
+impl WorkerExitGuard<'_> {
+    fn fail(&self, message: String) {
+        if self.mailbox.set_fatal_error(message) {
+            // The panic may come from the callback itself, and a second one must not get out of
+            // `drop`, where it would abort the process.
+            let _ = catch_unwind(AssertUnwindSafe(self.wakeup));
+        }
+    }
+}
 
 impl Drop for WorkerExitGuard<'_> {
     fn drop(&mut self) {
-        self.0
-            .set_fatal_error("video decode worker stopped unexpectedly".to_string());
+        self.fail("video decode worker stopped unexpectedly".to_string());
     }
 }
 
@@ -907,10 +926,9 @@ fn decode_worker_loop(
     mailbox: &SeekMailbox,
     wakeup: &WakeupCallback,
 ) {
-    let _exit_guard = WorkerExitGuard(mailbox);
+    let exit_guard = WorkerExitGuard { mailbox, wakeup };
     if let Err(err) = run_decode_worker(path, &probe, handoff, mailbox, wakeup) {
-        mailbox.set_fatal_error(err.to_string());
-        wakeup();
+        exit_guard.fail(err.to_string());
     }
 }
 
@@ -924,14 +942,14 @@ fn run_decode_worker(
 ) -> Result<(), MediaError> {
     let source = VideoSource::open(path)?;
     let (time_base, stream_start_ticks) = source.timing(path)?;
-    let mut converter = FrameConverter::new(probe, source.geometry);
-    let mut state = WorkerDecodeState::new();
     let VideoSource {
         mut ictx,
         stream_index: video_stream_idx,
         mut decoder,
-        ..
+        geometry,
     } = source;
+    let mut converter = FrameConverter::new(probe, geometry);
+    let mut state = WorkerDecodeState::new();
 
     while let Some((target, kind)) = mailbox.wait_for_work() {
         let outcome = decode_worker_target(
@@ -1523,6 +1541,20 @@ mod tests {
     }
 
     #[test]
+    fn picture_squeezed_to_a_single_column_still_converts() {
+        let geometry =
+            DisplayGeometry::new(16, 16, (1, i32::MAX), Default::default()).expect("in bounds");
+        let picture = DecodedPicture {
+            pts: Ticks::ZERO,
+            av_frame: solid_frame(Pixel::YUV420P, 16, 16, 90),
+        };
+        let frame = FrameConverter::new(&probe(ColorRange::Limited), geometry)
+            .convert_new(&picture)
+            .expect("convert");
+        assert_eq!((frame.width, frame.height), (1, 16));
+    }
+
+    #[test]
     fn size_that_ffmpeg_cannot_allocate_is_an_error_and_not_a_panic() {
         let geometry =
             DisplayGeometry::new(16_384, 16_384, (1, 1), Default::default()).expect("in bounds");
@@ -1544,6 +1576,34 @@ mod tests {
         mailbox.set_error("first request failed".to_string());
         assert!(mailbox.wait_for_work().is_some());
         assert_eq!(mailbox.last_error(), None);
+    }
+
+    #[test]
+    fn worker_that_panics_wakes_the_host_after_the_error_is_set() {
+        let mailbox = Arc::new(SeekMailbox::new());
+        let seen_by_host = Arc::new(Mutex::new(Vec::new()));
+        let wakeup: WakeupCallback = {
+            let (mailbox, seen_by_host) = (Arc::clone(&mailbox), Arc::clone(&seen_by_host));
+            Box::new(move || {
+                let error = mailbox.last_error();
+                seen_by_host.lock().expect("seen").push(error);
+                panic!("a second panic must not abort the process");
+            })
+        };
+        let worker = thread::spawn({
+            let mailbox = Arc::clone(&mailbox);
+            move || {
+                let _exit_guard = WorkerExitGuard {
+                    mailbox: &mailbox,
+                    wakeup: &wakeup,
+                };
+                panic!("worker dies on purpose");
+            }
+        });
+        assert!(worker.join().is_err());
+        let error = mailbox.last_error();
+        assert!(error.is_some());
+        assert_eq!(*seen_by_host.lock().expect("seen"), [error]);
     }
 
     #[test]
