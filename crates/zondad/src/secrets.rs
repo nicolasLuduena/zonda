@@ -11,7 +11,7 @@ use zonda_doc::{
 };
 use zonda_plugin::{validate_env_var_name, validate_secret_key_name};
 
-use crate::discovery::{encode_hex_lower, ensure_runtime_dir_0700};
+use crate::discovery::{encode_hex_lower, ensure_dir_preserving_mode};
 use crate::error::DaemonError;
 use crate::time::now_rfc3339;
 
@@ -63,8 +63,7 @@ struct SecretsFilePayload {
     secrets: BTreeMap<String, StoredSecretEntry>,
 }
 
-/// User-scoped local BYOK secret store persisted atomically as `0600` under `<config_dir>/secrets.json`
-/// inside a `0700` directory on Unix.
+/// User-scoped local BYOK secret store persisted atomically as `0600` under `<config_dir>/secrets.json`.
 ///
 /// Raw secret values are NEVER written into Project folders, NEVER returned unmasked by daemon APIs,
 /// and ALWAYS redacted from [`fmt::Debug`].
@@ -219,10 +218,11 @@ impl UserSecretStore {
             .collect()
     }
 
-    /// Atomically persists `<config_dir>/secrets.json` with `0700` directory and `0600` file
-    /// permissions on Unix (temp file created `0600` + `sync_all` + atomic rename).
+    /// Atomically persists `<config_dir>/secrets.json` with `0600` file permissions on Unix (temp
+    /// file created `0600` + `sync_all` + atomic rename). A missing `config_dir` is created `0700`;
+    /// an existing one keeps its mode.
     pub fn save_atomic(&self, config_dir: &Path) -> Result<PathBuf, DaemonError> {
-        let canonical_cfg = ensure_runtime_dir_0700(config_dir)?;
+        let canonical_cfg = ensure_dir_preserving_mode(config_dir)?;
         if let Some(existing) =
             verify_existing_child_within_root(&canonical_cfg, SECRETS_FILE_NAME)?
             && !existing.is_file()

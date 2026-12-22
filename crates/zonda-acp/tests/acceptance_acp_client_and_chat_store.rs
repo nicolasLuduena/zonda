@@ -331,6 +331,7 @@ fn chat_store_persists_atomically_and_rejects_traversal_symlinks_and_oversize() 
             status: ToolCallStatus::Completed,
             raw_input: Some(serde_json::json!({ "scope": "deliverables" })),
             raw_output: Some(serde_json::json!({ "count": 1 })),
+            text_offset: None,
         }],
         attachments: Vec::new(),
         status: TurnStatus::Completed,

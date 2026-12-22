@@ -38,6 +38,10 @@ pub struct ToolCallRecord {
     pub raw_input: Option<Value>,
     #[serde(default)]
     pub raw_output: Option<Value>,
+    /// How many bytes of the turn's `assistant_text` came before this step was first reported.
+    /// `None` in threads saved by v0.3.0 and earlier, which did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<u64>,
 }
 
 /// Persisted record of one prompt/response turn inside a [`ChatThread`].

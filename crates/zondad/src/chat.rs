@@ -1474,9 +1474,34 @@ fn resolve_external_mcp_for_session(
     Ok((configs, sensitive_values))
 }
 
+/// One secret replaced by [`REDACTED_VALUE`]: the bytes it took up in the original text, and
+/// where the marker ends in the redacted text.
+struct Redaction {
+    original: std::ops::Range<usize>,
+    redacted_end: usize,
+}
+
+/// Where byte `offset` of the original text is in the redacted text. Inside a secret, it moves
+/// to just after the marker, so that the marker stays whole.
+fn offset_after_redaction(redactions: &[Redaction], offset: usize) -> usize {
+    let started_before = redactions.partition_point(|r| r.original.start < offset);
+    match started_before.checked_sub(1).and_then(|i| redactions.get(i)) {
+        Some(last) => last
+            .redacted_end
+            .saturating_add(offset.saturating_sub(last.original.end)),
+        None => offset,
+    }
+}
+
 fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
+    redact_string_secrets(text, secrets);
+}
+
+/// Replaces every secret in `text` and returns what was replaced, in text order.
+fn redact_string_secrets(text: &mut String, secrets: &[String]) -> Vec<Redaction> {
+    let mut redactions = Vec::new();
     if secrets.is_empty() || text.is_empty() {
-        return;
+        return redactions;
     }
 
     // Cache the next byte offset for each secret that occurs in `text` and prune absent secrets
@@ -1491,7 +1516,7 @@ fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
         }
     }
     if active.is_empty() {
-        return;
+        return redactions;
     }
 
     let mut out = String::with_capacity(text.len());
@@ -1515,6 +1540,10 @@ fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
         }
         out.push_str(REDACTED_VALUE);
         cursor = best_pos.saturating_add(best_len);
+        redactions.push(Redaction {
+            original: best_pos..cursor,
+            redacted_end: out.len(),
+        });
 
         let tail = text.get(cursor..).unwrap_or("");
         active.retain_mut(|(secret, next_pos)| {
@@ -1534,6 +1563,7 @@ fn scrub_string_secrets(text: &mut String, secrets: &[String]) {
         out.push_str(rest);
     }
     *text = out;
+    redactions
 }
 
 fn scrub_json_value_secrets(value: &mut serde_json::Value, secrets: &[String]) {
@@ -1560,7 +1590,12 @@ fn scrub_turn_secrets(turn: &mut ChatTurn, secrets: &[String]) {
     if secrets.is_empty() {
         return;
     }
-    scrub_string_secrets(&mut turn.assistant_text, secrets);
+    let redactions = redact_string_secrets(&mut turn.assistant_text, secrets);
+    for offset in turn.steps.iter_mut().filter_map(|s| s.text_offset.as_mut()) {
+        if let Ok(original) = usize::try_from(*offset) {
+            *offset = offset_after_redaction(&redactions, original) as u64;
+        }
+    }
     if let Some(thought) = turn.thought_text.as_mut() {
         scrub_string_secrets(thought, secrets);
     }
@@ -2259,7 +2294,12 @@ async fn drive_turn_stream(
                     });
                 }
                 AgentEvent::ToolCall(step) => {
-                    if turn.steps.len() >= MAX_STEPS_PER_TURN {
+                    // An agent may announce a step again to change it; the step stays where it is.
+                    let known = turn
+                        .steps
+                        .iter()
+                        .position(|s| s.tool_call_id == step.tool_call_id);
+                    if known.is_none() && turn.steps.len() >= MAX_STEPS_PER_TURN {
                         let err_msg = format!(
                             "ACP turn exceeded maximum allowed tool-call steps ({MAX_STEPS_PER_TURN})"
                         );
@@ -2271,15 +2311,27 @@ async fn drive_turn_stream(
                         drop_session = true;
                         break;
                     }
+                    let previous = known.and_then(|idx| turn.steps.get(idx));
                     let record = ToolCallRecord {
                         tool_call_id: step.tool_call_id.clone(),
                         title: step.title.clone(),
-                        kind: step.kind.clone(),
+                        kind: step
+                            .kind
+                            .clone()
+                            .or_else(|| previous.and_then(|p| p.kind.clone())),
                         status: step.status,
-                        raw_input: step.raw_input.clone(),
-                        raw_output: None,
+                        raw_input: step
+                            .raw_input
+                            .clone()
+                            .or_else(|| previous.and_then(|p| p.raw_input.clone())),
+                        raw_output: previous.and_then(|p| p.raw_output.clone()),
+                        text_offset: match previous {
+                            Some(p) => p.text_offset,
+                            None => Some(turn.assistant_text.len() as u64),
+                        },
                     };
-                    let delta = json_pretty_byte_cost(&record);
+                    let delta = json_pretty_byte_cost(&record)
+                        .saturating_sub(previous.map_or(0, json_pretty_byte_cost));
                     let next_total = accumulated_bytes.saturating_add(delta);
                     if next_total > turn_byte_budget {
                         let err_msg = format!(
@@ -2294,7 +2346,10 @@ async fn drive_turn_stream(
                         break;
                     }
                     accumulated_bytes = next_total;
-                    turn.steps.push(record);
+                    match known.and_then(|idx| turn.steps.get_mut(idx)) {
+                        Some(existing) => *existing = record,
+                        None => turn.steps.push(record),
+                    }
                     sequence = sequence.saturating_add(1);
                     let _ = ws_tx.send(WsServerMessage::AgentEvent {
                         project_dir: project_dir.clone(),
@@ -2361,6 +2416,7 @@ async fn drive_turn_stream(
                             status: upd.status.unwrap_or(ToolCallStatus::InProgress),
                             raw_input: None,
                             raw_output: upd.raw_output.clone(),
+                            text_offset: Some(turn.assistant_text.len() as u64),
                         };
                         let delta = json_pretty_byte_cost(&record);
                         let next_total = accumulated_bytes.saturating_add(delta);
@@ -2928,6 +2984,7 @@ mod tests {
                 status: ToolCallStatus::Failed,
                 raw_input: Some(json!({"api-secret-xyz": "api-secret-xyz"})),
                 raw_output: Some(json!({"out": "api-secret-xyz"})),
+                text_offset: None,
             }],
             started_at: "2026-12-20T00:00:00Z".to_string(),
             completed_at: Some("2026-12-20T00:00:01Z".to_string()),
