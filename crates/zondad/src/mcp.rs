@@ -3904,6 +3904,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn snapshot_qa_png_filename_changes_with_the_loaded_project_fonts() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let (dir, project) = zonda_doc::init_project_in_dir(
+            &tmp.path().join("fonts"),
+            "Fonts",
+            "2026-12-20T00:00:00Z",
+        )
+        .expect("init project");
+        let file_name_with = |font: &str| {
+            let source = tmp.path().join(font);
+            fs::copy(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../tests/fixtures/fonts")
+                    .join(font),
+                &source,
+            )
+            .expect("copy font fixture");
+            let media = zonda_media::smart_media_import(
+                &dir,
+                &source,
+                "media-font",
+                zonda_media::ImportOptions::default(),
+            )
+            .expect("import font");
+            let mut project = project.clone();
+            project.media.insert(media.id.clone(), media);
+            let fonts = ProjectFonts::load(&dir, &project);
+            assert_eq!(fonts.content_hashes().count(), 1);
+            build_snapshot_qa_png_filename(
+                "snap-000001",
+                &"a".repeat(64),
+                "deliv-carousel",
+                RenderFrameTarget::Page { page_index: 0 },
+                false,
+                &fonts,
+            )
+        };
+        // Both fonts have the same family name, so only their content tells them apart.
+        let block = file_name_with("zonda-fixture-block.ttf");
+        assert_eq!(block, file_name_with("zonda-fixture-block.ttf"));
+        assert_ne!(block, file_name_with("zonda-fixture-block-alt.ttf"));
+    }
+
     #[tokio::test]
     async fn render_frame_ignores_and_overwrites_poisoned_or_mismatched_cached_snapshot() {
         use zonda_doc::{

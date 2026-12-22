@@ -4,6 +4,7 @@ use zonda_doc::{
     ShapeFill, ShapeGeometry, ShapeLayer, ShapeStroke, TextStyle, Transform2D, VariableValue,
 };
 use zonda_proto::{Command, MatteApplyMode, MatteSegmentRequest, ShapeStrokeUpdate, Transaction};
+use zonda_render::ProjectFonts;
 
 use crate::canvas_transform::{StaticTextMeasurements, evaluate_single_text_layer_overflow};
 use crate::daemon::ReadOnlyMirror;
@@ -31,8 +32,14 @@ pub fn detect_text_layer_overflow(
     layer: &Layer,
     effective_transform: Transform2D,
 ) -> Option<TextOverflowSummary> {
-    let measured =
-        evaluate_single_text_layer_overflow(project, None, page, layer, effective_transform)?;
+    let measured = evaluate_single_text_layer_overflow(
+        project,
+        None,
+        page,
+        layer,
+        effective_transform,
+        &ProjectFonts::already_loaded(project),
+    )?;
     let (overflow_x_px, overflow_y_px) = measured.overflow?;
     Some(TextOverflowSummary {
         overflow_x_px,

@@ -40,9 +40,11 @@ pub const MAX_TEXT_TEXTURE_DIMENSION: u32 = 4_096;
 /// Maximum RGBA8 rasterization memory permitted for a single text layer (64 MiB).
 const MAX_TEXT_RASTER_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum rasterization work permitted for a single text layer, in outline points times glyph
-/// extent in pixels. A page of dense CJK text needs about a tenth of this.
-const MAX_TEXT_RASTER_WORK: f32 = 1.0e9;
+/// Maximum combined outline length, in pixels, rasterized for a single text layer.
+///
+/// The rasterizer's time grows with the pixels an outline crosses. Text cannot use this much
+/// legibly: it would fill the largest texture with edges one pixel apart.
+const MAX_TEXT_OUTLINE_LENGTH: f32 = 16_777_216.0;
 
 /// Maximum distance in pixels between a glyph's origin and any edge of its outline.
 const MAX_GLYPH_OFFSET: f32 = 65_536.0;
@@ -522,7 +524,7 @@ impl TextEngine {
         let mut phrase_bounds: Option<[i32; 4]> = None;
         let mut total_glyph_bytes: usize = 0;
         let mut rasters = GlyphRasters::default();
-        let mut raster_work: f32 = 0.0;
+        let mut outline_length: f32 = 0.0;
 
         let mut min_x: i32 = 0;
         let mut min_y: i32 = 0;
@@ -587,7 +589,7 @@ impl TextEngine {
                             &mut scaler,
                             glyph_id,
                             max_dim,
-                            &mut raster_work,
+                            &mut outline_length,
                         )?),
                     };
                     let Some(image) = image else {
@@ -971,7 +973,7 @@ impl TextEngine {
         let mut has_color_glyph = false;
         let mut total_glyph_bytes: usize = 0;
         let mut rasters = GlyphRasters::default();
-        let mut raster_work: f32 = 0.0;
+        let mut outline_length: f32 = 0.0;
 
         let mut min_x: i32 = 0;
         let mut min_y: i32 = 0;
@@ -1022,7 +1024,7 @@ impl TextEngine {
                             &mut scaler,
                             glyph_id,
                             max_dim,
-                            &mut raster_work,
+                            &mut outline_length,
                         )?),
                     };
                     let Some(image) = image else {
@@ -1410,18 +1412,16 @@ fn register_bundled(
     families
 }
 
+/// Glyph images by glyph id. `None` marks a glyph that draws nothing.
+type GlyphImages = HashMap<u16, Option<Image>>;
+
 /// Glyphs already rasterized for one text layer, so a repeated glyph is drawn only once.
 #[derive(Default)]
-struct GlyphRasters(HashMap<(u64, u32, Vec<i16>), HashMap<u16, Option<Image>>>);
+struct GlyphRasters(HashMap<(u64, u32, Vec<i16>), GlyphImages>);
 
 impl GlyphRasters {
     /// Returns the glyphs of one font at one size and variation, by glyph id.
-    fn for_run(
-        &mut self,
-        blob_id: u64,
-        font_size: f32,
-        coords: Vec<i16>,
-    ) -> &mut HashMap<u16, Option<Image>> {
+    fn for_run(&mut self, blob_id: u64, font_size: f32, coords: Vec<i16>) -> &mut GlyphImages {
         self.0
             .entry((blob_id, font_size.to_bits(), coords))
             .or_default()
@@ -1431,13 +1431,13 @@ impl GlyphRasters {
 /// Rasterizes the outline of one glyph, or returns `None` when it draws nothing.
 ///
 /// Project fonts are untrusted, so the outline is drawn only once it is known to fit and to stay
-/// within the layer's [`MAX_TEXT_RASTER_WORK`]. Embedded bitmaps are never read, because their
+/// within the layer's [`MAX_TEXT_OUTLINE_LENGTH`]. Embedded bitmaps are never read, because their
 /// decoding and stated size cannot be bounded here.
 fn render_glyph(
     scaler: &mut Scaler<'_>,
     glyph_id: u16,
     max_dim: u32,
-    raster_work: &mut f32,
+    outline_length: &mut f32,
 ) -> Result<Option<Image>, RenderError> {
     let Some(outline) = scaler.scale_outline(glyph_id) else {
         return Ok(None);
@@ -1459,8 +1459,19 @@ fn render_glyph(
             reason: format!("glyph outline exceeds maximum raster dimension ({max_dim})"),
         });
     }
-    *raster_work += outline.points().len() as f32 * (bounds.width() + bounds.height() + 1.0);
-    if *raster_work > MAX_TEXT_RASTER_WORK {
+    // Counts at least one pixel per point, so edges too short to cross a pixel are not free.
+    let length: f32 = outline
+        .points()
+        .windows(2)
+        .map(|edge| match edge {
+            [from, to] => 1.0 + (to.x - from.x).abs() + (to.y - from.y).abs(),
+            _ => 0.0,
+        })
+        .sum();
+    *outline_length += length;
+    // Written so that a NaN length is rejected too.
+    let is_affordable = *outline_length <= MAX_TEXT_OUTLINE_LENGTH;
+    if !is_affordable {
         return Err(RenderError::TextLayoutExceededLimits {
             reason: "glyph outlines are too complex to rasterize".to_string(),
         });

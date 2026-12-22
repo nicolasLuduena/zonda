@@ -899,8 +899,11 @@ fn measure_resolved_text_natural_size(
     if !style.font_size.is_finite() || style.font_size <= 0.0 {
         return None;
     }
-    if let Ok(TextMeasurement { size: [w, h], .. }) =
-        zonda_render::measure_text(text, language, style, fonts)
+    // The canvas already shows the fallback face; the diagnostic itself is reported by `zondad`.
+    if let Ok(TextMeasurement {
+        size: [w, h],
+        font_fallback: _,
+    }) = zonda_render::measure_text(text, language, style, fonts)
         && w.is_finite()
         && h.is_finite()
         && w > 0.0
@@ -920,6 +923,18 @@ pub(crate) fn layer_natural_size_for_page(
     page_id: &str,
     layer: &Layer,
 ) -> Option<[f32; 2]> {
+    let fonts = ProjectFonts::already_loaded(project);
+    natural_size_with_fonts(project, composition_id, page_id, layer, &fonts)
+}
+
+/// [`layer_natural_size_for_page`] for callers that measure several layers.
+fn natural_size_with_fonts(
+    project: &Project,
+    composition_id: Option<&str>,
+    page_id: &str,
+    layer: &Layer,
+    fonts: &ProjectFonts,
+) -> Option<[f32; 2]> {
     match &layer.content {
         LayerKind::Image { media_id } => {
             let media = project.media.get(media_id)?;
@@ -936,7 +951,7 @@ pub(crate) fn layer_natural_size_for_page(
                 &resolved.text,
                 &resolved.language,
                 &resolved.style,
-                &ProjectFonts::already_loaded(project),
+                fonts,
             )
         }
     }
@@ -951,6 +966,7 @@ pub(crate) fn evaluate_single_text_layer_overflow(
     page: &Page,
     layer: &Layer,
     effective_transform: Transform2D,
+    fonts: &ProjectFonts,
 ) -> Option<EvaluatedTextMeasurement> {
     if effective_transform.validate().is_err()
         || effective_transform.scale_x.abs() <= 0.0
@@ -961,14 +977,13 @@ pub(crate) fn evaluate_single_text_layer_overflow(
     let comp_id = composition_id.or_else(|| find_composition_id_for_page(project, page));
     let resolved = resolve_text_layer_with_bindings(project, comp_id, &page.id, layer)?;
     let resolved_font_size = resolved.style.font_size;
-    let fonts = ProjectFonts::already_loaded(project);
 
     if resolved.text.trim().is_empty() {
         let natural_size = measure_resolved_text_natural_size(
             &resolved.text,
             &resolved.language,
             &resolved.style,
-            &fonts,
+            fonts,
         )?;
         return Some(EvaluatedTextMeasurement {
             natural_size,
@@ -981,11 +996,13 @@ pub(crate) fn evaluate_single_text_layer_overflow(
         &resolved.text,
         &resolved.language,
         &resolved.style,
-        &fonts,
+        fonts,
     );
     let (natural_size, parley_ok) = match measured_result {
-        Ok(TextMeasurement { size: [w, h], .. })
-            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 =>
+        Ok(TextMeasurement {
+            size: [w, h],
+            font_fallback: _,
+        }) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 =>
         {
             ([w, h], true)
         }
@@ -1051,6 +1068,7 @@ pub(crate) fn measure_page_text_layers(
     transform_override: Option<(&str, Transform2D)>,
 ) -> StaticTextMeasurements {
     let comp_id = composition_id.or_else(|| find_composition_id_for_page(project, page));
+    let fonts = ProjectFonts::already_loaded(project);
     let mut measurements = StaticTextMeasurements::new();
     for layer in &page.layers {
         if !matches!(layer.content, LayerKind::Text { .. }) {
@@ -1059,9 +1077,14 @@ pub(crate) fn measure_page_text_layers(
         let effective_transform = transform_override
             .and_then(|(id, tr)| (id == layer.id).then_some(tr))
             .unwrap_or(layer.transform);
-        if let Some(m) =
-            evaluate_single_text_layer_overflow(project, comp_id, page, layer, effective_transform)
-        {
+        if let Some(m) = evaluate_single_text_layer_overflow(
+            project,
+            comp_id,
+            page,
+            layer,
+            effective_transform,
+            &fonts,
+        ) {
             measurements.insert(layer.id.clone(), m);
         }
     }
@@ -1313,6 +1336,7 @@ fn hit_test_layer_at_canvas_point_in_composition(
         return None;
     }
 
+    let fonts = ProjectFonts::already_loaded(project);
     for layer in page.layers.iter().rev() {
         if !layer.visible || layer.locked {
             continue;
@@ -1320,7 +1344,8 @@ fn hit_test_layer_at_canvas_point_in_composition(
         if layer.transform.validate().is_err() {
             continue;
         }
-        let Some([nw, nh]) = layer_natural_size_for_page(project, composition_id, &page.id, layer)
+        let Some([nw, nh]) =
+            natural_size_with_fonts(project, composition_id, &page.id, layer, &fonts)
         else {
             continue;
         };

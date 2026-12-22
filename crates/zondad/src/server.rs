@@ -31,7 +31,7 @@ use zonda_doc::{
 };
 use zonda_engine::{EngineError, ProjectEngine, UNDO_HISTORY_FILE_NAME};
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, consolidate_project_media,
+    ImportOptions, MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media,
     relink_missing_media_from_dir, relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
@@ -1888,8 +1888,10 @@ async fn handle_media_relink(
             media: o.media.clone(),
         })
         .collect();
-    let tx = Transaction::new(label, commands)?;
-    let diff = session.engine.commit(tx, now_rfc3339())?;
+    let diff = Transaction::new(label, commands)
+        .map_err(DaemonError::from)
+        .and_then(|tx| Ok(session.engine.commit(tx, now_rfc3339())?))
+        .inspect_err(|_| RelinkOutcome::rollback_created_files(&outcomes, &canonical_dir))?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     // Post-commit bookkeeping must never suppress the committed result or diff broadcast.

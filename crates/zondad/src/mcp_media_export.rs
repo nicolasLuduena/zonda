@@ -14,7 +14,7 @@ use zonda_doc::{
 };
 use zonda_engine::EngineError;
 use zonda_media::{
-    ImportOptions, MediaError, RelinkOptions, consolidate_project_media, extract_audio_to_wav,
+    ImportOptions, MediaError, RelinkOptions, RelinkOutcome, consolidate_project_media, extract_audio_to_wav,
     relink_smart_media, smart_media_import,
 };
 use zonda_plugin::{
@@ -178,13 +178,20 @@ pub(crate) async fn import_media_tool(
     let dir_for_import = canonical_dir.clone();
     let src_for_import = source_path.clone();
     let id_for_import = media_id.clone();
-    let imported = tokio::task::spawn_blocking(move || {
-        smart_media_import(
+    let (imported, font_family) = tokio::task::spawn_blocking(move || {
+        let imported = smart_media_import(
             &dir_for_import,
             &src_for_import,
             &id_for_import,
             ImportOptions::default(),
-        )
+        )?;
+        // Text styles select a font by this name, which the Smart Media record does not carry.
+        let font_family = (imported.kind == MediaKind::Font)
+            .then(|| resolve_smart_media_path(&dir_for_import, &imported).ok())
+            .flatten()
+            .and_then(|asset| probe_font_file(&asset).ok())
+            .map(|probe| probe.family_name);
+        Ok((imported, font_family))
     })
     .await
     .map_err(|err| DaemonError::Transport {
@@ -236,12 +243,6 @@ pub(crate) async fn import_media_tool(
     let project_dir = canonical_dir.to_string_lossy().into_owned();
     drop(session);
 
-    let font_family = if imported.kind == MediaKind::Font {
-        let asset = resolve_smart_media_path(&canonical_dir, &imported)?;
-        Some(probe_font_file(&asset)?.family_name)
-    } else {
-        None
-    };
     let response = ImportMediaResponse {
         project_dir,
         media: imported,
@@ -251,7 +252,6 @@ pub(crate) async fn import_media_tool(
         diff,
     };
     let mut response = serialize_response(&response)?;
-    // Text styles select a font by this name, which the Smart Media record does not carry.
     if let (Some(font_family), Some(fields)) = (font_family, response.as_object_mut()) {
         fields.insert("font_family".to_string(), Value::String(font_family));
     }
@@ -366,9 +366,17 @@ pub(crate) async fn relink_media_tool(
         Command::UpdateSmartMedia {
             media: outcome.media.clone(),
         },
-    )?;
-    let diff =
-        commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await?;
+    )
+    .map_err(DaemonError::from);
+    let committed = match tx {
+        Ok(tx) => {
+            commit_with_turn_context(state, &canonical_dir, &mut session, tx, turn_context).await
+        }
+        Err(err) => Err(err),
+    };
+    let diff = committed.inspect_err(|_| {
+        RelinkOutcome::rollback_created_files(std::slice::from_ref(&outcome), &canonical_dir);
+    })?;
     let base_revision = diff.base_revision;
     let revision = diff.revision;
     let missing_media =

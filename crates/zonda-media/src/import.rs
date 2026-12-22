@@ -143,18 +143,14 @@ pub fn smart_media_import(
     let should_copy = size_bytes <= MAX_COPY_IMPORT_BYTES || options.is_ai_generated;
 
     let (storage, asset_path) = if should_copy {
-        let canonical_assets = ensure_canonical_assets_dir(&canonical_project)?;
-        let (final_name, _created) = stream_copy_into_assets(
-            &canonical_assets,
+        let (asset_path, _created) = copy_into_assets(
+            &canonical_project,
             source_path,
             &requested_name,
             options.asset_file_name.is_some(),
             &sha256,
         )?;
-        (
-            MediaStorage::CopiedAsset,
-            format!("{ASSETS_DIR_NAME}/{final_name}"),
-        )
+        (MediaStorage::CopiedAsset, asset_path)
     } else {
         // Large (> 25 MiB) non-AI asset: attempt same-FS OS CoW reflink, else PathReference.
         let canonical_source =
@@ -226,7 +222,7 @@ fn import_font_copy(
     let explicit_name = options.asset_file_name.as_deref();
     let requested_name = requested_asset_name(source_path, explicit_name)?;
     let probe = probe_font_file(source_path)?;
-    let asset_path = copy_font_into_assets(
+    let (asset_path, _created) = copy_into_assets(
         canonical_project,
         source_path,
         &requested_name,
@@ -248,23 +244,24 @@ fn import_font_copy(
     Ok(media)
 }
 
-/// Copies a validated font into `<project>/assets/` and returns its project-relative path.
-pub(crate) fn copy_font_into_assets(
+/// Copies a file into `<project>/assets/`. Returns its project-relative path, and whether the file
+/// is new.
+pub(crate) fn copy_into_assets(
     canonical_project: &Path,
     source_path: &Path,
     requested_name: &str,
     explicit_name: bool,
     sha256: &str,
-) -> Result<String, MediaError> {
+) -> Result<(String, bool), MediaError> {
     let canonical_assets = ensure_canonical_assets_dir(canonical_project)?;
-    let (final_name, _created) = stream_copy_into_assets(
+    let (final_name, created) = stream_copy_into_assets(
         &canonical_assets,
         source_path,
         requested_name,
         explicit_name,
         sha256,
     )?;
-    Ok(format!("{ASSETS_DIR_NAME}/{final_name}"))
+    Ok((format!("{ASSETS_DIR_NAME}/{final_name}"), created))
 }
 
 pub(crate) fn ensure_canonical_assets_dir(canonical_project: &Path) -> Result<PathBuf, MediaError> {

@@ -38,7 +38,7 @@ fn simple_glyph(points: u16, instructions: &[u8]) -> Vec<u8> {
     glyph.extend(std::iter::repeat_n(1_u8, usize::from(points)));
     let last = points - 1;
     let x = |i: u16| (u32::from(i) * 1000 / u32::from(last)) as i16;
-    let y = |i: u16| if i % 2 == 0 { 0_i16 } else { 700 };
+    let y = |i: u16| if i.is_multiple_of(2) { 0_i16 } else { 700 };
     for coordinate in [&x as &dyn Fn(u16) -> i16, &y] {
         let mut previous = 0;
         for i in 0..points {
