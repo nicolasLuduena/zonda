@@ -35,5 +35,5 @@ Before finishing any visual authoring turn (static Pages or timed video and audi
 
 1. Use `describe_commands` and `list_plugins` whenever you need specialized media tools, templates, or presets.
 2. Run `inspect_layout_diagnostics` (fast, render-free) on every modified static Page (`page_index`) or timed video keyframe (`ticks`).
-3. Fix every reported `text_overflow`, `out_of_bounds`, `safe_zone_violation`, and `text_shape_collision` finding in a single atomic `dispatch_transaction`.
+3. Fix every reported `text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, and `font_fallback` finding in a single atomic `dispatch_transaction`. For `font_fallback`, use a bundled family (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`) or call `import_media` with the font file and use the returned `font_family`.
 4. Call `render_frame` (which also returns structured `diagnostics` with the PNG) to verify visually and structurally that all overflow and safe-zone defects are resolved before calling `export_start` or replying.

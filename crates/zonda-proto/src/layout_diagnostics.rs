@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 use zonda_doc::{
     EvaluatedCaptionLayer, EvaluatedFrame, EvaluatedImageLayer, EvaluatedLayer, EvaluatedScene,
     EvaluatedShapeLayer, EvaluatedTextLayer, EvaluatedVideoLayer, EvaluatedVisualSource,
+    FontFallback,
     MAX_CANVAS_DIMENSION, MAX_CAPTION_SCALE, MAX_CAPTION_WORDS_PER_LINE, MAX_FONT_FAMILY_BYTES,
     MAX_FONT_SIZE, MAX_FONT_WEIGHT, MAX_TEXT_LAYER_BYTES, MIN_CAPTION_SCALE, MIN_FONT_SIZE,
-    MIN_FONT_WEIGHT, ShapeGeometry, TextStyle, Transform2D, validate_bcp47_language_tag,
+    MIN_FONT_WEIGHT, ShapeGeometry, TextMeasurement, TextStyle, Transform2D, validate_bcp47_language_tag,
     validate_identifier,
 };
 
@@ -133,6 +134,13 @@ impl SafeZoneBounds {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LayoutDiagnostic {
+    /// Text rendered in `resolved` because the Project has no usable font named `requested`, or
+    /// because that font lacks some of the characters.
+    FontFallback {
+        layer_id: String,
+        requested: String,
+        resolved: String,
+    },
     TextOverflow {
         layer_id: String,
         overflow_x_px: f32,
@@ -160,7 +168,8 @@ impl LayoutDiagnostic {
     /// Returns the primary `layer_id` associated with this diagnostic finding.
     pub fn layer_id(&self) -> &str {
         match self {
-            Self::TextOverflow { layer_id, .. }
+            Self::FontFallback { layer_id, .. }
+            | Self::TextOverflow { layer_id, .. }
             | Self::OutOfBounds { layer_id, .. }
             | Self::SafeZoneViolation { layer_id, .. }
             | Self::TextShapeCollision { layer_id, .. } => layer_id.as_str(),
@@ -170,6 +179,25 @@ impl LayoutDiagnostic {
     /// Exhaustively validates all identifiers and numeric invariants of this diagnostic.
     pub fn validate(&self) -> Result<(), ProtoError> {
         match self {
+            Self::FontFallback {
+                layer_id,
+                requested,
+                resolved,
+            } => {
+                validate_diag_layer_id(layer_id, "layout_diagnostic.layer_id")?;
+                for (family, field) in [
+                    (requested, "layout_diagnostic.requested"),
+                    (resolved, "layout_diagnostic.resolved"),
+                ] {
+                    if family.trim().is_empty() || family.len() > MAX_FONT_FAMILY_BYTES {
+                        return Err(ProtoError::InvalidField {
+                            field,
+                            reason: "font family must be non-empty and within MAX_FONT_FAMILY_BYTES",
+                        });
+                    }
+                }
+                Ok(())
+            }
             Self::TextOverflow {
                 layer_id,
                 overflow_x_px,
@@ -393,11 +421,12 @@ impl LayoutDiagnosticsConfig {
 pub fn evaluate_scene_layout_diagnostics<F>(
     scene: &EvaluatedScene,
     config: &LayoutDiagnosticsConfig,
-    mut measure_text: F,
+    measure_text: F,
 ) -> Result<LayoutDiagnosticReport, ProtoError>
 where
     F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
 {
+    let mut measure_text = sizes_only(measure_text);
     let mut measurers = LayoutMeasurers {
         measure_text: &mut measure_text,
         measure_caption: None,
@@ -420,8 +449,8 @@ pub fn evaluate_scene_layout_diagnostics_with_captions<FT, FC>(
     mut measure_caption: FC,
 ) -> Result<LayoutDiagnosticReport, ProtoError>
 where
-    FT: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
-    FC: FnMut(&EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError>,
+    FT: FnMut(&str, &str, &TextStyle) -> Result<TextMeasurement, ProtoError>,
+    FC: FnMut(&EvaluatedCaptionLayer) -> Result<TextMeasurement, ProtoError>,
 {
     let mut measurers = LayoutMeasurers {
         measure_text: &mut measure_text,
@@ -441,11 +470,12 @@ where
 pub fn evaluate_frame_layout_diagnostics<F>(
     frame: &EvaluatedFrame,
     config: &LayoutDiagnosticsConfig,
-    mut measure_text: F,
+    measure_text: F,
 ) -> Result<LayoutDiagnosticReport, ProtoError>
 where
     F: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
 {
+    let mut measure_text = sizes_only(measure_text);
     let mut measurers = LayoutMeasurers {
         measure_text: &mut measure_text,
         measure_caption: None,
@@ -469,8 +499,8 @@ pub fn evaluate_frame_layout_diagnostics_with_captions<FT, FC>(
     mut measure_caption: FC,
 ) -> Result<LayoutDiagnosticReport, ProtoError>
 where
-    FT: FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
-    FC: FnMut(&EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError>,
+    FT: FnMut(&str, &str, &TextStyle) -> Result<TextMeasurement, ProtoError>,
+    FC: FnMut(&EvaluatedCaptionLayer) -> Result<TextMeasurement, ProtoError>,
 {
     let mut measurers = LayoutMeasurers {
         measure_text: &mut measure_text,
@@ -485,9 +515,17 @@ where
     )
 }
 
-type TextMeasureCallback<'a> = dyn FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError> + 'a;
+/// Adapts a callback that cannot tell whether a font family resolved.
+fn sizes_only(
+    mut measure_text: impl FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
+) -> impl FnMut(&str, &str, &TextStyle) -> Result<TextMeasurement, ProtoError> {
+    move |text, language, style| measure_text(text, language, style).map(TextMeasurement::from)
+}
+
+type TextMeasureCallback<'a> =
+    dyn FnMut(&str, &str, &TextStyle) -> Result<TextMeasurement, ProtoError> + 'a;
 type CaptionMeasureCallback<'a> =
-    dyn FnMut(&EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError> + 'a;
+    dyn FnMut(&EvaluatedCaptionLayer) -> Result<TextMeasurement, ProtoError> + 'a;
 
 struct LayoutMeasurers<'a> {
     measure_text: &'a mut TextMeasureCallback<'a>,
@@ -500,15 +538,23 @@ impl LayoutMeasurers<'_> {
         text: &str,
         language: &str,
         style: &TextStyle,
-    ) -> Result<[f32; 2], ProtoError> {
+    ) -> Result<TextMeasurement, ProtoError> {
         (self.measure_text)(text, language, style)
     }
 
-    fn measure_caption(&mut self, cap: &EvaluatedCaptionLayer) -> Result<[f32; 2], ProtoError> {
+    fn measure_caption(
+        &mut self,
+        cap: &EvaluatedCaptionLayer,
+    ) -> Result<TextMeasurement, ProtoError> {
         validate_caption_bounds(cap)?;
         match self.measure_caption.as_mut() {
             Some(caption_measurer) => caption_measurer(cap),
-            None => measure_caption_via_text_callback(cap, self.measure_text),
+            None => {
+                let mut measure_size = |text: &str, language: &str, style: &TextStyle| {
+                    (self.measure_text)(text, language, style).map(|measured| measured.size)
+                };
+                measure_caption_via_text_callback(cap, &mut measure_size).map(TextMeasurement::from)
+            }
         }
     }
 }
@@ -893,10 +939,14 @@ fn evaluate_text_layer(
         return Ok(());
     }
     validate_diag_layer_id(&txt.layer_id, "text_layer.layer_id")?;
-    let [mw, mh] = ctx
+    let TextMeasurement {
+        size: [mw, mh],
+        font_fallback,
+    } = ctx
         .measurers
         .measure_text(&txt.text, &txt.language, &txt.style)?;
     validate_measured_size([mw, mh])?;
+    push_font_fallback(&txt.layer_id, font_fallback, ctx);
     let aabb = compute_layer_aabb([mw, mh], txt.transform)?;
 
     push_text_overflow(
@@ -933,8 +983,12 @@ fn evaluate_caption_layer(
     let layer_id = cap.active_clip_id.as_deref().unwrap_or(&cap.track_id);
     validate_diag_layer_id(layer_id, "caption_layer.layer_id")?;
 
-    let [mw, mh] = ctx.measurers.measure_caption(cap)?;
+    let TextMeasurement {
+        size: [mw, mh],
+        font_fallback,
+    } = ctx.measurers.measure_caption(cap)?;
     validate_measured_size([mw, mh])?;
+    push_font_fallback(layer_id, font_fallback, ctx);
     let aabb = compute_layer_aabb([mw, mh], cap.transform)?;
 
     push_text_overflow(layer_id, [mw, mh], cap.max_width, cap.transform, aabb, ctx);
@@ -1027,7 +1081,7 @@ fn validate_caption_bounds(cap: &EvaluatedCaptionLayer) -> Result<(), ProtoError
 
 fn measure_caption_via_text_callback(
     cap: &EvaluatedCaptionLayer,
-    measure_text: &mut TextMeasureCallback<'_>,
+    measure_text: &mut impl FnMut(&str, &str, &TextStyle) -> Result<[f32; 2], ProtoError>,
 ) -> Result<[f32; 2], ProtoError> {
     validate_caption_bounds(cap)?;
     let default_weight = cap.words.first().map_or(700, |w| w.font_weight);
@@ -1215,6 +1269,24 @@ fn measure_caption_via_text_callback(
         .max(1.0);
     let final_h = total_h.max(1.0);
     Ok([final_w, final_h])
+}
+
+fn push_font_fallback(
+    layer_id: &str,
+    font_fallback: Option<FontFallback>,
+    ctx: &mut DiagnosticsEvalContext<'_, '_>,
+) {
+    if let Some(FontFallback {
+        requested,
+        resolved,
+    }) = font_fallback
+    {
+        ctx.collector.push(LayoutDiagnostic::FontFallback {
+            layer_id: layer_id.to_string(),
+            requested,
+            resolved,
+        });
+    }
 }
 
 fn push_text_overflow(
@@ -1971,13 +2043,13 @@ mod tests {
         let with_cb = evaluate_frame_layout_diagnostics_with_captions(
             &make_caption_frame(2.0, 900),
             &config,
-            proportional_measure,
+            sizes_only(proportional_measure),
             |cap| {
                 saw_scaled_word = cap
                     .words
                     .iter()
                     .any(|w| (w.scale - 2.0).abs() < 1e-6 && w.font_weight == 900);
-                Ok([240.0, 96.0])
+                Ok([240.0, 96.0].into())
             },
         )
         .expect("dedicated caption callback eval");
@@ -2492,11 +2564,11 @@ mod tests {
                 &config,
                 |_, _, _| {
                     text_calls += 1;
-                    Ok([10.0, 40.0])
+                    Ok([10.0, 40.0].into())
                 },
                 |_| {
                     caption_calls += 1;
-                    Ok([10.0, 40.0])
+                    Ok([10.0, 40.0].into())
                 },
             );
             assert!(
@@ -2525,10 +2597,10 @@ mod tests {
         let ok = evaluate_frame_layout_diagnostics_with_captions(
             &at_limit_frame,
             &config,
-            |_, _, _| Ok([10.0, 40.0]),
+            |_, _, _| Ok([10.0, 40.0].into()),
             |_| {
                 caption_calls += 1;
-                Ok([120.0, 40.0])
+                Ok([120.0, 40.0].into())
             },
         );
         assert!(

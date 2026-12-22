@@ -35,5 +35,5 @@ Antes de concluir cualquier turno de edición visual (páginas estáticas o comp
 
 1. Consulta `describe_commands` y `list_plugins` cuando necesites herramientas multimedia, plantillas o preajustes adicionales.
 2. Ejecuta `inspect_layout_diagnostics` (rápido y sin render GPU) en cada página estática (`page_index`) o fotograma temporal de video (`ticks`) modificado.
-3. Corrige cada diagnóstico `text_overflow`, `out_of_bounds`, `safe_zone_violation` y `text_shape_collision` en una única transacción atómica `dispatch_transaction`.
+3. Corrige cada diagnóstico `text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision` y `font_fallback` en una única transacción atómica `dispatch_transaction`. Ante `font_fallback`, usa una familia incluida (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`) o llama a `import_media` con el archivo de fuente y usa el `font_family` devuelto.
 4. Ejecuta `render_frame` (que también devuelve `diagnostics` junto al PNG) para confirmar visual y estructuralmente que no quedan errores de desbordamiento ni de zonas seguras antes de ejecutar `export_start` o responder.

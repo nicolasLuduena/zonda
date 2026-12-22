@@ -438,6 +438,9 @@ pub fn builtin_image_gen_starter_templates() -> Vec<MediaToolManifest> {
 }
 /// Constructs the built-in starter Brand Kit manifests (`zonda.brand.studio-ember` and
 /// `zonda.brand.cobalt-signal`), kept strictly inside `zonda-plugin` (ADR-0001).
+///
+/// Typography tokens name only families `zonda-render` bundles, so a new Project renders them as
+/// designed without importing fonts.
 pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> {
     let studio_ember = BrandKitManifest {
         schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
@@ -456,9 +459,9 @@ pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> {
             ("text".to_string(), ColorRgba::from_u8(248, 250, 252, 255)),
         ]),
         typography: BTreeMap::from([
-            ("body".to_string(), "Source Sans 3".to_string()),
-            ("heading".to_string(), "Inter".to_string()),
-            ("mono".to_string(), "JetBrains Mono".to_string()),
+            ("body".to_string(), "Liberation Sans".to_string()),
+            ("heading".to_string(), "Liberation Sans".to_string()),
+            ("mono".to_string(), "Liberation Mono".to_string()),
         ]),
         font_sizes: BTreeMap::from([("body".to_string(), 24.0), ("heading".to_string(), 56.0)]),
         logo_path: Some("assets/brand-ember-logo.png".to_string()),
@@ -485,9 +488,9 @@ pub fn builtin_brand_kit_manifests() -> Vec<BrandKitManifest> {
             ("text".to_string(), ColorRgba::from_u8(241, 245, 249, 255)),
         ]),
         typography: BTreeMap::from([
-            ("body".to_string(), "IBM Plex Sans".to_string()),
-            ("heading".to_string(), "Space Grotesk".to_string()),
-            ("mono".to_string(), "IBM Plex Mono".to_string()),
+            ("body".to_string(), "Liberation Sans".to_string()),
+            ("heading".to_string(), "Liberation Serif".to_string()),
+            ("mono".to_string(), "Liberation Mono".to_string()),
         ]),
         font_sizes: BTreeMap::from([("body".to_string(), 22.0), ("heading".to_string(), 52.0)]),
         logo_path: Some("assets/brand-cobalt-logo.png".to_string()),

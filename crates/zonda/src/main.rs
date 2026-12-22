@@ -19,9 +19,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use serde::Serialize;
 use zonda_doc::{
-    CompositionKind, DocError, ExportFormat, ParseLimits, eval, eval_deliverable_at,
+    CompositionKind, DocError, ExportFormat, MediaKind, ParseLimits, eval, eval_deliverable_at,
     eval_deliverable_pages, eval_static_composition_pages, format_export_page_rel_path,
-    load_project_dir, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
+    load_project_dir, probe_font_file, read_bounded_file, resolve_export_path_in_dir, resolve_project_export_path,
     resolve_smart_media_path, save_project_dir, validate_no_traversal,
 };
 use zonda_engine::{ProjectEngine, SnapshotMetadata};
@@ -34,7 +34,7 @@ use zonda_proto::{
     TranscriptCutSpan,
 };
 use zonda_render::{
-    OffscreenGpu, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
+    OffscreenGpu, ProjectFonts, SceneRenderer, Yuv420pPlaneData, YuvColorRange, YuvColorSpace,
     yuv_layer_cache_key,
 };
 use zonda_time::Ticks;
@@ -209,12 +209,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 },
             )?;
             let asset_path = media.asset_path.clone();
-            let (width, height) = (media.width, media.height);
+            let details = match media.kind {
+                MediaKind::Font => {
+                    let asset = resolve_smart_media_path(&canonical_dir, &media)?;
+                    format!("font family `{}`", probe_font_file(&asset)?.family_name)
+                }
+                MediaKind::Image | MediaKind::Video | MediaKind::Audio => {
+                    format!("{}x{}", media.width, media.height)
+                }
+            };
             doc.media.insert(media.id.clone(), media);
             doc.updated_at = now_rfc3339();
             let _ = save_project_dir(&canonical_dir, &doc)?;
 
-            println!("Imported media `{media_id}` -> {asset_path} ({width}x{height})");
+            println!("Imported media `{media_id}` -> {asset_path} ({details})");
             Ok(())
         }
         TopCommand::Media(MediaArgs { command }) => match command {
@@ -523,6 +531,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
 
             let gpu = OffscreenGpu::new()?;
             let mut renderer = SceneRenderer::new();
+            renderer.set_project_fonts(&ProjectFonts::load(&canonical_dir, &doc));
             let report = match out_dir.as_deref() {
                 Some(dir) => gpu.export_scenes_to_dir(
                     &mut renderer,
@@ -642,6 +651,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
 
             let gpu = OffscreenGpu::new()?;
             let mut renderer = SceneRenderer::new();
+            renderer.set_project_fonts(&ProjectFonts::load(&canonical_dir, &doc));
             renderer.ensure_device(gpu.device_key(), gpu.device());
 
             for vlayer in frame.video_layers() {

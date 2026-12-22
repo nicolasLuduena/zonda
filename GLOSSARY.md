@@ -75,13 +75,14 @@ A before/after visual and structural comparison between the pre-turn and post-tu
 
 ## Smart Media
 
-A non-destructive media reference record inside `zonda-doc` that links a Composition, Layer, or Clip to an immutable source audio, video, or image asset along with probed metadata, checksum/size, proxy references, and exact `zonda-time` in/out/rate mappings—never mutating the underlying source file on disk.
+A non-destructive media reference record inside `zonda-doc` that links a Composition, Layer, or Clip to an immutable source audio, video, image, or font asset along with probed metadata, checksum/size, proxy references, and exact `zonda-time` in/out/rate mappings—never mutating the underlying source file on disk.
 
 ## Smart Media Import
 
 The non-destructive ingestion workflow in `zonda-media` that creates a **Smart Media** record while balancing portability and disk usage without ever mutating source files:
 
 - **Copy**: small assets (images, logos, audio ≤ 25 MB) and all AI-generated outputs are copied into `assets/`.
+- **Fonts**: `.ttf` and `.otf` files (≤ 25 MB) are always copied into `assets/`, never path-referenced, so a Project renders the same on every machine. Text uses an imported font by its family name.
 - **OS Reflink**: large video assets (> 25 MB) use zero-byte copy-on-write clones (`clonefile` on APFS, `FICLONE` on Btrfs/XFS) into `assets/` when supported on the same filesystem.
 - **Path Reference (Fallback)**: on filesystems without reflinks (ext4/NTFS) or across devices, Zonda stores a **path reference** (never a hardlink or symlink, preventing accidental source mutation) paired with 1-click **Relink Missing Media** and **Consolidate Into Project** workflows.
 

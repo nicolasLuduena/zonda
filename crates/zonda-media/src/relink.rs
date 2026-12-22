@@ -6,9 +6,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, MissingMedia,
-    Project, SmartMedia, inspect_missing_media, load_project_dir, probe_image_file,
-    resolve_smart_media_path, sha256_file, validate_asset_file_name, validate_identifier,
-    validate_no_traversal,
+    Project, SmartMedia, inspect_missing_media, is_font_candidate, load_project_dir,
+    probe_font_file, probe_image_file, resolve_smart_media_path, sha256_file,
+    validate_asset_file_name, validate_identifier, validate_no_traversal,
 };
 use zonda_time::Ticks;
 
@@ -16,8 +16,8 @@ use crate::audio::probe_audio;
 use crate::decode::probe_video;
 use crate::error::MediaError;
 use crate::import::{
-    ensure_canonical_assets_dir, is_known_image_magic, is_same_filesystem, path_to_utf8_string,
-    stream_copy_into_assets, try_reflink_into_assets,
+    copy_font_into_assets, ensure_canonical_assets_dir, is_known_image_magic, is_same_filesystem,
+    path_to_utf8_string, requested_asset_name, stream_copy_into_assets, try_reflink_into_assets,
 };
 
 /// Maximum directory nesting depth scanned during search-directory Relink Missing Media.
@@ -143,6 +143,9 @@ struct ProbedMedia {
 /// - `candidate_path` is a valid UTF-8, regular, readable, non-symlink file.
 /// - Supported media container/header matching `existing.kind`.
 /// - Optional exact SHA-256 verification when `options.require_checksum_match` is `true`.
+///
+/// A font outside the Project is copied into `<project>/assets/`, because fonts can never be
+/// [`MediaStorage::PathReference`].
 pub fn relink_smart_media(
     project_dir: &Path,
     existing: &SmartMedia,
@@ -225,8 +228,18 @@ pub fn relink_smart_media(
         });
     }
 
-    let (storage, asset_path) =
+    let (mut storage, mut asset_path) =
         determine_relinked_storage(&canonical_project, &canonical_candidate, existing)?;
+    if probed.kind == MediaKind::Font && storage == MediaStorage::PathReference {
+        storage = MediaStorage::CopiedAsset;
+        asset_path = copy_font_into_assets(
+            &canonical_project,
+            &canonical_candidate,
+            &requested_asset_name(&canonical_candidate, None)?,
+            false,
+            &probed.sha256,
+        )?;
+    }
 
     let updated = SmartMedia {
         id: existing.id.clone(),
@@ -884,7 +897,20 @@ fn probe_media_read_only(canonical_path: &Path) -> Result<ProbedMedia, MediaErro
     })?;
     drop(header_file);
 
-    if is_known_image_magic(magic.get(..magic_len).unwrap_or(&[])) {
+    let magic = magic.get(..magic_len).unwrap_or(&[]);
+    if is_font_candidate(canonical_path, magic) {
+        let font = probe_font_file(canonical_path)?;
+        return Ok(ProbedMedia {
+            kind: MediaKind::Font,
+            width: 0,
+            height: 0,
+            duration: None,
+            size_bytes: font.size_bytes,
+            sha256: font.sha256,
+        });
+    }
+
+    if is_known_image_magic(magic) {
         let (width, height, img_size, sha256) = probe_image_file(canonical_path)?;
         return Ok(ProbedMedia {
             kind: MediaKind::Image,

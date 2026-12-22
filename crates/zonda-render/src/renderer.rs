@@ -11,6 +11,7 @@ use zonda_doc::{
 };
 
 use crate::error::RenderError;
+use crate::fonts::ProjectFonts;
 use crate::image_io::decode_image_file_bounded;
 use crate::text::{
     RasterizedText, TextCacheKey, TextEngine, TextLayoutMetrics, validate_caption_layer,
@@ -426,6 +427,23 @@ impl SceneRenderer {
             gpu: None,
             text_engine: TextEngine::new(),
         }
+    }
+
+    /// Makes `fonts` available to text by family name, next to the bundled faces.
+    ///
+    /// Call it before rendering each Project. Text textures drawn with other fonts are dropped;
+    /// passing the same fonts again does nothing. Returns `true` when the fonts changed, so callers
+    /// that skip preparing an unchanged scene know to prepare it again.
+    pub fn set_project_fonts(&mut self, fonts: &ProjectFonts) -> bool {
+        if self.text_engine.project_fonts() == fonts {
+            return false;
+        }
+        self.text_engine = TextEngine::with_project_fonts(fonts.clone());
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.text_textures.clear();
+            gpu.text_cache_bytes = 0;
+        }
+        true
     }
 
     /// Returns the currently bound [`DeviceKey`], if GPU resources are initialized.

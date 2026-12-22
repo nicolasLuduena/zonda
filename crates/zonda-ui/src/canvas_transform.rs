@@ -2,13 +2,14 @@ use std::collections::BTreeMap;
 
 use zonda_doc::{
     ColorRgba, CompositionKind, EvaluatedLayer, EvaluatedScene, EvaluatedTextLayer,
-    EvaluatedVisualSource, Layer, LayerKind, LayerProperty, Page, Project, TextStyle, Transform2D,
-    VariableValue,
+    EvaluatedVisualSource, Layer, LayerKind, LayerProperty, Page, Project, TextMeasurement, TextStyle,
+    Transform2D, VariableValue,
 };
 use zonda_proto::{
     Command, LayoutDiagnostic, LayoutDiagnosticsConfig, Transaction,
     evaluate_scene_layout_diagnostics,
 };
+use zonda_render::ProjectFonts;
 
 use crate::viewport::{
     MAX_VIEWPORT_ZOOM, MIN_VIEWPORT_ZOOM, fit_canvas_rect_in_slot_with_zoom_and_pan,
@@ -893,11 +894,13 @@ fn measure_resolved_text_natural_size(
     text: &str,
     language: &str,
     style: &TextStyle,
+    fonts: &ProjectFonts,
 ) -> Option<[f32; 2]> {
     if !style.font_size.is_finite() || style.font_size <= 0.0 {
         return None;
     }
-    if let Ok([w, h]) = zonda_render::measure_text_layout_bounds(text, language, style)
+    if let Ok(TextMeasurement { size: [w, h], .. }) =
+        zonda_render::measure_text(text, language, style, fonts)
         && w.is_finite()
         && h.is_finite()
         && w > 0.0
@@ -929,7 +932,12 @@ pub(crate) fn layer_natural_size_for_page(
         LayerKind::Text { .. } => {
             let resolved =
                 resolve_text_layer_with_bindings(project, composition_id, page_id, layer)?;
-            measure_resolved_text_natural_size(&resolved.text, &resolved.language, &resolved.style)
+            measure_resolved_text_natural_size(
+                &resolved.text,
+                &resolved.language,
+                &resolved.style,
+                &ProjectFonts::already_loaded(project),
+            )
         }
     }
 }
@@ -953,12 +961,14 @@ pub(crate) fn evaluate_single_text_layer_overflow(
     let comp_id = composition_id.or_else(|| find_composition_id_for_page(project, page));
     let resolved = resolve_text_layer_with_bindings(project, comp_id, &page.id, layer)?;
     let resolved_font_size = resolved.style.font_size;
+    let fonts = ProjectFonts::already_loaded(project);
 
     if resolved.text.trim().is_empty() {
         let natural_size = measure_resolved_text_natural_size(
             &resolved.text,
             &resolved.language,
             &resolved.style,
+            &fonts,
         )?;
         return Some(EvaluatedTextMeasurement {
             natural_size,
@@ -967,13 +977,18 @@ pub(crate) fn evaluate_single_text_layer_overflow(
         });
     }
 
-    let measured_result = zonda_render::measure_text_layout_bounds(
+    let measured_result = zonda_render::measure_text(
         &resolved.text,
         &resolved.language,
         &resolved.style,
+        &fonts,
     );
     let (natural_size, parley_ok) = match measured_result {
-        Ok([w, h]) if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 => ([w, h], true),
+        Ok(TextMeasurement { size: [w, h], .. })
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 =>
+        {
+            ([w, h], true)
+        }
         _ => (
             estimate_text_natural_size_fallback(&resolved.text, &resolved.style)?,
             false,
@@ -1012,7 +1027,8 @@ pub(crate) fn evaluate_single_text_layer_overflow(
                     LayoutDiagnostic::TextOverflow { .. }
                     | LayoutDiagnostic::OutOfBounds { .. }
                     | LayoutDiagnostic::SafeZoneViolation { .. }
-                    | LayoutDiagnostic::TextShapeCollision { .. } => None,
+                    | LayoutDiagnostic::TextShapeCollision { .. }
+                    | LayoutDiagnostic::FontFallback { .. } => None,
                 })
             })
     } else {
@@ -1193,7 +1209,12 @@ pub fn layer_natural_size(project: &Project, layer: &Layer) -> Option<[f32; 2]> 
             text,
             language,
             style,
-        } => measure_resolved_text_natural_size(text, language, style),
+        } => measure_resolved_text_natural_size(
+            text,
+            language,
+            style,
+            &ProjectFonts::already_loaded(project),
+        ),
     }
 }
 

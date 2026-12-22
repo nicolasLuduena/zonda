@@ -11,7 +11,7 @@ use zonda_doc::{
 use zonda_media::{ColorRange, ColorSpace, VideoFrame};
 use zonda_proto::{Command, Transaction};
 use zonda_render::{
-    DeviceKey as RenderDeviceKey, GuideOverlayConfig, SceneRenderer, ViewportDrawParams,
+    DeviceKey as RenderDeviceKey, GuideOverlayConfig, ProjectFonts, SceneRenderer, ViewportDrawParams,
     Yuv420pPlaneData, YuvColorRange, YuvColorSpace, clamp_scissor,
 };
 
@@ -43,6 +43,8 @@ pub struct ActiveStaticCanvas {
     pub page_count: usize,
     pub revision: u64,
     pub scene: EvaluatedScene,
+    /// Fonts the Project's text layers can use by name.
+    pub fonts: ProjectFonts,
 }
 
 /// Host state contract exposing the evaluated active static canvas or timed video viewport
@@ -145,6 +147,7 @@ pub fn evaluate_active_static_canvas(
         page_count: pages.len(),
         revision,
         scene,
+        fonts: ProjectFonts::load(project_dir, project),
     })
 }
 
@@ -577,6 +580,14 @@ impl ViewportCompositor {
         rebuilt
     }
 
+    /// Switches the renderer to the Project's fonts. Text drawn with other fonts is dropped, so the
+    /// static scene is prepared again.
+    fn use_project_fonts(&mut self, fonts: &ProjectFonts) {
+        if self.renderer.set_project_fonts(fonts) {
+            self.prepared = None;
+        }
+    }
+
     /// Drops every `zonda-render` GPU handle and clears cached device/scene/video state (`Compositor::release_gpu`).
     pub fn release_gpu_resources(&mut self) {
         self.renderer.release_gpu();
@@ -698,6 +709,7 @@ impl ViewportCompositor {
     ) -> Result<bool, zonda_render::RenderError> {
         self.is_playing = video.is_playing || video.is_scrubbing;
         self.ensure_device(device_key, device);
+        self.use_project_fonts(&video.fonts);
         self.renderer.begin_frame();
 
         let uploaded_now = if let Some(source) = &video.video_source {
@@ -776,6 +788,7 @@ impl ViewportCompositor {
         queue: &wgpu::Queue,
         active: &ActiveStaticCanvas,
     ) -> Result<(), zonda_render::RenderError> {
+        self.use_project_fonts(&active.fonts);
         let key = PreparedSceneKey {
             project_dir: active.project_dir.clone(),
             composition_id: active.composition_id.clone(),
@@ -808,6 +821,7 @@ impl<S: ViewportHost> Compositor<S> for ViewportCompositor {
             self.last_drew_own = true;
             let render_key = RenderDeviceKey(f.device_key().as_u64());
             self.ensure_device(render_key, f.device);
+            self.use_project_fonts(&video.fonts);
             self.renderer.begin_frame();
 
             if let Some(source) = &video.video_source {
@@ -1092,6 +1106,7 @@ mod tests {
                     handoff: Arc::clone(h),
                     telemetry: Arc::clone(&telemetry),
                 }),
+                fonts: ProjectFonts::default(),
             }
         };
 

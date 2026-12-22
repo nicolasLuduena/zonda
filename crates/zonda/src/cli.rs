@@ -27,7 +27,7 @@ pub enum TopCommand {
     /// Create, open, and list local Zonda Projects.
     Project(ProjectArgs),
 
-    /// Import an image, video, or audio asset non-destructively via Smart Media Import.
+    /// Import an image, video, audio, or font asset non-destructively via Smart Media Import.
     Import(ImportArgs),
 
     /// Inspect missing Smart Media, relink moved sources, and consolidate external assets into `assets/`.

@@ -969,7 +969,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_RENDER_FRAME.to_string(),
-            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays and optional read-only `snapshot_id` rendering. Automatically returns deterministic layout `diagnostics` (`text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
+            description: "Render a static Deliverable Page (by 0-based `page_index`) or a timed Deliverable frame (by exact integer `zonda-time` `ticks`, 705_600_000 ticks/sec) to PNG under `<project>/.zonda/cache/qa/` for visual QA, with optional `show_safe_zones` guide overlays and optional read-only `snapshot_id` rendering. Automatically returns deterministic layout `diagnostics` (`font_fallback` when a text layer's `font_family` is not bundled or imported, `text_overflow`, `out_of_bounds`, `safe_zone_violation`, `text_shape_collision`, capped at 64 entries — call `inspect_layout_diagnostics` for `truncated` and `total_count`) alongside the rendered image.".to_string(),
             input_schema: render_frame_target_input_schema(
                 "Deliverable identifier to render.",
                 true,
@@ -1173,7 +1173,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_IMPORT_MEDIA.to_string(),
-            description: "Non-destructively import a source media file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated).".to_string(),
+            description: "Non-destructively import a source image, video, audio, or font (`.ttf`, `.otf`) file into Smart Media (Copied Asset, OS Reflink, or Path Reference; source files are never mutated). Importing a font returns its `font_family`, the name to use in text styles.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1375,7 +1375,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
                     },
                     "typography": {
                         "type": "object",
-                        "description": "Optional named typography font-family tokens (for example `{ \"heading\": \"Space Grotesk\", \"body\": \"Inter\" }`).",
+                        "description": "Optional named typography font-family tokens (for example `{ \"heading\": \"Liberation Serif\", \"body\": \"Liberation Sans\" }`). Use a bundled family (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`) or one imported with `import_media`.",
                         "additionalProperties": { "type": "string" }
                     },
                     "font_sizes": {
@@ -1867,7 +1867,7 @@ pub fn zonda_mcp_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: MCP_TOOL_INSPECT_LAYOUT_DIAGNOSTICS.to_string(),
-            description: "Fast, render-free layout and text-overflow diagnostics check for a static Deliverable Page (`page_index`) or timed Deliverable frame (`ticks`). Returns deterministic `text_overflow`, `out_of_bounds`, `safe_zone_violation`, and `text_shape_collision` findings identical to `render_frame` without invoking GPU rendering.".to_string(),
+            description: "Fast, render-free layout and text-overflow diagnostics check for a static Deliverable Page (`page_index`) or timed Deliverable frame (`ticks`). Returns deterministic `font_fallback`, `text_overflow`, `out_of_bounds`, `safe_zone_violation`, and `text_shape_collision` findings identical to `render_frame` without invoking GPU rendering.".to_string(),
             input_schema: render_frame_target_input_schema(
                 "Deliverable identifier to inspect.",
                 false,

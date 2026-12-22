@@ -532,6 +532,7 @@ media-storage-linked = Linked
 media-kind-image = Image
 media-kind-video = Video
 media-kind-audio = Audio
+media-kind-font = Font
 media-missing-reason-not-found = Source file not found
 media-missing-reason-unsafe-path = Unsafe source path
 media-missing-reason-not-a-file = Target is not a file

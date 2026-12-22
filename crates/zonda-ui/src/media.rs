@@ -32,12 +32,13 @@ impl MediaStorageBadge {
     }
 }
 
-/// Returns the Fluent `.ftl` key for a [`MediaKind`] label (`Image` / `Video` / `Audio`).
+/// Returns the Fluent `.ftl` key for a [`MediaKind`] label (`Image` / `Video` / `Audio` / `Font`).
 pub const fn media_kind_label_key(kind: MediaKind) -> &'static str {
     match kind {
         MediaKind::Image => "media-kind-image",
         MediaKind::Video => "media-kind-video",
         MediaKind::Audio => "media-kind-audio",
+        MediaKind::Font => "media-kind-font",
     }
 }
 

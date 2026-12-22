@@ -874,7 +874,7 @@ pub(crate) fn validate_audio_clip_source_bounds(
     };
     match asset.kind {
         MediaKind::Audio | MediaKind::Video => {}
-        MediaKind::Image => {
+        MediaKind::Image | MediaKind::Font => {
             return Err(EngineError::InvalidTimelineEdit {
                 reason: "audio track clip must reference audio or video SmartMedia",
             });

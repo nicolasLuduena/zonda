@@ -8,8 +8,8 @@ use serde::Serialize;
 use serde_json::Value;
 use zonda_acp::TurnSnapshotContext;
 use zonda_doc::{
-    CompositionKind, DocError, ExportFormat, MediaStorage, inspect_missing_media,
-    resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
+    CompositionKind, DocError, ExportFormat, MediaKind, MediaStorage, inspect_missing_media,
+    probe_font_file, resolve_project_asset_path, resolve_smart_media_path, save_transcript_asset,
     validate_bcp47_language_tag, validate_identifier, validate_label, validate_no_traversal,
 };
 use zonda_engine::EngineError;
@@ -236,6 +236,12 @@ pub(crate) async fn import_media_tool(
     let project_dir = canonical_dir.to_string_lossy().into_owned();
     drop(session);
 
+    let font_family = if imported.kind == MediaKind::Font {
+        let asset = resolve_smart_media_path(&canonical_dir, &imported)?;
+        Some(probe_font_file(&asset)?.family_name)
+    } else {
+        None
+    };
     let response = ImportMediaResponse {
         project_dir,
         media: imported,
@@ -244,7 +250,12 @@ pub(crate) async fn import_media_tool(
         revision,
         diff,
     };
-    serialize_response(&response)
+    let mut response = serialize_response(&response)?;
+    // Text styles select a font by this name, which the Smart Media record does not carry.
+    if let (Some(font_family), Some(fields)) = (font_family, response.as_object_mut()) {
+        fields.insert("font_family".to_string(), Value::String(font_family));
+    }
+    Ok(response)
 }
 
 /// Reports missing, broken, and path-referenced Smart Media records for a Project.
