@@ -1433,6 +1433,395 @@ fn long_text_only_reply_is_shown_from_its_start_also_when_picked_up_with_the_tex
     first_step.assert_fully_visible("chat-step-card-live-00");
 }
 
+/// A person who scrolls up and then back to the end before the turn takes its first step is
+/// following it again, so that step comes into view even below more than a pane of text.
+#[test]
+fn scrolling_away_and_back_before_the_first_step_still_brings_that_step_into_view() {
+    let studio = Studio::new();
+    let mut history = LongTurn::default();
+    for _ in 0..40 {
+        history.step(&[]);
+    }
+    history.say("Earlier turn.");
+    studio.write_thread(
+        "thread-return",
+        &history.thread_json("thread-return").to_string(),
+    );
+
+    studio.write_agent_part(
+        1,
+        &[agent_say("Here it is.\n\n"), agent_checkpoint(&["model"])],
+    );
+    let mut reply: Vec<Value> = (0..30)
+        .map(|n| {
+            agent_say(&format!(
+                "Paragraph {n} of what the agent has to say first.\n\n"
+            ))
+        })
+        .collect();
+    reply.push(agent_checkpoint(&["effort"]));
+    studio.write_agent_part(2, &reply);
+    studio.write_agent_part(
+        3,
+        &[
+            agent_call("live-00", &title(0)),
+            agent_checkpoint(&["model"]),
+        ],
+    );
+    studio.gate_agent_part(2, "return", 2);
+    studio.gate_agent_part(3, "return", 3);
+    fs::write(studio.tmp.path().join("hold-turn"), b"").expect("hold the turn open");
+
+    let mut script = Script::default();
+    script
+        .wait_for("chat-turn-0")
+        .tap("chat-send-btn")
+        .wait_for("chat-model-picker-btn")
+        .look(0.5)
+        .scroll(-200.0)
+        .look(0.8)
+        .scroll(FAR)
+        .look(0.8)
+        .wait_for("chat-effort-picker-btn")
+        .look(0.8)
+        .wait_for("chat-model-picker-btn")
+        .look(0.8);
+    let shot = studio.run(
+        "return",
+        "thread-return",
+        Some("Explain the project"),
+        &script.events,
+        &script.looks,
+        script.t + 0.1,
+    );
+    let [started, away, returned, written, first_step, _] = shot.trees.as_slice() else {
+        panic!("expected 6 trees, got {}", shot.trees.len());
+    };
+
+    let header = |tree: &Tree| tree.get("chat-turn-reply-header-1").rect;
+    let in_view = |tree: &Tree| tree.content.contains(header(tree));
+    assert!(
+        in_view(started) && !in_view(away) && in_view(returned),
+        "the person scrolls the reply out of view and back: {:?}, {:?}, {:?}",
+        header(started),
+        header(away),
+        header(returned)
+    );
+    let reply = written.get("chat-turn-reply-1").rect;
+    assert!(
+        reply.0[3] - reply.0[1] > written.content.0[3] - written.content.0[1],
+        "{}: the text before the first step must be taller than the pane: {reply:?}",
+        written.at
+    );
+    assert!(written.find("chat-step-card-live-00").is_none());
+
+    assert_newest_step_visible(first_step);
+    first_step.assert_fully_visible("chat-step-card-live-00");
+}
+
+/// Previews that arrive for steps above the view must not push away what a person who scrolled up
+/// is reading.
+#[test]
+fn previews_arriving_above_a_reader_do_not_move_what_they_are_reading() {
+    let studio = Studio::new();
+    studio.write_png("slide.png", 320, 240);
+    studio.write_thread(
+        "thread-above",
+        &LongTurn::default().thread_json("thread-above").to_string(),
+    );
+
+    // Calls made in parallel, whose results come later.
+    let mut calls: Vec<Value> = (0..40)
+        .map(|idx| agent_call(&format!("live-{idx:02}"), &title(idx)))
+        .collect();
+    calls.push(agent_checkpoint(&["model"]));
+    studio.write_agent_part(1, &calls);
+    // One result at a time, each after a look: while a script waits, Rune commits changes without
+    // drawing them, which no window does, so what follows a change must not land in the same wait.
+    let rendered = [1, 3, 4];
+    let controls = ["effort", "model"];
+    for (n, idx) in rendered.iter().enumerate() {
+        let part = n as u32 + 2;
+        let result = agent_done(
+            &format!("live-{idx:02}"),
+            json!({
+                "relative_path": ".zonda/cache/qa/slide.png", "mime_type": "image/png",
+                "width": 320, "height": 240
+            }),
+        );
+        studio.write_agent_part(part, &[result, agent_checkpoint(&[controls[n % 2]])]);
+        studio.gate_agent_part(part, "above", n);
+    }
+    fs::write(studio.tmp.path().join("hold-turn"), b"").expect("hold the turn open");
+
+    let mut script = Script::default();
+    script
+        .wait_for("chat-turn-0")
+        .tap("chat-send-btn")
+        .wait_for("chat-model-picker-btn")
+        .scroll(-300.0)
+        .look(0.8);
+    for n in 0..rendered.len() {
+        script
+            .wait_for(&format!("chat-{}-picker-btn", controls[n % 2]))
+            .look(0.8);
+    }
+    let shot = studio.run(
+        "above",
+        "thread-above",
+        Some("Render every slide"),
+        &script.events,
+        &script.looks,
+        script.t + 0.1,
+    );
+    let (before, after) = shot.trees.split_first().expect("trees");
+    for idx in rendered {
+        let step = before.get(&format!("chat-step-card-live-{idx:02}")).rect;
+        assert!(
+            step.0[3] < before.content.0[1],
+            "{}: step {idx} at {step:?} must be above the view",
+            before.at
+        );
+        assert!(
+            before
+                .find(&format!("chat-preview-card-live-{idx:02}-0"))
+                .is_none()
+        );
+    }
+    let newest = before.get("chat-step-card-live-39").rect;
+    assert!(
+        newest.0[1] > before.content.0[3],
+        "{}: the person must be in the middle of the turn, not at its end: {newest:?}",
+        before.at
+    );
+    for (n, tree) in after.iter().enumerate() {
+        for idx in rendered.iter().take(n + 1) {
+            tree.get(&format!("chat-preview-card-live-{idx:02}-0"));
+        }
+        assert_reader_left_alone(before, tree, "a preview above the view");
+    }
+}
+
+/// A file that whoever opens it has to wait for, until it is released: a Linux write lease, which
+/// holds up every `open` of the file. It keeps a preview loading for as long as a test needs.
+#[cfg(target_os = "linux")]
+struct HeldFile(fs::File);
+
+#[cfg(target_os = "linux")]
+impl HeldFile {
+    /// `fcntl` command that picks the lease signal; the `libc` crate does not name it.
+    const F_SETSIG: libc::c_int = 10;
+
+    fn hold(path: &Path) -> Self {
+        let file = fs::File::open(path).expect("open file to hold");
+        assert!(
+            // The kernel announces a waiting reader with a signal; SIGURG is ignored by default.
+            Self::control(&file, Self::F_SETSIG, libc::SIGURG).is_ok(),
+            "choose the lease signal"
+        );
+        // A process another test is just starting may still share the descriptor that wrote the
+        // file, for an instant.
+        for _ in 0..200 {
+            match Self::control(&file, libc::F_SETLEASE, libc::F_WRLCK as libc::c_int) {
+                Ok(()) => return Self(file),
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("hold {}: {err}", path.display()),
+            }
+        }
+        panic!("{} stays open elsewhere", path.display());
+    }
+
+    fn release(self) {
+        Self::control(&self.0, libc::F_SETLEASE, libc::F_UNLCK as libc::c_int)
+            .expect("release held file");
+    }
+
+    fn control(file: &fs::File, command: libc::c_int, arg: libc::c_int) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for the whole call, and F_SETSIG and F_SETLEASE take an
+        // integer, so no memory is shared with the kernel.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), command, arg) };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// A preview takes the same room while it loads, once it has loaded and when it turns out to be
+/// unavailable, so nothing around it moves when that is settled.
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_keeps_its_height_from_loading_to_loaded_or_unavailable() {
+    let studio = Studio::new();
+    studio.write_png("good.png", 320, 240);
+    let qa = studio.project_dir.join(".zonda/cache/qa");
+    fs::write(qa.join("bad.png"), b"not a png").expect("write broken png");
+    let held = [qa.join("good.png"), qa.join("bad.png")].map(|path| HeldFile::hold(&path));
+    studio.write_thread(
+        "thread-height",
+        &LongTurn::default().thread_json("thread-height").to_string(),
+    );
+
+    let ids = ["good", "bad", "after"];
+    let mut updates: Vec<Value> = ids
+        .iter()
+        .map(|id| agent_call(id, &format!("STEP {id}")))
+        .collect();
+    for id in ["good", "bad"] {
+        updates.push(agent_done(
+            id,
+            json!({
+                "relative_path": format!(".zonda/cache/qa/{id}.png"), "mime_type": "image/png",
+                "width": 320, "height": 240
+            }),
+        ));
+    }
+    updates.push(agent_checkpoint(&["model"]));
+    studio.write_agent_part(1, &updates);
+    fs::write(studio.tmp.path().join("hold-turn"), b"").expect("hold the turn open");
+
+    let mut script = Script::default();
+    script
+        .wait_for("chat-turn-0")
+        .tap("chat-send-btn")
+        .wait_for("chat-model-picker-btn")
+        .look(0.5)
+        // Previews load one after the other, so both are settled once the second one is.
+        .wait_for("chat-preview-error-bad-0")
+        .look(0.5);
+    // The files can be read only after the loading previews have been captured.
+    let captured = studio.tmp.path().join("height.0.json");
+    let release = std::thread::spawn(move || {
+        for _ in 0..3_000 {
+            if captured.is_file() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        held.into_iter().for_each(HeldFile::release);
+    });
+    let shot = studio.run(
+        "height",
+        "thread-height",
+        Some("Render the slides"),
+        &script.events,
+        &script.looks,
+        script.t + 0.1,
+    );
+    release.join().expect("release the held files");
+    let [loading, settled, _] = shot.trees.as_slice() else {
+        panic!("expected 3 trees, got {}", shot.trees.len());
+    };
+
+    let height = |tree: &Tree, key: &str| {
+        let rect = tree.get(key).rect;
+        rect.0[3] - rect.0[1]
+    };
+    let waiting = height(loading, "chat-preview-loading-good-0");
+    assert_eq!(waiting, height(loading, "chat-preview-loading-bad-0"));
+    let loaded = height(settled, "chat-preview-image-good-0");
+    let unavailable = height(settled, "chat-preview-error-bad-0");
+    assert!(
+        (waiting - loaded).abs() <= SLACK,
+        "a preview is {waiting} pt high while it loads and {loaded} pt once it has loaded"
+    );
+    assert!(
+        (waiting - unavailable).abs() <= SLACK,
+        "a preview is {waiting} pt high while it loads and {unavailable} pt when it is unavailable"
+    );
+    for id in ids {
+        let key = format!("chat-step-card-{id}");
+        let (was, now) = (loading.get(&key).rect, settled.get(&key).rect);
+        assert!(
+            (0..4).all(|side| (was.0[side] - now.0[side]).abs() <= SLACK),
+            "`{key}` moved from {was:?} to {now:?} when the previews settled"
+        );
+    }
+    loading.assert_no_overlap();
+    settled.assert_no_overlap();
+}
+
+/// Marks stacked on a letter reach far above and below its line. The element tree does not know
+/// that ink, so this compares pixels: a step whose title has them looks different from one with a
+/// plain title only inside its own row.
+#[test]
+fn stacked_marks_in_a_step_title_paint_only_inside_its_own_row() {
+    let rows = 12;
+    let stacked = BTreeMap::from([
+        (4, format!("STEP-04 a{} end", "\u{301}".repeat(40))),
+        (8, format!("STEP-08 a{} end", "\u{323}".repeat(40))),
+    ]);
+    let run = |hostile: bool| {
+        let studio = Studio::new();
+        let mut turn = LongTurn::default();
+        for idx in 0..rows {
+            turn.step(&[]);
+            let title = stacked.get(&idx).filter(|_| hostile);
+            turn.steps[idx]["title"] = match title {
+                Some(title) => json!(title),
+                None => json!(format!("STEP-{idx:02} a end")),
+            };
+        }
+        turn.say("Finished.");
+        studio.write_thread(
+            "thread-marks",
+            &turn.thread_json("thread-marks").to_string(),
+        );
+        let mut script = Script::default();
+        script.wait_for("chat-turn-0").scroll(FAR).look(0.5);
+        studio.run(
+            "marks",
+            "thread-marks",
+            None,
+            &script.events,
+            &script.looks,
+            script.t + 0.1,
+        )
+    };
+    let (plain, hostile) = (run(false), run(true));
+    let tree = hostile.trees.last().expect("final tree");
+    let plain_tree = plain.trees.last().expect("final tree");
+    tree.assert_no_overlap();
+
+    let own_rows: Vec<Area> = stacked
+        .keys()
+        .map(|idx| {
+            let key = format!("chat-step-card-s{idx:02}");
+            tree.assert_fully_visible(&key);
+            let (row, same) = (tree.get(&key).rect, plain_tree.get(&key).rect);
+            assert!(
+                (0..4).all(|side| (row.0[side] - same.0[side]).abs() <= SLACK),
+                "`{key}` is at {row:?}, and at {same:?} with a plain title"
+            );
+            row
+        })
+        .collect();
+    assert_eq!(plain.snap.dimensions(), hostile.snap.dimensions());
+    let mut stray = 0usize;
+    let mut first = None;
+    for (x, y, pixel) in hostile.snap.enumerate_pixels() {
+        let (px, py) = (
+            (f64::from(x) + 0.5) / SNAP_SCALE,
+            (f64::from(y) + 0.5) / SNAP_SCALE,
+        );
+        let own = own_rows
+            .iter()
+            .any(|row| (row.0[0]..row.0[2]).contains(&px) && (row.0[1]..row.0[3]).contains(&py));
+        let expected = plain.snap.get_pixel(x, y);
+        if !own && (0..4).any(|c| pixel.0[c].abs_diff(expected.0[c]) > 2) {
+            stray += 1;
+            first.get_or_insert((px, py));
+        }
+    }
+    assert_eq!(
+        stray, 0,
+        "stacked marks change {stray} pixels outside their own rows {own_rows:?}, the first at {first:?}"
+    );
+}
+
 /// Text the agent writes between tool calls is shown between them, as the turn streams and again
 /// when a new window loads the thread the daemon saved.
 #[test]
