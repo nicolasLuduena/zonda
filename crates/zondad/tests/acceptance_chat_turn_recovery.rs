@@ -324,9 +324,13 @@ async fn a_turn_aborted_because_it_would_not_stop_is_saved_ended_with_its_text()
     }));
     let agent = ScriptedAgent::held_open(studio.agent_dir("slow"), &[updates]);
     chats.start("slow", &agent).await;
-    let mut events = chats.listen().await;
     let turn_id = chats.prompt("slow", &agent).await;
-    events.until_step(&turn_id, "big").await;
+    // While the daemon works through the updates, the event of the step can be held up for long.
+    chats
+        .get_until("slow", "the big step", |thread| {
+            !turn(thread, &turn_id).steps.is_empty()
+        })
+        .await;
     chats
         .client
         .close_chat_thread(&chats.project_dir, "slow")
