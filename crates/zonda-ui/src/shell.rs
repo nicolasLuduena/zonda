@@ -6178,8 +6178,6 @@ impl ShellState {
         if let Some((deliverable_id, _)) = self.copy_doc_editor.first_reachable_kept_draft() {
             let deliverable_id = deliverable_id.to_string();
             self.select_deliverable(deliverable_id);
-            // It closes the mask that the Project came back with, also when nothing else changes.
-            self.reopen_kept_inpaint_mask();
         }
     }
 
@@ -13163,31 +13161,6 @@ mod tests {
         state.apply_bridge_event(mirror_synced(locked, false));
         assert!(!state.inpaint_mask.is_active());
         state.apply_bridge_event(mirror_synced(photo_mirror(MASK_DIR, "media-a"), false));
-        assert_mask_is_editable(&state);
-    }
-
-    #[test]
-    fn a_kept_mask_returns_together_with_an_unsaved_copy_draft() {
-        let mirror = |dir: &str| {
-            let copy_docs = build_test_mirror(1, "Initial", "Script", false);
-            let mut project = photo_mirror(dir, "media-a").project().clone();
-            project.deliverables.get_mut("deliv").expect("deliverable").copy_docs =
-                copy_docs.project().deliverables["deliv-social"].copy_docs.clone();
-            ReadOnlyMirror::from_parts_with_copy_docs(
-                PathBuf::from(dir),
-                1,
-                project,
-                copy_docs.copy_docs().clone(),
-            )
-        };
-        let (mut state, _rec, command) = shell_waiting_for_inpaint("en");
-        state.apply_bridge_event(mirror_synced(mirror(MASK_DIR), false));
-        state.select_copy_doc_tab("copy-script".to_string());
-        type_copy(&mut state, "Unsaved script");
-        state.apply_bridge_event(projects_updated(Some(mirror("/tmp/zonda-shell-mask-b"))));
-        answer_inpaint(&mut state, refused(command));
-        state.apply_bridge_event(projects_updated(Some(mirror(MASK_DIR))));
-        assert_eq!(state.copy_doc_edit.text, "Unsaved script");
         assert_mask_is_editable(&state);
     }
 
