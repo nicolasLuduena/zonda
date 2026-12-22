@@ -1,6 +1,7 @@
 use rune::{El, Key, KeyEvent, Tx, col, el, row, text};
 use rune_kit_core::{ControlSize, ListRow, TextInput};
 
+use crate::copy_doc_editor::unsaved_mark;
 use crate::deliverables::{DeliverableCompositionKind, list_project_deliverables};
 use crate::i18n::FluentArgs;
 use crate::kit::{zonda_button_primary, zonda_button_quiet, zonda_button_secondary};
@@ -160,6 +161,10 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
             let badge_key = format!("deliverable-kind-badge-{deliv_id}");
             let kind_color = if is_timed { t.accent_rose } else { t.status_ok };
             let selection_color = s.kit.selection();
+            let unsaved = s
+                .copy_doc_editor
+                .deliverable_has_kept_draft(&deliv_id)
+                .then(|| unsaved_mark(s, format!("deliverable-unsaved-{deliv_id}")));
             let select_row = ListRow::new(item.name.clone())
                 .key(format!("deliverable-item-{deliv_id}"))
                 .control_size(ControlSize::Small)
@@ -189,6 +194,7 @@ pub(crate) fn view_deliverables_sidebar_panel(s: &ShellState, _overlays: &mut Ve
                                 .selectable(true)
                                 .selection_color(selection_color),
                         )
+                        .children(unsaved)
                         .child(
                             el().key(badge_key).shrink().min_w(0.0).child(
                                 text(badge_text)
