@@ -177,6 +177,8 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_media_orientation_mcp.rs`
 - `crates/zonda-ui/tests/acceptance_filmstrip_orientation.rs`
 - `crates/zonda-ui/tests/acceptance_project_scoped_edits.rs`
+- `crates/zonda-ui/tests/acceptance_canvas_geometry.rs`
+- `crates/zonda-ui/tests/acceptance_canvas_inspector_layers_headless.rs`
 
 ## Threat model and adversarial checks
 
