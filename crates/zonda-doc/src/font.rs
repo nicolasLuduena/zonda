@@ -79,10 +79,11 @@ pub struct FontFallback {
 pub enum FontUsage {
     Used,
     /// Another font of the same family comes first, so this one draws at most the characters that
-    /// the other lacks. Text styles choose a family and a weight only: an italic font next to an
-    /// upright one is shadowed too.
+    /// the other lacks. Text styles choose a family and a weight only. The font closest to
+    /// normal width wins, then an upright one, so an italic can be shadowed too.
     Shadowed,
-    /// The font file could not be loaded, or the Project already has as many fonts as can be.
+    /// The font file could not be loaded, or the fonts of the Project are too many or too large
+    /// together.
     NotLoaded,
 }
 
@@ -92,9 +93,12 @@ pub struct ImportedFont {
     /// Family name a text style uses to select the font.
     pub family_name: String,
     pub usage: FontUsage,
-    /// Media ids of the fonts that text used first, at one weight or more, until this one was
-    /// imported. A new font takes over the weights that it matches better. Among fonts of the same
-    /// family and style the lowest media id wins, so it can also hide an older one completely.
+    /// Media ids of the imported fonts that text used first, at one weight or more, until this one
+    /// was imported. A new font takes over the weights that it matches better. Among fonts of the
+    /// same family and style the lowest media id wins, so it can also hide an older one completely.
+    ///
+    /// Leaves out text that a bundled font drew, and characters that a font only filled in for
+    /// another one.
     ///
     /// Only filled in right after an import.
     pub replaces: Vec<String>,

@@ -462,12 +462,13 @@ fn composite_glyphs_made_of_empty_glyphs_still_use_up_the_outline_budget() {
 
 #[test]
 fn empty_components_at_the_deepest_level_use_up_the_outline_budget() {
-    // Each glyph draws the next one, down to the deepest level the scaler reads.
+    // Each glyph draws the next one, down to the deepest level the scaler reads. The text is only the
+    // first glyph: any other reaches the empty components at a higher level.
     let mut glyphs: Vec<_> = (0..63).map(|level| composite_glyph(level + 3, 1)).collect();
     glyphs.push(composite_glyph(2 + 64, 1_900));
-    glyphs.push(composite_glyph(0, 8_000));
+    glyphs.push(composite_glyph(0, 14_000));
     let font = font_with_glyphs(&glyphs);
-    assert_limit(render_quickly(&font, "!\"#", 20.0), "outlines");
+    assert_limit(render_quickly(&font, "!", 20.0), "outlines");
 }
 
 /// An `fvar` table with a weight axis from 100 to 900 whose default is 100.
@@ -561,14 +562,15 @@ fn outline_variations_use_up_the_outline_budget_each_time_they_apply() {
 #[test]
 fn text_in_a_font_made_of_many_varied_components_is_drawn() {
     // Handjet draws every character with about 20 pixels, and varies each pixel about 160 times.
-    // Hardly any of those variations apply at one weight.
+    // Hardly any of those variations apply at one weight. This font has ten times as many, so
+    // charging the others in full would refuse it.
     const POINTS: u16 = 200;
     let mut glyphs = vec![composite_glyph(2 + 94, 20); 94];
     glyphs.push(simple_glyph(POINTS, &[]));
     let mut tables = glyf_tables(&glyphs);
     tables.insert(*b"fvar", weight_axis());
 
-    let mut peaks = [NEVER; 160];
+    let mut peaks = [NEVER; 1_600];
     peaks[..3].fill(AT_900);
     // One byte for each coordinate of every point, in runs of up to 64.
     let coordinates = vec![1; usize::from(POINTS) + 4];

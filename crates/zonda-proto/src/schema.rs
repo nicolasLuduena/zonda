@@ -254,7 +254,7 @@ fn text_style_schema() -> Value {
             "font_family": {
                 "type": "string",
                 "minLength": 1,
-                "description": "Bundled family (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`, `sans-serif`, `serif`, `monospace`) or the family name of an imported font. Any other name renders in Liberation Sans and reports `font_fallback`.",
+                "description": "Bundled family (`Liberation Sans`, `Liberation Serif`, `Liberation Mono`), a CSS name for one (`sans-serif`, `serif`, `monospace`, `system-ui`, `ui-sans-serif`, `ui-serif`, `ui-monospace`), or the family name of an imported font. Any other name renders in Liberation Sans and reports `font_fallback`.",
             },
             "font_size": {"type": "number", "minimum": 1.0, "maximum": 1024.0},
             "font_weight": {"type": "integer", "minimum": 1, "maximum": 1000},
