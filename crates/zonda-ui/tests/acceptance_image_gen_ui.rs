@@ -536,6 +536,7 @@ async fn daemon_bridge_lists_image_gen_tools_starts_generation_and_rejects_trave
 
     let bad_ev = bridge.send_blocking(
         BridgeCommand::StartImageGen {
+            project_dir: proj_dir.clone(),
             request: ImageGenRequest {
                 tool_id: Some("mock.ui.image".to_string()),
                 prompt: "".to_string(),
@@ -563,6 +564,7 @@ async fn daemon_bridge_lists_image_gen_tools_starts_generation_and_rejects_trave
 
     let started_ev = bridge.send_blocking(
         BridgeCommand::StartImageGen {
+            project_dir: proj_dir.clone(),
             request: ImageGenRequest {
                 tool_id: Some("mock.ui.image".to_string()),
                 prompt: "studio hero via UI bridge".to_string(),

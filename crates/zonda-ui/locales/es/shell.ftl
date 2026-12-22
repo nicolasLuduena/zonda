@@ -152,6 +152,7 @@ slide-strip-card-tooltip = Seleccionar página { $index }: { $name } ({ $width }
 slide-strip-tx-add-page = Añadir página
 slide-strip-tx-reorder-page = Reordenar página
 tx-dispatch-failed = No se pudo aplicar la edición: { $reason }
+edit-refused-other-project = No se aplicó: «{ $project }» ya no era el proyecto abierto. Ningún proyecto cambió. Abre «{ $project }» e inténtalo de nuevo.
 
 # Reproducción de vídeo a 120Hz, transporte y telemetría HUD (U4c)
 pane-canvas-video-title = Visor de vídeo y transporte
@@ -494,6 +495,7 @@ copy-doc-recoverable-source = { $title } ({ $path }) en { $project }
 copy-doc-recoverable-copy-btn = Copiar texto
 copy-doc-recoverable-discard-btn = Descartar borrador
 copy-doc-recoverable-copy-failed = No se pudo copiar el borrador. Inténtalo de nuevo o selecciona el texto y cópialo.
+copy-doc-save-refused-other-project = No se guardó: «{ $project }» ya no era el proyecto abierto. Tu texto se conserva allí como borrador sin guardar. Abre «{ $project }» para guardarlo.
 copy-doc-editor-placeholder = Escribe textos Markdown, ganchos, subtítulos o guiones…
 copy-doc-editor-aria-label = Editor Markdown de documentos de texto
 copy-doc-guides-heading = Límites de caracteres

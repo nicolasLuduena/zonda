@@ -1205,6 +1205,7 @@ async fn daemon_connection_and_bridge_apply_brand_kit_and_platform_preset_with_w
 
     let bk_ev = bridge.send_blocking(
         BridgeCommand::ApplyBrandKit {
+            project_dir: proj_dir.clone(),
             brand_kit_id: BUILTIN_BRAND_KIT_COBALT_ID.to_string(),
         },
         Duration::from_secs(3),
@@ -1221,6 +1222,7 @@ async fn daemon_connection_and_bridge_apply_brand_kit_and_platform_preset_with_w
 
     let preset_ev = bridge.send_blocking(
         BridgeCommand::ApplyPlatformPreset {
+            project_dir: proj_dir.clone(),
             composition_id: "comp-hero".to_string(),
             preset_id: "16:9".to_string(),
         },

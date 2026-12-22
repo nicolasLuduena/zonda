@@ -5594,7 +5594,7 @@ fn apply_diff_ops(
 }
 
 /// Commands dispatched from the UI shell to the background `zondad` bridge thread.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum BridgeCommand {
     NewDefaultProject {
         name: String,
@@ -5612,27 +5612,37 @@ pub enum BridgeCommand {
         request_gen: u64,
     },
     ToggleSkill {
+        /// The open Project, if any. Only [`SkillToggleScope::Project`] writes to it.
+        project_dir: Option<PathBuf>,
         skill_id: String,
         enabled: bool,
         scope: SkillToggleScope,
         request_gen: u64,
     },
     ApplyBrandKit {
+        project_dir: PathBuf,
         brand_kit_id: String,
     },
     ApplyPlatformPreset {
+        project_dir: PathBuf,
         composition_id: String,
         preset_id: String,
     },
     InstantiateCopyTemplate {
+        project_dir: PathBuf,
         deliverable_id: String,
         template_id: String,
         copy_doc_id: Option<String>,
         language: Option<String>,
     },
-    Undo,
-    Redo,
+    Undo {
+        project_dir: PathBuf,
+    },
+    Redo {
+        project_dir: PathBuf,
+    },
     DispatchTx {
+        project_dir: PathBuf,
         transaction: Transaction,
     },
     DispatchTranscriptCut {
@@ -5646,9 +5656,11 @@ pub enum BridgeCommand {
     },
     FetchSnapshots,
     CreateSnapshot {
+        project_dir: PathBuf,
         label: String,
     },
     RestoreSnapshot {
+        project_dir: PathBuf,
         snapshot_id: String,
     },
     RenderSnapshotFrame {
@@ -5657,16 +5669,19 @@ pub enum BridgeCommand {
         target: SnapshotRenderTarget,
     },
     UndoChatTurn {
+        project_dir: PathBuf,
         thread_id: String,
         turn_id: String,
         pre_revision: u64,
     },
     StartExportJob {
+        project_dir: PathBuf,
         deliverable_id: String,
         format: ExportFormat,
         output_name: Option<String>,
     },
     CancelExportJob {
+        project_dir: PathBuf,
         job_id: String,
     },
     ListExportJobs,
@@ -5675,6 +5690,7 @@ pub enum BridgeCommand {
         preferred_thread_id: Option<String>,
     },
     SelectChatThread {
+        project_dir: PathBuf,
         thread_id: String,
     },
     /// Reads the thread on screen again; answered by [`BridgeEvent::ChatThreadRefreshed`].
@@ -5682,11 +5698,13 @@ pub enum BridgeCommand {
         thread_id: String,
     },
     StartChatThread {
+        project_dir: PathBuf,
         profile: ChatAgentProfile,
         thread_id: Option<String>,
         title: Option<String>,
     },
     SendChatPrompt {
+        project_dir: PathBuf,
         existing_thread_id: Option<String>,
         create_thread_id: Option<String>,
         profile: ChatAgentProfile,
@@ -5696,6 +5714,7 @@ pub enum BridgeCommand {
     },
     /// Updates a chat thread's live session config option and/or fallback permission policy.
     SetChatConfig {
+        project_dir: PathBuf,
         thread_id: String,
         profile: ChatAgentProfile,
         config_id: Option<String>,
@@ -5703,11 +5722,13 @@ pub enum BridgeCommand {
         fallback_permission_policy: Option<ChatFallbackPermissionPolicy>,
     },
     CancelChatTurn {
+        project_dir: PathBuf,
         thread_id: String,
     },
     /// Answers an agent's permission question with one of the options it offered, or with
     /// none to leave it unanswered.
     AnswerChatPermission {
+        project_dir: PathBuf,
         thread_id: String,
         request_id: String,
         option_id: Option<String>,
@@ -5726,13 +5747,16 @@ pub enum BridgeCommand {
         locale: String,
     },
     ImportMedia {
+        project_dir: PathBuf,
         source_path: PathBuf,
     },
     RelinkMissingMedia {
+        project_dir: PathBuf,
         search_dir: PathBuf,
         require_checksum_match: bool,
     },
     ConsolidateMedia {
+        project_dir: PathBuf,
         media_ids: Vec<String>,
     },
     FetchExternalMcpServers,
@@ -5757,9 +5781,11 @@ pub enum BridgeCommand {
     },
     ListMediaJobs,
     CancelMediaJob {
+        project_dir: PathBuf,
         job_id: String,
     },
     AudioSynth {
+        project_dir: PathBuf,
         request: AudioSynthRequest,
     },
     AudioSynthTracked {
@@ -5768,18 +5794,93 @@ pub enum BridgeCommand {
         request: AudioSynthRequest,
     },
     StartMatteSegmentJob {
+        project_dir: PathBuf,
         request: zonda_proto::MatteSegmentRequest,
     },
     ListMediaTools,
     StartImageGen {
+        project_dir: PathBuf,
         request: zonda_proto::ImageGenRequest,
     },
     StartVideoGen {
+        project_dir: PathBuf,
         request: VideoGenRequest,
     },
     StartInpaintEdit {
+        project_dir: PathBuf,
         request: zonda_proto::InpaintEditRequest,
     },
+}
+
+impl BridgeCommand {
+    /// The Project this command was made in. The bridge refuses the command once another Project
+    /// is the active one (see [`BridgeEvent::EditRefused`]).
+    ///
+    /// `None` for a command that changes no Project: a listing of whichever Project is active, a
+    /// Project switch, or a change to the user's own settings.
+    pub fn project_dir(&self) -> Option<&Path> {
+        match self {
+            Self::ApplyBrandKit { project_dir, .. }
+            | Self::ApplyPlatformPreset { project_dir, .. }
+            | Self::InstantiateCopyTemplate { project_dir, .. }
+            | Self::Undo { project_dir, .. }
+            | Self::Redo { project_dir, .. }
+            | Self::DispatchTx { project_dir, .. }
+            | Self::DispatchTranscriptCut { project_dir, .. }
+            | Self::DispatchTranscriptCutTracked { project_dir, .. }
+            | Self::CreateSnapshot { project_dir, .. }
+            | Self::RestoreSnapshot { project_dir, .. }
+            | Self::UndoChatTurn { project_dir, .. }
+            | Self::StartExportJob { project_dir, .. }
+            | Self::CancelExportJob { project_dir, .. }
+            | Self::SelectChatThread { project_dir, .. }
+            | Self::StartChatThread { project_dir, .. }
+            | Self::SendChatPrompt { project_dir, .. }
+            | Self::SetChatConfig { project_dir, .. }
+            | Self::CancelChatTurn { project_dir, .. }
+            | Self::AnswerChatPermission { project_dir, .. }
+            | Self::ImportMedia { project_dir, .. }
+            | Self::RelinkMissingMedia { project_dir, .. }
+            | Self::ConsolidateMedia { project_dir, .. }
+            | Self::CancelMediaJob { project_dir, .. }
+            | Self::AudioSynth { project_dir, .. }
+            | Self::AudioSynthTracked { project_dir, .. }
+            | Self::StartMatteSegmentJob { project_dir, .. }
+            | Self::StartImageGen { project_dir, .. }
+            | Self::StartVideoGen { project_dir, .. }
+            | Self::StartInpaintEdit { project_dir, .. } => Some(project_dir),
+            Self::ToggleSkill {
+                project_dir, scope, ..
+            } => match scope {
+                SkillToggleScope::Global => None,
+                SkillToggleScope::Project => project_dir.as_deref(),
+            },
+            Self::NewDefaultProject { .. }
+            | Self::OpenFolder { .. }
+            | Self::SwitchProject { .. }
+            | Self::RefreshProjects
+            | Self::FetchCommands
+            | Self::ReloadPlugins
+            | Self::FetchSkills { .. }
+            | Self::FetchSnapshots
+            | Self::RenderSnapshotFrame { .. }
+            | Self::ListExportJobs
+            | Self::LoadChatState { .. }
+            | Self::RefreshChatThread { .. }
+            | Self::CheckChatAgent { .. }
+            | Self::InstallChatAgent { .. }
+            | Self::RefreshActiveSkills { .. }
+            | Self::FetchExternalMcpServers
+            | Self::UpsertExternalMcpServer { .. }
+            | Self::ToggleExternalMcpServer { .. }
+            | Self::DeleteExternalMcpServer { .. }
+            | Self::ListSecrets
+            | Self::SetSecret { .. }
+            | Self::DeleteSecret { .. }
+            | Self::ListMediaJobs
+            | Self::ListMediaTools => None,
+        }
+    }
 }
 
 /// State updates pushed from the background `zondad` bridge thread back to the UI shell.
@@ -6052,6 +6153,11 @@ pub enum BridgeEvent {
         kind: BridgeActionErrorKind,
         reason: String,
     },
+    /// The answer to a command whose Project ([`BridgeCommand::project_dir`]) was not the active
+    /// one when the bridge reached it. Nothing was changed; the command comes back as it was sent.
+    EditRefused {
+        command: Box<BridgeCommand>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6085,6 +6191,18 @@ pub enum BridgeActionErrorKind {
     ListMediaTools,
 }
 
+impl BridgeEvent {
+    /// Whether this event replaces the Project at `open_dir` with another one, or with none.
+    pub(crate) fn leaves_project(&self, open_dir: Option<&Path>) -> bool {
+        match self {
+            Self::Connected { active_mirror, .. } | Self::ProjectsUpdated { active_mirror, .. } => {
+                active_mirror.as_ref().map(|m| m.project_dir()) != open_dir
+            }
+            _ => false,
+        }
+    }
+}
+
 struct BridgeRequest {
     cmd: BridgeCommand,
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
@@ -6094,10 +6212,16 @@ struct BridgeRequest {
 #[cfg(test)]
 pub(crate) struct TestBridgeRecorder {
     rx: tokio_mpsc::UnboundedReceiver<BridgeRequest>,
+    inbox: Arc<Mutex<Vec<BridgeEvent>>>,
 }
 
 #[cfg(test)]
 impl TestBridgeRecorder {
+    /// Puts an event where the shell's next `poll` finds it.
+    pub(crate) fn push_event(&self, event: BridgeEvent) {
+        self.inbox.lock().expect("inbox").push(event);
+    }
+
     pub(crate) fn drain_commands(&mut self) -> Vec<BridgeCommand> {
         let mut out = Vec::new();
         while let Ok(req) = self.rx.try_recv() {
@@ -6132,13 +6256,14 @@ impl DaemonBridge {
     #[cfg(test)]
     pub(crate) fn mock_for_test() -> (Self, TestBridgeRecorder) {
         let (tx, rx) = tokio_mpsc::unbounded_channel::<BridgeRequest>();
+        let inbox = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
                 tx,
-                inbox: Arc::new(Mutex::new(Vec::new())),
+                inbox: Arc::clone(&inbox),
                 waker: Arc::new(Mutex::new(None)),
             },
-            TestBridgeRecorder { rx },
+            TestBridgeRecorder { rx, inbox },
         )
     }
 
@@ -6297,17 +6422,13 @@ impl DaemonBridge {
                                     );
                                 }
                                 if let Some(response_ev) = maybe_response_ev {
-                                    if let Some(reply_tx) = done.reply {
-                                        match reply_tx.try_send(response_ev) {
-                                            Ok(()) => {}
-                                            Err(mpsc::TrySendError::Full(unsent))
-                                            | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                                push_event(&inbox_bg, &waker_bg, unsent);
-                                            }
-                                        }
-                                    } else {
-                                        push_event(&inbox_bg, &waker_bg, response_ev);
-                                    }
+                                    deliver_response(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        done.reply,
+                                        None,
+                                        response_ev,
+                                    );
                                 }
                             }
                             maybe_req = rx.recv() => {
@@ -6364,6 +6485,16 @@ impl DaemonBridge {
                                     );
                                     conn = Some(reconnected);
                                 }
+                                if !is_for_active_project(&req.cmd, active_mirror.as_ref()) {
+                                    deliver_response(
+                                        &inbox_bg,
+                                        &waker_bg,
+                                        req.reply,
+                                        req.request_id,
+                                        refused_edit(req.cmd),
+                                    );
+                                    continue;
+                                }
                                 let agent_task = match &req.cmd {
                                     BridgeCommand::CheckChatAgent { profile } => {
                                         Some((*profile, ChatAgentTask::Check))
@@ -6408,12 +6539,13 @@ impl DaemonBridge {
                                         );
                                         continue;
                                     }
-                                    BridgeCommand::AudioSynth { request } => {
+                                    BridgeCommand::AudioSynth {
+                                        project_dir,
+                                        request,
+                                    } => {
                                         spawn_audio_synth_task(
                                             conn.clone(),
-                                            active_mirror
-                                                .as_ref()
-                                                .map(|m| m.project_dir().to_path_buf()),
+                                            project_dir,
                                             None,
                                             paths.config_dir.clone(),
                                             request,
@@ -6427,31 +6559,9 @@ impl DaemonBridge {
                                         request_id,
                                         request,
                                     } => {
-                                        let matches_active = active_mirror
-                                            .as_ref()
-                                            .is_some_and(|m| m.project_dir() == project_dir.as_path());
-                                        if !matches_active {
-                                            let stale_ev = BridgeEvent::AudioSynthFailed {
-                                                project_dir,
-                                                request_id,
-                                                reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                                            };
-                                            if let Some(reply_tx) = req.reply {
-                                                match reply_tx.try_send(stale_ev) {
-                                                    Ok(()) => {}
-                                                    Err(mpsc::TrySendError::Full(unsent))
-                                                    | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                                        push_event(&inbox_bg, &waker_bg, unsent);
-                                                    }
-                                                }
-                                            } else {
-                                                push_event(&inbox_bg, &waker_bg, stale_ev);
-                                            }
-                                            continue;
-                                        }
                                         spawn_audio_synth_task(
                                             conn.clone(),
-                                            Some(project_dir),
+                                            project_dir,
                                             Some(request_id),
                                             paths.config_dir.clone(),
                                             request,
@@ -6491,24 +6601,13 @@ impl DaemonBridge {
                                         },
                                     );
                                 }
-                                let response_ev = match req.request_id {
-                                    Some(request_id) => BridgeEvent::Reply {
-                                        request_id,
-                                        event: Box::new(response_ev),
-                                    },
-                                    None => response_ev,
-                                };
-                                if let Some(reply_tx) = req.reply {
-                                    match reply_tx.try_send(response_ev) {
-                                        Ok(()) => {}
-                                        Err(mpsc::TrySendError::Full(unsent))
-                                        | Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                                            push_event(&inbox_bg, &waker_bg, unsent);
-                                        }
-                                    }
-                                } else {
-                                    push_event(&inbox_bg, &waker_bg, response_ev);
-                                }
+                                deliver_response(
+                                    &inbox_bg,
+                                    &waker_bg,
+                                    req.reply,
+                                    req.request_id,
+                                    response_ev,
+                                );
                             }
                             maybe_ws = next_ws_event(&mut ws_stream) => {
                                 match maybe_ws {
@@ -6809,10 +6908,20 @@ impl DaemonBridge {
 
     /// Drains all pending [`BridgeEvent`] updates from the background thread.
     pub fn drain_events(&self) -> Vec<BridgeEvent> {
-        match self.inbox.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
+        self.drain_events_unless(|_| false).unwrap_or_default()
+    }
+
+    /// Like [`Self::drain_events`], but leaves all of them pending and returns `None` when `wait`
+    /// says so.
+    pub(crate) fn drain_events_unless(
+        &self,
+        wait: impl FnOnce(&[BridgeEvent]) -> bool,
+    ) -> Option<Vec<BridgeEvent>> {
+        let mut inbox = match self.inbox.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        (!wait(&inbox)).then(|| std::mem::take(&mut *inbox))
     }
 }
 
@@ -6948,7 +7057,7 @@ async fn handle_ws_disconnect(
 }
 
 const MAX_LOCAL_TX_ECHOES: usize = 16;
-const NO_ACTIVE_PROJECT_ERR_KEY: &str = "time-travel-err-no-active-project";
+pub(crate) const NO_ACTIVE_PROJECT_ERR_KEY: &str = "time-travel-err-no-active-project";
 
 type LocalTxEcho = (PathBuf, u64, u64);
 
@@ -7169,6 +7278,25 @@ async fn refresh_projects_in_bridge(
     }
 }
 
+/// Whether `cmd` may run now. A Project switch queued before it may have moved the bridge on.
+fn is_for_active_project(cmd: &BridgeCommand, active_mirror: Option<&ReadOnlyMirror>) -> bool {
+    cmd.project_dir()
+        .is_none_or(|dir| active_mirror.is_some_and(|active| active.project_dir() == dir))
+}
+
+fn refused_edit(cmd: BridgeCommand) -> BridgeEvent {
+    match cmd {
+        BridgeCommand::DispatchTranscriptCut { .. } => BridgeEvent::ActionError {
+            kind: BridgeActionErrorKind::TranscriptCut,
+            reason: "transcript-err-stale-project".to_string(),
+        },
+        command => BridgeEvent::EditRefused {
+            command: Box::new(command),
+        },
+    }
+}
+
+/// Runs one command on the active Project. The caller has checked [`is_for_active_project`].
 async fn handle_bridge_command(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
@@ -7296,12 +7424,16 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::ToggleSkill {
+            project_dir: edited_dir,
             skill_id,
             enabled,
             scope,
             request_gen,
         } => {
-            let active_dir = active_mirror.as_ref().map(|m| m.project_dir());
+            let active_dir = match scope {
+                SkillToggleScope::Global => active_mirror.as_ref().map(|m| m.project_dir()),
+                SkillToggleScope::Project => edited_dir.as_deref(),
+            };
             let project_dir = active_dir.map(Path::to_path_buf);
             match c
                 .set_skill_enabled(
@@ -7401,19 +7533,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::ApplyBrandKit { brand_kit_id } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ApplyBrandKit,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::ApplyBrandKit {
+            project_dir,
+            brand_kit_id,
+        } => {
             let tx_res = c
                 .apply_brand_kit(&project_dir, &brand_kit_id, Some(&paths.config_dir))
                 .await;
@@ -7430,21 +7553,10 @@ async fn handle_bridge_command(
             .await
         }
         BridgeCommand::ApplyPlatformPreset {
+            project_dir,
             composition_id,
             preset_id,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ApplyPlatformPreset,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
             let tx_res = c
                 .apply_platform_preset(
                     &project_dir,
@@ -7466,23 +7578,12 @@ async fn handle_bridge_command(
             .await
         }
         BridgeCommand::InstantiateCopyTemplate {
+            project_dir,
             deliverable_id,
             template_id,
             copy_doc_id,
             language,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::InstantiateCopyTemplate,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
             let tx_res = c
                 .instantiate_copy_template(
                     &project_dir,
@@ -7505,36 +7606,23 @@ async fn handle_bridge_command(
             )
             .await
         }
-        BridgeCommand::Undo | BridgeCommand::Redo => {
-            let is_undo = matches!(cmd, BridgeCommand::Undo);
+        BridgeCommand::Undo { ref project_dir } | BridgeCommand::Redo { ref project_dir } => {
+            let is_undo = matches!(cmd, BridgeCommand::Undo { .. });
             let err_kind = if is_undo {
                 BridgeActionErrorKind::Undo
             } else {
                 BridgeActionErrorKind::Redo
             };
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: err_kind,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
-
             let res = if is_undo {
-                c.undo(&project_dir).await
+                c.undo(project_dir).await
             } else {
-                c.redo(&project_dir).await
+                c.redo(project_dir).await
             };
 
             match res {
                 Ok(tx) => {
                     let mut fresh_mirror =
-                        match reconcile_local_tx(c, active_mirror, &project_dir, &tx).await {
+                        match reconcile_local_tx(c, active_mirror, project_dir, &tx).await {
                             Ok(m) => m,
                             Err(baseline_err) => {
                                 return bridge_action_error(
@@ -7546,7 +7634,7 @@ async fn handle_bridge_command(
                             }
                         };
                     if diff_touches_media(&tx.diff.ops)
-                        && let Ok(status) = c.media_status(&project_dir).await
+                        && let Ok(status) = c.media_status(project_dir).await
                     {
                         fresh_mirror.set_missing_media(status.missing_media.clone());
                         if let Some(m) = active_mirror.as_mut() {
@@ -7558,7 +7646,7 @@ async fn handle_bridge_command(
                         (project_dir.clone(), tx.base_revision, tx.revision),
                     );
                     let command_registry = c
-                        .list_commands(Some(&project_dir), Some(&paths.config_dir))
+                        .list_commands(Some(project_dir), Some(&paths.config_dir))
                         .await
                         .ok();
                     (
@@ -7576,19 +7664,10 @@ async fn handle_bridge_command(
                 Err(err) => bridge_action_error(conn, ws_stream, err_kind, err),
             }
         }
-        BridgeCommand::DispatchTx { transaction } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::Transaction,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::DispatchTx {
+            project_dir,
+            transaction,
+        } => {
             let tx_res = c.dispatch_tx(&project_dir, &transaction).await;
             reconcile_local_tx_result(
                 conn,
@@ -7661,19 +7740,7 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::CreateSnapshot { label } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::CreateSnapshot,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::CreateSnapshot { project_dir, label } => {
             match c.create_time_travel_snapshot(&project_dir, &label).await {
                 Ok(resp) => (
                     BridgeEvent::SnapshotCreated {
@@ -7687,19 +7754,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::RestoreSnapshot { snapshot_id } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::RestoreSnapshot,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::RestoreSnapshot {
+            project_dir,
+            snapshot_id,
+        } => {
             match c
                 .restore_time_travel_snapshot(&project_dir, &snapshot_id)
                 .await
@@ -7768,22 +7826,11 @@ async fn handle_bridge_command(
             None,
         ),
         BridgeCommand::UndoChatTurn {
+            project_dir,
             thread_id,
             turn_id,
             pre_revision,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::UndoChatTurn,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
             match c.undo_chat_turn(&project_dir, &thread_id, &turn_id).await {
                 Ok(tx) => {
                     let mut synced_mirror =
@@ -7835,22 +7882,11 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::StartExportJob {
+            project_dir,
             deliverable_id,
             format,
             output_name,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ExportJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
             match c
                 .start_export(
                     &project_dir,
@@ -7866,19 +7902,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::CancelExportJob { job_id } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ExportJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::CancelExportJob {
+            project_dir,
+            job_id,
+        } => {
             match c.cancel_export(&project_dir, &job_id).await {
                 Ok(job) => (BridgeEvent::ExportJobUpdated { job }, None),
                 Err(err) => {
@@ -7976,19 +8003,10 @@ async fn handle_bridge_command(
                 None,
             )
         }
-        BridgeCommand::SelectChatThread { thread_id } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::Chat,
-                        reason: "no active project".to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::SelectChatThread {
+            project_dir,
+            thread_id,
+        } => {
             match c.chat_snapshot(&project_dir, &thread_id).await {
                 Ok(snapshot) => {
                     let listing = c.chat_listing(&project_dir).await.ok();
@@ -8051,22 +8069,11 @@ async fn handle_bridge_command(
             )
         }
         BridgeCommand::StartChatThread {
+            project_dir,
             profile,
             thread_id,
             title,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::Chat,
-                        reason: "no active project".to_string(),
-                    },
-                    None,
-                );
-            };
             match c
                 .start_chat(
                     &project_dir,
@@ -8110,6 +8117,7 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::SendChatPrompt {
+            project_dir,
             existing_thread_id,
             create_thread_id,
             profile,
@@ -8117,19 +8125,6 @@ async fn handle_bridge_command(
             attachments,
             workspace_context,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::Chat,
-                        reason: "no active project".to_string(),
-                    },
-                    None,
-                );
-            };
-
             let thread_res = if let Some(tid) = existing_thread_id.as_deref() {
                 c.get_chat(&project_dir, tid).await
             } else {
@@ -8247,24 +8242,13 @@ async fn handle_bridge_command(
             None,
         ),
         BridgeCommand::SetChatConfig {
+            project_dir,
             thread_id,
             profile,
             config_id,
             value,
             fallback_permission_policy,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ChatConfig,
-                        reason: "no active project".to_string(),
-                    },
-                    None,
-                );
-            };
             if let Err(err) = ensure_chat_thread(c, &project_dir, profile, &thread_id).await {
                 return bridge_action_error(
                     conn,
@@ -8300,19 +8284,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::CancelChatTurn { thread_id } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::Chat,
-                        reason: "no active project".to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::CancelChatTurn {
+            project_dir,
+            thread_id,
+        } => {
             match c.cancel_chat_turn(&project_dir, &thread_id).await {
                 Ok(cancelled) => (
                     BridgeEvent::ChatCancelAck {
@@ -8342,22 +8317,11 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::AnswerChatPermission {
+            project_dir,
             thread_id,
             request_id,
             option_id,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::Chat,
-                        reason: "no active project".to_string(),
-                    },
-                    None,
-                );
-            };
             match c
                 .answer_chat_permission(&project_dir, &thread_id, &request_id, option_id.as_deref())
                 .await
@@ -8398,19 +8362,10 @@ async fn handle_bridge_command(
                 .unwrap_or_default();
             (BridgeEvent::ActiveSkillsLoaded { active_skills }, None)
         }
-        BridgeCommand::ImportMedia { source_path } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ImportMedia,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::ImportMedia {
+            project_dir,
+            source_path,
+        } => {
             match c
                 .import_media(&project_dir, &source_path, None, None, false)
                 .await
@@ -8462,21 +8417,10 @@ async fn handle_bridge_command(
             }
         }
         BridgeCommand::RelinkMissingMedia {
+            project_dir,
             search_dir,
             require_checksum_match,
         } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::RelinkMedia,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
             // Support either a directory scan or a direct candidate file path when a single
             // missing media item is active.
             let single_file_target = fs::symlink_metadata(&search_dir)
@@ -8578,19 +8522,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::ConsolidateMedia { media_ids } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::ConsolidateMedia,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::ConsolidateMedia {
+            project_dir,
+            media_ids,
+        } => {
             match c.consolidate_media(&project_dir, &media_ids).await {
                 Ok(resp) => {
                     let mut synced_mirror = if let Some(diff) = resp.diff {
@@ -8714,19 +8649,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::CancelMediaJob { job_id } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::CancelMediaJob {
+            project_dir,
+            job_id,
+        } => {
             match c.cancel_media_job(&project_dir, &job_id).await {
                 Ok(job) => (BridgeEvent::MediaJobUpdated { job }, None),
                 Err(err) => {
@@ -8734,19 +8660,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::StartMatteSegmentJob { request } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::StartMatteSegmentJob {
+            project_dir,
+            request,
+        } => {
             if let Err(err) = request.validate() {
                 return (
                     BridgeEvent::ActionError {
@@ -8783,19 +8700,10 @@ async fn handle_bridge_command(
                 ),
             }
         }
-        BridgeCommand::StartImageGen { request } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::StartImageGen {
+            project_dir,
+            request,
+        } => {
             match c
                 .start_image_gen(&project_dir, &request, Some(&paths.config_dir))
                 .await
@@ -8806,19 +8714,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::StartInpaintEdit { request } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::StartInpaintEdit {
+            project_dir,
+            request,
+        } => {
             match c
                 .start_inpaint_job(&project_dir, &request, Some(&paths.config_dir))
                 .await
@@ -8829,19 +8728,10 @@ async fn handle_bridge_command(
                 }
             }
         }
-        BridgeCommand::StartVideoGen { request } => {
-            let Some(project_dir) = active_mirror
-                .as_ref()
-                .map(|m| m.project_dir().to_path_buf())
-            else {
-                return (
-                    BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    },
-                    None,
-                );
-            };
+        BridgeCommand::StartVideoGen {
+            project_dir,
+            request,
+        } => {
             match c
                 .start_video_gen(&project_dir, &request, Some(&paths.config_dir))
                 .await
@@ -8867,7 +8757,7 @@ async fn handle_bridge_command(
 }
 
 struct AudioSynthTaskCompletion {
-    project_dir: Option<PathBuf>,
+    project_dir: PathBuf,
     tracked_id: Option<u64>,
     outcome: Result<AudioSynthResponse, DaemonError>,
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
@@ -8877,7 +8767,7 @@ struct AudioSynthTaskCompletion {
 /// bridge loop stays responsive to WebSocket `MediaJobEvent` progress updates and `CancelMediaJob`.
 fn spawn_audio_synth_task(
     conn: Option<DaemonConnection>,
-    project_dir: Option<PathBuf>,
+    project_dir: PathBuf,
     tracked_id: Option<u64>,
     config_dir: PathBuf,
     request: AudioSynthRequest,
@@ -8885,13 +8775,13 @@ fn spawn_audio_synth_task(
     reply: Option<mpsc::SyncSender<BridgeEvent>>,
 ) {
     tokio::spawn(async move {
-        let outcome = match (conn, project_dir.as_deref()) {
-            (Some(c), Some(dir)) => c.audio_synth(dir, &request, Some(&config_dir)).await,
-            (None, _) => Err(DaemonError::MirrorApply {
+        let outcome = match conn {
+            Some(c) => {
+                c.audio_synth(&project_dir, &request, Some(&config_dir))
+                    .await
+            }
+            None => Err(DaemonError::MirrorApply {
                 reason: "skills-err-disconnected".to_string(),
-            }),
-            (_, None) => Err(DaemonError::MirrorApply {
-                reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
             }),
         };
         let _ = done_tx.send(AudioSynthTaskCompletion {
@@ -8905,18 +8795,18 @@ fn spawn_audio_synth_task(
 
 fn scope_audio_synth_error(
     ev: BridgeEvent,
-    project_dir: Option<&Path>,
+    project_dir: &Path,
     tracked_id: Option<u64>,
 ) -> BridgeEvent {
-    match (ev, tracked_id, project_dir) {
-        (BridgeEvent::ActionError { reason, .. }, Some(request_id), Some(dir)) => {
+    match (ev, tracked_id) {
+        (BridgeEvent::ActionError { reason, .. }, Some(request_id)) => {
             BridgeEvent::AudioSynthFailed {
-                project_dir: dir.to_path_buf(),
+                project_dir: project_dir.to_path_buf(),
                 request_id,
                 reason,
             }
         }
-        (other, _, _) => other,
+        (other, _) => other,
     }
 }
 
@@ -8924,7 +8814,7 @@ fn scope_audio_synth_error(
 async fn finalize_audio_synth_task(
     conn: &mut Option<DaemonConnection>,
     paths: &DaemonPaths,
-    project_dir: Option<PathBuf>,
+    project_dir: PathBuf,
     tracked_id: Option<u64>,
     has_reply: bool,
     outcome: Result<AudioSynthResponse, DaemonError>,
@@ -8932,22 +8822,11 @@ async fn finalize_audio_synth_task(
     ws_stream: &mut Option<WsEventStream>,
     recent_local_tx_echoes: &mut VecDeque<LocalTxEcho>,
 ) -> (Option<BridgeEvent>, Option<String>) {
-    let is_still_active = project_dir.as_deref().is_some_and(|dir| {
-        active_mirror
-            .as_ref()
-            .is_some_and(|m| m.project_dir() == dir)
-    });
+    let is_still_active = active_mirror
+        .as_ref()
+        .is_some_and(|m| m.project_dir() == project_dir);
     match outcome {
         Ok(resp) => {
-            let Some(project_dir) = project_dir else {
-                return (
-                    Some(BridgeEvent::ActionError {
-                        kind: BridgeActionErrorKind::MediaJob,
-                        reason: NO_ACTIVE_PROJECT_ERR_KEY.to_string(),
-                    }),
-                    None,
-                );
-            };
             // Skip stale baseline/command fetches when the user already switched projects and no
             // blocking caller is awaiting a direct reply, preventing wasted I/O or connection churn.
             if !is_still_active && !has_reply {
@@ -8959,7 +8838,7 @@ async fn finalize_audio_synth_task(
                         kind: BridgeActionErrorKind::MediaJob,
                         reason: "skills-err-disconnected".to_string(),
                     },
-                    Some(project_dir.as_path()),
+                    &project_dir,
                     tracked_id,
                 );
                 return (Some(ev), None);
@@ -8983,7 +8862,7 @@ async fn finalize_audio_synth_task(
                         return (
                             Some(scope_audio_synth_error(
                                 ev,
-                                Some(project_dir.as_path()),
+                                &project_dir,
                                 tracked_id,
                             )),
                             lost,
@@ -9003,7 +8882,7 @@ async fn finalize_audio_synth_task(
                         return (
                             Some(scope_audio_synth_error(
                                 ev,
-                                Some(project_dir.as_path()),
+                                &project_dir,
                                 tracked_id,
                             )),
                             lost,
@@ -9036,14 +8915,11 @@ async fn finalize_audio_synth_task(
                 _ => err.to_string(),
             };
             if !is_still_active && !has_reply {
-                let maybe_ev = match (tracked_id, project_dir) {
-                    (Some(request_id), Some(dir)) => Some(BridgeEvent::AudioSynthFailed {
-                        project_dir: dir,
-                        request_id,
-                        reason: clean_reason,
-                    }),
-                    _ => None,
-                };
+                let maybe_ev = tracked_id.map(|request_id| BridgeEvent::AudioSynthFailed {
+                    project_dir,
+                    request_id,
+                    reason: clean_reason,
+                });
                 return (maybe_ev, None);
             }
             let (ev, lost) = match err {
@@ -9061,7 +8937,7 @@ async fn finalize_audio_synth_task(
             (
                 Some(scope_audio_synth_error(
                     ev,
-                    project_dir.as_deref(),
+                    &project_dir,
                     tracked_id,
                 )),
                 lost,
@@ -9081,17 +8957,6 @@ async fn dispatch_transcript_cut_cmd(
     transaction: Transaction,
     tracked_id: Option<u64>,
 ) -> (BridgeEvent, Option<String>) {
-    let make_cut_err = |reason: String| match tracked_id {
-        Some(request_id) => BridgeEvent::TranscriptCutFailed {
-            project_dir: project_dir.clone(),
-            request_id,
-            reason,
-        },
-        None => BridgeEvent::ActionError {
-            kind: BridgeActionErrorKind::TranscriptCut,
-            reason,
-        },
-    };
     let Some(c) = conn.as_ref() else {
         return (
             BridgeEvent::Disconnected {
@@ -9100,19 +8965,7 @@ async fn dispatch_transcript_cut_cmd(
             None,
         );
     };
-    let Some(active_dir) = active_mirror
-        .as_ref()
-        .map(|m| m.project_dir().to_path_buf())
-    else {
-        return (make_cut_err(NO_ACTIVE_PROJECT_ERR_KEY.to_string()), None);
-    };
-    if active_dir != project_dir {
-        return (
-            make_cut_err("transcript-err-stale-project".to_string()),
-            None,
-        );
-    }
-    let tx_res = c.dispatch_tx(&active_dir, &transaction).await;
+    let tx_res = c.dispatch_tx(&project_dir, &transaction).await;
     let (ev, transport_lost) = reconcile_local_tx_result(
         conn,
         paths,
@@ -9639,6 +9492,31 @@ async fn ensure_chat_thread(
     }
 }
 
+/// Answers a request: to the caller that waits for it, or else through the inbox.
+fn deliver_response(
+    inbox: &Arc<Mutex<Vec<BridgeEvent>>>,
+    waker: &SharedWaker,
+    reply: Option<mpsc::SyncSender<BridgeEvent>>,
+    request_id: Option<u64>,
+    event: BridgeEvent,
+) {
+    let event = match request_id {
+        Some(request_id) => BridgeEvent::Reply {
+            request_id,
+            event: Box::new(event),
+        },
+        None => event,
+    };
+    let unsent = match reply {
+        Some(reply_tx) => match reply_tx.try_send(event) {
+            Ok(()) => return,
+            Err(mpsc::TrySendError::Full(ev) | mpsc::TrySendError::Disconnected(ev)) => ev,
+        },
+        None => event,
+    };
+    push_event(inbox, waker, unsent);
+}
+
 fn push_event(inbox: &Arc<Mutex<Vec<BridgeEvent>>>, waker: &SharedWaker, ev: BridgeEvent) {
     if let Ok(mut guard) = inbox.lock() {
         guard.push(ev);
@@ -9861,6 +9739,39 @@ fn percent_encode_query_value(input: &str) -> String {
 mod tests {
     use super::*;
     use zonda_proto::DiffKind;
+
+    #[test]
+    fn a_refused_tracked_edit_is_the_answer_to_its_own_request() {
+        // An unusable runtime directory: no daemon starts, so no Project is open.
+        let paths = DaemonPaths {
+            runtime_dir: PathBuf::from("/nonexistent/../invalid"),
+            config_dir: PathBuf::from("/nonexistent/../invalid"),
+            projects_dir: PathBuf::from("/nonexistent/../invalid"),
+            daemon_bin_override: None,
+        };
+        let (bridge, _) = DaemonBridge::start(paths, None, Duration::from_secs(10));
+        let project_dir = PathBuf::from("/tmp/zonda-left-project");
+        let undo = BridgeCommand::Undo {
+            project_dir: project_dir.clone(),
+        };
+        assert!(bridge.send_tracked(7, undo.clone()));
+        // Requests are answered in order, so the tracked answer is in the inbox by now.
+        let untracked = bridge.send_blocking(undo, Duration::from_secs(10));
+        assert!(matches!(untracked, Some(BridgeEvent::EditRefused { .. })));
+        let events = bridge.drain_events();
+        let refused = events.iter().find_map(|event| match event {
+            BridgeEvent::Reply { request_id, event } => Some((*request_id, event.as_ref())),
+            _ => None,
+        });
+        assert!(
+            matches!(
+                refused,
+                Some((7, BridgeEvent::EditRefused { command }))
+                    if command.project_dir() == Some(project_dir.as_path())
+            ),
+            "got {events:?}"
+        );
+    }
 
     #[test]
     fn workspace_context_payload_round_trips_and_omits_absent_fields() {
@@ -10193,6 +10104,7 @@ mod tests {
             &mut conn,
             &paths,
             BridgeCommand::RestoreSnapshot {
+                project_dir: proj_dir.clone(),
                 snapshot_id: "snap-clean".to_string(),
             },
             &mut active_mirror,
@@ -10592,7 +10504,7 @@ mod tests {
         let (ev_ok, lost_ok) = finalize_audio_synth_task(
             &mut conn_slot,
             &paths,
-            Some(proj_a.clone()),
+            proj_a.clone(),
             Some(42),
             false,
             Ok(stale_resp),
@@ -10614,7 +10526,7 @@ mod tests {
         let (ev_err, lost_err) = finalize_audio_synth_task(
             &mut conn_slot,
             &paths,
-            Some(proj_a.clone()),
+            proj_a.clone(),
             Some(42),
             false,
             Err(DaemonError::Transport {
