@@ -352,6 +352,7 @@ async fn closing_a_chat_that_is_being_closed_waits_until_its_agent_is_gone() {
         "trap '' TERM",
         &format!("trap '' TERM\necho $$ > '{}/pid'", dir.to_string_lossy()),
     );
+    log_tools(&dir);
     chats.start("closing", &agent).await;
     let mut events = chats.listen().await;
     let turn_id = chats.prompt("closing", &agent).await;
@@ -372,6 +373,8 @@ async fn closing_a_chat_that_is_being_closed_waits_until_its_agent_is_gone() {
         () = close_has_begun(chats, "closing", &agent) => {}
     }
     assert!(is_alive(), "nothing left to wait for");
+    let tools = Tools::given_to(&dir).await;
+    assert!(!tools.answer().await, "it can still change the Project");
     chats
         .client
         .close_chat_thread(&chats.project_dir, "closing")

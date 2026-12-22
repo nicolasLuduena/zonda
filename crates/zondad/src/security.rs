@@ -386,6 +386,30 @@ mod tests {
         );
     }
 
+    /// An agent that is slow to start can hold its token while the next one uses its own.
+    #[test]
+    fn dropping_a_token_revokes_no_other_of_the_same_chat() {
+        let sec = SecurityState::new(8080, "daemon-token");
+        let issue = || {
+            sec.issue_mcp_session_token(PathBuf::from("/tmp/a"), "thread-a".to_string())
+                .expect("issue token")
+        };
+        let lets_in = |token: &str| {
+            let mut headers = HeaderMap::new();
+            let bearer = HeaderValue::from_str(&format!("Bearer {token}")).expect("header");
+            headers.insert(AUTHORIZATION, bearer);
+            headers.insert(HOST, HeaderValue::from_static("127.0.0.1:8080"));
+            sec.verify_request_for_path(&headers, "/v1/mcp").is_ok()
+        };
+        let first = issue();
+        let second = issue();
+        assert!(lets_in(first.as_str()) && lets_in(second.as_str()));
+        let revoked = first.as_str().to_string();
+        drop(first);
+        assert!(!lets_in(&revoked));
+        assert!(lets_in(second.as_str()));
+    }
+
     #[test]
     fn project_scoped_mcp_token_presence_and_revocation_are_isolated() {
         let sec = SecurityState::new(4321, "0123456789abcdef");
