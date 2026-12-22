@@ -2294,7 +2294,12 @@ async fn drive_turn_stream(
                     });
                 }
                 AgentEvent::ToolCall(step) => {
-                    if turn.steps.len() >= MAX_STEPS_PER_TURN {
+                    // An agent may announce a step again to change it; the step stays where it is.
+                    let known = turn
+                        .steps
+                        .iter()
+                        .position(|s| s.tool_call_id == step.tool_call_id);
+                    if known.is_none() && turn.steps.len() >= MAX_STEPS_PER_TURN {
                         let err_msg = format!(
                             "ACP turn exceeded maximum allowed tool-call steps ({MAX_STEPS_PER_TURN})"
                         );
@@ -2306,16 +2311,27 @@ async fn drive_turn_stream(
                         drop_session = true;
                         break;
                     }
+                    let previous = known.and_then(|idx| turn.steps.get(idx));
                     let record = ToolCallRecord {
                         tool_call_id: step.tool_call_id.clone(),
                         title: step.title.clone(),
-                        kind: step.kind.clone(),
+                        kind: step
+                            .kind
+                            .clone()
+                            .or_else(|| previous.and_then(|p| p.kind.clone())),
                         status: step.status,
-                        raw_input: step.raw_input.clone(),
-                        raw_output: None,
-                        text_offset: Some(turn.assistant_text.len() as u64),
+                        raw_input: step
+                            .raw_input
+                            .clone()
+                            .or_else(|| previous.and_then(|p| p.raw_input.clone())),
+                        raw_output: previous.and_then(|p| p.raw_output.clone()),
+                        text_offset: match previous {
+                            Some(p) => p.text_offset,
+                            None => Some(turn.assistant_text.len() as u64),
+                        },
                     };
-                    let delta = json_pretty_byte_cost(&record);
+                    let delta = json_pretty_byte_cost(&record)
+                        .saturating_sub(previous.map_or(0, json_pretty_byte_cost));
                     let next_total = accumulated_bytes.saturating_add(delta);
                     if next_total > turn_byte_budget {
                         let err_msg = format!(
@@ -2330,7 +2346,10 @@ async fn drive_turn_stream(
                         break;
                     }
                     accumulated_bytes = next_total;
-                    turn.steps.push(record);
+                    match known.and_then(|idx| turn.steps.get_mut(idx)) {
+                        Some(existing) => *existing = record,
+                        None => turn.steps.push(record),
+                    }
                     sequence = sequence.saturating_add(1);
                     let _ = ws_tx.send(WsServerMessage::AgentEvent {
                         project_dir: project_dir.clone(),

@@ -1796,7 +1796,7 @@ fn view_turn<S: ChatHost>(
             .collect::<Vec<_>>()
             .join(" · ");
         prompt_col = prompt_col.child(zonda_selectable(
-            text(attachment_names)
+            text(single_line(&attachment_names))
                 .key(format!("chat-turn-attachments-{turn_idx}"))
                 .w_full()
                 .min_w(0.0)
@@ -1984,17 +1984,27 @@ fn view_step_block<S: ChatHost>(
     steps_col
 }
 
-/// Longest step title shown on its row, in characters: more than the widest pane has room for.
-const MAX_STEP_TITLE_CHARS: usize = 512;
+/// Longest text shown on a one-line row, in bytes: more than the widest pane has room for.
+const MAX_SINGLE_LINE_BYTES: usize = 1_024;
 
-/// `title` on one line. Agents title a step with the whole command it runs, line breaks included,
-/// and truncated text still draws every line a break starts, over the rows below.
-fn single_line_title(title: &str) -> String {
-    let words = title.split_whitespace().collect::<Vec<_>>().join(" ");
-    match words.char_indices().nth(MAX_STEP_TITLE_CHARS) {
-        Some((end, _)) => format!("{}…", words.get(..end).unwrap_or_default()),
-        None => words,
+/// `value` on one line, for text from outside. Agents title a step with the whole command it
+/// runs, line breaks included, and truncated text still draws every line a break starts, over
+/// the rows below.
+fn single_line(value: &str) -> String {
+    let mut line = String::new();
+    for word in value.split_whitespace() {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        let room = MAX_SINGLE_LINE_BYTES.saturating_sub(line.len());
+        if word.len() > room {
+            line.push_str(word.get(..word.floor_char_boundary(room)).unwrap_or_default());
+            line.push('…');
+            break;
+        }
+        line.push_str(word);
     }
+    line
 }
 
 /// Compact Turn Receipt strip under a mutating AI turn showing `Rev A → B`, a localized summary
@@ -2108,7 +2118,7 @@ fn view_step_card<S: ChatHost>(
     });
     let status_fg = step_status_color(step.status, t);
     let click_key = keys.expand_key.clone();
-    let title = single_line_title(&step.title);
+    let title = single_line(&step.title);
     let accessible_title = format!("{title} · {toggle_action}");
 
     let header_row = row()
@@ -2318,7 +2328,7 @@ fn view_preview_card<S: ChatHost>(
 
     if let Some(deliv_id) = preview.deliverable_id.as_deref() {
         meta_col = meta_col.child(zonda_selectable(
-            text(deliv_id.to_string())
+            text(single_line(deliv_id))
                 .w_full()
                 .min_w(0.0)
                 .truncate()
@@ -2420,13 +2430,18 @@ mod tests {
     }
 
     #[test]
-    fn step_title_is_one_line_however_the_agent_breaks_it() {
+    fn outside_text_is_one_bounded_line_however_it_is_broken() {
         assert_eq!(
-            single_line_title(" cat <<'EOF'\r\n## What\u{2028}\thappens\u{85}EOF\n"),
+            single_line(" cat <<'EOF'\r\n## What\u{2028}\thappens\u{85}EOF\n"),
             "cat <<'EOF' ## What happens EOF"
         );
-        let long = "✓".repeat(MAX_STEP_TITLE_CHARS);
-        assert_eq!(single_line_title(&long), long);
-        assert_eq!(single_line_title(&format!("{long}x")), format!("{long}…"));
+        assert_eq!(single_line(" \n"), "");
+        let full = "a".repeat(MAX_SINGLE_LINE_BYTES);
+        assert_eq!(single_line(&full), full);
+        assert_eq!(single_line(&format!("{full}b")), format!("{full}…"));
+        // Cut before a character that does not fit whole.
+        let cut = single_line(&"✓".repeat(MAX_SINGLE_LINE_BYTES));
+        assert_eq!(cut, format!("{}…", "✓".repeat(MAX_SINGLE_LINE_BYTES / 3)));
+        assert!(single_line(&"a ".repeat(MAX_SINGLE_LINE_BYTES)).ends_with('…'));
     }
 }

@@ -1,13 +1,14 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rune::tok::motion;
 use rune::{
     App, AppSpec, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Live, LiveText, Phase, Pixels,
-    QuitCleanup, QuitReason, QuitResponse, ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx,
+    QuitCleanup, QuitReason, QuitResponse, ScrollPos, ScrollSource, ScrollSpec, Spring, SurfaceFit, TextEdit, TextStyle, Tx,
     Waker, col, effect, el, icon, row, text, text_input,
 };
 use rune_update::machine::View as UpdaterView;
@@ -502,6 +503,11 @@ pub(crate) struct ShellState {
     /// thread is on screen. It outlasts the turn, so that a last message arriving together with
     /// the turn's end still comes into view.
     chat_followed_turn: Option<FollowedTurn>,
+    /// A prompt was accepted since the last poll, so its turn comes into view even if it has
+    /// already ended.
+    chat_turn_just_sent: bool,
+    /// Whether the person has scrolled the chat since its followed turn came into view.
+    chat_scrolled_by_hand: Rc<Cell<bool>>,
     chat_pending_prompt: Option<String>,
     chat_pending_attachments: Vec<StagedChatAttachment>,
     chat_preview_wakeup: WakeupSlot,
@@ -782,6 +788,8 @@ impl ShellState {
             chat_mock_config_check_pending: false,
             chat_submit_pending: false,
             chat_followed_turn: None,
+            chat_turn_just_sent: false,
+            chat_scrolled_by_hand: Rc::default(),
             chat_pending_prompt: None,
             chat_pending_attachments: Vec::new(),
             chat_preview_wakeup,
@@ -951,38 +959,43 @@ impl ShellState {
     /// end to pick the turn up: it just started, reached its first step, or came on screen.
     /// From there the viewport sticks to its end unless the person scrolls away.
     fn follow_running_chat_turn(&mut self) -> bool {
+        let just_sent = std::mem::take(&mut self.chat_turn_just_sent);
         let on_screen = self.active_mirror.is_some()
             && self.layout.selection().active_chat_tab == ChatPaneTab::Chat;
         let Some(thread) = self.chat.active_thread().filter(|_| on_screen) else {
             self.chat_followed_turn = None;
             return false;
         };
-        let running = thread
-            .turns
-            .iter()
-            .enumerate()
-            .rfind(|(_, turn)| turn.status == ChatTurnStatus::Running);
+        let mut turns = thread.turns.iter().enumerate();
+        // A turn can be over before it is first drawn; the person who sent it still wants to see it.
+        let current = if just_sent {
+            turns.next_back()
+        } else {
+            turns.rfind(|(_, turn)| turn.status == ChatTurnStatus::Running)
+        };
         let followed = self.chat_followed_turn.as_ref();
-        let Some((turn_idx, turn)) = running else {
+        let Some((turn_idx, turn)) = current else {
             if followed.is_some_and(|followed| followed.thread_id != thread.id) {
                 self.chat_followed_turn = None;
             }
             return false;
         };
-        let has_steps = !turn.steps.is_empty();
-        if followed.is_some_and(|followed| {
-            followed.thread_id == thread.id
-                && followed.turn_idx == turn_idx
-                && followed.has_steps == has_steps
-        }) {
-            return false;
-        }
-        self.chat_followed_turn = Some(FollowedTurn {
+        let next = FollowedTurn {
             thread_id: thread.id.clone(),
             turn_idx,
-            has_steps,
+            has_steps: !turn.steps.is_empty(),
+        };
+        if followed == Some(&next) {
+            return false;
+        }
+        let same_turn = followed.is_some_and(|followed| {
+            followed.thread_id == next.thread_id && followed.turn_idx == next.turn_idx
         });
-        true
+        self.chat_followed_turn = Some(next);
+        if !same_turn {
+            self.chat_scrolled_by_hand.set(false);
+        }
+        !self.chat_scrolled_by_hand.get()
     }
 
     fn drain_chat_preview_results(&mut self) -> bool {
@@ -1893,6 +1906,7 @@ impl ShellState {
                         prompt,
                         String::new(),
                     );
+                    self.chat_turn_just_sent = true;
                     if !needs_select {
                         self.chat
                             .merge_turn_attachments(&ack.turn_id, persisted_attachments);
@@ -7214,7 +7228,7 @@ fn updater_top_bar_key(s: &ShellState) -> Option<(u8, String, Option<i64>)> {
 }
 
 /// A turn whose newest entry the chat pane keeps in view.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct FollowedTurn {
     thread_id: String,
     turn_idx: usize,
@@ -8314,6 +8328,7 @@ fn view_chat_pane(
     });
 
     let followed_turn = s.chat_followed_turn.as_ref().filter(|_| show_acp_chat);
+    let scrolled_by_hand = Rc::clone(&s.chat_scrolled_by_hand);
     let mut content = col()
         .key("slot-chat-content")
         .w_full()
@@ -8321,6 +8336,11 @@ fn view_chat_pane(
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: followed_turn.is_some(),
+        })
+        .on_scroll_offset(move |pos: ScrollPos| {
+            if matches!(pos.source, ScrollSource::Direct | ScrollSource::Momentum) {
+                scrolled_by_hand.set(true);
+            }
         })
         .px(16.0)
         .py(14.0)
@@ -10739,6 +10759,11 @@ mod tests {
         send(&mut state, say("Looking."));
         assert!(!state.follow_running_chat_turn());
         send(&mut state, step("a"));
+        // The first step scrolls there again, but not under a person who has scrolled away.
+        state.chat_scrolled_by_hand.set(true);
+        assert!(!state.follow_running_chat_turn());
+        state.chat_scrolled_by_hand.set(false);
+        state.chat_followed_turn.as_mut().expect("followed turn").has_steps = false;
         assert!(state.follow_running_chat_turn(), "the first step arrived");
 
         // Later steps leave a person who scrolled away where they are.
@@ -10771,6 +10796,16 @@ mod tests {
         state.chat.select_loaded_thread(ChatThread { id: "thread-other".to_string(), ..thread });
         assert!(!state.follow_running_chat_turn());
         assert!(state.chat_followed_turn.is_none(), "a finished thread opens unfollowed");
+
+        // A turn that failed before it was ever drawn still comes into view for its sender.
+        state.chat.begin_optimistic_turn("thread-other", "turn-2", 1, "go".into(), String::new());
+        let error = "agent exited".to_string();
+        let failed = ChatAgentEvent::TurnFailed { error };
+        assert!(state.chat.apply_agent_event("thread-other", "turn-2", 1, failed));
+        assert!(!state.follow_running_chat_turn());
+        state.chat_turn_just_sent = true;
+        assert!(state.follow_running_chat_turn());
+        assert!(!state.follow_running_chat_turn());
     }
 
     #[test]
