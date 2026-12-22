@@ -430,6 +430,14 @@ struct KeptDraft {
 }
 
 impl KeptDraft {
+    /// Whether this is the draft that opening the given Copy Doc shows.
+    fn is_for(&self, open_project: Option<&Path>, deliverable_id: &str, copy_doc_id: &str) -> bool {
+        !self.replaced
+            && open_project == Some(self.project_dir.as_path())
+            && self.deliverable_id == deliverable_id
+            && self.copy_doc_id == copy_doc_id
+    }
+
     /// Whether opening its Copy Doc in `open_project` brings the draft back on screen.
     fn is_reachable(&self, open_project: Option<&Path>) -> bool {
         !self.replaced
@@ -567,15 +575,34 @@ impl CopyDocEditorState {
         true
     }
 
-    /// Paths of removed Copy Docs of the open Project whose drafts are still kept, so a new Copy
-    /// Doc does not take over the identity (and the draft) of a removed one.
-    pub(crate) fn removed_copy_doc_paths(&self) -> impl Iterator<Item = &str> {
-        self.kept_drafts
-            .iter()
-            .filter(|draft| {
-                draft.copy_doc_missing && self.project_dir.as_ref() == Some(&draft.project_dir)
-            })
-            .map(|draft| draft.copy_doc_path.as_str())
+    /// Unties a removed Copy Doc's draft from its ID, which a new Copy Doc is about to reuse. The
+    /// draft stays recoverable instead of opening in the new doc.
+    pub(crate) fn release_removed_copy_doc(&mut self, deliverable_id: &str, copy_doc_id: &str) {
+        for draft in &mut self.kept_drafts {
+            if draft.copy_doc_missing
+                && self.project_dir.as_ref() == Some(&draft.project_dir)
+                && draft.deliverable_id == deliverable_id
+                && draft.copy_doc_id == copy_doc_id
+            {
+                draft.replaced = true;
+            }
+        }
+    }
+
+    /// Shows the committed content and keeps the text it replaces as a recoverable draft. Returns
+    /// the new text, or `None` when nothing was unsaved.
+    pub(crate) fn replace_draft_with_committed(&mut self) -> Option<String> {
+        if !self.dirty {
+            return None;
+        }
+        self.keep_active_draft(true);
+        Some(self.revert_draft())
+    }
+
+    fn has_kept_draft_for(&self, deliverable_id: &str, copy_doc_id: &str) -> bool {
+        self.kept_drafts.iter().any(|draft| {
+            draft.is_for(self.project_dir.as_deref(), deliverable_id, copy_doc_id)
+        })
     }
 
     /// Moves the visible draft, if it is unsaved, to the kept drafts.
@@ -628,12 +655,7 @@ impl CopyDocEditorState {
         let kept = self
             .kept_drafts
             .iter()
-            .position(|draft| {
-                !draft.replaced
-                    && self.project_dir.as_ref() == Some(&draft.project_dir)
-                    && draft.deliverable_id == deliverable_id
-                    && draft.copy_doc_id == doc.id
-            })
+            .position(|draft| draft.is_for(self.project_dir.as_deref(), deliverable_id, &doc.id))
             .map(|idx| self.kept_drafts.remove(idx))
             .filter(|draft| draft.text != committed);
         match kept {
@@ -790,11 +812,18 @@ impl CopyDocEditorState {
         let deliverable = resolve_active_deliverable_id(project, selected_deliverable_id)
             .and_then(|id| project.deliverables.get(id));
         let resolved = deliverable.and_then(|deliverable| {
-            let doc = self
+            let docs = &deliverable.copy_docs;
+            let active = self
                 .active_copy_doc_id
                 .as_deref()
-                .and_then(|id| deliverable.copy_docs.iter().find(|d| d.id == id))
-                .or_else(|| deliverable.copy_docs.first())?;
+                .and_then(|id| docs.iter().find(|d| d.id == id));
+            let stays = self.active_deliverable_id.as_ref() == Some(&deliverable.id);
+            // Coming back to a Deliverable, unsaved text matters more than the first tab.
+            let doc = active
+                .filter(|_| stays)
+                .or_else(|| docs.iter().find(|d| self.has_kept_draft_for(&deliverable.id, &d.id)))
+                .or(active)
+                .or_else(|| docs.first())?;
             Some((deliverable, doc))
         });
 
@@ -1928,7 +1957,7 @@ pub(crate) fn view_recoverable_drafts(s: &ShellState) -> Option<El> {
                     .min_w(0.0)
                     .truncate()
                     .font(DirectionCTheme::sans(11.0, 600.0))
-                    .color(t.accent_amber),
+                    .color(t.text_muted),
             )
             .child(
                 text(catalog.lookup("copy-doc-recoverable-hint"))
@@ -1967,7 +1996,7 @@ fn view_recoverable_draft(s: &ShellState, idx: usize, draft: &KeptDraft) -> El {
     let discard_btn = zonda_button_quiet(catalog.lookup("copy-doc-recoverable-discard-btn"), &s.kit)
         .on_press(move |s: &mut ShellState, tx: &mut Tx| {
             tx.instant();
-            s.copy_doc_editor.discard_recoverable_draft(id);
+            s.discard_recoverable_draft(id);
         })
         .build(&s.kit)
         .key(format!("copy-doc-recoverable-discard-{idx}"))
