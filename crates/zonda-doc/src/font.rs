@@ -7,7 +7,6 @@
 //!
 //! [`MediaKind::Font`]: crate::MediaKind::Font
 
-use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 
@@ -20,8 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::document::MAX_FONT_FAMILY_BYTES;
 use crate::error::DocError;
-use crate::media::{MAX_COPY_IMPORT_BYTES, sha256_bytes};
-use crate::paths::validate_no_traversal;
+use crate::media::{MAX_COPY_IMPORT_BYTES, open_regular_file, sha256_bytes};
 
 /// Maximum size of a font file. Fonts are always copied into `<project>/assets/`, so they share the
 /// Smart Media copy limit.
@@ -142,19 +140,10 @@ pub fn is_font_candidate(path: &Path, leading_bytes: &[u8]) -> bool {
 /// Reads a font file into memory, checking that it is a regular file of `1..=MAX_FONT_FILE_BYTES`
 /// bytes (and exactly `expected_size` bytes when given) before reading any of it.
 pub fn read_font_file(path: &Path, expected_size: Option<u64>) -> Result<Vec<u8>, DocError> {
-    validate_no_traversal(path)?;
-    let io_err = |source| DocError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    // Checked before opening: opening a FIFO would block.
-    if !fs::metadata(path).map_err(io_err)?.is_file() {
-        return Err(DocError::InvalidFont {
-            reason: "font must be a regular file",
-        });
-    }
-    let file = File::open(path).map_err(io_err)?;
-    let size_bytes = file.metadata().map_err(io_err)?.len();
+    let (file, metadata) = open_regular_file(path)?.ok_or(DocError::InvalidFont {
+        reason: "font must be a regular file",
+    })?;
+    let size_bytes = metadata.len();
     if size_bytes == 0 {
         return Err(DocError::InvalidFont {
             reason: "font file is empty",
@@ -175,7 +164,10 @@ pub fn read_font_file(path: &Path, expected_size: Option<u64>) -> Result<Vec<u8>
     let mut bytes = Vec::new();
     file.take(size_bytes)
         .read_to_end(&mut bytes)
-        .map_err(io_err)?;
+        .map_err(|source| DocError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
     if u64::try_from(bytes.len()) != Ok(size_bytes) {
         return Err(DocError::InvalidFont {
             reason: "font file changed while it was read",

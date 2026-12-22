@@ -164,6 +164,12 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_chat_late_events.rs`
 - `crates/zonda-ui/tests/acceptance_chat_live_snapshot_pane.rs`
 - `crates/zonda-ui/tests/acceptance_chat_resync_headless.rs`
+- `crates/zonda-doc/tests/acceptance_image_import_validation.rs`
+- `crates/zonda-doc/tests/acceptance_missing_media.rs`
+- `crates/zonda-media/tests/acceptance_media_orientation_and_cover_art.rs`
+- `crates/zonda/tests/acceptance_media_orientation_cli.rs`
+- `crates/zondad/tests/acceptance_media_orientation_mcp.rs`
+- `crates/zonda-ui/tests/acceptance_filmstrip_orientation.rs`
 
 ## Threat model and adversarial checks
 

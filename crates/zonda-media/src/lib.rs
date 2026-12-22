@@ -11,6 +11,7 @@
 mod audio;
 mod audio_extract;
 mod decode;
+mod display;
 mod encode;
 mod error;
 mod handoff;

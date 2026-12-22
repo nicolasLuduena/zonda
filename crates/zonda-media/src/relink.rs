@@ -12,12 +12,12 @@ use zonda_doc::{
 };
 use zonda_time::Ticks;
 
-use crate::audio::probe_audio;
 use crate::decode::probe_video;
 use crate::error::MediaError;
 use crate::import::{
     copy_into_assets, ensure_canonical_assets_dir, is_known_image_magic, is_same_filesystem,
-    path_to_utf8_string, requested_asset_name, stream_copy_into_assets, try_reflink_into_assets,
+    open_media_file, path_to_utf8_string, probe_file_without_video, requested_asset_name,
+    stream_copy_into_assets, try_reflink_into_assets,
 };
 
 /// Maximum directory nesting depth scanned during search-directory Relink Missing Media.
@@ -894,20 +894,7 @@ fn probe_media_read_only(canonical_path: &Path) -> Result<ProbedMedia, MediaErro
     // non-UTF-8 Unix paths via `to_str().unwrap()`.
     let _ = path_to_utf8_string(canonical_path)?;
 
-    let mut header_file = File::open(canonical_path).map_err(|source| MediaError::Io {
-        path: canonical_path.to_path_buf(),
-        source,
-    })?;
-    let meta = header_file.metadata().map_err(|source| MediaError::Io {
-        path: canonical_path.to_path_buf(),
-        source,
-    })?;
-    if !meta.is_file() {
-        return Err(MediaError::OpenFailed {
-            path: canonical_path.to_path_buf(),
-            message: "media file must be a regular file".to_string(),
-        });
-    }
+    let (mut header_file, meta) = open_media_file(canonical_path)?;
     let size_bytes = meta.len();
     if size_bytes == 0 {
         return Err(MediaError::OpenFailed {
@@ -963,7 +950,7 @@ fn probe_media_read_only(canonical_path: &Path) -> Result<ProbedMedia, MediaErro
             (MediaKind::Video, probe.width, probe.height, duration)
         }
         Err(MediaError::NoVideoStream { .. }) => {
-            let audio_probe = probe_audio(canonical_path)?;
+            let audio_probe = probe_file_without_video(canonical_path)?;
             let duration = if audio_probe.duration > Ticks::ZERO {
                 Some(audio_probe.duration)
             } else {

@@ -9,7 +9,7 @@ use zonda_doc::{
     sha256_file,
 };
 
-fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+fn header_only_png(width: u32, height: u32) -> Vec<u8> {
     let mut png = Vec::new();
     png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     png.extend_from_slice(&13u32.to_be_bytes());
@@ -37,7 +37,8 @@ fn loading_project_with_deleted_path_reference_succeeds_and_reports_missing_medi
 
     // Add a healthy copied asset inside assets/.
     let local_img = tmp.path().join("logo.png");
-    fs::write(&local_img, minimal_png(64, 64)).expect("write logo");
+    fs::write(&local_img, include_bytes!("../../../tests/fixtures/a2_sample_quad.png"))
+        .expect("write logo");
     let copied = zonda_doc::import_image_copy(&project_dir, &local_img, "media-logo", None)
         .expect("import logo");
     project.media.insert(copied.id.clone(), copied.clone());
@@ -256,7 +257,7 @@ fn probe_image_file_is_read_only_and_rejects_symlinks_truncated_and_corrupt_byte
 
     // Header-only truncated PNG must be rejected by probe_image_file.
     let truncated_png = tmp.path().join("truncated.png");
-    fs::write(&truncated_png, minimal_png(120, 80)).expect("write header-only png");
+    fs::write(&truncated_png, header_only_png(120, 80)).expect("write header-only png");
     assert!(
         probe_image_file(&truncated_png).is_err(),
         "truncated header-only PNG must be rejected"

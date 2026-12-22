@@ -1,17 +1,20 @@
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::Pixel;
+use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::software::scaling::{Context as ScalingContext, Flags as ScalingFlags};
 use ffmpeg_next::util::color::{Range as FfRange, Space as FfSpace};
 use ffmpeg_next::util::frame::video::Video as FfVideoFrame;
 use zonda_doc::{MAX_CANVAS_DIMENSION, validate_no_traversal};
 use zonda_time::{FrameRate, Ticks};
 
+use crate::display::{DisplayGeometry, copy_plane_oriented};
 use crate::error::MediaError;
 use crate::handoff::{ColorRange, ColorSpace, FrameHandoff, VideoFrame};
 
@@ -23,7 +26,9 @@ pub type WakeupCallback = Box<dyn Fn() + Send + Sync>;
 /// Probed container and video stream metadata returned by [`probe_video`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VideoProbe {
+    /// Displayed width: sample aspect ratio and rotation are already applied.
     pub width: u32,
+    /// Displayed height: rotation is already applied.
     pub height: u32,
     pub duration: Ticks,
     pub frame_rate: FrameRate,
@@ -67,91 +72,107 @@ pub fn probe_video(path: &Path) -> Result<VideoProbe, MediaError> {
         });
     }
 
-    let mut ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
-        path: path.to_path_buf(),
-        message: err.to_string(),
-    })?;
-
-    let (
+    let source = VideoSource::open(path)?;
+    // Every decoder needs the timing, so a clip without a usable one must not be imported.
+    source.timing(path)?;
+    let VideoSource {
+        mut ictx,
         stream_index,
-        width,
-        height,
-        frame_rate,
-        duration,
-        is_yuv420p,
-        color_space,
-        color_range,
-        codec_name,
-        stream_frames,
-    ) = {
-        let stream = ictx
-            .streams()
-            .best(ffmpeg::media::Type::Video)
-            .ok_or_else(|| MediaError::NoVideoStream {
-                path: path.to_path_buf(),
-            })?;
-        let stream_index = stream.index();
-        let stream_frames = stream.frames();
-
-        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
-            .map_err(|err| MediaError::OpenFailed {
-                path: path.to_path_buf(),
-                message: err.to_string(),
-            })?;
-        let decoder = context.decoder().video().map_err(|err| MediaError::OpenFailed {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
-
-        let width = decoder.width();
-        let height = decoder.height();
-        if width == 0
-            || height == 0
-            || width > MAX_CANVAS_DIMENSION
-            || height > MAX_CANVAS_DIMENSION
-        {
-            return Err(MediaError::InvalidDimensions { width, height });
-        }
-
+        decoder,
+        geometry,
+    } = source;
+    let (frame_rate, duration, stream_frames) = {
+        let stream = video_stream(&ictx, stream_index, path)?;
         let frame_rate = extract_frame_rate(&stream);
         let duration = extract_duration_ticks(&ictx, &stream, frame_rate)?;
-        let pixel_format = decoder.format();
-        let is_yuv420p = pixel_format == Pixel::YUV420P;
-        let color_space = map_color_space(decoder.color_space());
-        let color_range = map_color_range(decoder.color_range(), pixel_format);
-        let codec_name = decoder.id().name().to_string();
-
-        (
-            stream_index,
-            width,
-            height,
-            frame_rate,
-            duration,
-            is_yuv420p,
-            color_space,
-            color_range,
-            codec_name,
-            stream_frames,
-        )
+        (frame_rate, duration, stream.frames())
     };
-
     let frame_count = if stream_frames > 0 {
         u64::try_from(stream_frames).unwrap_or(0)
     } else {
         count_video_packets(&mut ictx, stream_index, duration, frame_rate)
     };
 
+    let pixel_format = decoder.format();
+    let (width, height) = geometry.display_size();
     Ok(VideoProbe {
         width,
         height,
         duration,
         frame_rate,
-        is_yuv420p,
-        color_space,
-        color_range,
-        codec_name,
+        is_yuv420p: pixel_format == Pixel::YUV420P,
+        color_space: map_color_space(decoder.color_space()),
+        color_range: map_color_range(decoder.color_range(), pixel_format),
+        codec_name: decoder.id().name().to_string(),
         frame_count,
     })
+}
+
+/// An opened container with a decoder for its best video stream.
+struct VideoSource {
+    ictx: ffmpeg::format::context::Input,
+    stream_index: usize,
+    decoder: ffmpeg::decoder::Video,
+    geometry: DisplayGeometry,
+}
+
+impl VideoSource {
+    fn open(path: &Path) -> Result<Self, MediaError> {
+        let open_failed = |err: ffmpeg::Error| MediaError::OpenFailed {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        };
+        let ictx = ffmpeg::format::input(path).map_err(open_failed)?;
+        let (stream_index, decoder, geometry) = {
+            let stream = best_video_stream(&ictx).ok_or_else(|| MediaError::NoVideoStream {
+                path: path.to_path_buf(),
+            })?;
+            let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
+                .and_then(|context| context.decoder().video())
+                .map_err(open_failed)?;
+            let geometry =
+                DisplayGeometry::of_stream(&ictx, &stream, decoder.width(), decoder.height())?;
+            (stream.index(), decoder, geometry)
+        };
+        Ok(Self {
+            ictx,
+            stream_index,
+            decoder,
+            geometry,
+        })
+    }
+
+    /// Time base and start time of the video stream.
+    fn timing(&self, path: &Path) -> Result<(ffmpeg::Rational, Ticks), MediaError> {
+        let stream = video_stream(&self.ictx, self.stream_index, path)?;
+        let start_ticks = extract_start_time_ticks(&self.ictx, &stream)?;
+        Ok((stream.time_base(), start_ticks))
+    }
+}
+
+fn video_stream<'a>(
+    ictx: &'a ffmpeg::format::context::Input,
+    stream_index: usize,
+    path: &Path,
+) -> Result<ffmpeg::Stream<'a>, MediaError> {
+    ictx.stream(stream_index)
+        .ok_or_else(|| MediaError::NoVideoStream {
+            path: path.to_path_buf(),
+        })
+}
+
+/// Returns the video stream to show. Cover art is a video stream to FFmpeg, but never to Zonda.
+fn best_video_stream(ictx: &ffmpeg::format::context::Input) -> Option<ffmpeg::Stream<'_>> {
+    let is_cover_art =
+        |stream: &ffmpeg::Stream<'_>| stream.disposition().contains(Disposition::ATTACHED_PIC);
+    ictx.streams()
+        .best(ffmpeg::media::Type::Video)
+        .filter(|stream| !is_cover_art(stream))
+        .or_else(|| {
+            ictx.streams()
+                .filter(|stream| stream.parameters().medium() == ffmpeg::media::Type::Video)
+                .find(|stream| !is_cover_art(stream))
+        })
 }
 
 const MAX_PROBE_PACKET_SCAN: u64 = 1_000_000;
@@ -202,9 +223,9 @@ pub struct VideoDecoderSession {
     time_base: ffmpeg::Rational,
     stream_start_ticks: Ticks,
     decoder: ffmpeg::decoder::Video,
-    scaler: Option<CachedScaler>,
-    current: Option<VideoFrame>,
-    buffered_ahead: VecDeque<VideoFrame>,
+    converter: FrameConverter,
+    current: Option<DecodedPicture>,
+    buffered_ahead: VecDeque<DecodedPicture>,
     last_decoded_pts: Option<Ticks>,
     at_eof: bool,
     seek_count: u64,
@@ -215,41 +236,17 @@ impl VideoDecoderSession {
     /// Opens `path` read-only and prepares the FFmpeg video decoder for repeated timestamp queries.
     pub fn open(path: &Path) -> Result<Self, MediaError> {
         let probe = probe_video(path)?;
-        let ictx = ffmpeg::format::input(path).map_err(|err| MediaError::OpenFailed {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        let (video_stream_idx, time_base, stream_start_ticks, decoder) = {
-            let stream = ictx
-                .streams()
-                .best(ffmpeg::media::Type::Video)
-                .ok_or_else(|| MediaError::NoVideoStream {
-                    path: path.to_path_buf(),
-                })?;
-            let stream_index = stream.index();
-            let tb = stream.time_base();
-            let start_ticks = extract_start_time_ticks(&ictx, &stream)?;
-            let codec_ctx =
-                ffmpeg::codec::context::Context::from_parameters(stream.parameters()).map_err(
-                    |err| MediaError::OpenFailed {
-                        path: path.to_path_buf(),
-                        message: err.to_string(),
-                    },
-                )?;
-            let dec = codec_ctx.decoder().video().map_err(|err| MediaError::OpenFailed {
-                path: path.to_path_buf(),
-                message: err.to_string(),
-            })?;
-            (stream_index, tb, start_ticks, dec)
-        };
+        let source = VideoSource::open(path)?;
+        let (time_base, stream_start_ticks) = source.timing(path)?;
+        let converter = FrameConverter::new(&probe, source.geometry);
         Ok(Self {
             probe,
-            ictx,
-            video_stream_idx,
+            ictx: source.ictx,
+            video_stream_idx: source.stream_index,
             time_base,
             stream_start_ticks,
-            decoder,
-            scaler: None,
+            decoder: source.decoder,
+            converter,
             current: None,
             buffered_ahead: VecDeque::new(),
             last_decoded_pts: None,
@@ -304,7 +301,7 @@ impl VideoDecoderSession {
                 }
                 if let Some(cur) = self.current.as_ref() {
                     if cur.pts == target {
-                        return Ok(cur.clone());
+                        return self.converter.convert_new(cur);
                     }
                     // If the next decoded frame overshoots `target`, `cur` is exact (cur.pts <= target < next.pts).
                     if self
@@ -312,11 +309,11 @@ impl VideoDecoderSession {
                         .front()
                         .is_some_and(|next| next.pts > target)
                     {
-                        return Ok(cur.clone());
+                        return self.converter.convert_new(cur);
                     }
                     // At EOF with no buffered frames ahead, hold the final frame of the stream.
                     if self.at_eof {
-                        return Ok(cur.clone());
+                        return self.converter.convert_new(cur);
                     }
                     let delta = target.as_i64().saturating_sub(cur.pts.as_i64());
                     delta > forward_window.as_i64()
@@ -336,18 +333,16 @@ impl VideoDecoderSession {
 
         self.decode_forward_to(target)?;
 
-        if let Some(cur) = self.current.as_ref() {
-            Ok(cur.clone())
-        } else if let Some(first) = self.buffered_ahead.pop_front() {
-            // If every frame in the stream had PTS > target (e.g., stream starts after target),
-            // match `decode_frame_at` by returning the first decodable frame.
-            let out = first.clone();
-            self.current = Some(first);
-            Ok(out)
-        } else {
-            Err(MediaError::DecodeFailed {
+        // If every frame in the stream had PTS > target (e.g., stream starts after target),
+        // match `decode_frame_at` by returning the first decodable frame.
+        if self.current.is_none() {
+            self.current = self.buffered_ahead.pop_front();
+        }
+        match self.current.as_ref() {
+            Some(cur) => self.converter.convert_new(cur),
+            None => Err(MediaError::DecodeFailed {
                 message: "stream produced no decodable video frames".to_string(),
-            })
+            }),
         }
     }
 
@@ -391,8 +386,6 @@ impl VideoDecoderSession {
             tb_den,
             self.stream_start_ticks,
             frame_step,
-            &self.probe,
-            &mut self.scaler,
             target,
             &mut self.current,
             &mut self.buffered_ahead,
@@ -418,8 +411,6 @@ impl VideoDecoderSession {
                 tb_den,
                 self.stream_start_ticks,
                 frame_step,
-                &self.probe,
-                &mut self.scaler,
                 target,
                 &mut self.current,
                 &mut self.buffered_ahead,
@@ -442,8 +433,6 @@ impl VideoDecoderSession {
                 tb_den,
                 self.stream_start_ticks,
                 frame_step,
-                &self.probe,
-                &mut self.scaler,
                 target,
                 &mut self.current,
                 &mut self.buffered_ahead,
@@ -457,6 +446,13 @@ impl VideoDecoderSession {
     }
 }
 
+/// A picture as FFmpeg decoded it. Turning and scaling cost more than decoding, so only pictures
+/// that are shown go through [`FrameConverter`].
+struct DecodedPicture {
+    pts: Ticks,
+    av_frame: FfVideoFrame,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drain_session_frames(
     decoder: &mut ffmpeg::decoder::Video,
@@ -465,11 +461,9 @@ fn drain_session_frames(
     tb_den: i64,
     stream_start_ticks: Ticks,
     frame_step: Ticks,
-    probe: &VideoProbe,
-    scaler: &mut Option<CachedScaler>,
     target: Ticks,
-    current: &mut Option<VideoFrame>,
-    buffered_ahead: &mut VecDeque<VideoFrame>,
+    current: &mut Option<DecodedPicture>,
+    buffered_ahead: &mut VecDeque<DecodedPicture>,
     last_decoded_pts: &mut Option<Ticks>,
     decoded_frame_count: &mut u64,
     draining_eof: bool,
@@ -488,18 +482,13 @@ fn drain_session_frames(
         *last_decoded_pts = Some(pts_ticks);
         *decoded_frame_count = decoded_frame_count.saturating_add(1);
 
+        let picture = DecodedPicture {
+            pts: pts_ticks,
+            av_frame: std::mem::replace(decoded, FfVideoFrame::empty()),
+        };
         if current.is_none() || pts_ticks <= target {
-            let mut slot = current.take().unwrap_or_else(VideoFrame::empty);
-            copy_av_frame_to_yuv420p(
-                decoded,
-                &mut slot,
-                scaler,
-                probe.color_space,
-                probe.color_range,
-                pts_ticks,
-            )?;
             let first_overshot = pts_ticks > target;
-            *current = Some(slot);
+            *current = Some(picture);
             if pts_ticks == target || first_overshot {
                 reached_target = true;
                 if !draining_eof {
@@ -511,16 +500,7 @@ fn drain_session_frames(
         } else {
             // Frame overshot `target`: hold it in `buffered_ahead` so the next forward call can
             // reuse it without re-decoding.
-            let mut overshoot = VideoFrame::empty();
-            copy_av_frame_to_yuv420p(
-                decoded,
-                &mut overshoot,
-                scaler,
-                probe.color_space,
-                probe.color_range,
-                pts_ticks,
-            )?;
-            buffered_ahead.push_back(overshoot);
+            buffered_ahead.push_back(picture);
             reached_target = true;
             if !draining_eof {
                 break;
@@ -544,6 +524,8 @@ struct MailboxState {
     in_flight: bool,
     shutdown: bool,
     last_error: Option<String>,
+    /// Why the worker is gone. Once set, no request is ever queued again.
+    fatal_error: Option<String>,
 }
 
 struct SeekMailbox {
@@ -560,6 +542,7 @@ impl SeekMailbox {
                 in_flight: false,
                 shutdown: false,
                 last_error: None,
+                fatal_error: None,
             }),
             condvar: Condvar::new(),
         }
@@ -570,6 +553,9 @@ impl SeekMailbox {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.fatal_error.is_some() {
+            return;
+        }
         if guard.pending_seek.is_some() {
             guard.coalesced_seeks = guard.coalesced_seeks.saturating_add(1);
         }
@@ -617,6 +603,8 @@ impl SeekMailbox {
             }
             if let Some(req) = guard.pending_seek.take() {
                 guard.in_flight = true;
+                // An error of the request before may have arrived after this one was queued.
+                guard.last_error = None;
                 return Some(req);
             }
             guard = self
@@ -658,12 +646,39 @@ impl SeekMailbox {
         self.condvar.notify_all();
     }
 
+    /// Records that the worker is gone: every later request fails with `message`, and nothing
+    /// waits for the worker any more. The first reason is kept.
+    ///
+    /// Returns whether this is news, which it is not after a shutdown or an earlier fatal error.
+    fn set_fatal_error(&self, message: String) -> bool {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.shutdown || guard.fatal_error.is_some() {
+            return false;
+        }
+        guard.fatal_error = Some(message);
+        guard.pending_seek = None;
+        guard.in_flight = false;
+        self.condvar.notify_all();
+        true
+    }
+
     fn last_error(&self) -> Option<String> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.last_error.clone()
+        guard.fatal_error.as_ref().or(guard.last_error.as_ref()).cloned()
+    }
+
+    fn has_failed(&self) -> bool {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.fatal_error.is_some()
     }
 
     fn coalesced_seek_count(&self) -> u64 {
@@ -710,11 +725,11 @@ impl AsyncVideoDecoder {
             .name("zonda-media-decode".to_string())
             .spawn(move || {
                 decode_worker_loop(
-                    path_buf,
+                    &path_buf,
                     worker_probe,
-                    worker_handoff,
-                    worker_mailbox,
-                    wakeup,
+                    &worker_handoff,
+                    &worker_mailbox,
+                    &wakeup,
                 );
             })
             .map_err(|source| MediaError::Io {
@@ -763,8 +778,17 @@ impl AsyncVideoDecoder {
     }
 
     /// Returns the most recent structured decode error reported by the background thread, if any.
+    ///
+    /// The next request clears it, unless the background thread stopped for good: then every
+    /// request fails and the error stays.
     pub fn last_error(&self) -> Option<String> {
         self.mailbox.last_error()
+    }
+
+    /// Whether the background thread is gone because of a fatal error. Only a new decoder can show
+    /// this file again.
+    pub fn has_failed(&self) -> bool {
+        self.mailbox.has_failed()
     }
 
     /// Cleanly signals shutdown and joins the background decode worker thread.
@@ -839,34 +863,9 @@ pub fn decode_frame_at(path: &Path, target: Ticks) -> Result<VideoFrame, MediaEr
     result
 }
 
-struct CachedScaler {
-    src_format: Pixel,
-    width: u32,
-    height: u32,
-    ctx: ScalingContext,
-    scratch: FfVideoFrame,
-}
-
-fn copy_video_frame_into(src: &VideoFrame, dst: &mut VideoFrame) {
-    dst.ensure_yuv420p_layout(src.width, src.height);
-    dst.pts = src.pts;
-    dst.color_space = src.color_space;
-    dst.color_range = src.color_range;
-    if dst.y_plane.len() == src.y_plane.len() {
-        dst.y_plane.copy_from_slice(&src.y_plane);
-    }
-    if dst.u_plane.len() == src.u_plane.len() {
-        dst.u_plane.copy_from_slice(&src.u_plane);
-    }
-    if dst.v_plane.len() == src.v_plane.len() {
-        dst.v_plane.copy_from_slice(&src.v_plane);
-    }
-}
-
 struct WorkerDecodeState {
-    scaler: Option<CachedScaler>,
-    current: Option<VideoFrame>,
-    buffered_ahead: VecDeque<VideoFrame>,
+    current: Option<DecodedPicture>,
+    buffered_ahead: VecDeque<DecodedPicture>,
     last_decoded_pts: Option<Ticks>,
     last_published_pts: Option<Ticks>,
     at_eof: bool,
@@ -880,7 +879,6 @@ struct WorkerDecodeState {
 impl WorkerDecodeState {
     fn new() -> Self {
         Self {
-            scaler: None,
             current: None,
             buffered_ahead: VecDeque::new(),
             last_decoded_pts: None,
@@ -899,97 +897,102 @@ impl WorkerDecodeState {
     }
 }
 
-fn decode_worker_loop(
-    path: PathBuf,
-    probe: VideoProbe,
-    handoff: Arc<FrameHandoff>,
-    mailbox: Arc<SeekMailbox>,
-    wakeup: WakeupCallback,
-) {
-    let mut ictx = match ffmpeg::format::input(&path) {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            mailbox.set_error(format!("open failed: {err}"));
-            wakeup();
-            return;
+/// Marks the worker as stopped when its thread ends for any reason, including a panic.
+struct WorkerExitGuard<'a> {
+    mailbox: &'a SeekMailbox,
+    wakeup: &'a WakeupCallback,
+}
+
+impl WorkerExitGuard<'_> {
+    fn fail(&self, message: String) {
+        if self.mailbox.set_fatal_error(message) {
+            // The panic may come from the callback itself, and a second one must not get out of
+            // `drop`, where it would abort the process.
+            let _ = catch_unwind(AssertUnwindSafe(self.wakeup));
         }
-    };
+    }
+}
 
-    let (video_stream_idx, time_base, stream_start_ticks, mut decoder) = {
-        let Some(stream) = ictx.streams().best(ffmpeg::media::Type::Video) else {
-            mailbox.set_error("no video stream found".to_string());
-            wakeup();
-            return;
-        };
-        let stream_index = stream.index();
-        let tb = stream.time_base();
-        let start_ticks = match extract_start_time_ticks(&ictx, &stream) {
-            Ok(t) => t,
-            Err(err) => {
-                mailbox.set_error(format!("start time extraction failed: {err}"));
-                wakeup();
-                return;
-            }
-        };
-        let codec_ctx = match ffmpeg::codec::context::Context::from_parameters(stream.parameters()) {
-            Ok(c) => c,
-            Err(err) => {
-                mailbox.set_error(format!("codec context failed: {err}"));
-                wakeup();
-                return;
-            }
-        };
-        let dec = match codec_ctx.decoder().video() {
-            Ok(d) => d,
-            Err(err) => {
-                mailbox.set_error(format!("video decoder open failed: {err}"));
-                wakeup();
-                return;
-            }
-        };
-        (stream_index, tb, start_ticks, dec)
-    };
+impl Drop for WorkerExitGuard<'_> {
+    fn drop(&mut self) {
+        self.fail("video decode worker stopped unexpectedly".to_string());
+    }
+}
 
+fn decode_worker_loop(
+    path: &Path,
+    probe: VideoProbe,
+    handoff: &FrameHandoff,
+    mailbox: &SeekMailbox,
+    wakeup: &WakeupCallback,
+) {
+    let exit_guard = WorkerExitGuard { mailbox, wakeup };
+    if let Err(err) = run_decode_worker(path, &probe, handoff, mailbox, wakeup) {
+        exit_guard.fail(err.to_string());
+    }
+}
+
+/// Serves requests until shutdown. An `Err` is fatal: the worker could not open its stream.
+fn run_decode_worker(
+    path: &Path,
+    probe: &VideoProbe,
+    handoff: &FrameHandoff,
+    mailbox: &SeekMailbox,
+    wakeup: &WakeupCallback,
+) -> Result<(), MediaError> {
+    let source = VideoSource::open(path)?;
+    let (time_base, stream_start_ticks) = source.timing(path)?;
+    let VideoSource {
+        mut ictx,
+        stream_index: video_stream_idx,
+        mut decoder,
+        geometry,
+    } = source;
+    let mut converter = FrameConverter::new(probe, geometry);
     let mut state = WorkerDecodeState::new();
 
     while let Some((target, kind)) = mailbox.wait_for_work() {
-        match decode_worker_target(
+        let outcome = decode_worker_target(
             &mut ictx,
             video_stream_idx,
             &mut decoder,
             time_base,
             stream_start_ticks,
-            &probe,
+            probe,
             &mut state,
             target,
-            &mailbox,
-        ) {
-            Ok(SeekOutcome::Decoded) => {
-                if let Some(cur) = state.current.as_ref() {
-                    let suppress_duplicate = kind == DecodeRequestKind::Playback
-                        && state.last_published_pts == Some(cur.pts);
-                    if !suppress_duplicate {
-                        let mut out_frame = handoff.checkout_write_buffer();
-                        copy_video_frame_into(cur, &mut out_frame);
-                        let _ = handoff.publish(out_frame);
-                        state.last_published_pts = Some(cur.pts);
-                        wakeup();
-                    }
+            mailbox,
+        )
+        .and_then(|outcome| match (outcome, state.current.as_ref()) {
+            // A preempted request keeps `state` intact: frames were only consumed via
+            // `drain_session_frames` and preemption is checked before pulling the next packet, so
+            // `current`/`buffered_ahead` and `needs_resync` still match the exact demuxer/decoder
+            // position.
+            (SeekOutcome::Preempted, _) | (SeekOutcome::Decoded, None) => Ok(()),
+            (SeekOutcome::Decoded, Some(cur)) => {
+                let suppress_duplicate = kind == DecodeRequestKind::Playback
+                    && state.last_published_pts == Some(cur.pts);
+                if !suppress_duplicate {
+                    let mut out_frame = handoff.checkout_write_buffer();
+                    converter.convert(cur, &mut out_frame)?;
+                    let _ = handoff.publish(out_frame);
+                    state.last_published_pts = Some(cur.pts);
+                    wakeup();
                 }
+                Ok(())
             }
-            Ok(SeekOutcome::Preempted) => {
-                // Keep `state` intact: frames were only consumed via `drain_session_frames` and
-                // preemption is checked before pulling the next packet, so `current`/`buffered_ahead`
-                // and `needs_resync` still match the exact demuxer/decoder position.
-            }
-            Err(err) => {
-                state.reset_stream_state();
-                state.needs_resync = true;
-                mailbox.set_error(err.to_string());
-                wakeup();
-            }
+        });
+        if let Err(err) = outcome {
+            state.reset_stream_state();
+            state.needs_resync = true;
+            // The viewer was told about the error, so the next frame is news even when it is the
+            // one shown before.
+            state.last_published_pts = None;
+            mailbox.set_error(err.to_string());
+            wakeup();
         }
     }
+    Ok(())
 }
 
 enum SeekOutcome {
@@ -1080,8 +1083,6 @@ fn decode_worker_target(
         tb_den,
         stream_start_ticks,
         frame_step,
-        probe,
-        &mut state.scaler,
         clamped_target,
         &mut state.current,
         &mut state.buffered_ahead,
@@ -1119,8 +1120,6 @@ fn decode_worker_target(
                 tb_den,
                 stream_start_ticks,
                 frame_step,
-                probe,
-                &mut state.scaler,
                 clamped_target,
                 &mut state.current,
                 &mut state.buffered_ahead,
@@ -1150,8 +1149,6 @@ fn decode_worker_target(
             tb_den,
             stream_start_ticks,
             frame_step,
-            probe,
-            &mut state.scaler,
             clamped_target,
             &mut state.current,
             &mut state.buffered_ahead,
@@ -1211,151 +1208,166 @@ fn compute_frame_pts_ticks(
     }
 }
 
-fn copy_av_frame_to_yuv420p(
-    av_frame: &FfVideoFrame,
-    dst: &mut VideoFrame,
-    scaler: &mut Option<CachedScaler>,
+struct CachedScaler {
+    src_format: Pixel,
+    src_width: u32,
+    src_height: u32,
+    ctx: ScalingContext,
+    scratch: FfVideoFrame,
+}
+
+/// Turns decoded pictures into upright, square-pixel planar `YUV420P` frames of one fixed size.
+struct FrameConverter {
+    geometry: DisplayGeometry,
     default_space: ColorSpace,
     default_range: ColorRange,
-    pts: Ticks,
-) -> Result<(), MediaError> {
-    let width = av_frame.width();
-    let height = av_frame.height();
-    if width == 0
-        || height == 0
-        || width > MAX_CANVAS_DIMENSION
-        || height > MAX_CANVAS_DIMENSION
-    {
-        return Err(MediaError::InvalidDimensions { width, height });
+    scaler: Option<CachedScaler>,
+}
+
+impl FrameConverter {
+    fn new(probe: &VideoProbe, geometry: DisplayGeometry) -> Self {
+        Self {
+            geometry,
+            default_space: probe.color_space,
+            default_range: probe.color_range,
+            scaler: None,
+        }
     }
 
-    let frame_format = av_frame.format();
-    let color_space = match av_frame.color_space() {
-        FfSpace::Unspecified => default_space,
-        other => map_color_space(other),
-    };
-    let color_range = match av_frame.color_range() {
-        FfRange::Unspecified => {
-            if frame_format == Pixel::YUVJ420P {
-                ColorRange::Full
-            } else {
-                default_range
-            }
-        }
-        other => map_color_range(other, frame_format),
-    };
+    fn convert_new(&mut self, picture: &DecodedPicture) -> Result<VideoFrame, MediaError> {
+        let mut frame = VideoFrame::empty();
+        self.convert(picture, &mut frame)?;
+        Ok(frame)
+    }
 
-    dst.ensure_yuv420p_layout(width, height);
-    dst.pts = pts;
-    dst.color_space = color_space;
-    dst.color_range = color_range;
-
-    if frame_format == Pixel::YUV420P || frame_format == Pixel::YUVJ420P {
-        copy_planar_yuv420p_fast_path(av_frame, dst)?;
-    } else {
-        let needs_new = scaler.as_ref().is_none_or(|s| {
-            s.src_format != frame_format || s.width != width || s.height != height
-        });
-        if needs_new {
-            let ctx = ScalingContext::get(
-                frame_format,
-                width,
-                height,
-                Pixel::YUV420P,
-                width,
-                height,
-                ScalingFlags::BILINEAR,
-            )
-            .map_err(|err| MediaError::DecodeFailed {
-                message: format!("swscale init failed: {err}"),
-            })?;
-            *scaler = Some(CachedScaler {
-                src_format: frame_format,
-                width,
-                height,
-                ctx,
-                scratch: FfVideoFrame::empty(),
+    fn convert(
+        &mut self,
+        DecodedPicture { pts, av_frame }: &DecodedPicture,
+        dst: &mut VideoFrame,
+    ) -> Result<(), MediaError> {
+        let src_width = av_frame.width();
+        let src_height = av_frame.height();
+        let allowed = 1..=MAX_CANVAS_DIMENSION;
+        if !allowed.contains(&src_width) || !allowed.contains(&src_height) {
+            return Err(MediaError::InvalidDimensions {
+                width: src_width,
+                height: src_height,
             });
         }
-        let Some(active_scaler) = scaler.as_mut() else {
-            return Err(MediaError::DecodeFailed {
-                message: "swscale context unavailable".to_string(),
-            });
+
+        let frame_format = av_frame.format();
+        let color_space = match av_frame.color_space() {
+            FfSpace::Unspecified => self.default_space,
+            other => map_color_space(other),
         };
-        active_scaler
+        let color_range = match av_frame.color_range() {
+            FfRange::Unspecified => {
+                if is_full_range_format(frame_format) {
+                    ColorRange::Full
+                } else {
+                    self.default_range
+                }
+            }
+            other => map_color_range(other, frame_format),
+        };
+
+        let geometry = self.geometry;
+        let DisplayGeometry {
+            square_width,
+            square_height,
+            orientation,
+        } = geometry;
+        let is_planar_420 = matches!(frame_format, Pixel::YUV420P | Pixel::YUVJ420P);
+        // Pictures whose size changes mid-stream are scaled too, so all frames match the probe.
+        let picture = if is_planar_420 && (src_width, src_height) == (square_width, square_height) {
+            av_frame
+        } else {
+            self.scale(av_frame)?
+        };
+
+        let (display_width, display_height) = geometry.display_size();
+        dst.ensure_yuv420p_layout(display_width, display_height);
+        dst.pts = *pts;
+        dst.color_space = color_space;
+        dst.color_range = color_range;
+
+        let (width, height) = (square_width as usize, square_height as usize);
+        let chroma = (width.div_ceil(2), height.div_ceil(2));
+        for (plane, (width, height), dst_plane) in [
+            (0, (width, height), &mut dst.y_plane),
+            (1, chroma, &mut dst.u_plane),
+            (2, chroma, &mut dst.v_plane),
+        ] {
+            copy_plane_oriented(
+                picture.data(plane),
+                picture.stride(plane),
+                width,
+                height,
+                orientation,
+                dst_plane,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Converts a picture to planar 4:2:0 at the square-pixel size, before any turn.
+    fn scale(&mut self, av_frame: &FfVideoFrame) -> Result<&FfVideoFrame, MediaError> {
+        let src_format = av_frame.format();
+        let (src_width, src_height) = (av_frame.width(), av_frame.height());
+        let reusable = self.scaler.take().filter(|scaler| {
+            scaler.src_format == src_format
+                && scaler.src_width == src_width
+                && scaler.src_height == src_height
+        });
+        let mut scaler = match reusable {
+            Some(scaler) => scaler,
+            None => {
+                // Full-range pictures stay full range, as the frame's `color_range` says.
+                let dst_format = if is_full_range_format(src_format) {
+                    Pixel::YUVJ420P
+                } else {
+                    Pixel::YUV420P
+                };
+                let ctx = ScalingContext::get(
+                    src_format,
+                    src_width,
+                    src_height,
+                    dst_format,
+                    self.geometry.square_width,
+                    self.geometry.square_height,
+                    ScalingFlags::BILINEAR,
+                )
+                .map_err(|err| MediaError::DecodeFailed {
+                    message: format!("swscale init failed: {err}"),
+                })?;
+                CachedScaler {
+                    src_format,
+                    src_width,
+                    src_height,
+                    ctx,
+                    scratch: FfVideoFrame::new(
+                        dst_format,
+                        self.geometry.square_width,
+                        self.geometry.square_height,
+                    ),
+                }
+            }
+        };
+        // FFmpeg refuses to allocate very large pictures, which `ffmpeg-next` does not report.
+        if scaler.scratch.planes() < 3 {
+            return Err(MediaError::InvalidDimensions {
+                width: self.geometry.square_width,
+                height: self.geometry.square_height,
+            });
+        }
+        scaler
             .ctx
-            .run(av_frame, &mut active_scaler.scratch)
+            .run(av_frame, &mut scaler.scratch)
             .map_err(|err| MediaError::DecodeFailed {
                 message: format!("swscale conversion failed: {err}"),
             })?;
-        copy_planar_yuv420p_fast_path(&active_scaler.scratch, dst)?;
+        Ok(&self.scaler.insert(scaler).scratch)
     }
-
-    Ok(())
-}
-
-fn copy_planar_yuv420p_fast_path(
-    src: &FfVideoFrame,
-    dst: &mut VideoFrame,
-) -> Result<(), MediaError> {
-    let w = dst.width as usize;
-    let h = dst.height as usize;
-    let uv_w = dst.width.div_ceil(2) as usize;
-    let uv_h = dst.height.div_ceil(2) as usize;
-
-    copy_plane_rows(src.data(0), src.stride(0), w, h, &mut dst.y_plane)?;
-    copy_plane_rows(src.data(1), src.stride(1), uv_w, uv_h, &mut dst.u_plane)?;
-    copy_plane_rows(src.data(2), src.stride(2), uv_w, uv_h, &mut dst.v_plane)?;
-    Ok(())
-}
-
-fn copy_plane_rows(
-    src: &[u8],
-    src_stride: usize,
-    row_width: usize,
-    rows: usize,
-    dst: &mut [u8],
-) -> Result<(), MediaError> {
-    if src_stride < row_width {
-        return Err(MediaError::DecodeFailed {
-            message: format!("invalid plane stride {src_stride} < width {row_width}"),
-        });
-    }
-    for row in 0..rows {
-        let src_start = row
-            .checked_mul(src_stride)
-            .ok_or_else(|| MediaError::DecodeFailed {
-                message: "plane stride arithmetic overflow".to_string(),
-            })?;
-        let src_end = src_start
-            .checked_add(row_width)
-            .ok_or_else(|| MediaError::DecodeFailed {
-                message: "plane row end overflow".to_string(),
-            })?;
-        let dst_start = row
-            .checked_mul(row_width)
-            .ok_or_else(|| MediaError::DecodeFailed {
-                message: "destination plane arithmetic overflow".to_string(),
-            })?;
-        let dst_end = dst_start
-            .checked_add(row_width)
-            .ok_or_else(|| MediaError::DecodeFailed {
-                message: "destination plane row end overflow".to_string(),
-            })?;
-
-        let src_slice = src
-            .get(src_start..src_end)
-            .ok_or_else(|| MediaError::DecodeFailed {
-                message: "source AVFrame plane buffer shorter than expected".to_string(),
-            })?;
-        let dst_slice = dst
-            .get_mut(dst_start..dst_end)
-            .ok_or_else(|| MediaError::DecodeFailed {
-                message: "destination VideoFrame plane buffer shorter than expected".to_string(),
-            })?;
-        dst_slice.copy_from_slice(src_slice);
-    }
-    Ok(())
 }
 
 fn extract_frame_rate(stream: &ffmpeg::Stream<'_>) -> FrameRate {
@@ -1432,16 +1444,204 @@ fn map_color_space(space: FfSpace) -> ColorSpace {
     }
 }
 
+fn is_full_range_format(format: Pixel) -> bool {
+    matches!(
+        format,
+        Pixel::YUVJ411P | Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ440P | Pixel::YUVJ444P
+    )
+}
+
 fn map_color_range(range: FfRange, pixel_format: Pixel) -> ColorRange {
     match range {
         FfRange::JPEG => ColorRange::Full,
         FfRange::MPEG => ColorRange::Limited,
         _ => {
-            if pixel_format == Pixel::YUVJ420P {
+            if is_full_range_format(pixel_format) {
                 ColorRange::Full
             } else {
                 ColorRange::Limited
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(color_range: ColorRange) -> VideoProbe {
+        VideoProbe {
+            width: 32,
+            height: 16,
+            duration: Ticks::ZERO,
+            frame_rate: FrameRate::FPS_30,
+            is_yuv420p: true,
+            color_space: ColorSpace::Bt709,
+            color_range,
+            codec_name: "test".to_string(),
+            frame_count: 1,
+        }
+    }
+
+    fn solid_frame(format: Pixel, width: u32, height: u32, luma: u8) -> FfVideoFrame {
+        ensure_ffmpeg_initialized().expect("ffmpeg");
+        let mut frame = FfVideoFrame::new(format, width, height);
+        for (plane, value) in [(0, luma), (1, 128), (2, 128)] {
+            frame.data_mut(plane).fill(value);
+        }
+        frame
+    }
+
+    fn converted(color_range: ColorRange, av_frame: FfVideoFrame) -> VideoFrame {
+        // Coded 16x16 with 2:1 samples.
+        let geometry =
+            DisplayGeometry::new(16, 16, (2, 1), Default::default()).expect("valid geometry");
+        let picture = DecodedPicture {
+            pts: Ticks::ZERO,
+            av_frame,
+        };
+        FrameConverter::new(&probe(color_range), geometry)
+            .convert_new(&picture)
+            .expect("convert")
+    }
+
+    #[test]
+    fn scaling_to_square_pixels_keeps_the_declared_color_range() {
+        for (format, color_range) in [
+            (Pixel::YUVJ420P, ColorRange::Full),
+            (Pixel::YUVJ422P, ColorRange::Full),
+            (Pixel::YUVJ444P, ColorRange::Full),
+            (Pixel::YUV420P, ColorRange::Full),
+            (Pixel::YUV420P, ColorRange::Limited),
+        ] {
+            let frame = converted(color_range, solid_frame(format, 16, 16, 250));
+            assert_eq!((frame.width, frame.height), (32, 16));
+            assert_eq!(frame.color_range, color_range);
+            assert!(
+                frame.y_plane.iter().all(|luma| luma.abs_diff(250) <= 1),
+                "{format:?} {color_range:?}: luma became {}",
+                frame.y_plane[0]
+            );
+        }
+    }
+
+    #[test]
+    fn pictures_that_change_size_mid_stream_keep_the_probed_size() {
+        for (width, height) in [(16, 16), (32, 16), (48, 64), (7, 5)] {
+            let frame = converted(
+                ColorRange::Limited,
+                solid_frame(Pixel::YUV420P, width, height, 90),
+            );
+            assert_eq!(
+                (frame.width, frame.height, frame.y_plane.len()),
+                (32, 16, 512),
+                "coded {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn tiny_pictures_with_absurd_aspect_ratios_still_convert() {
+        for (width, height) in [(1, 1), (2, 2), (3, 2), (1, 16), (2, 16)] {
+            for sar in [(100_000, 1), (i32::MAX, 1), (1, i32::MAX)] {
+                let geometry = DisplayGeometry::new(width, height, sar, Default::default())
+                    .expect("in bounds");
+                let picture = DecodedPicture {
+                    pts: Ticks::ZERO,
+                    av_frame: solid_frame(Pixel::YUV420P, width, height, 90),
+                };
+                let frame = FrameConverter::new(&probe(ColorRange::Limited), geometry)
+                    .convert_new(&picture)
+                    .unwrap_or_else(|err| panic!("{width}x{height} at {sar:?}: {err}"));
+                assert_eq!((frame.width, frame.height), geometry.display_size());
+            }
+        }
+    }
+
+    #[test]
+    fn picture_squeezed_to_a_single_column_still_converts() {
+        let geometry =
+            DisplayGeometry::new(16, 16, (1, i32::MAX), Default::default()).expect("in bounds");
+        let picture = DecodedPicture {
+            pts: Ticks::ZERO,
+            av_frame: solid_frame(Pixel::YUV420P, 16, 16, 90),
+        };
+        let frame = FrameConverter::new(&probe(ColorRange::Limited), geometry)
+            .convert_new(&picture)
+            .expect("convert");
+        assert_eq!((frame.width, frame.height), (1, 16));
+    }
+
+    #[test]
+    fn size_that_ffmpeg_cannot_allocate_is_an_error_and_not_a_panic() {
+        let geometry =
+            DisplayGeometry::new(16_384, 16_384, (1, 1), Default::default()).expect("in bounds");
+        let picture = DecodedPicture {
+            pts: Ticks::ZERO,
+            av_frame: solid_frame(Pixel::YUV420P, 16, 16, 90),
+        };
+        let result =
+            FrameConverter::new(&probe(ColorRange::Limited), geometry).convert_new(&picture);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn late_error_of_one_request_is_not_blamed_on_the_next() {
+        let mailbox = SeekMailbox::new();
+        mailbox.request_seek(Ticks::ZERO);
+        assert!(mailbox.wait_for_work().is_some());
+        mailbox.request_seek(Ticks::ZERO);
+        mailbox.set_error("first request failed".to_string());
+        assert!(mailbox.wait_for_work().is_some());
+        assert_eq!(mailbox.last_error(), None);
+    }
+
+    #[test]
+    fn worker_that_panics_wakes_the_host_after_the_error_is_set() {
+        let mailbox = Arc::new(SeekMailbox::new());
+        let seen_by_host = Arc::new(Mutex::new(Vec::new()));
+        let wakeup: WakeupCallback = {
+            let (mailbox, seen_by_host) = (Arc::clone(&mailbox), Arc::clone(&seen_by_host));
+            Box::new(move || {
+                let error = mailbox.last_error();
+                seen_by_host.lock().expect("seen").push(error);
+                panic!("a second panic must not abort the process");
+            })
+        };
+        let worker = thread::spawn({
+            let mailbox = Arc::clone(&mailbox);
+            move || {
+                let _exit_guard = WorkerExitGuard {
+                    mailbox: &mailbox,
+                    wakeup: &wakeup,
+                };
+                panic!("worker dies on purpose");
+            }
+        });
+        assert!(worker.join().is_err());
+        let error = mailbox.last_error();
+        assert!(error.is_some());
+        assert_eq!(*seen_by_host.lock().expect("seen"), [error]);
+    }
+
+    #[test]
+    fn worker_that_cannot_open_its_stream_fails_every_request_at_once() {
+        let mailbox = SeekMailbox::new();
+        mailbox.request_seek(Ticks::ZERO);
+        decode_worker_loop(
+            Path::new("/nonexistent/clip.mp4"),
+            probe(ColorRange::Limited),
+            &FrameHandoff::new(),
+            &mailbox,
+            &(Box::new(|| {}) as WakeupCallback),
+        );
+
+        let error = mailbox.last_error().expect("the open error is reported");
+        assert!(mailbox.wait_until_settled(Duration::ZERO));
+        for request in [SeekMailbox::request_seek, SeekMailbox::request_frame] {
+            request(&mailbox, Ticks::ZERO);
+            assert_eq!(mailbox.last_error().as_ref(), Some(&error));
+            assert!(mailbox.wait_until_settled(Duration::ZERO));
         }
     }
 }
