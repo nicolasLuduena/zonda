@@ -183,6 +183,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zondad/tests/acceptance_media_tool_precedence.rs`
 - `crates/zondad/tests/acceptance_project_lifecycle_rollback.rs`
 - `crates/zonda/tests/acceptance_cli_project_edits.rs`
+- `crates/zonda-ui/tests/acceptance_timeline_ui.rs`
 
 ## Threat model and adversarial checks
 

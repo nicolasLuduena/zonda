@@ -254,7 +254,8 @@ fn create_multitrack_and_static_project(
                 index: 1,
                 text: "Zonda".to_string(),
                 start: Ticks::from_millis(500).expect("500ms"),
-                end: Ticks::from_millis(950).expect("950ms"),
+                // The Caption clip below reads the transcript up to here.
+                end: duration,
                 confidence_bps: Some(9900),
             },
         ],
