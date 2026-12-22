@@ -16,6 +16,7 @@ pub mod discovery;
 pub mod error;
 pub mod export;
 pub mod inpaint;
+pub(crate) mod live_turn;
 pub mod mcp;
 pub mod mcp_history;
 pub mod mcp_media_export;

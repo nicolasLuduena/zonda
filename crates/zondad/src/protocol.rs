@@ -7,6 +7,7 @@ use zonda_acp::{
     ActiveWorkspaceContext, AgentEvent, AgentProfileKind, ChatThread, ChatThreadPreferences,
     ChatThreadSummary, ExternalMcpServer, FallbackPermissionPolicy, PermissionRequest,
     PromptCapabilities, RedactedExternalMcpServer, RenderFrameTarget, SessionConfigState,
+    UnreadableChat,
 };
 use zonda_doc::{
     ExportFormat, FontUsage, MissingMedia, Project, ShaderParamValue, SmartMedia, TranscriptAsset,
@@ -881,6 +882,10 @@ pub struct ChatPermissionAnswerResponse {
 pub struct ChatThreadResponse {
     pub project_dir: String,
     pub thread: ChatThread,
+    /// While a turn runs, the sequence of the last `AgentEvent` that `thread` already contains
+    /// (0 before the first): a client goes on with the events after it. `None` when nothing runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_sequence: Option<u64>,
 }
 
 /// Response returned by `POST /v1/chats/list`.
@@ -889,6 +894,9 @@ pub struct ChatThreadResponse {
 pub struct ChatThreadListResponse {
     pub project_dir: String,
     pub threads: Vec<ChatThreadSummary>,
+    /// Chat files that could not be read. They stay on disk as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<UnreadableChat>,
 }
 
 /// Response returned by `POST /v1/chats/prompt`.

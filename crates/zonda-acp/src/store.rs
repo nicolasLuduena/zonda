@@ -158,6 +158,22 @@ pub struct ChatThreadSummary {
     pub updated_at: String,
 }
 
+/// A chat file under `.zonda/chats/` that exists but could not be read as a [`ChatThread`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadableChat {
+    /// The file's name without `.json`.
+    pub id: String,
+    pub reason: String,
+}
+
+/// Everything [`ChatStore::scan_threads`] found under `.zonda/chats/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatThreadScan {
+    pub threads: Vec<ChatThreadSummary>,
+    pub unreadable: Vec<UnreadableChat>,
+}
+
 /// Validates a chat thread identifier so it can never contain path separators, relative segments,
 /// leading dots/dashes, NUL bytes, or unsafe characters.
 pub fn validate_thread_id(thread_id: &str) -> Result<&str, AcpError> {
@@ -375,25 +391,31 @@ impl ChatStore {
         Ok(thread)
     }
 
-    /// Lists all persisted chat threads under `.zonda/chats/`, sorted deterministically by
-    /// `updated_at` descending then `id` ascending.
+    /// Lists the persisted chat threads under `.zonda/chats/` that can be read, sorted
+    /// deterministically by `updated_at` descending then `id` ascending.
     pub fn list_threads(&self) -> Result<Vec<ChatThreadSummary>, AcpError> {
+        Ok(self.scan_threads()?.threads)
+    }
+
+    /// Like [`Self::list_threads`], also naming the chat files that could not be read. One bad
+    /// file never hides the other chats, and is left on disk as it is.
+    pub fn scan_threads(&self) -> Result<ChatThreadScan, AcpError> {
         let Some(internals) =
             verify_existing_child_within_root(&self.canonical_project_dir, INTERNALS_DIR_NAME)?
         else {
-            return Ok(Vec::new());
+            return Ok(ChatThreadScan::default());
         };
         if !internals.is_dir() {
             return Err(AcpError::NotADirectory { path: internals });
         }
         let Some(chats_dir) = verify_existing_child_within_root(&internals, CHATS_DIR_NAME)? else {
-            return Ok(Vec::new());
+            return Ok(ChatThreadScan::default());
         };
         if !chats_dir.is_dir() {
             return Err(AcpError::NotADirectory { path: chats_dir });
         }
 
-        let mut summaries = Vec::new();
+        let mut scan = ChatThreadScan::default();
         let entries = fs::read_dir(&chats_dir).map_err(|source| AcpError::Io {
             path: chats_dir.clone(),
             source,
@@ -417,16 +439,24 @@ impl ChatStore {
             if validate_thread_id(stem).is_err() {
                 continue;
             }
-            let thread = self.load_thread(stem)?;
-            summaries.push(thread.summary());
+            match self.load_thread(stem) {
+                Ok(thread) => scan.threads.push(thread.summary()),
+                // Deleted since the folder was read.
+                Err(AcpError::ThreadNotFound { .. }) => {}
+                Err(err) => scan.unreadable.push(UnreadableChat {
+                    id: stem.to_string(),
+                    reason: err.to_string(),
+                }),
+            }
         }
 
-        summaries.sort_by(|a, b| {
+        scan.threads.sort_by(|a, b| {
             b.updated_at
                 .cmp(&a.updated_at)
                 .then_with(|| a.id.cmp(&b.id))
         });
-        Ok(summaries)
+        scan.unreadable.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(scan)
     }
 
     /// Deletes a persisted chat thread file inside `.zonda/chats/`. Returns `Ok(true)` if removed,
