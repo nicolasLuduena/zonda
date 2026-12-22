@@ -25,6 +25,14 @@ fn run_zonda(args: &[&str], config_dir: Option<&Path>, projects_dir: Option<&Pat
     if let Some(dir) = projects_dir {
         cmd.env("ZONDA_PROJECTS_DIR", dir);
     }
+    // Every test names its config directory, in the environment or as an argument.
+    let config_dir = config_dir
+        .or_else(|| {
+            let flag = args.iter().position(|arg| *arg == "--config-dir")?;
+            args.get(flag + 1).map(Path::new)
+        })
+        .expect("a config directory");
+    cmd.env("ZONDA_RUNTIME_DIR", config_dir.join("runtime"));
     cmd.output().expect("execute zonda binary")
 }
 

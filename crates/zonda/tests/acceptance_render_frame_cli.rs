@@ -41,6 +41,7 @@ fn run_zonda(args: &[&str], config_dir: &Path, projects_dir: &Path) -> Output {
         .args(args)
         .env("ZONDA_CONFIG_DIR", config_dir)
         .env("ZONDA_PROJECTS_DIR", projects_dir)
+        .env("ZONDA_RUNTIME_DIR", config_dir.join("runtime"))
         .output()
         .expect("execute zonda binary")
 }
