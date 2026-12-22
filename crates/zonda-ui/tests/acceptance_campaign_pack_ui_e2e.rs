@@ -1213,6 +1213,7 @@ fn verify_headless_ui_campaign_for_locale(
             reel_tree_base.to_str().expect("reel tree"),
             "--tree-at",
             "0.03,0.11,0.30,0.42,0.68,0.94",
+            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1542,6 +1543,7 @@ fn verify_headless_ui_campaign_for_locale(
             restore_tree_path.to_str().expect("restore tree"),
             "--tree-at",
             "0.36",
+            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1603,6 +1605,7 @@ fn verify_headless_ui_campaign_for_locale(
     }
 
     // Step 3b: Open Time Travel drawer, click Undo (re-apply AI turn!), then Redo, then Undo!
+    // Undo and Redo are enabled by the answer to the step before, so a capture waits after each.
     let reapply_script = scratch.join(format!("i1_tt_reapply_{locale}.json"));
     fs::write(
         &reapply_script,
@@ -1622,6 +1625,9 @@ fn verify_headless_ui_campaign_for_locale(
             reapply_script.to_str().expect("reapply script"),
             "--tree",
             reapply_tree_path.to_str().expect("reapply tree"),
+            "--tree-at",
+            "0.26,0.40",
+            "--settle",
             "--fps",
             "120",
             "--at",

@@ -164,6 +164,7 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-ui/tests/acceptance_chat_late_events.rs`
 - `crates/zonda-ui/tests/acceptance_chat_live_snapshot_pane.rs`
 - `crates/zonda-ui/tests/acceptance_chat_resync_headless.rs`
+- `crates/zonda-ui/tests/acceptance_headless_settle.rs`
 
 ## Threat model and adversarial checks
 

@@ -1212,6 +1212,7 @@ fn headless_export_drawer_profiles_es_i18n_live_export_reveal_and_goldens() {
             {"t": 0.06, "type": "tap", "key": "btn-open-export-drawer", "hold": 0.02},
             {"t": 0.14, "type": "tap", "key": "export-profile-png", "hold": 0.02},
             {"t": 0.22, "type": "tap", "key": "btn-start-export", "hold": 0.02},
+            {"t": 0.90, "type": "move", "key": "btn-reveal-export-output-0", "wait_s": 20},
             {"t": 1.10, "type": "tap", "key": "btn-reveal-export-output-0", "hold": 0.02}
         ]"#,
     )
@@ -1230,6 +1231,7 @@ fn headless_export_drawer_profiles_es_i18n_live_export_reveal_and_goldens() {
             completed_tree_base.to_str().expect("completed tree str"),
             "--tree-at",
             "0.34,0.95",
+            "--settle",
             "--fps",
             "120",
             "--at",

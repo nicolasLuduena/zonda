@@ -361,6 +361,7 @@ impl Studio {
             .arg("--tree")
             .arg(&tree)
             .args(["--tree-at", &looks.join(",")])
+            .arg("--settle")
             .args(["--fps", "60", "--at", &format!("{:.3}", t + 0.1)])
             .args(["--", "--runtime-dir"])
             .arg(runtime_dir)
@@ -726,27 +727,38 @@ fn a_finished_turn_shows_everything_the_daemon_saved() {
 }
 
 /// The UI never hears that the turn is over; the answer to Cancel tells it that nothing runs.
+///
+/// The cancel waits for the end message itself, not for the chat file: the daemon saves the turn a
+/// moment earlier, when it still answers that there is a turn to cancel.
 #[test]
 fn cancelling_a_turn_that_is_already_over_shows_its_end_and_frees_the_chat() {
     let studio = Studio::new(&[&[say("One."), call("m1")], &[say("Two."), call("m2")]]);
     let is_deaf = Arc::new(AtomicBool::new(false));
+    let is_end_lost = Arc::new(AtomicBool::new(false));
     let on_request = {
         let (studio, is_deaf) = (Arc::downgrade(&studio), Arc::clone(&is_deaf));
+        let is_end_lost = Arc::clone(&is_end_lost);
         move |path: &str, _: &str| {
             if path == "/v1/chats/cancel" {
-                let studio = studio.upgrade().expect("studio");
                 is_deaf.store(true, Ordering::SeqCst);
-                studio.open_gate(2);
-                wait_until("the turn to end", || {
-                    studio.saved_turn("thread-a")["status"] == "completed"
+                studio.upgrade().expect("studio").open_gate(2);
+                wait_until("the end of the turn to get lost", || {
+                    is_end_lost.load(Ordering::SeqCst)
                 });
             }
             true
         }
     };
+    let keep_message = move |message: &str| {
+        let is_lost = is_deaf.load(Ordering::SeqCst);
+        if is_lost && message.contains("\"turn_completed\"") {
+            is_end_lost.store(true, Ordering::SeqCst);
+        }
+        !is_lost
+    };
     let (_wire, runtime_dir) = studio.wire(Rules {
         on_request: Box::new(on_request),
-        keep_message: Box::new(move |_| !is_deaf.load(Ordering::SeqCst)),
+        keep_message: Box::new(keep_message),
     });
     let looks = studio.run(
         &runtime_dir,

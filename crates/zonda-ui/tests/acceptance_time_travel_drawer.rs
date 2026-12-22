@@ -1369,6 +1369,8 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
     );
 
     // --- Run 1 (EN): Open Time Travel drawer via Ctrl+Shift+H, create named snapshot, verify EN golden ---
+    // The extra captures wait for the snapshot list the drawer asks for, then for the new snapshot,
+    // so that its row has finished appearing in the golden.
     let create_script = tmp.path().join("u5d_create_en.json");
     fs::write(
         &create_script,
@@ -1394,6 +1396,9 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
             en_snap.to_str().expect("en snap"),
             "--tree",
             en_tree_path.to_str().expect("en tree"),
+            "--tree-at",
+            "0.12,0.50",
+            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1502,6 +1507,7 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
             es_snap.to_str().expect("es snap"),
             "--tree",
             es_tree_path.to_str().expect("es tree"),
+            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1626,6 +1632,7 @@ fn headless_time_travel_drawer_create_edit_restore_undo_redo_and_goldens() {
             flow_tree_base.to_str().expect("flow tree"),
             "--tree-at",
             "0.24,0.40,0.62,0.96,1.10",
+            "--settle",
             "--fps",
             "120",
             "--at",

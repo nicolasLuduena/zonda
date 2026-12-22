@@ -496,6 +496,7 @@ fn headless_command_palette_open_filter_undo_locale_escape_and_goldens() {
             undo_and_reopen_script.to_str().expect("reopen script str"),
             "--tree",
             reopen_tree_path.to_str().expect("reopen tree str"),
+            "--settle",
             "--fps",
             "120",
             "--at",

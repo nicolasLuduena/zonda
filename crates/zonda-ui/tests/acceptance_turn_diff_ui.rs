@@ -994,6 +994,7 @@ fn headless_turn_receipt_compare_overlay_and_guarded_undo_turn_e2e() {
             undo_script.to_str().expect("undo script"),
             "--tree",
             undo_tree_path.to_str().expect("undo tree"),
+            "--settle",
             "--fps",
             "120",
             "--at",

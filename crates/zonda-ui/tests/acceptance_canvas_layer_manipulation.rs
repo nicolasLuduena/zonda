@@ -1455,7 +1455,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         find_layer(&initial_project, "comp-canvas", "page-1", "layer-locked").transform;
     let canonical_proj = fs::canonicalize(&project_dir).expect("canonical project");
 
-    let run_ui = |script: Option<&Path>, snap: Option<&Path>, tree: &Path, at: &str| {
+    let run_ui = |script: Option<&Path>, snap: Option<&Path>, tree: &Path, at: &str, extra: &[&str]| {
         let mut cmd = Command::new(&ui_bin);
         cmd.env("ZONDA_DAEMON_BIN", &zondad_bin);
         if let Some(s) = script {
@@ -1464,6 +1464,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         if let Some(p) = snap {
             cmd.args(["--snap", p.to_str().expect("snap path")]);
         }
+        cmd.args(extra);
         cmd.args([
             "--tree",
             tree.to_str().expect("tree path"),
@@ -1510,7 +1511,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
 
     // --- Run 1: Baseline tree capture (no selection initially -> U4a goldens untouched) ---
     let base_tree_path = tmp.path().join("u4b_baseline.json");
-    let (base_tree, _) = run_ui(None, None, &base_tree_path, "0.20");
+    let (base_tree, _) = run_ui(None, None, &base_tree_path, "0.20", &[]);
     for overlay_key in [
         "canvas-selection-bounds",
         "canvas-handle-top-left",
@@ -1572,7 +1573,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
     )
     .expect("write skip script");
     let skip_tree_path = tmp.path().join("u4b_skip_locked_hidden.json");
-    let (skip_tree, _) = run_ui(Some(&skip_script), None, &skip_tree_path, "0.24");
+    let (skip_tree, _) = run_ui(Some(&skip_script), None, &skip_tree_path, "0.24", &[]);
     assert!(
         find_element(&skip_tree, "canvas-selection-bounds").is_none(),
         "clicking locked or hidden layers must NOT select them"
@@ -1595,6 +1596,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         Some(&selected_snap_path),
         &selected_tree_path,
         "0.24",
+        &[],
     );
 
     for expected_key in [
@@ -1677,6 +1679,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         Some(&dragged_snap_path),
         &dragged_tree_path,
         "0.36",
+        &["--settle"],
     );
 
     let dragged_bounds_rect = element_rect(&dragged_tree, "canvas-selection-bounds");
@@ -1753,7 +1756,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
     .expect("write scale script");
     let scaled_tree_path = tmp.path().join("u4b_scaled.json");
     let (scaled_tree, scaled_stderr) =
-        run_ui(Some(&scale_script), None, &scaled_tree_path, "0.42");
+        run_ui(Some(&scale_script), None, &scaled_tree_path, "0.42", &["--settle"]);
 
     let scaled_bounds_rect = element_rect(&scaled_tree, "canvas-selection-bounds");
     assert!(
@@ -1812,7 +1815,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
     .expect("write undo scale script");
     let undo_scale_tree_path = tmp.path().join("u4b_undo_scale.json");
     let (_undo_scale_tree, _) =
-        run_ui(Some(&undo_scale_script), None, &undo_scale_tree_path, "0.30");
+        run_ui(Some(&undo_scale_script), None, &undo_scale_tree_path, "0.30", &["--settle"]);
 
     rt.block_on(async {
         let conn = DaemonConnection::connect_existing(&runtime_dir)
@@ -1845,6 +1848,7 @@ fn headless_rune_canvas_layer_select_drag_scale_undo_and_goldens_e2e() {
         Some(&undone_snap_path),
         &undone_tree_path,
         "0.32",
+        &["--settle"],
     );
 
     rt.block_on(async {

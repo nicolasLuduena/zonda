@@ -1860,6 +1860,7 @@ fn headless_rune_transcript_viewer_seek_cut_undo_and_goldens_en_es() {
     let en_seek_img = image::open(&en_seek_snap).expect("open en seek snap");
 
     // --- Run 2: EN select word span [1..=2] and click Cut -> live Timeline & Transcript diff + golden ---
+    // The capture at 0.34 waits for the Cut, so that the cut rows are gone by the golden at 0.48.
     let cut_script = tmp.path().join("transcript_cut_en.json");
     fs::write(
         &cut_script,
@@ -1885,7 +1886,8 @@ fn headless_rune_transcript_viewer_seek_cut_undo_and_goldens_en_es() {
             "--tree",
             en_cut_tree_base.to_str().expect("en cut tree"),
             "--tree-at",
-            "0.26",
+            "0.26,0.34",
+            "--settle",
             "--fps",
             "120",
             "--at",
@@ -1989,6 +1991,7 @@ fn headless_rune_transcript_viewer_seek_cut_undo_and_goldens_en_es() {
             en_undo_tree_base.to_str().expect("en undo tree"),
             "--tree-at",
             "0.08",
+            "--settle",
             "--fps",
             "120",
             "--at",

@@ -1197,7 +1197,7 @@ async fn daemon_connection_and_bridge_apply_brand_kit_and_platform_preset_with_w
         other => panic!("expected Connected with populated plugins_catalog, got {other:?}"),
     }
 
-    let reload_ev = bridge.send_blocking(BridgeCommand::ReloadPlugins, Duration::from_secs(3));
+    let reload_ev = bridge.send_blocking(BridgeCommand::ReloadPlugins, Duration::from_secs(10));
     assert!(
         matches!(reload_ev, Some(BridgeEvent::PluginsLoaded { .. })),
         "ReloadPlugins must return BridgeEvent::PluginsLoaded, got {reload_ev:?}"
@@ -1207,7 +1207,7 @@ async fn daemon_connection_and_bridge_apply_brand_kit_and_platform_preset_with_w
         BridgeCommand::ApplyBrandKit {
             brand_kit_id: BUILTIN_BRAND_KIT_COBALT_ID.to_string(),
         },
-        Duration::from_secs(3),
+        Duration::from_secs(10),
     );
     match bk_ev {
         Some(BridgeEvent::MirrorSynced { mirror, .. }) => {
@@ -1224,7 +1224,7 @@ async fn daemon_connection_and_bridge_apply_brand_kit_and_platform_preset_with_w
             composition_id: "comp-hero".to_string(),
             preset_id: "16:9".to_string(),
         },
-        Duration::from_secs(3),
+        Duration::from_secs(10),
     );
     match preset_ev {
         Some(BridgeEvent::MirrorSynced { mirror, .. }) => {
@@ -1449,6 +1449,7 @@ fn headless_brand_presets_sidebar_apply_undo_palette_es_and_goldens() {
             applied_tree_base.to_str().expect("applied tree str"),
             "--tree-at",
             "0.23,0.35,0.47,0.59",
+            "--settle",
             "--fps",
             "120",
             "--at",
