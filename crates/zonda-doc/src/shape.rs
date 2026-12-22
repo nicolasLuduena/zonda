@@ -240,6 +240,25 @@ impl ShapeLayer {
         }
         Ok(())
     }
+
+    /// `[width, height]` that the Shape paints around its center, before the layer transform.
+    ///
+    /// The stroke is centered on the outline, so it adds half its width on every side. A fully
+    /// transparent stroke adds nothing.
+    pub fn painted_size(&self) -> [f32; 2] {
+        let painted_stroke = self.stroke.as_ref().filter(|s| s.color.a > 0.0);
+        let stroke_width = painted_stroke.map_or(0.0, |s| s.width);
+        let (width, height) = match &self.geometry {
+            ShapeGeometry::Rect {
+                width,
+                height,
+                corner_radius: _,
+            }
+            | ShapeGeometry::Ellipse { width, height } => (*width, *height),
+            ShapeGeometry::Line { x2, y2 } => (x2.abs(), y2.abs()),
+        };
+        [width + stroke_width, height + stroke_width]
+    }
 }
 
 /// A flat geometric Shape overlay placed on a timed [`crate::Composition`] over an exact

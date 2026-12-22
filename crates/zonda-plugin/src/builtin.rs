@@ -1239,8 +1239,11 @@ fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let progress = clamp(params.control.x, 0.0, 1.0);
     let from_px = textureSample(from_tex, input_sampler, uv);
     let to_px = textureSample(to_tex, input_sampler, uv);
-    let rgb_srgb = clamp(mix(from_px.rgb, to_px.rgb, progress), vec3<f32>(0.0), vec3<f32>(1.0));
-    let alpha = clamp(mix(from_px.a, to_px.a, progress) * params.control.y, 0.0, 1.0);
+    // Weight each input's color by its alpha, so a transparent input does not darken the other.
+    let mixed_a = mix(from_px.a, to_px.a, progress);
+    let mixed_rgb = mix(from_px.rgb * from_px.a, to_px.rgb * to_px.a, progress) / max(mixed_a, 1e-6);
+    let rgb_srgb = clamp(mixed_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(mixed_a * params.control.y, 0.0, 1.0);
     let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
     return vec4<f32>(out_rgb * alpha, alpha);
 }
@@ -1293,8 +1296,11 @@ fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         mask = 1.0 - smoothstep(progress - softness, progress + softness, uv.x);
     }
 
-    let rgb_srgb = clamp(mix(from_px.rgb, to_px.rgb, mask), vec3<f32>(0.0), vec3<f32>(1.0));
-    let alpha = clamp(mix(from_px.a, to_px.a, mask) * params.control.y, 0.0, 1.0);
+    // Weight each input's color by its alpha, so a transparent input does not darken the other.
+    let mixed_a = mix(from_px.a, to_px.a, mask);
+    let mixed_rgb = mix(from_px.rgb * from_px.a, to_px.rgb * to_px.a, mask) / max(mixed_a, 1e-6);
+    let rgb_srgb = clamp(mixed_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let alpha = clamp(mixed_a * params.control.y, 0.0, 1.0);
     let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);
     return vec4<f32>(out_rgb * alpha, alpha);
 }

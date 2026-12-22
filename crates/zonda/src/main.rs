@@ -543,7 +543,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             }
 
             let gpu = OffscreenGpu::new()?;
-            let mut renderer = SceneRenderer::new();
+            let mut renderer = SceneRenderer::for_export();
             renderer.set_project_fonts(&ProjectFonts::load(&canonical_dir, &doc));
             let report = match out_dir.as_deref() {
                 Some(dir) => gpu.export_scenes_to_dir(

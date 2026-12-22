@@ -9,6 +9,7 @@
 )]
 
 mod error;
+mod file_stamp;
 mod fonts;
 mod image_io;
 mod offscreen;

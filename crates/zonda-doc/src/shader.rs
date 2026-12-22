@@ -83,6 +83,8 @@ const MAX_SHADER_PARAM_NAME_BYTES: usize = 64;
 const UNIFORM_VEC4_SLOTS: usize = 4;
 
 /// Classification of a runtime `.wgsl` shader pass.
+///
+/// The input textures of both kinds hold straight sRGB color. Both return premultiplied color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShaderKind {
