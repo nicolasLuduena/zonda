@@ -1217,12 +1217,13 @@ fn is_word_shaped(piece: &str) -> bool {
 /// followed by three or more small letters. Random letters switch case far more often.
 fn is_name_cased(letters: &str) -> bool {
     let inner = letters.get(1..).unwrap_or("");
+    let capitalized = letters.starts_with(|c: char| c.is_ascii_uppercase());
     let capitals = letters.bytes().filter(u8::is_ascii_uppercase).count();
     inner.bytes().all(|b| b.is_ascii_lowercase())
         || (capitals <= 3
             && letters
                 .split(|c: char| c.is_ascii_uppercase())
-                .skip_while(|word| word.is_empty())
+                .skip(usize::from(capitalized))
                 .all(|word| word.len() >= 3))
 }
 

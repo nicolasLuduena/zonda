@@ -82,6 +82,7 @@ fn key_shaped_path_segments_are_rejected() {
             "/sk-abc123/generate",
             "/v1/sk-brFxNnT9_5_IfcmvRsMqXI/gen",
             "/v1/sk-Ab1-cD2_eF3-gH4_iJ5/gen",
+            "/v1/sk-Wfqmn-GQnmm-yoxpob/gen",
             "/v1/sk-FAKE.0f3Kq9.Zt7/gen",
             "/v1/botsk-brFxNnT9_5_IfcmvRsMqXI/gen",
             "/v1/gen?sk-brFxNnT9_5_IfcmvRsMqXI",
