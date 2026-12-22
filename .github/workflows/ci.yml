@@ -39,6 +39,7 @@ jobs:
         uses: ./.github/actions/setup-zonda-ci
         with:
           cache-key: lint-and-core-v3
+          save-rust-cache: ${{ github.ref == 'refs/heads/main' }}
           run-smoke-checks: "true"
 
       - name: Verify Cargo.lock is up to date
@@ -56,23 +57,22 @@ jobs:
           cargo test --workspace --exclude zonda-ui --doc --locked
 
   ui-build:
-    name: Build UI Test Archive and Headless UI CI Smoke (Rust 1.99.1)
+    name: Build UI Test Archive (Rust 1.99.1)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    env:
-      ZONDA_UI_HEADLESS_TIER: ci
-      ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Setup Zonda CI toolchain, lavapipe, and SDKs
+      - name: Setup Zonda CI toolchain and SDKs
         uses: ./.github/actions/setup-zonda-ci
         with:
           cache-key: ui-build-v3
+          save-rust-cache: ${{ github.ref == 'refs/heads/main' }}
+          install-vulkan: "false"
           rust-components: ""
           run-smoke-checks: "false"
 
@@ -99,6 +99,36 @@ jobs:
           path: ${{ runner.temp }}/zonda-ui-tests.tar.zst
           retention-days: 1
           compression-level: 0
+
+  ui-smoke:
+    name: Headless UI CI Smoke
+    if: github.event_name != 'schedule'
+    needs: [ui-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ZONDA_UI_HEADLESS_TIER: ci
+      ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup runtime-only lavapipe, FFmpeg 9.x, and cargo-nextest
+        uses: ./.github/actions/setup-zonda-ci
+        with:
+          install-rust: "false"
+          run-smoke-checks: "false"
+
+      - name: Download zonda-ui nextest archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: zonda-ui-tests-archive
+          path: ${{ runner.temp }}
+
+      - name: Extract zondad and zonda-ui from the archive
+        run: tar --zstd -xf "${RUNNER_TEMP}/zonda-ui-tests.tar.zst" target/debug/zondad target/debug/zonda-ui
 
       - name: Headless UI CI smoke checks under lavapipe (ui-headless-ci)
         shell: bash
@@ -146,7 +176,7 @@ jobs:
           jq -e '([.elements[] | select(.key == "pane-slot-resources" or .key == "pane-slot-canvas" or .key == "pane-slot-chat") | {key, x: .rect[0]}] | sort_by(.x) | map(.key)) == ["pane-slot-resources", "pane-slot-canvas", "pane-slot-chat"]' "${TMP_UI_CI}/editor_first.json"
 
   ui-tests:
-    name: UI Tests (Shard ${{ matrix.shard }}/4)
+    name: UI Tests (${{ matrix.name }})
     if: github.event_name != 'schedule'
     needs: [ui-build]
     runs-on: ubuntu-24.04
@@ -154,7 +184,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        # The campaign pack test alone takes as long as a whole shard, so it gets
+        # its own runner. The other shards split every remaining test.
+        include:
+          - name: Campaign Pack
+            filter: binary(=acceptance_campaign_pack_ui_e2e)
+            partition: slice:1/1
+          - name: Shard 1/5
+            filter: not binary(=acceptance_campaign_pack_ui_e2e)
+            partition: slice:1/5
+          - name: Shard 2/5
+            filter: not binary(=acceptance_campaign_pack_ui_e2e)
+            partition: slice:2/5
+          - name: Shard 3/5
+            filter: not binary(=acceptance_campaign_pack_ui_e2e)
+            partition: slice:3/5
+          - name: Shard 4/5
+            filter: not binary(=acceptance_campaign_pack_ui_e2e)
+            partition: slice:4/5
+          - name: Shard 5/5
+            filter: not binary(=acceptance_campaign_pack_ui_e2e)
+            partition: slice:5/5
     env:
       ZONDA_UI_HEADLESS_TIER: ci
       ZONDA_SKIP_FRAME_BUDGET_GATE: "1"
@@ -177,8 +227,11 @@ jobs:
           name: zonda-ui-tests-archive
           path: ${{ runner.temp }}
 
-      - name: Run sharded zonda-ui tests (shard ${{ matrix.shard }}/4)
+      - name: Run zonda-ui tests (${{ matrix.name }})
         shell: bash
+        env:
+          TEST_FILTER: ${{ matrix.filter }}
+          TEST_PARTITION: ${{ matrix.partition }}
         run: |
           set -euo pipefail
           cargo-nextest nextest run \
@@ -187,7 +240,8 @@ jobs:
             --extract-to . \
             --extract-overwrite \
             --workspace-remap . \
-            --partition "slice:${{ matrix.shard }}/4"
+            --filterset "$TEST_FILTER" \
+            --partition "$TEST_PARTITION"
 
   verus-trust-gate:
     name: Verus Formal Verification and Trust Gate (Rust 1.99.1 + 1.100.0, Verus 0.2026.11.29.f823b28)
@@ -215,6 +269,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: verus-cargo-registry
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-targets: false
 
       - name: Cache pinned Verus 0.2026.11.29.f823b28
@@ -224,8 +279,9 @@ jobs:
           path: ~/.pdd-kit/tools/verus/0.2026.11.29.f823b28/.verus
           key: verus-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
 
-      - name: Cache Verus trust-gate build targets
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore Verus trust-gate build targets
+        id: cache-verus-targets
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.pdd-kit/verus/targets
           key: verus-targets-v2-${{ runner.os }}-${{ runner.arch }}-0.2026.11.29.f823b28-${{ hashFiles('Cargo.lock', 'crates/zonda-time/Cargo.toml', 'crates/zonda-doc/Cargo.toml') }}
@@ -383,6 +439,13 @@ jobs:
           done
           exit "$status"
 
+      - name: Save Verus trust-gate build targets
+        if: github.ref == 'refs/heads/main' && steps.cache-verus-targets.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.pdd-kit/verus/targets
+          key: ${{ steps.cache-verus-targets.outputs.cache-primary-key }}
+
   release-and-e2e:
     name: Release Build and E2E Tests (release-and-e2e)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -401,6 +464,7 @@ jobs:
         uses: ./.github/actions/setup-zonda-ci
         with:
           cache-key: release-and-e2e-v2
+          save-rust-cache: ${{ github.ref == 'refs/heads/main' }}
           rust-components: ""
           run-smoke-checks: "false"
 
