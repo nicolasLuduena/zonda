@@ -1329,6 +1329,110 @@ fn scrolling_up_mid_turn_is_respected_and_scrolling_back_follows_the_newest_step
     assert_reader_left_alone(nudged, still_nudged, "a later step");
 }
 
+/// The header of a reply sits just under the top of the message list, so the reply reads from its
+/// start, while its end is still far below.
+fn assert_long_reply_shown_from_its_start(tree: &Tree, turn_idx: usize, when: &str) {
+    let height = |area: Area| area.0[3] - area.0[1];
+    let reply = tree.get(&format!("chat-turn-reply-{turn_idx}")).rect;
+    assert!(
+        height(reply) > 3.0 * height(tree.content),
+        "{}: the reply at {reply:?} must be several screens long",
+        tree.at
+    );
+    let key = format!("chat-turn-reply-header-{turn_idx}");
+    let header = tree.get(&key).rect;
+    let below_top = header.0[1] - tree.content.0[1];
+    assert!(
+        tree.content.contains(header) && below_top <= 40.0,
+        "{}: {when}, `{key}` at {header:?} is not at the top of the message list {:?}",
+        tree.at,
+        tree.content
+    );
+}
+
+/// A long reply without steps is there to be read from its start. That holds while it streams in,
+/// and also when the pane picks the turn up with the whole reply already there, as it does when the
+/// person comes back from another tab. The turn's first step then comes into view as always.
+#[test]
+fn long_text_only_reply_is_shown_from_its_start_also_when_picked_up_with_the_text_already_there() {
+    let studio = Studio::new();
+    let mut history = LongTurn::default();
+    for _ in 0..40 {
+        history.step(&[]);
+    }
+    history.say("Earlier turn.");
+    studio.write_thread(
+        "thread-reply",
+        &history.thread_json("thread-reply").to_string(),
+    );
+
+    // The turn is on screen before its long reply arrives, whatever the speed of the machine.
+    studio.write_agent_part(
+        1,
+        &[agent_say("Here it is.\n\n"), agent_checkpoint(&["model"])],
+    );
+    let mut reply: Vec<Value> = (0..80)
+        .map(|n| {
+            agent_say(&format!(
+                "Paragraph {n} of a long answer, with enough words in it to wrap over more than one line of a narrow chat pane.\n\n"
+            ))
+        })
+        .collect();
+    reply.push(agent_checkpoint(&["effort"]));
+    studio.write_agent_part(2, &reply);
+    studio.write_agent_part(
+        3,
+        &[
+            agent_call("live-00", &title(0)),
+            agent_checkpoint(&["model"]),
+        ],
+    );
+    studio.gate_agent_part(2, "reply", 0);
+    studio.gate_agent_part(3, "reply", 2);
+    fs::write(studio.tmp.path().join("hold-turn"), b"").expect("hold the turn open");
+
+    let mut script = Script::default();
+    script
+        .wait_for("chat-turn-0")
+        .tap("chat-send-btn")
+        .wait_for("chat-model-picker-btn")
+        .look(0.5)
+        .wait_for("chat-effort-picker-btn")
+        .look(0.8)
+        .tap("chat-tab-copy")
+        // The other tab is really on screen before going back.
+        .wait_for("copy-doc-editor-header")
+        .tap("chat-tab-chat")
+        .look(0.8)
+        .wait_for("chat-model-picker-btn")
+        .look(0.8);
+    let shot = studio.run(
+        "reply",
+        "thread-reply",
+        Some("Explain the project"),
+        &script.events,
+        &script.looks,
+        script.t + 0.1,
+    );
+    let [_, streamed, back, first_step, _] = shot.trees.as_slice() else {
+        panic!("expected 5 trees, got {}", shot.trees.len());
+    };
+    for tree in [streamed, back] {
+        assert!(
+            tree.find("chat-cancel-btn").is_some() && tree.find("chat-step-card-live-00").is_none(),
+            "{}: the turn must still be running, without steps",
+            tree.at
+        );
+        tree.assert_no_overlap();
+    }
+
+    assert_long_reply_shown_from_its_start(streamed, 1, "after the reply arrived");
+    assert_long_reply_shown_from_its_start(back, 1, "back from another tab");
+
+    assert_newest_step_visible(first_step);
+    first_step.assert_fully_visible("chat-step-card-live-00");
+}
+
 /// Text the agent writes between tool calls is shown between them, as the turn streams and again
 /// when a new window loads the thread the daemon saved.
 #[test]
