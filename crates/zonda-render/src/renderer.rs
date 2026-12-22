@@ -4783,8 +4783,9 @@ mod tests {
         let path = project.path().join("assets/a.png");
         let layers = [EvaluatedLayer::Image(image.clone())];
 
-        let pixels = [0, 255, 0, 255].repeat(64);
-        let new = crate::RgbaImageBuffer::new(8, 8, pixels).expect("image");
+        // Large enough that the decoder accepts the cut JPEG and only leaves its end gray.
+        let pixels = (0..64 * 64).flat_map(|i| [(i % 251) as u8, (i / 64) as u8, 77, 255]);
+        let new = crate::RgbaImageBuffer::new(64, 64, pixels.collect()).expect("image");
         let png = crate::encode_png_bytes(&new).expect("encode png");
         let jpeg = crate::encode_jpg_bytes(&new, 90).expect("encode jpeg");
         let mut last = first;
