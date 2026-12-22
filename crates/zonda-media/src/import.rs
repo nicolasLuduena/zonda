@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use zonda_doc::{
     ASSETS_DIR_NAME, DocError, MAX_COPY_IMPORT_BYTES, MediaKind, MediaStorage, SmartMedia,
-    import_image_copy, is_font_candidate, probe_font_file, sha256_file, validate_asset_file_name, validate_identifier,
-    validate_no_traversal, verify_existing_child_within_root,
+    import_image_copy, is_font_candidate, open_regular_file, probe_font_file, sha256_file,
+    validate_asset_file_name, validate_identifier, validate_no_traversal,
+    verify_existing_child_within_root,
 };
 use zonda_time::Ticks;
 
-use crate::audio::probe_audio;
+use crate::audio::{AudioProbe, probe_audio};
 use crate::decode::probe_video;
 use crate::error::MediaError;
 
@@ -34,6 +35,7 @@ pub struct ImportOptions {
 ///   [`MediaStorage::PathReference`] (never a hardlink and never a symlink).
 /// - Fonts: always copied, so text renders the same on every machine. Fonts over 25 MiB are rejected.
 ///
+/// The source must be a regular file: symlinks, named pipes, devices, and directories are refused.
 /// The original source file on disk is opened read-only and is NEVER mutated.
 pub fn smart_media_import(
     project_dir: &Path,
@@ -56,20 +58,7 @@ pub fn smart_media_import(
     }
 
     // Open source read-only to inspect metadata and magic bytes without mutating it.
-    let mut header_file = File::open(source_path).map_err(|source| MediaError::Io {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
-    let source_meta = header_file.metadata().map_err(|source| MediaError::Io {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
-    if !source_meta.is_file() {
-        return Err(MediaError::OpenFailed {
-            path: source_path.to_path_buf(),
-            message: "source media must be a regular file".to_string(),
-        });
-    }
+    let (mut header_file, source_meta) = open_media_file(source_path)?;
     let size_bytes = source_meta.len();
     if size_bytes == 0 {
         return Err(MediaError::OpenFailed {
@@ -128,7 +117,7 @@ pub fn smart_media_import(
             (MediaKind::Video, probe.width, probe.height, duration)
         }
         Err(MediaError::NoVideoStream { .. }) => {
-            let audio_probe = probe_audio(source_path)?;
+            let audio_probe = probe_file_without_video(source_path)?;
             let duration = if audio_probe.duration > Ticks::ZERO {
                 Some(audio_probe.duration)
             } else {
@@ -197,6 +186,31 @@ pub fn smart_media_import(
     };
     media.validate()?;
     Ok(media)
+}
+
+/// Probes the audio of a file that has no video, for import and relink.
+pub(crate) fn probe_file_without_video(path: &Path) -> Result<AudioProbe, MediaError> {
+    probe_audio(path).map_err(|err| match err {
+        MediaError::NoAudioStream { path } => MediaError::OpenFailed {
+            path,
+            message: "no video or audio stream found (embedded cover art does not count)"
+                .to_string(),
+        },
+        other => other,
+    })
+}
+
+/// Opens a media file without following a symlink or blocking on a named pipe.
+pub(crate) fn open_media_file(path: &Path) -> Result<(File, fs::Metadata), MediaError> {
+    match open_regular_file(path) {
+        Ok(Some(opened)) => Ok(opened),
+        Ok(None) => Err(MediaError::OpenFailed {
+            path: path.to_path_buf(),
+            message: "media source must be a regular file".to_string(),
+        }),
+        Err(DocError::Io { path, source }) => Err(MediaError::Io { path, source }),
+        Err(err) => Err(MediaError::Doc(err)),
+    }
 }
 
 pub(crate) fn requested_asset_name(source_path: &Path, explicit: Option<&str>) -> Result<String, MediaError> {

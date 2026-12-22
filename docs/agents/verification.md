@@ -170,6 +170,12 @@ Starter globs (test-author commits extend this list as acceptance tests and fixt
 - `crates/zonda-proto/tests/acceptance_shape_diagnostic_bounds.rs`
 - `crates/zondad/tests/acceptance_visual_bounds_diagnostics.rs`
 - `crates/zonda-ui/tests/acceptance_viewport_image_refresh.rs`
+- `crates/zonda-doc/tests/acceptance_image_import_validation.rs`
+- `crates/zonda-doc/tests/acceptance_missing_media.rs`
+- `crates/zonda-media/tests/acceptance_media_orientation_and_cover_art.rs`
+- `crates/zonda/tests/acceptance_media_orientation_cli.rs`
+- `crates/zondad/tests/acceptance_media_orientation_mcp.rs`
+- `crates/zonda-ui/tests/acceptance_filmstrip_orientation.rs`
 
 ## Threat model and adversarial checks
 

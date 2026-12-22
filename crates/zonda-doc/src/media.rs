@@ -32,12 +32,12 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Streams a file read-only from disk and returns its lowercase SHA-256 hex digest.
+/// Streams a regular file (never a symlink) read-only from disk and returns its lowercase SHA-256
+/// hex digest.
 pub fn sha256_file(path: &Path) -> Result<String, DocError> {
-    validate_no_traversal(path)?;
-    let mut file = File::open(path).map_err(|source| DocError::Io {
-        path: path.to_path_buf(),
-        source,
+    let (mut file, _) = open_regular_file(path)?.ok_or(DocError::InvalidField {
+        field: "path",
+        reason: "only regular files have a checksum",
     })?;
     let mut hasher = Sha256::new();
     let mut chunk = [0u8; 64 * 1024];
@@ -252,38 +252,69 @@ fn inspect_single_smart_media(
     }
 }
 
-/// Opens an image file read-only (rejecting traversal, symlinks, non-files, and files > 25 MiB),
-/// probes its `(width, height)`, and returns `(width, height, size_bytes, sha256)` without
-/// mutating the source file on disk.
-pub fn probe_image_file(source_path: &Path) -> Result<(u32, u32, u64, String), DocError> {
-    validate_no_traversal(source_path)?;
-    let sym_meta = fs::symlink_metadata(source_path).map_err(|source| DocError::Io {
-        path: source_path.to_path_buf(),
+/// Opens a source file read-only, or returns `None` when it is not a regular file.
+///
+/// Symlinks are rejected with [`DocError::PathTraversal`]. Opening never blocks, not even when a
+/// named pipe takes the place of the file at the last moment.
+pub fn open_regular_file(path: &Path) -> Result<Option<(File, fs::Metadata)>, DocError> {
+    validate_no_traversal(path)?;
+    let io_err = |source| DocError::Io {
+        path: path.to_path_buf(),
         source,
-    })?;
-    if sym_meta.file_type().is_symlink() {
+    };
+    let file_type = fs::symlink_metadata(path).map_err(io_err)?.file_type();
+    if file_type.is_symlink() {
         return Err(DocError::PathTraversal {
-            path: source_path.to_path_buf(),
+            path: path.to_path_buf(),
         });
     }
-    if !sym_meta.is_file() {
-        return Err(DocError::InvalidImage {
-            path: source_path.to_path_buf(),
-            reason: "source asset must be a regular file",
-        });
+    if !file_type.is_file() {
+        return Ok(None);
     }
-    if sym_meta.len() > MAX_COPY_IMPORT_BYTES {
+
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(io_err)?;
+    let metadata = file.metadata().map_err(io_err)?;
+    Ok(metadata.is_file().then_some((file, metadata)))
+}
+
+/// Opens an image file read-only (rejecting traversal, symlinks, non-files, files > 25 MiB, and
+/// incomplete images), probes its `(width, height)`, and returns
+/// `(width, height, size_bytes, sha256)` without mutating the source file on disk.
+pub fn probe_image_file(source_path: &Path) -> Result<(u32, u32, u64, String), DocError> {
+    let image = read_complete_image(source_path)?;
+    let size_bytes = image.bytes.len() as u64;
+    Ok((image.width, image.height, size_bytes, image.sha256))
+}
+
+struct CompleteImage {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    sha256: String,
+}
+
+fn read_complete_image(source_path: &Path) -> Result<CompleteImage, DocError> {
+    let invalid = |reason: &'static str| DocError::InvalidImage {
+        path: source_path.to_path_buf(),
+        reason,
+    };
+    let (source_file, metadata) = open_regular_file(source_path)?
+        .ok_or_else(|| invalid("source asset must be a regular file"))?;
+    if metadata.len() > MAX_COPY_IMPORT_BYTES {
         return Err(DocError::AssetTooLarge {
-            actual: sym_meta.len(),
+            actual: metadata.len(),
             max: MAX_COPY_IMPORT_BYTES,
         });
     }
 
-    let source_file = File::open(source_path).map_err(|source| DocError::Io {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
-    let initial_cap = usize::try_from(sym_meta.len())
+    let initial_cap = usize::try_from(metadata.len())
         .unwrap_or(0)
         .min(MAX_COPY_IMPORT_BYTES as usize);
     let mut bytes = Vec::with_capacity(initial_cap);
@@ -296,10 +327,7 @@ pub fn probe_image_file(source_path: &Path) -> Result<(u32, u32, u64, String), D
         })?;
     let size_bytes = bytes.len() as u64;
     if size_bytes == 0 {
-        return Err(DocError::InvalidImage {
-            path: source_path.to_path_buf(),
-            reason: "image file is empty",
-        });
+        return Err(invalid("image file is empty"));
     }
     if size_bytes > MAX_COPY_IMPORT_BYTES {
         return Err(DocError::AssetTooLarge {
@@ -311,7 +339,12 @@ pub fn probe_image_file(source_path: &Path) -> Result<(u32, u32, u64, String), D
     let (width, height) = probe_image_dimensions(&bytes, source_path)?;
     validate_complete_image_structure(&bytes, source_path)?;
     let sha256 = sha256_bytes(&bytes);
-    Ok((width, height, size_bytes, sha256))
+    Ok(CompleteImage {
+        bytes,
+        width,
+        height,
+        sha256,
+    })
 }
 
 fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), DocError> {
@@ -375,8 +408,10 @@ fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), Do
     }
 
     if bytes.get(..2) == Some([0xFF, 0xD8].as_slice()) {
-        // Require an EOI marker (0xFF 0xD9) terminating the JPEG bitstream.
-        let has_eoi = bytes.windows(2).any(|w| w == [0xFF, 0xD9]);
+        // Require an EOI marker (0xFF 0xD9) after the picture data starts. Previews embedded in the
+        // metadata before it have their own EOI marker.
+        let has_eoi = jpeg_picture_data(bytes)
+            .is_some_and(|data| data.windows(2).any(|w| w == [0xFF, 0xD9]));
         if !has_eoi {
             return Err(invalid("truncated JPEG missing EOI marker"));
         }
@@ -399,6 +434,9 @@ fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), Do
         if total_expected < 16 || bytes.len() < total_expected {
             return Err(invalid("truncated WebP payload"));
         }
+        if !bytes.get(..total_expected).is_some_and(webp_has_picture) {
+            return Err(invalid("WebP has no complete picture data"));
+        }
         return Ok(());
     }
 
@@ -412,20 +450,166 @@ fn validate_complete_image_structure(bytes: &[u8], path: &Path) -> Result<(), Do
                 .map_err(|_| invalid("invalid BMP pixel offset"))?,
         ))
         .map_err(|_| invalid("BMP pixel offset overflow"))?;
-        if pixel_offset < 54 || bytes.len() <= pixel_offset {
+        let Some(pixels) = bytes
+            .get(pixel_offset..)
+            .filter(|pixels| pixel_offset >= 54 && !pixels.is_empty())
+        else {
+            return Err(invalid("truncated BMP pixel payload"));
+        };
+        let is_complete =
+            bmp_has_all_pixels(bytes, pixels).ok_or_else(|| invalid("invalid BMP header"))?;
+        if !is_complete {
             return Err(invalid("truncated BMP pixel payload"));
         }
         return Ok(());
     }
 
     if matches!(bytes.get(..6), Some(b"GIF87a" | b"GIF89a")) {
-        if bytes.len() < 14 || !bytes.get(13..).is_some_and(|tail| tail.contains(&0x3B)) {
-            return Err(invalid("truncated GIF missing trailer byte"));
+        if gif_has_picture_and_trailer(bytes) != Some(true) {
+            return Err(invalid("incomplete or truncated GIF image data"));
         }
         return Ok(());
     }
 
     Err(invalid("unsupported or incomplete image format"))
+}
+
+/// Returns everything after the first start-of-scan marker of a JPEG.
+fn jpeg_picture_data(bytes: &[u8]) -> Option<&[u8]> {
+    let mut at: usize = 2;
+    loop {
+        // Decoders skip stray bytes before a marker, and any number of fill bytes.
+        at += bytes.get(at..)?.iter().position(|byte| *byte == 0xFF)?;
+        at += bytes.get(at..)?.iter().position(|byte| *byte != 0xFF)?;
+        let marker = *bytes.get(at)?;
+        at = at.checked_add(1)?;
+        let segment_len = match marker {
+            0xDA => return bytes.get(at..),
+            0xD9 => return None,
+            // Markers without a segment, and `FF 00`, which is no marker.
+            0x00 | 0x01 | 0xD0..=0xD7 => continue,
+            _ => usize::from(u16::from_be_bytes(
+                bytes.get(at..at.checked_add(2)?)?.try_into().ok()?,
+            )),
+        };
+        if segment_len < 2 {
+            return None;
+        }
+        at = at.checked_add(segment_len)?;
+    }
+}
+
+/// Whether `pixels`, the end of a BMP, holds its whole picture. `None` means a broken header.
+fn bmp_has_all_pixels(bytes: &[u8], pixels: &[u8]) -> Option<bool> {
+    let (width, height) = probe_bmp(bytes)?;
+    let bits_per_pixel = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?);
+    let compression = u32::from_le_bytes(bytes.get(30..34)?.try_into().ok()?);
+    let expected = match compression {
+        // RLE8 and RLE4. The size in their header is often wrong, and decoders do not read it.
+        1 | 2 => return Some(bmp_rle_is_complete(pixels, width, height, compression == 2)),
+        0 | 3 | 6 => u64::from(width)
+            .checked_mul(u64::from(bits_per_pixel))?
+            .div_ceil(32)
+            .checked_mul(4)?
+            .checked_mul(u64::from(height))?,
+        _ => u64::from(u32::from_le_bytes(bytes.get(34..38)?.try_into().ok()?)),
+    };
+    Some(pixels.len() as u64 >= expected)
+}
+
+/// Walks the runs of a compressed BMP up to its end marker or its last pixel.
+fn bmp_rle_is_complete(mut runs: &[u8], width: u32, height: u32, is_rle4: bool) -> bool {
+    let (width, height) = (u64::from(width), u64::from(height));
+    let (mut x, mut y) = (0_u64, 0_u64);
+    while y < height && !(y + 1 == height && x >= width) {
+        let Some((&[count, value], rest)) = runs.split_first_chunk::<2>() else {
+            return false;
+        };
+        runs = rest;
+        match (count, value) {
+            (0, 0) => (x, y) = (0, y + 1),
+            (0, 1) => return true,
+            (0, 2) => {
+                let Some((&[right, up], rest)) = runs.split_first_chunk::<2>() else {
+                    return false;
+                };
+                runs = rest;
+                (x, y) = (x + u64::from(right), y + u64::from(up));
+            }
+            // Pixels that are not compressed, padded to an even number of bytes.
+            (0, literal) => {
+                let pixels = usize::from(literal);
+                let len = if is_rle4 { pixels.div_ceil(2) } else { pixels };
+                let Some(rest) = runs.get(len.next_multiple_of(2)..) else {
+                    return false;
+                };
+                runs = rest;
+                x += u64::from(literal);
+            }
+            (count, _) => x += u64::from(count),
+        }
+    }
+    true
+}
+
+/// Whether a RIFF container of WebP type holds a complete still picture or animation frame.
+fn webp_has_picture(riff: &[u8]) -> bool {
+    let mut chunks = riff.get(12..).unwrap_or_default();
+    while let Some((header, rest)) = chunks.split_at_checked(8) {
+        let (Some(kind), Some(len)) = (header.first_chunk::<4>(), header.last_chunk::<4>()) else {
+            return false;
+        };
+        let Ok(len) = usize::try_from(u32::from_le_bytes(*len)) else {
+            return false;
+        };
+        if rest.len() < len {
+            return false;
+        }
+        if len > 0 && matches!(kind, b"VP8 " | b"VP8L" | b"ANMF") {
+            return true;
+        }
+        // Chunks are padded to an even size.
+        chunks = rest
+            .get(len.saturating_add(len % 2)..)
+            .unwrap_or_default();
+    }
+    false
+}
+
+/// Walks the blocks of a GIF. `None` means that the file ends in the middle of one.
+fn gif_has_picture_and_trailer(bytes: &[u8]) -> Option<bool> {
+    let color_table_len = |flags: u8| {
+        if flags & 0x80 == 0 {
+            0
+        } else {
+            3_usize << ((flags & 0x07) + 1)
+        }
+    };
+    let skip_sub_blocks = |mut at: usize| loop {
+        let len = usize::from(*bytes.get(at)?);
+        at = at.checked_add(len)?.checked_add(1)?;
+        if len == 0 {
+            return Some(at);
+        }
+    };
+
+    let mut at = 13 + color_table_len(*bytes.get(10)?);
+    let mut has_picture = false;
+    loop {
+        match *bytes.get(at)? {
+            // Some encoders write an extra block terminator, which decoders skip.
+            0x00 => at = at.checked_add(1)?,
+            0x21 => at = skip_sub_blocks(at.checked_add(2)?)?,
+            0x2C => {
+                let flags = *bytes.get(at.checked_add(9)?)?;
+                // The descriptor, its color table, and the LZW code size come before the data.
+                at = skip_sub_blocks(at.checked_add(11)?.checked_add(color_table_len(flags))?)?;
+                has_picture = true;
+            }
+            0x3B => return Some(has_picture),
+            _ => return Some(false),
+        }
+    }
 }
 
 /// Validates and resolves any [`SmartMedia`] record to an existing regular file path on disk.
@@ -998,8 +1182,8 @@ fn resolve_segments_within_root(
     Ok(current)
 }
 
-/// Copies a small image asset (`<= 25 MiB`) into `<project>/assets/` without mutating the source
-/// file on disk, returning the probed [`SmartMedia`] record.
+/// Copies a small, complete image (`<= 25 MiB`, not a symlink) into `<project>/assets/` without
+/// mutating the source file on disk, returning the probed [`SmartMedia`] record.
 pub fn import_image_copy(
     project_dir: &Path,
     source_path: &Path,
@@ -1035,55 +1219,13 @@ pub fn import_image_copy(
         }
     };
 
-    // Open source read-only; never open for write, never hardlink, never symlink.
-    let source_file = File::open(source_path).map_err(|source| DocError::Io {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
-    let metadata = source_file.metadata().map_err(|source| DocError::Io {
-        path: source_path.to_path_buf(),
-        source,
-    })?;
-    if !metadata.is_file() {
-        return Err(DocError::InvalidImage {
-            path: source_path.to_path_buf(),
-            reason: "source asset must be a regular file",
-        });
-    }
-    if metadata.len() > MAX_COPY_IMPORT_BYTES {
-        return Err(DocError::AssetTooLarge {
-            actual: metadata.len(),
-            max: MAX_COPY_IMPORT_BYTES,
-        });
-    }
-
-    let initial_cap = usize::try_from(metadata.len())
-        .unwrap_or(0)
-        .min(MAX_COPY_IMPORT_BYTES as usize);
-    let mut bytes = Vec::with_capacity(initial_cap);
-    source_file
-        .take(MAX_COPY_IMPORT_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| DocError::Io {
-            path: source_path.to_path_buf(),
-            source,
-        })?;
+    let CompleteImage {
+        bytes,
+        width,
+        height,
+        sha256,
+    } = read_complete_image(source_path)?;
     let size_bytes = bytes.len() as u64;
-    if size_bytes == 0 {
-        return Err(DocError::InvalidImage {
-            path: source_path.to_path_buf(),
-            reason: "image file is empty",
-        });
-    }
-    if size_bytes > MAX_COPY_IMPORT_BYTES {
-        return Err(DocError::AssetTooLarge {
-            actual: size_bytes,
-            max: MAX_COPY_IMPORT_BYTES,
-        });
-    }
-
-    let (width, height) = probe_image_dimensions(&bytes, source_path)?;
-    let sha256 = sha256_bytes(&bytes);
 
     // Ensure `<project>/assets/` exists and cannot escape via symlink.
     let canonical_assets = match verify_existing_child_within_root(
@@ -1400,6 +1542,7 @@ mod tests {
         use tempfile::TempDir;
 
         fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+            const CRC: [u8; 4] = [0; 4];
             let mut png = Vec::new();
             png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
             png.extend_from_slice(&13u32.to_be_bytes());
@@ -1407,6 +1550,13 @@ mod tests {
             png.extend_from_slice(&width.to_be_bytes());
             png.extend_from_slice(&height.to_be_bytes());
             png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            png.extend_from_slice(&CRC);
+            png.extend_from_slice(&1u32.to_be_bytes());
+            png.extend_from_slice(b"IDAT\0");
+            png.extend_from_slice(&CRC);
+            png.extend_from_slice(&0u32.to_be_bytes());
+            png.extend_from_slice(b"IEND");
+            png.extend_from_slice(&CRC);
             png
         }
 

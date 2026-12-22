@@ -74,7 +74,7 @@ pub use font::{
 pub use media::{
     ASSETS_DIR_NAME, EXPORTS_DIR_NAME, MAX_COPY_IMPORT_BYTES, MissingMedia, MissingMediaReason,
     ensure_project_export_parent_dirs, format_export_page_rel_path, import_image_copy,
-    inspect_missing_media, probe_image_file, resolve_export_path_in_dir,
+    inspect_missing_media, open_regular_file, probe_image_file, resolve_export_path_in_dir,
     resolve_project_asset_path, resolve_project_export_path, resolve_smart_media_path,
     sha256_bytes, sha256_file, validate_asset_file_name, validate_path_reference,
 };
