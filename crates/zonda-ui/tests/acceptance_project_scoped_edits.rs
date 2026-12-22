@@ -63,6 +63,29 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
         .block_on(future)
 }
 
+/// Builds `bin` into the target directory this test runs from, unless it is already there.
+fn ensure_built(profile_dir: &Path, package: &str, bin: &str) -> PathBuf {
+    let candidate = profile_dir.join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+    if candidate.is_file() {
+        return candidate;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut cmd = Command::new("cargo");
+    cmd.args(["build", "-p", package, "--bin", bin, "--target-dir"])
+        .arg(profile_dir.parent().expect("<target>/<profile>"))
+        .current_dir(root);
+    if profile_dir.ends_with("release") {
+        cmd.arg("--release");
+    }
+    let out = cmd.output().expect("run cargo build");
+    assert!(
+        candidate.is_file(),
+        "building {bin} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    candidate
+}
+
 fn ensure_zondad_binary() -> PathBuf {
     if let Ok(explicit) = std::env::var("ZONDA_DAEMON_BIN")
         && Path::new(&explicit).is_file()
@@ -77,24 +100,9 @@ fn ensure_zondad_binary() -> PathBuf {
                 .parent()
                 .and_then(Path::parent)
                 .expect("test binaries live in <profile>/deps");
-            let candidate = profile_dir.join(format!("zondad{}", std::env::consts::EXE_SUFFIX));
-            if candidate.is_file() {
-                return candidate;
-            }
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let mut cmd = Command::new("cargo");
-            cmd.args(["build", "-p", "zondad", "--bin", "zondad"])
-                .current_dir(root);
-            if profile_dir.ends_with("release") {
-                cmd.arg("--release");
-            }
-            let out = cmd.output().expect("build zondad binary");
-            assert!(
-                candidate.is_file(),
-                "building zondad failed:\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            candidate
+            // zondad looks for the mock chat agent next to its own binary.
+            ensure_built(profile_dir, "zonda-acp", "zonda-mock-acp");
+            ensure_built(profile_dir, "zondad", "zondad")
         })
         .clone()
 }
