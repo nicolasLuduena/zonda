@@ -955,8 +955,8 @@ impl ShellState {
         }
     }
 
-    /// Updates which turn the chat pane follows. Returns `true` when the pane must scroll to its
-    /// end to pick the turn up: it just started, reached its first step, or came on screen.
+    /// Updates which turn the chat pane follows. Returns `true` when the pane must scroll to
+    /// pick the turn up: it just started, reached its first step, or came on screen.
     /// From there the viewport sticks to its end unless the person scrolls away.
     fn follow_running_chat_turn(&mut self) -> bool {
         let just_sent = std::mem::take(&mut self.chat_turn_just_sent);
@@ -7237,6 +7237,16 @@ struct FollowedTurn {
     has_steps: bool,
 }
 
+impl FollowedTurn {
+    /// The key `chat_view` gives the start of the turn's reply.
+    fn reply_key(&self) -> String {
+        format!("chat-turn-reply-{}", self.turn_idx)
+    }
+}
+
+/// How far below the top of the chat pane the start of a long reply stops, in points.
+const CHAT_REPLY_STOP_TOP: f32 = 14.0;
+
 fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let prev_updater_key = updater_top_bar_key(s);
@@ -7323,7 +7333,15 @@ fn poll(s: &mut ShellState, t: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if s.follow_running_chat_turn() {
-        tx.scroll_to_bottom_instant("slot-chat-content");
+        if let Some(turn) = s.chat_followed_turn.as_ref() {
+            if turn.has_steps {
+                tx.scroll_to_bottom_instant("slot-chat-content");
+            } else {
+                // Not the bottom: a long reply may have arrived already, and scrolling past its
+                // start would switch the viewport's stop there off. A short one lands at the end.
+                tx.scroll_key_to(turn.reply_key(), CHAT_REPLY_STOP_TOP);
+            }
+        }
         changed = true;
     }
     s.tick_video_playback(t);
@@ -8346,7 +8364,7 @@ fn view_chat_pane(
         .py(14.0)
         .gap(14.0);
     if let Some(turn) = followed_turn.filter(|turn| !turn.has_steps) {
-        content = content.stick_bottom_stop_at(format!("chat-turn-reply-{}", turn.turn_idx), 14.0);
+        content = content.stick_bottom_stop_at(turn.reply_key(), CHAT_REPLY_STOP_TOP);
     }
 
     if let Some(err_msg) = &s.error_banner {
