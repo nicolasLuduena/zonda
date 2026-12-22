@@ -412,6 +412,10 @@ chat-send-tooltip = Enviar al agente
 chat-cancel = Cancelar
 chat-cancel-tooltip = Detener al agente
 chat-action-failed = Error en el chat: { $reason }
+chat-unreadable-notice = { $count ->
+    [one] No se pudo cargar 1 hilo: { $names }. Su archivo no se modificó.
+   *[other] No se pudieron cargar { $count } hilos: { $names }. Sus archivos no se modificaron.
+}
 chat-permission-question = ¿Permitir que { $agent } haga esto?
 chat-permission-unnamed-action = Usar una herramienta que no describió.
 chat-permission-allow-once = Permitir

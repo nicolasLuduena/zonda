@@ -412,6 +412,10 @@ chat-send-tooltip = Send to the agent
 chat-cancel = Cancel
 chat-cancel-tooltip = Stop the agent
 chat-action-failed = Chat request failed: { $reason }
+chat-unreadable-notice = { $count ->
+    [one] 1 thread could not be loaded: { $names }. Its file was left as it is.
+   *[other] { $count } threads could not be loaded: { $names }. Their files were left as they are.
+}
 chat-permission-question = Allow { $agent } to do this?
 chat-permission-unnamed-action = Use a tool it did not describe.
 chat-permission-allow-once = Allow

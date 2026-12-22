@@ -320,8 +320,7 @@ impl LiveTurnSlot {
     }
 
     pub(crate) fn take(&self, turn_id: &str) -> Option<LiveTurn> {
-        self.lock()
-            .take_if(|live| live.turn.turn_id == turn_id)
+        self.lock().take_if(|live| live.turn.turn_id == turn_id)
     }
 
     pub(crate) fn take_any(&self) -> Option<LiveTurn> {

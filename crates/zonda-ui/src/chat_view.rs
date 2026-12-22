@@ -19,7 +19,7 @@ use crate::chat::{
     ChatPermissionPrompt, ChatPreviewKey, ChatSessionConfigOption, ChatStopReason,
     ChatThreadSummary, ChatToolCallRecord, ChatToolCallStatus, ChatTurn, ChatTurnItem,
     ChatTurnStatus, ProjectAttachableAsset, RenderFramePreviewRef, StagedChatAttachment,
-    StepRenderKeys,
+    StepRenderKeys, UnreadableChat,
     compute_unique_step_keys, disambiguate_element_key, extract_render_frame_previews,
 };
 use crate::i18n::{FluentArgs, I18nCatalog};
@@ -39,6 +39,7 @@ const PREVIEW_THUMB_H: f32 = 120.0;
 const STEP_ROW_H: f32 = 24.0;
 const MAX_INLINE_THREAD_CHIPS: usize = 6;
 const MAX_THREADS_PER_OVERFLOW_ROW: usize = 3;
+const MAX_NAMED_UNREADABLE_CHATS: usize = 3;
 
 /// Transient open/search state for the chat composer's overlays (popovers, pickers, search).
 #[derive(Default)]
@@ -190,6 +191,15 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
         body = body.child(thread_bar);
     }
 
+    if !chat.unreadable_chats().is_empty() {
+        body = body.child(zonda_callout_banner(
+            "chat-unreadable-notice",
+            CalloutVariant::Warning,
+            unreadable_chats_notice(catalog, chat.unreadable_chats()),
+            &kit,
+        ));
+    }
+
     if let Some(err) = chat.chat_error() {
         body = body.child(zonda_callout_banner(
             "chat-error-banner",
@@ -201,6 +211,18 @@ pub(crate) fn view_acp_chat_body<S: ChatHost>(s: &S) -> El {
 
     body = body.child(view_messages(s, catalog, t, &kit));
     body
+}
+
+fn unreadable_chats_notice(catalog: &I18nCatalog, unreadable: &[UnreadableChat]) -> String {
+    let named = unreadable.iter().take(MAX_NAMED_UNREADABLE_CHATS);
+    let mut names: Vec<&str> = named.map(|chat| chat.id.as_str()).collect();
+    if unreadable.len() > names.len() {
+        names.push("…");
+    }
+    let mut args = FluentArgs::new();
+    args.set("count", unreadable.len());
+    args.set("names", names.join(", "));
+    catalog.lookup_args("chat-unreadable-notice", &args)
 }
 
 /// Renders the interactive ACP Chat composer dock: drop target, staged attachment strip,

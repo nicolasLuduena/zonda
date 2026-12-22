@@ -817,6 +817,29 @@ pub struct ChatThreadSummary {
     pub updated_at: String,
 }
 
+/// A chat file the daemon could not read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreadableChat {
+    pub id: String,
+    pub reason: String,
+}
+
+/// The chats of a project as the daemon lists them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatListing {
+    pub threads: Vec<ChatThreadSummary>,
+    pub unreadable: Vec<UnreadableChat>,
+}
+
+/// A thread as the daemon has it. While a turn runs, `live_sequence` is the sequence of the last
+/// stream event that `thread` already contains.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatThreadSnapshot {
+    pub thread: ChatThread,
+    pub live_sequence: Option<u64>,
+}
+
 /// Active localized Skill badge rendered in the ACP Chat Pane header strip.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveSkillBadge {
@@ -1545,6 +1568,7 @@ pub struct ChatPaneState {
     selected_profile: ChatAgentProfile,
     preferred_thread_id: Option<String>,
     threads: Vec<ChatThreadSummary>,
+    unreadable_chats: Vec<UnreadableChat>,
     active_thread: Option<ChatThread>,
     /// Daemon profile of the loaded active thread, preserved across local profile switches so
     /// stale WebSocket config updates can be scoped to the profile they belong to.
@@ -1552,6 +1576,9 @@ pub struct ChatPaneState {
     active_skills: Vec<ActiveSkillBadge>,
     expanded_steps: HashSet<String>,
     last_sequences: HashMap<(String, String), u64>,
+    /// What the pane shows of the active thread may differ from what the daemon has: a turn ended
+    /// or an event went missing.
+    needs_refresh: bool,
     cancel_requested: bool,
     chat_error: Option<String>,
     agent_status: HashMap<ChatAgentProfile, ChatAgentStatus>,
@@ -1577,11 +1604,13 @@ impl ChatPaneState {
             selected_profile: initial_profile,
             preferred_thread_id: None,
             threads: Vec::new(),
+            unreadable_chats: Vec::new(),
             active_thread: None,
             active_thread_origin_profile: None,
             active_skills: Vec::new(),
             expanded_steps: HashSet::new(),
             last_sequences: HashMap::new(),
+            needs_refresh: false,
             cancel_requested: false,
             chat_error: None,
             agent_status: HashMap::new(),
@@ -2018,6 +2047,34 @@ impl ChatPaneState {
         self.bump_revision();
     }
 
+    /// Chat files of the project that could not be read, so they are missing from
+    /// [`Self::threads`].
+    pub fn unreadable_chats(&self) -> &[UnreadableChat] {
+        &self.unreadable_chats
+    }
+
+    pub(crate) fn set_listing(&mut self, listing: ChatListing) {
+        self.unreadable_chats = listing.unreadable;
+        self.set_threads(listing.threads);
+    }
+
+    /// Lists a thread the daemon just returned, for when the list itself could not be refreshed.
+    pub(crate) fn list_thread(&mut self, thread: &ChatThread) {
+        let summary = ChatThreadSummary {
+            id: thread.id.clone(),
+            profile: thread.profile,
+            title: thread.title.clone(),
+            turn_count: thread.turns.len(),
+            created_at: thread.created_at.clone(),
+            updated_at: thread.updated_at.clone(),
+        };
+        match self.threads.iter_mut().find(|known| known.id == thread.id) {
+            Some(known) => *known = summary,
+            None => self.threads.insert(0, summary),
+        }
+        self.bump_revision();
+    }
+
     /// Records the daemon-confirmed profile of the active thread after a prompt submission.
     pub(crate) fn sync_active_thread_profile(&mut self, profile: ChatAgentProfile) {
         if let Some(thread) = self.active_thread.as_mut() {
@@ -2086,6 +2143,8 @@ impl ChatPaneState {
 
     pub fn reset_for_project(&mut self) {
         self.threads.clear();
+        self.unreadable_chats.clear();
+        self.needs_refresh = false;
         self.active_thread = None;
         self.active_thread_origin_profile = None;
         self.thread_session_config = None;
@@ -2163,6 +2222,71 @@ impl ChatPaneState {
         self.active_thread = Some(thread);
         self.chat_error = None;
         self.bump_revision();
+    }
+
+    /// Shows `thread` as read from the daemon and goes on with the stream from there: events up to
+    /// `live_sequence` are in `thread` already and are ignored when they arrive. When the pane is
+    /// further along than that, it keeps the running turn it shows. `None` means that no turn is
+    /// running, so `thread` is all there is.
+    pub fn apply_thread_snapshot(&mut self, mut thread: ChatThread, live_sequence: Option<u64>) {
+        self.take_over_running_turn(&mut thread, live_sequence);
+        self.select_loaded_thread(thread);
+    }
+
+    /// Like [`Self::apply_thread_snapshot`] for the thread on screen, but keeps what the person
+    /// chose in the composer and any error shown. Returns `false` for another thread.
+    pub(crate) fn refresh_active_thread(&mut self, snapshot: ChatThreadSnapshot) -> bool {
+        let ChatThreadSnapshot {
+            mut thread,
+            live_sequence,
+        } = snapshot;
+        if self
+            .active_thread
+            .as_ref()
+            .is_none_or(|active| active.id != thread.id)
+        {
+            return false;
+        }
+        self.take_over_running_turn(&mut thread, live_sequence);
+        if let Some(active) = self.active_thread.as_mut() {
+            active.turns = thread.turns;
+            active.title = thread.title;
+            active.updated_at = thread.updated_at;
+        }
+        self.bump_revision();
+        true
+    }
+
+    fn take_over_running_turn(&mut self, thread: &mut ChatThread, live_sequence: Option<u64>) {
+        let running = thread
+            .turns
+            .iter_mut()
+            .rfind(|turn| turn.status == ChatTurnStatus::Running);
+        let (Some(sequence), Some(turn)) = (live_sequence, running) else {
+            self.cancel_requested = false;
+            return;
+        };
+        let key = (thread.id.clone(), turn.turn_id.clone());
+        let is_behind = self
+            .last_sequences
+            .get(&key)
+            .is_some_and(|shown| *shown > sequence);
+        let shown = self
+            .active_thread
+            .as_ref()
+            .filter(|active| is_behind && active.id == thread.id)
+            .and_then(|active| active.turns.iter().find(|t| t.turn_id == turn.turn_id));
+        match shown {
+            Some(shown) => *turn = shown.clone(),
+            None => {
+                self.last_sequences.insert(key, sequence);
+            }
+        }
+    }
+
+    /// Whether the active thread has to be read from the daemon again. Asking clears the need.
+    pub(crate) fn take_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.needs_refresh)
     }
 
     pub fn is_turn_running(&self) -> bool {
@@ -2246,29 +2370,6 @@ impl ChatPaneState {
         true
     }
 
-    /// Merges authoritative attachment metadata onto an existing turn without replacing turns.
-    pub(crate) fn merge_turn_attachments(
-        &mut self,
-        turn_id: &str,
-        attachments: Vec<ChatAttachmentRecord>,
-    ) -> bool {
-        if attachments.is_empty() {
-            return false;
-        }
-        let Some(thread) = self.active_thread.as_mut() else {
-            return false;
-        };
-        let Some(turn) = thread.turns.iter_mut().find(|turn| turn.turn_id == turn_id) else {
-            return false;
-        };
-        if turn.attachments == attachments {
-            return false;
-        }
-        turn.attachments = attachments;
-        self.bump_revision();
-        true
-    }
-
     /// Restores pending attachments on failed send, merging with any newly staged ones in order
     /// and respecting [`MAX_ATTACHMENTS`].
     pub(crate) fn restore_pending_attachments(&mut self, pending: Vec<StagedChatAttachment>) {
@@ -2323,8 +2424,8 @@ impl ChatPaneState {
 
     /// Applies an ordered streaming [`ChatAgentEvent`] to the active thread.
     ///
-    /// Returns `true` when state changed; ignores events for other threads or duplicate/stale
-    /// sequence numbers idempotently.
+    /// Returns `true` when state changed; ignores events for other threads, duplicate/stale
+    /// sequence numbers and anything that arrives for a turn that has already ended.
     pub fn apply_agent_event(
         &mut self,
         thread_id: &str,
@@ -2350,12 +2451,22 @@ impl ChatPaneState {
         if sequence == 0 {
             return false;
         }
-
-        let seq_key = (thread_id.to_string(), turn_id.to_string());
-        if let Some(&last_seq) = self.last_sequences.get(&seq_key)
-            && sequence <= last_seq
-        {
+        let known_turn = self
+            .active_thread
+            .as_ref()
+            .and_then(|thread| thread.turns.iter().find(|turn| turn.turn_id == turn_id));
+        if known_turn.is_some_and(|turn| turn.status != ChatTurnStatus::Running) {
             return false;
+        }
+
+        let is_known_turn = known_turn.is_some();
+        let seq_key = (thread_id.to_string(), turn_id.to_string());
+        let last_seq = self.last_sequences.get(&seq_key).copied().unwrap_or(0);
+        if sequence <= last_seq {
+            return false;
+        }
+        if !is_known_turn || sequence > last_seq.saturating_add(1) {
+            self.needs_refresh = true;
         }
         self.last_sequences.insert(seq_key, sequence);
 
@@ -2398,17 +2509,6 @@ impl ChatPaneState {
                 }
             }
         };
-
-        if matches!(
-            &event,
-            ChatAgentEvent::MessageChunk { .. }
-                | ChatAgentEvent::ThoughtChunk { .. }
-                | ChatAgentEvent::ToolCall(_)
-                | ChatAgentEvent::ToolCallUpdate(_)
-        ) && turn.status != ChatTurnStatus::Running
-        {
-            return false;
-        }
 
         match event {
             ChatAgentEvent::MessageChunk { text } => {
@@ -2481,12 +2581,14 @@ impl ChatPaneState {
                     | ChatStopReason::Refusal => ChatTurnStatus::Completed,
                 };
                 self.cancel_requested = false;
+                self.needs_refresh = true;
             }
             ChatAgentEvent::TurnFailed { error } => {
                 turn.status = ChatTurnStatus::Failed;
                 turn.stop_reason = Some(ChatStopReason::Error);
                 turn.error = Some(error.clone());
                 self.cancel_requested = false;
+                self.needs_refresh = true;
                 self.chat_error = Some(error);
             }
             ChatAgentEvent::ConfigOptionsUpdated { .. }

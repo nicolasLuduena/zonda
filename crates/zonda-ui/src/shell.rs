@@ -34,8 +34,8 @@ use crate::canvas_transform::{
 };
 use crate::chat::{
     BoundedPreviewCache, ChatAgentProfile, ChatAgentStatus, ChatAttachmentBlockKind,
-    ChatAttachmentRecord, ChatAttachmentSourceKind, ChatPaneState, ChatPreviewKey,
-    ChatPreviewWorker, ChatTurnStatus, ProjectAttachableAsset, StagedChatAttachment,
+    ChatAttachmentRecord, ChatAttachmentSourceKind, ChatListing, ChatPaneState, ChatPreviewKey,
+    ChatPreviewWorker, ChatThread, ChatTurnStatus, ProjectAttachableAsset, StagedChatAttachment,
 };
 use crate::chat_view::{
     ChatComposerUiState, ChatHost, view_acp_chat_body, view_acp_chat_composer,
@@ -565,6 +565,8 @@ pub(crate) struct ShellState {
     /// into view.
     chat_scrolled_by_hand: Rc<Cell<bool>>,
     chat_pending_prompt: Option<String>,
+    /// The thread that is being read again and has not arrived yet.
+    chat_refresh_pending: Option<String>,
     chat_pending_attachments: Vec<StagedChatAttachment>,
     chat_preview_wakeup: WakeupSlot,
     chat_preview_worker: ChatPreviewWorker,
@@ -849,6 +851,7 @@ impl ShellState {
             chat_turn_just_sent: false,
             chat_scrolled_by_hand: Rc::default(),
             chat_pending_prompt: None,
+            chat_refresh_pending: None,
             chat_pending_attachments: Vec::new(),
             chat_preview_wakeup,
             chat_preview_worker,
@@ -978,6 +981,36 @@ impl ShellState {
         } else {
             self.bridge.send_async(cmd);
         }
+    }
+
+    /// Reads the thread on screen from the daemon again. One read at a time is enough: its answer
+    /// is always newer than any event already handled here, because the bridge puts events and
+    /// answers in one queue.
+    fn request_chat_refresh(&mut self) {
+        let Some(thread_id) = self.chat.active_thread().map(|thread| thread.id.clone()) else {
+            return;
+        };
+        if self.chat_refresh_pending.as_ref() == Some(&thread_id) {
+            return;
+        }
+        self.chat_refresh_pending = Some(thread_id.clone());
+        self.bridge
+            .send_async(BridgeCommand::RefreshChatThread { thread_id });
+    }
+
+    /// Shows the project's chats, or adds `thread` to those shown when they could not be listed.
+    fn apply_chat_listing(&mut self, listing: Option<ChatListing>, thread: &ChatThread) {
+        match listing {
+            Some(listing) => self.chat.set_listing(listing),
+            None => self.chat.list_thread(thread),
+        }
+    }
+
+    fn show_chat_error(&mut self, reason: String) {
+        let mut args = FluentArgs::new();
+        args.set("reason", reason);
+        self.chat
+            .set_chat_error(Some(self.catalog.lookup_args("chat-action-failed", &args)));
     }
 
     fn sync_chat_previews(&mut self, settle_headless: bool) {
@@ -1126,6 +1159,7 @@ impl ShellState {
                 self.error_banner = None;
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
+                self.chat_refresh_pending = None;
                 self.chat_pending_attachments.clear();
                 self.chat_preview_cache.clear_in_flight();
                 self.transcript_panel.set_cut_pending(false);
@@ -1225,6 +1259,7 @@ impl ShellState {
                 self.media_tools_pending_projects.clear();
                 self.chat_submit_pending = false;
                 self.chat_pending_prompt = None;
+                self.chat_refresh_pending = None;
                 self.chat_pending_attachments.clear();
                 self.chat_mock_config_check_pending = false;
                 self.transcript_find_open = false;
@@ -1367,6 +1402,7 @@ impl ShellState {
                     self.transcript_find_active_match = None;
                     self.chat_submit_pending = false;
                     self.chat_pending_prompt = None;
+                    self.chat_refresh_pending = None;
                     self.chat_pending_attachments.clear();
                     self.chat_mock_config_check_pending = false;
                     self.chat_preview_cache.clear_all();
@@ -1843,19 +1879,32 @@ impl ShellState {
             }
             BridgeEvent::ChatStateLoaded {
                 project_dir,
-                threads,
+                listing,
                 active_thread,
                 active_skills,
+                error,
             } => {
                 if self
                     .active_mirror
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    self.chat.set_threads(threads);
+                    if let Some(listing) = listing {
+                        self.chat.set_listing(listing);
+                    }
                     self.chat.set_active_skills(active_skills);
-                    if let Some(thread) = active_thread {
-                        self.chat.select_loaded_thread(thread);
+                    // The person may have opened another thread since this one was asked for.
+                    if let Some(snapshot) = active_thread
+                        && self
+                            .chat
+                            .active_thread()
+                            .is_none_or(|active| active.id == snapshot.thread.id)
+                    {
+                        self.chat
+                            .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
+                    }
+                    if let Some(reason) = error {
+                        self.show_chat_error(reason);
                     }
                     self.sync_chat_previews(false);
                     self.request_chat_agent_check(false);
@@ -1917,24 +1966,50 @@ impl ShellState {
             }
             BridgeEvent::ChatThreadSelected {
                 project_dir,
-                thread,
-                threads,
+                snapshot,
+                listing,
             } => {
                 if self
                     .active_mirror
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    self.chat.set_threads(threads);
-                    self.chat.select_loaded_thread(thread);
+                    self.apply_chat_listing(listing, &snapshot.thread);
+                    self.chat
+                        .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
                     self.sync_chat_previews(false);
                 }
                 return;
             }
+            BridgeEvent::ChatThreadRefreshed {
+                project_dir,
+                result,
+            } => {
+                if self
+                    .active_mirror
+                    .as_ref()
+                    .is_some_and(|m| m.project_dir() == project_dir.as_path())
+                {
+                    self.chat_refresh_pending = None;
+                    match result {
+                        Ok(snapshot) => {
+                            if self.chat.refresh_active_thread(snapshot) {
+                                self.sync_chat_previews(false);
+                            }
+                        }
+                        Err(reason) => self.show_chat_error(reason),
+                    }
+                }
+                return;
+            }
+            BridgeEvent::ChatEventsMissed => {
+                self.request_chat_refresh();
+                return;
+            }
             BridgeEvent::ChatPromptSubmitted {
                 project_dir,
-                thread,
-                threads,
+                snapshot,
+                listing,
                 ack,
                 prompt,
             } => {
@@ -1946,21 +2021,17 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                 {
-                    let persisted_attachments = thread
-                        .turns
-                        .iter()
-                        .find(|turn| turn.turn_id == ack.turn_id)
-                        .map(|turn| turn.attachments.clone())
-                        .unwrap_or_default();
-                    let thread_profile = thread.profile;
-                    let needs_select = self
+                    self.apply_chat_listing(listing, &snapshot.thread);
+                    let thread_profile = snapshot.thread.profile;
+                    if self
                         .chat
                         .active_thread()
-                        .is_none_or(|existing| existing.id != thread.id);
-                    self.chat.set_threads(threads);
-                    if needs_select {
-                        self.chat.select_loaded_thread(thread);
+                        .is_none_or(|existing| existing.id != snapshot.thread.id)
+                    {
+                        self.chat
+                            .apply_thread_snapshot(snapshot.thread, snapshot.live_sequence);
                     } else {
+                        self.chat.refresh_active_thread(snapshot);
                         self.chat.sync_active_thread_profile(thread_profile);
                     }
                     self.chat.begin_optimistic_turn(
@@ -1971,10 +2042,6 @@ impl ShellState {
                         String::new(),
                     );
                     self.chat_turn_just_sent = true;
-                    if !needs_select {
-                        self.chat
-                            .merge_turn_attachments(&ack.turn_id, persisted_attachments);
-                    }
                     if !pending_attachments.is_empty() {
                         let records: Vec<ChatAttachmentRecord> = pending_attachments
                             .iter()
@@ -1989,7 +2056,7 @@ impl ShellState {
             }
             BridgeEvent::ChatCancelAck {
                 project_dir,
-                thread_id: _,
+                thread_id,
                 cancelled,
             } => {
                 if self
@@ -1997,8 +2064,14 @@ impl ShellState {
                     .as_ref()
                     .is_some_and(|m| m.project_dir() == project_dir.as_path())
                     && !cancelled
+                    && self
+                        .chat
+                        .active_thread()
+                        .is_some_and(|active| active.id == thread_id)
                 {
+                    // Nothing was running, whatever the pane shows.
                     self.chat.set_cancel_requested(false);
+                    self.request_chat_refresh();
                 }
                 return;
             }
@@ -2039,6 +2112,9 @@ impl ShellState {
                         .apply_agent_event(&thread_id, &turn_id, sequence, event)
                 {
                     self.sync_chat_previews(false);
+                }
+                if self.chat.take_refresh_request() {
+                    self.request_chat_refresh();
                 }
                 return;
             }
@@ -10816,7 +10892,7 @@ mod tests {
 
     use super::*;
     use crate::chat::{
-        ChatAgentEvent, ChatStopReason, ChatThread, ChatToolCallStatus, ChatToolCallStep,
+        ChatAgentEvent, ChatStopReason, ChatThreadSnapshot, ChatToolCallStatus, ChatToolCallStep,
     };
     use crate::daemon::{ChatPromptAck, TestBridgeRecorder};
     use zonda_doc::{
@@ -11052,8 +11128,11 @@ mod tests {
         let thread = make_test_thread(&proj, "thread-1", ChatAgentProfile::Mock);
         state.apply_bridge_event(BridgeEvent::ChatPromptSubmitted {
             project_dir: proj.clone(),
-            thread,
-            threads: Vec::new(),
+            snapshot: ChatThreadSnapshot {
+                thread,
+                live_sequence: None,
+            },
+            listing: None,
             ack: ChatPromptAck {
                 project_dir: proj.to_string_lossy().into_owned(),
                 thread_id: "thread-1".to_string(),
