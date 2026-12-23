@@ -1,0 +1,330 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_viewport_image_refresh.rs`:
+/// the desktop canvas shows an image that was replaced on disk, without an edit that
+/// would change the Project revision.
+namespace zonda_ui.panels.canvas
+
+/// One cached decoded image keyed by asset path, retaining the file stamp it was loaded from.
+struct CachedAssetImage {
+    stamp: zonda.picture.FileStamp
+    image: zonda.picture.RgbaImageBuffer
+}
+
+/// Reference image-refresh and unusable-image resilience cache shared by the viewport refresh
+/// and unusable-images test suites (until R5 GPU rendering replaces daemon `render-frame`).
+struct ViewportImageCache {
+    max_texture_dimension: u32 = 8_192u32
+    entries: Map<str, CachedAssetImage> = Map.new()
+    prepared_key: Option<str> = .None
+}
+
+fn ViewportImageCache.new(max_texture_dimension: u32 = 8_192u32) -> ViewportImageCache {
+    ViewportImageCache { max_texture_dimension, entries: Map.new(), prepared_key: .None }
+}
+
+fn ViewportImageCache.image_files_changed(
+    c: ViewportImageCache,
+    project_dir: str,
+    layers: [zonda.doc.EvaluatedLayer],
+) -> bool needs { std.sys.Fs } {
+    for layer in layers {
+        if asset_path_of_layer(layer) is .Some(rel) {
+            let full = std.path.join(project_dir, rel)
+            let cur_stamp = zonda.picture.FileStamp.read(full)
+            match (c.entries.get_view(rel), cur_stamp) {
+                (.Some(cached), .Some(now)) => {
+                    if cached.stamp != now { return true }
+                }
+                (.None, .Some(_)) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn ViewportImageCache.prepare_scene(
+    mut c: ViewportImageCache,
+    project_dir: str,
+    scene_key: str,
+    scene: zonda.doc.EvaluatedScene,
+) needs { std.sys.Fs } {
+    let needs_prepare = c.prepared_key != .Some(scene_key.clone())
+        || c.image_files_changed(project_dir, scene.layers.view_of())
+    if !needs_prepare { return }
+
+    c.prepared_key = .None
+    for layer in scene.layers {
+        let .Some(rel) = asset_path_of_layer(layer) else { continue }
+        let full = std.path.join(project_dir, rel)
+        let .Some(stamp) = zonda.picture.FileStamp.read(full) else { continue }
+        if c.entries.get_view(rel) is .Some(cached) && cached.stamp == stamp { continue }
+        let read_res = try std.sys.Fs.read(full)
+        let .Ok(bytes) = move read_res else { continue }
+        if zonda.picture.is_cut_off_jpeg(bytes.view_of()) { continue }
+        let dec_res = try zonda.picture.decode_image_bytes(bytes.view_of())
+        let .Ok(img) = move dec_res else { continue }
+        if img.width == 0 || img.height == 0
+            || img.width > c.max_texture_dimension
+            || img.height > c.max_texture_dimension {
+            continue
+        }
+        c.entries.insert(rel.clone(), CachedAssetImage { stamp, image: move img })
+    }
+    c.prepared_key = .Some(scene_key.clone())
+}
+
+fn ViewportImageCache.invalidate_prepared(mut c: ViewportImageCache) {
+    c.prepared_key = .None
+}
+
+fn ViewportImageCache.compose_scene_rgba(
+    c: ViewportImageCache,
+    scene: zonda.doc.EvaluatedScene,
+) -> Option<zonda.picture.RgbaImageBuffer> {
+    let cw = scene.canvas_width
+    let ch = scene.canvas_height
+    if cw == 0 || ch == 0 { return .None }
+    let bg_r = (ui.clamp01(scene.background.r) * 255.0).round().to_u8()
+    let bg_g = (ui.clamp01(scene.background.g) * 255.0).round().to_u8()
+    let bg_b = (ui.clamp01(scene.background.b) * 255.0).round().to_u8()
+    let bg_a = (ui.clamp01(scene.background.a) * 255.0).round().to_u8()
+    let total = cw.to_u64() * ch.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(total * 4)
+    for _ in 0..total {
+        pixels.push(bg_r)
+        pixels.push(bg_g)
+        pixels.push(bg_b)
+        pixels.push(bg_a)
+    }
+
+    for layer in scene.layers {
+        let .Some((rel, tx, ty, opacity)) = image_placement_of_layer(layer) else { continue }
+        let .Some(entry) = c.entries.get_view(rel) else { continue }
+        let img = entry.image
+        let iw = img.width.to_i64()
+        let ih = img.height.to_i64()
+        let left = (tx - img.width.to_f32() * 0.5).round().to_i64()
+        let top = (ty - img.height.to_f32() * 0.5).round().to_i64()
+        let alpha_mul = ui.clamp01(opacity)
+        for sy in 0..ih {
+            let dy = top + sy
+            if dy < 0 || dy >= ch.to_i64() { continue }
+            for sx in 0..iw {
+                let dx = left + sx
+                if dx < 0 || dx >= cw.to_i64() { continue }
+                let sidx = (sy.to_u64() * img.width.to_u64() + sx.to_u64()) * 4
+                let didx = (dy.to_u64() * cw.to_u64() + dx.to_u64()) * 4
+                let sa = (img.pixels[sidx + 3].to_f32() / 255.0) * alpha_mul
+                let inv = 1.0 - sa
+                pixels[didx] = (img.pixels[sidx].to_f32() * sa + pixels[didx].to_f32() * inv).round().to_u8()
+                pixels[didx + 1] = (img.pixels[sidx + 1].to_f32() * sa + pixels[didx + 1].to_f32() * inv).round().to_u8()
+                pixels[didx + 2] = (img.pixels[sidx + 2].to_f32() * sa + pixels[didx + 2].to_f32() * inv).round().to_u8()
+                pixels[didx + 3] = ((sa + (pixels[didx + 3].to_f32() / 255.0) * inv) * 255.0).round().to_u8()
+            }
+        }
+    }
+    let res = try zonda.picture.RgbaImageBuffer.new(cw, ch, move pixels)
+    match move res {
+        .Ok(buf) => .Some(move buf),
+        .Err(_) => .None,
+    }
+}
+
+priv fn asset_path_of_layer(layer: zonda.doc.EvaluatedLayer) -> Option<str> {
+    match layer {
+        .Image(img) => .Some(img.asset_path.clone()),
+        .Filtered(f) => match f.source {
+            .Image(img) => .Some(img.asset_path.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn image_placement_of_layer(layer: zonda.doc.EvaluatedLayer) -> Option<(str, f32, f32, f32)> {
+    match layer {
+        .Image(img) => .Some((img.asset_path.clone(), img.transform.x, img.transform.y, img.opacity)),
+        .Filtered(f) => match f.source {
+            .Image(img) => .Some((img.asset_path.clone(), img.transform.x, img.transform.y, img.opacity)),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv const REFRESH_SIZE: u32 = 64u32
+priv const REFRESH_RED: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+priv const REFRESH_GREEN: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+priv const REFRESH_BLUE: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+
+priv const REFRESH_PASS_THROUGH_WGSL: str = """
+struct EffectUniforms {
+    control: vec4<f32>,
+    resolution: vec4<f32>,
+    p0: vec4<f32>,
+    p1: vec4<f32>,
+    p2: vec4<f32>,
+    p3: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> params: EffectUniforms;
+@group(1) @binding(0) var input_tex: texture_2d<f32>;
+@group(1) @binding(1) var input_sampler: sampler;
+@fragment
+fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let texel = textureSample(input_tex, input_sampler, uv);
+    let alpha = texel.a * params.control.y;
+    return vec4<f32>(texel.rgb * alpha, alpha);
+}
+"""
+
+priv fn make_solid_refresh_png(color: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let count = REFRESH_SIZE.to_u64() * REFRESH_SIZE.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4)
+    for _ in 0..count {
+        pixels.push(color[0])
+        pixels.push(color[1])
+        pixels.push(color[2])
+        pixels.push(color[3])
+    }
+    let img = zonda.picture.RgbaImageBuffer.new(REFRESH_SIZE, REFRESH_SIZE, move pixels)?
+    zonda.picture.encode_png_bytes(img)?
+}
+
+/// Replaces the image on disk via atomic rename so the file always gets a new inode/stamp
+/// regardless of filesystem mtime granularity.
+priv fn replace_image_file(path: str, color: [u8; 4]) needs { std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
+    let bytes = make_solid_refresh_png(color)?
+    let tmp = "$path.tmp"
+    std.sys.Fs.write(tmp, bytes)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn open_refresh_canvas(root: str, filters: u64) -> (ActiveStaticCanvas, str)
+    needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError } {
+    let source = std.path.join(root, "photo.png")
+    let red_png = make_solid_refresh_png(REFRESH_RED)?
+    std.sys.Fs.write(source, red_png)?
+
+    let proj_dir = std.path.join(root, "project")
+    std.sys.Fs.make_dir_all(std.path.join(proj_dir, "assets"))?
+    let project = zonda.doc.Project.new("Replaced Image", "2026-12-22T10:00:00Z")?
+    let media = zonda.doc.import_image_copy(proj_dir, source, "photo", .Some("photo.png"))?
+    let asset = std.path.join(proj_dir, media.asset_path)
+    project.media.insert(media.id.clone(), move media)
+
+    let layer = zonda.doc.Layer {
+        id: "photo-layer",
+        name: "Photo",
+        visible: true,
+        locked: false,
+        transform: zonda.doc.Transform2D {
+            x: REFRESH_SIZE.to_f32() / 2.0,
+            y: REFRESH_SIZE.to_f32() / 2.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+            rotation_deg: 0.0,
+        },
+        opacity: 1.0,
+        content: .Image { media_id: "photo" },
+    }
+    let page = zonda.doc.Page {
+        id: "page",
+        name: "Page",
+        width: REFRESH_SIZE,
+        height: REFRESH_SIZE,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: [move layer],
+    }
+    project.compositions.insert("comp", zonda.doc.Composition {
+        id: "comp",
+        name: "Comp",
+        body: .Static { pages: [move page] },
+    })
+
+    let .Some(canvas) = evaluate_active_static_canvas(proj_dir, project, 1, .None, .Some("comp"), .None) else {
+        fail zonda.doc.DocError.InvalidField { field: "canvas", reason: "expected active static canvas" }
+    }
+    if filters > 0 {
+        let .Some(last_layer) = canvas.scene.layers.try_pop() else {
+            fail zonda.doc.DocError.InvalidField { field: "layers", reason: "expected one image layer" }
+        }
+        let image = match move last_layer {
+            .Image(img) => move img,
+            _ => fail zonda.doc.DocError.InvalidField { field: "layers", reason: "expected image layer" },
+        }
+        let passes: Vec<zonda.doc.EvaluatedShaderPass> = []
+        for i in 0..filters {
+            passes.push(zonda.doc.EvaluatedShaderPass {
+                binding_id: "fx-$i",
+                shader_id: "pass-through",
+                kind: .Filter,
+                source: .Inline { wgsl: REFRESH_PASS_THROUGH_WGSL },
+                expected_sha256: .None,
+                uniform_params: [[0.0; 4]; 4],
+            })
+        }
+        canvas.scene.layers.push(.Filtered(zonda.doc.EvaluatedFilteredLayer {
+            source: .Image(move image),
+            filters: move passes,
+        }))
+    }
+    (move canvas, asset)
+}
+
+priv fn assert_all_pixels_equal(buf: zonda.picture.RgbaImageBuffer, expected: [u8; 4]) {
+    let i: u64 = 0
+    while i + 3 < buf.pixels.len() {
+        assert buf.pixels[i] == expected[0]
+        assert buf.pixels[i + 1] == expected[1]
+        assert buf.pixels[i + 2] == expected[2]
+        assert buf.pixels[i + 3] == expected[3]
+        i += 4
+    }
+}
+
+priv fn assert_canvas_follows_the_file(filters: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError } {
+    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-refresh-$filters-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(root)?
+    defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+    let (canvas, asset) = open_refresh_canvas(root, filters)?
+    let cache = ViewportImageCache.new()
+    let scene_key = "${canvas.project_dir}|${canvas.composition_id}|${canvas.page_id}|${canvas.revision}"
+
+    // Opened
+    cache.prepare_scene(canvas.project_dir, scene_key, canvas.scene)
+    let .Some(img0) = cache.compose_scene_rgba(canvas.scene) else { assert false; return }
+    assert_all_pixels_equal(img0, REFRESH_RED)
+
+    // Drawn again without a change (no disk stamp change)
+    assert !cache.image_files_changed(canvas.project_dir, canvas.scene.layers.view_of())
+    cache.prepare_scene(canvas.project_dir, scene_key, canvas.scene)
+    let .Some(img1) = cache.compose_scene_rgba(canvas.scene) else { assert false; return }
+    assert_all_pixels_equal(img1, REFRESH_RED)
+
+    // Replaced on disk at the SAME project revision -> canvas picks up green
+    replace_image_file(asset, REFRESH_GREEN)?
+    assert cache.image_files_changed(canvas.project_dir, canvas.scene.layers.view_of())
+    cache.prepare_scene(canvas.project_dir, scene_key, canvas.scene)
+    let .Some(img2) = cache.compose_scene_rgba(canvas.scene) else { assert false; return }
+    assert_all_pixels_equal(img2, REFRESH_GREEN)
+
+    // Replaced again -> canvas picks up blue
+    replace_image_file(asset, REFRESH_BLUE)?
+    cache.prepare_scene(canvas.project_dir, scene_key, canvas.scene)
+    let .Some(img3) = cache.compose_scene_rgba(canvas.scene) else { assert false; return }
+    assert_all_pixels_equal(img3, REFRESH_BLUE)
+}
+
+test "the canvas shows an image replaced on disk at the same revision" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        assert_canvas_follows_the_file(0)?
+    }
+}
+
+test "the canvas shows a filtered image replaced on disk at the same revision" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        assert_canvas_follows_the_file(1)?
+        assert_canvas_follows_the_file(2)?
+    }
+}
