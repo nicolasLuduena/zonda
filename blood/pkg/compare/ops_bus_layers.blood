@@ -1,0 +1,830 @@
+// Differential oracle operation `bus.layers` (Wave 3 E2):
+// Exercises all 9 static layer and static shape layer commands with commit, undo, redo,
+// compound transactions, variable-binding pruning, revision overflow, and corrupt-history replay.
+namespace zonda.compare
+
+priv const LAYER_SHA_1: str = "1111111111111111111111111111111111111111111111111111111111111111"
+priv const LAYER_SHA_2: str = "2222222222222222222222222222222222222222222222222222222222222222"
+priv const LAYER_SHA_3: str = "3333333333333333333333333333333333333333333333333333333333333333"
+priv const LAYER_SHA_4: str = "4444444444444444444444444444444444444444444444444444444444444444"
+
+priv fn bus_layers_ops() -> Vec<Op> {
+    [
+        Op { name: "bus.layers", ported: true, cases: 2000 },
+    ]
+}
+
+// Tracked layer kind: 0 = text, 1 = image, 2 = shape_rect, 3 = shape_ellipse, 4 = shape_line.
+priv struct LiveLayer {
+    id: str
+    kind: u8
+    locked: bool
+    visible: bool
+    bound: bool
+}
+
+priv struct LayerWorld {
+    p1: Vec<LiveLayer>
+    p2: Vec<LiveLayer>
+    c2_pa: Vec<LiveLayer>
+}
+
+priv fn world_page(w: LayerWorld, slot: u8) -> Vec<LiveLayer> {
+    match slot {
+        0u8 => w.p1.clone(),
+        1u8 => w.p2.clone(),
+        _ => w.c2_pa.clone(),
+    }
+}
+
+priv fn world_with_page(w: LayerWorld, slot: u8, move layers: Vec<LiveLayer>) -> LayerWorld {
+    match slot {
+        0u8 => LayerWorld { p1: move layers, p2: w.p2.clone(), c2_pa: w.c2_pa.clone() },
+        1u8 => LayerWorld { p1: w.p1.clone(), p2: move layers, c2_pa: w.c2_pa.clone() },
+        _ => LayerWorld { p1: w.p1.clone(), p2: w.p2.clone(), c2_pa: move layers },
+    }
+}
+
+priv fn slot_ids(slot: u8) -> (str, str) {
+    match slot {
+        0u8 => ("comp-static", "page-1"),
+        1u8 => ("comp-static", "page-2"),
+        _ => ("comp-static-2", "page-a"),
+    }
+}
+
+priv fn has_id_in_page(layers: Vec<LiveLayer>, id: str) -> bool {
+    for l in layers {
+        if l.id == id { return true }
+    }
+    false
+}
+
+priv fn insert_live(layers: Vec<LiveLayer>, idx: u64, move item: LiveLayer) -> Vec<LiveLayer> {
+    let out: Vec<LiveLayer> = Vec.with_capacity(layers.len() + 1)
+    for i in 0..idx { out.push(layers[i].clone()) }
+    out.push(move item)
+    for i in idx..layers.len() { out.push(layers[i].clone()) }
+    out
+}
+
+priv fn remove_live(layers: Vec<LiveLayer>, idx: u64) -> Vec<LiveLayer> {
+    let out: Vec<LiveLayer> = Vec.with_capacity(layers.len() - 1)
+    for i in 0..layers.len() {
+        if i != idx { out.push(layers[i].clone()) }
+    }
+    out
+}
+
+priv fn reorder_live(layers: Vec<LiveLayer>, from_idx: u64, to_idx: u64) -> Vec<LiveLayer> {
+    let moved = layers[from_idx].clone()
+    let without = remove_live(layers, from_idx)
+    insert_live(without, to_idx, move moved)
+}
+
+priv fn build_layers_project(mut r: std.rand.Rng) -> (str, LayerWorld) {
+    let with_bindings = r.below(10) < 7
+    let media = "\"m-img1\":{\"id\":\"m-img1\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/img1.png\",\"sha256\":\"$LAYER_SHA_1\",\"size_bytes\":1024,\"width\":400,\"height\":300},\"m-img2\":{\"id\":\"m-img2\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/img2.png\",\"sha256\":\"$LAYER_SHA_2\",\"size_bytes\":2048,\"width\":640,\"height\":480},\"m-vid1\":{\"id\":\"m-vid1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/clip.mp4\",\"sha256\":\"$LAYER_SHA_3\",\"size_bytes\":8192,\"width\":1280,\"height\":720,\"duration\":1411200000},\"m-aud1\":{\"id\":\"m-aud1\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/bed.wav\",\"sha256\":\"$LAYER_SHA_4\",\"size_bytes\":4096,\"width\":0,\"height\":0,\"duration\":1411200000},\"m-font1\":{\"id\":\"m-font1\",\"kind\":\"font\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/inter.ttf\",\"sha256\":\"$LAYER_SHA_1\",\"size_bytes\":4096,\"width\":0,\"height\":0}"
+
+    let variables = "\"color.accent\":{\"id\":\"color.accent\",\"name\":\"Accent\",\"value\":{\"type\":\"color\",\"value\":{\"r\":0.9,\"g\":0.6,\"b\":0.2,\"a\":1.0}}},\"color.border\":{\"id\":\"color.border\",\"name\":\"Border\",\"value\":{\"type\":\"color\",\"value\":{\"r\":0.2,\"g\":0.7,\"b\":0.8,\"a\":1.0}}},\"scalar.op\":{\"id\":\"scalar.op\",\"name\":\"Opacity\",\"value\":{\"type\":\"scalar\",\"value\":0.75}}"
+
+    let bindings = if with_bindings {
+        ",\"variable_bindings\":[{\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-img\",\"property\":\"opacity\",\"variable_id\":\"scalar.op\"},{\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-shape\",\"property\":\"shape_fill_color\",\"variable_id\":\"color.accent\"},{\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-shape\",\"property\":\"shape_stroke_color\",\"variable_id\":\"color.border\"},{\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"property\":\"text_color\",\"variable_id\":\"color.accent\"}]"
+    } else {
+        ""
+    }
+
+    let tr_id = "{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let l_text = "{\"id\":\"l-text\",\"name\":\"Title\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":{\"x\":200.0,\"y\":60.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"text\",\"text\":\"Hello\",\"language\":\"en\",\"style\":{\"font_family\":\"sans-serif\",\"font_size\":28.0,\"font_weight\":700,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"center\",\"max_width\":300.0}}}"
+    let l_img = "{\"id\":\"l-img\",\"name\":\"Hero\",\"visible\":true,\"locked\":false,\"opacity\":0.9,\"transform\":$tr_id,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}"
+    let l_shape = "{\"id\":\"l-shape\",\"name\":\"Card\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":{\"x\":120.0,\"y\":140.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"rect\",\"width\":200.0,\"height\":100.0,\"corner_radius\":12.0},\"fill\":{\"kind\":\"solid\",\"r\":0.2,\"g\":0.3,\"b\":0.4,\"a\":1.0},\"stroke\":{\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"width\":2.0}}}"
+    let l_locked = "{\"id\":\"l-locked\",\"name\":\"Locked Badge\",\"visible\":true,\"locked\":true,\"opacity\":0.8,\"transform\":$tr_id,\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"ellipse\",\"width\":80.0,\"height\":60.0},\"fill\":{\"kind\":\"solid\",\"r\":0.5,\"g\":0.5,\"b\":0.5,\"a\":1.0}}}"
+
+    let l_p2 = "{\"id\":\"l-p2\",\"name\":\"Divider\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr_id,\"content\":{\"kind\":\"shape\",\"geometry\":{\"primitive\":\"line\",\"x2\":120.0,\"y2\":0.0},\"fill\":{\"kind\":\"none\"},\"stroke\":{\"color\":{\"r\":0.8,\"g\":0.8,\"b\":0.8,\"a\":1.0},\"width\":3.0}}}"
+    let l_c2 = "{\"id\":\"l-c2\",\"name\":\"Alt Text\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr_id,\"content\":{\"kind\":\"text\",\"text\":\"Alt\",\"language\":\"en-US\",\"style\":{\"font_family\":\"sans-serif\",\"font_size\":20.0,\"font_weight\":400,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"left\"}}}"
+
+    let page1 = "{\"id\":\"page-1\",\"name\":\"Page 1\",\"width\":400,\"height\":300,\"background\":{\"r\":0.1,\"g\":0.1,\"b\":0.1,\"a\":1.0},\"layers\":[$l_text,$l_img,$l_shape,$l_locked]}"
+    let page2 = "{\"id\":\"page-2\",\"name\":\"Page 2\",\"width\":400,\"height\":300,\"background\":{\"r\":0.2,\"g\":0.2,\"b\":0.2,\"a\":1.0},\"layers\":[$l_p2]}"
+    let comp_static = "\"comp-static\":{\"id\":\"comp-static\",\"name\":\"Static Poster\",\"body\":{\"kind\":\"static\",\"pages\":[$page1,$page2]}}"
+
+    let page_a = "{\"id\":\"page-a\",\"name\":\"Page A\",\"width\":320,\"height\":240,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[$l_c2]}"
+    let comp_static_2 = "\"comp-static-2\":{\"id\":\"comp-static-2\",\"name\":\"Alt Poster\",\"body\":{\"kind\":\"static\",\"pages\":[$page_a]}}"
+
+    let comp_timed = "\"comp-timed\":{\"id\":\"comp-timed\",\"name\":\"Timed Cut\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":400,\"height\":300,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1411200000,\"tracks\":[]}}}"
+
+    let proj = "{\"schema_version\":1,\"title\":\"Layers Lab ${r.below(1000)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$media},\"variables\":{$variables}$bindings,\"compositions\":{$comp_static,$comp_static_2,$comp_timed},\"ext\":{}}"
+
+    let world = LayerWorld {
+        p1: [
+            LiveLayer { id: "l-text", kind: 0u8, locked: false, visible: true, bound: with_bindings },
+            LiveLayer { id: "l-img", kind: 1u8, locked: false, visible: true, bound: with_bindings },
+            LiveLayer { id: "l-shape", kind: 2u8, locked: false, visible: true, bound: with_bindings },
+            LiveLayer { id: "l-locked", kind: 3u8, locked: true, visible: true, bound: false },
+        ],
+        p2: [
+            LiveLayer { id: "l-p2", kind: 4u8, locked: false, visible: true, bound: false },
+        ],
+        c2_pa: [
+            LiveLayer { id: "l-c2", kind: 0u8, locked: false, visible: true, bound: false },
+        ],
+    }
+    (proj, move world)
+}
+
+priv fn generate_bus_layers(mut r: std.rand.Rng, _samples: Map<str, str>) -> str {
+    let (project_text, world) = build_layers_project(mut r)
+    let special = r.below(100)
+    if special == 0 {
+        // RevisionOverflow at u64::MAX.
+        let tx = "{\"label\":\"Overflow commit\",\"commands\":[{\"type\":\"set_layer_visibility\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"visible\":false}]}"
+        return "{\"project\":${std.json.encode(project_text)},\"revision\":18446744073709551615,\"steps\":[{\"commit\":${std.json.encode(tx)},\"at\":\"2026-01-01T00:00:01Z\"}]}"
+    }
+    if special < 6 {
+        // CorruptHistory replay coverage across all 7 layer DiffOps + DocumentReplaced.
+        return generate_corrupt_history_case(mut r, project_text)
+    }
+
+    let undo_worlds: Vec<LayerWorld> = []
+    let redo_worlds: Vec<LayerWorld> = []
+    let step_count = r.below(8) + 2
+    let steps: Vec<str> = []
+    let next_id: u64 = 1
+
+    for step_idx in 0..step_count {
+        let ts = "2026-01-01T00:00:${layers_two_digits(step_idx + 1)}Z"
+        let roll = r.below(1000)
+        if roll < 460 {
+            let (tx_json, next_world, used) = make_valid_layer_tx(mut r, world, next_id)
+            next_id += used
+            undo_worlds.push(world.clone())
+            redo_worlds.clear()
+            world = move next_world
+            steps.push("{\"commit\":${std.json.encode(tx_json)},\"at\":\"$ts\"}")
+        } else if roll < 620 {
+            if !undo_worlds.is_empty() {
+                redo_worlds.push(world.clone())
+                let prev = undo_worlds[undo_worlds.len() - 1].clone()
+                undo_worlds = undo_worlds.slice(0, undo_worlds.len() - 1)
+                world = move prev
+            }
+            steps.push("\"undo\"")
+        } else if roll < 740 {
+            if !redo_worlds.is_empty() {
+                undo_worlds.push(world.clone())
+                let next_w = redo_worlds[redo_worlds.len() - 1].clone()
+                redo_worlds = redo_worlds.slice(0, redo_worlds.len() - 1)
+                world = move next_w
+            }
+            steps.push("\"redo\"")
+        } else if roll < 790 {
+            let tx = make_layer_not_found_tx(mut r, world, next_id)
+            next_id += 1
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 835 {
+            let tx = make_layer_dup_id_tx(mut r, world)
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 880 {
+            let tx = make_layer_oob_tx(mut r, world, next_id)
+            next_id += 1
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 925 {
+            let tx = make_layer_locked_tx(mut r, world)
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 965 {
+            let (step_str, used) = make_layer_doc_err_step(mut r, world, next_id, ts)
+            next_id += used
+            steps.push(step_str)
+        } else {
+            steps.push(make_layer_proto_err_step(mut r, ts))
+        }
+    }
+
+    // In ~15% of cases, unwind all commits via undo then replay via redo to stress round-trip identity.
+    if r.below(7) == 0 && !undo_worlds.is_empty() {
+        let depth = undo_worlds.len()
+        for _ in 0..depth {
+            steps.push("\"undo\"")
+        }
+        for _ in 0..depth {
+            steps.push("\"redo\"")
+        }
+    }
+
+    "{\"project\":${std.json.encode(project_text)},\"steps\":[${std.text.join(steps, ",")}]}"
+}
+
+priv fn layers_two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn pick_transform_json(mut r: std.rand.Rng) -> str {
+    let xs = ["-42.5", "0.0", "123.456", "200.0", "350.25"]
+    let ys = ["-78.901", "0.0", "50.5", "160.0", "240.0"]
+    let sxs = ["0.5", "1.0", "1.35", "-1.0", "2.0"]
+    let sys = ["0.72", "1.0", "1.5", "-0.5", "2.25"]
+    let rots = ["-45.0", "0.0", "15.0", "27.5", "180.0"]
+    let x = xs[r.below(5)]
+    let y = ys[r.below(5)]
+    let sx = sxs[r.below(5)]
+    let sy = sys[r.below(5)]
+    let rot = rots[r.below(5)]
+    "{\"x\":$x,\"y\":$y,\"scale_x\":$sx,\"scale_y\":$sy,\"rotation_deg\":$rot}"
+}
+
+priv fn pick_color_json(mut r: std.rand.Rng) -> str {
+    let palette = [
+        "{\"r\":0.9,\"g\":0.6,\"b\":0.2,\"a\":1.0}",
+        "{\"r\":0.2,\"g\":0.7,\"b\":0.8,\"a\":1.0}",
+        "{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0}",
+        "{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":0.5}",
+        "{\"r\":0.3,\"g\":0.4,\"b\":0.9,\"a\":0.85}",
+    ]
+    palette[r.below(5)].clone()
+}
+
+priv fn pick_shape_fill_json(mut r: std.rand.Rng) -> str {
+    match r.below(3) {
+        0 => "{\"kind\":\"none\"}",
+        1 => {
+            let cs = [
+                "{\"kind\":\"solid\",\"r\":0.9,\"g\":0.6,\"b\":0.2,\"a\":1.0}",
+                "{\"kind\":\"solid\",\"r\":0.2,\"g\":0.7,\"b\":0.8,\"a\":1.0}",
+                "{\"kind\":\"solid\",\"r\":0.1,\"g\":0.2,\"b\":0.3,\"a\":0.75}",
+            ]
+            cs[r.below(3)].clone()
+        },
+        _ => {
+            let c1 = pick_color_json(mut r)
+            let c2 = pick_color_json(mut r)
+            let ang = if r.below(2) == 0 { "30.0" } else { "135.5" }
+            "{\"kind\":\"linear_gradient\",\"angle_deg\":$ang,\"stops\":[{\"offset\":0.0,\"color\":$c1},{\"offset\":1.0,\"color\":$c2}]}"
+        },
+    }
+}
+
+priv fn pick_shape_geom_json(mut r: std.rand.Rng) -> (str, u8) {
+    match r.below(3) {
+        0 => {
+            let rad = if r.below(2) == 0 { "0.0" } else { "12.0" }
+            ("{\"primitive\":\"rect\",\"width\":120.0,\"height\":80.0,\"corner_radius\":$rad}", 2u8)
+        },
+        1 => ("{\"primitive\":\"ellipse\",\"width\":90.0,\"height\":60.0}", 3u8),
+        _ => ("{\"primitive\":\"line\",\"x2\":100.0,\"y2\":-20.0}", 4u8),
+    }
+}
+
+priv fn pick_shape_json(mut r: std.rand.Rng) -> (str, u8) {
+    let (geom, kind) = pick_shape_geom_json(mut r)
+    let fill = pick_shape_fill_json(mut r)
+    let stroke = if r.below(2) == 0 {
+        ",\"stroke\":{\"color\":${pick_color_json(mut r)},\"width\":2.5}"
+    } else {
+        ""
+    }
+    ("{\"geometry\":$geom,\"fill\":$fill$stroke}", kind)
+}
+
+priv fn pick_layer_content_json(mut r: std.rand.Rng) -> (str, u8) {
+    match r.below(3) {
+        0 => {
+            let lang = if r.below(2) == 0 { "en" } else { "es-AR" }
+            let col = pick_color_json(mut r)
+            ("{\"kind\":\"text\",\"text\":\"Copy ${r.below(100)}\",\"language\":\"$lang\",\"style\":{\"font_family\":\"sans-serif\",\"font_size\":24.0,\"font_weight\":600,\"color\":$col,\"alignment\":\"left\"}}", 0u8)
+        },
+        1 => {
+            let mids = ["m-img1", "m-img2", "m-vid1"]
+            let mid = mids[r.below(3)]
+            ("{\"kind\":\"image\",\"media_id\":\"$mid\"}", 1u8)
+        },
+        _ => {
+            let (geom, kind) = pick_shape_geom_json(mut r)
+            let fill = pick_shape_fill_json(mut r)
+            let stroke = if r.below(2) == 0 {
+                ",\"stroke\":{\"color\":${pick_color_json(mut r)},\"width\":3.0}"
+            } else {
+                ""
+            }
+            ("{\"kind\":\"shape\",\"geometry\":$geom,\"fill\":$fill$stroke}", kind)
+        },
+    }
+}
+
+priv fn pick_fresh_layer_id(mut r: std.rand.Rng, page: Vec<LiveLayer>, slot: u8, seq: u64) -> str {
+    // Occasionally reuse a layer id that exists ONLY on another page/composition to catch over-broad duplicate checks.
+    if r.below(5) == 0 {
+        let cross: Vec<str> = match slot {
+            0u8 => ["l-p2", "l-c2"],
+            1u8 => ["l-text", "l-img", "l-shape", "l-c2"],
+            _ => ["l-text", "l-p2"],
+        }
+        let candidate = cross[r.below(cross.len())]
+        if !has_id_in_page(page, candidate) {
+            return candidate.clone()
+        }
+    }
+    "gen-l-$seq"
+}
+
+priv fn make_valid_layer_tx(
+    mut r: std.rand.Rng,
+    world: LayerWorld,
+    base_id: u64,
+) -> (str, LayerWorld, u64) {
+    let working = world.clone()
+    let cmd_count: u64 = if r.below(4) == 0 { 2 } else { 1 }
+    let cmds: Vec<str> = []
+    let used: u64 = 0
+
+    for _ in 0..cmd_count {
+        let (cmd_json, next_w, id_inc) = make_one_valid_cmd(mut r, working, base_id + used)
+        cmds.push(cmd_json)
+        working = move next_w
+        used += id_inc
+    }
+    ("{\"label\":\"Layer edit\",\"commands\":[${std.text.join(cmds, ",")}]}", move working, used)
+}
+
+priv fn make_one_valid_cmd(
+    mut r: std.rand.Rng,
+    world: LayerWorld,
+    seq: u64,
+) -> (str, LayerWorld, u64) {
+    let slot: u8 = match r.below(10) {
+        0 | 1 => 1u8,
+        2 => 2u8,
+        _ => 0u8,
+    }
+    let (comp_id, page_id) = slot_ids(slot)
+    let page = world_page(world, slot)
+    let choice = r.below(9)
+
+    // 0: add_layer
+    if choice == 0 || page.is_empty() {
+        let lid = pick_fresh_layer_id(mut r, page, slot, seq)
+        let (content_json, kind) = pick_layer_content_json(mut r)
+        let locked = r.below(4) == 0
+        let visible = r.below(5) != 0
+        let tr = pick_transform_json(mut r)
+        let len = page.len()
+        let (idx_field, insert_at) = match r.below(4) {
+            0 => ("", len),
+            1 => (",\"index\":0", 0u64),
+            2 => (",\"index\":$len", len),
+            _ => {
+                let mid = if len > 0 { r.below(len + 1) } else { 0 }
+                (",\"index\":$mid", mid)
+            },
+        }
+        let layer_json = "{\"id\":\"$lid\",\"name\":\"Layer $seq\",\"visible\":$visible,\"locked\":$locked,\"opacity\":0.85,\"transform\":$tr,\"content\":$content_json}"
+        let cmd = "{\"type\":\"add_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer\":$layer_json$idx_field}"
+        let next_page = insert_live(page, insert_at, LiveLayer { id: lid, kind, locked, visible, bound: false })
+        return (cmd, world_with_page(world, slot, move next_page), 1)
+    }
+
+    // 1: add_shape_layer
+    if choice == 1 {
+        let lid = pick_fresh_layer_id(mut r, page, slot, seq)
+        let (shape_json, kind) = pick_shape_json(mut r)
+        let locked = r.below(4) == 0
+        let visible = r.below(5) != 0
+        let tr = pick_transform_json(mut r)
+        let len = page.len()
+        let (idx_field, insert_at) = match r.below(3) {
+            0 => ("", len),
+            1 => (",\"index\":0", 0u64),
+            _ => {
+                let pos = r.below(len + 1)
+                (",\"index\":$pos", pos)
+            },
+        }
+        let cmd = "{\"type\":\"add_shape_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$lid\",\"name\":\"Shape $seq\",\"visible\":$visible,\"locked\":$locked,\"opacity\":0.95,\"transform\":$tr,\"shape\":$shape_json$idx_field}"
+        let next_page = insert_live(page, insert_at, LiveLayer { id: lid, kind, locked, visible, bound: false })
+        return (cmd, world_with_page(world, slot, move next_page), 1)
+    }
+
+    // 2: set_layer_visibility (allowed on BOTH locked and unlocked layers!)
+    if choice == 2 {
+        let li = r.below(page.len())
+        let target = page[li].clone()
+        let next_vis = if r.below(5) == 0 { target.visible } else { !target.visible }
+        let cmd = "{\"type\":\"set_layer_visibility\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"${target.id}\",\"visible\":$next_vis}"
+        page[li] = LiveLayer { id: target.id, kind: target.kind, locked: target.locked, visible: next_vis, bound: target.bound }
+        return (cmd, world_with_page(world, slot, move page), 0)
+    }
+
+    // 3: set_layer_lock
+    if choice == 3 {
+        let li = r.below(page.len())
+        let target = page[li].clone()
+        let next_locked = if r.below(5) == 0 { target.locked } else { !target.locked }
+        let cmd = "{\"type\":\"set_layer_lock\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"${target.id}\",\"locked\":$next_locked}"
+        page[li] = LiveLayer { id: target.id, kind: target.kind, locked: next_locked, visible: target.visible, bound: target.bound }
+        return (cmd, world_with_page(world, slot, move page), 0)
+    }
+
+    // Remaining commands require an unlocked layer; find one or fall back to unlocking a locked layer.
+    let unlocked_indices: Vec<u64> = []
+    for i in 0..page.len() {
+        if !page[i].locked { unlocked_indices.push(i) }
+    }
+    if unlocked_indices.is_empty() {
+        let li = r.below(page.len())
+        let target = page[li].clone()
+        let cmd = "{\"type\":\"set_layer_lock\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"${target.id}\",\"locked\":false}"
+        page[li] = LiveLayer { id: target.id, kind: target.kind, locked: false, visible: target.visible, bound: target.bound }
+        return (cmd, world_with_page(world, slot, move page), 0)
+    }
+
+    // 4: transform_layer
+    if choice == 4 {
+        let li = unlocked_indices[r.below(unlocked_indices.len())]
+        let target = page[li].clone()
+        let tr = pick_transform_json(mut r)
+        let cmd = "{\"type\":\"transform_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"${target.id}\",\"transform\":$tr}"
+        return (cmd, world.clone(), 0)
+    }
+
+    // 5: reorder_layer (forward, backward, or same-index)
+    if choice == 5 {
+        let li = unlocked_indices[r.below(unlocked_indices.len())]
+        let target = page[li].clone()
+        let to_idx = r.below(page.len())
+        let cmd = "{\"type\":\"reorder_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"${target.id}\",\"to_index\":$to_idx}"
+        let next_page = reorder_live(page, li, to_idx)
+        return (cmd, world_with_page(world, slot, move next_page), 0)
+    }
+
+    // 6: update_layer (partial fields; only switch content kind when layer is not variable-bound)
+    if choice == 6 {
+        let li = unlocked_indices[r.below(unlocked_indices.len())]
+        let target = page[li].clone()
+        let fields: Vec<str> = [
+            "\"type\":\"update_layer\"",
+            "\"composition_id\":\"$comp_id\"",
+            "\"page_id\":\"$page_id\"",
+            "\"layer_id\":\"${target.id}\"",
+        ]
+        if r.below(2) == 0 {
+            fields.push("\"name\":\"Renamed $seq\"")
+        }
+        if r.below(2) == 0 {
+            let ops = ["0.0", "0.25", "0.65", "1.0"]
+            fields.push("\"opacity\":${ops[r.below(4)]}")
+        }
+        if r.below(2) == 0 {
+            fields.push("\"transform\":${pick_transform_json(mut r)}")
+        }
+        let next_kind = target.kind
+        if !target.bound && r.below(2) == 0 {
+            let (content_json, k) = pick_layer_content_json(mut r)
+            fields.push("\"content\":$content_json")
+            next_kind = k
+        }
+        let cmd = "{${std.text.join(fields, ",")}}"
+        page[li] = LiveLayer { id: target.id, kind: next_kind, locked: target.locked, visible: target.visible, bound: target.bound }
+        return (cmd, world_with_page(world, slot, move page), 0)
+    }
+
+    // 7: update_shape_layer (only on unlocked shape layers)
+    if choice == 7 {
+        let shape_indices: Vec<u64> = []
+        for idx in unlocked_indices {
+            if page[idx].kind >= 2u8 { shape_indices.push(idx) }
+        }
+        if !shape_indices.is_empty() {
+            let li = shape_indices[r.below(shape_indices.len())]
+            let target = page[li].clone()
+            let fields: Vec<str> = [
+                "\"type\":\"update_shape_layer\"",
+                "\"composition_id\":\"$comp_id\"",
+                "\"page_id\":\"$page_id\"",
+                "\"layer_id\":\"${target.id}\"",
+            ]
+            let next_kind = target.kind
+            if r.below(2) == 0 {
+                let (geom, k) = pick_shape_geom_json(mut r)
+                fields.push("\"geometry\":$geom")
+                next_kind = k
+            }
+            if r.below(2) == 0 {
+                fields.push("\"fill\":${pick_shape_fill_json(mut r)}")
+            }
+            match r.below(3) {
+                0 => fields.push("\"stroke\":{\"action\":\"clear\"}"),
+                1 => fields.push("\"stroke\":{\"action\":\"set\",\"stroke\":{\"color\":${pick_color_json(mut r)},\"width\":4.0}}"),
+                _ => {},
+            }
+            // Apply corner_radius only when the resulting geometry is a Rect (also covers Ellipse -> Rect + corner_radius!).
+            if next_kind == 2u8 && r.below(2) == 0 {
+                let rad = if r.below(2) == 0 { "16.0" } else { "0.0" }
+                fields.push("\"corner_radius\":$rad")
+            }
+            let cmd = "{${std.text.join(fields, ",")}}"
+            page[li] = LiveLayer { id: target.id, kind: next_kind, locked: target.locked, visible: target.visible, bound: target.bound }
+            return (cmd, world_with_page(world, slot, move page), 0)
+        }
+    }
+
+    // 8 (or fallback): remove_layer (exercises both unbound LayerAdded inverse and bound DocumentReplaced inverse!)
+    let li = unlocked_indices[r.below(unlocked_indices.len())]
+    let target = page[li].clone()
+    let cmd = "{\"type\":\"remove_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"${target.id}\"}"
+    let next_page = remove_live(page, li)
+    (cmd, world_with_page(world, slot, move next_page), 0)
+}
+
+priv fn make_layer_not_found_tx(mut r: std.rand.Rng, world: LayerWorld, seq: u64) -> str {
+    let (comp_id, page_id, layer_id) = match r.below(3) {
+        0 => ("comp-missing", "page-1", "l-text"),
+        1 => ("comp-static", "page-missing", "l-text"),
+        _ => ("comp-static", "page-1", "layer-missing-$seq"),
+    }
+    let _ = world
+    let tr = pick_transform_json(mut r)
+    let cmd = match r.below(8) {
+        0 => "{\"type\":\"add_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer\":{\"id\":\"nf-$seq\",\"name\":\"NF\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}}",
+        1 => "{\"type\":\"transform_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\",\"transform\":$tr}",
+        2 => "{\"type\":\"reorder_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\",\"to_index\":0}",
+        3 => "{\"type\":\"set_layer_visibility\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\",\"visible\":false}",
+        4 => "{\"type\":\"set_layer_lock\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\",\"locked\":true}",
+        5 => "{\"type\":\"update_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\",\"name\":\"Nope\"}",
+        6 => "{\"type\":\"remove_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\"}",
+        _ => "{\"type\":\"update_shape_layer\",\"composition_id\":\"$comp_id\",\"page_id\":\"$page_id\",\"layer_id\":\"$layer_id\",\"fill\":{\"kind\":\"none\"}}",
+    }
+    "{\"label\":\"NotFound check\",\"commands\":[$cmd]}"
+}
+
+priv fn make_layer_dup_id_tx(mut r: std.rand.Rng, world: LayerWorld) -> str {
+    let tr = pick_transform_json(mut r)
+    let (shape_json, _) = pick_shape_json(mut r)
+    if !world.p1.is_empty() && r.below(3) != 0 {
+        let existing_id = world.p1[r.below(world.p1.len())].id.clone()
+        let cmd = if r.below(2) == 0 {
+            "{\"type\":\"add_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer\":{\"id\":\"$existing_id\",\"name\":\"Dup\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}}"
+        } else {
+            "{\"type\":\"add_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$existing_id\",\"name\":\"DupShape\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"shape\":$shape_json}"
+        }
+        return "{\"label\":\"Dup id\",\"commands\":[$cmd]}"
+    }
+    // Compound duplicate within the same transaction.
+    let c1 = "{\"type\":\"add_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-2\",\"layer_id\":\"dup-tx-id\",\"name\":\"First\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"shape\":$shape_json}"
+    let c2 = "{\"type\":\"add_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-2\",\"layer_id\":\"dup-tx-id\",\"name\":\"Second\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"shape\":$shape_json}"
+    "{\"label\":\"Dup in same tx\",\"commands\":[$c1,$c2]}"
+}
+
+priv fn make_layer_oob_tx(mut r: std.rand.Rng, world: LayerWorld, seq: u64) -> str {
+    let tr = pick_transform_json(mut r)
+    let (shape_json, _) = pick_shape_json(mut r)
+    let len = world.p1.len()
+    let oob_add = len + 1 + r.below(3)
+    match r.below(3) {
+        0 => {
+            let cmd = "{\"type\":\"add_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer\":{\"id\":\"oob-$seq\",\"name\":\"OOB\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}},\"index\":$oob_add}"
+            "{\"label\":\"OOB add\",\"commands\":[$cmd]}"
+        },
+        1 => {
+            let cmd = "{\"type\":\"add_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"oob-s-$seq\",\"name\":\"OOB Shape\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"shape\":$shape_json,\"index\":$oob_add}"
+            "{\"label\":\"OOB shape add\",\"commands\":[$cmd]}"
+        },
+        _ => {
+            // Pick any layer (including locked!) to test OOB-before-locked precedence in ReorderLayer.
+            if !world.p1.is_empty() {
+                let lid = world.p1[r.below(world.p1.len())].id.clone()
+                let cmd = "{\"type\":\"reorder_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\",\"to_index\":$len}"
+                "{\"label\":\"OOB reorder\",\"commands\":[$cmd]}"
+            } else {
+                let cmd = "{\"type\":\"add_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer\":{\"id\":\"oob-$seq\",\"name\":\"OOB\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}},\"index\":1}"
+                "{\"label\":\"OOB add empty\",\"commands\":[$cmd]}"
+            }
+        },
+    }
+}
+
+priv fn make_layer_locked_tx(mut r: std.rand.Rng, world: LayerWorld) -> str {
+    let locked_idx: Option<u64> = for i in 0..world.p1.len() {
+        if world.p1[i].locked { break .Some(i) }
+    } else {
+        .None
+    }
+    let tr = pick_transform_json(mut r)
+    match locked_idx {
+        .Some(li) => {
+            let lid = world.p1[li].id.clone()
+            let cmd = match r.below(5) {
+                0 => "{\"type\":\"transform_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\",\"transform\":$tr}",
+                1 => "{\"type\":\"reorder_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\",\"to_index\":0}",
+                2 => "{\"type\":\"update_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\",\"name\":\"Blocked\"}",
+                3 => "{\"type\":\"remove_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\"}",
+                _ => "{\"type\":\"update_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\",\"fill\":{\"kind\":\"none\"}}",
+            }
+            "{\"label\":\"Locked reject\",\"commands\":[$cmd]}"
+        },
+        .None => {
+            // Compound tx: lock a layer then immediately try to mutate it.
+            let lid = if !world.p1.is_empty() { world.p1[0].id.clone() } else { "l-p2" }
+            let pid = if !world.p1.is_empty() { "page-1" } else { "page-2" }
+            let c1 = "{\"type\":\"set_layer_lock\",\"composition_id\":\"comp-static\",\"page_id\":\"$pid\",\"layer_id\":\"$lid\",\"locked\":true}"
+            let c2 = "{\"type\":\"update_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"$pid\",\"layer_id\":\"$lid\",\"fill\":{\"kind\":\"none\"}}"
+            "{\"label\":\"Lock then mutate\",\"commands\":[$c1,$c2]}"
+        },
+    }
+}
+
+priv fn make_layer_doc_err_step(mut r: std.rand.Rng, world: LayerWorld, seq: u64, ts: str) -> (str, u64) {
+    let tr = pick_transform_json(mut r)
+    match r.below(9) {
+        0 => {
+            // Timed composition rejected for static layer commands -> Doc.InvalidField (composition_id).
+            let cmd = match r.below(3) {
+                0 => "{\"type\":\"add_layer\",\"composition_id\":\"comp-timed\",\"page_id\":\"page-1\",\"layer\":{\"id\":\"t-$seq\",\"name\":\"Bad\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}}",
+                1 => "{\"type\":\"set_layer_visibility\",\"composition_id\":\"comp-timed\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"visible\":false}",
+                _ => "{\"type\":\"remove_layer\",\"composition_id\":\"comp-timed\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\"}",
+            }
+            let tx = "{\"label\":\"Timed comp\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 1)
+        },
+        1 => {
+            // Image layer referencing missing SmartMedia -> Doc.MissingReference.
+            let target_comp = if r.below(2) == 0 { "comp-static" } else { "comp-missing" }
+            let cmd = "{\"type\":\"add_layer\",\"composition_id\":\"$target_comp\",\"page_id\":\"page-1\",\"layer\":{\"id\":\"miss-m-$seq\",\"name\":\"Missing Media\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-does-not-exist\"}}}"
+            let tx = "{\"label\":\"Missing media\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 1)
+        },
+        2 => {
+            // Image layer referencing audio or font SmartMedia -> Doc.InvalidField.
+            let bad_m = if r.below(2) == 0 { "m-aud1" } else { "m-font1" }
+            let cmd = "{\"type\":\"add_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer\":{\"id\":\"bad-m-$seq\",\"name\":\"Wrong Media\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"$bad_m\"}}}"
+            let tx = "{\"label\":\"Wrong media kind\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 1)
+        },
+        3 => {
+            // update_shape_layer on an unlocked Text or Image layer -> Doc.InvalidField (command.layer_id).
+            let target: Option<str> = for l in world.p1 {
+                if !l.locked && l.kind < 2u8 { break .Some(l.id.clone()) }
+            } else {
+                .None
+            }
+            let (cid, pid, lid) = match target {
+                .Some(id) => ("comp-static", "page-1", id),
+                .None => ("comp-static-2", "page-a", "l-c2"),
+            }
+            let cmd = "{\"type\":\"update_shape_layer\",\"composition_id\":\"$cid\",\"page_id\":\"$pid\",\"layer_id\":\"$lid\",\"fill\":{\"kind\":\"none\"}}"
+            let tx = "{\"label\":\"Shape update on non-shape\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 0)
+        },
+        4 => {
+            // update_shape_layer setting corner_radius on a Line (or switching Rect -> Ellipse + corner_radius).
+            let cmd = "{\"type\":\"update_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-2\",\"layer_id\":\"l-p2\",\"geometry\":{\"primitive\":\"ellipse\",\"width\":80.0,\"height\":60.0},\"corner_radius\":8.0}"
+            let tx = "{\"label\":\"Corner radius on ellipse\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 0)
+        },
+        5 => {
+            // update_shape_layer setting corner_radius > 0.5 * min(width, height) -> Doc.InvalidField (shape.geometry.corner_radius).
+            let c1 = "{\"type\":\"add_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-2\",\"layer_id\":\"tiny-r-$seq\",\"name\":\"Tiny\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":20.0,\"height\":10.0,\"corner_radius\":2.0},\"fill\":{\"kind\":\"none\"}}}"
+            let c2 = "{\"type\":\"update_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-2\",\"layer_id\":\"tiny-r-$seq\",\"corner_radius\":9.0}"
+            let tx = "{\"label\":\"Corner radius too large\",\"commands\":[$c1,$c2]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 1)
+        },
+        6 => {
+            // update_layer changing bound Text layer to Image -> Doc.UnsupportedBindingTarget!
+            let target: Option<str> = for l in world.p1 {
+                if !l.locked && l.bound && (l.kind == 0u8 || l.kind >= 2u8) {
+                    break .Some(l.id.clone())
+                }
+            } else {
+                .None
+            }
+            match target {
+                .Some(lid) => {
+                    let cmd = "{\"type\":\"update_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"$lid\",\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}"
+                    let tx = "{\"label\":\"Break variable binding\",\"commands\":[$cmd]}"
+                    ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 0)
+                },
+                .None => {
+                    let cmd = "{\"type\":\"set_layer_visibility\",\"composition_id\":\"comp-timed\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"visible\":false}"
+                    let tx = "{\"label\":\"Timed comp fallback\",\"commands\":[$cmd]}"
+                    ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 0)
+                },
+            }
+        },
+        7 => {
+            // Blank timestamp on commit -> Doc.InvalidField (updated_at).
+            let cmd = "{\"type\":\"set_layer_visibility\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"visible\":true}"
+            let tx = "{\"label\":\"Blank ts\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"   \"}", 0)
+        },
+        _ => {
+            // update_layer with missing SmartMedia -> Doc.MissingReference.
+            let cmd = "{\"type\":\"update_layer\",\"composition_id\":\"comp-static-2\",\"page_id\":\"page-a\",\"layer_id\":\"l-c2\",\"content\":{\"kind\":\"image\",\"media_id\":\"m-missing-upd\"}}"
+            let tx = "{\"label\":\"Update missing media\",\"commands\":[$cmd]}"
+            ("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}", 0)
+        },
+    }
+}
+
+priv fn make_layer_proto_err_step(mut r: std.rand.Rng, ts: str) -> str {
+    match r.below(6) {
+        0 => {
+            // Proto.EmptyTransaction
+            "{\"commit\":\"{\\\"label\\\":\\\"Empty\\\",\\\"commands\\\":[]}\",\"at\":\"$ts\"}"
+        },
+        1 => {
+            // Proto.InvalidField (opacity > 1.0 on UpdateLayer)
+            let tx = "{\"label\":\"Bad opacity\",\"commands\":[{\"type\":\"update_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"opacity\":1.5}]}"
+            "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
+        },
+        2 => {
+            // Proto.Doc.InvalidField (negative stroke width on UpdateShapeLayer)
+            let tx = "{\"label\":\"Neg stroke\",\"commands\":[{\"type\":\"update_shape_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-shape\",\"stroke\":{\"action\":\"set\",\"stroke\":{\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"width\":-2.0}}}]}"
+            "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
+        },
+        3 => {
+            // Proto.Doc.InvalidLanguageTag (bad BCP-47 tag on Text layer)
+            let tx = "{\"label\":\"Bad lang\",\"commands\":[{\"type\":\"update_layer\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"content\":{\"kind\":\"text\",\"text\":\"Hi\",\"language\":\"123_bad!\",\"style\":{\"font_family\":\"sans-serif\",\"font_size\":20.0,\"font_weight\":400,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"left\"}}}]}"
+            "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
+        },
+        4 => {
+            // Proto.MalformedJson (unknown field or bad syntax)
+            let bad = if r.below(2) == 0 {
+                "{\"label\":\"Bad\",\"commands\":[{\"type\":\"set_layer_lock\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"locked\":true,\"bogus\":1}]}"
+            } else {
+                "{not-json"
+            }
+            "{\"commit\":${std.json.encode(bad)},\"at\":\"$ts\"}"
+        },
+        _ => {
+            // Proto.InvalidUtf8 via commit_hex
+            "{\"commit_hex\":\"fffe\",\"at\":\"$ts\"}"
+        },
+    }
+}
+
+priv fn generate_corrupt_history_case(mut r: std.rand.Rng, project_text: str) -> str {
+    let tr = "{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}"
+    let sample_layer = "{\"id\":\"l-text\",\"name\":\"Wrong\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}"
+    let new_layer = "{\"id\":\"l-fresh\",\"name\":\"Fresh\",\"visible\":true,\"locked\":false,\"opacity\":1.0,\"transform\":$tr,\"content\":{\"kind\":\"image\",\"media_id\":\"m-img1\"}}"
+    let other_proj = "{\"schema_version\":1,\"title\":\"Other\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}"
+
+    let (is_undo, fwd_op, inv_op) = match r.below(10) {
+        0 => {
+            // LayerAdded: duplicate id on redo
+            let op = "{\"op\":\"layer_added\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"index\":0,\"layer\":$sample_layer}"
+            (false, op, "")
+        },
+        1 => {
+            // LayerAdded: OOB index on redo
+            let op = "{\"op\":\"layer_added\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"index\":99,\"layer\":$new_layer}"
+            (false, op, "")
+        },
+        2 => {
+            // LayerRemoved: diverged layer_id at index on redo
+            let op = "{\"op\":\"layer_removed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"index\":0,\"layer_id\":\"wrong-id\"}"
+            let inv = "{\"op\":\"layer_added\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"index\":0,\"layer\":$new_layer}"
+            (false, op, inv)
+        },
+        3 => {
+            // LayerRemoved: OOB index on redo
+            let op = "{\"op\":\"layer_removed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"index\":99,\"layer_id\":\"l-text\"}"
+            let inv = "{\"op\":\"layer_added\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"index\":0,\"layer\":$new_layer}"
+            (false, op, inv)
+        },
+        4 => {
+            // LayerTransformed: diverged old_transform on undo
+            let op = "{\"op\":\"layer_transformed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"old_transform\":$tr,\"new_transform\":$tr}"
+            (true, op, "")
+        },
+        5 => {
+            // LayerReordered: diverged layer_id at source index on undo
+            let op = "{\"op\":\"layer_reordered\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-img\",\"from_index\":0,\"to_index\":2}"
+            (true, op, "")
+        },
+        6 => {
+            // LayerVisibilityChanged: diverged old_visible on undo
+            let op = "{\"op\":\"layer_visibility_changed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"old_visible\":true,\"new_visible\":false}"
+            (true, op, "")
+        },
+        7 => {
+            // LayerLockChanged: diverged old_locked on undo
+            let op = "{\"op\":\"layer_lock_changed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"old_locked\":false,\"new_locked\":true}"
+            (true, op, "")
+        },
+        8 => {
+            // LayerUpdated: diverged old_layer on undo
+            let op = "{\"op\":\"layer_updated\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"layer_id\":\"l-text\",\"old_layer\":$sample_layer,\"new_layer\":$sample_layer}"
+            (true, op, "")
+        },
+        _ => {
+            // DocumentReplaced: diverged document state on undo
+            let op = "{\"op\":\"document_replaced\",\"previous\":$other_proj,\"next\":$other_proj}"
+            (true, op, "")
+        },
+    }
+
+    let inv_field = if inv_op.is_empty() { "" } else { ",\"inverse_ops\":[$inv_op]" }
+    let entry = "{\"label\":\"Corrupt\",\"forward_ops\":[$fwd_op]$inv_field,\"previous_updated_at\":\"2026-01-01T00:00:00Z\",\"next_updated_at\":\"2026-01-01T00:00:01Z\"}"
+    if is_undo {
+        "{\"project\":${std.json.encode(project_text)},\"revision\":1,\"undo\":[${std.json.encode(entry)}],\"steps\":[\"undo\"]}"
+    } else {
+        "{\"project\":${std.json.encode(project_text)},\"revision\":1,\"redo\":[${std.json.encode(entry)}],\"steps\":[\"redo\"]}"
+    }
+}

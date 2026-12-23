@@ -1,9 +1,195 @@
-// Command family stub for E3: timed clips (move, ripple delete, add, update, remove).
+// Command family for E3: timed clips (`MoveClip`, `RippleDelete`, `AddClip`, `UpdateClip`, `RemoveClip`),
+// ported from `crates/zonda-engine/src/bus.rs` and `crates/zonda-engine/src/timeline.rs`.
 namespace zonda.engine
 
 pub fn apply_clips_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    match cmd {
+        .MoveClip {
+            composition_id,
+            track_id,
+            clip_id,
+            target_track_id,
+            new_timeline_in,
+        } => apply_move_clip(
+            mut project,
+            composition_id,
+            track_id,
+            clip_id,
+            target_track_id,
+            new_timeline_in,
+        )?,
+        .RippleDelete { composition_id, target } => apply_ripple_delete(
+            mut project,
+            composition_id,
+            target,
+        )?,
+        .AddClip { composition_id, track_id, clip } => {
+            let timeline = find_timeline_ref(project, composition_id)?
+            let timeline_duration = timeline.duration
+            let track_idx = find_track_index(timeline, track_id)?
+            let track = timeline.tracks[track_idx].clone()
+            let track_kind = track.kind
+            if composition_has_clip_id(project, composition_id, clip.id) {
+                fail .DuplicateId { kind: "clip", id: clip.id.clone() }
+            }
+            let clip_range = try {
+                clip.validate_with_transcripts(
+                    project.media,
+                    project.transcripts,
+                    timeline_duration,
+                    track_kind,
+                )?
+            } catch {
+                e => fail .Doc(e),
+            }
+            for existing in track.clips {
+                let existing_range = try { existing.timeline_range()? } catch { e => fail .Doc(e) }
+                if existing_range.intersects(clip_range) {
+                    fail .ClipOverlap {
+                        track_id: track.id.clone(),
+                        clip_id: clip.id.clone(),
+                        conflicting_clip_id: existing.id.clone(),
+                    }
+                }
+            }
+            if track.clips.len() >= zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+                fail .Doc(.InvalidField {
+                    field: "track.clips",
+                    reason: "track exceeds maximum allowed clip count",
+                })
+            }
+            let index = track.clips.len()
+            let updated_clips = track.clips.clone()
+            updated_clips.push(clip.clone())
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: track.visible,
+                clips: move updated_clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.ClipAdded {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                index,
+                clip: clip.clone(),
+            }
+            let inv = zonda.proto.DiffOp.ClipRemoved {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                index,
+                clip: clip.clone(),
+            }
+            (move fwd, move inv)
+        },
+        .UpdateClip {
+            composition_id,
+            track_id,
+            clip_id,
+            name,
+            media_id,
+            timeline_in,
+            duration,
+            source_in,
+            playback_rate,
+            opacity,
+            transform,
+        } => {
+            let timeline = find_timeline_ref(project, composition_id)?
+            let timeline_duration = timeline.duration
+            let track_idx = find_track_index(timeline, track_id)?
+            let track = timeline.tracks[track_idx].clone()
+            let track_kind = track.kind
+            let clip_idx = find_clip_index(track, clip_id)?
+            let old_clip = track.clips[clip_idx].clone()
+            let new_clip = zonda.doc.Clip {
+                id: old_clip.id.clone(),
+                name: match name { .Some(n) => n.clone(), .None => old_clip.name.clone() },
+                media_id: match media_id { .Some(m) => m.clone(), .None => old_clip.media_id.clone() },
+                timeline_in: timeline_in ?? old_clip.timeline_in,
+                duration: duration ?? old_clip.duration,
+                source_in: source_in ?? old_clip.source_in,
+                playback_rate: playback_rate ?? old_clip.playback_rate,
+                opacity: opacity ?? old_clip.opacity,
+                transform: transform ?? old_clip.transform,
+            }
+            let new_range = try {
+                new_clip.validate_with_transcripts(
+                    project.media,
+                    project.transcripts,
+                    timeline_duration,
+                    track_kind,
+                )?
+            } catch {
+                e => fail .Doc(e),
+            }
+            check_track_overlap(track, clip_id, new_range)?
+            let updated_clips = replace_clip_at(track.clips, clip_idx, new_clip.clone())
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: track.visible,
+                clips: move updated_clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.ClipUpdated {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                clip_id: clip_id.clone(),
+                old_clip: old_clip.clone(),
+                new_clip: new_clip.clone(),
+            }
+            let inv = zonda.proto.DiffOp.ClipUpdated {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                clip_id: clip_id.clone(),
+                old_clip: move new_clip,
+                new_clip: move old_clip,
+            }
+            (move fwd, move inv)
+        },
+        .RemoveClip { composition_id, track_id, clip_id } => {
+            let timeline = find_track_timeline(project, composition_id)?
+            let track_idx = find_track_index(timeline, track_id)?
+            let track = timeline.tracks[track_idx].clone()
+            let index = find_clip_index(track, clip_id)?
+            if index >= track.clips.len() {
+                fail .IndexOutOfBounds { index, len: track.clips.len() }
+            }
+            let clip = track.clips[index].clone()
+            let updated_clips = remove_clip_at(track.clips, index)
+            let updated_track = zonda.doc.Track {
+                id: track.id,
+                name: track.name,
+                kind: track.kind,
+                visible: track.visible,
+                clips: move updated_clips,
+            }
+            let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+            replace_timeline(mut project, composition_id, move updated_timeline)?
+            let fwd = zonda.proto.DiffOp.ClipRemoved {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                index,
+                clip: clip.clone(),
+            }
+            let inv = zonda.proto.DiffOp.ClipAdded {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                index,
+                clip: move clip,
+            }
+            (move fwd, move inv)
+        },
+        other => fail .Unsupported {
+            reason: "command `${other.tag_name()}` is not a clips command",
+        },
+    }
 }

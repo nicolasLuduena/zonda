@@ -1,0 +1,28 @@
+#!/bin/bash
+# Compares relink and consolidate with Rust, and kills them at every call that changes the disk:
+#   harness/relink/run [CASE...]
+# See README.md. Exit code 0: equal and whole, 1: not, 2: nothing was checked.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+blood=$(cd "$here/../.." && pwd)
+scratch=${ZONDA_HARNESS_SCRATCH:-$HOME/.cache/zonda/harness}/relink
+target=${CARGO_TARGET_DIR:-$scratch/target}
+mkdir -p "$scratch"
+
+exec 9>"$scratch/lock"
+flock -n 9 || { echo "relink: another run is using $scratch; wait, or set ZONDA_HARNESS_SCRATCH to another folder" >&2; exit 2; }
+
+quietly() {
+    "$@" >"$scratch/build.log" 2>&1 || { cat "$scratch/build.log" >&2; echo "relink: build failed: $*" >&2; exit 2; }
+}
+# Waits for its turn to use cargo only when there is something to build.
+rust=$target/release/zonda-relink-oracle
+if [ ! -x "$rust" ] || [ -n "$(find "$here/src" "$here/Cargo.toml" "$here/Cargo.lock" "$blood/../crates" -newer "$rust" -print -quit)" ]; then
+    (cd "$here" && CARGO_TARGET_DIR=$target quietly "$blood/tools/heavy" cargo build --release --locked -j8)
+    touch "$rust"
+fi
+quietly cc -shared -fPIC -O2 -Wall -Wextra -Werror -o "$scratch/kill.so" "$here/kill.c"
+(cd "$blood" && quietly ./tools/blood build media_import.main -o "$scratch/media_import")
+
+python3 "$here/driver.py" --rust "$rust" --blood "$scratch/media_import" \
+    --shim "$scratch/kill.so" --fixtures "$blood/../tests/fixtures" --work "$scratch/work" "$@" 9>&-

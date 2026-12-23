@@ -1,0 +1,259 @@
+/// What relink and consolidate refuse, and what they leave alone in `assets/`.
+namespace media_import
+
+const BLOCK_FONT: str = "fonts/zonda-fixture-block.ttf"
+
+priv fn make_fifo(path: str) needs { MediaImportFfi } {
+    assert MediaImportFfi.mkfifo(std.bytes.of_str(path)) == 0
+}
+
+/// `KIND: MESSAGE` of an error, with `root` taken out.
+priv fn told(e: MediaError, root: str) -> str { "${e.kind()}: ${e.message()}".replace(root, "ROOT") }
+
+priv fn relink_error(
+    project_dir: str,
+    media: zonda.doc.SmartMedia,
+    candidate: str,
+    root: str,
+) -> str needs { MediaImportFfi, std.sys.Fs } {
+    let res = try relink_smart_media(project_dir, media, candidate, ANY_CONTENT)
+    match res {
+        .Ok(_) => "accepted",
+        .Err(e) => told(e, root),
+    }
+}
+
+priv fn consolidate_error(
+    project_dir: str,
+    project: zonda.doc.Project,
+    root: str,
+) -> str needs { MediaImportFfi, std.sys.Fs } {
+    let res = try consolidate_project_media(project_dir, project, [])
+    match res {
+        .Ok(_) => "accepted",
+        .Err(e) => told(e, root),
+    }
+}
+
+test "relink_refuses_candidates_that_are_not_whole_regular_files" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_candidates")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        let media = video_reference("m", "/gone/clip.mp4", zonda.doc.sha256_bytes([]), 1)
+        copy_fixture("v1_bt709_quads.mp4", "$root/clip.mp4")?
+        make_link("$root/clip.mp4", "$root/link.mp4")
+        make_link("$root/nothing", "$root/dangling.mp4")
+        make_fifo("$root/fifo.mp4")
+        std.sys.Fs.write("$root/empty.mp4", [])?
+        std.sys.Fs.make_dir_all("$root/folder.mp4")?
+
+        let symlink = "Doc.PathTraversal: path traversal or symlink escape rejected:"
+        let cases: Vec<(str, str)> = [
+            ("link.mp4", "$symlink ROOT/link.mp4"),
+            ("dangling.mp4", "$symlink ROOT/dangling.mp4"),
+            ("project/../clip.mp4", "$symlink ROOT/project/../clip.mp4"),
+            ("fifo.mp4", "OpenFailed: failed to open media file ROOT/fifo.mp4: relink candidate must be a regular file"),
+            ("folder.mp4", "OpenFailed: failed to open media file ROOT/folder.mp4: relink candidate must be a regular file"),
+            ("empty.mp4", "OpenFailed: failed to open media file ROOT/empty.mp4: relink candidate file is empty"),
+            ("gone.mp4", "Io: I/O error at ROOT/gone.mp4: No such file or directory (os error 2)"),
+        ]
+        for (name, expected) in cases {
+            assert relink_error(project_dir, media, "$root/$name", root) == expected
+        }
+        assert asset_count(project_dir)? == 0
+    }
+}
+
+test "consolidate_checks_every_source_before_it_writes" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_sources")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        copy_fixture("v1_bt709_quads.mp4", "$root/clip.mp4")?
+        copy_fixture("media_quads.mp4", "$root/changed.mp4")?
+        make_link("$root/clip.mp4", "$root/link.mp4")
+        make_fifo("$root/fifo.mp4")
+        std.sys.Fs.write("$root/empty.mp4", [])?
+        std.sys.Fs.make_dir_all("$root/folder.mp4")?
+        let sha = sha256_file("$root/clip.mp4")?
+
+        let cases: Vec<(str, str)> = [
+            ("link.mp4", "Doc.PathTraversal: "),
+            ("fifo.mp4", "Doc.InvalidField: "),
+            ("folder.mp4", "Doc.InvalidField: "),
+            ("empty.mp4", "OpenFailed: "),
+            ("changed.mp4", "ChecksumMismatch: "),
+            ("gone.mp4", "MissingSource: "),
+        ]
+        for (name, expected) in cases {
+            let project = zonda.doc.load_project_dir(project_dir)?
+            // This one is fine and comes first; it must not be copied either.
+            add_reference(mut project, "a", "$root/clip.mp4")?
+            project.media.insert("b", video_reference("b", "$root/$name", sha, 5984))
+            assert consolidate_error(project_dir, project, root).starts_with(expected)
+            assert !std.sys.Fs.exists("$project_dir/assets")?
+        }
+    }
+}
+
+test "linked_assets_folder_is_refused_and_nothing_is_written_through_it" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_linked_assets")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        std.sys.Fs.make_dir_all("$root/elsewhere")?
+        make_link("$root/elsewhere", "$project_dir/assets")
+        copy_fixture("v1_bt709_quads.mp4", "$root/clip.mp4")?
+        copy_fixture(BLOCK_FONT, "$root/font.ttf")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        add_reference(mut project, "a", "$root/clip.mp4")?
+        let expected = "Doc.PathTraversal: path traversal or symlink escape rejected: ROOT/project/assets"
+        assert consolidate_error(project_dir, project, root) == expected
+        assert relink_error(project_dir, lost_font("f"), "$root/font.ttf", root) == expected
+        assert std.sys.Fs.list("$root/elsewhere")?.is_empty()
+    }
+}
+
+/// The record of a font whose file is gone.
+priv fn lost_font(id: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        kind: .Font,
+        storage: .CopiedAsset,
+        width: 0,
+        height: 0,
+        duration: .None,
+        ..video_reference(id, "assets/lost.ttf", zonda.doc.sha256_bytes([]), 1)
+    }
+}
+
+test "assets_that_are_there_are_never_replaced_or_rolled_back" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_collisions")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        std.sys.Fs.make_dir_all("$project_dir/assets")?
+        for name in ["taken.mp4", "same.mp4"] { copy_fixture("v1_bt709_quads.mp4", "$root/$name")? }
+        copy_fixture("media_quads.mp4", "$project_dir/assets/taken.mp4")?
+        copy_fixture("v1_bt709_quads.mp4", "$project_dir/assets/same.mp4")?
+        let taken = remember("$project_dir/assets/taken.mp4")?
+        let same = remember("$project_dir/assets/same.mp4")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        add_reference(mut project, "a", "$root/taken.mp4")?
+        add_reference(mut project, "b", "$root/same.mp4")?
+
+        let report = consolidate_project_media(project_dir, project, [])?
+        let short = same.sha256[0..8]
+        assert report.consolidated[0].new_path == "assets/taken-$short.mp4"
+        assert report.consolidated[1].new_path == "assets/same.mp4"
+        assert report.created_asset_files == ["$project_dir/assets/taken-$short.mp4"]
+        assert_untouched(taken.path, taken.sha256, taken.stat)?
+        assert_untouched(same.path, same.sha256, same.stat)?
+
+        report.rollback_created_files(project_dir)
+        assert asset_count(project_dir)? == 2
+        assert_untouched(taken.path, taken.sha256, taken.stat)?
+        assert_untouched(same.path, same.sha256, same.stat)?
+
+        // A folder where the name would go is an error, and so is a link, also when it leads nowhere.
+        std.sys.Fs.remove(taken.path)?
+        std.sys.Fs.make_dir_all(taken.path)?
+        assert consolidate_error(project_dir, project, root).starts_with("Doc.InvalidField: ")
+        std.sys.Fs.remove_tree(taken.path)?
+        make_link("$root/made.mp4", taken.path)
+        assert consolidate_error(project_dir, project, root).starts_with("Doc.PathTraversal: ")
+        assert !std.sys.Fs.exists("$root/made.mp4")?
+        assert asset_count(project_dir)? == 2
+    }
+}
+
+test "commit_that_the_engine_refuses_removes_the_new_files_and_keeps_the_project" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_refused_commit")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        copy_fixture("v1_bt709_quads.mp4", "$root/clip.mp4")?
+        copy_fixture(BLOCK_FONT, "$root/font.ttf")?
+        add_reference(mut project, "a", "$root/clip.mp4")?
+        project.media.insert("f", lost_font("f"))
+        // The saved document no longer has the two records.
+        let before = std.sys.Fs.read_text("$project_dir/zonda.json")?
+        let store = zonda.engine.ProjectStore.open(project_dir)?
+
+        let report = consolidate_project_media(project_dir, project, ["a"])?
+        assert asset_count(project_dir)? == 1
+        let refused = try commit_consolidate(mut store, report, EDIT_TIME)
+        assert refused is .Err(.NotFound { .. })
+        assert asset_count(project_dir)? == 0
+
+        let outcome = relink_smart_media(project_dir, project.media.get("f")?, "$root/font.ttf", ANY_CONTENT)?
+        assert asset_count(project_dir)? == 1
+        let refused_font = try commit_relink(mut store, [outcome], EDIT_TIME)
+        assert refused_font is .Err(.NotFound { .. })
+        assert asset_count(project_dir)? == 0
+
+        assert std.sys.Fs.read_text("$project_dir/zonda.json")? == before
+        assert !std.sys.Fs.exists("$project_dir/.zonda/undo_history.json")?
+        assert store.revision() == 0
+
+        // With the records, the same work goes through.
+        let _ = zonda.doc.save_project_dir(project_dir, project)?
+        store = zonda.engine.ProjectStore.open(project_dir)?
+        let again = consolidate_project_media(project_dir, project, ["a"])?
+        let diff = commit_consolidate(mut store, again, EDIT_TIME)?
+        assert diff.label == "Consolidate media into project" && diff.revision == 1
+    }
+}
+
+test "rollback_keeps_every_file_when_the_document_cannot_be_read" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_unreadable")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        copy_fixture("v1_bt709_quads.mp4", "$root/clip.mp4")?
+        add_reference(mut project, "a", "$root/clip.mp4")?
+        let report = consolidate_project_media(project_dir, project, [])?
+        std.sys.write_text("$project_dir/zonda.json", "{ \"schema")?
+        report.rollback_created_files(project_dir)
+        assert asset_count(project_dir)? == 1
+    }
+}
+
+test "search_stops_at_its_depth_and_follows_no_links" {
+    provide { MediaImportFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_search")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project_dir = make_project_dir(root, "project")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let deep = "$root/found"
+        for _ in 0..MAX_RELINK_SEARCH_DEPTH { deep = "$deep/d" }
+        std.sys.Fs.make_dir_all("$deep/d")?
+        copy_fixture("v1_bt709_quads.mp4", "$deep/d/clip.mp4")?
+        add_reference(mut project, "a", "$deep/d/clip.mp4")?
+        let media = project.media.get("a")?
+        media.asset_path = "/gone/clip.mp4"
+        project.media.insert("a", media)
+        make_link("$deep/d", "$root/found/linked")
+        make_link("$deep/d/clip.mp4", "$root/found/clip.mp4")
+
+        assert relink_missing_media_from_dir(project_dir, project, "$root/found", .None, STRICT)?.is_empty()
+        let refused = try relink_missing_media_from_dir(project_dir, project, "$root/found", .Some("a"), STRICT)
+        assert refused is .Err(.RelinkCandidateNotFound { .. })
+        let linked = try relink_missing_media_from_dir(project_dir, project, "$root/found/linked", .None, STRICT)
+        assert linked is .Err(.Doc(.PathTraversal { .. }))
+
+        copy_fixture("v1_bt709_quads.mp4", "$deep/other.mp4")?
+        let found = relink_missing_media_from_dir(project_dir, project, "$root/found", .None, STRICT)?
+        assert found.len() == 1 && found[0].new_path == "$deep/other.mp4"
+        assert found[0].match_kind is .SearchSha256
+    }
+}

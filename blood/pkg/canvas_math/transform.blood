@@ -1,0 +1,1287 @@
+/// Pure canvas direct-manipulation math, oriented layer bounds, Z-order & corner-handle
+/// hit-testing, live drag state machine, and atomic `TransformLayer` transaction generation.
+/// Ported from `crates/zonda-ui/src/canvas_transform.rs`.
+namespace zonda.canvas_math
+
+/// Minimum allowed absolute layer scale factor along either axis during interactive scaling.
+pub const MIN_LAYER_SCALE: f32 = 0.05
+
+/// Maximum allowed absolute layer scale factor along either axis during interactive scaling.
+pub const MAX_LAYER_SCALE: f32 = 64.0
+
+/// Default pointer hit radius (in logical points) around a selected Layer's corner scale handles.
+pub const DEFAULT_HANDLE_HIT_RADIUS: f32 = 12.0
+
+/// Minimum transform delta required on pointer release to commit a `TransformLayer` Transaction.
+pub const DRAG_COMMIT_EPSILON: f32 = 1.0e-3
+
+/// Visual square size (in logical points) of each rendered corner scale handle.
+pub const SELECTION_HANDLE_SIZE: f32 = 10.0
+
+/// Stable element keys for the active Layer selection overlay.
+pub const SELECTION_BOUNDS_KEY: str = "canvas-selection-bounds"
+pub const SELECTION_READOUT_KEY: str = "canvas-selection-readout"
+
+/// Stable element key prefixes and defaults for dynamic scaling text safe-margin frames.
+pub const TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX: str = "canvas-text-safe-margin-"
+pub const TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX: str = "canvas-text-overflow-badge-"
+pub const TEXT_SAFE_MARGIN_FONT_RATIO: f32 = 0.25
+pub const MIN_TEXT_SAFE_MARGIN_CANVAS_PX: f32 = 6.0
+
+priv const DEG_TO_RAD_F64: f64 = 0.017453292519943295
+priv const POS_INF_F64: f64 = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+priv const NEG_INF_F64: f64 = std.f64.from_bits(0xfff0_0000_0000_0000u64)
+
+/// Returns the deterministic element key for a Text layer's safe-margin indicator frame.
+pub fn text_safe_margin_frame_key(layer_id: str) -> str {
+    "$TEXT_SAFE_MARGIN_FRAME_KEY_PREFIX$layer_id"
+}
+
+/// Returns the deterministic element key for a Text layer's canvas overflow warning badge.
+pub fn text_overflow_badge_key(layer_id: str) -> str {
+    "$TEXT_SAFE_MARGIN_BADGE_KEY_PREFIX$layer_id"
+}
+
+/// Corner scale handle of a selected `Layer` bounding box.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScaleHandle {
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+/// Canonical corner ordering matching `LayerBounds.corners`.
+pub const ALL_SCALE_HANDLES: [ScaleHandle; 4] = [
+    .TopLeft,
+    .TopRight,
+    .BottomLeft,
+    .BottomRight,
+]
+
+/// Index into `LayerBounds.corners`.
+pub fn ScaleHandle.corner_index(h: ScaleHandle) -> u64 {
+    match h {
+        .TopLeft => 0u64,
+        .TopRight => 1u64,
+        .BottomLeft => 2u64,
+        .BottomRight => 3u64,
+    }
+}
+
+/// Signed local-axis direction `(+1/-1, +1/-1)` from layer center to this corner.
+pub fn ScaleHandle.axis_signs(h: ScaleHandle) -> (f64, f64) {
+    match h {
+        .TopLeft => (-1.0, -1.0),
+        .TopRight => (1.0, -1.0),
+        .BottomLeft => (-1.0, 1.0),
+        .BottomRight => (1.0, 1.0),
+    }
+}
+
+/// Stable element key for this corner handle.
+pub fn ScaleHandle.element_key(h: ScaleHandle) -> str {
+    match h {
+        .TopLeft => "canvas-handle-top-left",
+        .TopRight => "canvas-handle-top-right",
+        .BottomLeft => "canvas-handle-bottom-left",
+        .BottomRight => "canvas-handle-bottom-right",
+    }
+}
+
+/// Fluent `.ftl` key for this corner handle's accessible label.
+pub fn ScaleHandle.label_key(h: ScaleHandle) -> str {
+    match h {
+        .TopLeft => "canvas-handle-top-left-label",
+        .TopRight => "canvas-handle-top-right-label",
+        .BottomLeft => "canvas-handle-bottom-left-label",
+        .BottomRight => "canvas-handle-bottom-right-label",
+    }
+}
+
+/// Active direct-manipulation gesture mode on the static canvas.
+@derive(Copy, Eq, Show)
+pub enum DragMode {
+    Move
+    Scale(ScaleHandle)
+}
+
+/// Oriented corner positions and axis-aligned bounding box of a `Layer` in Composition space.
+@derive(Copy, Eq, Show)
+pub struct LayerBounds {
+    pub natural_width: f32
+    pub natural_height: f32
+    pub aabb: [f32; 4]
+    /// Corner positions in Composition space ordered `[TopLeft, TopRight, BottomLeft, BottomRight]`.
+    pub corners: [[f32; 2]; 4]
+}
+
+/// Live in-flight drag gesture state (Move or Corner Scale) kept locally in the UI without
+/// committing intermediate daemon Transactions.
+@derive(Eq, Show)
+pub struct ActiveLayerDrag {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+    pub mode: DragMode
+    pub natural_size: [f32; 2]
+    pub start_canvas_point: [f32; 2]
+    pub start_transform: zonda.doc.Transform2D
+    pub preview_transform: zonda.doc.Transform2D
+    pub moved: bool
+}
+
+/// Result produced when an interactive canvas drag gesture ends or cancels.
+@derive(Eq, Show)
+pub enum DragCommitOutcome {
+    Commit {
+        layer_id: str
+        transform: zonda.doc.Transform2D
+        transaction: zonda.proto.Transaction
+    }
+    NoOp
+    Cancelled
+}
+
+/// State machine coordinating Layer selection, live drag-move/scale previews, and single-commit
+/// atomic `Transaction` generation on pointer release.
+@derive(Eq, Show)
+pub struct CanvasManipulationState {
+    pub selected_layer_id: Option<str> = .None
+    pub active_drag: Option<ActiveLayerDrag> = .None
+}
+
+/// One corner scale handle and its center position in slot-local logical points.
+@derive(Copy, Eq, Show)
+pub struct HandleCenter {
+    pub handle: ScaleHandle
+    pub center: [f32; 2]
+}
+
+/// Overlay geometry computed in slot-local logical points for rendering the active Layer's
+/// selection frame, 4 corner scale handles, and coordinate/scale readout.
+@derive(Eq, Show)
+pub struct SelectedLayerOverlay {
+    pub layer_id: str
+    pub layer_name: str
+    pub transform: zonda.doc.Transform2D
+    pub bounds_slot_local: [f32; 4]
+    pub oriented_rect_slot_local: [f32; 4]
+    pub handle_centers_slot_local: [HandleCenter; 4]
+}
+
+priv struct ResolvedTextLayer {
+    text: str
+    language: str
+    style: zonda.doc.TextStyle
+    opacity: f32
+}
+
+pub fn CanvasManipulationState.new() -> CanvasManipulationState {
+    CanvasManipulationState {}
+}
+
+pub fn CanvasManipulationState.selected_layer_id(s: CanvasManipulationState) -> Option<str> {
+    s.selected_layer_id.clone()
+}
+
+pub fn CanvasManipulationState.is_dragging(s: CanvasManipulationState) -> bool {
+    s.active_drag is .Some(_)
+}
+
+pub fn CanvasManipulationState.active_drag(s: CanvasManipulationState) -> Option<ActiveLayerDrag> {
+    s.active_drag.clone()
+}
+
+pub fn CanvasManipulationState.preview_transform_for(s: CanvasManipulationState, layer_id: str) -> Option<zonda.doc.Transform2D> {
+    let .Some(drag) = s.active_drag else { return .None }
+    if drag.layer_id == layer_id { .Some(drag.preview_transform) } else { .None }
+}
+
+pub fn CanvasManipulationState.clear_selection(mut s: CanvasManipulationState) {
+    s.selected_layer_id = .None
+    s.active_drag = .None
+}
+
+/// Selects a visible, unlocked `Layer` by ID on `page`, cancelling any in-flight drag.
+/// Clears selection and returns `false` when the target Layer is missing, hidden, locked,
+/// or carries an invalid transform.
+pub fn CanvasManipulationState.select_layer(mut s: CanvasManipulationState, page: zonda.doc.Page, layer_id: str) -> bool {
+    s.active_drag = .None
+    let valid = for layer in page.layers {
+        if layer.id == layer_id {
+            break layer.visible && !layer.locked && (try layer.transform.validate()) is .Ok(_)
+        }
+    } else {
+        false
+    }
+    if valid {
+        s.selected_layer_id = .Some(layer_id.clone())
+        true
+    } else {
+        s.selected_layer_id = .None
+        false
+    }
+}
+
+/// Reconciles selection and active drag state against an updated `Page` mirror snapshot,
+/// clearing selection whenever the Layer is removed, hidden, or locked.
+pub fn CanvasManipulationState.sync_with_page(mut s: CanvasManipulationState, page: zonda.doc.Page) {
+    if s.selected_layer_id is .Some(sel_id) {
+        let valid = for layer in page.layers {
+            if layer.id == sel_id {
+                break layer.visible && !layer.locked
+            }
+        } else {
+            false
+        }
+        if !valid {
+            s.selected_layer_id = .None
+            s.active_drag = .None
+        }
+    }
+    if s.active_drag is .Some(drag) {
+        let valid = drag.page_id == page.id && for layer in page.layers {
+            if layer.id == drag.layer_id {
+                break layer.visible && !layer.locked
+            }
+        } else {
+            false
+        }
+        if !valid {
+            s.active_drag = .None
+        }
+    }
+}
+
+/// Handles a primary pointer press in Composition space using a custom text measurer callback.
+pub fn CanvasManipulationState.pointer_down_with_text(
+    mut s: CanvasManipulationState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page: zonda.doc.Page,
+    canvas_point: [f32; 2],
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<str> {
+    s.active_drag = .None
+    if !std.f32.is_finite(canvas_point[0]) || !std.f32.is_finite(canvas_point[1]) {
+        s.selected_layer_id = .None
+        return .None
+    }
+
+    let .Some(hit_id) = hit_test_layer_at_canvas_point_in_composition_with_text(
+        project,
+        .Some(composition_id.clone()),
+        page,
+        canvas_point,
+        measure_text,
+    ) else {
+        s.selected_layer_id = .None
+        return .None
+    }
+
+    let layer_opt = find_page_layer(page, hit_id)
+    let .Some(layer) = layer_opt else {
+        s.selected_layer_id = .None
+        return .None
+    }
+    if !layer.visible || layer.locked || (try layer.transform.validate()) is .Err(_) {
+        s.selected_layer_id = .None
+        return .None
+    }
+    let .Some(natural_size) = layer_natural_size_for_page_with_text(
+        project,
+        .Some(composition_id.clone()),
+        page.id,
+        layer,
+        measure_text,
+    ) else {
+        s.selected_layer_id = .None
+        return .None
+    }
+
+    s.selected_layer_id = .Some(hit_id.clone())
+    s.active_drag = .Some(ActiveLayerDrag {
+        composition_id: composition_id.clone(),
+        page_id: page.id.clone(),
+        layer_id: hit_id.clone(),
+        mode: .Move,
+        natural_size,
+        start_canvas_point: canvas_point,
+        start_transform: layer.transform,
+        preview_transform: layer.transform,
+        moved: false,
+    })
+    .Some(hit_id)
+}
+
+/// Handles a primary pointer press in Composition space using the pure text fallback estimator.
+pub fn CanvasManipulationState.pointer_down(
+    mut s: CanvasManipulationState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page: zonda.doc.Page,
+    canvas_point: [f32; 2],
+) -> Option<str> {
+    s.pointer_down_with_text(project, composition_id, page, canvas_point, no_external_text_measurer)
+}
+
+/// Begins an interactive corner-handle scale gesture for `layer_id` using a custom text measurer.
+pub fn CanvasManipulationState.begin_scale_handle_drag_with_text(
+    mut s: CanvasManipulationState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page: zonda.doc.Page,
+    layer_id: str,
+    handle: ScaleHandle,
+    canvas_point: [f32; 2],
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> bool {
+    if !std.f32.is_finite(canvas_point[0]) || !std.f32.is_finite(canvas_point[1]) {
+        return false
+    }
+    let .Some(layer) = find_page_layer(page, layer_id) else {
+        return false
+    }
+    if !layer.visible || layer.locked || (try layer.transform.validate()) is .Err(_) {
+        return false
+    }
+    let .Some(natural_size) = layer_natural_size_for_page_with_text(
+        project,
+        .Some(composition_id.clone()),
+        page.id,
+        layer,
+        measure_text,
+    ) else {
+        return false
+    }
+
+    s.selected_layer_id = .Some(layer.id.clone())
+    s.active_drag = .Some(ActiveLayerDrag {
+        composition_id: composition_id.clone(),
+        page_id: page.id.clone(),
+        layer_id: layer.id.clone(),
+        mode: .Scale(handle),
+        natural_size,
+        start_canvas_point: canvas_point,
+        start_transform: layer.transform,
+        preview_transform: layer.transform,
+        moved: false,
+    })
+    true
+}
+
+/// Begins an interactive corner-handle scale gesture for `layer_id`, strictly rejecting
+/// missing, hidden, locked, or invalid Layers.
+pub fn CanvasManipulationState.begin_scale_handle_drag(
+    mut s: CanvasManipulationState,
+    project: zonda.doc.Project,
+    composition_id: str,
+    page: zonda.doc.Page,
+    layer_id: str,
+    handle: ScaleHandle,
+    canvas_point: [f32; 2],
+) -> bool {
+    s.begin_scale_handle_drag_with_text(
+        project,
+        composition_id,
+        page,
+        layer_id,
+        handle,
+        canvas_point,
+        no_external_text_measurer,
+    )
+}
+
+/// Updates the live preview `Transform2D` for the active drag gesture without emitting any
+/// daemon Transaction. Non-finite coordinates are safely ignored without corrupting state.
+pub fn CanvasManipulationState.pointer_move(
+    mut s: CanvasManipulationState,
+    canvas_point: [f32; 2],
+) -> Option<zonda.doc.Transform2D> {
+    if !std.f32.is_finite(canvas_point[0]) || !std.f32.is_finite(canvas_point[1]) {
+        return .None
+    }
+    let .Some(drag) = s.active_drag else { return .None }
+    let delta = [
+        canvas_point[0] - drag.start_canvas_point[0],
+        canvas_point[1] - drag.start_canvas_point[1],
+    ]
+    let next_opt = match drag.mode {
+        .Move => compute_moved_transform(drag.start_transform, delta),
+        .Scale(handle) => compute_scaled_transform(drag.start_transform, drag.natural_size, handle, delta),
+    }
+    let .Some(next) = next_opt else { return .None }
+    let updated = ActiveLayerDrag {
+        composition_id: drag.composition_id.clone(),
+        page_id: drag.page_id.clone(),
+        layer_id: drag.layer_id.clone(),
+        mode: drag.mode,
+        natural_size: drag.natural_size,
+        start_canvas_point: drag.start_canvas_point,
+        start_transform: drag.start_transform,
+        preview_transform: next,
+        moved: transform_exceeds_epsilon(drag.start_transform, next),
+    }
+    s.active_drag = .Some(move updated)
+    .Some(next)
+}
+
+/// Completes the active drag gesture, emitting exactly one atomic `TransformLayer`
+/// `Transaction` if and only if the final transform differs from the pre-drag transform
+/// beyond `DRAG_COMMIT_EPSILON`.
+pub fn CanvasManipulationState.pointer_up(mut s: CanvasManipulationState, tx_label: str) -> DragCommitOutcome {
+    let .Some(drag) = std.mem.replace(mut s.active_drag, .None) else {
+        return .NoOp
+    }
+    if !transform_exceeds_epsilon(drag.start_transform, drag.preview_transform) {
+        return .NoOp
+    }
+    let .Some(transaction) = build_transform_layer_transaction(
+        drag.composition_id,
+        drag.page_id,
+        drag.layer_id,
+        drag.preview_transform,
+        tx_label,
+    ) else {
+        return .NoOp
+    }
+    .Commit {
+        layer_id: drag.layer_id,
+        transform: drag.preview_transform,
+        transaction: move transaction,
+    }
+}
+
+/// Cancels an active drag (e.g. on Escape or focus loss), reverting live preview state and
+/// committing zero Transactions.
+pub fn CanvasManipulationState.cancel_drag(mut s: CanvasManipulationState) -> DragCommitOutcome {
+    if std.mem.replace(mut s.active_drag, .None) is .Some(_) {
+        .Cancelled
+    } else {
+        .NoOp
+    }
+}
+
+/// Computes the slot-local logical overlay geometry for the currently selected visible, unlocked
+/// `Layer` (incorporating any live drag preview or pending commit transform override).
+pub fn compute_selected_layer_overlay(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    selected_layer_id: str,
+    transform_override: Option<zonda.doc.Transform2D>,
+    viewport: CanvasViewportTransform,
+) -> Option<SelectedLayerOverlay> {
+    compute_selected_layer_overlay_with_size_and_text(
+        project,
+        page,
+        selected_layer_id,
+        transform_override,
+        viewport,
+        .None,
+        no_external_text_measurer,
+    )
+}
+
+/// Computes the slot-local logical overlay geometry using an optional precomputed natural size.
+pub fn compute_selected_layer_overlay_with_size(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    selected_layer_id: str,
+    transform_override: Option<zonda.doc.Transform2D>,
+    viewport: CanvasViewportTransform,
+    precomputed_natural_size: Option<[f32; 2]>,
+) -> Option<SelectedLayerOverlay> {
+    compute_selected_layer_overlay_with_size_and_text(
+        project,
+        page,
+        selected_layer_id,
+        transform_override,
+        viewport,
+        precomputed_natural_size,
+        no_external_text_measurer,
+    )
+}
+
+/// Computes the slot-local logical overlay geometry using an optional precomputed natural size
+/// and custom text measurer callback.
+pub fn compute_selected_layer_overlay_with_size_and_text(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    selected_layer_id: str,
+    transform_override: Option<zonda.doc.Transform2D>,
+    viewport: CanvasViewportTransform,
+    precomputed_natural_size: Option<[f32; 2]>,
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<SelectedLayerOverlay> {
+    let .Some(layer) = find_page_layer(page, selected_layer_id) else { return .None }
+    if !layer.visible || layer.locked { return .None }
+    let effective_transform = match transform_override {
+        .Some(tr) => tr,
+        .None => layer.transform,
+    }
+    let nat_opt: Option<[f32; 2]> = match precomputed_natural_size {
+        .Some(sz) => .Some(sz),
+        .None => {
+            let comp_id = find_composition_id_for_page(project, page)
+            layer_natural_size_for_page_with_text(project, comp_id, page.id, layer, measure_text)
+        }
+    }
+    let .Some(natural_size) = nat_opt else { return .None }
+    let .Some(bounds) = compute_layer_bounds(natural_size, effective_transform) else { return .None }
+    let .Some(bounds_slot_local) = viewport.canvas_rect_to_slot_local(bounds.aabb) else { return .None }
+
+    let nat_w = natural_size[0]
+    let nat_h = natural_size[1]
+    let half_w = 0.5 * nat_w.to_f64() * std.f32.abs(effective_transform.scale_x).to_f64()
+    let half_h = 0.5 * nat_h.to_f64() * std.f32.abs(effective_transform.scale_y).to_f64()
+    let cx = effective_transform.x.to_f64()
+    let cy = effective_transform.y.to_f64()
+    let min_x = cx - half_w
+    let min_y = cy - half_h
+    let max_x = cx + half_w
+    let max_y = cy + half_h
+    let unrotated_canvas_rect = [
+        min_x.to_f32(),
+        min_y.to_f32(),
+        (max_x - min_x).to_f32(),
+        (max_y - min_y).to_f32(),
+    ]
+    let .Some(oriented_rect_slot_local) = viewport.canvas_rect_to_slot_local(unrotated_canvas_rect) else {
+        return .None
+    }
+
+    let .Some(p_tl) = viewport.canvas_to_slot_local(bounds.corners[0]) else { return .None }
+    let .Some(p_tr) = viewport.canvas_to_slot_local(bounds.corners[1]) else { return .None }
+    let .Some(p_bl) = viewport.canvas_to_slot_local(bounds.corners[2]) else { return .None }
+    let .Some(p_br) = viewport.canvas_to_slot_local(bounds.corners[3]) else { return .None }
+
+    .Some(SelectedLayerOverlay {
+        layer_id: layer.id.clone(),
+        layer_name: layer.name.clone(),
+        transform: effective_transform,
+        bounds_slot_local,
+        oriented_rect_slot_local,
+        handle_centers_slot_local: [
+            HandleCenter { handle: .TopLeft, center: p_tl },
+            HandleCenter { handle: .TopRight, center: p_tr },
+            HandleCenter { handle: .BottomLeft, center: p_bl },
+            HandleCenter { handle: .BottomRight, center: p_br },
+        ],
+    })
+}
+
+/// Finds the unique static `Composition` owning `page`, returning `.None` if ambiguous or missing.
+pub fn find_composition_id_for_page(project: zonda.doc.Project, page: zonda.doc.Page) -> Option<str> {
+    let keys = project.compositions.keys()
+    keys.sort()
+
+    let exact_match: Option<str> = .None
+    for comp_id in keys {
+        if project.compositions.get_view(comp_id) is .Some(comp) {
+            if comp.body is .Static { pages } {
+                let matched = for p in pages {
+                    if p == page { break true }
+                } else {
+                    false
+                }
+                if matched {
+                    if exact_match is .Some(_) { return .None }
+                    exact_match = .Some(comp_id.clone())
+                }
+            }
+        }
+    }
+    if exact_match is .Some(_) { return exact_match }
+
+    let id_match: Option<str> = .None
+    for comp_id in keys {
+        if project.compositions.get_view(comp_id) is .Some(comp) {
+            if comp.body is .Static { pages } {
+                let matched = for p in pages {
+                    if p.id == page.id { break true }
+                } else {
+                    false
+                }
+                if matched {
+                    if id_match is .Some(_) { return .None }
+                    id_match = .Some(comp_id.clone())
+                }
+            }
+        }
+    }
+    id_match
+}
+
+priv fn find_page_layer(page: zonda.doc.Page, layer_id: str) -> Option<zonda.doc.Layer> {
+    for layer in page.layers {
+        if layer.id == layer_id { return .Some(layer.clone()) }
+    }
+    .None
+}
+
+priv fn no_external_text_measurer(_text: str, _language: str, _style: zonda.doc.TextStyle) -> Option<[f32; 2]> {
+    .None
+}
+
+priv fn resolve_text_layer_with_bindings(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page_id: str,
+    layer: zonda.doc.Layer,
+) -> Option<ResolvedTextLayer> {
+    if !layer.visible { return .None }
+    let .Text { text, language, style } = layer.content else { return .None }
+
+    let resolved_opacity = layer.opacity
+    let resolved_text = text.clone()
+    let resolved_style = style.clone()
+
+    if composition_id is .Some(comp_id) {
+        if project.layer_binding(comp_id, page_id, layer.id, .Opacity) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .Scalar(op) {
+            resolved_opacity = op
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextContent) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .String(bound_text) {
+            resolved_text = bound_text.clone()
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextFontFamily) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .Font(bound_family) {
+            resolved_style.font_family = bound_family.clone()
+        }
+        if project.layer_binding(comp_id, page_id, layer.id, .TextFontSize) is .Some(var_id)
+            && project.variable(var_id.as_str()) is .Some(v)
+            && v.value is .Scalar(bound_size) {
+            resolved_style.font_size = bound_size
+        }
+    }
+
+    if !std.f32.is_finite(resolved_opacity) || resolved_opacity <= 0.0 || resolved_opacity > 1.0 {
+        return .None
+    }
+    if (try resolved_style.validate()) is .Err(_) { return .None }
+
+    .Some(ResolvedTextLayer {
+        text: resolved_text,
+        language: language.clone(),
+        style: resolved_style,
+        opacity: resolved_opacity,
+    })
+}
+
+/// Pure fallback natural size estimator matching `estimate_text_natural_size_fallback`
+/// in `crates/zonda-ui/src/canvas_transform.rs`.
+pub fn estimate_text_natural_size_fallback(text: str, style: zonda.doc.TextStyle) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(style.font_size) || style.font_size <= 0.0 {
+        return .None
+    }
+    let font_size = style.font_size
+    let char_advance = font_size * 0.6
+    let line_height = font_size * 1.25
+
+    let chars_per_line: Option<u64> = match style.max_width {
+        .Some(max_w) if std.f32.is_finite(max_w) && max_w > 0.0 => {
+            let floored = std.num.max(std.f32.floor(max_w / char_advance), 1.0)
+            let cpl: u64 = if !std.f32.is_finite(floored) || floored >= 1.8446744e19f32 {
+                std.u64.MAX
+            } else {
+                floored.to_u64()
+            }
+            .Some(cpl)
+        }
+        _ => .None,
+    }
+
+    let max_chars: u64 = 1
+    let explicit_line_count: u64 = 0
+    let wrapped_lines: u64 = 0
+
+    // Match Rust `str::lines()` exactly: empty string yields 0 lines; trailing `\n` or `\r\n`
+    // terminates the last line without adding a blank line.
+    if !text.is_empty() {
+        let len = text.len()
+        let start: u64 = 0
+        while start < len {
+            let end = start
+            while end < len && text.byte(end) != '\n' {
+                end += 1
+            }
+            let line_end = if end > start && text.byte(end - 1) == '\r' { end - 1 } else { end }
+            let char_count: u64 = 0
+            for _ in text[start..line_end].chars() {
+                char_count += 1
+            }
+            if char_count > max_chars { max_chars = char_count }
+            explicit_line_count += 1
+            if chars_per_line is .Some(cpl) {
+                let effective = std.num.max(char_count, 1u64)
+                let q = effective / cpl
+                let r = effective % cpl
+                let lines_for_row = std.num.max(if r > 0 { q + 1 } else { q }, 1u64)
+                wrapped_lines += lines_for_row
+            }
+            if end < len {
+                start = end + 1
+            } else {
+                break
+            }
+        }
+    }
+
+    if explicit_line_count == 0 {
+        explicit_line_count = 1
+        if chars_per_line is .Some(_) {
+            wrapped_lines = 1
+        }
+    }
+
+    let raw_width = std.num.max(max_chars.to_f32() * char_advance, font_size)
+    let (width, total_lines) = match style.max_width {
+        .Some(max_w) if std.f32.is_finite(max_w) && max_w > 0.0 => {
+            (std.num.max(std.num.min(raw_width, max_w), font_size), std.num.max(wrapped_lines, 1u64))
+        }
+        _ => (raw_width, explicit_line_count),
+    }
+    let height = std.num.max(total_lines.to_f32() * line_height, font_size)
+    if !std.f32.is_finite(width) || !std.f32.is_finite(height) || width <= 0.0 || height <= 0.0 {
+        return .None
+    }
+    .Some([width, height])
+}
+
+priv fn measure_resolved_text_natural_size(
+    text: str,
+    language: str,
+    style: zonda.doc.TextStyle,
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    if !std.f32.is_finite(style.font_size) || style.font_size <= 0.0 {
+        return .None
+    }
+    if measure_text(text, language, style) is .Some(sz) {
+        let w = sz[0]
+        let h = sz[1]
+        if std.f32.is_finite(w) && std.f32.is_finite(h) && w > 0.0 && h > 0.0 {
+            if zonda.doc.is_blank(text) {
+                return .Some([std.num.max(w, 1.0), std.num.max(h, 1.0)])
+            }
+            return .Some([w, h])
+        }
+    }
+    estimate_text_natural_size_fallback(text, style)
+}
+
+/// Resolves the unscaled natural width and height (in Composition pixels) of a `Layer`,
+/// resolving variable bindings for Text layers when `composition_id` is supplied.
+pub fn layer_natural_size_for_page_with_text(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page_id: str,
+    layer: zonda.doc.Layer,
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    match layer.content {
+        .Image { media_id } => {
+            let .Some(media) = project.media.get_view(media_id) else { return .None }
+            if media.width == 0 || media.height == 0 { return .None }
+            .Some([media.width.to_f32(), media.height.to_f32()])
+        }
+        .Shape(_) => layer_natural_size_with_text(project, layer, measure_text),
+        .Text { .. } => {
+            let .Some(resolved) = resolve_text_layer_with_bindings(project, composition_id, page_id, layer) else {
+                return .None
+            }
+            measure_resolved_text_natural_size(resolved.text, resolved.language, resolved.style, measure_text)
+        }
+    }
+}
+
+/// Resolves the unscaled natural width and height (in Composition pixels) of a `Layer` on a page
+/// using the pure text fallback estimator.
+pub fn layer_natural_size_for_page(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page_id: str,
+    layer: zonda.doc.Layer,
+) -> Option<[f32; 2]> {
+    layer_natural_size_for_page_with_text(project, composition_id, page_id, layer, no_external_text_measurer)
+}
+
+/// Resolves the unscaled natural width and height (in Composition pixels) of a `Layer` using
+/// a custom text measurer callback.
+pub fn layer_natural_size_with_text(
+    project: zonda.doc.Project,
+    layer: zonda.doc.Layer,
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<[f32; 2]> {
+    match layer.content {
+        .Image { media_id } => {
+            let .Some(media) = project.media.get_view(media_id) else { return .None }
+            if media.width == 0 || media.height == 0 { return .None }
+            .Some([media.width.to_f32(), media.height.to_f32()])
+        }
+        .Shape(shape) => match shape.geometry {
+            .Rect { width, height, .. } | .Ellipse { width, height } => {
+                if std.f32.is_finite(width) && std.f32.is_finite(height) && width > 0.0 && height > 0.0 {
+                    .Some([width, height])
+                } else {
+                    .None
+                }
+            }
+            .Line { x2, y2 } => {
+                if !std.f32.is_finite(x2) || !std.f32.is_finite(y2) || (x2 == 0.0 && y2 == 0.0) {
+                    return .None
+                }
+                let raw_pad: f32 = match shape.stroke {
+                    .Some(st) if std.f32.is_finite(st.width) && st.width > 0.0 => st.width,
+                    _ => 8.0,
+                }
+                let pad = std.num.max(raw_pad, 8.0)
+                .Some([std.num.max(std.f32.abs(x2), pad), std.num.max(std.f32.abs(y2), pad)])
+            }
+        }
+        .Text { text, language, style } => {
+            measure_resolved_text_natural_size(text, language, style, measure_text)
+        }
+    }
+}
+
+/// Resolves the unscaled natural width and height (in Composition pixels) of a `Layer`
+/// using the pure text fallback estimator.
+pub fn layer_natural_size(project: zonda.doc.Project, layer: zonda.doc.Layer) -> Option<[f32; 2]> {
+    layer_natural_size_with_text(project, layer, no_external_text_measurer)
+}
+
+/// Computes the oriented corner coordinates and axis-aligned bounding box of a Layer in
+/// Composition space using the exact same transform convention as `zonda-render`.
+pub fn compute_layer_bounds(
+    natural_size: [f32; 2],
+    transform: zonda.doc.Transform2D,
+) -> Option<LayerBounds> {
+    let nw = natural_size[0]
+    let nh = natural_size[1]
+    if !std.f32.is_finite(nw) || !std.f32.is_finite(nh) || nw <= 0.0 || nh <= 0.0 {
+        return .None
+    }
+    if (try transform.validate()) is .Err(_) { return .None }
+
+    let half_w = 0.5 * nw.to_f64() * std.f32.abs(transform.scale_x).to_f64()
+    let half_h = 0.5 * nh.to_f64() * std.f32.abs(transform.scale_y).to_f64()
+    if !std.f64.is_finite(half_w) || !std.f64.is_finite(half_h) {
+        return .None
+    }
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(transform.rotation_deg.to_f64())
+    let cx = transform.x.to_f64()
+    let cy = transform.y.to_f64()
+
+    let local_corners: [(f64, f64); 4] = [
+        (-half_w, -half_h),
+        (half_w, -half_h),
+        (-half_w, half_h),
+        (half_w, half_h),
+    ]
+
+    let corners: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    let min_x = POS_INF_F64
+    let min_y = POS_INF_F64
+    let max_x = NEG_INF_F64
+    let max_y = NEG_INF_F64
+
+    for i in 0u64..4 {
+        let (lx, ly) = local_corners[i]
+        let px = cx + (lx * cos_t - ly * sin_t)
+        let py = cy + (lx * sin_t + ly * cos_t)
+        let px_f32 = px.to_f32()
+        let py_f32 = py.to_f32()
+        if !std.f64.is_finite(px) || !std.f64.is_finite(py)
+            || !std.f32.is_finite(px_f32) || !std.f32.is_finite(py_f32) {
+            return .None
+        }
+        if px < min_x { min_x = px }
+        if py < min_y { min_y = py }
+        if px > max_x { max_x = px }
+        if py > max_y { max_y = py }
+        corners[i] = [px_f32, py_f32]
+    }
+
+    let aabb = [
+        min_x.to_f32(),
+        min_y.to_f32(),
+        (max_x - min_x).to_f32(),
+        (max_y - min_y).to_f32(),
+    ]
+    for i in 0u64..4 {
+        if !std.f32.is_finite(aabb[i]) { return .None }
+    }
+
+    .Some(LayerBounds {
+        natural_width: nw,
+        natural_height: nh,
+        aabb,
+        corners,
+    })
+}
+
+/// Hit-tests all `Layer`s on `page` in front-to-back order (topmost painter order first),
+/// strictly skipping hidden (`!layer.visible`) and locked (`layer.locked`) Layers.
+pub fn hit_test_layer_at_canvas_point(
+    project: zonda.doc.Project,
+    page: zonda.doc.Page,
+    canvas_point: [f32; 2],
+) -> Option<str> {
+    let comp_id = find_composition_id_for_page(project, page)
+    hit_test_layer_at_canvas_point_in_composition_with_text(
+        project,
+        comp_id,
+        page,
+        canvas_point,
+        no_external_text_measurer,
+    )
+}
+
+/// Hit-tests all `Layer`s on `page` in front-to-back order with an explicit `composition_id`.
+pub fn hit_test_layer_at_canvas_point_in_composition(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page: zonda.doc.Page,
+    canvas_point: [f32; 2],
+) -> Option<str> {
+    hit_test_layer_at_canvas_point_in_composition_with_text(
+        project,
+        composition_id,
+        page,
+        canvas_point,
+        no_external_text_measurer,
+    )
+}
+
+/// Hit-tests all `Layer`s on `page` in front-to-back order with an explicit `composition_id`
+/// and custom text measurer callback.
+pub fn hit_test_layer_at_canvas_point_in_composition_with_text(
+    project: zonda.doc.Project,
+    composition_id: Option<str>,
+    page: zonda.doc.Page,
+    canvas_point: [f32; 2],
+    measure_text: |str, str, zonda.doc.TextStyle| -> Option<[f32; 2]>,
+) -> Option<str> {
+    let px = canvas_point[0]
+    let py = canvas_point[1]
+    if !std.f32.is_finite(px) || !std.f32.is_finite(py) {
+        return .None
+    }
+
+    let idx = page.layers.len()
+    while idx > 0 {
+        idx -= 1
+        let layer = page.layers[idx]
+        if !layer.visible || layer.locked { continue }
+        if (try layer.transform.validate()) is .Err(_) { continue }
+        let .Some(nat) = layer_natural_size_for_page_with_text(
+            project,
+            composition_id,
+            page.id,
+            layer,
+            measure_text,
+        ) else {
+            continue
+        }
+        let nw = nat[0]
+        let nh = nat[1]
+        let tr = layer.transform
+        let half_w = 0.5 * nw.to_f64() * std.f32.abs(tr.scale_x).to_f64()
+        let half_h = 0.5 * nh.to_f64() * std.f32.abs(tr.scale_y).to_f64()
+        if !std.f64.is_finite(half_w) || !std.f64.is_finite(half_h) || half_w <= 0.0 || half_h <= 0.0 {
+            continue
+        }
+
+        let dx = px.to_f64() - tr.x.to_f64()
+        let dy = py.to_f64() - tr.y.to_f64()
+        let (sin_t, cos_t) = exact_sin_cos_deg(tr.rotation_deg.to_f64())
+        // Inverse rotate by -rotation_deg into layer-local space
+        let lx = dx * cos_t + dy * sin_t
+        let ly = -dx * sin_t + dy * cos_t
+
+        if layer.content is .Shape(shape) && shape.geometry is .Line { x2, y2 } {
+            let sx = tr.scale_x.to_f64()
+            let sy = tr.scale_y.to_f64()
+            let ux = lx / sx
+            let uy = ly / sy
+            let half_x = 0.5 * x2.to_f64()
+            let half_y = 0.5 * y2.to_f64()
+            let pax = ux + half_x
+            let pay = uy + half_y
+            let bax = x2.to_f64()
+            let bay = y2.to_f64()
+            let denom = std.num.max(bax * bax + bay * bay, 1.0e-6)
+            let h = std.f64.clamp((pax * bax + pay * bay) / denom, 0.0, 1.0)
+            let local_dist = std.f64.hypot(pax - bax * h, pay - bay * h)
+            let stroke_half: f64 = match shape.stroke {
+                .Some(st) if std.f32.is_finite(st.width) && st.width > 0.0 => 0.5 * st.width.to_f64(),
+                _ => 0.0,
+            }
+            if local_dist <= stroke_half {
+                return .Some(layer.id.clone())
+            }
+            let ax = -half_x * sx
+            let ay = -half_y * sy
+            let wbax = bax * sx
+            let wbay = bay * sy
+            let wdenom = std.num.max(wbax * wbax + wbay * wbay, 1.0e-6)
+            let wh = std.f64.clamp(((lx - ax) * wbax + (ly - ay) * wbay) / wdenom, 0.0, 1.0)
+            let world_dist = std.f64.hypot((lx - ax) - wbax * wh, (ly - ay) - wbay * wh)
+            if world_dist <= 4.0 {
+                return .Some(layer.id.clone())
+            }
+            continue
+        }
+
+        if std.f64.abs(lx) <= half_w && std.f64.abs(ly) <= half_h {
+            return .Some(layer.id.clone())
+        }
+    }
+
+    .None
+}
+
+/// Hit-tests the four corner scale handles of `bounds` in slot-local logical points, returning
+/// the closest handle within `hit_radius_logical`.
+pub fn hit_test_scale_handle(
+    bounds: LayerBounds,
+    viewport: CanvasViewportTransform,
+    pointer_slot_local: [f32; 2],
+    hit_radius_logical: f32,
+) -> Option<ScaleHandle> {
+    let px = pointer_slot_local[0]
+    let py = pointer_slot_local[1]
+    if !std.f32.is_finite(px)
+        || !std.f32.is_finite(py)
+        || !std.f32.is_finite(hit_radius_logical)
+        || hit_radius_logical <= 0.0 {
+        return .None
+    }
+    let radius_sq = hit_radius_logical.to_f64() * hit_radius_logical.to_f64()
+    let best: Option<(ScaleHandle, f64)> = .None
+
+    for i in 0u64..4 {
+        let handle = ALL_SCALE_HANDLES[i]
+        let corner = bounds.corners[i]
+        let .Some(c) = viewport.canvas_to_slot_local(corner) else { continue }
+        let dx = px.to_f64() - c[0].to_f64()
+        let dy = py.to_f64() - c[1].to_f64()
+        let dist_sq = dx * dx + dy * dy
+        if dist_sq <= radius_sq {
+            let take = match best {
+                .None => true,
+                .Some((_, prev)) => dist_sq < prev,
+            }
+            if take {
+                best = .Some((handle, dist_sq))
+            }
+        }
+    }
+
+    match best {
+        .Some((handle, _)) => .Some(handle),
+        .None => .None,
+    }
+}
+
+/// Builds a validated single-command atomic `Command.TransformLayer` `Transaction`.
+pub fn build_transform_layer_transaction(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    transform: zonda.doc.Transform2D,
+    tx_label: str,
+) -> Option<zonda.proto.Transaction> {
+    if (try transform.validate()) is .Err(_) { return .None }
+    let res = try zonda.proto.Transaction.single(
+        tx_label,
+        zonda.proto.Command.TransformLayer {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            transform,
+        },
+    )
+    match move res {
+        .Ok(tx) => .Some(move tx),
+        .Err(_) => .None,
+    }
+}
+
+/// Produces a preview copy of `scene` with `layer_id`'s `Transform2D` overridden without
+/// mutating the daemon or the read-only `Project` mirror.
+pub fn apply_preview_transform_to_scene(
+    scene: zonda.doc.EvaluatedScene,
+    layer_id: str,
+    transform: zonda.doc.Transform2D,
+) -> zonda.doc.EvaluatedScene {
+    let out = scene.clone()
+    if (try transform.validate()) is .Err(_) {
+        return out
+    }
+    for i in 0..out.layers.len() {
+        let layer = out.layers[i]
+        match layer {
+            .Image(img) if img.layer_id == layer_id => {
+                let updated = img.clone()
+                updated.transform = transform
+                out.layers[i] = .Image(move updated)
+            }
+            .Text(txt) if txt.layer_id == layer_id => {
+                let updated = txt.clone()
+                updated.transform = transform
+                out.layers[i] = .Text(move updated)
+            }
+            .Shape(shape) if shape.layer_id == layer_id => {
+                let updated = shape.clone()
+                updated.transform = transform
+                out.layers[i] = .Shape(move updated)
+            }
+            .Filtered(filtered) => {
+                let next_src: Option<zonda.doc.EvaluatedVisualSource> = match filtered.source {
+                    .Image(img) if img.layer_id == layer_id => {
+                        let u = img.clone()
+                        u.transform = transform
+                        .Some(.Image(move u))
+                    }
+                    .Text(txt) if txt.layer_id == layer_id => {
+                        let u = txt.clone()
+                        u.transform = transform
+                        .Some(.Text(move u))
+                    }
+                    .Shape(shape) if shape.layer_id == layer_id => {
+                        let u = shape.clone()
+                        u.transform = transform
+                        .Some(.Shape(move u))
+                    }
+                    _ => .None,
+                }
+                if move next_src is .Some(src) {
+                    out.layers[i] = .Filtered(zonda.doc.EvaluatedFilteredLayer {
+                        source: move src,
+                        filters: filtered.filters.clone(),
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Computes a translated `Transform2D` given a canvas-space delta `[dx, dy]`.
+pub fn compute_moved_transform(
+    start: zonda.doc.Transform2D,
+    delta_canvas: [f32; 2],
+) -> Option<zonda.doc.Transform2D> {
+    let dx = delta_canvas[0]
+    let dy = delta_canvas[1]
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) {
+        return .None
+    }
+    let next = zonda.doc.Transform2D {
+        x: start.x + dx,
+        y: start.y + dy,
+        scale_x: start.scale_x,
+        scale_y: start.scale_y,
+        rotation_deg: start.rotation_deg,
+    }
+    if (try next.validate()) is .Err(_) { return .None }
+    .Some(next)
+}
+
+/// Computes a corner-scaled `Transform2D` with the opposite corner anchored in layer-local space,
+/// supporting arbitrary layer rotation and scale clamping to `[MIN_LAYER_SCALE, MAX_LAYER_SCALE]`.
+pub fn compute_scaled_transform(
+    start: zonda.doc.Transform2D,
+    natural_size: [f32; 2],
+    handle: ScaleHandle,
+    delta_canvas: [f32; 2],
+) -> Option<zonda.doc.Transform2D> {
+    let nw_f32 = natural_size[0]
+    let nh_f32 = natural_size[1]
+    let dx_f32 = delta_canvas[0]
+    let dy_f32 = delta_canvas[1]
+    if !std.f32.is_finite(nw_f32)
+        || !std.f32.is_finite(nh_f32)
+        || nw_f32 <= 0.0
+        || nh_f32 <= 0.0
+        || !std.f32.is_finite(dx_f32)
+        || !std.f32.is_finite(dy_f32) {
+        return .None
+    }
+    if (try start.validate()) is .Err(_) { return .None }
+
+    let nw = nw_f32.to_f64()
+    let nh = nh_f32.to_f64()
+    let (sx_sign, sy_sign) = handle.axis_signs()
+    let orig_sign_x: f64 = if start.scale_x < 0.0 { -1.0 } else { 1.0 }
+    let orig_sign_y: f64 = if start.scale_y < 0.0 { -1.0 } else { 1.0 }
+
+    let hw0 = 0.5 * nw * std.f32.abs(start.scale_x).to_f64()
+    let hh0 = 0.5 * nh * std.f32.abs(start.scale_y).to_f64()
+
+    let (sin_t, cos_t) = exact_sin_cos_deg(start.rotation_deg.to_f64())
+    // Project canvas drag delta into the layer's rotated local frame (-rotation_deg)
+    let dlx = dx_f32.to_f64() * cos_t + dy_f32.to_f64() * sin_t
+    let dly = -dx_f32.to_f64() * sin_t + dy_f32.to_f64() * cos_t
+
+    let raw_w = 2.0 * hw0 + sx_sign * dlx
+    let raw_h = 2.0 * hh0 + sy_sign * dly
+
+    let new_abs_sx = std.f64.clamp(raw_w / nw, MIN_LAYER_SCALE.to_f64(), MAX_LAYER_SCALE.to_f64())
+    let new_abs_sy = std.f64.clamp(raw_h / nh, MIN_LAYER_SCALE.to_f64(), MAX_LAYER_SCALE.to_f64())
+
+    let hw1 = 0.5 * nw * new_abs_sx
+    let hh1 = 0.5 * nh * new_abs_sy
+
+    // Keep the opposite corner anchored in layer-local space, then rotate shift back to canvas space
+    let shift_lx = sx_sign * (hw1 - hw0)
+    let shift_ly = sy_sign * (hh1 - hh0)
+    let new_x = start.x.to_f64() + (shift_lx * cos_t - shift_ly * sin_t)
+    let new_y = start.y.to_f64() + (shift_lx * sin_t + shift_ly * cos_t)
+
+    let next = zonda.doc.Transform2D {
+        x: new_x.to_f32(),
+        y: new_y.to_f32(),
+        scale_x: (orig_sign_x * new_abs_sx).to_f32(),
+        scale_y: (orig_sign_y * new_abs_sy).to_f32(),
+        rotation_deg: start.rotation_deg,
+    }
+    if (try next.validate()) is .Err(_) { return .None }
+    .Some(next)
+}
+
+/// Returns `true` when any component of `a` and `b` differs by more than `DRAG_COMMIT_EPSILON`.
+pub fn transform_exceeds_epsilon(a: zonda.doc.Transform2D, b: zonda.doc.Transform2D) -> bool {
+    std.f32.abs(a.x - b.x) > DRAG_COMMIT_EPSILON
+        || std.f32.abs(a.y - b.y) > DRAG_COMMIT_EPSILON
+        || std.f32.abs(a.scale_x - b.scale_x) > DRAG_COMMIT_EPSILON
+        || std.f32.abs(a.scale_y - b.scale_y) > DRAG_COMMIT_EPSILON
+        || std.f32.abs(a.rotation_deg - b.rotation_deg) > DRAG_COMMIT_EPSILON
+}
+
+/// Exact `(sin, cos)` for cardinal angles (0, 90, 180, 270 deg) and standard `f64` trig otherwise.
+pub fn exact_sin_cos_deg(deg: f64) -> (f64, f64) {
+    let r = deg % 360.0
+    let norm = if r < 0.0 { r + 360.0 } else { r }
+    if norm == 0.0 {
+        (0.0, 1.0)
+    } else if std.f64.abs(norm - 90.0) <= 1.0e-12 {
+        (1.0, 0.0)
+    } else if std.f64.abs(norm - 180.0) <= 1.0e-12 {
+        (0.0, -1.0)
+    } else if std.f64.abs(norm - 270.0) <= 1.0e-12 {
+        (-1.0, 0.0)
+    } else {
+        let rad = norm * DEG_TO_RAD_F64
+        (std.f64.sin(rad), std.f64.cos(rad))
+    }
+}

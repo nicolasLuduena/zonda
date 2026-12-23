@@ -1,0 +1,790 @@
+// Declarative Animated Caption Style registry, tier precedence (`BuiltIn < Global < ProjectLocal`),
+// and FIFO-safe / symlink-safe / bounded disk discovery, ported from `crates/zonda-plugin/src/registry.rs`.
+namespace zonda.caption_styles
+
+/// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
+pub const PLUGINS_DIR_NAME: str = "plugins"
+
+/// Standard manifest filename inside a plugin pack subdirectory (`<plugins>/<pack>/plugin.json`).
+pub const PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
+
+/// Standard skills directory name skipped during project-local plugin scanning.
+priv const SKILLS_DIR_NAME: str = "skills"
+
+/// Discovery tier from which a plugin or preset was loaded (ordered lowest to highest precedence).
+@derive(Copy, Eq, Show)
+pub enum PluginSource {
+    BuiltIn
+    Global
+    ProjectLocal
+}
+
+pub fn PluginSource.rank(s: PluginSource) -> u8 {
+    match s {
+        .BuiltIn => 0,
+        .Global => 1,
+        .ProjectLocal => 2,
+    }
+}
+
+pub fn PluginSource.as_str(s: PluginSource) -> str {
+    match s {
+        .BuiltIn => "built_in",
+        .Global => "global",
+        .ProjectLocal => "project_local",
+    }
+}
+
+/// Machine-readable classification for non-fatal untrusted plugin manifest warnings.
+@derive(Copy, Eq, Show)
+pub enum PluginWarningCode {
+    ManifestTooLarge
+    NestingTooDeep
+    MalformedManifest
+    InvalidManifest
+    PathTraversal
+    TooManyFiles
+    IoError
+}
+
+pub fn PluginWarningCode.as_str(c: PluginWarningCode) -> str {
+    match c {
+        .ManifestTooLarge => "manifest_too_large",
+        .NestingTooDeep => "nesting_too_deep",
+        .MalformedManifest => "malformed_manifest",
+        .InvalidManifest => "invalid_manifest",
+        .PathTraversal => "path_traversal",
+        .TooManyFiles => "too_many_files",
+        .IoError => "io_error",
+    }
+}
+
+/// Structured warning emitted when an untrusted global or project-local manifest is rejected.
+@derive(Eq, Show)
+pub struct PluginWarning {
+    pub source: PluginSource
+    pub path: str
+    pub code: PluginWarningCode
+    pub message: str
+}
+
+/// Resolved declarative Animated Caption Style preset paired with its owning plugin ID and tier.
+@derive(Eq, Show)
+pub struct ResolvedCaptionStyle {
+    pub preset: CaptionStylePreset
+    pub plugin_id: str
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+}
+
+/// Registry holding merged Built-in -> Global -> Project-local caption style presets and warnings.
+pub struct CaptionStyleRegistry {
+    caption_styles_map: Map<str, ResolvedCaptionStyle>
+    warnings_list: Vec<PluginWarning>
+}
+
+/// Discovers animated caption style packs across built-in, optional global
+/// (`<config_dir>/caption-styles.json` and `<config_dir>/plugins/`), and optional project-local
+/// (`<project_dir>/plugins/`) tiers using `PluginParseLimits.default()`.
+pub fn CaptionStyleRegistry.discover(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+) -> CaptionStyleRegistry needs { std.sys.Fs } fails { PluginError } {
+    CaptionStyleRegistry.discover_with_limits(
+        global_config_dir,
+        project_dir,
+        PluginParseLimits.default(),
+    )?
+}
+
+/// Discovers animated caption style packs with explicit pre-decode resource `PluginParseLimits`.
+///
+/// Explicit path traversal (`..`) in `global_config_dir` or `project_dir` fails with
+/// `PluginError.PathTraversal`. Untrusted or malformed files inside discovered directories emit
+/// structured `PluginWarning` entries and are skipped without panicking or failing discovery.
+pub fn CaptionStyleRegistry.discover_with_limits(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+    limits: PluginParseLimits,
+) -> CaptionStyleRegistry needs { std.sys.Fs } fails { PluginError } {
+    if global_config_dir is .Some(dir) {
+        try {
+            zonda.doc.validate_no_traversal_str(dir)?
+        } catch {
+            _ => fail .PathTraversal { path: dir.clone() },
+        }
+    }
+    if project_dir is .Some(dir) {
+        try {
+            zonda.doc.validate_no_traversal_str(dir)?
+        } catch {
+            _ => fail .PathTraversal { path: dir.clone() },
+        }
+    }
+
+    let reg = CaptionStyleRegistry {
+        caption_styles_map: Map.new(),
+        warnings_list: [],
+    }
+
+    // 1. Built-in caption styles pack (lowest precedence).
+    let builtin_pack = builtin_caption_styles_manifest()
+    builtin_pack.validate()?
+    reg.register_caption_style_pack(move builtin_pack, .BuiltIn, .None)
+
+    // 2. Global user config (`<config_dir>/caption-styles.json` then `<config_dir>/plugins/`).
+    if global_config_dir is .Some(cfg_dir) {
+        reg.scan_global_caption_styles_file(cfg_dir, limits)
+        reg.scan_parent_plugins_dir(cfg_dir, .Global, limits)
+    }
+
+    // 3. Project-local plugins (`<project_dir>/plugins/`, highest precedence).
+    if project_dir is .Some(proj_dir) {
+        reg.scan_parent_plugins_dir(proj_dir, .ProjectLocal, limits)
+    }
+
+    reg
+}
+
+/// Returns all active Animated Caption Style presets sorted deterministically by preset ID.
+pub fn CaptionStyleRegistry.caption_styles(reg: CaptionStyleRegistry) -> Vec<ResolvedCaptionStyle> {
+    let out: Vec<ResolvedCaptionStyle> = []
+    for key in zonda.doc.sorted_keys(reg.caption_styles_map) {
+        let .Some(entry) = reg.caption_styles_map.get_view(key) else { continue }
+        out.push(entry.to_owned())
+    }
+    out
+}
+
+/// Looks up an active Animated Caption Style preset by preset ID (e.g. `"karaoke"`, `"word-highlight"`, `"pop"`).
+pub fn CaptionStyleRegistry.caption_style(
+    reg: CaptionStyleRegistry,
+    preset_id: str,
+) -> Option<ResolvedCaptionStyle> {
+    let .Some(entry) = reg.caption_styles_map.get_view(preset_id) else { return .None }
+    .Some(entry.to_owned())
+}
+
+/// Returns structured warnings emitted while loading untrusted global or project-local manifests.
+pub fn CaptionStyleRegistry.warnings(reg: CaptionStyleRegistry) -> Vec<PluginWarning> {
+    reg.warnings_list.clone()
+}
+
+/// Emits typed `zonda.proto.Command`s applying caption style `preset_id` to a caption track or
+/// specific caption clips without mutating `project` directly (ADR-0001).
+pub fn CaptionStyleRegistry.apply_caption_style_commands(
+    reg: CaptionStyleRegistry,
+    preset_id: str,
+    project: zonda.doc.Project,
+    options: ApplyCaptionStyleOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.caption_styles_map.get_view(preset_id) else {
+        fail .CaptionStyleNotFound { preset_id: preset_id.clone() }
+    }
+    resolved.preset.apply_commands(resolved.plugin_id, project, options)?
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying caption style `preset_id` onto `project`.
+pub fn CaptionStyleRegistry.build_apply_caption_style_transaction(
+    reg: CaptionStyleRegistry,
+    preset_id: str,
+    project: zonda.doc.Project,
+    options: ApplyCaptionStyleOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let .Some(resolved) = reg.caption_styles_map.get_view(preset_id) else {
+        fail .CaptionStyleNotFound { preset_id: preset_id.clone() }
+    }
+    resolved.preset.build_apply_transaction(resolved.plugin_id, project, options)?
+}
+
+/// Registers every preset from a validated `CaptionStylePackManifest` under `source` precedence
+/// (`source >= existing.source` overwrites).
+pub fn CaptionStyleRegistry.register_caption_style_pack(
+    mut reg: CaptionStyleRegistry,
+    move manifest: CaptionStylePackManifest,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    let plugin_id = manifest.id.clone()
+    for preset in manifest.caption_styles {
+        let should_insert = match reg.caption_styles_map.get_view(preset.id) {
+            .Some(existing) => source.rank() >= existing.source.rank(),
+            .None => true,
+        }
+        if should_insert {
+            let pid = preset.id.clone()
+            reg.caption_styles_map.insert(
+                move pid,
+                ResolvedCaptionStyle {
+                    preset: preset.clone(),
+                    plugin_id: plugin_id.clone(),
+                    source,
+                    manifest_path: manifest_path.clone(),
+                },
+            )
+        }
+    }
+}
+
+/// Scans optional top-level `<cfg_dir>/caption-styles.json` under `PluginSource.Global`.
+pub fn CaptionStyleRegistry.scan_global_caption_styles_file(
+    mut reg: CaptionStyleRegistry,
+    cfg_dir: str,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let canonical_cfg = match (try zonda.doc.canonicalize_existing(cfg_dir)) {
+        .Ok(path) => path,
+        .Err(_) => return (),
+    }
+    if !path_is_dir(canonical_cfg) { return () }
+
+    let check = try zonda.doc.verify_existing_child_within_root(
+        canonical_cfg,
+        CAPTION_STYLE_MANIFEST_FILE_NAME,
+    )
+    match check {
+        .Ok(.Some(path)) => {
+            if path_is_file(path) {
+                reg.load_caption_style_file(path, .Global, limits)
+            } else {
+                reg.warnings_list.push(PluginWarning {
+                    source: .Global,
+                    path: path.clone(),
+                    code: .InvalidManifest,
+                    message: "$CAPTION_STYLE_MANIFEST_FILE_NAME is not a regular file",
+                })
+            }
+        },
+        .Ok(.None) => {},
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "$CAPTION_STYLE_MANIFEST_FILE_NAME escapes config root via symlink",
+            })
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: std.path.join(canonical_cfg, CAPTION_STYLE_MANIFEST_FILE_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+        },
+    }
+}
+
+/// Scans `<parent_dir>/plugins/` for caption style pack subdirectories (`<pack>/caption-styles.json`)
+/// and top-level `.json` caption style manifests matching `looks_like_caption_style_manifest`.
+pub fn CaptionStyleRegistry.scan_parent_plugins_dir(
+    mut reg: CaptionStyleRegistry,
+    parent_dir: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let canonical_parent = match (try zonda.doc.canonicalize_existing(parent_dir)) {
+        .Ok(path) => path.clone(),
+        .Err(.Io { kind: "NotFound", .. }) => return (),
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: parent_dir.clone(),
+                code: .IoError,
+                message: "failed to canonicalize plugin parent directory: ${err.message()}",
+            })
+            return ()
+        },
+    }
+
+    if !path_is_dir(canonical_parent) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: canonical_parent.clone(),
+            code: .InvalidManifest,
+            message: "plugin parent path is not a directory",
+        })
+        return ()
+    }
+
+    let plugins_check = try zonda.doc.verify_existing_child_within_root(
+        canonical_parent,
+        PLUGINS_DIR_NAME,
+    )
+    let plugins_root = match plugins_check {
+        .Ok(.Some(path)) => path.clone(),
+        .Ok(.None) => return (),
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "plugins directory escapes root boundary via symlink",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: std.path.join(canonical_parent, PLUGINS_DIR_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+
+    if !path_is_dir(plugins_root) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: plugins_root.clone(),
+            code: .InvalidManifest,
+            message: "plugins path exists but is not a directory",
+        })
+        return ()
+    }
+
+    let raw_entries = match (try std.sys.Fs.list(plugins_root)) {
+        .Ok(list) => list,
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: plugins_root.clone(),
+                code: .IoError,
+                message: "failed to read plugins directory: ${err.kind.message()}",
+            })
+            return ()
+        },
+    }
+
+    let mult = limits.max_files.saturating_mul(4u64)
+    let read_cap: u64 = if mult < 1u64 { 1u64 } else { mult }
+    let names: Vec<str> = []
+    let dir_truncated = for entry in raw_entries {
+        if names.len() >= read_cap {
+            break true
+        }
+        names.push(entry.name.clone())
+    } else {
+        false
+    }
+    names.sort()
+
+    let scanned: u64 = 0
+    let emitted_too_many = for entry_name in names {
+        if scanned >= limits.max_files {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: plugins_root.clone(),
+                code: .TooManyFiles,
+                message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
+            })
+            break true
+        }
+        scanned = scanned.saturating_add(1u64)
+
+        let entry_path = std.path.join(plugins_root, entry_name)
+        let canonical_entry = match (try zonda.doc.canonicalize_existing(entry_path)) {
+            .Ok(path) => path.clone(),
+            .Err(.Io { kind: "NotFound", .. }) => {
+                reg.warnings_list.push(PluginWarning {
+                    source,
+                    path: entry_path.clone(),
+                    code: .PathTraversal,
+                    message: "dangling symlink or unreadable plugin entry rejected",
+                })
+                continue
+            },
+            .Err(err) => {
+                reg.warnings_list.push(PluginWarning {
+                    source,
+                    path: entry_path.clone(),
+                    code: .IoError,
+                    message: "failed to resolve plugin entry `$entry_name`: ${err.message()}",
+                })
+                continue
+            },
+        }
+
+        if !path_within(canonical_entry, plugins_root) {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: entry_path.clone(),
+                code: .PathTraversal,
+                message: "plugin entry escapes plugins root via symlink",
+            })
+            continue
+        }
+
+        if path_is_file(canonical_entry) {
+            if has_json_extension(canonical_entry) {
+                reg.load_top_level_json_if_caption_style(canonical_entry, source, limits)
+            }
+        } else if path_is_dir(canonical_entry) {
+            if source == .ProjectLocal && entry_name == SKILLS_DIR_NAME {
+                continue
+            }
+            let manifest_check = try zonda.doc.verify_existing_child_within_root(
+                canonical_entry,
+                CAPTION_STYLE_MANIFEST_FILE_NAME,
+            )
+            match manifest_check {
+                .Ok(.Some(manifest_path)) => {
+                    if !path_within(manifest_path, plugins_root) {
+                        reg.warnings_list.push(PluginWarning {
+                            source,
+                            path: std.path.join(canonical_entry, CAPTION_STYLE_MANIFEST_FILE_NAME),
+                            code: .PathTraversal,
+                            message: "$CAPTION_STYLE_MANIFEST_FILE_NAME escapes plugins root via symlink",
+                        })
+                        continue
+                    }
+                    if path_is_file(manifest_path) {
+                        reg.load_caption_style_file(manifest_path, source, limits)
+                    } else {
+                        reg.warnings_list.push(PluginWarning {
+                            source,
+                            path: manifest_path.clone(),
+                            code: .InvalidManifest,
+                            message: "$CAPTION_STYLE_MANIFEST_FILE_NAME is not a regular file",
+                        })
+                    }
+                },
+                .Ok(.None) => {},
+                .Err(.PathTraversal { path }) => {
+                    reg.warnings_list.push(PluginWarning {
+                        source,
+                        path: path.clone(),
+                        code: .PathTraversal,
+                        message: "$CAPTION_STYLE_MANIFEST_FILE_NAME escapes plugin directory via symlink",
+                    })
+                },
+                .Err(err) => {
+                    reg.warnings_list.push(PluginWarning {
+                        source,
+                        path: std.path.join(canonical_entry, CAPTION_STYLE_MANIFEST_FILE_NAME),
+                        code: .IoError,
+                        message: err.message(),
+                    })
+                },
+            }
+        }
+    } else {
+        false
+    }
+
+    if dir_truncated && !emitted_too_many {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: plugins_root.clone(),
+            code: .TooManyFiles,
+            message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
+        })
+    }
+}
+
+/// Reads a caption style manifest file from disk using FIFO-safe, symlink-safe
+/// (`.ReadNonBlockNoFollow`) and pre-read bounded I/O, then parses and registers its presets.
+pub fn CaptionStyleRegistry.load_caption_style_file(
+    mut reg: CaptionStyleRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_manifest_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "caption style pack manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "path traversal or symlink escape rejected: $manifest_path",
+            })
+            return ()
+        },
+        .Err(.InvalidField { reason, .. }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .InvalidManifest,
+                message: reason.clone(),
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+    reg.parse_and_register_caption_styles(manifest_path, bytes, source, limits)
+}
+
+/// Parses and registers a caption style pack manifest from already-read bounded bytes,
+/// pushing a structured `PluginWarning` on any error.
+pub fn CaptionStyleRegistry.parse_and_register_caption_styles(
+    mut reg: CaptionStyleRegistry,
+    manifest_path: str,
+    bytes: [u8],
+    source: PluginSource,
+    limits: PluginParseLimits,
+) {
+    match (try CaptionStylePackManifest.from_json_bytes_with_limits(bytes, limits)) {
+        .Ok(manifest) => {
+            reg.register_caption_style_pack(move manifest, source, .Some(manifest_path.clone()))
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+        },
+    }
+}
+
+priv fn CaptionStyleRegistry.load_top_level_json_if_caption_style(
+    mut reg: CaptionStyleRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_manifest_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "plugin manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "path traversal or symlink escape rejected: $manifest_path",
+            })
+            return ()
+        },
+        .Err(.InvalidField { reason, .. }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .InvalidManifest,
+                message: reason.clone(),
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+    if looks_like_caption_style_manifest(bytes, limits) {
+        reg.parse_and_register_caption_styles(manifest_path, bytes, source, limits)
+    }
+}
+
+priv fn CaptionStyleRegistry.push_manifest_warning(
+    mut reg: CaptionStyleRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    err: PluginError,
+) {
+    let code: PluginWarningCode = match err {
+        .ManifestTooLarge { .. } => .ManifestTooLarge,
+        .NestingTooDeep { .. } => .NestingTooDeep,
+        .MalformedJson { .. } | .InvalidUtf8 { .. } => .MalformedManifest,
+        .UnsupportedSchemaVersion { .. }
+        | .InvalidField { .. }
+        | .CaptionStyleNotFound { .. }
+        | .Proto(_) => .InvalidManifest,
+        .PathTraversal { .. } => .PathTraversal,
+        .Doc(.PathTraversal { .. }) => .PathTraversal,
+        .Doc(.NestingTooDeep { .. }) => .NestingTooDeep,
+        .Doc(.FileTooLarge { .. }) => .ManifestTooLarge,
+        .Doc(.InvalidField { .. }) | .Doc(.InvalidProjectName { .. }) => .InvalidManifest,
+        .Doc(_) | .Io { .. } => .IoError,
+    }
+    reg.warnings_list.push(PluginWarning {
+        source,
+        path: manifest_path.clone(),
+        code,
+        message: err.message(),
+    })
+}
+
+/// FIFO-safe, symlink-safe (`.ReadNonBlockNoFollow`), pre-read bounded file reader.
+///
+/// Opens with `O_NONBLOCK | O_NOFOLLOW` so a FIFO never blocks the caller and a symlink swap
+/// fails immediately with `ELOOP -> PathTraversal`. Verifies `fstat(fd).kind == .File` before
+/// reading and enforces `max_bytes` both from descriptor metadata and while streaming bytes.
+pub fn read_bounded_manifest_file(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { PluginError } {
+    let fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } => {
+            if code == std.os.ELOOP {
+                fail .PathTraversal { path: path.clone() }
+            }
+            fail io_error(path, .Other { code })
+        },
+        std.sys.IoError { kind, .. } => fail io_error(path, kind),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_error(path, kind),
+    }
+    if !(st.kind is .File) {
+        fail .InvalidField {
+            field: "caption_style_pack.file",
+            reason: "$CAPTION_STYLE_MANIFEST_FILE_NAME is not a regular file",
+        }
+    }
+    if st.len > max_bytes {
+        fail .ManifestTooLarge { actual: st.len, max: max_bytes }
+    }
+
+    let cap: u64 = if st.len < max_bytes { st.len } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap: u64 = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)?
+        } catch {
+            std.sys.IoError { kind, .. } => fail io_error(path, kind),
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail .ManifestTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    bytes
+}
+
+priv fn io_error(path: str, kind: std.sys.IoKind) -> PluginError {
+    PluginError.Io {
+        path: path.clone(),
+        kind: io_kind_name(kind),
+        detail: kind.message(),
+    }
+}
+
+priv fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .Other { code } => {
+            if code == std.os.ELOOP {
+                "FilesystemLoop"
+            } else if code == std.os.ENAMETOOLONG {
+                "InvalidFilename"
+            } else if code == std.os.EROFS {
+                "ReadOnlyFilesystem"
+            } else {
+                "Other"
+            }
+        },
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+    }
+}
+
+priv fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+priv fn path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+priv fn path_within(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let normalized = "${root[..end]}"
+    if normalized == "/" {
+        path.starts_with("/")
+    } else if path == normalized {
+        true
+    } else {
+        path.starts_with("$normalized/")
+    }
+}
+
+/// Matches Rust `Path::extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("json"))`.
+priv fn has_json_extension(path: str) -> bool {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name_len = end - start
+    // Must have at least 1 character before `.json` (so `.json` alone has no extension).
+    if name_len <= 5 { return false }
+    if path.byte(end - 5) != '.' { return false }
+    let b0 = ascii_lower(path.byte(end - 4))
+    let b1 = ascii_lower(path.byte(end - 3))
+    let b2 = ascii_lower(path.byte(end - 2))
+    let b3 = ascii_lower(path.byte(end - 1))
+    b0 == 'j' && b1 == 's' && b2 == 'o' && b3 == 'n'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Encodes `ResolvedCaptionStyle` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_resolved_caption_style(r: ResolvedCaptionStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("preset")
+    write_caption_style_preset(r.preset, mut w)
+    w.field_str("plugin_id", r.plugin_id)
+    w.field_str("source", r.source.as_str())
+    if r.manifest_path is .Some(p) { w.field_str("manifest_path", p) }
+    w.end_object()
+}
+
+/// Encodes `PluginWarning` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_plugin_warning(warn: PluginWarning, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("source", warn.source.as_str())
+    w.field_str("path", warn.path)
+    w.field_str("code", warn.code.as_str())
+    w.field_str("message", warn.message)
+    w.end_object()
+}
