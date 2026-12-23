@@ -1,0 +1,1215 @@
+// Supporting diff payload types (`PageDimensions`, `CompositionDimensions`, `TrackClipsTransition`,
+// `AudioTrackClipsTransition`, `TrackClipsDelta`, `AudioTrackClipsDelta`, `TimedShapeTransition`,
+// `TranscriptWordHunk`, `TranscriptDocDelta`), ported from `crates/zonda-proto/src/diff.rs` and
+// `crates/zonda-proto/src/transcript_delta.rs`.
+namespace zonda.proto
+
+/// Recorded `(width, height)` dimensions for a single `zonda.doc.Page`.
+@derive(Eq, Show)
+pub struct PageDimensions {
+    pub page_id: str
+    pub width: u32
+    pub height: u32
+}
+
+pub fn PageDimensions.validate(pd: PageDimensions) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(pd.page_id, "diff.page_id")? } catch { e => fail .Doc(e) }
+    diff_validate_canvas_dimensions(pd.width, pd.height, "diff.dimensions")?
+}
+
+pub fn write_page_dimensions(pd: PageDimensions, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("page_id", pd.page_id)
+    w.field_u64("width", pd.width.to_u64())
+    w.field_u64("height", pd.height.to_u64())
+    w.end_object()
+}
+
+pub fn decode_page_dimensions(mut r: zonda.doc.JsonReader) -> PageDimensions fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let page_id: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "page_id" => {
+                if page_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `page_id`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                page_id = .Some(move s)
+            },
+            "width" => {
+                if width is .Some(_) { fail proto_malformed(.Data, "duplicate field `width`") }
+                let v = try { r.read_u32()? } catch { e => fail map_reader_doc_err(e) }
+                width = .Some(v)
+            },
+            "height" => {
+                if height is .Some(_) { fail proto_malformed(.Data, "duplicate field `height`") }
+                let v = try { r.read_u32()? } catch { e => fail map_reader_doc_err(e) }
+                height = .Some(v)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(pid) = page_id else { fail proto_malformed(.Data, "missing field `page_id`") }
+    let .Some(w_val) = width else { fail proto_malformed(.Data, "missing field `width`") }
+    let .Some(h_val) = height else { fail proto_malformed(.Data, "missing field `height`") }
+    PageDimensions { page_id: move pid, width: w_val, height: h_val }
+}
+
+/// Snapshot of a `zonda.doc.Composition`'s spatial canvas dimensions for reversible resize diffs.
+@derive(Eq, Show)
+pub enum CompositionDimensions {
+    Static { pages: Vec<PageDimensions> }
+    Timed { width: u32, height: u32 }
+}
+
+pub fn CompositionDimensions.validate(dims: CompositionDimensions) fails { ProtoError } {
+    match dims {
+        .Static { pages } => {
+            if pages.is_empty() || pages.len() > zonda.doc.MAX_STATIC_PAGES {
+                fail .InvalidField {
+                    field: "diff.pages",
+                    reason: "static composition dimensions must contain between 1 and MAX_STATIC_PAGES pages",
+                }
+            }
+            let seen: Set<str> = Set.new()
+            for page in pages {
+                page.validate()?
+                if !seen.insert(page.page_id.clone()) {
+                    fail .InvalidField {
+                        field: "diff.pages",
+                        reason: "duplicate page_id in composition dimensions",
+                    }
+                }
+            }
+        },
+        .Timed { width, height } => {
+            diff_validate_canvas_dimensions(width, height, "diff.dimensions")?
+        },
+    }
+}
+
+pub fn write_composition_dimensions(dims: CompositionDimensions, mut w: std.json.Writer) {
+    w.begin_object()
+    match dims {
+        .Static { pages } => {
+            w.field_str("kind", "static")
+            w.key("pages")
+            w.begin_array()
+            for page in pages { write_page_dimensions(page, mut w) }
+            w.end_array()
+        },
+        .Timed { width, height } => {
+            w.field_str("kind", "timed")
+            w.field_u64("width", width.to_u64())
+            w.field_u64("height", height.to_u64())
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_composition_dimensions(mut r: zonda.doc.JsonReader) -> CompositionDimensions fails { ProtoError } {
+    let fields = read_tagged_object_fields(mut r)?
+    let tag: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "kind" {
+            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `kind`") }
+            tag = .Some(parse_raw_str(entry.1)?)
+        }
+    }
+    let .Some(kind) = tag else { fail proto_malformed(.Data, "missing field `kind`") }
+    match kind {
+        "static" => {
+            let pages: Option<Vec<PageDimensions>> = .None
+            for entry in fields {
+                match entry.0 {
+                    "kind" => {},
+                    "pages" => {
+                        if pages is .Some(_) { fail proto_malformed(.Data, "duplicate field `pages`") }
+                        let pr = zonda.doc.JsonReader.new(entry.1)
+                        try { pr.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+                        let list: Vec<PageDimensions> = []
+                        let f = true
+                        loop {
+                            let more = try { pr.next_elem(f)? } catch { e => fail map_reader_doc_err(e) }
+                            if !more { break }
+                            f = false
+                            list.push(decode_page_dimensions(mut pr)?)
+                        }
+                        try { pr.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+                        pages = .Some(move list)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            let .Some(ps) = pages else { fail proto_malformed(.Data, "missing field `pages`") }
+            CompositionDimensions.Static { pages: move ps }
+        },
+        "timed" => {
+            let width: Option<u32> = .None
+            let height: Option<u32> = .None
+            for entry in fields {
+                match entry.0 {
+                    "kind" => {},
+                    "width" => {
+                        if width is .Some(_) { fail proto_malformed(.Data, "duplicate field `width`") }
+                        width = .Some(diff_parse_raw_u32(entry.1)?)
+                    },
+                    "height" => {
+                        if height is .Some(_) { fail proto_malformed(.Data, "duplicate field `height`") }
+                        height = .Some(diff_parse_raw_u32(entry.1)?)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            let .Some(wv) = width else { fail proto_malformed(.Data, "missing field `width`") }
+            let .Some(hv) = height else { fail proto_malformed(.Data, "missing field `height`") }
+            CompositionDimensions.Timed { width: wv, height: hv }
+        },
+        _ => fail proto_malformed(.Data, "unknown CompositionDimensions variant `$kind`"),
+    }
+}
+
+/// Before/after clip lists for a single `zonda.doc.Track` affected by a ripple timeline edit.
+@derive(Eq, Show)
+pub struct TrackClipsTransition {
+    pub track_id: str
+    pub old_clips: Vec<zonda.doc.Clip>
+    pub new_clips: Vec<zonda.doc.Clip>
+}
+
+pub fn TrackClipsTransition.validate(t: TrackClipsTransition) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(t.track_id, "diff.track_id")? } catch { e => fail .Doc(e) }
+    diff_validate_clip_slice_non_overlapping(t.old_clips)?
+    diff_validate_clip_slice_non_overlapping(t.new_clips)?
+}
+
+pub fn write_track_clips_transition(t: TrackClipsTransition, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("track_id", t.track_id)
+    w.key("old_clips")
+    w.begin_array()
+    for c in t.old_clips { zonda.doc.write_clip(c, mut w) }
+    w.end_array()
+    w.key("new_clips")
+    w.begin_array()
+    for c in t.new_clips { zonda.doc.write_clip(c, mut w) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn decode_track_clips_transition(mut r: zonda.doc.JsonReader) -> TrackClipsTransition fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let track_id: Option<str> = .None
+    let old_clips: Option<Vec<zonda.doc.Clip>> = .None
+    let new_clips: Option<Vec<zonda.doc.Clip>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                track_id = .Some(move s)
+            },
+            "old_clips" => {
+                if old_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_clips`") }
+                old_clips = .Some(decode_clip_vec(mut r)?)
+            },
+            "new_clips" => {
+                if new_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_clips`") }
+                new_clips = .Some(decode_clip_vec(mut r)?)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    let .Some(oc) = old_clips else { fail proto_malformed(.Data, "missing field `old_clips`") }
+    let .Some(nc) = new_clips else { fail proto_malformed(.Data, "missing field `new_clips`") }
+    TrackClipsTransition { track_id: move tid, old_clips: move oc, new_clips: move nc }
+}
+
+priv fn decode_clip_vec(mut r: zonda.doc.JsonReader) -> Vec<zonda.doc.Clip> fails { ProtoError } {
+    try {
+        r.begin_array()?
+        let out: Vec<zonda.doc.Clip> = []
+        let f = true
+        while r.next_elem(f)? {
+            f = false
+            out.push(zonda.doc.decode_clip(mut r)?)
+        }
+        out
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+/// Before/after clip lists for a single `zonda.doc.AudioTrack` affected by a ripple timeline edit.
+@derive(Eq, Show)
+pub struct AudioTrackClipsTransition {
+    pub track_id: str
+    pub old_clips: Vec<zonda.doc.AudioClip>
+    pub new_clips: Vec<zonda.doc.AudioClip>
+}
+
+pub fn AudioTrackClipsTransition.validate(t: AudioTrackClipsTransition) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(t.track_id, "diff.track_id")? } catch { e => fail .Doc(e) }
+    diff_validate_audio_clip_slice_non_overlapping(t.old_clips)?
+    diff_validate_audio_clip_slice_non_overlapping(t.new_clips)?
+}
+
+pub fn write_audio_track_clips_transition(t: AudioTrackClipsTransition, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("track_id", t.track_id)
+    w.key("old_clips")
+    w.begin_array()
+    for c in t.old_clips { zonda.doc.write_audio_clip(c, mut w) }
+    w.end_array()
+    w.key("new_clips")
+    w.begin_array()
+    for c in t.new_clips { zonda.doc.write_audio_clip(c, mut w) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn decode_audio_track_clips_transition(mut r: zonda.doc.JsonReader) -> AudioTrackClipsTransition fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let track_id: Option<str> = .None
+    let old_clips: Option<Vec<zonda.doc.AudioClip>> = .None
+    let new_clips: Option<Vec<zonda.doc.AudioClip>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                track_id = .Some(move s)
+            },
+            "old_clips" => {
+                if old_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_clips`") }
+                old_clips = .Some(decode_audio_clip_vec(mut r)?)
+            },
+            "new_clips" => {
+                if new_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_clips`") }
+                new_clips = .Some(decode_audio_clip_vec(mut r)?)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    let .Some(oc) = old_clips else { fail proto_malformed(.Data, "missing field `old_clips`") }
+    let .Some(nc) = new_clips else { fail proto_malformed(.Data, "missing field `new_clips`") }
+    AudioTrackClipsTransition { track_id: move tid, old_clips: move oc, new_clips: move nc }
+}
+
+priv fn decode_audio_clip_vec(mut r: zonda.doc.JsonReader) -> Vec<zonda.doc.AudioClip> fails { ProtoError } {
+    try {
+        r.begin_array()?
+        let out: Vec<zonda.doc.AudioClip> = []
+        let f = true
+        while r.next_elem(f)? {
+            f = false
+            out.push(zonda.doc.decode_audio_clip(mut r)?)
+        }
+        out
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+/// Indexed `Clip` entry recorded inside a compact `TrackClipsDelta`.
+@derive(Eq, Show)
+pub struct IndexedClip {
+    pub index: u64
+    pub clip: zonda.doc.Clip
+}
+
+pub fn write_indexed_clip(ic: IndexedClip, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("index", ic.index)
+    w.key("clip")
+    zonda.doc.write_clip(ic.clip, mut w)
+    w.end_object()
+}
+
+pub fn decode_indexed_clip(mut r: zonda.doc.JsonReader) -> IndexedClip fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let index: Option<u64> = .None
+    let clip: Option<zonda.doc.Clip> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "index" => {
+                if index is .Some(_) { fail proto_malformed(.Data, "duplicate field `index`") }
+                let v = try { r.read_u64()? } catch { e => fail map_reader_doc_err(e) }
+                index = .Some(v)
+            },
+            "clip" => {
+                if clip is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip`") }
+                let c = try { zonda.doc.decode_clip(mut r)? } catch { e => fail map_reader_doc_err(e) }
+                clip = .Some(move c)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idx) = index else { fail proto_malformed(.Data, "missing field `index`") }
+    let .Some(c) = clip else { fail proto_malformed(.Data, "missing field `clip`") }
+    IndexedClip { index: idx, clip: move c }
+}
+
+/// Compact reversible clip delta for a single `zonda.doc.Track` affected by a transcript cut.
+@derive(Eq, Show)
+pub struct TrackClipsDelta {
+    pub track_id: str
+    pub removed_clips: Vec<IndexedClip> = []
+    pub inserted_clips: Vec<IndexedClip> = []
+}
+
+pub fn TrackClipsDelta.validate(d: TrackClipsDelta) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(d.track_id, "diff.track_id")? } catch { e => fail .Doc(e) }
+    diff_validate_indexed_clips(d.removed_clips, "diff.removed_clips")?
+    diff_validate_indexed_clips(d.inserted_clips, "diff.inserted_clips")?
+}
+
+pub fn write_track_clips_delta(d: TrackClipsDelta, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("track_id", d.track_id)
+    if !d.removed_clips.is_empty() {
+        w.key("removed_clips")
+        w.begin_array()
+        for ic in d.removed_clips { write_indexed_clip(ic, mut w) }
+        w.end_array()
+    }
+    if !d.inserted_clips.is_empty() {
+        w.key("inserted_clips")
+        w.begin_array()
+        for ic in d.inserted_clips { write_indexed_clip(ic, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+pub fn decode_track_clips_delta(mut r: zonda.doc.JsonReader) -> TrackClipsDelta fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let track_id: Option<str> = .None
+    let removed_clips: Option<Vec<IndexedClip>> = .None
+    let inserted_clips: Option<Vec<IndexedClip>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                track_id = .Some(move s)
+            },
+            "removed_clips" => {
+                if removed_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `removed_clips`") }
+                removed_clips = .Some(decode_indexed_clip_vec(mut r)?)
+            },
+            "inserted_clips" => {
+                if inserted_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `inserted_clips`") }
+                inserted_clips = .Some(decode_indexed_clip_vec(mut r)?)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    TrackClipsDelta {
+        track_id: move tid,
+        removed_clips: removed_clips ?? [],
+        inserted_clips: inserted_clips ?? [],
+    }
+}
+
+priv fn decode_indexed_clip_vec(mut r: zonda.doc.JsonReader) -> Vec<IndexedClip> fails { ProtoError } {
+    try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+    let out: Vec<IndexedClip> = []
+    let f = true
+    loop {
+        let more = try { r.next_elem(f)? } catch { e => fail map_reader_doc_err(e) }
+        if !more { break }
+        f = false
+        out.push(decode_indexed_clip(mut r)?)
+    }
+    out
+}
+
+/// Indexed `AudioClip` entry recorded inside a compact `AudioTrackClipsDelta`.
+@derive(Eq, Show)
+pub struct IndexedAudioClip {
+    pub index: u64
+    pub clip: zonda.doc.AudioClip
+}
+
+pub fn write_indexed_audio_clip(ic: IndexedAudioClip, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("index", ic.index)
+    w.key("clip")
+    zonda.doc.write_audio_clip(ic.clip, mut w)
+    w.end_object()
+}
+
+pub fn decode_indexed_audio_clip(mut r: zonda.doc.JsonReader) -> IndexedAudioClip fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let index: Option<u64> = .None
+    let clip: Option<zonda.doc.AudioClip> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "index" => {
+                if index is .Some(_) { fail proto_malformed(.Data, "duplicate field `index`") }
+                let v = try { r.read_u64()? } catch { e => fail map_reader_doc_err(e) }
+                index = .Some(v)
+            },
+            "clip" => {
+                if clip is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip`") }
+                let c = try { zonda.doc.decode_audio_clip(mut r)? } catch { e => fail map_reader_doc_err(e) }
+                clip = .Some(move c)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idx) = index else { fail proto_malformed(.Data, "missing field `index`") }
+    let .Some(c) = clip else { fail proto_malformed(.Data, "missing field `clip`") }
+    IndexedAudioClip { index: idx, clip: move c }
+}
+
+/// Compact reversible clip delta for a single `zonda.doc.AudioTrack` affected by a transcript cut.
+@derive(Eq, Show)
+pub struct AudioTrackClipsDelta {
+    pub track_id: str
+    pub removed_clips: Vec<IndexedAudioClip> = []
+    pub inserted_clips: Vec<IndexedAudioClip> = []
+}
+
+pub fn AudioTrackClipsDelta.validate(d: AudioTrackClipsDelta) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(d.track_id, "diff.track_id")? } catch { e => fail .Doc(e) }
+    diff_validate_indexed_audio_clips(d.removed_clips, "diff.removed_audio_clips")?
+    diff_validate_indexed_audio_clips(d.inserted_clips, "diff.inserted_audio_clips")?
+}
+
+pub fn write_audio_track_clips_delta(d: AudioTrackClipsDelta, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("track_id", d.track_id)
+    if !d.removed_clips.is_empty() {
+        w.key("removed_clips")
+        w.begin_array()
+        for ic in d.removed_clips { write_indexed_audio_clip(ic, mut w) }
+        w.end_array()
+    }
+    if !d.inserted_clips.is_empty() {
+        w.key("inserted_clips")
+        w.begin_array()
+        for ic in d.inserted_clips { write_indexed_audio_clip(ic, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+pub fn decode_audio_track_clips_delta(mut r: zonda.doc.JsonReader) -> AudioTrackClipsDelta fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let track_id: Option<str> = .None
+    let removed_clips: Option<Vec<IndexedAudioClip>> = .None
+    let inserted_clips: Option<Vec<IndexedAudioClip>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "track_id" => {
+                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
+                let s = try { r.read_str()? } catch { e => fail map_reader_doc_err(e) }
+                track_id = .Some(move s)
+            },
+            "removed_clips" => {
+                if removed_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `removed_clips`") }
+                removed_clips = .Some(decode_indexed_audio_clip_vec(mut r)?)
+            },
+            "inserted_clips" => {
+                if inserted_clips is .Some(_) { fail proto_malformed(.Data, "duplicate field `inserted_clips`") }
+                inserted_clips = .Some(decode_indexed_audio_clip_vec(mut r)?)
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
+    AudioTrackClipsDelta {
+        track_id: move tid,
+        removed_clips: removed_clips ?? [],
+        inserted_clips: inserted_clips ?? [],
+    }
+}
+
+priv fn decode_indexed_audio_clip_vec(mut r: zonda.doc.JsonReader) -> Vec<IndexedAudioClip> fails { ProtoError } {
+    try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+    let out: Vec<IndexedAudioClip> = []
+    let f = true
+    loop {
+        let more = try { r.next_elem(f)? } catch { e => fail map_reader_doc_err(e) }
+        if !more { break }
+        f = false
+        out.push(decode_indexed_audio_clip(mut r)?)
+    }
+    out
+}
+
+/// Reversible transition for a single `TimedShapeLayer` affected by a timeline ripple or transcript cut.
+@derive(Eq, Show)
+pub enum TimedShapeTransition {
+    Updated {
+        old_shape: zonda.doc.TimedShapeLayer
+        new_shape: zonda.doc.TimedShapeLayer
+    }
+    Removed {
+        index: u64
+        shape_layer: zonda.doc.TimedShapeLayer
+    }
+    Added {
+        index: u64
+        shape_layer: zonda.doc.TimedShapeLayer
+    }
+}
+
+pub fn TimedShapeTransition.shape_id(t: TimedShapeTransition) -> str {
+    match t {
+        .Updated { old_shape, .. } => old_shape.id.clone(),
+        .Removed { shape_layer, .. } => shape_layer.id.clone(),
+        .Added { shape_layer, .. } => shape_layer.id.clone(),
+    }
+}
+
+pub fn TimedShapeTransition.invert(t: TimedShapeTransition) -> TimedShapeTransition {
+    match t {
+        .Updated { old_shape, new_shape } => TimedShapeTransition.Updated {
+            old_shape: new_shape.clone(),
+            new_shape: old_shape.clone(),
+        },
+        .Removed { index, shape_layer } => TimedShapeTransition.Added {
+            index,
+            shape_layer: shape_layer.clone(),
+        },
+        .Added { index, shape_layer } => TimedShapeTransition.Removed {
+            index,
+            shape_layer: shape_layer.clone(),
+        },
+    }
+}
+
+pub fn TimedShapeTransition.validate(t: TimedShapeTransition) fails { ProtoError } {
+    match t {
+        .Updated { old_shape, new_shape } => {
+            let _ = try { old_shape.validate_structure()? } catch { e => fail .Doc(e) }
+            let _ = try { new_shape.validate_structure()? } catch { e => fail .Doc(e) }
+            if old_shape.id != new_shape.id {
+                fail .InvalidField {
+                    field: "diff.timed_shape_transitions",
+                    reason: "old_shape.id and new_shape.id must match",
+                }
+            }
+        },
+        .Removed { index, shape_layer } | .Added { index, shape_layer } => {
+            if index >= zonda.doc.MAX_TIMED_SHAPES_PER_COMPOSITION {
+                fail .InvalidField {
+                    field: "diff.timed_shape_transitions",
+                    reason: "timed shape transition index exceeds maximum timed shapes per composition",
+                }
+            }
+            let _ = try { shape_layer.validate_structure()? } catch { e => fail .Doc(e) }
+        },
+    }
+}
+
+/// Applies `TimedShapeTransition`s forward (`reverted = false`) or inversely (`reverted = true`)
+/// onto a composition's timed shape slice with bounds and divergence guards.
+pub fn apply_timed_shape_transitions(
+    current_shapes: Vec<zonda.doc.TimedShapeLayer>,
+    transitions: Vec<TimedShapeTransition>,
+    reverted: bool,
+) -> Vec<zonda.doc.TimedShapeLayer> fails { ProtoError } {
+    diff_validate_timed_shape_transitions(transitions)?
+    let working = current_shapes.clone()
+    let ordered: Vec<TimedShapeTransition> = Vec.with_capacity(transitions.len())
+    if reverted {
+        let i = transitions.len()
+        while i > 0 {
+            i -= 1
+            ordered.push(transitions[i].invert())
+        }
+    } else {
+        for tr in transitions { ordered.push(tr.clone()) }
+    }
+    for transition in ordered {
+        match transition {
+            .Updated { old_shape, new_shape } => {
+                let found: Option<u64> = .None
+                for i in 0..working.len() {
+                    if working[i].id == old_shape.id {
+                        found = .Some(i)
+                        break
+                    }
+                }
+                let .Some(pos) = found else {
+                    fail .InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape not found during transition replay",
+                    }
+                }
+                if working[pos] != old_shape {
+                    fail .InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape diverged from expected state during transition replay",
+                    }
+                }
+                working[pos] = new_shape.clone()
+            },
+            .Removed { index, shape_layer } => {
+                if index >= working.len() {
+                    fail .InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape removal index out of bounds",
+                    }
+                }
+                if working[index] != shape_layer {
+                    fail .InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape diverged from expected state during removal replay",
+                    }
+                }
+                let next: Vec<zonda.doc.TimedShapeLayer> = Vec.with_capacity(working.len() - 1)
+                for i in 0..working.len() {
+                    if i != index { next.push(working[i].clone()) }
+                }
+                working = move next
+            },
+            .Added { index, shape_layer } => {
+                if working.len() >= zonda.doc.MAX_TIMED_SHAPES_PER_COMPOSITION {
+                    fail .InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape insertion exceeds maximum timed shapes per composition",
+                    }
+                }
+                if index > working.len() {
+                    fail .InvalidField {
+                        field: "diff.timed_shape_transitions",
+                        reason: "timed shape insertion index out of bounds",
+                    }
+                }
+                for s in working {
+                    if s.id == shape_layer.id {
+                        fail .InvalidField {
+                            field: "diff.timed_shape_transitions",
+                            reason: "duplicate timed shape id during insertion replay",
+                        }
+                    }
+                }
+                let next: Vec<zonda.doc.TimedShapeLayer> = Vec.with_capacity(working.len() + 1)
+                for i in 0..working.len() {
+                    if i == index { next.push(shape_layer.clone()) }
+                    next.push(working[i].clone())
+                }
+                if index == working.len() { next.push(shape_layer.clone()) }
+                working = move next
+            },
+        }
+    }
+    working
+}
+
+pub fn write_timed_shape_transition(t: TimedShapeTransition, mut w: std.json.Writer) {
+    w.begin_object()
+    match t {
+        .Updated { old_shape, new_shape } => {
+            w.field_str("kind", "updated")
+            w.key("old_shape")
+            zonda.doc.write_timed_shape_layer(old_shape, mut w)
+            w.key("new_shape")
+            zonda.doc.write_timed_shape_layer(new_shape, mut w)
+        },
+        .Removed { index, shape_layer } => {
+            w.field_str("kind", "removed")
+            w.field_u64("index", index)
+            w.key("shape_layer")
+            zonda.doc.write_timed_shape_layer(shape_layer, mut w)
+        },
+        .Added { index, shape_layer } => {
+            w.field_str("kind", "added")
+            w.field_u64("index", index)
+            w.key("shape_layer")
+            zonda.doc.write_timed_shape_layer(shape_layer, mut w)
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_timed_shape_transition(mut r: zonda.doc.JsonReader) -> TimedShapeTransition fails { ProtoError } {
+    let fields = read_tagged_object_fields(mut r)?
+    let tag: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "kind" {
+            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `kind`") }
+            tag = .Some(parse_raw_str(entry.1)?)
+        }
+    }
+    let .Some(kind) = tag else { fail proto_malformed(.Data, "missing field `kind`") }
+    match kind {
+        "updated" => {
+            let old_shape: Option<zonda.doc.TimedShapeLayer> = .None
+            let new_shape: Option<zonda.doc.TimedShapeLayer> = .None
+            for entry in fields {
+                match entry.0 {
+                    "kind" => {},
+                    "old_shape" => {
+                        if old_shape is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_shape`") }
+                        old_shape = .Some(parse_raw_timed_shape_layer(entry.1)?)
+                    },
+                    "new_shape" => {
+                        if new_shape is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_shape`") }
+                        new_shape = .Some(parse_raw_timed_shape_layer(entry.1)?)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            let .Some(os) = old_shape else { fail proto_malformed(.Data, "missing field `old_shape`") }
+            let .Some(ns) = new_shape else { fail proto_malformed(.Data, "missing field `new_shape`") }
+            TimedShapeTransition.Updated { old_shape: move os, new_shape: move ns }
+        },
+        "removed" | "added" => {
+            let index: Option<u64> = .None
+            let shape_layer: Option<zonda.doc.TimedShapeLayer> = .None
+            for entry in fields {
+                match entry.0 {
+                    "kind" => {},
+                    "index" => {
+                        if index is .Some(_) { fail proto_malformed(.Data, "duplicate field `index`") }
+                        index = .Some(parse_raw_u64(entry.1)?)
+                    },
+                    "shape_layer" => {
+                        if shape_layer is .Some(_) { fail proto_malformed(.Data, "duplicate field `shape_layer`") }
+                        shape_layer = .Some(parse_raw_timed_shape_layer(entry.1)?)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            let .Some(idx) = index else { fail proto_malformed(.Data, "missing field `index`") }
+            let .Some(sl) = shape_layer else { fail proto_malformed(.Data, "missing field `shape_layer`") }
+            if kind == "removed" {
+                TimedShapeTransition.Removed { index: idx, shape_layer: move sl }
+            } else {
+                TimedShapeTransition.Added { index: idx, shape_layer: move sl }
+            }
+        },
+        _ => fail proto_malformed(.Data, "unknown TimedShapeTransition variant `$kind`"),
+    }
+}
+
+priv fn parse_raw_timed_shape_layer(raw: str) -> zonda.doc.TimedShapeLayer fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let s = zonda.doc.decode_timed_shape_layer(mut r)?
+        r.expect_eof()?
+        s
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+/// Shift-aware hunk in a compact reversible `TranscriptDocDelta.Patched`.
+@derive(Eq, Show)
+pub enum TranscriptWordHunk {
+    Shared { count: u32, tick_shift: i64 }
+    Replace {
+        old_words: Vec<zonda.doc.TranscriptWord> = []
+        new_words: Vec<zonda.doc.TranscriptWord> = []
+    }
+}
+
+pub fn write_transcript_word_hunk(h: TranscriptWordHunk, mut w: std.json.Writer) {
+    w.begin_object()
+    match h {
+        .Shared { count, tick_shift } => {
+            w.field_str("kind", "shared")
+            w.field_u64("count", count.to_u64())
+            w.field_i64("tick_shift", tick_shift)
+        },
+        .Replace { old_words, new_words } => {
+            w.field_str("kind", "replace")
+            if !old_words.is_empty() {
+                w.key("old_words")
+                w.begin_array()
+                for word in old_words { zonda.doc.write_transcript_word(word, mut w) }
+                w.end_array()
+            }
+            if !new_words.is_empty() {
+                w.key("new_words")
+                w.begin_array()
+                for word in new_words { zonda.doc.write_transcript_word(word, mut w) }
+                w.end_array()
+            }
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_transcript_word_hunk(mut r: zonda.doc.JsonReader) -> TranscriptWordHunk fails { ProtoError } {
+    let fields = read_tagged_object_fields(mut r)?
+    let tag: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "kind" {
+            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `kind`") }
+            tag = .Some(parse_raw_str(entry.1)?)
+        }
+    }
+    let .Some(kind) = tag else { fail proto_malformed(.Data, "missing field `kind`") }
+    match kind {
+        "shared" => {
+            let count: Option<u32> = .None
+            let tick_shift: Option<i64> = .None
+            for entry in fields {
+                match entry.0 {
+                    "kind" => {},
+                    "count" => {
+                        if count is .Some(_) { fail proto_malformed(.Data, "duplicate field `count`") }
+                        count = .Some(diff_parse_raw_u32(entry.1)?)
+                    },
+                    "tick_shift" => {
+                        if tick_shift is .Some(_) { fail proto_malformed(.Data, "duplicate field `tick_shift`") }
+                        tick_shift = .Some(parse_raw_i64(entry.1)?)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            let .Some(c) = count else { fail proto_malformed(.Data, "missing field `count`") }
+            let .Some(ts) = tick_shift else { fail proto_malformed(.Data, "missing field `tick_shift`") }
+            TranscriptWordHunk.Shared { count: c, tick_shift: ts }
+        },
+        "replace" => {
+            let old_words: Option<Vec<zonda.doc.TranscriptWord>> = .None
+            let new_words: Option<Vec<zonda.doc.TranscriptWord>> = .None
+            for entry in fields {
+                match entry.0 {
+                    "kind" => {},
+                    "old_words" => {
+                        if old_words is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_words`") }
+                        old_words = .Some(parse_raw_transcript_words(entry.1)?)
+                    },
+                    "new_words" => {
+                        if new_words is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_words`") }
+                        new_words = .Some(parse_raw_transcript_words(entry.1)?)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            TranscriptWordHunk.Replace {
+                old_words: old_words ?? [],
+                new_words: new_words ?? [],
+            }
+        },
+        _ => fail proto_malformed(.Data, "unknown TranscriptWordHunk variant `$kind`"),
+    }
+}
+
+priv fn parse_raw_transcript_words(raw: str) -> Vec<zonda.doc.TranscriptWord> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        r.begin_array()?
+        let out: Vec<zonda.doc.TranscriptWord> = []
+        let f = true
+        while r.next_elem(f)? {
+            f = false
+            out.push(zonda.doc.decode_transcript_word(mut r)?)
+        }
+        r.expect_eof()?
+        out
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+/// Compact reversible transition for `DiffOp.TranscriptDocsUpdated`.
+@derive(Eq, Show)
+pub enum TranscriptDocDelta {
+    Replaced {
+        old_transcript_doc: Option<zonda.doc.TranscriptDocument> = .None
+        new_transcript_doc: Option<zonda.doc.TranscriptDocument> = .None
+    }
+    Patched {
+        old_sha256: str
+        new_sha256: str
+        hunks: Vec<TranscriptWordHunk> = []
+    }
+}
+
+pub fn TranscriptDocDelta.invert(d: TranscriptDocDelta) -> TranscriptDocDelta fails { ProtoError } {
+    match d {
+        .Replaced { old_transcript_doc, new_transcript_doc } => TranscriptDocDelta.Replaced {
+            old_transcript_doc: new_transcript_doc.clone(),
+            new_transcript_doc: old_transcript_doc.clone(),
+        },
+        .Patched { old_sha256, new_sha256, hunks } => {
+            let inv_hunks: Vec<TranscriptWordHunk> = Vec.with_capacity(hunks.len())
+            for hunk in hunks {
+                match hunk {
+                    .Shared { count, tick_shift } => {
+                        if tick_shift == std.i64.MIN {
+                            fail .InvalidField {
+                                field: "diff.delta.hunks",
+                                reason: "shared hunk tick_shift cannot be inverted",
+                            }
+                        }
+                        inv_hunks.push(TranscriptWordHunk.Shared {
+                            count,
+                            tick_shift: -tick_shift,
+                        })
+                    },
+                    .Replace { old_words, new_words } => {
+                        inv_hunks.push(TranscriptWordHunk.Replace {
+                            old_words: new_words.clone(),
+                            new_words: old_words.clone(),
+                        })
+                    },
+                }
+            }
+            TranscriptDocDelta.Patched {
+                old_sha256: new_sha256.clone(),
+                new_sha256: old_sha256.clone(),
+                hunks: move inv_hunks,
+            }
+        },
+    }
+}
+
+pub fn TranscriptDocDelta.validate(d: TranscriptDocDelta, transcript_id: str) fails { ProtoError } {
+    match d {
+        .Replaced { old_transcript_doc, new_transcript_doc } => {
+            if old_transcript_doc is .Some(old) {
+                try { old.validate()? } catch { e => fail .Doc(e) }
+                if old.id != transcript_id {
+                    fail .InvalidField {
+                        field: "diff.old_transcript_doc",
+                        reason: "old_transcript_doc.id must match transcript_id",
+                    }
+                }
+            }
+            if new_transcript_doc is .Some(new_doc) {
+                try { new_doc.validate()? } catch { e => fail .Doc(e) }
+                if new_doc.id != transcript_id {
+                    fail .InvalidField {
+                        field: "diff.new_transcript_doc",
+                        reason: "new_transcript_doc.id must match transcript_id",
+                    }
+                }
+            }
+        },
+        .Patched { old_sha256, new_sha256, hunks } => {
+            if !diff_is_lower_hex_sha256(old_sha256) {
+                fail .InvalidField {
+                    field: "diff.delta.old_sha256",
+                    reason: "old_sha256 must be 64 lowercase hexadecimal characters",
+                }
+            }
+            if !diff_is_lower_hex_sha256(new_sha256) {
+                fail .InvalidField {
+                    field: "diff.delta.new_sha256",
+                    reason: "new_sha256 must be 64 lowercase hexadecimal characters",
+                }
+            }
+            if hunks.len() > zonda.doc.MAX_TRANSCRIPT_WORDS {
+                fail .InvalidField {
+                    field: "diff.delta.hunks",
+                    reason: "transcript patch exceeds maximum allowed hunk count",
+                }
+            }
+            let total_old: u64 = 0
+            let total_new: u64 = 0
+            for hunk in hunks {
+                match hunk {
+                    .Shared { count, tick_shift } => {
+                        if count == 0 {
+                            fail .InvalidField {
+                                field: "diff.delta.hunks",
+                                reason: "shared hunk count must be strictly positive",
+                            }
+                        }
+                        if tick_shift == std.i64.MIN {
+                            fail .InvalidField {
+                                field: "diff.delta.hunks",
+                                reason: "shared hunk tick_shift out of invertible range",
+                            }
+                        }
+                        let c64 = count.to_u64()
+                        total_old = total_old.saturating_add(c64)
+                        total_new = total_new.saturating_add(c64)
+                    },
+                    .Replace { old_words, new_words } => {
+                        if old_words.is_empty() && new_words.is_empty() {
+                            fail .InvalidField {
+                                field: "diff.delta.hunks",
+                                reason: "replace hunk must contain at least one old or new word",
+                            }
+                        }
+                        for word in old_words {
+                            try { word.validate(word.index)? } catch { e => fail .Doc(e) }
+                        }
+                        for word in new_words {
+                            try { word.validate(word.index)? } catch { e => fail .Doc(e) }
+                        }
+                        total_old = total_old.saturating_add(old_words.len())
+                        total_new = total_new.saturating_add(new_words.len())
+                    },
+                }
+                if total_old > zonda.doc.MAX_TRANSCRIPT_WORDS || total_new > zonda.doc.MAX_TRANSCRIPT_WORDS {
+                    fail .InvalidField {
+                        field: "diff.delta.hunks",
+                        reason: "transcript patch word count exceeds MAX_TRANSCRIPT_WORDS",
+                    }
+                }
+            }
+        },
+    }
+}
+
+pub fn write_transcript_doc_delta(d: TranscriptDocDelta, mut w: std.json.Writer) {
+    w.begin_object()
+    match d {
+        .Replaced { old_transcript_doc, new_transcript_doc } => {
+            w.field_str("mode", "replaced")
+            if old_transcript_doc is .Some(old) {
+                w.key("old_transcript_doc")
+                zonda.doc.write_transcript_document(old, mut w)
+            }
+            if new_transcript_doc is .Some(new_doc) {
+                w.key("new_transcript_doc")
+                zonda.doc.write_transcript_document(new_doc, mut w)
+            }
+        },
+        .Patched { old_sha256, new_sha256, hunks } => {
+            w.field_str("mode", "patched")
+            w.field_str("old_sha256", old_sha256)
+            w.field_str("new_sha256", new_sha256)
+            if !hunks.is_empty() {
+                w.key("hunks")
+                w.begin_array()
+                for hunk in hunks { write_transcript_word_hunk(hunk, mut w) }
+                w.end_array()
+            }
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_transcript_doc_delta(mut r: zonda.doc.JsonReader) -> TranscriptDocDelta fails { ProtoError } {
+    let fields = read_tagged_object_fields(mut r)?
+    let tag: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "mode" {
+            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `mode`") }
+            tag = .Some(parse_raw_str(entry.1)?)
+        }
+    }
+    let .Some(mode) = tag else { fail proto_malformed(.Data, "missing field `mode`") }
+    match mode {
+        "replaced" => {
+            let seen_old = false
+            let old_doc: Option<zonda.doc.TranscriptDocument> = .None
+            let seen_new = false
+            let new_doc: Option<zonda.doc.TranscriptDocument> = .None
+            for entry in fields {
+                match entry.0 {
+                    "mode" => {},
+                    "old_transcript_doc" => {
+                        if seen_old { fail proto_malformed(.Data, "duplicate field `old_transcript_doc`") }
+                        seen_old = true
+                        old_doc = parse_raw_opt_transcript_document(entry.1)?
+                    },
+                    "new_transcript_doc" => {
+                        if seen_new { fail proto_malformed(.Data, "duplicate field `new_transcript_doc`") }
+                        seen_new = true
+                        new_doc = parse_raw_opt_transcript_document(entry.1)?
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            TranscriptDocDelta.Replaced {
+                old_transcript_doc: move old_doc,
+                new_transcript_doc: move new_doc,
+            }
+        },
+        "patched" => {
+            let old_sha256: Option<str> = .None
+            let new_sha256: Option<str> = .None
+            let hunks: Option<Vec<TranscriptWordHunk>> = .None
+            for entry in fields {
+                match entry.0 {
+                    "mode" => {},
+                    "old_sha256" => {
+                        if old_sha256 is .Some(_) { fail proto_malformed(.Data, "duplicate field `old_sha256`") }
+                        old_sha256 = .Some(parse_raw_str(entry.1)?)
+                    },
+                    "new_sha256" => {
+                        if new_sha256 is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_sha256`") }
+                        new_sha256 = .Some(parse_raw_str(entry.1)?)
+                    },
+                    "hunks" => {
+                        if hunks is .Some(_) { fail proto_malformed(.Data, "duplicate field `hunks`") }
+                        let hr = zonda.doc.JsonReader.new(entry.1)
+                        try { hr.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+                        let list: Vec<TranscriptWordHunk> = []
+                        let f = true
+                        loop {
+                            let more = try { hr.next_elem(f)? } catch { e => fail map_reader_doc_err(e) }
+                            if !more { break }
+                            f = false
+                            list.push(decode_transcript_word_hunk(mut hr)?)
+                        }
+                        try { hr.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+                        hunks = .Some(move list)
+                    },
+                    other => fail proto_malformed(.Data, "unknown field `$other`"),
+                }
+            }
+            let .Some(osha) = old_sha256 else { fail proto_malformed(.Data, "missing field `old_sha256`") }
+            let .Some(nsha) = new_sha256 else { fail proto_malformed(.Data, "missing field `new_sha256`") }
+            TranscriptDocDelta.Patched {
+                old_sha256: move osha,
+                new_sha256: move nsha,
+                hunks: hunks ?? [],
+            }
+        },
+        _ => fail proto_malformed(.Data, "unknown TranscriptDocDelta variant `$mode`"),
+    }
+}
+
+priv fn parse_raw_opt_transcript_document(raw: str) -> Option<zonda.doc.TranscriptDocument> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        if r.peek() is .Some('n') {
+            let _ = r.read_raw_value()?
+            r.expect_eof()?
+            return .None
+        }
+        let doc = zonda.doc.decode_transcript_document(mut r)?
+        r.expect_eof()?
+        .Some(move doc)
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}

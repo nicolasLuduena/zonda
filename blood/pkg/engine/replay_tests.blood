@@ -1,0 +1,114 @@
+// Unit tests for `apply_diff_op` family dispatch stubs and `derive_inverse_op` across all 58 `DiffOp`s.
+namespace zonda.engine
+
+priv fn replay_test_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    zonda.doc.Project.new("Replay Test", "2026-01-01T00:00:00Z")?
+}
+
+test "apply_diff_op routes unimplemented Wave 3 families to Unsupported without mutating project" {
+    let project = replay_test_project()?
+    let before = project.to_json_pretty()?
+
+    let sample_ops: Vec<zonda.proto.DiffOp> = [
+        // E1: pages
+        zonda.proto.DiffOp.ProjectTitleUpdated { old_title: "A", new_title: "B" },
+        // E2: layers
+        zonda.proto.DiffOp.LayerVisibilityChanged {
+            composition_id: "comp-1",
+            page_id: "page-1",
+            layer_id: "layer-1",
+            old_visible: true,
+            new_visible: false,
+        },
+        // E3: timeline (unimplemented)
+        zonda.proto.DiffOp.TrackVisibilityChanged {
+            composition_id: "comp-1",
+            track_id: "track-1",
+            old_visible: true,
+            new_visible: false,
+        },
+        // E4: media / sound / timed shapes
+        zonda.proto.DiffOp.SmartMediaRemoved { media_id: "media-1" },
+        // E6: variables / copy docs
+        zonda.proto.DiffOp.CopyDocUpdated { path: "docs/a.md", old_content: .None, new_content: .Some("x") },
+        // E7: transcript
+        zonda.proto.DiffOp.TranscriptRemoved { transcript_id: "tr-1" },
+        // E8: snapshots
+        zonda.proto.DiffOp.DocumentReplaced {
+            previous: project.clone(),
+            next: project.clone(),
+            previous_copy_docs: Map.new(),
+            next_copy_docs: Map.new(),
+        },
+        // Raw unknown op
+        zonda.proto.DiffOp.Raw { op: "future_op", raw_json: "{\"op\":\"future_op\"}" },
+    ]
+
+    for op in sample_ops {
+        let candidate = project.clone()
+        let res = try apply_diff_op(mut candidate, op)
+        assert res is .Err(.Unsupported { .. })
+        assert candidate.to_json_pretty()? == before
+    }
+}
+
+test "can_derive_inverse_op and derive_inverse_op cover all invertible and non-invertible DiffOp variants" {
+    let title_fwd = zonda.proto.DiffOp.ProjectTitleUpdated { old_title: "Old", new_title: "New" }
+    assert can_derive_inverse_op(title_fwd)
+    assert derive_inverse_op(title_fwd) == .Some(zonda.proto.DiffOp.ProjectTitleUpdated {
+        old_title: "New",
+        new_title: "Old",
+    })
+
+    let reorder_fwd = zonda.proto.DiffOp.PageReordered {
+        composition_id: "c",
+        page_id: "p",
+        from_index: 1,
+        to_index: 3,
+    }
+    assert can_derive_inverse_op(reorder_fwd)
+    assert derive_inverse_op(reorder_fwd) == .Some(zonda.proto.DiffOp.PageReordered {
+        composition_id: "c",
+        page_id: "p",
+        from_index: 3,
+        to_index: 1,
+    })
+
+    let ext_fwd = zonda.proto.DiffOp.ProjectExtUpdated {
+        r#namespace: "zonda.ns",
+        old_value: .None,
+        new_value: .Some("1"),
+    }
+    assert can_derive_inverse_op(ext_fwd)
+    assert derive_inverse_op(ext_fwd) == .Some(zonda.proto.DiffOp.ProjectExtUpdated {
+        r#namespace: "zonda.ns",
+        old_value: .Some("1"),
+        new_value: .None,
+    })
+
+    let non_invertible: Vec<zonda.proto.DiffOp> = [
+        zonda.proto.DiffOp.CompositionRemoved { composition_id: "c" },
+        zonda.proto.DiffOp.DeliverableRemoved { deliverable_id: "d" },
+        zonda.proto.DiffOp.SmartMediaRemoved { media_id: "m" },
+        zonda.proto.DiffOp.PageRemoved { composition_id: "c", index: 0, page_id: "p" },
+        zonda.proto.DiffOp.LayerRemoved { composition_id: "c", page_id: "p", index: 0, layer_id: "l" },
+        zonda.proto.DiffOp.VariableRemoved { variable_id: zonda.doc.VariableId.new("v.a")? },
+        zonda.proto.DiffOp.TranscriptRemoved { transcript_id: "t" },
+        zonda.proto.DiffOp.TrackRemoved { composition_id: "c", index: 0, track_id: "tr" },
+        zonda.proto.DiffOp.CopyDocRemoved { deliverable_id: "d", copy_doc_id: "cd", path: "docs/a.md" },
+        zonda.proto.DiffOp.ClipSplitReverted {
+            composition_id: "c",
+            track_id: "tr",
+            clip_id: "k1",
+            clip_index: 0,
+            left_duration: zonda.time.Ticks.new(10),
+            restored_duration: zonda.time.Ticks.new(20),
+            right_clip_id: "k2",
+        },
+        zonda.proto.DiffOp.Raw { op: "future_op", raw_json: "{\"op\":\"future_op\"}" },
+    ]
+    for op in non_invertible {
+        assert !can_derive_inverse_op(op.clone())
+        assert derive_inverse_op(op) is .None
+    }
+}

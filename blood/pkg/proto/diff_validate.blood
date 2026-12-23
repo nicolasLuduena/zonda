@@ -1,0 +1,1047 @@
+// Static validation helpers and raw JSON codec helpers for `DocumentDiff` and `DiffOp`,
+// ported from `crates/zonda-proto/src/diff.rs` and `crates/zonda-proto/src/command.rs`.
+namespace zonda.proto
+
+/// Maximum number of word or silence spans accepted in a single `TranscriptCut` / `TranscriptCutApplied`.
+priv const DIFF_MAX_TRANSCRIPT_CUT_SPANS: u64 = 4_096
+
+/// Maximum number of transcript document updates permitted in a single `TranscriptDocsUpdated`.
+priv const DIFF_MAX_RESTORE_TRANSCRIPT_DOCS: u64 = 256
+
+priv fn diff_validate_canvas_dimensions(
+    width: u32,
+    height: u32,
+    field: str,
+) fails { ProtoError } {
+    if width == 0 || height == 0 {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "width and height must be greater than zero",
+        }
+    }
+    if width > zonda.doc.MAX_CANVAS_DIMENSION || height > zonda.doc.MAX_CANVAS_DIMENSION {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "dimensions exceed maximum supported canvas size",
+        }
+    }
+}
+
+priv fn diff_validate_ext_namespace(
+    ns: str,
+    field: str,
+) fails { ProtoError } {
+    try {
+        zonda.doc.validate_ext_namespace(ns, field)?
+    } catch {
+        zonda.doc.DocError.InvalidField { field: f, reason: r } => fail .InvalidField { field: f, reason: r },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn diff_validate_json_value_depth(
+    raw_json: str,
+    max_depth: u64,
+) fails { ProtoError } {
+    try {
+        zonda.doc.validate_json_depth(raw_json, max_depth)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth: md } => fail .NestingTooDeep { max_depth: md },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn diff_validate_ext_map_proto(
+    ext: Map<str, str>,
+    field: str,
+) fails { ProtoError } {
+    try {
+        zonda.doc.validate_ext_map(ext, field, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth } => fail .NestingTooDeep { max_depth },
+        zonda.doc.DocError.InvalidField { field: f, reason: r } => fail .InvalidField { field: f, reason: r },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn diff_validate_variable_proto(variable: zonda.doc.Variable) fails { ProtoError } {
+    try {
+        variable.validate_with_depth(DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth } => fail .NestingTooDeep { max_depth },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn diff_validate_document_replaced_copy_docs(
+    previous: zonda.doc.Project,
+    next: zonda.doc.Project,
+    previous_copy_docs: Map<str, str>,
+    next_copy_docs: Map<str, str>,
+) fails { ProtoError } {
+    if previous_copy_docs.len() > zonda.doc.MAX_COPY_DOCS_PER_PROJECT
+        || next_copy_docs.len() > zonda.doc.MAX_COPY_DOCS_PER_PROJECT
+    {
+        fail .InvalidField {
+            field: "diff.copy_docs",
+            reason: "copy_docs delta exceeds maximum allowed Copy Docs",
+        }
+    }
+    for path in zonda.doc.sorted_keys(previous_copy_docs) {
+        let normalized = try { zonda.doc.validate_copy_doc_path(path)? } catch { e => fail .Doc(e) }
+        if normalized != path {
+            fail .InvalidField {
+                field: "diff.previous_copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            }
+        }
+        if previous_copy_docs.get_view(path) is .Some(content) {
+            try { zonda.doc.validate_copy_doc_content(content)? } catch { e => fail .Doc(e) }
+        }
+    }
+    for path in zonda.doc.sorted_keys(next_copy_docs) {
+        let normalized = try { zonda.doc.validate_copy_doc_path(path)? } catch { e => fail .Doc(e) }
+        if normalized != path {
+            fail .InvalidField {
+                field: "diff.next_copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            }
+        }
+        if next_copy_docs.get_view(path) is .Some(content) {
+            try { zonda.doc.validate_copy_doc_content(content)? } catch { e => fail .Doc(e) }
+        }
+    }
+
+    let prev_attached: Set<str> = Set.new()
+    for dk in zonda.doc.sorted_keys(previous.deliverables) {
+        if previous.deliverables.get_view(dk) is .Some(deliv) {
+            for doc in deliv.copy_docs {
+                let _ = prev_attached.insert(doc.path.clone())
+            }
+        }
+    }
+    let next_attached: Set<str> = Set.new()
+    for dk in zonda.doc.sorted_keys(next.deliverables) {
+        if next.deliverables.get_view(dk) is .Some(deliv) {
+            for doc in deliv.copy_docs {
+                let _ = next_attached.insert(doc.path.clone())
+            }
+        }
+    }
+
+    let prev_sorted: Vec<str> = []
+    for p in prev_attached.items_view() { prev_sorted.push(p.clone()) }
+    prev_sorted.sort()
+    let next_sorted: Vec<str> = []
+    for p in next_attached.items_view() { next_sorted.push(p.clone()) }
+    next_sorted.sort()
+
+    for path in prev_sorted {
+        if !next_attached.contains(path) && !previous_copy_docs.contains(path) {
+            fail .InvalidField {
+                field: "diff.previous_copy_docs",
+                reason: "removed CopyDoc path missing from previous_copy_docs",
+            }
+        }
+    }
+    for path in next_sorted {
+        if !prev_attached.contains(path) && !next_copy_docs.contains(path) {
+            fail .InvalidField {
+                field: "diff.next_copy_docs",
+                reason: "added CopyDoc path missing from next_copy_docs",
+            }
+        }
+    }
+    for path in prev_sorted {
+        if next_attached.contains(path) {
+            let in_prev = previous_copy_docs.contains(path)
+            let in_next = next_copy_docs.contains(path)
+            if in_prev != in_next {
+                fail .InvalidField {
+                    field: "diff.copy_docs",
+                    reason: "shared CopyDoc path must be present in both previous_copy_docs and next_copy_docs or omitted from both",
+                }
+            }
+        }
+    }
+}
+
+priv fn diff_validate_composition_static(composition: zonda.doc.Composition) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(composition.id, "composition.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(composition.name, "composition.name")? } catch { e => fail .Doc(e) }
+    match composition.body {
+        .Static { pages } => {
+            if pages.is_empty() {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition must contain at least 1 page",
+                }
+            }
+            if pages.len() > zonda.doc.MAX_STATIC_PAGES {
+                fail .InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition exceeds maximum supported page count",
+                }
+            }
+            let seen_page_ids: Set<str> = Set.new()
+            for page in pages {
+                try { page.validate_structure()? } catch { e => fail .Doc(e) }
+                if !seen_page_ids.insert(page.id.clone()) {
+                    fail .InvalidField {
+                        field: "composition.pages",
+                        reason: "duplicate page id within composition",
+                    }
+                }
+            }
+        },
+        .Timed { timeline } => diff_validate_timeline_static(timeline)?,
+    }
+}
+
+priv fn diff_validate_track_structure(track: zonda.doc.Track) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(track.id, "track.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(track.name, "track.name")? } catch { e => fail .Doc(e) }
+    let seen_clip_ids: Set<str> = Set.new()
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(track.clips.len())
+    for clip in track.clips {
+        let range = try { clip.validate_structure()? } catch { e => fail .Doc(e) }
+        if !seen_clip_ids.insert(clip.id.clone()) {
+            fail .Doc(.InvalidField {
+                field: "track.clips",
+                reason: "duplicate clip id within track",
+            })
+        }
+        for prev in ranges {
+            if prev.intersects(range) {
+                fail .Doc(.InvalidField {
+                    field: "track.clips",
+                    reason: "clips on the same track must not overlap",
+                })
+            }
+        }
+        ranges.push(range)
+    }
+}
+
+priv fn diff_validate_timeline_static(timeline: zonda.doc.Timeline) fails { ProtoError } {
+    diff_validate_canvas_dimensions(timeline.width, timeline.height, "timeline.dimensions")?
+    try { timeline.background.validate()? } catch { e => fail .Doc(e) }
+    try { timeline.frame_rate.validate()? } catch { te => fail .Doc(.Time(te)) }
+    if timeline.duration <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "timeline.duration",
+            reason: "timeline duration must be strictly positive",
+        }
+    }
+    if timeline.tracks.len() > zonda.doc.MAX_AUDIO_TRACKS {
+        fail .InvalidField {
+            field: "timeline.tracks",
+            reason: "timed composition exceeds maximum supported track count",
+        }
+    }
+    let seen_track_ids: Set<str> = Set.new()
+    let seen_clip_ids: Set<str> = Set.new()
+    for track in timeline.tracks {
+        if track.clips.len() > zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+            fail .InvalidField {
+                field: "timeline.tracks",
+                reason: "track exceeds maximum supported clip count",
+            }
+        }
+        diff_validate_track_structure(track)?
+        if !seen_track_ids.insert(track.id.clone()) {
+            fail .InvalidField {
+                field: "timeline.tracks",
+                reason: "duplicate track id within timeline",
+            }
+        }
+        for clip in track.clips {
+            let clip_range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
+            if clip_range.end > timeline.duration {
+                fail .InvalidField {
+                    field: "timeline.tracks",
+                    reason: "clip end exceeds timeline duration",
+                }
+            }
+            if !seen_clip_ids.insert(clip.id.clone()) {
+                fail .InvalidField {
+                    field: "timeline.tracks",
+                    reason: "duplicate clip id across tracks in timeline",
+                }
+            }
+        }
+    }
+}
+
+priv fn diff_validate_deliverable_static(deliverable: zonda.doc.Deliverable) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(deliverable.id, "deliverable.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(deliverable.name, "deliverable.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(deliverable.composition_id, "deliverable.composition_id")? } catch { e => fail .Doc(e) }
+    if deliverable.width == 0 || deliverable.height == 0 {
+        fail .InvalidField {
+            field: "deliverable.dimensions",
+            reason: "width and height must be greater than zero",
+        }
+    }
+    if deliverable.width > zonda.doc.MAX_CANVAS_DIMENSION || deliverable.height > zonda.doc.MAX_CANVAS_DIMENSION {
+        fail .InvalidField {
+            field: "deliverable.dimensions",
+            reason: "dimensions exceed maximum supported canvas size",
+        }
+    }
+    if deliverable.copy_docs.len() > zonda.doc.MAX_COPY_DOCS_PER_DELIVERABLE {
+        fail .InvalidField {
+            field: "deliverable.copy_docs",
+            reason: "deliverable exceeds maximum attached copy docs",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    let seen_paths: Set<str> = Set.new()
+    for doc in deliverable.copy_docs {
+        try { doc.validate()? } catch { e => fail .Doc(e) }
+        if !seen_ids.insert(doc.id.clone()) {
+            fail .InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "duplicate copy doc id within deliverable",
+            }
+        }
+        if !seen_paths.insert(doc.path.clone()) {
+            fail .InvalidField {
+                field: "deliverable.copy_docs",
+                reason: "duplicate copy doc path within deliverable",
+            }
+        }
+    }
+}
+
+priv fn diff_validate_layer_static(layer: zonda.doc.Layer) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(layer.id, "layer.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(layer.name, "layer.name")? } catch { e => fail .Doc(e) }
+    if !zonda.doc.is_finite_f32(layer.opacity) || layer.opacity < 0.0f32 || layer.opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "layer.opacity",
+            reason: "opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+    try { layer.transform.validate()? } catch { e => fail .Doc(e) }
+    diff_validate_layer_content_static(layer.content)?
+}
+
+priv fn diff_validate_layer_content_static(content: zonda.doc.LayerKind) fails { ProtoError } {
+    match content {
+        .Image { media_id } => {
+            try { zonda.doc.validate_identifier(media_id, "layer.content.media_id")? } catch { e => fail .Doc(e) }
+        },
+        .Text { text, language, style } => {
+            if text.len() > zonda.doc.MAX_TEXT_LAYER_BYTES {
+                fail .Doc(.TextTooLong { actual: text.len(), max: zonda.doc.MAX_TEXT_LAYER_BYTES })
+            }
+            if zonda.doc.contains_nul(text) {
+                fail .InvalidField {
+                    field: "layer.content.text",
+                    reason: "text layer content cannot contain NUL bytes",
+                }
+            }
+            try { zonda.doc.validate_bcp47_language_tag(language)? } catch { e => fail .Doc(e) }
+            try { style.validate()? } catch { e => fail .Doc(e) }
+        },
+        .Shape(shape) => {
+            try { shape.validate()? } catch { e => fail .Doc(e) }
+        },
+    }
+}
+
+priv fn diff_validate_gain_proto(gain: f32, field: str) fails { ProtoError } {
+    if !zonda.doc.is_finite_f32(gain) || gain < 0.0f32 || gain > zonda.doc.MAX_AUDIO_GAIN {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "audio gain must be finite and within [0.0, MAX_AUDIO_GAIN]",
+        }
+    }
+}
+
+priv fn diff_validate_audio_clip_static(clip: zonda.doc.AudioClip) -> zonda.time.TimeRange fails { ProtoError } {
+    try { zonda.doc.validate_identifier(clip.id, "audio_clip.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(clip.name, "audio_clip.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(clip.media_id, "audio_clip.media_id")? } catch { e => fail .Doc(e) }
+    let range = validate_clip_bounds_static(clip.timeline_in, clip.duration, clip.source_in, "audio_clip")?
+    if !clip.playback_rate.is_positive() {
+        fail .InvalidField {
+            field: "audio_clip.playback_rate",
+            reason: "audio clip playback_rate must be strictly positive",
+        }
+    }
+    diff_validate_gain_proto(clip.gain, "audio_clip.gain")?
+    let scaled_dur = try {
+        clip.duration.checked_mul_rational(clip.playback_rate)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    if scaled_dur <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "audio_clip.duration",
+            reason: "audio clip source span must be strictly positive",
+        }
+    }
+    let _ = try {
+        clip.source_in.checked_add(scaled_dur)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    range
+}
+
+priv fn diff_validate_audio_track_static(track: zonda.doc.AudioTrack) fails { ProtoError } {
+    try { zonda.doc.validate_identifier(track.id, "audio_track.id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(track.name, "audio_track.name")? } catch { e => fail .Doc(e) }
+    diff_validate_gain_proto(track.gain, "audio_track.gain")?
+    if track.clips.len() > zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+        fail .InvalidField {
+            field: "audio_track.clips",
+            reason: "audio track exceeds maximum allowed clip count",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(track.clips.len())
+    for clip in track.clips {
+        let range = diff_validate_audio_clip_static(clip)?
+        if !seen_ids.insert(clip.id.clone()) {
+            fail .InvalidField {
+                field: "audio_track.clips",
+                reason: "duplicate clip id within audio track",
+            }
+        }
+        for prev in ranges {
+            if prev.intersects(range) {
+                fail .InvalidField {
+                    field: "audio_track.clips",
+                    reason: "clips on the same audio track must not overlap",
+                }
+            }
+        }
+        ranges.push(range)
+    }
+}
+
+priv fn diff_validate_positive_nonnegative_range(
+    range: zonda.time.TimeRange,
+    field: str,
+) -> zonda.time.Ticks fails { ProtoError } {
+    if range.start < zonda.time.ZERO {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "time range start cannot be negative",
+        }
+    }
+    if range.start == range.end {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "time range must have strictly positive duration",
+        }
+    }
+    let duration = try {
+        range.end.checked_sub(range.start)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    if duration <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "time range must have strictly positive duration",
+        }
+    }
+    duration
+}
+
+priv fn diff_validate_clip_slice_non_overlapping(clips: Vec<zonda.doc.Clip>) fails { ProtoError } {
+    let seen_ids: Set<str> = Set.new()
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(clips.len())
+    for clip in clips {
+        let range = validate_clip_static(clip)?
+        if !seen_ids.insert(clip.id.clone()) {
+            fail .InvalidField {
+                field: "diff.clips",
+                reason: "duplicate clip id within track transition",
+            }
+        }
+        ranges.push(range)
+    }
+    ranges.sort_by(|a: zonda.time.TimeRange, b: zonda.time.TimeRange| -> std.Ordering {
+        a.start.as_i64().cmp(b.start.as_i64())
+    })
+    for i in 1..ranges.len() {
+        if ranges[i - 1].intersects(ranges[i]) {
+            fail .InvalidField {
+                field: "diff.clips",
+                reason: "clips within track transition must not overlap",
+            }
+        }
+    }
+}
+
+priv fn diff_validate_audio_clip_slice_non_overlapping(clips: Vec<zonda.doc.AudioClip>) fails { ProtoError } {
+    if clips.len() > zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+        fail .InvalidField {
+            field: "diff.audio_clips",
+            reason: "audio track transition exceeds maximum allowed clip count",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(clips.len())
+    for clip in clips {
+        let range = diff_validate_audio_clip_static(clip)?
+        if !seen_ids.insert(clip.id.clone()) {
+            fail .InvalidField {
+                field: "diff.audio_clips",
+                reason: "duplicate clip id within audio track transition",
+            }
+        }
+        ranges.push(range)
+    }
+    ranges.sort_by(|a: zonda.time.TimeRange, b: zonda.time.TimeRange| -> std.Ordering {
+        a.start.as_i64().cmp(b.start.as_i64())
+    })
+    for i in 1..ranges.len() {
+        if ranges[i - 1].intersects(ranges[i]) {
+            fail .InvalidField {
+                field: "diff.audio_clips",
+                reason: "clips within audio track transition must not overlap",
+            }
+        }
+    }
+}
+
+priv fn diff_validate_indexed_clips(entries: Vec<IndexedClip>, field: str) fails { ProtoError } {
+    let prev_index: Option<u64> = .None
+    let seen_ids: Set<str> = Set.new()
+    for entry in entries {
+        let _ = validate_clip_static(entry.clip)?
+        if prev_index is .Some(prev) {
+            if entry.index <= prev {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "delta clip indices must be strictly ascending",
+                }
+            }
+        }
+        if !seen_ids.insert(entry.clip.id.clone()) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "duplicate clip id within track delta",
+            }
+        }
+        prev_index = .Some(entry.index)
+    }
+}
+
+priv fn diff_validate_indexed_audio_clips(entries: Vec<IndexedAudioClip>, field: str) fails { ProtoError } {
+    if entries.len() > zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "audio track delta exceeds maximum allowed clip count",
+        }
+    }
+    let prev_index: Option<u64> = .None
+    let seen_ids: Set<str> = Set.new()
+    for entry in entries {
+        let _ = diff_validate_audio_clip_static(entry.clip)?
+        if prev_index is .Some(prev) {
+            if entry.index <= prev {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "audio delta clip indices must be strictly ascending",
+                }
+            }
+        }
+        if !seen_ids.insert(entry.clip.id.clone()) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "duplicate clip id within audio track delta",
+            }
+        }
+        prev_index = .Some(entry.index)
+    }
+}
+
+priv fn diff_validate_timed_shape_transitions(transitions: Vec<TimedShapeTransition>) fails { ProtoError } {
+    if transitions.len() > zonda.doc.MAX_TIMED_SHAPES_PER_COMPOSITION {
+        fail .InvalidField {
+            field: "diff.timed_shape_transitions",
+            reason: "timed shape transitions exceed maximum timed shapes per composition",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    for transition in transitions {
+        transition.validate()?
+        if !seen_ids.insert(transition.shape_id()) {
+            fail .InvalidField {
+                field: "diff.timed_shape_transitions",
+                reason: "duplicate shape_id in timed_shape_transitions",
+            }
+        }
+    }
+}
+
+priv fn diff_is_lower_hex_sha256(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = value.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+// =============================================================================
+// Raw JSON decode / write helpers for DiffOp fields and embedded Project
+// =============================================================================
+
+priv fn diff_parse_raw_bool(raw: str) -> bool fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let v = r.read_bool()?
+        r.expect_eof()?
+        v
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+priv fn diff_parse_raw_u32(raw: str) -> u32 fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        let v = r.read_u32()?
+        r.expect_eof()?
+        v
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+priv fn diff_decode_time_range(mut r: zonda.doc.JsonReader) -> zonda.time.TimeRange fails { ProtoError } {
+    try { r.begin_object()? } catch { e => fail map_reader_doc_err(e) }
+    let start: Option<zonda.time.Ticks> = .None
+    let end: Option<zonda.time.Ticks> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_doc_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "start" => {
+                if start is .Some(_) { fail proto_malformed(.Data, "duplicate field `start`") }
+                let v = try { r.read_i64()? } catch { e => fail map_reader_doc_err(e) }
+                start = .Some(zonda.time.Ticks.new(v))
+            },
+            "end" => {
+                if end is .Some(_) { fail proto_malformed(.Data, "duplicate field `end`") }
+                let v = try { r.read_i64()? } catch { e => fail map_reader_doc_err(e) }
+                end = .Some(zonda.time.Ticks.new(v))
+            },
+            _ => fail proto_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(s) = start else { fail proto_malformed(.Data, "missing field `start`") }
+    let .Some(e) = end else { fail proto_malformed(.Data, "missing field `end`") }
+    try {
+        zonda.time.TimeRange.new(s, e)?
+    } catch {
+        te => fail proto_malformed(.Data, te.message()),
+    }
+}
+
+priv fn diff_write_time_range(range: zonda.time.TimeRange, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_i64("start", range.start.as_i64())
+    w.field_i64("end", range.end.as_i64())
+    w.end_object()
+}
+
+priv fn diff_parse_raw_time_range(raw: str) -> zonda.time.TimeRange fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let tr = diff_decode_time_range(mut r)?
+    try { r.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+    tr
+}
+
+priv fn diff_parse_raw_time_ranges(raw: str) -> Vec<zonda.time.TimeRange> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try { r.begin_array()? } catch { e => fail map_reader_doc_err(e) }
+    let out: Vec<zonda.time.TimeRange> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { e => fail map_reader_doc_err(e) }
+        if !more { break }
+        first = false
+        out.push(diff_decode_time_range(mut r)?)
+    }
+    try { r.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+    out
+}
+
+priv fn diff_parse_raw_opt_canonical_json(raw: str) -> Option<str> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        if r.peek() is .Some('n') {
+            let _ = r.read_raw_value()?
+            r.expect_eof()?
+            return .None
+        }
+        let v = r.read_canonical_value()?
+        r.expect_eof()?
+        .Some(move v)
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+priv fn diff_parse_raw_ext_map(raw: str) -> Map<str, str> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        r.begin_object()?
+        let out: Map<str, str> = Map.new()
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            let val = r.read_canonical_value()?
+            out.insert(move key, move val)
+        }
+        r.expect_eof()?
+        out
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+priv fn diff_parse_raw_str_map(raw: str) -> Map<str, str> fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try {
+        r.begin_object()?
+        let out: Map<str, str> = Map.new()
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            let val = r.read_str()?
+            out.insert(move key, move val)
+        }
+        r.expect_eof()?
+        out
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+priv fn diff_write_str_map_opt(mut w: std.json.Writer, name: str, map: Map<str, str>) {
+    if map.len() == 0 { return () }
+    w.key(name)
+    w.begin_object()
+    for k in zonda.doc.sorted_keys(map) {
+        if map.get_view(k) is .Some(v) {
+            w.field_str(k, v)
+        }
+    }
+    w.end_object()
+}
+
+priv fn diff_write_ext_map_opt(mut w: std.json.Writer, name: str, map: Map<str, str>) fails { ProtoError } {
+    if map.len() == 0 { return () }
+    w.key(name)
+    w.begin_object()
+    for k in zonda.doc.sorted_keys(map) {
+        if map.get_view(k) is .Some(v) {
+            try { w.field_raw(k, v)? } catch { bad => fail proto_malformed(.Syntax, bad.format()) }
+        }
+    }
+    w.end_object()
+}
+
+/// Decodes a `zonda.doc.Project` from `r` without invoking `Project.validate()`,
+/// matching Rust `serde_json` deserialization inside `DiffOp::DocumentReplaced`.
+priv fn diff_decode_project(mut r: zonda.doc.JsonReader) -> zonda.doc.Project fails { ProtoError } {
+    try {
+        r.begin_object()?
+        let schema_version: Option<u32> = .None
+        let title: Option<str> = .None
+        let created_at: Option<str> = .None
+        let updated_at: Option<str> = .None
+        let media: Option<Map<str, zonda.doc.SmartMedia>> = .None
+        let transcripts: Option<Map<str, zonda.doc.TranscriptAsset>> = .None
+        let variables: Option<Map<str, zonda.doc.Variable>> = .None
+        let variable_bindings: Option<Vec<zonda.doc.LayerVariableBinding>> = .None
+        let compositions: Option<Map<str, zonda.doc.Composition>> = .None
+        let audio_tracks: Option<Map<str, Vec<zonda.doc.AudioTrack>>> = .None
+        let timed_shapes: Option<Map<str, Vec<zonda.doc.TimedShapeLayer>>> = .None
+        let deliverables: Option<Map<str, zonda.doc.Deliverable>> = .None
+        let ext: Option<Map<str, str>> = .None
+        let first = true
+        while r.next_key(first)? is .Some(key) {
+            first = false
+            match key {
+                "schema_version" => {
+                    if schema_version is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `schema_version`") }
+                    schema_version = .Some(r.read_u32()?)
+                },
+                "title" => {
+                    if title is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `title`") }
+                    title = .Some(r.read_str()?)
+                },
+                "created_at" => {
+                    if created_at is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `created_at`") }
+                    created_at = .Some(r.read_str()?)
+                },
+                "updated_at" => {
+                    if updated_at is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `updated_at`") }
+                    updated_at = .Some(r.read_str()?)
+                },
+                "media" => {
+                    if media is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `media`") }
+                    r.begin_object()?
+                    let out: Map<str, zonda.doc.SmartMedia> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(mk) {
+                        f = false
+                        out.insert(move mk, zonda.doc.decode_smart_media(mut r)?)
+                    }
+                    media = .Some(move out)
+                },
+                "transcripts" => {
+                    if transcripts is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `transcripts`") }
+                    r.begin_object()?
+                    let out: Map<str, zonda.doc.TranscriptAsset> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(tk) {
+                        f = false
+                        out.insert(move tk, zonda.doc.decode_transcript_asset(mut r)?)
+                    }
+                    transcripts = .Some(move out)
+                },
+                "variables" => {
+                    if variables is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `variables`") }
+                    r.begin_object()?
+                    let out: Map<str, zonda.doc.Variable> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(vk) {
+                        f = false
+                        out.insert(move vk, zonda.doc.decode_variable(mut r)?)
+                    }
+                    variables = .Some(move out)
+                },
+                "variable_bindings" => {
+                    if variable_bindings is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `variable_bindings`") }
+                    r.begin_array()?
+                    let out: Vec<zonda.doc.LayerVariableBinding> = []
+                    let f = true
+                    while r.next_elem(f)? {
+                        f = false
+                        out.push(zonda.doc.decode_layer_variable_binding(mut r)?)
+                    }
+                    variable_bindings = .Some(move out)
+                },
+                "compositions" => {
+                    if compositions is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `compositions`") }
+                    r.begin_object()?
+                    let out: Map<str, zonda.doc.Composition> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(ck) {
+                        f = false
+                        out.insert(move ck, zonda.doc.decode_composition(mut r)?)
+                    }
+                    compositions = .Some(move out)
+                },
+                "audio_tracks" => {
+                    if audio_tracks is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `audio_tracks`") }
+                    r.begin_object()?
+                    let out: Map<str, Vec<zonda.doc.AudioTrack>> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(ak) {
+                        f = false
+                        r.begin_array()?
+                        let list: Vec<zonda.doc.AudioTrack> = []
+                        let ft = true
+                        while r.next_elem(ft)? {
+                            ft = false
+                            list.push(zonda.doc.decode_audio_track(mut r)?)
+                        }
+                        out.insert(move ak, move list)
+                    }
+                    audio_tracks = .Some(move out)
+                },
+                "timed_shapes" => {
+                    if timed_shapes is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `timed_shapes`") }
+                    r.begin_object()?
+                    let out: Map<str, Vec<zonda.doc.TimedShapeLayer>> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(sk) {
+                        f = false
+                        r.begin_array()?
+                        let list: Vec<zonda.doc.TimedShapeLayer> = []
+                        let fs = true
+                        while r.next_elem(fs)? {
+                            fs = false
+                            list.push(zonda.doc.decode_timed_shape_layer(mut r)?)
+                        }
+                        out.insert(move sk, move list)
+                    }
+                    timed_shapes = .Some(move out)
+                },
+                "deliverables" => {
+                    if deliverables is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `deliverables`") }
+                    r.begin_object()?
+                    let out: Map<str, zonda.doc.Deliverable> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(dk) {
+                        f = false
+                        out.insert(move dk, zonda.doc.decode_deliverable(mut r)?)
+                    }
+                    deliverables = .Some(move out)
+                },
+                "ext" => {
+                    if ext is .Some(_) { fail zonda.doc.malformed(.Data, "duplicate field `ext`") }
+                    r.begin_object()?
+                    let out: Map<str, str> = Map.new()
+                    let f = true
+                    while r.next_key(f)? is .Some(ek) {
+                        f = false
+                        out.insert(move ek, r.read_canonical_value()?)
+                    }
+                    ext = .Some(move out)
+                },
+                _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+            }
+        }
+        let .Some(sv) = schema_version else { fail zonda.doc.malformed(.Data, "missing field `schema_version`") }
+        let .Some(t) = title else { fail zonda.doc.malformed(.Data, "missing field `title`") }
+        let .Some(ca) = created_at else { fail zonda.doc.malformed(.Data, "missing field `created_at`") }
+        let .Some(ua) = updated_at else { fail zonda.doc.malformed(.Data, "missing field `updated_at`") }
+        zonda.doc.Project {
+            schema_version: sv,
+            title: move t,
+            created_at: move ca,
+            updated_at: move ua,
+            media: media ?? Map.new(),
+            transcripts: transcripts ?? Map.new(),
+            variables: variables ?? Map.new(),
+            variable_bindings: variable_bindings ?? [],
+            compositions: compositions ?? Map.new(),
+            audio_tracks: audio_tracks ?? Map.new(),
+            timed_shapes: timed_shapes ?? Map.new(),
+            deliverables: deliverables ?? Map.new(),
+            ext: ext ?? Map.new(),
+        }
+    } catch {
+        de => fail map_reader_doc_err(de),
+    }
+}
+
+priv fn diff_parse_raw_project(raw: str) -> zonda.doc.Project fails { ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let p = diff_decode_project(mut r)?
+    try { r.expect_eof()? } catch { e => fail map_reader_doc_err(e) }
+    p
+}
+
+/// Writes a `zonda.doc.Project` matching `Project.to_json_pretty` field order and `skip_serializing_if`.
+priv fn diff_write_project(p: zonda.doc.Project, mut w: std.json.Writer) fails { ProtoError } {
+    w.begin_object()
+    w.field_u64("schema_version", p.schema_version.to_u64())
+    w.field_str("title", p.title)
+    w.field_str("created_at", p.created_at)
+    w.field_str("updated_at", p.updated_at)
+    if p.media.len() > 0 {
+        w.key("media")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.media) {
+            if p.media.get_view(k) is .Some(item) {
+                w.key(k)
+                zonda.doc.write_smart_media(item, mut w)
+            }
+        }
+        w.end_object()
+    }
+    if p.transcripts.len() > 0 {
+        w.key("transcripts")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.transcripts) {
+            if p.transcripts.get_view(k) is .Some(item) {
+                w.key(k)
+                zonda.doc.write_transcript_asset(item, mut w)
+            }
+        }
+        w.end_object()
+    }
+    if p.variables.len() > 0 {
+        w.key("variables")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.variables) {
+            if p.variables.get_view(k) is .Some(item) {
+                w.key(k)
+                try { zonda.doc.write_variable(item, mut w)? } catch { e => fail map_reader_doc_err(e) }
+            }
+        }
+        w.end_object()
+    }
+    if !p.variable_bindings.is_empty() {
+        w.key("variable_bindings")
+        w.begin_array()
+        for item in p.variable_bindings {
+            zonda.doc.write_layer_variable_binding(item, mut w)
+        }
+        w.end_array()
+    }
+    if p.compositions.len() > 0 {
+        w.key("compositions")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.compositions) {
+            if p.compositions.get_view(k) is .Some(comp) {
+                w.key(k)
+                zonda.doc.write_composition(comp, mut w)
+            }
+        }
+        w.end_object()
+    }
+    if p.audio_tracks.len() > 0 {
+        w.key("audio_tracks")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.audio_tracks) {
+            if p.audio_tracks.get_view(k) is .Some(tracks) {
+                w.key(k)
+                w.begin_array()
+                for track in tracks.view_of() { zonda.doc.write_audio_track(track, mut w) }
+                w.end_array()
+            }
+        }
+        w.end_object()
+    }
+    if p.timed_shapes.len() > 0 {
+        w.key("timed_shapes")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.timed_shapes) {
+            if p.timed_shapes.get_view(k) is .Some(shapes) {
+                w.key(k)
+                w.begin_array()
+                for shape in shapes.view_of() { zonda.doc.write_timed_shape_layer(shape, mut w) }
+                w.end_array()
+            }
+        }
+        w.end_object()
+    }
+    if p.deliverables.len() > 0 {
+        w.key("deliverables")
+        w.begin_object()
+        for k in zonda.doc.sorted_keys(p.deliverables) {
+            if p.deliverables.get_view(k) is .Some(deliv) {
+                w.key(k)
+                zonda.doc.write_deliverable(deliv, mut w)
+            }
+        }
+        w.end_object()
+    }
+    w.key("ext")
+    w.begin_object()
+    for k in zonda.doc.sorted_keys(p.ext) {
+        if p.ext.get_view(k) is .Some(v) {
+            try { w.field_raw(k, v)? } catch { bad => fail proto_malformed(.Syntax, bad.format()) }
+        }
+    }
+    w.end_object()
+    w.end_object()
+}
