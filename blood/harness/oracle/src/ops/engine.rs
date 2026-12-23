@@ -19,6 +19,8 @@ pub const OPS: Table = &[
     ("bus.run", bus_run),
     // In memory: timed project + split_clip transactions, undos and redos
     ("bus.timeline", bus_timeline),
+    // In memory: static layers and shape layers transactions, undos and redos
+    ("bus.layers", bus_timeline),
     // On a project folder
     ("engine.init", engine_init),
     ("engine.open", engine_open),
