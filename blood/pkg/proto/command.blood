@@ -1,11 +1,249 @@
-// Typed `Command` and `Transaction` protocol payloads and validation,
+// Typed `Command` and `Transaction` protocol payloads and helpers,
 // ported from `crates/zonda-proto/src/command.rs`.
 namespace zonda.proto
 
-/// A single typed, validated intent describing one atomic edit operation against a Zonda document.
-/// Phase 1 models `SplitClip` (Ticket 3) and `TrimClip` (Ticket 7).
+/// Maximum number of word or silence spans accepted in a single `Command.TranscriptCut`.
+pub const MAX_TRANSCRIPT_CUT_SPANS: u64 = 4_096
+
+/// Maximum number of transcript document updates permitted in a single
+/// `Command.RestoreTranscriptDocs` or `DiffOp.TranscriptDocsUpdated`.
+pub const MAX_RESTORE_TRANSCRIPT_DOCS: u64 = 256
+
+/// Cutting mode for `Command.TranscriptCut`.
+@derive(Copy, Eq, Show)
+pub enum TranscriptCutMode {
+    /// Remove the selected word/silence spans and ripple-close gaps across linked tracks.
+    DeleteSpans
+    /// Keep only the selected word spans (highlight clip) and ripple-remove everything outside them.
+    KeepSpans
+}
+
+pub fn TranscriptCutMode.as_str(m: TranscriptCutMode) -> str {
+    match m {
+        .DeleteSpans => "delete_spans",
+        .KeepSpans => "keep_spans",
+    }
+}
+
+/// Exact word-index or silence target within a `Command.TranscriptCut`.
+@derive(Copy, Eq, Show)
+pub enum TranscriptCutSpan {
+    /// Inclusive 0-based word index range `[start_index, end_index]` (`start_index <= end_index`).
+    Words { start_index: u32, end_index: u32 }
+    /// Exact silence gap in the transcript. Valid only in `TranscriptCutMode.DeleteSpans`.
+    Silence { after_word_index: Option<u32> = .None }
+    /// Automatic silence removal targeting gaps with duration `>= min_duration`.
+    /// Valid only in `TranscriptCutMode.DeleteSpans`.
+    SilencesOver { min_duration: zonda.time.Ticks }
+}
+
+pub fn TranscriptCutSpan.validate(span: TranscriptCutSpan, mode: TranscriptCutMode) fails { ProtoError } {
+    match span {
+        .Words { start_index, end_index } => {
+            if start_index > end_index {
+                fail .InvalidField {
+                    field: "command.spans",
+                    reason: "word span start_index must be less than or equal to end_index",
+                }
+            }
+        },
+        .Silence { .. } => {
+            match mode {
+                .DeleteSpans => {},
+                .KeepSpans => fail .InvalidField {
+                    field: "command.spans",
+                    reason: "silence spans are only valid in delete_spans mode",
+                },
+            }
+        },
+        .SilencesOver { min_duration } => {
+            match mode {
+                .DeleteSpans => {},
+                .KeepSpans => fail .InvalidField {
+                    field: "command.spans",
+                    reason: "silences_over spans are only valid in delete_spans mode",
+                },
+            }
+            if min_duration <= zonda.time.ZERO {
+                fail .InvalidField {
+                    field: "command.spans",
+                    reason: "silences_over min_duration must be strictly positive",
+                }
+            }
+        },
+    }
+}
+
+/// Target for `Command.RippleDelete`: either a specific `Clip` on a track or an exact
+/// half-open `TimeRange` (`[start, end)`).
 @derive(Eq, Show)
+pub enum RippleDeleteTarget {
+    Clip { track_id: str, clip_id: str }
+    Range { track_id: Option<str> = .None, range: zonda.time.TimeRange }
+}
+
+pub fn RippleDeleteTarget.validate(target: RippleDeleteTarget) fails { ProtoError } {
+    match target {
+        .Clip { track_id, clip_id } => {
+            try { zonda.doc.validate_identifier(track_id, "command.track_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(clip_id, "command.clip_id")? } catch { e => fail .Doc(e) }
+        },
+        .Range { track_id, range } => {
+            if track_id is .Some(tid) {
+                try { zonda.doc.validate_identifier(tid, "command.track_id")? } catch { e => fail .Doc(e) }
+            }
+            let _ = validate_positive_nonnegative_range(range, "command.range")?
+        },
+    }
+}
+
+/// Explicit stroke mutation payload for `Command.UpdateShapeLayer` and `Command.UpdateTimedShape`.
+@derive(Copy, Eq, Show)
+pub enum ShapeStrokeUpdate {
+    Set { stroke: zonda.doc.ShapeStroke }
+    Clear
+}
+
+pub fn ShapeStrokeUpdate.validate(upd: ShapeStrokeUpdate) fails { ProtoError } {
+    match upd {
+        .Set { stroke } => {
+            try { stroke.validate()? } catch { e => fail .Doc(e) }
+        },
+        .Clear => {},
+    }
+}
+
+/// Explicit Variable binding mutation payload for `Command.UpdateTimedShape`.
+@derive(Eq, Show)
+pub enum VariableBindingUpdate {
+    Set { variable_id: zonda.doc.VariableId }
+    Clear
+}
+
+pub fn VariableBindingUpdate.validate(upd: VariableBindingUpdate, field: str) fails { ProtoError } {
+    match upd {
+        .Set { variable_id } => {
+            try { variable_id.validate(field)? } catch { e => fail .Doc(e) }
+        },
+        .Clear => {},
+    }
+}
+
+/// A single typed, validated intent describing one atomic edit operation against a Zonda document.
+/// Models all 59 `Command` variants from `crates/zonda-proto/src/command.rs`.
 pub enum Command {
+    CreateComposition {
+        composition: zonda.doc.Composition
+    }
+    CreateDeliverable {
+        deliverable: zonda.doc.Deliverable
+    }
+    RenameDeliverable {
+        deliverable_id: str
+        name: str
+    }
+    RenamePage {
+        composition_id: str
+        page_id: str
+        name: str
+    }
+    AddPage {
+        composition_id: str
+        page: zonda.doc.Page
+        index: Option<u64> = .None
+    }
+    ReorderPage {
+        composition_id: str
+        page_id: str
+        to_index: u64
+    }
+    AddLayer {
+        composition_id: str
+        page_id: str
+        layer: zonda.doc.Layer
+        index: Option<u64> = .None
+    }
+    TransformLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        transform: zonda.doc.Transform2D
+    }
+    ReorderLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        to_index: u64
+    }
+    SetLayerVisibility {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        visible: bool
+    }
+    SetLayerLock {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        locked: bool
+    }
+    RestoreDocument {
+        document: zonda.doc.Project
+        copy_docs: Map<str, str>
+    }
+    RestoreTranscriptDocs {
+        transcripts: Map<str, Option<zonda.doc.TranscriptDocument>>
+    }
+    CreateCopyDoc {
+        deliverable_id: str
+        copy_doc: zonda.doc.CopyDoc
+        content: str
+    }
+    UpdateCopyDoc {
+        deliverable_id: str
+        copy_doc_id: str
+        content: str
+    }
+    ResizeComposition {
+        composition_id: str
+        width: u32
+        height: u32
+    }
+    SetProjectExt {
+        r#namespace: str
+        /// Canonical compact JSON payload when `.Some`; `null`/removed when `.None`.
+        value: Option<str> = .None
+    }
+    DefineVariable {
+        variable: zonda.doc.Variable
+    }
+    SetVariable {
+        variable_id: zonda.doc.VariableId
+        value: zonda.doc.VariableValue
+        ext: Option<Map<str, str>> = .None
+    }
+    BindLayerVariable {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        property: zonda.doc.LayerProperty
+        variable_id: Option<zonda.doc.VariableId> = .None
+    }
+    UpsertCopyDoc {
+        path: str
+        content: str
+    }
+    DeleteCopyDoc {
+        path: str
+    }
+    RegisterTranscript {
+        transcript: zonda.doc.TranscriptAsset
+    }
+    AddTrack {
+        composition_id: str
+        track: zonda.doc.Track
+        index: Option<u64> = .None
+    }
     TrimClip {
         composition_id: str
         track_id: str
@@ -22,58 +260,415 @@ pub enum Command {
         new_clip_id: str
         new_clip_name: Option<str> = .None
     }
+    MoveClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+        target_track_id: Option<str> = .None
+        new_timeline_in: zonda.time.Ticks
+    }
+    RippleDelete {
+        composition_id: str
+        target: RippleDeleteTarget
+    }
+    TranscriptCut {
+        composition_id: str
+        transcript_id: str
+        mode: TranscriptCutMode
+        spans: Vec<TranscriptCutSpan>
+        timeline_offset: Option<zonda.time.Ticks> = .None
+    }
+    AddSmartMedia {
+        media: zonda.doc.SmartMedia
+    }
+    UpdateSmartMedia {
+        media: zonda.doc.SmartMedia
+    }
+    UpdateLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        name: Option<str> = .None
+        opacity: Option<f32> = .None
+        transform: Option<zonda.doc.Transform2D> = .None
+        content: Option<zonda.doc.LayerKind> = .None
+    }
+    RemoveLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+    }
+    RemovePage {
+        composition_id: str
+        page_id: str
+    }
+    SetPageBackground {
+        composition_id: str
+        page_id: str
+        background: zonda.doc.ColorRgba
+    }
+    AddClip {
+        composition_id: str
+        track_id: str
+        clip: zonda.doc.Clip
+    }
+    UpdateClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+        name: Option<str> = .None
+        media_id: Option<str> = .None
+        timeline_in: Option<zonda.time.Ticks> = .None
+        duration: Option<zonda.time.Ticks> = .None
+        source_in: Option<zonda.time.Ticks> = .None
+        playback_rate: Option<zonda.time.Rational> = .None
+        opacity: Option<f32> = .None
+        transform: Option<zonda.doc.Transform2D> = .None
+    }
+    RemoveClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+    }
+    RemoveTrack {
+        composition_id: str
+        track_id: str
+    }
+    ReorderTrack {
+        composition_id: str
+        track_id: str
+        to_index: u64
+    }
+    SetTrackVisibility {
+        composition_id: str
+        track_id: str
+        visible: bool
+    }
+    UpdateTimeline {
+        composition_id: str
+        duration: Option<zonda.time.Ticks> = .None
+        frame_rate: Option<zonda.time.FrameRate> = .None
+        background: Option<zonda.doc.ColorRgba> = .None
+    }
+    AddAudioTrack {
+        composition_id: str
+        track: zonda.doc.AudioTrack
+        index: Option<u64> = .None
+    }
+    UpdateAudioTrack {
+        composition_id: str
+        track_id: str
+        name: Option<str> = .None
+        gain: Option<f32> = .None
+        muted: Option<bool> = .None
+    }
+    RemoveAudioTrack {
+        composition_id: str
+        track_id: str
+    }
+    AddAudioClip {
+        composition_id: str
+        track_id: str
+        clip: zonda.doc.AudioClip
+    }
+    UpdateAudioClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+        name: Option<str> = .None
+        media_id: Option<str> = .None
+        timeline_in: Option<zonda.time.Ticks> = .None
+        duration: Option<zonda.time.Ticks> = .None
+        source_in: Option<zonda.time.Ticks> = .None
+        playback_rate: Option<zonda.time.Rational> = .None
+        gain: Option<f32> = .None
+        muted: Option<bool> = .None
+    }
+    RemoveAudioClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+    }
+    SetProjectTitle {
+        title: str
+    }
+    UpdateDeliverable {
+        deliverable_id: str
+        name: Option<str> = .None
+        composition_id: Option<str> = .None
+        format: Option<zonda.doc.ExportFormat> = .None
+        width: Option<u32> = .None
+        height: Option<u32> = .None
+    }
+    RemoveDeliverable {
+        deliverable_id: str
+    }
+    RemoveComposition {
+        composition_id: str
+    }
+    DeleteVariable {
+        variable_id: zonda.doc.VariableId
+    }
+    AddShapeLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        name: str
+        visible: bool = true
+        locked: bool = false
+        opacity: f32 = 1.0f32
+        transform: zonda.doc.Transform2D
+        shape: zonda.doc.ShapeLayer
+        index: Option<u64> = .None
+    }
+    UpdateShapeLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+        geometry: Option<zonda.doc.ShapeGeometry> = .None
+        fill: Option<zonda.doc.ShapeFill> = .None
+        stroke: Option<ShapeStrokeUpdate> = .None
+        corner_radius: Option<f32> = .None
+    }
+    AddTimedShape {
+        composition_id: str
+        shape_layer: zonda.doc.TimedShapeLayer
+        index: Option<u64> = .None
+    }
+    UpdateTimedShape {
+        composition_id: str
+        shape_id: str
+        name: Option<str> = .None
+        timeline_in: Option<zonda.time.Ticks> = .None
+        duration: Option<zonda.time.Ticks> = .None
+        visible: Option<bool> = .None
+        opacity: Option<f32> = .None
+        transform: Option<zonda.doc.Transform2D> = .None
+        geometry: Option<zonda.doc.ShapeGeometry> = .None
+        fill: Option<zonda.doc.ShapeFill> = .None
+        stroke: Option<ShapeStrokeUpdate> = .None
+        corner_radius: Option<f32> = .None
+        fill_variable: Option<VariableBindingUpdate> = .None
+        stroke_variable: Option<VariableBindingUpdate> = .None
+    }
+    RemoveTimedShape {
+        composition_id: str
+        shape_id: str
+    }
+    SetTimedShapeLock {
+        composition_id: str
+        shape_id: str
+        locked: bool
+    }
 }
 
-pub fn Command.validate(cmd: Command) fails { ProtoError } {
+/// Wire tag (`snake_case` `"type"` field) of a `Command`.
+pub fn Command.tag_name(cmd: Command) -> str {
     match cmd {
-        .TrimClip {
-            composition_id,
-            track_id,
-            clip_id,
-            timeline_in,
-            duration,
-            source_in,
-        } => {
-            try { zonda.doc.validate_identifier(composition_id, "command.composition_id")? } catch { e => fail .Doc(e) }
-            try { zonda.doc.validate_identifier(track_id, "command.track_id")? } catch { e => fail .Doc(e) }
-            try { zonda.doc.validate_identifier(clip_id, "command.clip_id")? } catch { e => fail .Doc(e) }
-            let _ = validate_clip_bounds_static(timeline_in, duration, source_in, "command")?
-        },
-        .SplitClip {
-            composition_id,
-            track_id,
-            clip_id,
-            split_at,
-            new_clip_id,
-            new_clip_name,
-        } => {
-            try { zonda.doc.validate_identifier(composition_id, "command.composition_id")? } catch { e => fail .Doc(e) }
-            try { zonda.doc.validate_identifier(track_id, "command.track_id")? } catch { e => fail .Doc(e) }
-            try { zonda.doc.validate_identifier(clip_id, "command.clip_id")? } catch { e => fail .Doc(e) }
-            if split_at < zonda.time.ZERO {
-                fail .InvalidField {
-                    field: "command.split_at",
-                    reason: "split_at tick cannot be negative",
-                }
-            }
-            try { zonda.doc.validate_identifier(new_clip_id, "command.new_clip_id")? } catch { e => fail .Doc(e) }
-            if new_clip_id == clip_id {
-                fail .InvalidField {
-                    field: "command.new_clip_id",
-                    reason: "new_clip_id must differ from source clip_id",
-                }
-            }
-            if new_clip_name is .Some(name) {
-                try { zonda.doc.validate_label(name, "command.new_clip_name")? } catch { e => fail .Doc(e) }
-            }
-        },
+        .CreateComposition { .. } => "create_composition",
+        .CreateDeliverable { .. } => "create_deliverable",
+        .RenameDeliverable { .. } => "rename_deliverable",
+        .RenamePage { .. } => "rename_page",
+        .AddPage { .. } => "add_page",
+        .ReorderPage { .. } => "reorder_page",
+        .AddLayer { .. } => "add_layer",
+        .TransformLayer { .. } => "transform_layer",
+        .ReorderLayer { .. } => "reorder_layer",
+        .SetLayerVisibility { .. } => "set_layer_visibility",
+        .SetLayerLock { .. } => "set_layer_lock",
+        .RestoreDocument { .. } => "restore_document",
+        .RestoreTranscriptDocs { .. } => "restore_transcript_docs",
+        .CreateCopyDoc { .. } => "create_copy_doc",
+        .UpdateCopyDoc { .. } => "update_copy_doc",
+        .ResizeComposition { .. } => "resize_composition",
+        .SetProjectExt { .. } => "set_project_ext",
+        .DefineVariable { .. } => "define_variable",
+        .SetVariable { .. } => "set_variable",
+        .BindLayerVariable { .. } => "bind_layer_variable",
+        .UpsertCopyDoc { .. } => "upsert_copy_doc",
+        .DeleteCopyDoc { .. } => "delete_copy_doc",
+        .RegisterTranscript { .. } => "register_transcript",
+        .AddTrack { .. } => "add_track",
+        .TrimClip { .. } => "trim_clip",
+        .SplitClip { .. } => "split_clip",
+        .MoveClip { .. } => "move_clip",
+        .RippleDelete { .. } => "ripple_delete",
+        .TranscriptCut { .. } => "transcript_cut",
+        .AddSmartMedia { .. } => "add_smart_media",
+        .UpdateSmartMedia { .. } => "update_smart_media",
+        .UpdateLayer { .. } => "update_layer",
+        .RemoveLayer { .. } => "remove_layer",
+        .RemovePage { .. } => "remove_page",
+        .SetPageBackground { .. } => "set_page_background",
+        .AddClip { .. } => "add_clip",
+        .UpdateClip { .. } => "update_clip",
+        .RemoveClip { .. } => "remove_clip",
+        .RemoveTrack { .. } => "remove_track",
+        .ReorderTrack { .. } => "reorder_track",
+        .SetTrackVisibility { .. } => "set_track_visibility",
+        .UpdateTimeline { .. } => "update_timeline",
+        .AddAudioTrack { .. } => "add_audio_track",
+        .UpdateAudioTrack { .. } => "update_audio_track",
+        .RemoveAudioTrack { .. } => "remove_audio_track",
+        .AddAudioClip { .. } => "add_audio_clip",
+        .UpdateAudioClip { .. } => "update_audio_clip",
+        .RemoveAudioClip { .. } => "remove_audio_clip",
+        .SetProjectTitle { .. } => "set_project_title",
+        .UpdateDeliverable { .. } => "update_deliverable",
+        .RemoveDeliverable { .. } => "remove_deliverable",
+        .RemoveComposition { .. } => "remove_composition",
+        .DeleteVariable { .. } => "delete_variable",
+        .AddShapeLayer { .. } => "add_shape_layer",
+        .UpdateShapeLayer { .. } => "update_shape_layer",
+        .AddTimedShape { .. } => "add_timed_shape",
+        .UpdateTimedShape { .. } => "update_timed_shape",
+        .RemoveTimedShape { .. } => "remove_timed_shape",
+        .SetTimedShapeLock { .. } => "set_timed_shape_lock",
+    }
+}
+
+/// Structural equality for `zonda.doc.Project` (used by `impl std.Eq for Command`).
+pub fn projects_equal(a: zonda.doc.Project, b: zonda.doc.Project) -> bool {
+    a.schema_version == b.schema_version
+        && a.title == b.title
+        && a.created_at == b.created_at
+        && a.updated_at == b.updated_at
+        && a.media == b.media
+        && a.transcripts == b.transcripts
+        && a.variables == b.variables
+        && a.variable_bindings == b.variable_bindings
+        && a.compositions == b.compositions
+        && a.audio_tracks == b.audio_tracks
+        && a.timed_shapes == b.timed_shapes
+        && a.deliverables == b.deliverables
+        && a.ext == b.ext
+}
+
+impl std.Show for Command {
+    fn show(x: Command, mut s: str) {
+        s.push("Command.${x.tag_name()}")
+    }
+}
+
+impl std.Eq for Command {
+    fn eq(a: Command, b: Command) -> bool {
+        match (a, b) {
+            (.CreateComposition { composition: x }, .CreateComposition { composition: y }) => x == y,
+            (.CreateDeliverable { deliverable: x }, .CreateDeliverable { deliverable: y }) => x == y,
+            (.RenameDeliverable { deliverable_id: d1, name: n1 }, .RenameDeliverable { deliverable_id: d2, name: n2 }) =>
+                d1 == d2 && n1 == n2,
+            (.RenamePage { composition_id: c1, page_id: p1, name: n1 }, .RenamePage { composition_id: c2, page_id: p2, name: n2 }) =>
+                c1 == c2 && p1 == p2 && n1 == n2,
+            (.AddPage { composition_id: c1, page: p1, index: i1 }, .AddPage { composition_id: c2, page: p2, index: i2 }) =>
+                c1 == c2 && p1 == p2 && i1 == i2,
+            (.ReorderPage { composition_id: c1, page_id: p1, to_index: i1 }, .ReorderPage { composition_id: c2, page_id: p2, to_index: i2 }) =>
+                c1 == c2 && p1 == p2 && i1 == i2,
+            (.AddLayer { composition_id: c1, page_id: p1, layer: l1, index: i1 }, .AddLayer { composition_id: c2, page_id: p2, layer: l2, index: i2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && i1 == i2,
+            (.TransformLayer { composition_id: c1, page_id: p1, layer_id: l1, transform: t1 }, .TransformLayer { composition_id: c2, page_id: p2, layer_id: l2, transform: t2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && t1 == t2,
+            (.ReorderLayer { composition_id: c1, page_id: p1, layer_id: l1, to_index: i1 }, .ReorderLayer { composition_id: c2, page_id: p2, layer_id: l2, to_index: i2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && i1 == i2,
+            (.SetLayerVisibility { composition_id: c1, page_id: p1, layer_id: l1, visible: v1 }, .SetLayerVisibility { composition_id: c2, page_id: p2, layer_id: l2, visible: v2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && v1 == v2,
+            (.SetLayerLock { composition_id: c1, page_id: p1, layer_id: l1, locked: k1 }, .SetLayerLock { composition_id: c2, page_id: p2, layer_id: l2, locked: k2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && k1 == k2,
+            (.RestoreDocument { document: d1, copy_docs: m1 }, .RestoreDocument { document: d2, copy_docs: m2 }) =>
+                projects_equal(d1, d2) && m1 == m2,
+            (.RestoreTranscriptDocs { transcripts: t1 }, .RestoreTranscriptDocs { transcripts: t2 }) =>
+                t1 == t2,
+            (.CreateCopyDoc { deliverable_id: d1, copy_doc: c1, content: s1 }, .CreateCopyDoc { deliverable_id: d2, copy_doc: c2, content: s2 }) =>
+                d1 == d2 && c1 == c2 && s1 == s2,
+            (.UpdateCopyDoc { deliverable_id: d1, copy_doc_id: c1, content: s1 }, .UpdateCopyDoc { deliverable_id: d2, copy_doc_id: c2, content: s2 }) =>
+                d1 == d2 && c1 == c2 && s1 == s2,
+            (.ResizeComposition { composition_id: c1, width: w1, height: h1 }, .ResizeComposition { composition_id: c2, width: w2, height: h2 }) =>
+                c1 == c2 && w1 == w2 && h1 == h2,
+            (.SetProjectExt { r#namespace: n1, value: v1 }, .SetProjectExt { r#namespace: n2, value: v2 }) =>
+                n1 == n2 && v1 == v2,
+            (.DefineVariable { variable: v1 }, .DefineVariable { variable: v2 }) => v1 == v2,
+            (.SetVariable { variable_id: id1, value: v1, ext: e1 }, .SetVariable { variable_id: id2, value: v2, ext: e2 }) =>
+                id1 == id2 && v1 == v2 && e1 == e2,
+            (.BindLayerVariable { composition_id: c1, page_id: p1, layer_id: l1, property: pr1, variable_id: v1 }, .BindLayerVariable { composition_id: c2, page_id: p2, layer_id: l2, property: pr2, variable_id: v2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && pr1 == pr2 && v1 == v2,
+            (.UpsertCopyDoc { path: p1, content: c1 }, .UpsertCopyDoc { path: p2, content: c2 }) =>
+                p1 == p2 && c1 == c2,
+            (.DeleteCopyDoc { path: p1 }, .DeleteCopyDoc { path: p2 }) => p1 == p2,
+            (.RegisterTranscript { transcript: t1 }, .RegisterTranscript { transcript: t2 }) => t1 == t2,
+            (.AddTrack { composition_id: c1, track: t1, index: i1 }, .AddTrack { composition_id: c2, track: t2, index: i2 }) =>
+                c1 == c2 && t1 == t2 && i1 == i2,
+            (.TrimClip { composition_id: c1, track_id: t1, clip_id: k1, timeline_in: ti1, duration: d1, source_in: s1 }, .TrimClip { composition_id: c2, track_id: t2, clip_id: k2, timeline_in: ti2, duration: d2, source_in: s2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2 && ti1 == ti2 && d1 == d2 && s1 == s2,
+            (.SplitClip { composition_id: c1, track_id: t1, clip_id: k1, split_at: sa1, new_clip_id: n1, new_clip_name: nn1 }, .SplitClip { composition_id: c2, track_id: t2, clip_id: k2, split_at: sa2, new_clip_id: n2, new_clip_name: nn2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2 && sa1 == sa2 && n1 == n2 && nn1 == nn2,
+            (.MoveClip { composition_id: c1, track_id: t1, clip_id: k1, target_track_id: tt1, new_timeline_in: nt1 }, .MoveClip { composition_id: c2, track_id: t2, clip_id: k2, target_track_id: tt2, new_timeline_in: nt2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2 && tt1 == tt2 && nt1 == nt2,
+            (.RippleDelete { composition_id: c1, target: t1 }, .RippleDelete { composition_id: c2, target: t2 }) =>
+                c1 == c2 && t1 == t2,
+            (.TranscriptCut { composition_id: c1, transcript_id: tr1, mode: m1, spans: sp1, timeline_offset: o1 }, .TranscriptCut { composition_id: c2, transcript_id: tr2, mode: m2, spans: sp2, timeline_offset: o2 }) =>
+                c1 == c2 && tr1 == tr2 && m1 == m2 && sp1 == sp2 && o1 == o2,
+            (.AddSmartMedia { media: m1 }, .AddSmartMedia { media: m2 }) => m1 == m2,
+            (.UpdateSmartMedia { media: m1 }, .UpdateSmartMedia { media: m2 }) => m1 == m2,
+            (.UpdateLayer { composition_id: c1, page_id: p1, layer_id: l1, name: n1, opacity: o1, transform: t1, content: k1 }, .UpdateLayer { composition_id: c2, page_id: p2, layer_id: l2, name: n2, opacity: o2, transform: t2, content: k2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && n1 == n2 && o1 == o2 && t1 == t2 && k1 == k2,
+            (.RemoveLayer { composition_id: c1, page_id: p1, layer_id: l1 }, .RemoveLayer { composition_id: c2, page_id: p2, layer_id: l2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2,
+            (.RemovePage { composition_id: c1, page_id: p1 }, .RemovePage { composition_id: c2, page_id: p2 }) =>
+                c1 == c2 && p1 == p2,
+            (.SetPageBackground { composition_id: c1, page_id: p1, background: bg1 }, .SetPageBackground { composition_id: c2, page_id: p2, background: bg2 }) =>
+                c1 == c2 && p1 == p2 && bg1 == bg2,
+            (.AddClip { composition_id: c1, track_id: t1, clip: k1 }, .AddClip { composition_id: c2, track_id: t2, clip: k2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2,
+            (.UpdateClip { composition_id: c1, track_id: t1, clip_id: k1, name: n1, media_id: m1, timeline_in: ti1, duration: d1, source_in: s1, playback_rate: r1, opacity: o1, transform: tr1 }, .UpdateClip { composition_id: c2, track_id: t2, clip_id: k2, name: n2, media_id: m2, timeline_in: ti2, duration: d2, source_in: s2, playback_rate: r2, opacity: o2, transform: tr2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2 && n1 == n2 && m1 == m2 && ti1 == ti2 && d1 == d2 && s1 == s2 && r1 == r2 && o1 == o2 && tr1 == tr2,
+            (.RemoveClip { composition_id: c1, track_id: t1, clip_id: k1 }, .RemoveClip { composition_id: c2, track_id: t2, clip_id: k2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2,
+            (.RemoveTrack { composition_id: c1, track_id: t1 }, .RemoveTrack { composition_id: c2, track_id: t2 }) =>
+                c1 == c2 && t1 == t2,
+            (.ReorderTrack { composition_id: c1, track_id: t1, to_index: i1 }, .ReorderTrack { composition_id: c2, track_id: t2, to_index: i2 }) =>
+                c1 == c2 && t1 == t2 && i1 == i2,
+            (.SetTrackVisibility { composition_id: c1, track_id: t1, visible: v1 }, .SetTrackVisibility { composition_id: c2, track_id: t2, visible: v2 }) =>
+                c1 == c2 && t1 == t2 && v1 == v2,
+            (.UpdateTimeline { composition_id: c1, duration: d1, frame_rate: f1, background: b1 }, .UpdateTimeline { composition_id: c2, duration: d2, frame_rate: f2, background: b2 }) =>
+                c1 == c2 && d1 == d2 && f1 == f2 && b1 == b2,
+            (.AddAudioTrack { composition_id: c1, track: t1, index: i1 }, .AddAudioTrack { composition_id: c2, track: t2, index: i2 }) =>
+                c1 == c2 && t1 == t2 && i1 == i2,
+            (.UpdateAudioTrack { composition_id: c1, track_id: t1, name: n1, gain: g1, muted: m1 }, .UpdateAudioTrack { composition_id: c2, track_id: t2, name: n2, gain: g2, muted: m2 }) =>
+                c1 == c2 && t1 == t2 && n1 == n2 && g1 == g2 && m1 == m2,
+            (.RemoveAudioTrack { composition_id: c1, track_id: t1 }, .RemoveAudioTrack { composition_id: c2, track_id: t2 }) =>
+                c1 == c2 && t1 == t2,
+            (.AddAudioClip { composition_id: c1, track_id: t1, clip: k1 }, .AddAudioClip { composition_id: c2, track_id: t2, clip: k2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2,
+            (.UpdateAudioClip { composition_id: c1, track_id: t1, clip_id: k1, name: n1, media_id: m1, timeline_in: ti1, duration: d1, source_in: s1, playback_rate: r1, gain: g1, muted: mu1 }, .UpdateAudioClip { composition_id: c2, track_id: t2, clip_id: k2, name: n2, media_id: m2, timeline_in: ti2, duration: d2, source_in: s2, playback_rate: r2, gain: g2, muted: mu2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2 && n1 == n2 && m1 == m2 && ti1 == ti2 && d1 == d2 && s1 == s2 && r1 == r2 && g1 == g2 && mu1 == mu2,
+            (.RemoveAudioClip { composition_id: c1, track_id: t1, clip_id: k1 }, .RemoveAudioClip { composition_id: c2, track_id: t2, clip_id: k2 }) =>
+                c1 == c2 && t1 == t2 && k1 == k2,
+            (.SetProjectTitle { title: t1 }, .SetProjectTitle { title: t2 }) => t1 == t2,
+            (.UpdateDeliverable { deliverable_id: d1, name: n1, composition_id: c1, format: f1, width: w1, height: h1 }, .UpdateDeliverable { deliverable_id: d2, name: n2, composition_id: c2, format: f2, width: w2, height: h2 }) =>
+                d1 == d2 && n1 == n2 && c1 == c2 && f1 == f2 && w1 == w2 && h1 == h2,
+            (.RemoveDeliverable { deliverable_id: d1 }, .RemoveDeliverable { deliverable_id: d2 }) => d1 == d2,
+            (.RemoveComposition { composition_id: c1 }, .RemoveComposition { composition_id: c2 }) => c1 == c2,
+            (.DeleteVariable { variable_id: v1 }, .DeleteVariable { variable_id: v2 }) => v1 == v2,
+            (.AddShapeLayer { composition_id: c1, page_id: p1, layer_id: l1, name: n1, visible: v1, locked: k1, opacity: o1, transform: tr1, shape: s1, index: i1 }, .AddShapeLayer { composition_id: c2, page_id: p2, layer_id: l2, name: n2, visible: v2, locked: k2, opacity: o2, transform: tr2, shape: s2, index: i2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && n1 == n2 && v1 == v2 && k1 == k2 && o1 == o2 && tr1 == tr2 && s1 == s2 && i1 == i2,
+            (.UpdateShapeLayer { composition_id: c1, page_id: p1, layer_id: l1, geometry: g1, fill: f1, stroke: s1, corner_radius: r1 }, .UpdateShapeLayer { composition_id: c2, page_id: p2, layer_id: l2, geometry: g2, fill: f2, stroke: s2, corner_radius: r2 }) =>
+                c1 == c2 && p1 == p2 && l1 == l2 && g1 == g2 && f1 == f2 && s1 == s2 && r1 == r2,
+            (.AddTimedShape { composition_id: c1, shape_layer: s1, index: i1 }, .AddTimedShape { composition_id: c2, shape_layer: s2, index: i2 }) =>
+                c1 == c2 && s1 == s2 && i1 == i2,
+            (.UpdateTimedShape { composition_id: c1, shape_id: s1, name: n1, timeline_in: ti1, duration: d1, visible: v1, opacity: o1, transform: tr1, geometry: g1, fill: f1, stroke: st1, corner_radius: r1, fill_variable: fv1, stroke_variable: sv1 }, .UpdateTimedShape { composition_id: c2, shape_id: s2, name: n2, timeline_in: ti2, duration: d2, visible: v2, opacity: o2, transform: tr2, geometry: g2, fill: f2, stroke: st2, corner_radius: r2, fill_variable: fv2, stroke_variable: sv2 }) =>
+                c1 == c2 && s1 == s2 && n1 == n2 && ti1 == ti2 && d1 == d2 && v1 == v2 && o1 == o2 && tr1 == tr2 && g1 == g2 && f1 == f2 && st1 == st2 && r1 == r2 && fv1 == fv2 && sv1 == sv2,
+            (.RemoveTimedShape { composition_id: c1, shape_id: s1 }, .RemoveTimedShape { composition_id: c2, shape_id: s2 }) =>
+                c1 == c2 && s1 == s2,
+            (.SetTimedShapeLock { composition_id: c1, shape_id: s1, locked: k1 }, .SetTimedShapeLock { composition_id: c2, shape_id: s2, locked: k2 }) =>
+                c1 == c2 && s1 == s2 && k1 == k2,
+            _ => false,
+        }
     }
 }
 
 pub fn Command.to_json_pretty(cmd: Command) -> str fails { ProtoError } {
     cmd.validate()?
     let w = std.json.Writer.new()
-    write_command(cmd, mut w)
+    write_command(cmd, mut w)?
     try { zonda.doc.format_pretty_newline(w.finish())? } catch { e => fail map_reader_doc_err(e) }
 }
 
@@ -92,175 +687,6 @@ pub fn Command.from_json_bytes_with_limits(bytes: [u8], limits: ProtoParseLimits
 
 pub fn Command.from_json_str(input: str) -> Command fails { ProtoError } {
     Command.from_json_bytes(input)?
-}
-
-pub fn write_command(cmd: Command, mut w: std.json.Writer) {
-    w.begin_object()
-    match cmd {
-        .TrimClip {
-            composition_id,
-            track_id,
-            clip_id,
-            timeline_in,
-            duration,
-            source_in,
-        } => {
-            w.field_str("type", "trim_clip")
-            w.field_str("composition_id", composition_id)
-            w.field_str("track_id", track_id)
-            w.field_str("clip_id", clip_id)
-            w.field_i64("timeline_in", timeline_in.as_i64())
-            w.field_i64("duration", duration.as_i64())
-            w.field_i64("source_in", source_in.as_i64())
-        },
-        .SplitClip {
-            composition_id,
-            track_id,
-            clip_id,
-            split_at,
-            new_clip_id,
-            new_clip_name,
-        } => {
-            w.field_str("type", "split_clip")
-            w.field_str("composition_id", composition_id)
-            w.field_str("track_id", track_id)
-            w.field_str("clip_id", clip_id)
-            w.field_i64("split_at", split_at.as_i64())
-            w.field_str("new_clip_id", new_clip_id)
-            if new_clip_name is .Some(name) {
-                w.field_str("new_clip_name", name)
-            }
-        },
-    }
-    w.end_object()
-}
-
-pub fn decode_command(mut r: zonda.doc.JsonReader) -> Command fails { ProtoError } {
-    let fields = read_tagged_object_fields(mut r)?
-    let tag: Option<str> = .None
-    for entry in fields {
-        if entry.0 == "type" {
-            if tag is .Some(_) { fail proto_malformed(.Data, "duplicate field `type`") }
-            tag = .Some(parse_raw_str(entry.1)?)
-        }
-    }
-    let .Some(kind) = tag else { fail proto_malformed(.Data, "missing field `type`") }
-    match kind {
-        "trim_clip" => decode_trim_clip_fields(fields)?,
-        "split_clip" => decode_split_clip_fields(fields)?,
-        _ => fail proto_malformed(.Data, "unknown Command variant `$kind`"),
-    }
-}
-
-priv fn decode_trim_clip_fields(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
-    let composition_id: Option<str> = .None
-    let track_id: Option<str> = .None
-    let clip_id: Option<str> = .None
-    let timeline_in: Option<zonda.time.Ticks> = .None
-    let duration: Option<zonda.time.Ticks> = .None
-    let source_in: Option<zonda.time.Ticks> = .None
-    for entry in fields {
-        let key = entry.0
-        let raw = entry.1
-        match key {
-            "type" => {},
-            "composition_id" => {
-                if composition_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `composition_id`") }
-                composition_id = .Some(parse_raw_str(raw)?)
-            },
-            "track_id" => {
-                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
-                track_id = .Some(parse_raw_str(raw)?)
-            },
-            "clip_id" => {
-                if clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_id`") }
-                clip_id = .Some(parse_raw_str(raw)?)
-            },
-            "timeline_in" => {
-                if timeline_in is .Some(_) { fail proto_malformed(.Data, "duplicate field `timeline_in`") }
-                timeline_in = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
-            },
-            "duration" => {
-                if duration is .Some(_) { fail proto_malformed(.Data, "duplicate field `duration`") }
-                duration = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
-            },
-            "source_in" => {
-                if source_in is .Some(_) { fail proto_malformed(.Data, "duplicate field `source_in`") }
-                source_in = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
-            },
-            _ => fail proto_malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(cid) = composition_id else { fail proto_malformed(.Data, "missing field `composition_id`") }
-    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
-    let .Some(kid) = clip_id else { fail proto_malformed(.Data, "missing field `clip_id`") }
-    let .Some(tin) = timeline_in else { fail proto_malformed(.Data, "missing field `timeline_in`") }
-    let .Some(dur) = duration else { fail proto_malformed(.Data, "missing field `duration`") }
-    let .Some(sin) = source_in else { fail proto_malformed(.Data, "missing field `source_in`") }
-    Command.TrimClip {
-        composition_id: move cid,
-        track_id: move tid,
-        clip_id: move kid,
-        timeline_in: tin,
-        duration: dur,
-        source_in: sin,
-    }
-}
-
-priv fn decode_split_clip_fields(fields: Vec<(str, str)>) -> Command fails { ProtoError } {
-    let composition_id: Option<str> = .None
-    let track_id: Option<str> = .None
-    let clip_id: Option<str> = .None
-    let split_at: Option<zonda.time.Ticks> = .None
-    let new_clip_id: Option<str> = .None
-    let seen_new_clip_name = false
-    let new_clip_name: Option<str> = .None
-    for entry in fields {
-        let key = entry.0
-        let raw = entry.1
-        match key {
-            "type" => {},
-            "composition_id" => {
-                if composition_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `composition_id`") }
-                composition_id = .Some(parse_raw_str(raw)?)
-            },
-            "track_id" => {
-                if track_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `track_id`") }
-                track_id = .Some(parse_raw_str(raw)?)
-            },
-            "clip_id" => {
-                if clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `clip_id`") }
-                clip_id = .Some(parse_raw_str(raw)?)
-            },
-            "split_at" => {
-                if split_at is .Some(_) { fail proto_malformed(.Data, "duplicate field `split_at`") }
-                split_at = .Some(zonda.time.Ticks.new(parse_raw_i64(raw)?))
-            },
-            "new_clip_id" => {
-                if new_clip_id is .Some(_) { fail proto_malformed(.Data, "duplicate field `new_clip_id`") }
-                new_clip_id = .Some(parse_raw_str(raw)?)
-            },
-            "new_clip_name" => {
-                if seen_new_clip_name { fail proto_malformed(.Data, "duplicate field `new_clip_name`") }
-                seen_new_clip_name = true
-                new_clip_name = parse_raw_opt_str(raw)?
-            },
-            _ => fail proto_malformed(.Data, "unknown field `$key`"),
-        }
-    }
-    let .Some(cid) = composition_id else { fail proto_malformed(.Data, "missing field `composition_id`") }
-    let .Some(tid) = track_id else { fail proto_malformed(.Data, "missing field `track_id`") }
-    let .Some(kid) = clip_id else { fail proto_malformed(.Data, "missing field `clip_id`") }
-    let .Some(sat) = split_at else { fail proto_malformed(.Data, "missing field `split_at`") }
-    let .Some(nid) = new_clip_id else { fail proto_malformed(.Data, "missing field `new_clip_id`") }
-    Command.SplitClip {
-        composition_id: move cid,
-        track_id: move tid,
-        clip_id: move kid,
-        split_at: sat,
-        new_clip_id: move nid,
-        new_clip_name: move new_clip_name,
-    }
 }
 
 /// An atomic, all-or-nothing batch of one or more `Command`s executed through `zonda.engine`.
@@ -305,7 +731,7 @@ pub fn Transaction.to_json_pretty(tx: Transaction) -> str fails { ProtoError } {
     w.key("commands")
     w.begin_array()
     for cmd in tx.commands {
-        write_command(cmd, mut w)
+        write_command(cmd, mut w)?
     }
     w.end_array()
     w.end_object()
@@ -366,67 +792,4 @@ priv fn decode_transaction(text: str) -> Transaction fails { ProtoError } {
     let .Some(lv) = label else { fail proto_malformed(.Data, "missing field `label`") }
     let .Some(cv) = commands else { fail proto_malformed(.Data, "missing field `commands`") }
     Transaction { label: move lv, commands: move cv }
-}
-
-/// Static bounds check for clip timing fields, matching `command.rs:validate_clip_bounds_static`.
-/// Shared with `DiffOp` validation and Ticket 7's `TrimClip`.
-pub fn validate_clip_bounds_static(
-    timeline_in: zonda.time.Ticks,
-    duration: zonda.time.Ticks,
-    source_in: zonda.time.Ticks,
-    prefix: str,
-) -> zonda.time.TimeRange fails { ProtoError } {
-    if timeline_in < zonda.time.ZERO {
-        fail .InvalidField { field: prefix.clone(), reason: "clip timeline_in cannot be negative" }
-    }
-    if duration <= zonda.time.ZERO {
-        fail .InvalidField { field: prefix.clone(), reason: "clip duration must be strictly positive" }
-    }
-    if source_in < zonda.time.ZERO {
-        fail .InvalidField { field: prefix.clone(), reason: "clip source_in cannot be negative" }
-    }
-    try {
-        zonda.time.TimeRange.from_start_duration(timeline_in, duration)?
-    } catch {
-        te => fail .Doc(.Time(te)),
-    }
-}
-
-/// Static validation of a `Clip` payload carried inside a protocol command or diff,
-/// matching `command.rs:validate_clip_static`.
-pub fn validate_clip_static(clip: zonda.doc.Clip) -> zonda.time.TimeRange fails { ProtoError } {
-    try { zonda.doc.validate_identifier(clip.id, "clip.id")? } catch { e => fail .Doc(e) }
-    try { zonda.doc.validate_label(clip.name, "clip.name")? } catch { e => fail .Doc(e) }
-    try { zonda.doc.validate_identifier(clip.media_id, "clip.media_id")? } catch { e => fail .Doc(e) }
-    let range = validate_clip_bounds_static(clip.timeline_in, clip.duration, clip.source_in, "clip")?
-    if !clip.playback_rate.is_positive() {
-        fail .InvalidField {
-            field: "clip.playback_rate",
-            reason: "clip playback_rate must be strictly positive",
-        }
-    }
-    if !zonda.doc.is_finite_f32(clip.opacity) || clip.opacity < 0.0f32 || clip.opacity > 1.0f32 {
-        fail .InvalidField {
-            field: "clip.opacity",
-            reason: "opacity must be finite and within [0.0, 1.0]",
-        }
-    }
-    try { clip.transform.validate()? } catch { e => fail .Doc(e) }
-    let scaled_dur = try {
-        clip.duration.checked_mul_rational(clip.playback_rate)?
-    } catch {
-        te => fail .Doc(.Time(te)),
-    }
-    if scaled_dur <= zonda.time.ZERO {
-        fail .InvalidField {
-            field: "clip.duration",
-            reason: "clip source span must be strictly positive",
-        }
-    }
-    let _ = try {
-        clip.source_in.checked_add(scaled_dur)?
-    } catch {
-        te => fail .Doc(.Time(te)),
-    }
-    range
 }
