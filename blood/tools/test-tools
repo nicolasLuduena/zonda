@@ -1,0 +1,239 @@
+#!/bin/bash
+# Tests blood/tools/vendor-blood against data-loss and stale-cache cases using a local git repo.
+# Needs no network. Pass an alternate vendor-blood path as $1 to test another copy.
+set -euo pipefail
+
+TOOL=$(readlink -f "${1:-$(dirname "$0")/vendor-blood}")
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/zonda-test-tools.XXXXXX")
+trap 'rm -rf "$TMP"' EXIT
+
+PASS=0
+FAIL=0
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1${2:+ ($2)}"; FAIL=$((FAIL + 1)); }
+
+git_commit() {
+    git -C "$1" add -A
+    git -C "$1" -c user.name=test -c user.email=test@localhost commit -qm "$2"
+}
+
+# Build a tiny local upstream repo matching the layout vendor-blood archives.
+UP=$TMP/upstream
+git init -qb main "$UP"
+mkdir -p "$UP"/pkg/abi/export_tests "$UP"/pkg/verify \
+    "$UP"/pkg/ui/{linux,android,desktop,examples,inbox,terminal,web}
+printf 'MIT\n' > "$UP/LICENSE"
+printf 'Notices\n' > "$UP/THIRD-PARTY-NOTICES.md"
+printf 'Unicode\n' > "$UP/UNICODE-LICENSE.txt"
+printf 'Package { name: "abi" }\n' > "$UP/pkg/abi/package.blood"
+printf 'const V = 1\n' > "$UP/pkg/abi/abi.blood"
+printf 'ignored\n' > "$UP/pkg/abi/export_tests/x"
+printf 'Package { name: "verify" }\n' > "$UP/pkg/verify/package.blood"
+printf 'Package { name: "ui" }\n' > "$UP/pkg/ui/package.blood"
+printf 'line1\norig\n' > "$UP/pkg/ui/linux/host.c"
+printf 'ignored\n' > "$UP/pkg/ui/android_vk_tests.blood"
+for d in android desktop examples inbox terminal web; do printf 'x\n' > "$UP/pkg/ui/$d/x"; done
+git_commit "$UP" "upstream C1"
+C1=$(git -C "$UP" rev-parse HEAD)
+
+# C2 conflicts with our patch to pkg/ui/linux/host.c (on branch conflict).
+git -C "$UP" checkout -qb conflict
+printf 'line1\nupstream_new_version\n' > "$UP/pkg/ui/linux/host.c"
+git_commit "$UP" "upstream C2 (conflicts with ours)"
+C2=$(git -C "$UP" rev-parse HEAD)
+
+# C3 changes only pkg/abi/abi.blood (clean merge with ours, on branch clean).
+git -C "$UP" checkout -qb clean "$C1"
+printf 'const V = 3\n' > "$UP/pkg/abi/abi.blood"
+git_commit "$UP" "upstream C3 (clean)"
+C3=$(git -C "$UP" rev-parse HEAD)
+
+# Leave main at C1 for now; case 3 advances it later.
+git -C "$UP" checkout -q main
+
+# Helper: create a fresh mock Zonda repo pinned at C1 with our patch ("ours") in host.c.
+make_repo() {
+    local r=$1
+    mkdir -p "$r/blood/tools" "$r/blood/vendor/blood"
+    git init -qb main "$r"
+    cp "$TOOL" "$r/blood/tools/vendor-blood"
+    chmod +x "$r/blood/tools/vendor-blood"
+    printf '.blood/\n/vendor/blood/pkg/ui/linux/third_party/lib/\n' > "$r/blood/.gitignore"
+    git -C "$UP" archive "$C1" LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/abi pkg/verify pkg/ui \
+        | tar -x -C "$r/blood/vendor/blood"
+    rm -rf "$r/blood/vendor/blood/pkg/abi/export_tests" \
+        "$r/blood/vendor/blood/pkg/ui"/{android,desktop,examples,inbox,terminal,web} \
+        "$r/blood/vendor/blood/pkg/ui/android_vk_tests.blood"
+    printf '%s\n' '/// The vendored packages alone, for running their own tests from this folder.' \
+        'Workspace { members: ["pkg/**"] }' > "$r/blood/vendor/blood/workspace.blood"
+    printf 'line1\nour_linux_patch\n' > "$r/blood/vendor/blood/pkg/ui/linux/host.c"
+    printf '%s\n' "$C1" > "$r/blood/vendor/blood.commit"
+    git_commit "$r" "initial vendored C1 with our patch"
+}
+
+run_vb() {
+    local repo=$1 scratch=$2; shift 2
+    ZONDA_BLOOD_UPSTREAM=$UP ZONDA_BLOOD_SCRATCH=$scratch "$repo/blood/tools/vendor-blood" "$@"
+}
+
+find_merge_dir() {
+    local scratch=$1 out=$2
+    local m
+    m=$(printf '%s\n' "$out" | sed -n 's/.*conflicts in \([^,]*\),.*/\1/p' | head -n1)
+    if [ -n "$m" ] && [ -d "$m/.git" ]; then
+        echo "$m"
+    elif [ -d "$scratch/merge/.git" ]; then
+        echo "$scratch/merge"
+    fi
+}
+
+# --- Case 1a: conflicted update -> diff -> finish must refuse and preserve our patch ---
+R=$TMP/r1a; S=$TMP/s1a; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    fail "1a: conflicted update should fail" "exited 0"
+else
+    diff_out=$(run_vb "$R" "$S" diff 2>&1) || true
+    if run_vb "$R" "$S" finish >/dev/null 2>&1; then
+        fail "1a: finish after conflicted update + diff must refuse" "installed without our patch: $(tr '\n' '/' < "$R/blood/vendor/blood/pkg/ui/linux/host.c")"
+    elif ! grep -qx 'our_linux_patch' "$R/blood/vendor/blood/pkg/ui/linux/host.c" || [ "$(cat "$R/blood/vendor/blood.commit")" != "$C1" ]; then
+        fail "1a: vendor/blood was modified after refused finish"
+    elif ! printf '%s\n' "$diff_out" | grep -q '+our_linux_patch'; then
+        fail "1a: diff did not show our patch"
+    else
+        pass "1a: conflicted update -> diff -> finish refuses and preserves our patch"
+    fi
+fi
+
+# --- Case 1b: conflicted update -> git merge --abort -> finish must refuse ---
+R=$TMP/r1b; S=$TMP/s1b; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+M=$(find_merge_dir "$S" "$out")
+if [ -z "$M" ]; then
+    fail "1b: could not locate merge folder"
+else
+    git -C "$M" merge --abort
+    if run_vb "$R" "$S" finish >/dev/null 2>&1; then
+        fail "1b: finish after git merge --abort must refuse" "installed without our patch: $(tr '\n' '/' < "$R/blood/vendor/blood/pkg/ui/linux/host.c")"
+    else
+        pass "1b: finish after git merge --abort refuses"
+    fi
+fi
+
+# --- Case 1c: reset --hard ours (drops upstream commit) -> finish must refuse ---
+R=$TMP/r1c; S=$TMP/s1c; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+M=$(find_merge_dir "$S" "$out")
+if [ -z "$M" ]; then
+    fail "1c: could not locate merge folder"
+else
+    git -C "$M" reset -q --hard ours
+    if run_vb "$R" "$S" finish >/dev/null 2>&1; then
+        fail "1c: finish after reset --hard ours (missing upstream) must refuse" "installed without upstream commit: $(tr '\n' '/' < "$R/blood/vendor/blood/pkg/ui/linux/host.c")"
+    else
+        pass "1c: finish without new upstream commit refuses"
+    fi
+fi
+
+# --- Case 1d: pending update refuses second update; abort clears it; proper resolve + finish works ---
+R=$TMP/r1d; S=$TMP/s1d; make_repo "$R"
+out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+if run_vb "$R" "$S" update "$C3" >/dev/null 2>&1; then
+    fail "1d: update must refuse while another update is pending"
+else
+    if ! run_vb "$R" "$S" abort >/dev/null 2>&1; then
+        fail "1d: vendor-blood abort failed"
+    else
+        out=$(run_vb "$R" "$S" update "$C2" 2>&1) || true
+        M=$(find_merge_dir "$S" "$out")
+        printf 'line1\nour_linux_patch\nupstream_new_version\n' > "$M/pkg/ui/linux/host.c"
+        git -C "$M" add pkg/ui/linux/host.c
+        git -C "$M" -c rerere.enabled=false -c user.name=test -c user.email=test@localhost commit -qm "resolved"
+        if run_vb "$R" "$S" finish >/dev/null 2>&1 \
+            && [ "$(cat "$R/blood/vendor/blood.commit")" = "$C2" ] \
+            && grep -qx 'our_linux_patch' "$R/blood/vendor/blood/pkg/ui/linux/host.c" \
+            && grep -qx 'upstream_new_version' "$R/blood/vendor/blood/pkg/ui/linux/host.c"; then
+            pass "1d: pending update blocks second update, abort clears it, resolved finish works"
+        else
+            fail "1d: resolved finish failed"
+        fi
+    fi
+fi
+
+# --- Case 1e: two worktrees sharing ZONDA_BLOOD_SCRATCH use separate merge folders ---
+R1=$TMP/r1e_a; R2=$TMP/r1e_b; S=$TMP/s1e; make_repo "$R1"; make_repo "$R2"
+out1=$(run_vb "$R1" "$S" update "$C2" 2>&1) || true
+M1=$(find_merge_dir "$S" "$out1")
+run_vb "$R2" "$S" update "$C3" >/dev/null 2>&1 || true
+if [ -z "$M1" ] || [ ! -d "$M1/.git" ]; then
+    fail "1e: worktree 1 merge folder missing after worktree 2 update"
+elif ! git -C "$M1" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+    fail "1e: worktree 2 clobbered worktree 1's conflicted merge folder ($M1)"
+else
+    pass "1e: separate worktrees keep isolated merge folders"
+fi
+
+# --- Case 2a: untracked file in vendor/blood is refused, named, and preserved ---
+R=$TMP/r2a; S=$TMP/s2a; make_repo "$R"
+printf 'keep me\n' > "$R/blood/vendor/blood/pkg/ui/linux/untracked_note.c"
+out=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    fail "2a: update with untracked file must refuse" "exited 0; file exists=$(test -f "$R/blood/vendor/blood/pkg/ui/linux/untracked_note.c" && echo yes || echo no)"
+elif [ ! -f "$R/blood/vendor/blood/pkg/ui/linux/untracked_note.c" ]; then
+    fail "2a: untracked file was deleted"
+elif ! printf '%s\n' "$out" | grep -q 'untracked_note.c'; then
+    fail "2a: error output did not name untracked_note.c" "$out"
+else
+    pass "2a: update refuses with untracked file, names it, and preserves it"
+fi
+
+# --- Case 2b: uncommitted edit to tracked file in vendor/blood is refused, named, and preserved ---
+R=$TMP/r2b; S=$TMP/s2b; make_repo "$R"
+printf 'line1\nours\nuncommitted\n' > "$R/blood/vendor/blood/pkg/ui/linux/host.c"
+out=$(run_vb "$R" "$S" update "$C3" 2>&1) && rc=0 || rc=$?
+if [ "$rc" -eq 0 ]; then
+    fail "2b: update with uncommitted tracked edit must refuse" "exited 0"
+elif ! grep -qx 'uncommitted' "$R/blood/vendor/blood/pkg/ui/linux/host.c"; then
+    fail "2b: uncommitted edit was overwritten"
+elif ! printf '%s\n' "$out" | grep -q 'host.c'; then
+    fail "2b: error output did not name host.c" "$out"
+else
+    pass "2b: update refuses with uncommitted tracked edit, names it, and preserves it"
+fi
+
+# --- Case 2c: gitignored files (.blood, libwgpu_native.a) do NOT block update and are preserved ---
+R=$TMP/r2c; S=$TMP/s2c; make_repo "$R"
+mkdir -p "$R/blood/vendor/blood/.blood" "$R/blood/vendor/blood/pkg/ui/linux/third_party/lib"
+printf 'cache\n' > "$R/blood/vendor/blood/.blood/x"
+printf 'lib\n' > "$R/blood/vendor/blood/pkg/ui/linux/third_party/lib/libwgpu_native.a"
+if run_vb "$R" "$S" update "$C3" >/dev/null 2>&1 \
+    && [ -f "$R/blood/vendor/blood/.blood/x" ] \
+    && [ -f "$R/blood/vendor/blood/pkg/ui/linux/third_party/lib/libwgpu_native.a" ] \
+    && [ "$(cat "$R/blood/vendor/blood.commit")" = "$C3" ]; then
+    pass "2c: gitignored build/wgpu files do not block update and are preserved"
+else
+    fail "2c: update failed or deleted gitignored files"
+fi
+
+# --- Case 3: update BRANCH must not use a stale cached commit ---
+R=$TMP/r3; S=$TMP/s3; make_repo "$R"
+# Warm $S/upstream while main is at C1.
+run_vb "$R" "$S" diff >/dev/null 2>&1
+# Advance upstream main to a new commit C4.
+git -C "$UP" checkout -q main
+printf 'const V = 4\n' > "$UP/pkg/abi/abi.blood"
+git_commit "$UP" "upstream C4 on main"
+C4=$(git -C "$UP" rev-parse HEAD)
+
+out=$(run_vb "$R" "$S" update main 2>&1) && rc=0 || rc=$?
+got=$(cat "$R/blood/vendor/blood.commit")
+if [ "$rc" -eq 0 ] && [ "$got" = "$C4" ] && grep -qx 'const V = 4' "$R/blood/vendor/blood/pkg/abi/abi.blood"; then
+    pass "3: update main fetched fresh commit $C4 instead of stale $C1"
+elif [ "$rc" -eq 0 ] && [ "$got" = "$C1" ]; then
+    fail "3: update main used stale cached commit $C1 instead of $C4"
+else
+    fail "3: update main failed unexpectedly (rc=$rc, commit=$got)" "$out"
+fi
+
+echo "Summary: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

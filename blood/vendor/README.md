@@ -42,6 +42,10 @@ The last four are skipped upstream on machines without wgpu-native, which is why
 
     blood/tools/vendor-blood update COMMIT
 
-It merges three ways: the old commit, our tree, the new commit. On conflicts it stops and names the
-folder to resolve them in; commit there and run `vendor-blood finish`. Then run the tests above and
-rebuild the apps. Do this in a ticket of its own.
+`vendor/blood` and `vendor/blood.commit` must have no uncommitted or untracked changes before
+running `update` or `finish`. It merges three ways in a per-worktree folder: the old commit, our
+tree, and the new commit. On conflicts it stops and names that folder; resolve and commit there,
+then run `blood/tools/vendor-blood finish` (which refuses unless both our changes and the new
+upstream commit are in `HEAD`). Another `update` is refused while one is pending; run
+`blood/tools/vendor-blood abort` to abandon a pending update. After finishing, run the tests above
+and rebuild the apps. Do this in a ticket of its own.
