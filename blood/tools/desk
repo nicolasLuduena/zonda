@@ -14,10 +14,12 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "desk.d"))
 
+import compare
 import runtime
 import input as desk_input
 import observe
 import portal
+import runner
 import sync_probe
 
 
@@ -254,6 +256,82 @@ def cmd_dialog(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_vars(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"--var expects KEY=VALUE (got '{item}')")
+        k, v = item.split("=", 1)
+        out[k] = v
+    return out
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    vars_map = _parse_vars(args.var)
+    if args.app:
+        vars_map["APP"] = args.app
+    out_dir = pathlib.Path(args.out) if args.out else pathlib.Path(f"/tmp/desk-run-{int(time.time())}")
+    res = runner.run_script(
+        pathlib.Path(args.script),
+        out_dir=out_dir,
+        project_dir=pathlib.Path(args.project) if args.project else None,
+        variables=vars_map,
+        size=args.size,
+        scale=args.scale,
+        hz=args.hz,
+        layout=args.layout,
+        portal_enabled=not args.no_portal,
+        keep_desk=args.keep,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["status"] == "passed":
+        print(
+            f"PASS {args.script} ({res['steps']} steps in {res['elapsed_s']}s; "
+            f"{len(res['shots'])} shots in {out_dir})"
+        )
+    else:
+        print(
+            f"FAIL {args.script}:{res['failed_line']}: {res['failed_step']}\n"
+            f"  reason: {res['reason']}\n"
+            f"  last screenshot: {res.get('failure_screenshot') or '(unavailable)'}\n"
+            f"  app log: {res['app_log']}",
+            file=sys.stderr,
+        )
+        if res.get("app_log_tail"):
+            print("  app log tail:", file=sys.stderr)
+            for ln in res["app_log_tail"][-6:]:
+                print(f"    {ln}", file=sys.stderr)
+    return 0 if res["status"] == "passed" else 1
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    vars_map = _parse_vars(args.var)
+    res = compare.run_compare(
+        pathlib.Path(args.script),
+        app_a=args.app_a,
+        app_b=args.app_b,
+        out_dir=pathlib.Path(args.out),
+        project_dir=pathlib.Path(args.project) if args.project else None,
+        variables=vars_map,
+        size=args.size,
+        scale=args.scale,
+        hz=args.hz,
+        layout=args.layout,
+        portal_enabled=not args.no_portal,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        a = res["app_a"]
+        b = res["app_b"]
+        print(f"COMPARE {args.script}: {a['name']}={a['result']['status']}  {b['name']}={b['result']['status']}")
+        for c in res["comparisons"]:
+            print(f"  {c['shot']}: {c['side_by_side']}")
+        print(f"  report: {pathlib.Path(args.out).resolve() / 'report.md'}")
+    return 0 if res["status"] == "passed" else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="desk", description="Private desktop test runner for Zonda.")
     sub = p.add_subparsers(dest="subcmd", required=True)
@@ -341,6 +419,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlg.add_argument("path", nargs="?", help="File path to choose (for action=choose).")
     p_dlg.add_argument("--timeout", type=float, default=8.0, help="Wait timeout in seconds.")
     p_dlg.set_defaults(func=cmd_dialog)
+
+    p_run = sub.add_parser("run", help="Run a .desk test script in a fresh isolated private desktop.")
+    p_run.add_argument("script", help="Path to .desk script.")
+    p_run.add_argument("--out", required=True, help="Output directory for screenshots, logs, and summary.")
+    p_run.add_argument("--project", help="Project folder exposed as ${PROJECT}.")
+    p_run.add_argument("--app", help="App command exposed as ${APP}.")
+    p_run.add_argument("--var", action="append", help="Extra template variable KEY=VALUE (repeatable).")
+    p_run.add_argument("--size", default="1280x800", help="Virtual screen WxH.")
+    p_run.add_argument("--scale", default="1", help="Output scale factor.")
+    p_run.add_argument("--hz", type=int, default=120, help="Refresh rate (60, 120, 165).")
+    p_run.add_argument("--layout", default="us", help="Initial XKB keyboard layout.")
+    p_run.add_argument("--no-portal", action="store_true", help="Disable desktop portal startup.")
+    p_run.add_argument("--keep", action="store_true", help="Keep desk running after script finishes.")
+    p_run.add_argument("--json", action="store_true", help="Print JSON summary.")
+    p_run.set_defaults(func=cmd_run)
+
+    p_cmp = sub.add_parser("compare", help="Run the same .desk script on two apps and build side-by-side images.")
+    p_cmp.add_argument("script", help="Path to .desk script.")
+    p_cmp.add_argument("--app-a", required=True, help="First app as NAME=COMMAND.")
+    p_cmp.add_argument("--app-b", required=True, help="Second app as NAME=COMMAND.")
+    p_cmp.add_argument("--out", required=True, help="Output directory for both runs and side-by-side images.")
+    p_cmp.add_argument("--project", help="Project folder copied cleanly for each app as ${PROJECT}.")
+    p_cmp.add_argument("--var", action="append", help="Extra template variable KEY=VALUE (repeatable).")
+    p_cmp.add_argument("--size", default="1280x800", help="Virtual screen WxH.")
+    p_cmp.add_argument("--scale", default="1", help="Output scale factor.")
+    p_cmp.add_argument("--hz", type=int, default=120, help="Refresh rate.")
+    p_cmp.add_argument("--layout", default="us", help="Initial XKB keyboard layout.")
+    p_cmp.add_argument("--no-portal", action="store_true", help="Disable desktop portal startup.")
+    p_cmp.add_argument("--json", action="store_true", help="Print JSON summary.")
+    p_cmp.set_defaults(func=cmd_compare)
 
     return p
 
