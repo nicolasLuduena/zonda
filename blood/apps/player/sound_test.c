@@ -1,0 +1,96 @@
+// Tests of sound.c's ring and marks without a sound server (run by sound_tests.blood).
+#include "sound.c"
+
+#include <pthread.h>
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+static float out[2 * RING];
+
+static void fill(uint32_t frames, float value) {
+    static float in[2 * RING];
+    for (uint32_t i = 0; i < frames * 2; i++) in[i] = value;
+    ring_write(in, frames);
+}
+
+// Cue 1 plays at full gain and has `frames` samples of 1 left. Behind them is cue 2, all -1.
+static void two_cues(uint32_t frames) {
+    memset(&S, 0, sizeof(S));
+    memset(out, 0, sizeof(out));
+    ring_cue(1);
+    enter_cue();
+    S.gain = FADE;
+    fill(frames, 1);
+    ring_cue(2);
+    fill(ENOUGH, -1);
+}
+
+static int fades_out_before_the_next_cue(void) {
+    two_cues(100);
+    CHECK(copy(out, 512, false) == 100);
+    for (int i = 0; i < 200; i++) CHECK(out[i] > 0);
+    for (int i = 200; i < 1024; i++) CHECK(out[i] == 0);
+    CHECK(S.gain == 0 && S.read == 100);
+    enter_cue();
+    CHECK(S.cue == 2 && S.base == 100 && S.read == 100);
+    CHECK(player_sound_ready(2) && !player_sound_ready(1));
+    two_cues(1000); // enough for the whole fade
+    CHECK(copy(out, 512, false) == FADE && S.gain == 0 && S.read == FADE);
+    enter_cue();
+    CHECK(S.read == 1000);
+    return 0;
+}
+
+static int plays_and_skips_no_further_than_its_cue(void) {
+    two_cues(100);
+    play(out, 512, 0);
+    CHECK(S.read == 100 && out[199] > 0 && out[200] == 0);
+    two_cues(100);
+    S.next_ns = 1;
+    play(out, 512, 1000 * MS);
+    CHECK(S.read == 100 && out[0] == 0);
+    return 0;
+}
+
+static int never_reads_back(void) {
+    two_cues(100);
+    S.read = 300;
+    CHECK(copy(out, 512, false) == 0 && S.gain == 0);
+    enter_cue();
+    CHECK(S.cue == 2 && S.base == 100 && S.read == 300);
+    return 0;
+}
+
+static int counts_long_times(void) {
+    uint64_t year = 365uLL * 86400;
+    CHECK(ns_samples(year * 1000000000uLL) == year * SOUND_RATE);
+    CHECK(samples_ns(year * SOUND_RATE) == year * 1000000000uLL);
+    return 0;
+}
+
+static _Atomic bool over;
+static void *write_marks(void *arg) {
+    (void)arg;
+    for (uint64_t n = 1; !over; n++) mark(&S.wanted, n, n * 3);
+    return NULL;
+}
+static int marks_are_whole(void) {
+    pthread_t thread;
+    uint64_t at, last = 0;
+    bool ok = pthread_create(&thread, NULL, write_marks, NULL) == 0;
+    CHECK(ok);
+    for (int i = 0; i < 2000000 && ok; i++) {
+        uint64_t cue = marked(&S.wanted, &at);
+        ok = at == cue * 3 && cue >= last;
+        last = cue;
+    }
+    over = true;
+    pthread_join(thread, NULL);
+    CHECK(ok);
+    return 0;
+}
+
+int main(void) {
+    return fades_out_before_the_next_cue() | plays_and_skips_no_further_than_its_cue() | never_reads_back() |
+        counts_long_times() | marks_are_whole();
+}

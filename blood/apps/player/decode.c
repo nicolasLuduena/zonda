@@ -325,10 +325,11 @@ static void *lane_main(void *arg) {
 uint64_t player_lanes(void) { return LANES; }
 
 // Starts lane `i` on a clip: its pictures for the source times `from` to `until`. Whatever the lane
-// held is dropped, and the file opens in the background.
+// held is dropped, and the file opens in the background. An empty path only drops it.
 void player_lane_start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, int64_t until) {
     if (i >= LANES) return;
     Lane *l = &lanes[i];
+    if (!l->started && (!path || len == 0)) return; // it holds nothing
     if (!l->init) {
         pthread_mutex_init(&l->mu, NULL);
         pthread_cond_init(&l->cv, NULL);
@@ -431,18 +432,22 @@ static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     _Atomic bool quit;
+    _Atomic uint64_t cue; // raised when what is queued and decoded stops being wanted
+    uint64_t writing;     // the thread's own: the cue it decodes for
     Window q[WINDOWS];
     int head, count;
 } W = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
 
-static bool cancelled(const Lane *l, uint64_t job) {
-    return l ? !current(l, job) : atomic_load(&W.quit);
-}
+// For the sound thread: whether the player closes or went elsewhere.
+static bool stale(void) { return atomic_load(&W.quit) || atomic_load(&W.cue) != W.writing; }
 
-// Writes to the ring as it drains. NULL: silence. False: the player is closing.
+// Whether lane `l` has other work now. Without a lane: whether the sound thread has.
+static bool cancelled(const Lane *l, uint64_t job) { return l ? !current(l, job) : stale(); }
+
+// Writes to the ring as it drains. NULL: silence. False: it is not wanted any more.
 static bool feed(const float *stereo, int64_t frames) {
     while (frames > 0) {
-        if (atomic_load(&W.quit)) return false;
+        if (stale()) return false;
         uint32_t n = ring_space();
         if (n > frames) n = (uint32_t)frames;
         if (n == 0) { nanosleep(&(struct timespec){ 0, 5000000 }, NULL); continue; }
@@ -517,7 +522,7 @@ static bool fit_resampler(Decoding *d, AVFrame *f) {
 static bool decode_window(Decoding *d, bool seeked) {
     AVFrame *f = av_frame_alloc();
     bool any = false, missed = false, failed = false;
-    while (f && d->at < d->until && !atomic_load(&W.quit) && source_next(&d->src, f, NULL, 0)) {
+    while (f && d->at < d->until && !stale() && source_next(&d->src, f, NULL, 0)) {
         if (f->nb_samples == 0) continue;
         if (!any && seeked) {
             int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts, t = 0;
@@ -530,7 +535,7 @@ static bool decode_window(Decoding *d, bool seeked) {
         any = true;
         if (!fit_resampler(d, f) || !resample(d, f)) { failed = true; break; }
     }
-    if (any && !missed && !failed && !atomic_load(&W.quit) && d->at < d->until && d->swr) resample(d, NULL);
+    if (any && !missed && !failed && !stale() && d->at < d->until && d->swr) resample(d, NULL);
     av_frame_free(&f);
     return !missed && (any || !seeked);
 }
@@ -538,16 +543,16 @@ static bool decode_window(Decoding *d, bool seeked) {
 static void play_window(const Window *w) {
     if (w->count <= 0) return;
     Decoding d = { .from = w->from, .until = w->from + w->count };
-    if (!atomic_load(&W.quit) && w->path[0] && source_open(&d.src, w->path, AVMEDIA_TYPE_AUDIO)) {
+    if (!stale() && w->path[0] && source_open(&d.src, w->path, AVMEDIA_TYPE_AUDIO)) {
         int64_t target = w->from * SAMPLE_TICKS - TICKS / 10; // a decoder needs some sound before the cut
         bool seeked = target > 0 && source_seek(&d.src, target);
-        if (!decode_window(&d, seeked) && !atomic_load(&W.quit)) {
+        if (!decode_window(&d, seeked) && !stale()) {
             d.at = 0;
             swr_free(&d.swr);
             if (source_seek(&d.src, 0)) decode_window(&d, false);
             else {
                 source_close(&d.src);
-                if (source_open(&d.src, w->path, AVMEDIA_TYPE_AUDIO)) decode_window(&d, false);
+                if (!stale() && source_open(&d.src, w->path, AVMEDIA_TYPE_AUDIO)) decode_window(&d, false);
             }
         }
         source_close(&d.src);
@@ -567,10 +572,21 @@ static void *sound_main(void *arg) {
         while (!W.count && !atomic_load(&W.quit)) pthread_cond_wait(&W.cv, &W.mu);
         bool quit = atomic_load(&W.quit);
         if (!quit && W.count) { w = W.q[W.head]; W.head = (W.head + 1) % WINDOWS; W.count--; }
+        uint64_t cue = atomic_load(&W.cue);
         pthread_mutex_unlock(&W.mu);
         if (quit) return NULL;
+        if (cue != W.writing) { W.writing = cue; ring_cue(cue); }
         play_window(&w);
     }
+}
+
+// Stops the sound and forgets the windows. Those added next belong to `cue`.
+void player_sound_cue(uint64_t cue) {
+    ring_stop();
+    pthread_mutex_lock(&W.mu);
+    W.count = 0;
+    atomic_store(&W.cue, cue);
+    pthread_mutex_unlock(&W.mu);
 }
 
 // Queues the next `count` samples of the timeline: those of the file at `path` from sample `from`
@@ -603,6 +619,8 @@ void player_decode_close(void) {
     W.started = false;
     atomic_store(&W.quit, false);
     W.head = W.count = 0;
+    atomic_store(&W.cue, 0);
+    W.writing = 0;
     for (int i = 0; i < LANES; i++) {
         Lane *l = &lanes[i];
         if (!l->started) continue;
