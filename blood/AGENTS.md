@@ -11,7 +11,7 @@ There are three nested workspaces. Blood loads the whole workspace even when you
 | Folder | Holds | Run from there |
 |---|---|---|
 | `pkg/` | Pure packages, plus the harness programs (`compare`, `subject`) and vendored pure libs in `pkg/vendor/`. No C, no `ui` | `../tools/blood test`, `check`, `lint <pkg..>` (name our packages to skip vendored advice) |
-| `.` | Everything: `apps/` (window programs) and packages that call C | `tools/blood build APP.main -o out/APP`, `tools/blood test APP` (a bare `test` also runs 1,300 `ui` tests) |
+| `.` | Everything: `apps/` (window programs) and packages that call C | `tools/blood build APP.main -o out/APP`, `tools/blood test apps/APP` (path form avoids symbol clashes like `probe`; bare `test` runs 1,300 `ui` tests) |
 | `vendor/blood/` | Upstream's `ui` with our Linux host patch | `../../tools/blood test pkg/ui` |
 
 `tools/blood` is the pinned 0.0.19 toolchain and fetches what it lacks. Read `tools/blood guide`, `guide std`, `guide ffi` before writing Blood; the language is newer than your training.
@@ -48,6 +48,7 @@ Run GUI, input, sound, sync and portal tests in an isolated headless Sway desk (
 - Adding a package, or wondering where one goes: `docs/adr/0002`
 - Drawing with the GPU, or showing a texture in a window: `docs/adr/0003`, `apps/gpu_route`
 - Changing what the harness compares or ignores: `docs/adr/0004`
+- Naming widgets for UI scripts and `tools/compare-ui`: `docs/adr/0006`
 
 (These ADRs are in `blood/docs/adr/`.)
 
