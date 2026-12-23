@@ -1,0 +1,762 @@
+// Generic Variables / Tokens, namespaced `ext` validation, and Layer property bindings,
+// ported from `crates/zonda-doc/src/variables.rs`.
+namespace zonda.doc
+
+/// Maximum number of generic `Variable` definitions accepted in a single `Project`.
+pub const MAX_VARIABLES: u64 = 4_096
+
+/// Maximum number of `LayerVariableBinding` entries accepted in a single `Project`.
+pub const MAX_VARIABLE_BINDINGS: u64 = 16_384
+
+/// Maximum UTF-8 byte length accepted for a `VariableId`.
+pub const MAX_VARIABLE_ID_BYTES: u64 = 256
+
+/// Maximum UTF-8 byte length accepted for a `VariableValue.String` payload.
+pub const MAX_VARIABLE_STRING_BYTES: u64 = 64 * 1024
+
+/// Maximum UTF-8 byte length accepted for a namespaced `ext` metadata key.
+pub const MAX_EXT_NAMESPACE_BYTES: u64 = 256
+
+/// Maximum number of namespaced `ext` entries accepted on a single `Variable`.
+pub const MAX_EXT_ENTRIES: u64 = 256
+
+// Local copies of text/font bounds from `document.rs` (owned by D1) to avoid namespace collisions.
+priv const VAR_MAX_FONT_FAMILY_BYTES: u64 = 256
+priv const VAR_MIN_FONT_SIZE: f32 = 1.0f32
+priv const VAR_MAX_FONT_SIZE: f32 = 1_024.0f32
+
+priv fn contains_whitespace(s: str) -> bool {
+    for cp in s.chars() {
+        if is_unicode_whitespace(cp) { return true }
+    }
+    false
+}
+
+/// Validates a namespaced extension key (`>= 2` non-empty dot-separated segments, bounded length,
+/// no whitespace, NUL, control characters, or path separators).
+pub fn validate_ext_namespace(ns: str, field: str) fails { DocError } {
+    validate_identifier(ns, field)?
+    if ns.len() > MAX_EXT_NAMESPACE_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "extension namespace exceeds maximum length",
+        }
+    }
+    if contains_whitespace(ns) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "extension namespace cannot contain whitespace",
+        }
+    }
+    let n = ns.len()
+    let dots: u64 = 0
+    let has_empty_seg = n == 0 || ns.byte(0) == '.' || ns.byte(n - 1) == '.'
+    for i in 0..n {
+        if ns.byte(i) == '.' {
+            dots += 1
+            if i + 1 < n && ns.byte(i + 1) == '.' {
+                has_empty_seg = true
+            }
+        }
+    }
+    if dots < 1 || has_empty_seg {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "extension namespace must contain at least two non-empty dot-separated segments",
+        }
+    }
+}
+
+/// Validates a map of namespaced extension payloads (`ext`), enforcing bounded entry count,
+/// valid dot-separated namespaces, and bounded JSON nesting depth.
+pub fn validate_ext_map(ext: Map<str, str>, field: str, max_depth: u64) fails { DocError } {
+    if ext.len() > MAX_EXT_ENTRIES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "extension metadata map exceeds maximum allowed entry count",
+        }
+    }
+    for key in sorted_keys(ext) {
+        validate_ext_namespace(key, field)?
+        if ext.get_view(key) is .Some(val) {
+            validate_json_depth(val, max_depth)?
+        }
+    }
+}
+
+/// Validated generic identifier for a `Variable` / Token (for example `"color.accent"`,
+/// `"font.heading"`, or `"spacing.md"`).
+@derive(Eq, Hash, Show)
+pub struct VariableId {
+    pub raw: str
+}
+
+pub fn VariableId.new(id: str) -> VariableId fails { DocError } {
+    let candidate = VariableId { raw: id.clone() }
+    candidate.validate("variable.id")?
+    candidate
+}
+
+pub fn VariableId.from_unchecked(id: str) -> VariableId {
+    VariableId { raw: id.clone() }
+}
+
+pub fn VariableId.as_str(v: VariableId) -> str {
+    v.raw.clone()
+}
+
+pub fn VariableId.validate(v: VariableId, field: str) fails { DocError } {
+    validate_identifier(v.raw, field)?
+    if v.raw.len() > MAX_VARIABLE_ID_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "variable identifier exceeds maximum length",
+        }
+    }
+    if contains_whitespace(v.raw) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "variable identifier cannot contain whitespace",
+        }
+    }
+}
+
+/// Discriminant classifying the typed payload of a generic `Variable`.
+@derive(Copy, Eq, Show)
+pub enum VariableType {
+    Color
+    String
+    Scalar
+    Font
+}
+
+pub fn VariableType.as_str(t: VariableType) -> str {
+    match t {
+        .Color => "color",
+        .String => "string",
+        .Scalar => "scalar",
+        .Font => "font",
+    }
+}
+
+pub fn parse_variable_type(s: str) -> VariableType fails { DocError } {
+    match s {
+        "color" => .Color,
+        "string" => .String,
+        "scalar" => .Scalar,
+        "font" => .Font,
+        _ => fail malformed(.Data, "unknown VariableType variant `$s`"),
+    }
+}
+
+/// Typed value payload stored inside a generic `Variable` / Token.
+@derive(Eq, Show)
+pub enum VariableValue {
+    Color(ColorRgba)
+    String(str)
+    Scalar(f32)
+    Font(str)
+}
+
+pub fn VariableValue.value_type(v: VariableValue) -> VariableType {
+    match v {
+        .Color(_) => .Color,
+        .String(_) => .String,
+        .Scalar(_) => .Scalar,
+        .Font(_) => .Font,
+    }
+}
+
+pub fn VariableValue.validate(v: VariableValue) fails { DocError } {
+    match v {
+        .Color(color) => color.validate()?,
+        .String(text) => {
+            if text.len() > MAX_VARIABLE_STRING_BYTES {
+                fail .VariableStringTooLong {
+                    actual: text.len(),
+                    max: MAX_VARIABLE_STRING_BYTES,
+                }
+            }
+            if contains_nul(text) {
+                fail .InvalidField {
+                    field: "variable.value",
+                    reason: "string variable value cannot contain NUL bytes",
+                }
+            }
+        },
+        .Scalar(val) => {
+            if !is_finite_f32(val) {
+                fail .InvalidField {
+                    field: "variable.value",
+                    reason: "scalar variable value must be finite",
+                }
+            }
+        },
+        .Font(family) => {
+            if is_blank(family) {
+                fail .InvalidField {
+                    field: "variable.value",
+                    reason: "font variable family cannot be empty or whitespace",
+                }
+            }
+            if family.len() > VAR_MAX_FONT_FAMILY_BYTES {
+                fail .InvalidField {
+                    field: "variable.value",
+                    reason: "font variable family exceeds maximum length",
+                }
+            }
+            if contains_nul(family) || contains_control(family) {
+                fail .InvalidField {
+                    field: "variable.value",
+                    reason: "font variable family cannot contain NUL or control characters",
+                }
+            }
+        },
+    }
+}
+
+/// Generic reusable Variable / Token stored in `Project.variables`.
+@derive(Eq, Show)
+pub struct Variable {
+    pub id: VariableId
+    pub name: Option<str> = .None
+    pub value: VariableValue
+    pub ext: Map<str, str> = Map.new()
+}
+
+pub fn Variable.value_type(v: Variable) -> VariableType {
+    v.value.value_type()
+}
+
+pub fn Variable.validate(v: Variable) fails { DocError } {
+    v.validate_with_depth(DEFAULT_MAX_JSON_DEPTH)?
+}
+
+pub fn Variable.validate_with_depth(v: Variable, max_depth: u64) fails { DocError } {
+    v.id.validate("variable.id")?
+    if v.name is .Some(display_name) {
+        validate_label(display_name, "variable.name")?
+    }
+    v.value.validate()?
+    validate_ext_map(v.ext, "variable.ext", max_depth)?
+}
+
+/// Addressable bindable property on a static `Layer` that can resolve its value from a `Variable`.
+@derive(Copy, Eq, Show)
+pub enum LayerProperty {
+    TextColor
+    TextFontFamily
+    TextFontSize
+    TextContent
+    Opacity
+    ShapeFillColor
+    ShapeStrokeColor
+}
+
+pub fn LayerProperty.as_str(p: LayerProperty) -> str {
+    match p {
+        .TextColor => "text_color",
+        .TextFontFamily => "text_font_family",
+        .TextFontSize => "text_font_size",
+        .TextContent => "text_content",
+        .Opacity => "opacity",
+        .ShapeFillColor => "shape_fill_color",
+        .ShapeStrokeColor => "shape_stroke_color",
+    }
+}
+
+pub fn LayerProperty.ord_rank(p: LayerProperty) -> u8 {
+    match p {
+        .TextColor => 0u8,
+        .TextFontFamily => 1u8,
+        .TextFontSize => 2u8,
+        .TextContent => 3u8,
+        .Opacity => 4u8,
+        .ShapeFillColor => 5u8,
+        .ShapeStrokeColor => 6u8,
+    }
+}
+
+pub fn parse_layer_property(s: str) -> LayerProperty fails { DocError } {
+    match s {
+        "text_color" => .TextColor,
+        "text_font_family" => .TextFontFamily,
+        "text_font_size" => .TextFontSize,
+        "text_content" => .TextContent,
+        "opacity" => .Opacity,
+        "shape_fill_color" => .ShapeFillColor,
+        "shape_stroke_color" => .ShapeStrokeColor,
+        _ => fail malformed(.Data, "unknown LayerProperty variant `$s`"),
+    }
+}
+
+pub fn LayerProperty.expected_type(p: LayerProperty) -> VariableType {
+    match p {
+        .TextColor => .Color,
+        .TextFontFamily => .Font,
+        .TextFontSize => .Scalar,
+        .TextContent => .String,
+        .Opacity => .Scalar,
+        .ShapeFillColor => .Color,
+        .ShapeStrokeColor => .Color,
+    }
+}
+
+/// Discriminant of a static `Layer.content` inspected from raw static pages (until D1 models `Page`/`Layer`).
+@derive(Copy, Eq, Show)
+pub enum LayerTargetKind {
+    Image
+    Text
+    Shape
+}
+
+pub fn parse_layer_target_kind(s: str) -> LayerTargetKind fails { DocError } {
+    match s {
+        "image" => .Image,
+        "text" => .Text,
+        "shape" => .Shape,
+        _ => fail malformed(.Data, "unknown LayerKind variant `$s`"),
+    }
+}
+
+pub fn LayerProperty.validate_target_layer_kind(
+    p: LayerProperty,
+    layer_id: str,
+    kind: LayerTargetKind,
+) fails { DocError } {
+    match (p, kind) {
+        (.TextColor | .TextFontFamily | .TextFontSize | .TextContent, .Text) => {},
+        (.TextColor | .TextFontFamily | .TextFontSize | .TextContent, .Image | .Shape) => {
+            fail .UnsupportedBindingTarget {
+                layer_id: layer_id.clone(),
+                property: p,
+                reason: "text property binding requires a text layer",
+            }
+        },
+        (.ShapeFillColor | .ShapeStrokeColor, .Shape) => {},
+        (.ShapeFillColor | .ShapeStrokeColor, .Image | .Text) => {
+            fail .UnsupportedBindingTarget {
+                layer_id: layer_id.clone(),
+                property: p,
+                reason: "shape color property binding requires a shape layer",
+            }
+        },
+        (.Opacity, .Image | .Text | .Shape) => {},
+    }
+}
+
+/// Validates that a layer of `layer_kind` supports `p` and that `value` matches both
+/// `p.expected_type()` and property-specific domain constraints.
+pub fn LayerProperty.validate_for_layer_kind(
+    p: LayerProperty,
+    layer_id: str,
+    layer_kind: LayerTargetKind,
+    value: VariableValue,
+    variable_id: VariableId,
+) fails { DocError } {
+    let expected = p.expected_type()
+    let actual = value.value_type()
+    if actual != expected {
+        fail .VariableTypeMismatch {
+            variable_id: variable_id.as_str(),
+            expected,
+            actual,
+        }
+    }
+
+    value.validate()?
+    p.validate_target_layer_kind(layer_id, layer_kind)?
+
+    match p {
+        .TextColor | .ShapeFillColor | .ShapeStrokeColor => match value {
+            .Color(color) => color.validate()?,
+            _ => fail .VariableTypeMismatch {
+                variable_id: variable_id.as_str(),
+                expected,
+                actual,
+            },
+        },
+        .TextFontFamily => match value {
+            .Font(_) => {},
+            _ => fail .VariableTypeMismatch {
+                variable_id: variable_id.as_str(),
+                expected,
+                actual,
+            },
+        },
+        .TextFontSize => match value {
+            .Scalar(size) => {
+                if !is_finite_f32(size) || size < VAR_MIN_FONT_SIZE || size > VAR_MAX_FONT_SIZE {
+                    fail .InvalidField {
+                        field: "layer.content.style.font_size",
+                        reason: "bound font size variable must be finite and within [1.0, 1024.0]",
+                    }
+                }
+            },
+            _ => fail .VariableTypeMismatch {
+                variable_id: variable_id.as_str(),
+                expected,
+                actual,
+            },
+        },
+        .TextContent => match value {
+            .String(text) => {
+                if text.len() > MAX_VARIABLE_STRING_BYTES {
+                    fail .TextTooLong {
+                        actual: text.len(),
+                        max: MAX_VARIABLE_STRING_BYTES,
+                    }
+                }
+                if contains_nul(text) {
+                    fail .InvalidField {
+                        field: "layer.content.text",
+                        reason: "bound text content variable cannot contain NUL bytes",
+                    }
+                }
+            },
+            _ => fail .VariableTypeMismatch {
+                variable_id: variable_id.as_str(),
+                expected,
+                actual,
+            },
+        },
+        .Opacity => match value {
+            .Scalar(opacity) => {
+                if !is_finite_f32(opacity) || opacity < 0.0f32 || opacity > 1.0f32 {
+                    fail .InvalidField {
+                        field: "layer.opacity",
+                        reason: "bound opacity variable must be finite and within [0.0, 1.0]",
+                    }
+                }
+            },
+            _ => fail .VariableTypeMismatch {
+                variable_id: variable_id.as_str(),
+                expected,
+                actual,
+            },
+        },
+    }
+}
+
+/// Binding linking a specific `LayerProperty` on an addressed `Layer` to a `VariableId`.
+@derive(Eq, Show)
+pub struct LayerVariableBinding {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+    pub property: LayerProperty
+    pub variable_id: VariableId
+}
+
+pub fn LayerVariableBinding.validate_structure(b: LayerVariableBinding) fails { DocError } {
+    validate_identifier(b.composition_id, "binding.composition_id")?
+    validate_identifier(b.page_id, "binding.page_id")?
+    validate_identifier(b.layer_id, "binding.layer_id")?
+    b.variable_id.validate("binding.variable_id")?
+}
+
+/// Canonical tuple comparison matching Rust's derived `Ord` on `(&str, &str, &str, LayerProperty)`.
+pub fn binding_target_gt(a: LayerVariableBinding, b: LayerVariableBinding) -> bool {
+    if a.composition_id != b.composition_id { return a.composition_id > b.composition_id }
+    if a.page_id != b.page_id { return a.page_id > b.page_id }
+    if a.layer_id != b.layer_id { return a.layer_id > b.layer_id }
+    a.property.ord_rank() > b.property.ord_rank()
+}
+
+/// Hashable key identifying a unique `(composition_id, page_id, layer_id, property)` binding slot.
+@derive(Eq, Hash)
+pub struct BindingTargetKey {
+    pub composition_id: str
+    pub page_id: str
+    pub layer_id: str
+    pub property_rank: u8
+}
+
+pub fn LayerVariableBinding.target_key(b: LayerVariableBinding) -> BindingTargetKey {
+    BindingTargetKey {
+        composition_id: b.composition_id.clone(),
+        page_id: b.page_id.clone(),
+        layer_id: b.layer_id.clone(),
+        property_rank: b.property.ord_rank(),
+    }
+}
+
+/// Lightweight summary of a static page's layers parsed from raw static `pages` JSON.
+pub struct StaticLayerSummary {
+    pub id: str
+    pub kind: LayerTargetKind
+}
+
+pub struct StaticPageSummary {
+    pub id: str
+    pub layers: Vec<StaticLayerSummary>
+}
+
+/// Extracts `(page_id, [(layer_id, layer_kind)])` from a static composition's raw `pages` JSON.
+pub fn inspect_static_pages(raw_pages: str) -> Vec<StaticPageSummary> fails { DocError } {
+    let r = JsonReader.new(raw_pages)
+    r.begin_array()?
+    let pages: Vec<StaticPageSummary> = []
+    let first_p = true
+    while r.next_elem(first_p)? {
+        first_p = false
+        r.begin_object()?
+        let page_id: Option<str> = .None
+        let layers: Vec<StaticLayerSummary> = []
+        let first_pk = true
+        while r.next_key(first_pk)? is .Some(pk) {
+            first_pk = false
+            match pk {
+                "id" => { page_id = .Some(r.read_str()?) },
+                "layers" => {
+                    r.begin_array()?
+                    let first_l = true
+                    while r.next_elem(first_l)? {
+                        first_l = false
+                        r.begin_object()?
+                        let lid: Option<str> = .None
+                        let lkind: Option<LayerTargetKind> = .None
+                        let first_lk = true
+                        while r.next_key(first_lk)? is .Some(lk) {
+                            first_lk = false
+                            match lk {
+                                "id" => { lid = .Some(r.read_str()?) },
+                                "content" => {
+                                    r.begin_object()?
+                                    let first_ck = true
+                                    while r.next_key(first_ck)? is .Some(ck) {
+                                        first_ck = false
+                                        if ck == "kind" {
+                                            lkind = .Some(parse_layer_target_kind(r.read_str()?)?)
+                                        } else {
+                                            r.skip_any_value()?
+                                        }
+                                    }
+                                },
+                                _ => r.skip_any_value()?,
+                            }
+                        }
+                        if lid is .Some(idv) && lkind is .Some(kv) {
+                            layers.push(StaticLayerSummary { id: move idv, kind: kv })
+                        }
+                    }
+                },
+                _ => r.skip_any_value()?,
+            }
+        }
+        if page_id is .Some(pid) {
+            pages.push(StaticPageSummary { id: move pid, layers: move layers })
+        }
+    }
+    pages
+}
+
+// --- JSON decoding and encoding ---
+
+pub fn read_opt_str(mut r: JsonReader) -> Option<str> fails { DocError } {
+    if r.peek() is .Some('n') {
+        r.skip_any_value()?
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+priv fn read_canonical_map(mut r: JsonReader) -> Map<str, str> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        let val = r.read_canonical_value()?
+        out.insert(move key, move val)
+    }
+    out
+}
+
+priv fn decode_variable_payload(tag: VariableType, mut r: JsonReader) -> VariableValue fails { DocError } {
+    match tag {
+        .Color => .Color(decode_color_rgba(mut r)?),
+        .String => .String(r.read_str()?),
+        .Scalar => .Scalar(r.read_f32()?),
+        .Font => .Font(r.read_str()?),
+    }
+}
+
+pub fn decode_variable_value(mut r: JsonReader) -> VariableValue fails { DocError } {
+    r.begin_object()?
+    let tag: Option<VariableType> = .None
+    let seen_value = false
+    let decoded_value: Option<VariableValue> = .None
+    let raw_value: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "type" => {
+                if tag is .Some(_) { fail malformed(.Data, "duplicate field `type`") }
+                tag = .Some(parse_variable_type(r.read_str()?)?)
+            },
+            "value" => {
+                if seen_value { fail malformed(.Data, "duplicate field `value`") }
+                seen_value = true
+                match tag {
+                    .Some(t) => { decoded_value = .Some(decode_variable_payload(t, mut r)?) },
+                    .None => { raw_value = .Some(r.read_raw_value()?) },
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tv) = tag else { fail malformed(.Data, "missing field `type`") }
+    if decoded_value is .Some(v) { return v }
+    let .Some(raw) = raw_value else { fail malformed(.Data, "missing field `value`") }
+    let sub = JsonReader.new(raw)
+    let v = decode_variable_payload(tv, mut sub)?
+    sub.expect_eof()?
+    v
+}
+
+pub fn write_variable_value(v: VariableValue, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", v.value_type().as_str())
+    match v {
+        .Color(c) => {
+            w.key("value")
+            write_color_rgba(c, mut w)
+        },
+        .String(s) => w.field_str("value", s),
+        .Scalar(x) => w.field_f32("value", x),
+        .Font(f) => w.field_str("value", f),
+    }
+    w.end_object()
+}
+
+pub fn decode_variable(mut r: JsonReader) -> Variable fails { DocError } {
+    r.begin_object()?
+    let id: Option<VariableId> = .None
+    let seen_name = false
+    let name: Option<str> = .None
+    let value: Option<VariableValue> = .None
+    let seen_ext = false
+    let ext: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(VariableId { raw: r.read_str()? })
+            },
+            "name" => {
+                if seen_name { fail malformed(.Data, "duplicate field `name`") }
+                seen_name = true
+                name = read_opt_str(mut r)?
+            },
+            "value" => {
+                if value is .Some(_) { fail malformed(.Data, "duplicate field `value`") }
+                value = .Some(decode_variable_value(mut r)?)
+            },
+            "ext" => {
+                if seen_ext { fail malformed(.Data, "duplicate field `ext`") }
+                seen_ext = true
+                ext = read_canonical_map(mut r)?
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(valv) = value else { fail malformed(.Data, "missing field `value`") }
+    Variable { id: move idv, name: move name, value: move valv, ext: move ext }
+}
+
+pub fn write_variable(v: Variable, mut w: std.json.Writer) fails { DocError } {
+    w.begin_object()
+    w.field_str("id", v.id.raw)
+    if v.name is .Some(n) {
+        w.field_str("name", n)
+    }
+    w.key("value")
+    write_variable_value(v.value, mut w)
+    if v.ext.len() > 0 {
+        w.key("ext")
+        w.begin_object()
+        for k in sorted_keys(v.ext) {
+            let .Some(raw) = v.ext.get_view(k) else { continue }
+            try { w.field_raw(k, raw)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+pub fn decode_layer_variable_binding(mut r: JsonReader) -> LayerVariableBinding fails { DocError } {
+    r.begin_object()?
+    let composition_id: Option<str> = .None
+    let page_id: Option<str> = .None
+    let layer_id: Option<str> = .None
+    let property: Option<LayerProperty> = .None
+    let variable_id: Option<VariableId> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "composition_id" => {
+                if composition_id is .Some(_) { fail malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(r.read_str()?)
+            },
+            "page_id" => {
+                if page_id is .Some(_) { fail malformed(.Data, "duplicate field `page_id`") }
+                page_id = .Some(r.read_str()?)
+            },
+            "layer_id" => {
+                if layer_id is .Some(_) { fail malformed(.Data, "duplicate field `layer_id`") }
+                layer_id = .Some(r.read_str()?)
+            },
+            "property" => {
+                if property is .Some(_) { fail malformed(.Data, "duplicate field `property`") }
+                property = .Some(parse_layer_property(r.read_str()?)?)
+            },
+            "variable_id" => {
+                if variable_id is .Some(_) { fail malformed(.Data, "duplicate field `variable_id`") }
+                variable_id = .Some(VariableId { raw: r.read_str()? })
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail malformed(.Data, "missing field `composition_id`") }
+    let .Some(pid) = page_id else { fail malformed(.Data, "missing field `page_id`") }
+    let .Some(lid) = layer_id else { fail malformed(.Data, "missing field `layer_id`") }
+    let .Some(prop) = property else { fail malformed(.Data, "missing field `property`") }
+    let .Some(vid) = variable_id else { fail malformed(.Data, "missing field `variable_id`") }
+    LayerVariableBinding {
+        composition_id: move cid,
+        page_id: move pid,
+        layer_id: move lid,
+        property: prop,
+        variable_id: move vid,
+    }
+}
+
+pub fn write_layer_variable_binding(b: LayerVariableBinding, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("composition_id", b.composition_id)
+    w.field_str("page_id", b.page_id)
+    w.field_str("layer_id", b.layer_id)
+    w.field_str("property", b.property.as_str())
+    w.field_str("variable_id", b.variable_id.raw)
+    w.end_object()
+}
+
+pub fn decode_variable_from_str(text: str) -> Variable fails { DocError } {
+    let r = JsonReader.new(text)
+    let v = decode_variable(mut r)?
+    r.expect_eof()?
+    v
+}
+
+pub fn decode_layer_variable_binding_from_str(text: str) -> LayerVariableBinding fails { DocError } {
+    let r = JsonReader.new(text)
+    let b = decode_layer_variable_binding(mut r)?
+    r.expect_eof()?
+    b
+}

@@ -27,8 +27,8 @@ pub struct Project {
     pub updated_at: str
     pub media: Map<str, SmartMedia>
     pub transcripts: Map<str, str>
-    pub variables: Map<str, str>
-    pub variable_bindings: Vec<str>
+    pub variables: Map<str, Variable>
+    pub variable_bindings: Vec<LayerVariableBinding>
     pub compositions: Map<str, Composition>
     pub audio_tracks: Map<str, Vec<AudioTrack>>
     pub timed_shapes: Map<str, str>
@@ -79,6 +79,22 @@ pub fn Project.validate(p: Project) fails { DocError } {
         }
         item.validate()?
     }
+    if p.variables.len() > MAX_VARIABLES {
+        fail .InvalidField {
+            field: "variables",
+            reason: "project exceeds maximum allowed variable definitions",
+        }
+    }
+    for key in sorted_keys(p.variables) {
+        let .Some(variable) = p.variables.get_view(key) else { continue }
+        if key != variable.id.raw {
+            fail .InvalidField {
+                field: "variables",
+                reason: "variables map key must match Variable.id",
+            }
+        }
+        variable.validate()?
+    }
     for key in sorted_keys(p.compositions) {
         let .Some(comp) = p.compositions.get_view(key) else { continue }
         if key != comp.id {
@@ -125,6 +141,63 @@ pub fn Project.validate(p: Project) fails { DocError } {
             }
         }
     }
+    if p.variable_bindings.len() > MAX_VARIABLE_BINDINGS {
+        fail .InvalidField {
+            field: "variable_bindings",
+            reason: "project exceeds maximum allowed variable bindings",
+        }
+    }
+    let seen_binding_targets: Set<BindingTargetKey> = Set.new()
+    for binding in p.variable_bindings {
+        binding.validate_structure()?
+        if !seen_binding_targets.insert(binding.target_key()) {
+            fail .InvalidField {
+                field: "variable_bindings",
+                reason: "duplicate variable binding for the same layer property",
+            }
+        }
+        let .Some(comp) = p.compositions.get_view(binding.composition_id) else {
+            fail .MissingReference { kind: "composition", id: binding.composition_id.clone() }
+        }
+        let raw_pages = match comp.body {
+            .Static { raw_pages } => raw_pages.clone(),
+            .Timed { .. } => fail .InvalidField {
+                field: "variable_bindings",
+                reason: "layer variable bindings require a static composition",
+            },
+        }
+        let pages = inspect_static_pages(raw_pages)?
+        let found_page: Option<u64> = .None
+        for pi in 0..pages.len() {
+            if pages[pi].id == binding.page_id {
+                found_page = .Some(pi)
+                break
+            }
+        }
+        let .Some(page_idx) = found_page else {
+            fail .MissingReference { kind: "page", id: binding.page_id.clone() }
+        }
+        let found_layer: Option<u64> = .None
+        for li in 0..pages[page_idx].layers.len() {
+            if pages[page_idx].layers[li].id == binding.layer_id {
+                found_layer = .Some(li)
+                break
+            }
+        }
+        let .Some(layer_idx) = found_layer else {
+            fail .MissingReference { kind: "layer", id: binding.layer_id.clone() }
+        }
+        let .Some(variable) = p.variables.get_view(binding.variable_id.raw) else {
+            fail .MissingReference { kind: "variable", id: binding.variable_id.as_str() }
+        }
+        let target_layer = pages[page_idx].layers[layer_idx]
+        binding.property.validate_for_layer_kind(
+            target_layer.id,
+            target_layer.kind,
+            variable.value,
+            binding.variable_id,
+        )?
+    }
     for key in sorted_keys(p.ext) {
         if is_blank(key) || contains_nul(key) || contains_control(key) {
             fail .InvalidField {
@@ -135,6 +208,9 @@ pub fn Project.validate(p: Project) fails { DocError } {
         if p.ext.get_view(key) is .Some(val) {
             validate_json_depth(val, DEFAULT_MAX_JSON_DEPTH)?
         }
+    }
+    if p.ext.contains(SHADER_EFFECTS_EXT_NAMESPACE) {
+        let _ = read_shader_effects_ext(p)?
     }
 }
 
@@ -178,8 +254,8 @@ pub fn Project.to_json_pretty(p: Project) -> str fails { DocError } {
     w.field_str("updated_at", p.updated_at)
     write_media_map_opt(mut w, p.media)
     write_raw_map_opt(mut w, "transcripts", p.transcripts)?
-    write_raw_map_opt(mut w, "variables", p.variables)?
-    write_raw_array_opt(mut w, "variable_bindings", p.variable_bindings)?
+    write_variables_map_opt(mut w, p.variables)?
+    write_variable_bindings_opt(mut w, p.variable_bindings)
     write_compositions_map_opt(mut w, p.compositions)?
     write_audio_tracks_map_opt(mut w, p.audio_tracks)
     write_raw_map_opt(mut w, "timed_shapes", p.timed_shapes)?
@@ -253,70 +329,116 @@ pub fn Project.first_deliverable_composition_id(p: Project) -> Option<str> {
     .None
 }
 
+/// Looks up a generic `Variable` by its identifier string.
+pub fn Project.variable(p: Project, id: str) -> Option<Variable> {
+    p.variables.lookup(id)
+}
+
+/// Looks up the `VariableId` bound to a specific `(composition_id, page_id, layer_id, property)`.
+pub fn Project.layer_binding(
+    p: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+) -> Option<VariableId> {
+    for b in p.variable_bindings {
+        if b.composition_id == composition_id
+            && b.page_id == page_id
+            && b.layer_id == layer_id
+            && b.property == property
+        {
+            return .Some(b.variable_id.clone())
+        }
+    }
+    .None
+}
+
+/// Sets (when `.Some`) or clears (when `.None`) a `LayerVariableBinding` deterministically,
+/// replacing in-place when updating an existing slot and maintaining sorted order when inserting.
+/// Returns the previously bound `VariableId`, if any.
+pub fn Project.set_layer_binding(
+    mut p: Project,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    property: LayerProperty,
+    variable_id: Option<VariableId>,
+) -> Option<VariableId> {
+    let found: Option<u64> = .None
+    for i in 0..p.variable_bindings.len() {
+        let b = p.variable_bindings[i]
+        if b.composition_id == composition_id
+            && b.page_id == page_id
+            && b.layer_id == layer_id
+            && b.property == property
+        {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(pos) {
+        let prev = p.variable_bindings[pos].variable_id.clone()
+        match variable_id {
+            .Some(new_id) => {
+                p.variable_bindings[pos].variable_id = new_id.clone()
+            },
+            .None => {
+                let next: Vec<LayerVariableBinding> = Vec.with_capacity(p.variable_bindings.len() - 1)
+                for i in 0..p.variable_bindings.len() {
+                    if i != pos {
+                        next.push(p.variable_bindings[i].clone())
+                    }
+                }
+                p.variable_bindings = move next
+            },
+        }
+        return .Some(move prev)
+    }
+
+    if variable_id is .Some(new_id) {
+        let new_binding = LayerVariableBinding {
+            composition_id: composition_id.clone(),
+            page_id: page_id.clone(),
+            layer_id: layer_id.clone(),
+            property,
+            variable_id: new_id.clone(),
+        }
+        let insert_at = p.variable_bindings.len()
+        for i in 0..p.variable_bindings.len() {
+            if binding_target_gt(p.variable_bindings[i], new_binding) {
+                insert_at = i
+                break
+            }
+        }
+        let next: Vec<LayerVariableBinding> = Vec.with_capacity(p.variable_bindings.len() + 1)
+        for i in 0..p.variable_bindings.len() {
+            if i == insert_at { next.push(new_binding.clone()) }
+            next.push(p.variable_bindings[i].clone())
+        }
+        if insert_at == p.variable_bindings.len() {
+            next.push(move new_binding)
+        }
+        p.variable_bindings = move next
+    }
+    .None
+}
+
 /// True when `ext["zonda.shader_effects"]` exists and either has a non-empty transition list
 /// for `composition_id` or cannot be definitively parsed as having none (fail-closed).
 /// Used by `zonda.engine` (D3) to refuse edits on compositions with shader transitions.
 pub fn Project.has_shader_transitions(p: Project, composition_id: str) -> bool {
-    let .Some(raw) = p.ext.lookup(SHADER_EFFECTS_EXT_NAMESPACE) else { return false }
-    let r = JsonReader.new(raw)
-    let res: Option<bool> = try {
-        r.begin_object()?
-        let schema_version: Option<u32> = .None
-        let seen_shaders = false
-        let seen_layer_filters = false
-        let seen_clip_filters = false
-        let seen_transitions = false
-        let found = false
-        let first = true
-        while r.next_key(first)? is .Some(key) {
-            first = false
-            match key {
-                "schema_version" => {
-                    if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
-                    schema_version = .Some(r.read_u32()?)
-                },
-                "shaders" => {
-                    if seen_shaders { fail malformed(.Data, "duplicate field `shaders`") }
-                    seen_shaders = true
-                    r.skip_any_value()?
-                },
-                "layer_filters" => {
-                    if seen_layer_filters { fail malformed(.Data, "duplicate field `layer_filters`") }
-                    seen_layer_filters = true
-                    r.skip_any_value()?
-                },
-                "clip_filters" => {
-                    if seen_clip_filters { fail malformed(.Data, "duplicate field `clip_filters`") }
-                    seen_clip_filters = true
-                    r.skip_any_value()?
-                },
-                "transitions" => {
-                    if seen_transitions { fail malformed(.Data, "duplicate field `transitions`") }
-                    seen_transitions = true
-                    r.begin_object()?
-                    let seen_cid = false
-                    let first_t = true
-                    while r.next_key(first_t)? is .Some(cid) {
-                        first_t = false
-                        if cid == composition_id {
-                            if seen_cid { fail malformed(.Data, "duplicate transition composition key") }
-                            seen_cid = true
-                            let items = r.read_raw_array()?
-                            found = !items.is_empty()
-                        } else {
-                            r.skip_any_value()?
-                        }
-                    }
-                },
-                _ => fail malformed(.Data, "unknown field `$key`"),
+    let res = try read_shader_effects_ext(p)
+    match res {
+        .Ok(.None) => false,
+        .Ok(.Some(ext)) => {
+            match ext.transitions.get_view(composition_id) {
+                .Some(list) => !list.is_empty(),
+                .None => false,
             }
-        }
-        r.expect_eof()?
-        let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
-        if sv != 1 { fail malformed(.Data, "unsupported shader_effects schema_version") }
-        found
+        },
+        .Err(_) => true,
     }
-    res ?? true
 }
 
 priv fn extract_json_str_field(raw: str, want_key: str) -> Option<str> {
@@ -410,12 +532,24 @@ priv fn write_raw_map_always(mut w: std.json.Writer, name: str, map: Map<str, st
     w.end_object()
 }
 
-priv fn write_raw_array_opt(mut w: std.json.Writer, name: str, items: Vec<str>) fails { DocError } {
+priv fn write_variables_map_opt(mut w: std.json.Writer, map: Map<str, Variable>) fails { DocError } {
+    if map.len() == 0 { return () }
+    w.key("variables")
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(item) = map.get_view(k) else { continue }
+        w.key(k)
+        write_variable(item, mut w)?
+    }
+    w.end_object()
+}
+
+priv fn write_variable_bindings_opt(mut w: std.json.Writer, items: Vec<LayerVariableBinding>) {
     if items.is_empty() { return () }
-    w.key(name)
+    w.key("variable_bindings")
     w.begin_array()
     for item in items {
-        try { w.raw(item)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+        write_layer_variable_binding(item, mut w)
     }
     w.end_array()
 }
@@ -429,8 +563,8 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
     let updated_at: Option<str> = .None
     let media: Option<Map<str, SmartMedia>> = .None
     let transcripts: Option<Map<str, str>> = .None
-    let variables: Option<Map<str, str>> = .None
-    let variable_bindings: Option<Vec<str>> = .None
+    let variables: Option<Map<str, Variable>> = .None
+    let variable_bindings: Option<Vec<LayerVariableBinding>> = .None
     let compositions: Option<Map<str, Composition>> = .None
     let audio_tracks: Option<Map<str, Vec<AudioTrack>>> = .None
     let timed_shapes: Option<Map<str, str>> = .None
@@ -466,11 +600,11 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
             },
             "variables" => {
                 if variables is .Some(_) { fail malformed(.Data, "duplicate field `variables`") }
-                variables = .Some(r.read_raw_map()?)
+                variables = .Some(read_variables_map(mut r)?)
             },
             "variable_bindings" => {
                 if variable_bindings is .Some(_) { fail malformed(.Data, "duplicate field `variable_bindings`") }
-                variable_bindings = .Some(r.read_raw_array()?)
+                variable_bindings = .Some(read_variable_bindings(mut r)?)
             },
             "compositions" => {
                 if compositions is .Some(_) { fail malformed(.Data, "duplicate field `compositions`") }
@@ -555,6 +689,29 @@ priv fn read_audio_tracks_map(mut r: JsonReader) -> Map<str, Vec<AudioTrack>> fa
             list.push(decode_audio_track(mut r)?)
         }
         out.insert(move key, move list)
+    }
+    out
+}
+
+priv fn read_variables_map(mut r: JsonReader) -> Map<str, Variable> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Variable> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        let item = decode_variable(mut r)?
+        out.insert(move key, move item)
+    }
+    out
+}
+
+priv fn read_variable_bindings(mut r: JsonReader) -> Vec<LayerVariableBinding> fails { DocError } {
+    r.begin_array()?
+    let out: Vec<LayerVariableBinding> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        out.push(decode_layer_variable_binding(mut r)?)
     }
     out
 }

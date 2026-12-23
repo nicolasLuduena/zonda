@@ -1,0 +1,1802 @@
+// Runtime `.wgsl` shader assets, uniform parameter packing, filter/transition bindings,
+// and `Project.ext["zonda.shader_effects"]` validation, ported from `crates/zonda-doc/src/shader.rs`.
+namespace zonda.doc
+
+/// Current schema version for `Project.ext["zonda.shader_effects"]`.
+pub const SHADER_EFFECTS_EXT_SCHEMA_VERSION: u32 = 1
+
+/// Strict pre-parse byte-size limit for untrusted runtime `.wgsl` shader files (64 KiB).
+pub const MAX_WGSL_SHADER_BYTES: u64 = 64 * 1024
+
+/// Maximum line count accepted for untrusted runtime `.wgsl` shader source before parsing.
+pub const MAX_WGSL_SHADER_LINES: u64 = 2_048
+
+/// Maximum delimiter nesting depth (`()`, `{}`, `[]`) accepted before parsing untrusted `.wgsl`.
+pub const MAX_WGSL_NESTING_DEPTH: u64 = 64
+
+/// Post-parse AST limit on declared types.
+pub const MAX_WGSL_AST_TYPES: u64 = 256
+
+/// Post-parse AST limit on declared constants.
+pub const MAX_WGSL_AST_CONSTANTS: u64 = 256
+
+/// Post-parse AST limit on global variables.
+pub const MAX_WGSL_AST_GLOBALS: u64 = 32
+
+/// Post-parse AST limit on helper functions.
+pub const MAX_WGSL_AST_FUNCTIONS: u64 = 64
+
+/// Post-parse AST limit on total expressions across all functions and entry points.
+pub const MAX_WGSL_AST_EXPRESSIONS: u64 = 4_096
+
+/// Post-parse AST limit on total statements across all functions and entry points.
+pub const MAX_WGSL_AST_STATEMENTS: u64 = 2_048
+
+/// Required fragment entry-point name for single-input `.wgsl` filter shaders.
+pub const SHADER_FILTER_ENTRY_POINT: str = "fs_filter"
+
+/// Required fragment entry-point name for two-input `.wgsl` clip-to-clip transition shaders.
+pub const SHADER_TRANSITION_ENTRY_POINT: str = "fs_transition"
+
+/// Fixed uniform buffer payload size in bytes exposed at `@group(0) @binding(0)` (`6 x vec4<f32>`).
+pub const SHADER_EFFECT_UNIFORM_BYTES: u32 = 96
+
+/// Maximum number of runtime `ShaderAsset` definitions allowed in a single Project.
+pub const MAX_SHADER_ASSETS: u64 = 128
+
+/// Maximum number of typed uniform parameters allowed per `ShaderAsset`.
+pub const MAX_SHADER_PARAMS: u64 = 16
+
+/// Maximum number of chained filter bindings allowed on a single Layer or Clip.
+pub const MAX_FILTERS_PER_TARGET: u64 = 8
+
+/// Maximum number of distinct filtered Layer/Clip targets allowed inside a single Project.
+pub const MAX_FILTER_TARGETS: u64 = 512
+
+/// Maximum number of clip-to-clip transition bindings allowed per Composition.
+pub const MAX_TRANSITIONS_PER_COMPOSITION: u64 = 256
+
+/// Allowed plugin subdirectory prefix for project-local `.wgsl` asset paths.
+pub const PLUGINS_SHADER_ROOT_NAME: str = "plugins"
+
+priv const MAX_SHADER_PATH_BYTES: u64 = 512
+priv const MAX_SHADER_PARAM_NAME_BYTES: u64 = 64
+priv const UNIFORM_VEC4_SLOTS: u64 = 4
+
+/// Classification of a runtime `.wgsl` shader pass.
+@derive(Copy, Eq, Show)
+pub enum ShaderKind {
+    Filter
+    Transition
+}
+
+pub fn ShaderKind.as_str(k: ShaderKind) -> str {
+    match k {
+        .Filter => "filter",
+        .Transition => "transition",
+    }
+}
+
+pub fn ShaderKind.entry_point(k: ShaderKind) -> str {
+    match k {
+        .Filter => SHADER_FILTER_ENTRY_POINT.clone(),
+        .Transition => SHADER_TRANSITION_ENTRY_POINT.clone(),
+    }
+}
+
+pub fn parse_shader_kind(s: str) -> ShaderKind fails { DocError } {
+    match s {
+        "filter" => .Filter,
+        "transition" => .Transition,
+        _ => fail malformed(.Data, "unknown ShaderKind variant `$s`"),
+    }
+}
+
+/// Source location for a runtime `.wgsl` shader asset.
+@derive(Eq, Show)
+pub enum ShaderSource {
+    AssetFile { path: str }
+    Inline { wgsl: str }
+}
+
+pub fn ShaderSource.validate(s: ShaderSource) fails { DocError } {
+    match s {
+        .AssetFile { path } => validate_relative_shader_path(path)?,
+        .Inline { wgsl } => validate_wgsl_text_bounds(wgsl, MAX_WGSL_SHADER_BYTES)?,
+    }
+}
+
+/// Typed uniform parameter value supplied to a runtime `.wgsl` shader.
+@derive(Copy, Eq, Show)
+pub enum ShaderParamValue {
+    Float(f32)
+    Vec2([f32; 2])
+    Vec3([f32; 3])
+    Vec4([f32; 4])
+    Color(ColorRgba)
+}
+
+pub fn ShaderParamValue.component_count(v: ShaderParamValue) -> u8 {
+    match v {
+        .Float(_) => 1u8,
+        .Vec2(_) => 2u8,
+        .Vec3(_) => 3u8,
+        .Vec4(_) | .Color(_) => 4u8,
+    }
+}
+
+pub fn ShaderParamValue.matches_kind(a: ShaderParamValue, b: ShaderParamValue) -> bool {
+    match (a, b) {
+        (.Float(_), .Float(_)) => true,
+        (.Vec2(_), .Vec2(_)) => true,
+        (.Vec3(_), .Vec3(_)) => true,
+        (.Vec4(_), .Vec4(_)) => true,
+        (.Color(_), .Color(_)) => true,
+        _ => false,
+    }
+}
+
+pub fn ShaderParamValue.type_name(v: ShaderParamValue) -> str {
+    match v {
+        .Float(_) => "float",
+        .Vec2(_) => "vec2",
+        .Vec3(_) => "vec3",
+        .Vec4(_) => "vec4",
+        .Color(_) => "color",
+    }
+}
+
+pub fn ShaderParamValue.validate(v: ShaderParamValue, min: Option<f32>, max: Option<f32>) fails { DocError } {
+    match v {
+        .Float(x) => {
+            check_finite_param(x)?
+            check_range_scalar(x, min, max)?
+        },
+        .Vec2(arr) => {
+            for i in 0..2u64 {
+                check_finite_param(arr[i])?
+            }
+            for i in 0..2u64 {
+                check_range_scalar(arr[i], min, max)?
+            }
+        },
+        .Vec3(arr) => {
+            for i in 0..3u64 {
+                check_finite_param(arr[i])?
+            }
+            for i in 0..3u64 {
+                check_range_scalar(arr[i], min, max)?
+            }
+        },
+        .Vec4(arr) => {
+            for i in 0..4u64 {
+                check_finite_param(arr[i])?
+            }
+            for i in 0..4u64 {
+                check_range_scalar(arr[i], min, max)?
+            }
+        },
+        .Color(c) => {
+            c.validate()?
+            check_range_scalar(c.r, min, max)?
+            check_range_scalar(c.g, min, max)?
+            check_range_scalar(c.b, min, max)?
+            check_range_scalar(c.a, min, max)?
+        },
+    }
+}
+
+priv fn check_finite_param(c: f32) fails { DocError } {
+    if !is_finite_f32(c) {
+        fail .InvalidField {
+            field: "shader.param.value",
+            reason: "shader uniform parameter component must be finite",
+        }
+    }
+}
+
+priv fn check_range_scalar(v: f32, min: Option<f32>, max: Option<f32>) fails { DocError } {
+    if min is .Some(lo) && v < lo {
+        fail .InvalidField {
+            field: "shader.param.value",
+            reason: "shader uniform parameter value is below declared minimum",
+        }
+    }
+    if max is .Some(hi) && v > hi {
+        fail .InvalidField {
+            field: "shader.param.value",
+            reason: "shader uniform parameter value exceeds declared maximum",
+        }
+    }
+}
+
+priv fn write_param_into_slot(
+    v: ShaderParamValue,
+    mut slot: [f32; 4],
+    component: u8,
+) fails { DocError } {
+    let start = component.to_u64()
+    match v {
+        .Color(c) => {
+            if start != 0 {
+                fail .InvalidField {
+                    field: "shader.param.component",
+                    reason: "color shader parameter must start at component 0",
+                }
+            }
+            slot[0] = c.r
+            slot[1] = c.g
+            slot[2] = c.b
+            slot[3] = c.a
+        },
+        .Float(x) => {
+            if start >= 4 {
+                fail .InvalidField {
+                    field: "shader.param.component",
+                    reason: "shader parameter exceeds 4-component vec4 uniform slot",
+                }
+            }
+            slot[start] = x
+        },
+        .Vec2(arr) => {
+            if start + 2 > 4 {
+                fail .InvalidField {
+                    field: "shader.param.component",
+                    reason: "shader parameter exceeds 4-component vec4 uniform slot",
+                }
+            }
+            slot[start] = arr[0]
+            slot[start + 1] = arr[1]
+        },
+        .Vec3(arr) => {
+            if start + 3 > 4 {
+                fail .InvalidField {
+                    field: "shader.param.component",
+                    reason: "shader parameter exceeds 4-component vec4 uniform slot",
+                }
+            }
+            slot[start] = arr[0]
+            slot[start + 1] = arr[1]
+            slot[start + 2] = arr[2]
+        },
+        .Vec4(arr) => {
+            if start + 4 > 4 {
+                fail .InvalidField {
+                    field: "shader.param.component",
+                    reason: "shader parameter exceeds 4-component vec4 uniform slot",
+                }
+            }
+            slot[start] = arr[0]
+            slot[start + 1] = arr[1]
+            slot[start + 2] = arr[2]
+            slot[start + 3] = arr[3]
+        },
+    }
+}
+
+/// Typed uniform parameter schema entry declared by a `ShaderAsset`.
+@derive(Eq, Show)
+pub struct ShaderParamSpec {
+    pub name: str
+    pub slot: u8
+    pub component: u8 = 0u8
+    pub default: ShaderParamValue
+    pub min: Option<f32> = .None
+    pub max: Option<f32> = .None
+}
+
+pub fn ShaderParamSpec.validate(spec: ShaderParamSpec) fails { DocError } {
+    validate_identifier(spec.name, "shader.param.name")?
+    if spec.name.len() > MAX_SHADER_PARAM_NAME_BYTES {
+        fail .InvalidField {
+            field: "shader.param.name",
+            reason: "shader parameter name exceeds maximum byte length",
+        }
+    }
+    if spec.slot.to_u64() >= UNIFORM_VEC4_SLOTS {
+        fail .InvalidField {
+            field: "shader.param.slot",
+            reason: "shader parameter slot must be within 0..=3 (p0..p3)",
+        }
+    }
+    let end = spec.component.to_u64() + spec.default.component_count().to_u64()
+    if end > 4 {
+        fail .InvalidField {
+            field: "shader.param.component",
+            reason: "shader parameter overflows its 4-component vec4 slot",
+        }
+    }
+    if spec.min is .Some(lo) && !is_finite_f32(lo) {
+        fail .InvalidField {
+            field: "shader.param.min",
+            reason: "shader parameter min bound must be finite",
+        }
+    }
+    if spec.max is .Some(hi) && !is_finite_f32(hi) {
+        fail .InvalidField {
+            field: "shader.param.max",
+            reason: "shader parameter max bound must be finite",
+        }
+    }
+    if spec.min is .Some(lo) && spec.max is .Some(hi) && lo > hi {
+        fail .InvalidField {
+            field: "shader.param.min",
+            reason: "shader parameter min bound cannot exceed max bound",
+        }
+    }
+    spec.default.validate(spec.min, spec.max)?
+}
+
+/// Validated runtime `.wgsl` shader asset registered in a Project document.
+@derive(Eq, Show)
+pub struct ShaderAsset {
+    pub id: str
+    pub name: str
+    pub kind: ShaderKind
+    pub source: ShaderSource
+    pub sha256: Option<str> = .None
+    pub params: Vec<ShaderParamSpec> = []
+}
+
+pub fn ShaderAsset.validate(asset: ShaderAsset) fails { DocError } {
+    validate_identifier(asset.id, "shader.id")?
+    validate_label(asset.name, "shader.name")?
+    asset.source.validate()?
+    if asset.sha256 is .Some(digest) {
+        validate_sha256_hex(digest, "shader.sha256")?
+        if asset.source is .Inline { wgsl } {
+            let actual = sha256_bytes(wgsl)
+            if actual != digest {
+                fail .InvalidField {
+                    field: "shader.sha256",
+                    reason: "inline WGSL sha256 does not match source bytes",
+                }
+            }
+        }
+    }
+    if asset.params.len() > MAX_SHADER_PARAMS {
+        fail .InvalidField {
+            field: "shader.params",
+            reason: "shader exceeds maximum allowed uniform parameter specs",
+        }
+    }
+    let seen_names: Set<str> = Set.new()
+    let occupied: [bool; 16] = [
+        false, false, false, false,
+        false, false, false, false,
+        false, false, false, false,
+        false, false, false, false,
+    ]
+    for spec in asset.params {
+        spec.validate()?
+        if !seen_names.insert(spec.name.clone()) {
+            fail .InvalidField {
+                field: "shader.params",
+                reason: "duplicate shader parameter name",
+            }
+        }
+        let slot_idx = spec.slot.to_u64()
+        if slot_idx >= UNIFORM_VEC4_SLOTS {
+            fail .InvalidField {
+                field: "shader.param.slot",
+                reason: "shader parameter slot out of bounds",
+            }
+        }
+        let start = spec.component.to_u64()
+        let count = spec.default.component_count().to_u64()
+        for lane in start..(start + count) {
+            if lane >= 4 {
+                fail .InvalidField {
+                    field: "shader.param.component",
+                    reason: "shader parameter component out of bounds",
+                }
+            }
+            let flat = slot_idx * 4 + lane
+            if occupied[flat] {
+                fail .InvalidField {
+                    field: "shader.params",
+                    reason: "overlapping shader uniform parameter slot/component",
+                }
+            }
+            occupied[flat] = true
+        }
+    }
+}
+
+/// Validates parameter overrides against `asset.params` and deterministically packs defaults
+/// and overrides into `[p0, p1, p2, p3]`.
+pub fn ShaderAsset.resolve_uniform_params(
+    asset: ShaderAsset,
+    overrides: Map<str, ShaderParamValue>,
+) -> [[f32; 4]; 4] fails { DocError } {
+    if overrides.len() > MAX_SHADER_PARAMS {
+        fail .InvalidField {
+            field: "shader_binding.params",
+            reason: "binding exceeds maximum allowed shader parameter overrides",
+        }
+    }
+    let packed: [[f32; 4]; 4] = [
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    ]
+    let spec_indices: Map<str, u64> = Map.new()
+    for i in 0..asset.params.len() {
+        let spec = asset.params[i]
+        spec_indices.insert(spec.name.clone(), i)
+        let slot_idx = spec.slot.to_u64()
+        if slot_idx >= UNIFORM_VEC4_SLOTS {
+            fail .InvalidField {
+                field: "shader.param.slot",
+                reason: "shader parameter slot out of bounds",
+            }
+        }
+        let slot = packed[slot_idx]
+        write_param_into_slot(spec.default, mut slot, spec.component)?
+        packed[slot_idx] = slot
+    }
+    for name in sorted_keys(overrides) {
+        let .Some(value) = overrides.lookup(name) else { continue }
+        let .Some(idx) = spec_indices.lookup(name) else {
+            fail .InvalidField {
+                field: "shader_binding.params",
+                reason: "override references undeclared shader parameter",
+            }
+        }
+        let spec = asset.params[idx]
+        if !value.matches_kind(spec.default) {
+            fail .InvalidField {
+                field: "shader_binding.params",
+                reason: "shader parameter override type does not match parameter spec",
+            }
+        }
+        value.validate(spec.min, spec.max)?
+        let slot_idx = spec.slot.to_u64()
+        if slot_idx >= UNIFORM_VEC4_SLOTS {
+            fail .InvalidField {
+                field: "shader.param.slot",
+                reason: "shader parameter slot out of bounds",
+            }
+        }
+        let slot = packed[slot_idx]
+        write_param_into_slot(value, mut slot, spec.component)?
+        packed[slot_idx] = slot
+    }
+    packed
+}
+
+/// Binding attaching a validated runtime `.wgsl` filter shader and typed parameter overrides
+/// to a static Page `Layer` or timed Track `Clip`.
+@derive(Eq, Show)
+pub struct ShaderFilterBinding {
+    pub id: str
+    pub shader_id: str
+    pub enabled: bool = true
+    pub params: Map<str, ShaderParamValue> = Map.new()
+}
+
+pub fn ShaderFilterBinding.validate(
+    b: ShaderFilterBinding,
+    shaders: Map<str, ShaderAsset>,
+) fails { DocError } {
+    validate_identifier(b.id, "shader_filter.id")?
+    validate_identifier(b.shader_id, "shader_filter.shader_id")?
+    let .Some(asset) = shaders.get_view(b.shader_id) else {
+        fail .MissingReference { kind: "shader", id: b.shader_id.clone() }
+    }
+    if !(asset.kind is .Filter) {
+        fail .InvalidField {
+            field: "shader_filter.shader_id",
+            reason: "filter binding must reference a shader with kind `filter`",
+        }
+    }
+    let _ = asset.resolve_uniform_params(b.params)?
+}
+
+/// Binding attaching a validated runtime `.wgsl` two-input transition shader between two
+/// overlapping visual `Clip`s inside a timed `Composition`.
+@derive(Eq, Show)
+pub struct ClipTransitionBinding {
+    pub id: str
+    pub from_track_id: str
+    pub from_clip_id: str
+    pub to_track_id: str
+    pub to_clip_id: str
+    pub shader_id: str
+    pub enabled: bool = true
+    pub params: Map<str, ShaderParamValue> = Map.new()
+}
+
+pub fn ClipTransitionBinding.validate_structure(tr: ClipTransitionBinding) fails { DocError } {
+    validate_identifier(tr.id, "shader_transition.id")?
+    validate_identifier(tr.from_track_id, "shader_transition.from_track_id")?
+    validate_identifier(tr.from_clip_id, "shader_transition.from_clip_id")?
+    validate_identifier(tr.to_track_id, "shader_transition.to_track_id")?
+    validate_identifier(tr.to_clip_id, "shader_transition.to_clip_id")?
+    validate_identifier(tr.shader_id, "shader_transition.shader_id")?
+    if tr.from_track_id == tr.to_track_id && tr.from_clip_id == tr.to_clip_id {
+        fail .InvalidField {
+            field: "shader_transition.to_clip_id",
+            reason: "transition cannot connect a clip to itself",
+        }
+    }
+}
+
+/// Computes the exact half-open `zonda-time` overlap `TimeRange` between `from_clip` and
+/// `to_clip`, rejecting non-overlapping pairs.
+pub fn ClipTransitionBinding.overlap_range(from_clip: Clip, to_clip: Clip) -> zonda.time.TimeRange fails { DocError } {
+    let from_range = from_clip.timeline_range()?
+    let to_range = to_clip.timeline_range()?
+    let start = if from_range.start >= to_range.start { from_range.start } else { to_range.start }
+    let end = if from_range.end <= to_range.end { from_range.end } else { to_range.end }
+    if start >= end {
+        fail .InvalidField {
+            field: "shader_transition",
+            reason: "transition clips must have a strictly positive zonda-time overlap",
+        }
+    }
+    try { zonda.time.TimeRange.new(start, end)? } catch { te => fail .Time(te) }
+}
+
+/// Serialized payload stored under `Project.ext["zonda.shader_effects"]`.
+@derive(Eq, Show)
+pub struct AppliedShaderEffectsExt {
+    pub schema_version: u32 = SHADER_EFFECTS_EXT_SCHEMA_VERSION
+    pub shaders: Map<str, ShaderAsset> = Map.new()
+    pub layer_filters: Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>> = Map.new()
+    pub clip_filters: Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>> = Map.new()
+    pub transitions: Map<str, Vec<ClipTransitionBinding>> = Map.new()
+}
+
+pub fn AppliedShaderEffectsExt.default() -> AppliedShaderEffectsExt {
+    AppliedShaderEffectsExt {
+        schema_version: SHADER_EFFECTS_EXT_SCHEMA_VERSION,
+        shaders: Map.new(),
+        layer_filters: Map.new(),
+        clip_filters: Map.new(),
+        transitions: Map.new(),
+    }
+}
+
+priv fn validate_filter_chain(
+    bindings: [ShaderFilterBinding],
+    shaders: Map<str, ShaderAsset>,
+) fails { DocError } {
+    if bindings.len > MAX_FILTERS_PER_TARGET {
+        fail .InvalidField {
+            field: "shader_filter",
+            reason: "target exceeds maximum allowed chained shader filters",
+        }
+    }
+    let seen_ids: Set<str> = Set.new()
+    for binding in bindings {
+        binding.validate(shaders)?
+        if !seen_ids.insert(binding.id.clone()) {
+            fail .InvalidField {
+                field: "shader_filter",
+                reason: "duplicate filter binding id on target",
+            }
+        }
+    }
+}
+
+/// Validates all shader assets and filter/transition structure without requiring a Project.
+pub fn AppliedShaderEffectsExt.validate_structure(ext: AppliedShaderEffectsExt) fails { DocError } {
+    if ext.schema_version != SHADER_EFFECTS_EXT_SCHEMA_VERSION {
+        fail .InvalidField {
+            field: "ext.zonda.shader_effects.schema_version",
+            reason: "unsupported shader_effects extension schema_version",
+        }
+    }
+    if ext.shaders.len() > MAX_SHADER_ASSETS {
+        fail .InvalidField {
+            field: "ext.zonda.shader_effects.shaders",
+            reason: "project exceeds maximum allowed runtime shader assets",
+        }
+    }
+    for key in sorted_keys(ext.shaders) {
+        let .Some(asset) = ext.shaders.get_view(key) else { continue }
+        if key != asset.id {
+            fail .InvalidField {
+                field: "ext.zonda.shader_effects.shaders",
+                reason: "shaders map key must match ShaderAsset.id",
+            }
+        }
+        asset.validate()?
+    }
+
+    let total_targets: u64 = 0
+    for comp_id in sorted_keys(ext.layer_filters) {
+        validate_identifier(comp_id, "shader_filter.composition_id")?
+        let .Some(pages) = ext.layer_filters.get_view(comp_id) else { continue }
+        for page_id in sorted_keys(pages) {
+            validate_identifier(page_id, "shader_filter.page_id")?
+            let .Some(layers) = pages.get_view(page_id) else { continue }
+            for layer_id in sorted_keys(layers) {
+                validate_identifier(layer_id, "shader_filter.layer_id")?
+                total_targets += 1
+                if total_targets > MAX_FILTER_TARGETS {
+                    fail .InvalidField {
+                        field: "ext.zonda.shader_effects.layer_filters",
+                        reason: "project exceeds maximum allowed filtered targets",
+                    }
+                }
+                let .Some(bindings) = layers.get_view(layer_id) else { continue }
+                validate_filter_chain(bindings.view_of(), ext.shaders)?
+            }
+        }
+    }
+
+    for comp_id in sorted_keys(ext.clip_filters) {
+        validate_identifier(comp_id, "shader_filter.composition_id")?
+        let .Some(tracks) = ext.clip_filters.get_view(comp_id) else { continue }
+        for track_id in sorted_keys(tracks) {
+            validate_identifier(track_id, "shader_filter.track_id")?
+            let .Some(clips) = tracks.get_view(track_id) else { continue }
+            for clip_id in sorted_keys(clips) {
+                validate_identifier(clip_id, "shader_filter.clip_id")?
+                total_targets += 1
+                if total_targets > MAX_FILTER_TARGETS {
+                    fail .InvalidField {
+                        field: "ext.zonda.shader_effects.clip_filters",
+                        reason: "project exceeds maximum allowed filtered targets",
+                    }
+                }
+                let .Some(bindings) = clips.get_view(clip_id) else { continue }
+                validate_filter_chain(bindings.view_of(), ext.shaders)?
+            }
+        }
+    }
+
+    for comp_id in sorted_keys(ext.transitions) {
+        validate_identifier(comp_id, "shader_transition.composition_id")?
+        let .Some(list) = ext.transitions.get_view(comp_id) else { continue }
+        if list.len() > MAX_TRANSITIONS_PER_COMPOSITION {
+            fail .InvalidField {
+                field: "ext.zonda.shader_effects.transitions",
+                reason: "composition exceeds maximum allowed clip transitions",
+            }
+        }
+        let seen_ids: Set<str> = Set.new()
+        for tr in list.view_of() {
+            tr.validate_structure()?
+            if !seen_ids.insert(tr.id.clone()) {
+                fail .InvalidField {
+                    field: "ext.zonda.shader_effects.transitions",
+                    reason: "duplicate transition id within composition",
+                }
+            }
+            let .Some(asset) = ext.shaders.get_view(tr.shader_id) else {
+                fail .MissingReference { kind: "shader", id: tr.shader_id.clone() }
+            }
+            if !(asset.kind is .Transition) {
+                fail .InvalidField {
+                    field: "shader_transition.shader_id",
+                    reason: "transition binding must reference a shader with kind `transition`",
+                }
+            }
+            let _ = asset.resolve_uniform_params(tr.params)?
+        }
+    }
+}
+
+@derive(Eq, Hash)
+priv struct TransitionClipKey {
+    track_id: str
+    clip_id: str
+}
+
+/// Validates every shader asset, filter target, and clip transition overlap against `project`.
+pub fn AppliedShaderEffectsExt.validate_for_project(
+    ext: AppliedShaderEffectsExt,
+    project: Project,
+) fails { DocError } {
+    ext.validate_structure()?
+
+    for comp_id in sorted_keys(ext.layer_filters) {
+        let .Some(pages) = ext.layer_filters.get_view(comp_id) else { continue }
+        let .Some(comp) = project.compositions.get_view(comp_id) else {
+            fail .MissingReference { kind: "composition", id: comp_id.clone() }
+        }
+        let raw_pages = match comp.body {
+            .Static { raw_pages } => raw_pages.clone(),
+            .Timed { .. } => fail .InvalidField {
+                field: "ext.zonda.shader_effects.layer_filters",
+                reason: "layer filter bindings require a static composition",
+            },
+        }
+        let comp_pages = inspect_static_pages(raw_pages)?
+        for page_id in sorted_keys(pages) {
+            let .Some(layers) = pages.get_view(page_id) else { continue }
+            let found_page: Option<u64> = .None
+            for pi in 0..comp_pages.len() {
+                if comp_pages[pi].id == page_id {
+                    found_page = .Some(pi)
+                    break
+                }
+            }
+            let .Some(page_idx) = found_page else {
+                fail .MissingReference { kind: "page", id: page_id.clone() }
+            }
+            for layer_id in sorted_keys(layers) {
+                let has_layer = for l in comp_pages[page_idx].layers {
+                    if l.id == layer_id { break true }
+                } else {
+                    false
+                }
+                if !has_layer {
+                    fail .MissingReference { kind: "layer", id: layer_id.clone() }
+                }
+            }
+        }
+    }
+
+    for comp_id in sorted_keys(ext.clip_filters) {
+        let .Some(tracks) = ext.clip_filters.get_view(comp_id) else { continue }
+        let .Some(comp) = project.compositions.get_view(comp_id) else {
+            fail .MissingReference { kind: "composition", id: comp_id.clone() }
+        }
+        let timeline = match comp.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => fail .InvalidField {
+                field: "ext.zonda.shader_effects.clip_filters",
+                reason: "clip filter bindings require a timed composition",
+            },
+        }
+        for track_id in sorted_keys(tracks) {
+            let .Some(clips) = tracks.get_view(track_id) else { continue }
+            let found_track: Option<u64> = .None
+            for ti in 0..timeline.tracks.len() {
+                if timeline.tracks[ti].id == track_id {
+                    found_track = .Some(ti)
+                    break
+                }
+            }
+            let .Some(track_idx) = found_track else {
+                fail .MissingReference { kind: "track", id: track_id.clone() }
+            }
+            for clip_id in sorted_keys(clips) {
+                let has_clip = for c in timeline.tracks[track_idx].clips {
+                    if c.id == clip_id { break true }
+                } else {
+                    false
+                }
+                if !has_clip {
+                    fail .MissingReference { kind: "clip", id: clip_id.clone() }
+                }
+            }
+        }
+    }
+
+    for comp_id in sorted_keys(ext.transitions) {
+        let .Some(list) = ext.transitions.get_view(comp_id) else { continue }
+        let .Some(comp) = project.compositions.get_view(comp_id) else {
+            fail .MissingReference { kind: "composition", id: comp_id.clone() }
+        }
+        let timeline = match comp.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => fail .InvalidField {
+                field: "ext.zonda.shader_effects.transitions",
+                reason: "clip transitions require a timed composition",
+            },
+        }
+        let active_clip_windows: Map<TransitionClipKey, Vec<zonda.time.TimeRange>> = Map.new()
+        for tr in list.view_of() {
+            let from_ti = find_track_index(timeline.tracks, tr.from_track_id)?
+            let to_ti = find_track_index(timeline.tracks, tr.to_track_id)?
+            validate_transition_track_kind(timeline.tracks[from_ti].kind)?
+            validate_transition_track_kind(timeline.tracks[to_ti].kind)?
+            let from_ci = find_clip_index(timeline.tracks[from_ti].clips, tr.from_clip_id)?
+            let to_ci = find_clip_index(timeline.tracks[to_ti].clips, tr.to_clip_id)?
+            let overlap = ClipTransitionBinding.overlap_range(
+                timeline.tracks[from_ti].clips[from_ci],
+                timeline.tracks[to_ti].clips[to_ci],
+            )?
+            if tr.enabled {
+                let k1 = TransitionClipKey { track_id: tr.from_track_id.clone(), clip_id: tr.from_clip_id.clone() }
+                let k2 = TransitionClipKey { track_id: tr.to_track_id.clone(), clip_id: tr.to_clip_id.clone() }
+                record_active_transition_window(mut active_clip_windows, move k1, overlap)?
+                record_active_transition_window(mut active_clip_windows, move k2, overlap)?
+            }
+        }
+    }
+}
+
+priv fn find_track_index(tracks: Vec<Track>, track_id: str) -> u64 fails { DocError } {
+    for i in 0..tracks.len() {
+        if tracks[i].id == track_id { return i }
+    }
+    fail .MissingReference { kind: "track", id: track_id.clone() }
+}
+
+priv fn find_clip_index(clips: Vec<Clip>, clip_id: str) -> u64 fails { DocError } {
+    for i in 0..clips.len() {
+        if clips[i].id == clip_id { return i }
+    }
+    fail .MissingReference { kind: "clip", id: clip_id.clone() }
+}
+
+priv fn validate_transition_track_kind(kind: TrackKind) fails { DocError } {
+    match kind {
+        .Video | .Overlay => {},
+        .Caption => fail .InvalidField {
+            field: "shader_transition",
+            reason: "clip transitions require video or overlay visual tracks",
+        },
+    }
+}
+
+priv fn record_active_transition_window(
+    mut windows_map: Map<TransitionClipKey, Vec<zonda.time.TimeRange>>,
+    move key: TransitionClipKey,
+    overlap: zonda.time.TimeRange,
+) fails { DocError } {
+    let existing = windows_map.lookup(key) ?? []
+    for prev in existing {
+        if prev.intersects(overlap) {
+            fail .InvalidField {
+                field: "ext.zonda.shader_effects.transitions",
+                reason: "conflicting overlapping transitions reference the same clip",
+            }
+        }
+    }
+    existing.push(overlap)
+    windows_map.insert(move key, move existing)
+}
+
+/// Reads and structurally validates `Project.ext["zonda.shader_effects"]`, if present.
+pub fn read_shader_effects_ext(project: Project) -> Option<AppliedShaderEffectsExt> fails { DocError } {
+    let .Some(raw) = project.ext.lookup(SHADER_EFFECTS_EXT_NAMESPACE) else {
+        return .None
+    }
+    let decoded = try decode_shader_effects_ext_from_str(raw)
+    let parsed = match decoded {
+        .Ok(v) => v,
+        .Err(_) => fail .InvalidField {
+            field: "ext.zonda.shader_effects",
+            reason: "malformed shader_effects extension payload",
+        },
+    }
+    parsed.validate_structure()?
+    .Some(move parsed)
+}
+
+/// Validates and writes `ext` into `Project.ext["zonda.shader_effects"]` deterministically.
+pub fn write_shader_effects_ext(
+    mut project: Project,
+    ext: AppliedShaderEffectsExt,
+) fails { DocError } {
+    ext.validate_for_project(project)?
+    let w = std.json.Writer.new()
+    write_shader_effects_ext_inner(ext, true, mut w)
+    let compact = w.finish()
+    let r = JsonReader.new(compact)
+    let canonical = r.read_canonical_value()?
+    project.ext.insert(SHADER_EFFECTS_EXT_NAMESPACE.clone(), move canonical)
+}
+
+/// Validates a project-relative POSIX shader path strictly inside `assets/` or `plugins/` ending
+/// with `.wgsl` (rejecting traversal, backslashes, NUL bytes, and absolute paths).
+pub fn validate_relative_shader_path(rel_path: str) fails { DocError } {
+    if rel_path.is_empty()
+        || rel_path.len() > MAX_SHADER_PATH_BYTES
+        || contains_nul(rel_path)
+        || rel_path.contains("\\")
+        || rel_path.starts_with("/")
+    {
+        fail .PathTraversal { path: rel_path.clone() }
+    }
+    if !rel_path.ends_with(".wgsl") {
+        fail .InvalidField {
+            field: "shader.source.path",
+            reason: "runtime shader asset path must end with `.wgsl`",
+        }
+    }
+    validate_no_traversal_str(rel_path)?
+
+    let seg_count: u64 = 0
+    let normal_after_root: u64 = 0
+    let saw_first_raw = false
+    let n = rel_path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && rel_path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && rel_path.byte(i) != '/' { i += 1 }
+        let seg = "${rel_path[start..i]}"
+        if !saw_first_raw {
+            saw_first_raw = true
+            if seg == "." { fail .PathTraversal { path: rel_path.clone() } }
+        }
+        if seg == ".." { fail .PathTraversal { path: rel_path.clone() } }
+        if seg == "." { continue }
+        if seg_count == 0 {
+            if seg != ASSETS_DIR_NAME && seg != PLUGINS_SHADER_ROOT_NAME {
+                fail .PathTraversal { path: rel_path.clone() }
+            }
+        } else {
+            if is_blank(seg) || contains_control(seg) {
+                fail .PathTraversal { path: rel_path.clone() }
+            }
+            normal_after_root += 1
+        }
+        seg_count += 1
+    }
+    if seg_count == 0 || normal_after_root == 0 {
+        fail .PathTraversal { path: rel_path.clone() }
+    }
+}
+
+/// Enforces pre-parse byte-size, non-empty, NUL-byte, line-count, and delimiter-nesting bounds
+/// on untrusted WGSL text.
+pub fn validate_wgsl_text_bounds(source: str, max_bytes: u64) fails { DocError } {
+    let n = source.len()
+    if n > max_bytes {
+        fail .FileTooLarge { actual: n, max: max_bytes }
+    }
+    if n == 0 || is_blank(source) {
+        fail .InvalidField {
+            field: "shader.wgsl",
+            reason: "WGSL shader source cannot be empty",
+        }
+    }
+    if contains_nul(source) {
+        fail .InvalidField {
+            field: "shader.wgsl",
+            reason: "WGSL shader source cannot contain NUL bytes",
+        }
+    }
+    let newlines: u64 = 0
+    for i in 0..n {
+        if source.byte(i) == '\n' { newlines += 1 }
+    }
+    if newlines + 1 > MAX_WGSL_SHADER_LINES {
+        fail .InvalidField {
+            field: "shader.wgsl",
+            reason: "WGSL shader source exceeds maximum line count",
+        }
+    }
+    let depth: u64 = 0
+    for i in 0..n {
+        let b = source.byte(i)
+        if b == '(' || b == '{' || b == '[' {
+            depth += 1
+            if depth > MAX_WGSL_NESTING_DEPTH {
+                fail .NestingTooDeep { max_depth: MAX_WGSL_NESTING_DEPTH }
+            }
+        } else if b == ')' || b == '}' || b == ']' {
+            if depth > 0 { depth -= 1 }
+        }
+    }
+}
+
+priv fn validate_sha256_hex(digest: str, field: str) fails { DocError } {
+    if digest.len() != 64 {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "sha256 must be a 64-character lowercase hex digest",
+        }
+    }
+    for i in 0..64u64 {
+        let b = digest.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "sha256 must be a 64-character lowercase hex digest",
+            }
+        }
+    }
+}
+
+// --- Pure FIPS 180-4 SHA-256 (lowercase 64-char hex digest) ---
+
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+/// Computes the lowercase 64-character SHA-256 hex digest of `bytes`.
+pub fn sha256_bytes(bytes: [u8]) -> str {
+    let k: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    let h0 = 0x6a09e667u32
+    let h1 = 0xbb67ae85u32
+    let h2 = 0x3c6ef372u32
+    let h3 = 0xa54ff53au32
+    let h4 = 0x510e527fu32
+    let h5 = 0x9b05688cu32
+    let h6 = 0x1f83d9abu32
+    let h7 = 0x5be0cd19u32
+
+    let msg_len = bytes.len
+    let bit_len = msg_len * 8
+    let pad_len = ((56u64 + 64u64) - ((msg_len + 1) % 64)) % 64
+    let total_len = msg_len + 1 + pad_len + 8
+    let padded: Vec<u8> = Vec.with_capacity(total_len)
+    for b in bytes { padded.push(b) }
+    padded.push(0x80u8)
+    for _ in 0..pad_len { padded.push(0u8) }
+    for shift_idx in 0..8u64 {
+        let shift = (7u64 - shift_idx) * 8u64
+        padded.push(((bit_len >> shift) & 0xFFu64).to_u8())
+    }
+
+    let w: [u32; 64] = [0u32; 64]
+    let off: u64 = 0
+    while off < total_len {
+        for i in 0..16u64 {
+            let p = off + i * 4
+            w[i] = (padded[p].to_u32() << 24u32)
+                | (padded[p + 1].to_u32() << 16u32)
+                | (padded[p + 2].to_u32() << 8u32)
+                | padded[p + 3].to_u32()
+        }
+        for i in 16..64u64 {
+            let x = w[i - 15]
+            let s0 = rotr32(x, 7u32) ^ rotr32(x, 18u32) ^ (x >> 3u32)
+            let y = w[i - 2]
+            let s1 = rotr32(y, 17u32) ^ rotr32(y, 19u32) ^ (y >> 10u32)
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let hh = h7
+        for i in 0..64u64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(k[i]).wrapping_add(w[i])
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = s0.wrapping_add(maj)
+            hh = g
+            g = f
+            f = e
+            e = d.wrapping_add(t1)
+            d = c
+            c = b
+            b = a
+            a = t1.wrapping_add(t2)
+        }
+        h0 = h0.wrapping_add(a)
+        h1 = h1.wrapping_add(b)
+        h2 = h2.wrapping_add(c)
+        h3 = h3.wrapping_add(d)
+        h4 = h4.wrapping_add(e)
+        h5 = h5.wrapping_add(f)
+        h6 = h6.wrapping_add(g)
+        h7 = h7.wrapping_add(hh)
+        off += 64
+    }
+
+    let hex_digits = "0123456789abcdef"
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let out = ""
+    for wi in 0..8u64 {
+        let word = words[wi]
+        for nib in 0..8u64 {
+            let shift = ((7u64 - nib) * 4u64).to_u32()
+            let v = ((word >> shift) & 0xFu32).to_u64()
+            out.push(hex_digits[v..(v + 1)])
+        }
+    }
+    out
+}
+
+// --- JSON decoding and encoding ---
+
+priv fn read_u8(mut r: JsonReader) -> u8 fails { DocError } {
+    let v = r.read_u64()?
+    if v > 255 { fail malformed(.Data, "u8 out of range") }
+    v.to_u8()
+}
+
+priv fn read_opt_f32(mut r: JsonReader) -> Option<f32> fails { DocError } {
+    if r.peek() is .Some('n') {
+        r.skip_any_value()?
+        return .None
+    }
+    .Some(r.read_f32()?)
+}
+
+priv fn read_f32_fixed2(mut r: JsonReader) -> [f32; 2] fails { DocError } {
+    r.begin_array()?
+    if !r.next_elem(true)? { fail malformed(.Data, "expected array of length 2") }
+    let a0 = r.read_f32()?
+    if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 2") }
+    let a1 = r.read_f32()?
+    if r.next_elem(false)? { fail malformed(.Data, "expected array of length 2") }
+    [a0, a1]
+}
+
+priv fn read_f32_fixed3(mut r: JsonReader) -> [f32; 3] fails { DocError } {
+    r.begin_array()?
+    if !r.next_elem(true)? { fail malformed(.Data, "expected array of length 3") }
+    let a0 = r.read_f32()?
+    if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 3") }
+    let a1 = r.read_f32()?
+    if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 3") }
+    let a2 = r.read_f32()?
+    if r.next_elem(false)? { fail malformed(.Data, "expected array of length 3") }
+    [a0, a1, a2]
+}
+
+priv fn read_f32_fixed4(mut r: JsonReader) -> [f32; 4] fails { DocError } {
+    r.begin_array()?
+    if !r.next_elem(true)? { fail malformed(.Data, "expected array of length 4") }
+    let a0 = r.read_f32()?
+    if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 4") }
+    let a1 = r.read_f32()?
+    if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 4") }
+    let a2 = r.read_f32()?
+    if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 4") }
+    let a3 = r.read_f32()?
+    if r.next_elem(false)? { fail malformed(.Data, "expected array of length 4") }
+    [a0, a1, a2, a3]
+}
+
+priv fn decode_shader_source(mut r: JsonReader) -> ShaderSource fails { DocError } {
+    r.begin_object()?
+    let storage: Option<str> = .None
+    let path: Option<str> = .None
+    let wgsl: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "storage" => {
+                if storage is .Some(_) { fail malformed(.Data, "duplicate field `storage`") }
+                storage = .Some(r.read_str()?)
+            },
+            "path" => {
+                if path is .Some(_) { fail malformed(.Data, "duplicate field `path`") }
+                path = .Some(r.read_str()?)
+            },
+            "wgsl" => {
+                if wgsl is .Some(_) { fail malformed(.Data, "duplicate field `wgsl`") }
+                wgsl = .Some(r.read_str()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(st) = storage else { fail malformed(.Data, "missing field `storage`") }
+    match st {
+        "asset_file" => {
+            if wgsl is .Some(_) { fail malformed(.Data, "unknown field `wgsl`") }
+            let .Some(p) = path else { fail malformed(.Data, "missing field `path`") }
+            .AssetFile { path: move p }
+        },
+        "inline" => {
+            if path is .Some(_) { fail malformed(.Data, "unknown field `path`") }
+            let .Some(w) = wgsl else { fail malformed(.Data, "missing field `wgsl`") }
+            .Inline { wgsl: move w }
+        },
+        _ => fail malformed(.Data, "unknown ShaderSource variant `$st`"),
+    }
+}
+
+priv fn write_shader_source(s: ShaderSource, mut w: std.json.Writer) {
+    w.begin_object()
+    match s {
+        .AssetFile { path } => {
+            w.field_str("storage", "asset_file")
+            w.field_str("path", path)
+        },
+        .Inline { wgsl } => {
+            w.field_str("storage", "inline")
+            w.field_str("wgsl", wgsl)
+        },
+    }
+    w.end_object()
+}
+
+priv fn decode_shader_param_payload(tag: str, mut r: JsonReader) -> ShaderParamValue fails { DocError } {
+    match tag {
+        "float" => .Float(r.read_f32()?),
+        "vec2" => .Vec2(read_f32_fixed2(mut r)?),
+        "vec3" => .Vec3(read_f32_fixed3(mut r)?),
+        "vec4" => .Vec4(read_f32_fixed4(mut r)?),
+        "color" => .Color(decode_color_rgba(mut r)?),
+        _ => fail malformed(.Data, "unknown ShaderParamValue variant `$tag`"),
+    }
+}
+
+priv fn check_shader_param_tag(s: str) -> str fails { DocError } {
+    match s {
+        "float" | "vec2" | "vec3" | "vec4" | "color" => s.clone(),
+        _ => fail malformed(.Data, "unknown ShaderParamValue variant `$s`"),
+    }
+}
+
+pub fn decode_shader_param_value(mut r: JsonReader) -> ShaderParamValue fails { DocError } {
+    r.begin_object()?
+    let tag: Option<str> = .None
+    let seen_value = false
+    let decoded_value: Option<ShaderParamValue> = .None
+    let raw_value: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "type" => {
+                if tag is .Some(_) { fail malformed(.Data, "duplicate field `type`") }
+                tag = .Some(check_shader_param_tag(r.read_str()?)?)
+            },
+            "value" => {
+                if seen_value { fail malformed(.Data, "duplicate field `value`") }
+                seen_value = true
+                match tag {
+                    .Some(t) => { decoded_value = .Some(decode_shader_param_payload(t, mut r)?) },
+                    .None => { raw_value = .Some(r.read_raw_value()?) },
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tv) = tag else { fail malformed(.Data, "missing field `type`") }
+    if decoded_value is .Some(v) { return v }
+    let .Some(raw) = raw_value else { fail malformed(.Data, "missing field `value`") }
+    let sub = JsonReader.new(raw)
+    let v = decode_shader_param_payload(tv, mut sub)?
+    sub.expect_eof()?
+    v
+}
+
+priv fn write_fx_f32(v: f32, as_value: bool, mut w: std.json.Writer) {
+    if as_value { w.f64(v.to_f64()) } else { w.f32(v) }
+}
+
+priv fn write_fx_field_f32(name: str, v: f32, as_value: bool, mut w: std.json.Writer) {
+    if as_value { w.field_f64(name, v.to_f64()) } else { w.field_f32(name, v) }
+}
+
+priv fn write_fx_color_rgba(c: ColorRgba, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    write_fx_field_f32("r", c.r, as_value, mut w)
+    write_fx_field_f32("g", c.g, as_value, mut w)
+    write_fx_field_f32("b", c.b, as_value, mut w)
+    write_fx_field_f32("a", c.a, as_value, mut w)
+    w.end_object()
+}
+
+pub fn write_shader_param_value(v: ShaderParamValue, mut w: std.json.Writer) {
+    write_shader_param_value_inner(v, false, mut w)
+}
+
+priv fn write_shader_param_value_inner(v: ShaderParamValue, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("type", v.type_name())
+    match v {
+        .Float(x) => write_fx_field_f32("value", x, as_value, mut w),
+        .Vec2(arr) => {
+            w.key("value")
+            w.begin_array()
+            write_fx_f32(arr[0], as_value, mut w)
+            write_fx_f32(arr[1], as_value, mut w)
+            w.end_array()
+        },
+        .Vec3(arr) => {
+            w.key("value")
+            w.begin_array()
+            write_fx_f32(arr[0], as_value, mut w)
+            write_fx_f32(arr[1], as_value, mut w)
+            write_fx_f32(arr[2], as_value, mut w)
+            w.end_array()
+        },
+        .Vec4(arr) => {
+            w.key("value")
+            w.begin_array()
+            write_fx_f32(arr[0], as_value, mut w)
+            write_fx_f32(arr[1], as_value, mut w)
+            write_fx_f32(arr[2], as_value, mut w)
+            write_fx_f32(arr[3], as_value, mut w)
+            w.end_array()
+        },
+        .Color(c) => {
+            w.key("value")
+            write_fx_color_rgba(c, as_value, mut w)
+        },
+    }
+    w.end_object()
+}
+
+priv fn decode_shader_param_spec(mut r: JsonReader) -> ShaderParamSpec fails { DocError } {
+    r.begin_object()?
+    let name: Option<str> = .None
+    let slot: Option<u8> = .None
+    let seen_component = false
+    let component: u8 = 0u8
+    let default_val: Option<ShaderParamValue> = .None
+    let seen_min = false
+    let min_val: Option<f32> = .None
+    let seen_max = false
+    let max_val: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "slot" => {
+                if slot is .Some(_) { fail malformed(.Data, "duplicate field `slot`") }
+                slot = .Some(read_u8(mut r)?)
+            },
+            "component" => {
+                if seen_component { fail malformed(.Data, "duplicate field `component`") }
+                seen_component = true
+                component = read_u8(mut r)?
+            },
+            "default" => {
+                if default_val is .Some(_) { fail malformed(.Data, "duplicate field `default`") }
+                default_val = .Some(decode_shader_param_value(mut r)?)
+            },
+            "min" => {
+                if seen_min { fail malformed(.Data, "duplicate field `min`") }
+                seen_min = true
+                min_val = read_opt_f32(mut r)?
+            },
+            "max" => {
+                if seen_max { fail malformed(.Data, "duplicate field `max`") }
+                seen_max = true
+                max_val = read_opt_f32(mut r)?
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(nv) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(sv) = slot else { fail malformed(.Data, "missing field `slot`") }
+    let .Some(dv) = default_val else { fail malformed(.Data, "missing field `default`") }
+    ShaderParamSpec {
+        name: move nv,
+        slot: sv,
+        component,
+        default: dv,
+        min: min_val,
+        max: max_val,
+    }
+}
+
+priv fn write_shader_param_spec(spec: ShaderParamSpec, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("name", spec.name)
+    w.field_u64("slot", spec.slot.to_u64())
+    w.field_u64("component", spec.component.to_u64())
+    w.key("default")
+    write_shader_param_value_inner(spec.default, as_value, mut w)
+    if spec.min is .Some(lo) { write_fx_field_f32("min", lo, as_value, mut w) }
+    if spec.max is .Some(hi) { write_fx_field_f32("max", hi, as_value, mut w) }
+    w.end_object()
+}
+
+priv fn decode_shader_asset(mut r: JsonReader) -> ShaderAsset fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let kind: Option<ShaderKind> = .None
+    let source: Option<ShaderSource> = .None
+    let seen_sha = false
+    let sha256: Option<str> = .None
+    let seen_params = false
+    let params: Vec<ShaderParamSpec> = []
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(parse_shader_kind(r.read_str()?)?)
+            },
+            "source" => {
+                if source is .Some(_) { fail malformed(.Data, "duplicate field `source`") }
+                source = .Some(decode_shader_source(mut r)?)
+            },
+            "sha256" => {
+                if seen_sha { fail malformed(.Data, "duplicate field `sha256`") }
+                seen_sha = true
+                sha256 = read_opt_str(mut r)?
+            },
+            "params" => {
+                if seen_params { fail malformed(.Data, "duplicate field `params`") }
+                seen_params = true
+                r.begin_array()?
+                let first_p = true
+                while r.next_elem(first_p)? {
+                    first_p = false
+                    params.push(decode_shader_param_spec(mut r)?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(kv) = kind else { fail malformed(.Data, "missing field `kind`") }
+    let .Some(srcv) = source else { fail malformed(.Data, "missing field `source`") }
+    ShaderAsset {
+        id: move idv,
+        name: move nv,
+        kind: kv,
+        source: move srcv,
+        sha256: move sha256,
+        params: move params,
+    }
+}
+
+priv fn write_shader_asset(a: ShaderAsset, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", a.id)
+    w.field_str("name", a.name)
+    w.field_str("kind", a.kind.as_str())
+    w.key("source")
+    write_shader_source(a.source, mut w)
+    if a.sha256 is .Some(s) { w.field_str("sha256", s) }
+    if !a.params.is_empty() {
+        w.key("params")
+        w.begin_array()
+        for spec in a.params { write_shader_param_spec(spec, as_value, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn read_shader_params_map(mut r: JsonReader) -> Map<str, ShaderParamValue> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, ShaderParamValue> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        let val = decode_shader_param_value(mut r)?
+        out.insert(move key, val)
+    }
+    out
+}
+
+priv fn write_shader_params_map_opt(map: Map<str, ShaderParamValue>, as_value: bool, mut w: std.json.Writer) {
+    if map.len() == 0 { return () }
+    w.key("params")
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(v) = map.lookup(k) else { continue }
+        w.key(k)
+        write_shader_param_value_inner(v, as_value, mut w)
+    }
+    w.end_object()
+}
+
+priv fn decode_shader_filter_binding(mut r: JsonReader) -> ShaderFilterBinding fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let shader_id: Option<str> = .None
+    let seen_enabled = false
+    let enabled = true
+    let seen_params = false
+    let params: Map<str, ShaderParamValue> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "shader_id" => {
+                if shader_id is .Some(_) { fail malformed(.Data, "duplicate field `shader_id`") }
+                shader_id = .Some(r.read_str()?)
+            },
+            "enabled" => {
+                if seen_enabled { fail malformed(.Data, "duplicate field `enabled`") }
+                seen_enabled = true
+                enabled = r.read_bool()?
+            },
+            "params" => {
+                if seen_params { fail malformed(.Data, "duplicate field `params`") }
+                seen_params = true
+                params = read_shader_params_map(mut r)?
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(sidv) = shader_id else { fail malformed(.Data, "missing field `shader_id`") }
+    ShaderFilterBinding { id: move idv, shader_id: move sidv, enabled, params: move params }
+}
+
+priv fn write_shader_filter_binding(b: ShaderFilterBinding, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", b.id)
+    w.field_str("shader_id", b.shader_id)
+    w.field_bool("enabled", b.enabled)
+    write_shader_params_map_opt(b.params, as_value, mut w)
+    w.end_object()
+}
+
+priv fn decode_clip_transition_binding(mut r: JsonReader) -> ClipTransitionBinding fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let from_track_id: Option<str> = .None
+    let from_clip_id: Option<str> = .None
+    let to_track_id: Option<str> = .None
+    let to_clip_id: Option<str> = .None
+    let shader_id: Option<str> = .None
+    let seen_enabled = false
+    let enabled = true
+    let seen_params = false
+    let params: Map<str, ShaderParamValue> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "from_track_id" => {
+                if from_track_id is .Some(_) { fail malformed(.Data, "duplicate field `from_track_id`") }
+                from_track_id = .Some(r.read_str()?)
+            },
+            "from_clip_id" => {
+                if from_clip_id is .Some(_) { fail malformed(.Data, "duplicate field `from_clip_id`") }
+                from_clip_id = .Some(r.read_str()?)
+            },
+            "to_track_id" => {
+                if to_track_id is .Some(_) { fail malformed(.Data, "duplicate field `to_track_id`") }
+                to_track_id = .Some(r.read_str()?)
+            },
+            "to_clip_id" => {
+                if to_clip_id is .Some(_) { fail malformed(.Data, "duplicate field `to_clip_id`") }
+                to_clip_id = .Some(r.read_str()?)
+            },
+            "shader_id" => {
+                if shader_id is .Some(_) { fail malformed(.Data, "duplicate field `shader_id`") }
+                shader_id = .Some(r.read_str()?)
+            },
+            "enabled" => {
+                if seen_enabled { fail malformed(.Data, "duplicate field `enabled`") }
+                seen_enabled = true
+                enabled = r.read_bool()?
+            },
+            "params" => {
+                if seen_params { fail malformed(.Data, "duplicate field `params`") }
+                seen_params = true
+                params = read_shader_params_map(mut r)?
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(ftid) = from_track_id else { fail malformed(.Data, "missing field `from_track_id`") }
+    let .Some(fcid) = from_clip_id else { fail malformed(.Data, "missing field `from_clip_id`") }
+    let .Some(ttid) = to_track_id else { fail malformed(.Data, "missing field `to_track_id`") }
+    let .Some(tcid) = to_clip_id else { fail malformed(.Data, "missing field `to_clip_id`") }
+    let .Some(sidv) = shader_id else { fail malformed(.Data, "missing field `shader_id`") }
+    ClipTransitionBinding {
+        id: move idv,
+        from_track_id: move ftid,
+        from_clip_id: move fcid,
+        to_track_id: move ttid,
+        to_clip_id: move tcid,
+        shader_id: move sidv,
+        enabled,
+        params: move params,
+    }
+}
+
+priv fn write_clip_transition_binding(tr: ClipTransitionBinding, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", tr.id)
+    w.field_str("from_track_id", tr.from_track_id)
+    w.field_str("from_clip_id", tr.from_clip_id)
+    w.field_str("to_track_id", tr.to_track_id)
+    w.field_str("to_clip_id", tr.to_clip_id)
+    w.field_str("shader_id", tr.shader_id)
+    w.field_bool("enabled", tr.enabled)
+    write_shader_params_map_opt(tr.params, as_value, mut w)
+    w.end_object()
+}
+
+priv fn read_nested_filter_map(
+    mut r: JsonReader,
+) -> Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>> = Map.new()
+    let first1 = true
+    while r.next_key(first1)? is .Some(k1) {
+        first1 = false
+        r.begin_object()?
+        let m2: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+        let first2 = true
+        while r.next_key(first2)? is .Some(k2) {
+            first2 = false
+            r.begin_object()?
+            let m3: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+            let first3 = true
+            while r.next_key(first3)? is .Some(k3) {
+                first3 = false
+                r.begin_array()?
+                let list: Vec<ShaderFilterBinding> = []
+                let first_b = true
+                while r.next_elem(first_b)? {
+                    first_b = false
+                    list.push(decode_shader_filter_binding(mut r)?)
+                }
+                m3.insert(move k3, move list)
+            }
+            m2.insert(move k2, move m3)
+        }
+        out.insert(move k1, move m2)
+    }
+    out
+}
+
+priv fn write_nested_filter_map_opt(
+    name: str,
+    map: Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>>,
+    as_value: bool,
+    mut w: std.json.Writer,
+) {
+    if map.len() == 0 { return () }
+    w.key(name)
+    w.begin_object()
+    for k1 in sorted_keys(map) {
+        let .Some(m2) = map.get_view(k1) else { continue }
+        w.key(k1)
+        w.begin_object()
+        for k2 in sorted_keys(m2) {
+            let .Some(m3) = m2.get_view(k2) else { continue }
+            w.key(k2)
+            w.begin_object()
+            for k3 in sorted_keys(m3) {
+                let .Some(list) = m3.get_view(k3) else { continue }
+                w.key(k3)
+                w.begin_array()
+                for b in list.view_of() { write_shader_filter_binding(b, as_value, mut w) }
+                w.end_array()
+            }
+            w.end_object()
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+pub fn decode_shader_effects_ext(mut r: JsonReader) -> AppliedShaderEffectsExt fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let seen_shaders = false
+    let shaders: Map<str, ShaderAsset> = Map.new()
+    let seen_layer_filters = false
+    let layer_filters: Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>> = Map.new()
+    let seen_clip_filters = false
+    let clip_filters: Map<str, Map<str, Map<str, Vec<ShaderFilterBinding>>>> = Map.new()
+    let seen_transitions = false
+    let transitions: Map<str, Vec<ClipTransitionBinding>> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(r.read_u32()?)
+            },
+            "shaders" => {
+                if seen_shaders { fail malformed(.Data, "duplicate field `shaders`") }
+                seen_shaders = true
+                r.begin_object()?
+                let first_s = true
+                while r.next_key(first_s)? is .Some(sk) {
+                    first_s = false
+                    let asset = decode_shader_asset(mut r)?
+                    shaders.insert(move sk, move asset)
+                }
+            },
+            "layer_filters" => {
+                if seen_layer_filters { fail malformed(.Data, "duplicate field `layer_filters`") }
+                seen_layer_filters = true
+                layer_filters = read_nested_filter_map(mut r)?
+            },
+            "clip_filters" => {
+                if seen_clip_filters { fail malformed(.Data, "duplicate field `clip_filters`") }
+                seen_clip_filters = true
+                clip_filters = read_nested_filter_map(mut r)?
+            },
+            "transitions" => {
+                if seen_transitions { fail malformed(.Data, "duplicate field `transitions`") }
+                seen_transitions = true
+                r.begin_object()?
+                let first_t = true
+                while r.next_key(first_t)? is .Some(ck) {
+                    first_t = false
+                    r.begin_array()?
+                    let list: Vec<ClipTransitionBinding> = []
+                    let first_tr = true
+                    while r.next_elem(first_tr)? {
+                        first_tr = false
+                        list.push(decode_clip_transition_binding(mut r)?)
+                    }
+                    transitions.insert(move ck, move list)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    AppliedShaderEffectsExt {
+        schema_version: sv,
+        shaders: move shaders,
+        layer_filters: move layer_filters,
+        clip_filters: move clip_filters,
+        transitions: move transitions,
+    }
+}
+
+pub fn decode_shader_effects_ext_from_str(text: str) -> AppliedShaderEffectsExt fails { DocError } {
+    let r = JsonReader.new(text)
+    let ext = decode_shader_effects_ext(mut r)?
+    r.expect_eof()?
+    ext
+}
+
+pub fn write_shader_effects_ext_json(ext: AppliedShaderEffectsExt, mut w: std.json.Writer) {
+    write_shader_effects_ext_inner(ext, false, mut w)
+}
+
+priv fn write_shader_effects_ext_inner(ext: AppliedShaderEffectsExt, as_value: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", ext.schema_version.to_u64())
+    if ext.shaders.len() > 0 {
+        w.key("shaders")
+        w.begin_object()
+        for k in sorted_keys(ext.shaders) {
+            let .Some(asset) = ext.shaders.get_view(k) else { continue }
+            w.key(k)
+            write_shader_asset(asset, as_value, mut w)
+        }
+        w.end_object()
+    }
+    write_nested_filter_map_opt("layer_filters", ext.layer_filters, as_value, mut w)
+    write_nested_filter_map_opt("clip_filters", ext.clip_filters, as_value, mut w)
+    if ext.transitions.len() > 0 {
+        w.key("transitions")
+        w.begin_object()
+        for k in sorted_keys(ext.transitions) {
+            let .Some(list) = ext.transitions.get_view(k) else { continue }
+            w.key(k)
+            w.begin_array()
+            for tr in list.view_of() { write_clip_transition_binding(tr, as_value, mut w) }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
