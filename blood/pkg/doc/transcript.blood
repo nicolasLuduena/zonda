@@ -1,0 +1,747 @@
+// `TranscriptWord`, `TranscriptDocument`, `TranscriptAsset`, and transcript asset persistence,
+// ported from `crates/zonda-doc/src/transcript.rs`.
+namespace zonda.doc
+
+/// Project subdirectory under `assets/` holding persisted transcript JSON files (`assets/transcripts/`).
+pub const TRANSCRIPTS_DIR_NAME: str = "transcripts"
+
+/// Current schema version for persisted transcript JSON documents.
+pub const TRANSCRIPT_SCHEMA_VERSION: u32 = 1
+
+/// Maximum byte size accepted when reading or writing a persisted transcript JSON asset (4 MiB).
+pub const MAX_TRANSCRIPT_BYTES: u64 = 4 * 1024 * 1024
+
+/// Maximum number of timed words accepted inside a single `TranscriptDocument`.
+pub const MAX_TRANSCRIPT_WORDS: u64 = 100_000
+
+/// Maximum UTF-8 byte length accepted for a single `TranscriptWord.text`.
+pub const MAX_TRANSCRIPT_WORD_BYTES: u64 = 256
+
+/// Single word/token timing entry inside a `TranscriptDocument` expressed in exact ticks.
+@derive(Eq, Show)
+pub struct TranscriptWord {
+    pub index: u32
+    pub text: str
+    pub start: zonda.time.Ticks
+    pub end: zonda.time.Ticks
+    pub confidence_bps: Option<u16> = .None
+}
+
+/// Canonical transcript JSON document persisted atomically under `<project>/assets/transcripts/`.
+@derive(Eq, Show)
+pub struct TranscriptDocument {
+    pub schema_version: u32
+    pub id: str
+    pub source_media_id: Option<str> = .None
+    pub language: str
+    pub words: Vec<TranscriptWord>
+}
+
+/// Reference record stored in `zonda.json` pointing to a persisted transcript JSON file.
+@derive(Eq, Show)
+pub struct TranscriptAsset {
+    pub id: str
+    pub source_media_id: Option<str> = .None
+    pub language: str
+    pub asset_path: str
+    pub sha256: str
+    pub size_bytes: u64
+    pub word_count: u32
+    pub duration: zonda.time.Ticks
+}
+
+/// Reads `null` or returns false without consuming anything else.
+pub fn doc_json_try_null(mut r: JsonReader) -> bool fails { DocError } {
+    r.skip_ws()
+    if r.at + 4 <= r.src.len()
+        && r.src.byte(r.at) == 'n'
+        && r.src.byte(r.at + 1) == 'u'
+        && r.src.byte(r.at + 2) == 'l'
+        && r.src.byte(r.at + 3) == 'l'
+    {
+        r.at += 4
+        return true
+    }
+    false
+}
+
+pub fn doc_json_read_opt_str(mut r: JsonReader) -> Option<str> fails { DocError } {
+    if doc_json_try_null(mut r)? { return .None }
+    .Some(r.read_str()?)
+}
+
+pub fn doc_json_read_opt_f32(mut r: JsonReader) -> Option<f32> fails { DocError } {
+    if doc_json_try_null(mut r)? { return .None }
+    .Some(r.read_f32()?)
+}
+
+pub fn doc_json_read_opt_u16(mut r: JsonReader) -> Option<u16> fails { DocError } {
+    if doc_json_try_null(mut r)? { return .None }
+    .Some(doc_json_read_u16(mut r)?)
+}
+
+pub fn doc_json_read_opt_ticks(mut r: JsonReader) -> Option<zonda.time.Ticks> fails { DocError } {
+    if doc_json_try_null(mut r)? { return .None }
+    .Some(zonda.time.Ticks.new(r.read_i64()?))
+}
+
+pub fn doc_json_read_u16(mut r: JsonReader) -> u16 fails { DocError } {
+    let v = r.read_u64()?
+    if v > 65_535 { fail malformed(.Data, "u16 out of range") }
+    v.to_u16()
+}
+
+pub fn doc_json_read_u8(mut r: JsonReader) -> u8 fails { DocError } {
+    let v = r.read_u64()?
+    if v > 255 { fail malformed(.Data, "u8 out of range") }
+    v.to_u8()
+}
+
+pub fn TranscriptWord.validate(w: TranscriptWord, expected_index: u32) fails { DocError } {
+    if w.index != expected_index {
+        fail .InvalidField {
+            field: "transcript.words.index",
+            reason: "word indices must be dense and zero-based",
+        }
+    }
+    validate_label(w.text, "transcript.words.text")?
+    if w.text.len() > MAX_TRANSCRIPT_WORD_BYTES {
+        fail .InvalidField {
+            field: "transcript.words.text",
+            reason: "word text exceeds maximum byte length",
+        }
+    }
+    if w.start < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "transcript.words.start",
+            reason: "word start tick cannot be negative",
+        }
+    }
+    if w.end <= w.start {
+        fail .InvalidField {
+            field: "transcript.words.end",
+            reason: "word end tick must be strictly greater than start tick",
+        }
+    }
+    let _ = try { w.end.checked_sub(w.start)? } catch { te => fail .Time(te) }
+    if w.confidence_bps is .Some(conf) && conf > 10_000 {
+        fail .InvalidField {
+            field: "transcript.words.confidence_bps",
+            reason: "confidence_bps must be within 0..=10000",
+        }
+    }
+}
+
+pub fn TranscriptDocument.validate(d: TranscriptDocument) fails { DocError } {
+    if d.schema_version != TRANSCRIPT_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: d.schema_version,
+            expected: TRANSCRIPT_SCHEMA_VERSION,
+        }
+    }
+    validate_identifier(d.id, "transcript.id")?
+    if d.source_media_id is .Some(media_id) {
+        validate_identifier(media_id, "transcript.source_media_id")?
+    }
+    validate_transcript_bcp47_language_tag(d.language)?
+    if d.words.is_empty() {
+        fail .InvalidField {
+            field: "transcript.words",
+            reason: "transcript must contain at least one timed word",
+        }
+    }
+    if d.words.len() > MAX_TRANSCRIPT_WORDS {
+        fail .InvalidField {
+            field: "transcript.words",
+            reason: "transcript exceeds maximum allowed word count",
+        }
+    }
+    let prev_end: Option<zonda.time.Ticks> = .None
+    let idx: u64 = 0
+    for word in d.words.view_of() {
+        if idx > 4_294_967_295u64 {
+            fail .InvalidField {
+                field: "transcript.words",
+                reason: "transcript word index overflow",
+            }
+        }
+        word.validate(idx.to_u32())?
+        if prev_end is .Some(prev) && word.start < prev {
+            fail .InvalidField {
+                field: "transcript.words",
+                reason: "transcript words must be monotonic and non-overlapping",
+            }
+        }
+        prev_end = .Some(word.end)
+        idx += 1
+    }
+}
+
+/// Returns the total transcript duration (the `end` tick of the final word).
+pub fn TranscriptDocument.duration(d: TranscriptDocument) -> zonda.time.Ticks {
+    let last = zonda.time.ZERO
+    for word in d.words.view_of() { last = word.end }
+    last
+}
+
+/// Serializes this `TranscriptDocument` deterministically with pretty-printing and a trailing newline.
+pub fn TranscriptDocument.to_json_pretty(d: TranscriptDocument) -> str fails { DocError } {
+    d.validate()?
+    let w = std.json.Writer.new()
+    write_transcript_document(d, mut w)
+    format_pretty_newline(w.finish())?
+}
+
+/// Parses and validates a `TranscriptDocument` from untrusted bytes with explicit pre-decode bounds.
+pub fn TranscriptDocument.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: ParseLimits,
+) -> TranscriptDocument fails { DocError } {
+    if bytes.len() > limits.max_bytes {
+        fail .FileTooLarge { actual: bytes.len(), max: limits.max_bytes }
+    }
+    validate_json_depth(bytes, limits.max_depth)?
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = transcript_utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
+        },
+    }
+    let doc = decode_transcript_document_from_str(text)?
+    doc.validate()?
+    doc
+}
+
+pub fn TranscriptDocument.from_json_bytes(bytes: [u8]) -> TranscriptDocument fails { DocError } {
+    TranscriptDocument.from_json_bytes_with_limits(bytes, ParseLimits.default())?
+}
+
+pub fn TranscriptDocument.from_json_str(input: str) -> TranscriptDocument fails { DocError } {
+    TranscriptDocument.from_json_bytes(input)?
+}
+
+pub fn TranscriptDocument.from_json_str_with_limits(
+    input: str,
+    limits: ParseLimits,
+) -> TranscriptDocument fails { DocError } {
+    TranscriptDocument.from_json_bytes_with_limits(input, limits)?
+}
+
+pub fn TranscriptAsset.validate_structure(a: TranscriptAsset) fails { DocError } {
+    validate_identifier(a.id, "transcript.id")?
+    if a.source_media_id is .Some(media_id) {
+        validate_identifier(media_id, "transcript.source_media_id")?
+    }
+    validate_transcript_bcp47_language_tag(a.language)?
+    let _ = validate_relative_transcript_asset_path(a.asset_path)?
+    if a.sha256.len() != 64 || !is_lower_hex_64(a.sha256) {
+        fail .InvalidField {
+            field: "transcript.sha256",
+            reason: "sha256 must be a 64-character lowercase hex digest",
+        }
+    }
+    if a.size_bytes == 0 || a.size_bytes > MAX_TRANSCRIPT_BYTES {
+        fail .InvalidField {
+            field: "transcript.size_bytes",
+            reason: "transcript size_bytes must be within 1..=MAX_TRANSCRIPT_BYTES",
+        }
+    }
+    if a.word_count == 0 || a.word_count.to_u64() > MAX_TRANSCRIPT_WORDS {
+        fail .InvalidField {
+            field: "transcript.word_count",
+            reason: "transcript word_count must be within 1..=MAX_TRANSCRIPT_WORDS",
+        }
+    }
+    if a.duration <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "transcript.duration",
+            reason: "transcript duration must be strictly positive",
+        }
+    }
+}
+
+pub fn TranscriptAsset.validate(a: TranscriptAsset, media: Map<str, SmartMedia>) fails { DocError } {
+    a.validate_structure()?
+    if a.source_media_id is .Some(media_id) && !media.contains(media_id) {
+        fail .MissingReference { kind: "smart_media", id: media_id.clone() }
+    }
+}
+
+priv fn is_lower_hex_64(s: str) -> bool {
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Validates a project-relative POSIX transcript asset path strictly inside `assets/transcripts/`
+/// ending in `.json` (rejecting traversal, backslashes, NUL bytes, hidden dotfiles, or escapes).
+pub fn validate_relative_transcript_asset_path(asset_rel_path: str) -> str fails { DocError } {
+    if asset_rel_path.is_empty()
+        || contains_nul(asset_rel_path)
+        || asset_rel_path.contains("\\")
+    {
+        fail .PathTraversal { path: asset_rel_path.clone() }
+    }
+    if asset_rel_path.starts_with("/") {
+        fail .PathTraversal { path: asset_rel_path.clone() }
+    }
+
+    let segments: Vec<str> = []
+    let n = asset_rel_path.len()
+    let i: u64 = 0
+    let first_raw = true
+    while i < n {
+        while i < n && asset_rel_path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && asset_rel_path.byte(i) != '/' { i += 1 }
+        let seg = "${asset_rel_path[start..i]}"
+        if first_raw {
+            first_raw = false
+            if seg == "." { fail .PathTraversal { path: asset_rel_path.clone() } }
+        }
+        if seg == ".." { fail .PathTraversal { path: asset_rel_path.clone() } }
+        if seg == "." { continue }
+        if is_blank(seg) {
+            fail .PathTraversal { path: asset_rel_path.clone() }
+        }
+        segments.push(seg)
+    }
+
+    if segments.len() != 3
+        || segments[0] != ASSETS_DIR_NAME
+        || segments[1] != TRANSCRIPTS_DIR_NAME
+    {
+        fail .PathTraversal { path: asset_rel_path.clone() }
+    }
+    let file_name = segments[2]
+    let validated_name = validate_transcript_asset_file_name(file_name)?
+    if validated_name.starts_with(".") || !ascii_lower(validated_name).ends_with(".json") {
+        fail .InvalidField {
+            field: "transcript.asset_path",
+            reason: "transcript asset file name must end with .json and not be hidden",
+        }
+    }
+    "${ASSETS_DIR_NAME}/${TRANSCRIPTS_DIR_NAME}/$validated_name"
+}
+
+priv fn validate_transcript_asset_file_name(name: str) -> str fails { DocError } {
+    if is_blank(name) {
+        fail .InvalidField {
+            field: "asset_file_name",
+            reason: "asset file name cannot be empty or whitespace",
+        }
+    }
+    if name == "." || name == ".." || name.contains("..") || name.contains("/")
+        || name.contains("\\") || contains_nul(name)
+    {
+        fail .PathTraversal { path: name.clone() }
+    }
+    name.clone()
+}
+
+pub fn decode_transcript_word(mut r: JsonReader) -> TranscriptWord fails { DocError } {
+    r.begin_object()?
+    let index: Option<u32> = .None
+    let text: Option<str> = .None
+    let start: Option<zonda.time.Ticks> = .None
+    let end: Option<zonda.time.Ticks> = .None
+    let seen_confidence = false
+    let confidence_bps: Option<u16> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "index" => {
+                if index is .Some(_) { fail malformed(.Data, "duplicate field `index`") }
+                index = .Some(r.read_u32()?)
+            },
+            "text" => {
+                if text is .Some(_) { fail malformed(.Data, "duplicate field `text`") }
+                text = .Some(r.read_str()?)
+            },
+            "start" => {
+                if start is .Some(_) { fail malformed(.Data, "duplicate field `start`") }
+                start = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "end" => {
+                if end is .Some(_) { fail malformed(.Data, "duplicate field `end`") }
+                end = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "confidence_bps" => {
+                if seen_confidence { fail malformed(.Data, "duplicate field `confidence_bps`") }
+                seen_confidence = true
+                confidence_bps = doc_json_read_opt_u16(mut r)?
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(iv) = index else { fail malformed(.Data, "missing field `index`") }
+    let .Some(tv) = text else { fail malformed(.Data, "missing field `text`") }
+    let .Some(sv) = start else { fail malformed(.Data, "missing field `start`") }
+    let .Some(ev) = end else { fail malformed(.Data, "missing field `end`") }
+    TranscriptWord {
+        index: iv,
+        text: move tv,
+        start: sv,
+        end: ev,
+        confidence_bps,
+    }
+}
+
+pub fn write_transcript_word(w: TranscriptWord, mut wtr: std.json.Writer) {
+    wtr.begin_object()
+    wtr.field_u64("index", w.index.to_u64())
+    wtr.field_str("text", w.text)
+    wtr.field_i64("start", w.start.as_i64())
+    wtr.field_i64("end", w.end.as_i64())
+    if w.confidence_bps is .Some(conf) {
+        wtr.field_u64("confidence_bps", conf.to_u64())
+    }
+    wtr.end_object()
+}
+
+pub fn decode_transcript_document(mut r: JsonReader) -> TranscriptDocument fails { DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let seen_source_media_id = false
+    let source_media_id: Option<str> = .None
+    let language: Option<str> = .None
+    let words: Option<Vec<TranscriptWord>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(r.read_u32()?)
+            },
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "source_media_id" => {
+                if seen_source_media_id { fail malformed(.Data, "duplicate field `source_media_id`") }
+                seen_source_media_id = true
+                source_media_id = doc_json_read_opt_str(mut r)?
+            },
+            "language" => {
+                if language is .Some(_) { fail malformed(.Data, "duplicate field `language`") }
+                language = .Some(r.read_str()?)
+            },
+            "words" => {
+                if words is .Some(_) { fail malformed(.Data, "duplicate field `words`") }
+                r.begin_array()?
+                let list: Vec<TranscriptWord> = []
+                let first_w = true
+                while r.next_elem(first_w)? {
+                    first_w = false
+                    list.push(decode_transcript_word(mut r)?)
+                }
+                words = .Some(move list)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail malformed(.Data, "missing field `schema_version`") }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(langv) = language else { fail malformed(.Data, "missing field `language`") }
+    let .Some(wordsv) = words else { fail malformed(.Data, "missing field `words`") }
+    TranscriptDocument {
+        schema_version: sv,
+        id: move idv,
+        source_media_id,
+        language: move langv,
+        words: move wordsv,
+    }
+}
+
+pub fn decode_transcript_document_from_str(text: str) -> TranscriptDocument fails { DocError } {
+    let r = JsonReader.new(text)
+    let doc = decode_transcript_document(mut r)?
+    r.expect_eof()?
+    doc
+}
+
+pub fn write_transcript_document(d: TranscriptDocument, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", d.schema_version.to_u64())
+    w.field_str("id", d.id)
+    if d.source_media_id is .Some(mid) {
+        w.field_str("source_media_id", mid)
+    }
+    w.field_str("language", d.language)
+    w.key("words")
+    w.begin_array()
+    for word in d.words.view_of() { write_transcript_word(word, mut w) }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn decode_transcript_asset(mut r: JsonReader) -> TranscriptAsset fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let seen_source_media_id = false
+    let source_media_id: Option<str> = .None
+    let language: Option<str> = .None
+    let asset_path: Option<str> = .None
+    let sha256: Option<str> = .None
+    let size_bytes: Option<u64> = .None
+    let word_count: Option<u32> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "source_media_id" => {
+                if seen_source_media_id { fail malformed(.Data, "duplicate field `source_media_id`") }
+                seen_source_media_id = true
+                source_media_id = doc_json_read_opt_str(mut r)?
+            },
+            "language" => {
+                if language is .Some(_) { fail malformed(.Data, "duplicate field `language`") }
+                language = .Some(r.read_str()?)
+            },
+            "asset_path" => {
+                if asset_path is .Some(_) { fail malformed(.Data, "duplicate field `asset_path`") }
+                asset_path = .Some(r.read_str()?)
+            },
+            "sha256" => {
+                if sha256 is .Some(_) { fail malformed(.Data, "duplicate field `sha256`") }
+                sha256 = .Some(r.read_str()?)
+            },
+            "size_bytes" => {
+                if size_bytes is .Some(_) { fail malformed(.Data, "duplicate field `size_bytes`") }
+                size_bytes = .Some(r.read_u64()?)
+            },
+            "word_count" => {
+                if word_count is .Some(_) { fail malformed(.Data, "duplicate field `word_count`") }
+                word_count = .Some(r.read_u32()?)
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(langv) = language else { fail malformed(.Data, "missing field `language`") }
+    let .Some(pathv) = asset_path else { fail malformed(.Data, "missing field `asset_path`") }
+    let .Some(shav) = sha256 else { fail malformed(.Data, "missing field `sha256`") }
+    let .Some(sizev) = size_bytes else { fail malformed(.Data, "missing field `size_bytes`") }
+    let .Some(wcv) = word_count else { fail malformed(.Data, "missing field `word_count`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    TranscriptAsset {
+        id: move idv,
+        source_media_id,
+        language: move langv,
+        asset_path: move pathv,
+        sha256: move shav,
+        size_bytes: sizev,
+        word_count: wcv,
+        duration: durv,
+    }
+}
+
+pub fn write_transcript_asset(a: TranscriptAsset, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", a.id)
+    if a.source_media_id is .Some(mid) {
+        w.field_str("source_media_id", mid)
+    }
+    w.field_str("language", a.language)
+    w.field_str("asset_path", a.asset_path)
+    w.field_str("sha256", a.sha256)
+    w.field_u64("size_bytes", a.size_bytes)
+    w.field_u64("word_count", a.word_count.to_u64())
+    w.field_i64("duration", a.duration.as_i64())
+    w.end_object()
+}
+
+priv fn transcript_utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
+    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
+    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
+        }
+    }
+    i
+}
+
+/// Validates a generic BCP-47 language tag structurally without any hardcoded language allowlist.
+/// Matches `document.rs::validate_bcp47_language_tag` (including its `layer.content.language` field).
+priv fn validate_transcript_bcp47_language_tag(tag: str) fails { DocError } {
+    let reason_text = invalid_bcp47_reason(tag)?
+    if reason_text != "" {
+        fail .InvalidField { field: "layer.content.language", reason: reason_text }
+    }
+}
+
+priv fn invalid_bcp47_reason(tag: str) -> str fails { DocError } {
+    if tag.is_empty() { return "language tag cannot be empty" }
+    if tag.len() > 64 { return "language tag exceeds maximum length" }
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+        if !ok {
+            return "language tag must contain only ASCII alphanumeric characters and hyphens"
+        }
+    }
+    let subtags = tag.split("-")
+    if subtags.is_empty() { return "language tag missing primary language subtag" }
+    let primary = subtags[0]
+    if ascii_lower(primary) == "x" {
+        let count: u64 = 0
+        for j in 1..subtags.len() {
+            let st = subtags[j]
+            if st.is_empty() || st.len() > 8 {
+                return "BCP-47 private-use subtag length must be within 1..=8"
+            }
+            count += 1
+        }
+        if count == 0 {
+            return "BCP-47 private-use tag must contain at least one subtag after `x`"
+        }
+        return ""
+    }
+    let primary_is_iso = primary.len() >= 2 && primary.len() <= 3 && all_ascii_alpha(primary)
+    let primary_is_registered = primary.len() >= 5 && primary.len() <= 8 && all_ascii_alpha(primary)
+    if !primary_is_iso && !primary_is_registered {
+        return "primary BCP-47 language subtag must be 2 to 3 (or 5 to 8) ASCII letters, or `x` private-use"
+    }
+
+    let rest: u64 = 1
+    if primary_is_iso {
+        let extlang_count: u64 = 0
+        while extlang_count < 3 && rest < subtags.len() {
+            let next = subtags[rest]
+            if next.len() == 3 && all_ascii_alpha(next) {
+                rest += 1
+                extlang_count += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    let has_region = false
+    if rest < subtags.len() {
+        let next = subtags[rest]
+        if next.len() == 4 && all_ascii_alpha(next) {
+            rest += 1
+            if rest < subtags.len() && is_region_subtag(subtags[rest]) {
+                rest += 1
+                has_region = true
+            }
+        } else if is_region_subtag(next) {
+            rest += 1
+            has_region = true
+        } else if next.len() == 2 || next.len() == 3 {
+            return "BCP-47 region subtag must be 2 ASCII letters or 3 ASCII digits"
+        }
+    }
+
+    let in_private_use = false
+    let in_extension = false
+    let expect_extension_value = false
+    let seen_singletons: Set<u8> = Set.new()
+    let seen_variants: Set<str> = Set.new()
+    while rest < subtags.len() {
+        let subtag = subtags[rest]
+        rest += 1
+        if subtag.is_empty() || subtag.len() > 8 {
+            return "BCP-47 subtag length must be within 1..=8"
+        }
+        if in_private_use {
+            expect_extension_value = false
+            continue
+        }
+        if subtag.len() == 1 {
+            if expect_extension_value {
+                return "BCP-47 singleton subtag must be followed by at least one value subtag"
+            }
+            let lower = subtag.byte(0)
+            let normalized = if lower >= 65 && lower <= 90 { lower + 32 } else { lower }
+            if normalized == 120 {
+                in_private_use = true
+                in_extension = false
+                expect_extension_value = true
+            } else {
+                if !seen_singletons.insert(normalized) {
+                    return "duplicate BCP-47 extension singleton subtag"
+                }
+                in_extension = true
+                expect_extension_value = true
+            }
+            continue
+        }
+        if in_extension {
+            if subtag.len() < 2 {
+                return "BCP-47 extension subtag must be at least 2 characters"
+            }
+            expect_extension_value = false
+            continue
+        }
+        let is_variant = (subtag.len() >= 5 && subtag.len() <= 8)
+            || (subtag.len() == 4 && subtag.byte(0) >= '0' && subtag.byte(0) <= '9')
+        if !is_variant {
+            if has_region { return "invalid BCP-47 variant or extension subtag" }
+            return "invalid BCP-47 script, region, or variant subtag"
+        }
+        let lower_sub = ascii_lower(subtag)
+        if !seen_variants.insert(lower_sub) {
+            return "duplicate BCP-47 variant subtag"
+        }
+    }
+    if expect_extension_value {
+        return "BCP-47 singleton subtag cannot terminate a language tag"
+    }
+    ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 128 { return s.clone() }
+        let lowered = if b >= 65 && b <= 90 { b + 32 } else { b }
+        out.push_byte(lowered)
+    }
+    out
+}
+
+priv fn all_ascii_alpha(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return false }
+    }
+    true
+}
+
+priv fn is_region_subtag(s: str) -> bool {
+    if s.len() == 2 { return all_ascii_alpha(s) }
+    if s.len() == 3 {
+        for i in 0..3u64 {
+            let b = s.byte(i)
+            if !(b >= '0' && b <= '9') { return false }
+        }
+        return true
+    }
+    false
+}
