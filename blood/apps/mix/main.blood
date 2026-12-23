@@ -1,0 +1,288 @@
+/// CLI / Rust-vs-Blood parity runner for `mix`:
+/// - `probe <path>`
+/// - `decode <path> <out_raw_f32>`
+/// - `decode-window <path> <start_frame> <end_frame> <out_raw_f32>`
+/// - `decode-range <path> <source_in_ticks> <source_dur_ticks> <out_raw_f32>`
+/// - `mix-plan <project_dir> <composition_id> <out_raw_f32>`
+/// - `mix-pcm <path> <dur_ms> <rate_num> <rate_den> <out_raw_f32>`
+namespace mix
+
+fn println(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${msg}\n"
+    let b = std.bytes.of_str(line)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn parse_u64(s: str) -> u64 fails { std.Malformed } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    let acc: u64 = 0
+    for i in 0..trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch < '0' || ch > '9' {
+            fail std.Malformed { at: i }
+        }
+        let digit = (ch - '0').to_u64()
+        if acc > (std.u64.MAX - digit) / 10u64 {
+            fail std.Malformed { at: i }
+        }
+        acc = acc * 10u64 + digit
+    }
+    acc
+}
+
+fn write_f32_le_file(path: str, samples: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let byte_len = samples.len() * 4u64
+    let bytes: Vec<u8> = Vec.with_capacity(byte_len)
+    for i in 0..samples.len() {
+        let bits = std.f32.to_bits(samples[i])
+        bytes.push((bits & 0xFFu32).to_u8())
+        bytes.push(((bits >> 8u32) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 16u32) & 0xFFu32).to_u8())
+        bytes.push(((bits >> 24u32) & 0xFFu32).to_u8())
+    }
+    std.sys.Fs.write(path, bytes)?
+}
+
+fn format_pcm_summary(buf: StereoPcmBuffer) -> str {
+    let dur_res = try buf.duration()
+    let dur = match dur_res {
+        .Ok(t) => t,
+        .Err(_) => zonda.time.ZERO,
+    }
+    let rms_res = try buf.rms_in_range(zonda.time.ZERO, dur)
+    let rms = match rms_res {
+        .Ok(v) => v,
+        .Err(_) => 0.0,
+    }
+    "OK rate=${buf.sample_rate} frames=${buf.frame_count()} samples=${buf.samples.len()} dur=${dur.as_i64()} peak=${buf.peak_abs()} rms=$rms"
+}
+
+fn cmd_probe(path: str) needs { MixFfi, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = try probe_audio(path)
+    match res {
+        .Ok(p) => {
+            println("OK rate=${p.sample_rate} ch=${p.channels} dur=${p.duration.as_i64()} codec=${p.codec_name} bitrate=${p.bit_rate}")?
+        },
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+        },
+    }
+}
+
+fn cmd_decode(path: str, out_path: str) needs { MixFfi, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = try decode_audio_pcm_48k_stereo(path)
+    match res {
+        .Ok(buf) => {
+            write_f32_le_file(out_path, buf.samples.view_of())?
+            println(format_pcm_summary(buf))?
+        },
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+        },
+    }
+}
+
+fn cmd_decode_window(
+    path: str,
+    start_f: u64,
+    end_f: u64,
+    out_path: str,
+) needs { MixFfi, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = try decode_audio_window_48k_stereo(path, start_f, .Some(end_f))
+    match res {
+        .Ok(buf) => {
+            write_f32_le_file(out_path, buf.samples.view_of())?
+            println(format_pcm_summary(buf))?
+        },
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+        },
+    }
+}
+
+fn cmd_decode_range(
+    path: str,
+    source_in_ticks: i64,
+    source_dur_ticks: i64,
+    out_path: str,
+) needs { MixFfi, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = try decode_audio_pcm_range_48k_stereo(
+        path,
+        zonda.time.Ticks.new(source_in_ticks),
+        zonda.time.Ticks.new(source_dur_ticks),
+    )
+    match res {
+        .Ok(buf) => {
+            write_f32_le_file(out_path, buf.samples.view_of())?
+            println(format_pcm_summary(buf))?
+        },
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+        },
+    }
+}
+
+fn cmd_mix_pcm(
+    path: str,
+    dur_ms: u64,
+    rate_num: u64,
+    rate_den: u64,
+    out_path: str,
+) needs { MixFfi, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if dur_ms == 0u64 {
+        let sil_res = try StereoPcmBuffer.new_silence(TARGET_AUDIO_SAMPLE_RATE, 0u64)
+        match sil_res {
+            .Ok(buf) => {
+                write_f32_le_file(out_path, buf.samples.view_of())?
+                println(format_pcm_summary(buf))?
+            },
+            .Err(e) => println("ERR ${e.message()}")?,
+        }
+        return
+    }
+    let dec_res = try decode_audio_pcm_48k_stereo(path)
+    let src = match dec_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+            return
+        },
+    }
+    let dur_res = try zonda.time.Ticks.from_millis(dur_ms.cast_signed())
+    let rate_res = try zonda.time.Rational.new(rate_num.cast_signed(), rate_den.cast_signed())
+    let (dur, rate) = match (dur_res, rate_res) {
+        (.Ok(d), .Ok(r)) => (d, r),
+        _ => {
+            println("ERR invalid duration or playback_rate")?
+            return
+        },
+    }
+    let mixed_res = try mix_pcm_clips(
+        dur,
+        [PcmMixClip {
+            pcm: src.dup(),
+            timeline_in: zonda.time.ZERO,
+            duration: dur,
+            source_in: zonda.time.ZERO,
+            playback_rate: rate,
+            gain: 1.0f32,
+        }],
+    )
+    match mixed_res {
+        .Ok(buf) => {
+            write_f32_le_file(out_path, buf.samples.view_of())?
+            println(format_pcm_summary(buf))?
+        },
+        .Err(e) => println("ERR ${e.message()}")?,
+    }
+}
+
+fn cmd_mix_plan(
+    project_dir: str,
+    comp_id: str,
+    out_path: str,
+) needs { MixFfi, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let proj_res = try zonda.doc.load_project_dir(project_dir)
+    let project = match proj_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+            return
+        },
+    }
+    let plan_res = try zonda.doc.eval_audio_plan(project, comp_id)
+    let plan = match plan_res {
+        .Ok(pl) => pl,
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+            return
+        },
+    }
+    let mix_res = try mix_audio_plan(project_dir, project, plan)
+    match mix_res {
+        .Ok(.Some(buf)) => {
+            write_f32_le_file(out_path, buf.samples.view_of())?
+            println(format_pcm_summary(buf))?
+        },
+        .Ok(.None) => {
+            println("NONE")?
+        },
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { MixFfi, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { run_cli() }
+}
+
+fn run_cli() -> u8 needs { MixFfi, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() < 1 {
+            println("usage: mix <probe|decode|decode-window|decode-range|mix-plan|mix-pcm> ...")?
+            2u8
+        } else {
+            let sub = args[0]
+            if sub == "probe" && args.len() >= 2 {
+                cmd_probe(args[1])?
+                0u8
+            } else if sub == "decode" && args.len() >= 3 {
+                cmd_decode(args[1], args[2])?
+                0u8
+            } else if sub == "decode-window" && args.len() >= 5 {
+                let start_res = try parse_u64(args[2])
+                let end_res = try parse_u64(args[3])
+                match (start_res, end_res) {
+                    (.Ok(a), .Ok(b)) => {
+                        cmd_decode_window(args[1], a, b, args[4])?
+                        0u8
+                    },
+                    _ => {
+                        println("ERR invalid window bounds")?
+                        2u8
+                    },
+                }
+            } else if sub == "decode-range" && args.len() >= 5 {
+                let in_res = try parse_u64(args[2])
+                let dur_res = try parse_u64(args[3])
+                match (in_res, dur_res) {
+                    (.Ok(a), .Ok(b)) => {
+                        cmd_decode_range(args[1], a.cast_signed(), b.cast_signed(), args[4])?
+                        0u8
+                    },
+                    _ => {
+                        println("ERR invalid range ticks")?
+                        2u8
+                    },
+                }
+            } else if sub == "mix-plan" && args.len() >= 4 {
+                cmd_mix_plan(args[1], args[2], args[3])?
+                0u8
+            } else if sub == "mix-pcm" && args.len() >= 6 {
+                let d_res = try parse_u64(args[2])
+                let n_res = try parse_u64(args[3])
+                let den_res = try parse_u64(args[4])
+                match (d_res, n_res, den_res) {
+                    (.Ok(d), .Ok(n), .Ok(den)) => {
+                        cmd_mix_pcm(args[1], d, n, den, args[5])?
+                        0u8
+                    },
+                    _ => {
+                        println("ERR invalid mix-pcm arguments")?
+                        2u8
+                    },
+                }
+            } else {
+                println("ERR unknown command or missing arguments")?
+                2u8
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}

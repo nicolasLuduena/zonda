@@ -1,0 +1,295 @@
+/// Core constants, error types, `AudioProbe`, `StereoPcmBuffer`, `PcmMixClip`, exact
+/// `zonda.time` tick <-> sample conversions, and soft-knee clipping limiter,
+/// ported from `crates/zonda-media/src/audio.rs`.
+namespace mix
+
+/// Canonical target audio sample rate for mixing and AAC export (`48_000 Hz`).
+/// Divides `TICKS_PER_SECOND` (`705_600_000 / 48_000 = 14_700`) with zero remainder.
+pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000
+
+/// Canonical target audio channel count for mixing and AAC export (stereo).
+pub const TARGET_AUDIO_CHANNELS: u16 = 2
+
+/// Maximum per-channel sample frames accepted in a single in-memory PCM mix buffer
+/// (10 minutes at 48 kHz = 28,800,000 stereo frames), checked before allocation.
+pub const MAX_AUDIO_MIX_SAMPLES: u64 = 48_000 * 600
+
+/// Structured errors returned by `mix`, mirroring `crates/zonda-media/src/error.rs`.
+@derive(Eq, Show)
+pub enum MixError {
+    Doc(zonda.doc.DocError)
+    Time(zonda.time.TimeError)
+    FfmpegInit { message: str }
+    OpenFailed { path: str, message: str }
+    NoAudioStream { path: str }
+    DecodeFailed { message: str }
+    EncodeFailed { message: str }
+    UnsupportedFormat { path: str, reason: str }
+    Io { path: str, errno: i32, detail: str }
+}
+
+pub fn MixError.message(e: MixError) -> str {
+    match e {
+        .Doc(d) => d.message(),
+        .Time(t) => t.message(),
+        .FfmpegInit { message } => "failed to initialize FFmpeg runtime: $message",
+        .OpenFailed { path, message } => "failed to open media file $path: $message",
+        .NoAudioStream { path } => "no audio stream found in $path",
+        .DecodeFailed { message } => "video decode failed: $message",
+        .EncodeFailed { message } => "video encode failed: $message",
+        .UnsupportedFormat { path, reason } => "unsupported media format at $path: $reason",
+        .Io { path, errno, detail } => "I/O error at $path (errno $errno): $detail",
+    }
+}
+
+/// Probed audio stream metadata returned by `probe_audio`.
+@derive(Eq, Show)
+pub struct AudioProbe {
+    pub sample_rate: u32
+    pub channels: u16
+    pub duration: zonda.time.Ticks
+    /// Canonical lowercase FFmpeg codec identifier name (for example `"aac"`, `"pcm_s16le"`).
+    pub codec_name: str
+    pub bit_rate: u64
+}
+
+/// Decoded or mixed interleaved stereo `f32` PCM buffer (`[L0, R0, L1, R1, ...]`).
+/// Samples are guaranteed finite and bounded within `[-1.0, 1.0]`.
+@derive(Show)
+pub struct StereoPcmBuffer {
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+}
+
+pub fn StereoPcmBuffer.new_silence(sample_rate: u32, frame_count: u64) -> StereoPcmBuffer fails { MixError } {
+    if sample_rate == 0 {
+        fail MixError.EncodeFailed {
+            message: "audio sample_rate must be greater than zero",
+        }
+    }
+    if frame_count > MAX_AUDIO_MIX_SAMPLES {
+        fail MixError.EncodeFailed {
+            message: "audio frame count $frame_count exceeds maximum supported limit ($MAX_AUDIO_MIX_SAMPLES)",
+        }
+    }
+    let total_samples = try {
+        frame_count.checked_mul(TARGET_AUDIO_CHANNELS.to_u64())?
+    } catch {
+        std.Overflow { .. } => fail MixError.EncodeFailed {
+            message: "audio buffer sample count overflow",
+        },
+    }
+    let samples: Vec<f32> = Vec.with_capacity(total_samples)
+    for _ in 0..total_samples {
+        samples.push(0.0f32)
+    }
+    StereoPcmBuffer { sample_rate, samples: move samples }
+}
+
+pub fn StereoPcmBuffer.dup(buf: StereoPcmBuffer) -> StereoPcmBuffer {
+    let out: Vec<f32> = Vec.with_capacity(buf.samples.len())
+    for i in 0..buf.samples.len() {
+        out.push(buf.samples[i])
+    }
+    StereoPcmBuffer { sample_rate: buf.sample_rate, samples: move out }
+}
+
+/// Number of stereo frames (`samples.len() / 2`).
+pub fn StereoPcmBuffer.frame_count(buf: StereoPcmBuffer) -> u64 {
+    buf.samples.len() / TARGET_AUDIO_CHANNELS.to_u64()
+}
+
+/// Exact duration of this buffer in `zonda.time.Ticks`.
+pub fn StereoPcmBuffer.duration(buf: StereoPcmBuffer) -> zonda.time.Ticks fails { MixError } {
+    sample_to_ticks(buf.frame_count(), buf.sample_rate)?
+}
+
+/// Computes RMS energy across both stereo channels over the half-open `[start, end)` tick span.
+pub fn StereoPcmBuffer.rms_in_range(
+    buf: StereoPcmBuffer,
+    start: zonda.time.Ticks,
+    end: zonda.time.Ticks,
+) -> f64 fails { MixError } {
+    if start.as_i64() < 0 || end.as_i64() < start.as_i64() {
+        fail MixError.Time(zonda.time.TimeError.InvalidRange { start, end })
+    }
+    if start.as_i64() == end.as_i64() || buf.samples.is_empty() {
+        return 0.0
+    }
+    let total_frames = buf.frame_count()
+    let raw_start = ticks_to_sample_floor(start, buf.sample_rate)?
+    let raw_end = ticks_to_sample_floor(end, buf.sample_rate)?
+    let start_frame = if raw_start < total_frames { raw_start } else { total_frames }
+    let end_frame = if raw_end < total_frames { raw_end } else { total_frames }
+    if end_frame <= start_frame {
+        return 0.0
+    }
+
+    let start_idx = start_frame.saturating_mul(2u64)
+    let end_idx = end_frame.saturating_mul(2u64)
+    if end_idx > buf.samples.len() || end_idx <= start_idx {
+        return 0.0
+    }
+
+    let sum_sq: f64 = 0.0
+    for i in start_idx..end_idx {
+        let s = buf.samples[i]
+        let v = if std.f32.is_finite(s) { s.to_f64() } else { 0.0 }
+        sum_sq = sum_sq + v * v
+    }
+    let count = end_idx - start_idx
+    std.f64.sqrt(sum_sq / count.to_f64())
+}
+
+/// Maximum absolute finite sample amplitude in this buffer.
+pub fn StereoPcmBuffer.peak_abs(buf: StereoPcmBuffer) -> f32 {
+    let peak = 0.0f32
+    for i in 0..buf.samples.len() {
+        let s = buf.samples[i]
+        if std.f32.is_finite(s) {
+            let a = std.f32.abs(s)
+            if a > peak { peak = a }
+        }
+    }
+    peak
+}
+
+/// Pure in-memory audio clip placement input for `mix_pcm_clips`.
+@derive(Show)
+pub struct PcmMixClip {
+    pub pcm: StereoPcmBuffer
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+    pub gain: f32
+}
+
+/// Converts a non-negative `zonda.time.Ticks` timestamp into an exact integer sample frame index
+/// using 128-bit floor division (`floor(ticks * sample_rate / TICKS_PER_SECOND)`).
+pub fn ticks_to_sample_floor(ticks: zonda.time.Ticks, sample_rate: u32) -> u64 fails { MixError } {
+    if sample_rate == 0 {
+        fail MixError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    if ticks.as_i64() < 0 {
+        fail MixError.Time(zonda.time.TimeError.NegativeDuration { duration: ticks })
+    }
+    let numerator = std.u64.mul_wide(ticks.as_i64().to_u64(), sample_rate.to_u64())
+    let denominator = zonda.time.TICKS_PER_SECOND.to_u64()
+    let (q, _) = try {
+        std.u64.div_rem_wide(numerator, denominator)?
+    } catch {
+        std.DivByZero { .. } => fail MixError.Time(zonda.time.TimeError.ZeroDenominator),
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    q
+}
+
+/// Converts a non-negative `zonda.time.Ticks` duration into an exact integer sample frame count
+/// using 128-bit ceiling division (`ceil(ticks * sample_rate / TICKS_PER_SECOND)`).
+pub fn ticks_to_sample_ceil(ticks: zonda.time.Ticks, sample_rate: u32) -> u64 fails { MixError } {
+    if sample_rate == 0 {
+        fail MixError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    if ticks.as_i64() < 0 {
+        fail MixError.Time(zonda.time.TimeError.NegativeDuration { duration: ticks })
+    }
+    let numerator = std.u64.mul_wide(ticks.as_i64().to_u64(), sample_rate.to_u64())
+    let denominator = zonda.time.TICKS_PER_SECOND.to_u64()
+    let (q, rem) = try {
+        std.u64.div_rem_wide(numerator, denominator)?
+    } catch {
+        std.DivByZero { .. } => fail MixError.Time(zonda.time.TimeError.ZeroDenominator),
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    if rem == 0 {
+        q
+    } else {
+        try {
+            q.checked_add(1u64)?
+        } catch {
+            std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+        }
+    }
+}
+
+/// Converts a zero-based sample frame index at `sample_rate` into exact `zonda.time.Ticks`.
+pub fn sample_to_ticks(sample_index: u64, sample_rate: u32) -> zonda.time.Ticks fails { MixError } {
+    if sample_rate == 0 {
+        fail MixError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    let numerator = std.u64.mul_wide(sample_index, zonda.time.TICKS_PER_SECOND.to_u64())
+    let denominator = sample_rate.to_u64()
+    let half = denominator / 2u64
+    let sum_lo = numerator.lo.wrapping_add(half)
+    let carry: u64 = if sum_lo < numerator.lo { 1u64 } else { 0u64 }
+    let sum_hi = try {
+        numerator.hi.checked_add(carry)?
+    } catch {
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    let (q, _) = try {
+        std.u64.div_rem_wide(std.u64.Wide { hi: sum_hi, lo: sum_lo }, denominator)?
+    } catch {
+        std.DivByZero { .. } => fail MixError.Time(zonda.time.TimeError.ZeroDenominator),
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    if q > std.i64.MAX.to_u64() {
+        fail MixError.Time(zonda.time.TimeError.Overflow)
+    }
+    zonda.time.Ticks.new(q.cast_signed())
+}
+
+/// Converts a signed `zonda.time.Ticks` value into a signed integer sample frame index
+/// using Euclidean floor division (`floor(ticks * sample_rate / TICKS_PER_SECOND)`).
+priv fn ticks_to_sample_signed_floor(ticks: zonda.time.Ticks, sample_rate: u32) -> i64 fails { MixError } {
+    if sample_rate == 0 {
+        fail MixError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    let raw = ticks.as_i64()
+    let neg = raw < 0
+    let mag = std.u64.mul_wide(raw.unsigned_abs(), sample_rate.to_u64())
+    let denominator = zonda.time.TICKS_PER_SECOND.to_u64()
+    let (q, rem) = try {
+        std.u64.div_rem_wide(mag, denominator)?
+    } catch {
+        std.DivByZero { .. } => fail MixError.Time(zonda.time.TimeError.ZeroDenominator),
+        std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+    }
+    let total = if neg && rem != 0 {
+        try {
+            q.checked_add(1u64)?
+        } catch {
+            std.Overflow { .. } => fail MixError.Time(zonda.time.TimeError.Overflow),
+        }
+    } else {
+        q
+    }
+    let limit = std.i64.MIN.unsigned_abs()
+    if neg && total <= limit {
+        return 0u64.wrapping_sub(total).cast_signed()
+    }
+    if total >= limit {
+        fail MixError.Time(zonda.time.TimeError.Overflow)
+    }
+    total.cast_signed()
+}
+
+/// Linearly passes samples within `[-0.95, 0.95]` and smoothly soft-clips peaks into `[-1.0, 1.0]`,
+/// neutralizing any non-finite value to `0.0`.
+pub fn soft_clip_sample(sample: f64) -> f32 {
+    if !std.f64.is_finite(sample) {
+        return 0.0f32
+    }
+    let knee: f64 = 0.95
+    let headroom: f64 = 1.0 - knee
+    let abs = std.f64.abs(sample)
+    let limited = if abs <= knee {
+        sample
+    } else {
+        let excess = (abs - knee) / headroom
+        let sign: f64 = if sample < 0.0 { -1.0 } else { 1.0 }
+        sign * (knee + headroom * std.f64.tanh(excess))
+    }
+    std.f32.clamp(limited.to_f32(), -1.0f32, 1.0f32)
+}
