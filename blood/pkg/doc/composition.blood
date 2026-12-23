@@ -1,0 +1,153 @@
+// `Composition`, `CompositionKind`, and `TrackKind`, ported from `crates/zonda-doc/src/document.rs`.
+namespace zonda.doc
+
+/// Lane classification for a `Track` inside a `Timeline`.
+@derive(Copy, Eq, Show)
+pub enum TrackKind {
+    Video
+    Overlay
+    Caption
+}
+
+pub fn TrackKind.as_str(k: TrackKind) -> str {
+    match k {
+        .Video => "video",
+        .Overlay => "overlay",
+        .Caption => "caption",
+    }
+}
+
+pub fn parse_track_kind(s: str) -> TrackKind fails { DocError } {
+    match s {
+        "video" => .Video,
+        "overlay" => .Overlay,
+        "caption" => .Caption,
+        _ => fail malformed(.Data, "unknown TrackKind variant `$s`"),
+    }
+}
+
+/// Composition body: static pages (kept as raw JSON array per D3) or a timed timeline.
+@derive(Eq, Show)
+pub enum CompositionKind {
+    Static { raw_pages: str }
+    Timed { raw_timeline: str }
+}
+
+/// Bounded spatial and/or temporal canvas inside `Project.compositions`.
+@derive(Eq, Show)
+pub struct Composition {
+    pub id: str
+    pub name: str
+    pub body: CompositionKind
+}
+
+pub fn Composition.validate_structure(c: Composition) fails { DocError } {
+    validate_identifier(c.id, "composition.id")?
+    validate_label(c.name, "composition.name")?
+}
+
+pub fn decode_composition(mut r: JsonReader) -> Composition fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let body: Option<CompositionKind> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "body" => {
+                if body is .Some(_) { fail malformed(.Data, "duplicate field `body`") }
+                body = .Some(decode_composition_kind(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(bodyv) = body else { fail malformed(.Data, "missing field `body`") }
+    Composition { id: move idv, name: move namev, body: move bodyv }
+}
+
+priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { DocError } {
+    r.begin_object()?
+    let kind: Option<str> = .None
+    let pages: Option<str> = .None
+    let timeline: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(r.read_str()?)
+            },
+            "pages" => {
+                if pages is .Some(_) { fail malformed(.Data, "duplicate field `pages`") }
+                r.skip_ws()
+                let start = r.at
+                r.begin_array()?
+                let first_p = true
+                while r.next_elem(first_p)? {
+                    first_p = false
+                    r.skip_any_value()?
+                }
+                pages = .Some("${r.src[start..r.at]}")
+            },
+            "timeline" => {
+                if timeline is .Some(_) { fail malformed(.Data, "duplicate field `timeline`") }
+                r.skip_ws()
+                let start = r.at
+                r.begin_object()?
+                let first_t = true
+                while r.next_key(first_t)? is .Some(_) {
+                    first_t = false
+                    r.skip_any_value()?
+                }
+                timeline = .Some("${r.src[start..r.at]}")
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(k) = kind else { fail malformed(.Data, "missing field `kind`") }
+    match k {
+        "static" => {
+            if timeline is .Some(_) { fail malformed(.Data, "unknown field `timeline`") }
+            let .Some(p) = pages else { fail malformed(.Data, "missing field `pages`") }
+            .Static { raw_pages: move p }
+        },
+        "timed" => {
+            if pages is .Some(_) { fail malformed(.Data, "unknown field `pages`") }
+            let .Some(t) = timeline else { fail malformed(.Data, "missing field `timeline`") }
+            .Timed { raw_timeline: move t }
+        },
+        _ => fail malformed(.Data, "unknown CompositionKind variant `$k`"),
+    }
+}
+
+pub fn write_composition(c: Composition, mut w: std.json.Writer) fails { DocError } {
+    w.begin_object()
+    w.field_str("id", c.id)
+    w.field_str("name", c.name)
+    w.key("body")
+    w.begin_object()
+    match c.body {
+        .Static { raw_pages } => {
+            w.field_str("kind", "static")
+            try { w.field_raw("pages", raw_pages)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+        },
+        .Timed { raw_timeline } => {
+            w.field_str("kind", "timed")
+            try { w.field_raw("timeline", raw_timeline)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+        },
+    }
+    w.end_object()
+    w.end_object()
+}
