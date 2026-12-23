@@ -1,0 +1,939 @@
+// Comprehensive unit and edge-case tests for Phase 2 J6 (`audio_synth` voiceover synthesis):
+// proto validation/codecs, URL path voice_id security, error sanitization, placement prechecks,
+// provenance sanitization, Copy Doc safe bounded reading, planning, and full local job execution.
+namespace zondad
+
+const VOICE_TEST_SECRET: str = "sk-zonda-voice-test-secret-99881"
+
+/// Python script that synthesizes a valid 48 kHz stereo 16-bit PCM WAV of argv[2] ms to argv[1],
+/// verifying optional argv[3] (text file path) contains argv[4] if provided.
+const WAV_TOOL_SCRIPT: str = "import math,os,struct,sys,wave\nout=sys.argv[1]\nms=int(sys.argv[2])\nif len(sys.argv)>4:\n    txt=open(sys.argv[3],'r',encoding='utf-8').read()\n    assert sys.argv[4] in txt, 'missing expected text'\nsr=48000\nn=sr*ms//1000\nwith wave.open(out,'wb') as w:\n    w.setnchannels(2)\n    w.setsampwidth(2)\n    w.setframerate(sr)\n    frames=bytearray()\n    for i in range(n):\n        s=int(round(16000.0*math.sin(2.0*math.pi*440.0*i/sr)))\n        b=struct.pack('<h',s)\n        frames+=b+b\n    w.writeframes(bytes(frames))\nprint('ZONDA_PROGRESS:0.5',file=sys.stderr,flush=True)\n"
+
+fn voice_tool_manifest(id: str, binary: str, args: Vec<str>, ext: Option<str>) -> zonda.tools.MediaToolManifest {
+    let env: Map<str, str> = Map.new()
+    env.insert("VOICE_API_KEY", "$${secret:VOICE_API_KEY}")
+    zonda.tools.MediaToolManifest {
+        schema_version: zonda.tools.PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: id.clone(),
+        name: "Test Voice TTS",
+        version: "1.0.0",
+        description: .None,
+        kind: .AudioSynth,
+        binary: "",
+        args_template: [],
+        timeout_ms: 15_000,
+        max_output_bytes: 2 * 1024 * 1024,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.Subprocess(zonda.tools.SubprocessBackendConfig {
+            binary: binary.clone(),
+            args_template: args.clone(),
+            env,
+            timeout_ms: 15_000,
+            max_output_bytes: 2 * 1024 * 1024,
+            output_extension: ext.clone(),
+        })),
+    }
+}
+
+fn seeded_voice_project(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let dir = std.path.join(std.sys.Fs.resolve(root)?, name)
+    std.sys.Fs.make_dir_all(dir)?
+    let proj = zonda.doc.Project.new("Voiceover Test", "2026-12-21T00:00:00Z")?
+    let dur10 = try { zonda.time.Ticks.from_seconds(10)? } catch { te => fail .Time(te) }
+    proj.compositions.insert("comp-video", zonda.doc.Composition {
+        id: "comp-video",
+        name: "Timed Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 1080,
+                height: 1920,
+                background: zonda.doc.ColorRgba.from_u8(12, 16, 24, 255),
+                frame_rate: zonda.time.FrameRate { num: 30, den: 1 },
+                duration: dur10,
+                tracks: [],
+            },
+        },
+    })
+    proj.compositions.insert("comp-static", zonda.doc.Composition {
+        id: "comp-static",
+        name: "Static Poster",
+        body: .Static {
+            pages: [zonda.doc.Page {
+                id: "page-1",
+                name: "Poster 1",
+                width: 1080,
+                height: 1350,
+                background: zonda.doc.ColorRgba.from_u8(20, 24, 34, 255),
+                layers: [],
+            }],
+        },
+    })
+    proj.deliverables.insert("deliv-video", zonda.doc.Deliverable {
+        id: "deliv-video",
+        name: "Launch Reel",
+        composition_id: "comp-video",
+        format: .Mp4,
+        width: 1080,
+        height: 1920,
+        copy_docs: [
+            zonda.doc.CopyDoc { id: "copy-en", title: "Voiceover EN", path: "docs/voiceover.md", language: .Some("en") },
+            zonda.doc.CopyDoc { id: "copy-es", title: "Locucion ES", path: "docs/es/locucion.md", language: .Some("es-419") },
+        ],
+    })
+    proj.deliverables.insert("deliv-static", zonda.doc.Deliverable {
+        id: "deliv-static",
+        name: "Poster",
+        composition_id: "comp-static",
+        format: .Png,
+        width: 1080,
+        height: 1350,
+        copy_docs: [],
+    })
+    let _ = zonda.doc.save_project_dir(dir, proj)?
+    let _ = zonda.doc.write_copy_doc_atomic(dir, "docs/voiceover.md", "# Launch\n\nWelcome to Zonda Studio!\n")?
+    let _ = zonda.doc.write_copy_doc_atomic(dir, "docs/es/locucion.md", "# Guion\n\nHola desde Zonda!\n")?
+    dir
+}
+
+// --- 1. AudioSynthRequest & AudioSynthResult proto validation & strict JSON ---
+
+test "voice_id rejects single dot, traversal, control chars, and template refs" {
+    for bad in [".", " . ", "..", "a/b", "a\\b", "$${secret:tts_key}", "$${env:HOME}", "", "   ", "bad\0id", "bad\nid"] {
+        let req = AudioSynthRequest {
+            text: .Some("Hello world"),
+            language: "en",
+            voice_id: .Some(bad.clone()),
+        }
+        assert (try req.validate()).is_err()
+    }
+    let exact = std.text.repeat("v", MAX_AUDIO_SYNTH_VOICE_ID_BYTES)
+    AudioSynthRequest { text: .Some("ok"), language: "en", voice_id: .Some(exact.clone()) }.validate()?
+    assert (try AudioSynthRequest { text: .Some("ok"), language: "en", voice_id: .Some("${exact}x") }.validate()).is_err()
+}
+
+test "AudioSynthRequest validates text/copy_doc mutual exclusivity, bounds, BCP-47, speed, and placement" {
+    // Valid inline and copy doc with generic BCP-47 tags.
+    for lang in ["en", "es-419", "ja", "fr-CA", "zh-Hant-TW", "x-studio"] {
+        AudioSynthRequest { text: .Some("Hello"), language: lang.clone() }.validate()?
+    }
+    AudioSynthRequest { copy_doc_path: .Some("docs/es/locucion.md"), language: "es-419" }.validate()?
+
+    // Exact MAX_AUDIO_SYNTH_TEXT_BYTES accepted; +1 rejected.
+    let max_text = std.text.repeat("a", MAX_AUDIO_SYNTH_TEXT_BYTES)
+    AudioSynthRequest { text: .Some(max_text.clone()), language: "en" }.validate()?
+    assert (try AudioSynthRequest { text: .Some("${max_text}a"), language: "en" }.validate()).is_err()
+
+    // Invalid text/copy_doc combinations.
+    assert (try AudioSynthRequest { language: "en" }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), copy_doc_path: .Some("docs/a.md"), language: "en" }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("   \t\n "), language: "en" }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi\0there"), language: "en" }.validate()).is_err()
+    assert (try AudioSynthRequest { copy_doc_path: .Some("docs/../../etc/passwd"), language: "en" }.validate()).is_err()
+    assert (try AudioSynthRequest { copy_doc_path: .Some("notes/voice.md"), language: "en" }.validate()).is_err()
+
+    // Invalid BCP-47, tool_id, speed.
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "not_valid!" }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "" }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", tool_id: .Some("bad..tool") }.validate()).is_err()
+    AudioSynthRequest { text: .Some("hi"), language: "en", speed: .Some(0.25f32) }.validate()?
+    AudioSynthRequest { text: .Some("hi"), language: "en", speed: .Some(4.0f32) }.validate()?
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", speed: .Some(0.24f32) }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", speed: .Some(4.01f32) }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", speed: .Some(0.0f32 / 0.0f32) }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", speed: .Some(std.f32.INFINITY) }.validate()).is_err()
+
+    // Placement rules.
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", track_id: .Some("t1") }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", timeline_start_ticks: .Some(zonda.time.ZERO) }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", deliverable_id: .Some("d1"), timeline_start_ticks: .Some(zonda.time.Ticks.new(-1i64)) }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", deliverable_id: .Some("d..1") }.validate()).is_err()
+    assert (try AudioSynthRequest { text: .Some("hi"), language: "en", deliverable_id: .Some("d1"), track_id: .Some("t..1") }.validate()).is_err()
+    AudioSynthRequest {
+        text: .Some("hi"),
+        language: "en",
+        deliverable_id: .Some("deliv-video"),
+        track_id: .Some("track-vo"),
+        timeline_start_ticks: .Some(zonda.time.ZERO),
+    }.validate()?
+}
+
+fn encode_test_audio_synth_request(req: AudioSynthRequest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if req.text is .Some(t) { w.field_str("text", t) }
+    if req.copy_doc_path is .Some(p) { w.field_str("copy_doc_path", p) }
+    w.field_str("language", req.language)
+    if req.tool_id is .Some(tid) { w.field_str("tool_id", tid) }
+    if req.voice_id is .Some(vid) { w.field_str("voice_id", vid) }
+    if req.speed is .Some(spd) { w.field_f32("speed", spd) }
+    if req.deliverable_id is .Some(did) { w.field_str("deliverable_id", did) }
+    if req.track_id is .Some(tid) { w.field_str("track_id", tid) }
+    if req.timeline_start_ticks is .Some(t) { w.field_i64("timeline_start_ticks", t.as_i64()) }
+    w.end_object()
+    w.finish()
+}
+
+fn encode_test_audio_synth_result(res: AudioSynthResult) -> str {
+    let w = std.json.Writer.new()
+    write_audio_synth_result(res, mut w)
+    w.finish()
+}
+
+fn decode_test_audio_synth_result(bytes: [u8]) -> AudioSynthResult fails { zonda.proto.ProtoError } {
+    let text = zonda.proto.check_proto_bytes_and_utf8(bytes, zonda.proto.ProtoParseLimits.default())?
+    let r = zonda.doc.JsonReader.new(text)
+    let res = try {
+        r.begin_object()?
+        let seen: Vec<str> = []
+        let job_id: Option<str> = .None
+        let tool_id: Option<str> = .None
+        let asset_id: Option<str> = .None
+        let relative_path: Option<str> = .None
+        let duration_ticks: Option<i64> = .None
+        let deliverable_id: Option<str> = .None
+        let composition_id: Option<str> = .None
+        let track_id: Option<str> = .None
+        let clip_id: Option<str> = .None
+        while r.next_key(seen.is_empty())? is .Some(key) {
+            if seen.contains(key) { fail zonda.doc.malformed(.Data, "duplicate field `${key}`") }
+            match key {
+                "job_id" => job_id = .Some(r.read_str()?),
+                "tool_id" => tool_id = .Some(r.read_str()?),
+                "asset_id" => asset_id = .Some(r.read_str()?),
+                "relative_path" => relative_path = .Some(r.read_str()?),
+                "duration_ticks" => duration_ticks = .Some(r.read_i64()?),
+                "deliverable_id" => deliverable_id = read_opt_str_strict(mut r)?,
+                "composition_id" => composition_id = read_opt_str_strict(mut r)?,
+                "track_id" => track_id = read_opt_str_strict(mut r)?,
+                "clip_id" => clip_id = read_opt_str_strict(mut r)?,
+                _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+            }
+            seen.push(key)
+        }
+        r.expect_eof()?
+        let .Some(jid) = job_id else { fail zonda.doc.malformed(.Data, "missing field `job_id`") }
+        let .Some(tid) = tool_id else { fail zonda.doc.malformed(.Data, "missing field `tool_id`") }
+        let .Some(aid) = asset_id else { fail zonda.doc.malformed(.Data, "missing field `asset_id`") }
+        let .Some(rp) = relative_path else { fail zonda.doc.malformed(.Data, "missing field `relative_path`") }
+        let .Some(dt) = duration_ticks else { fail zonda.doc.malformed(.Data, "missing field `duration_ticks`") }
+        AudioSynthResult {
+            job_id: jid,
+            tool_id: tid,
+            asset_id: aid,
+            relative_path: rp,
+            duration_ticks: zonda.time.Ticks.new(dt),
+            deliverable_id,
+            composition_id,
+            track_id,
+            clip_id,
+        }
+    } catch { de => fail zonda.proto.map_reader_doc_err(de) }
+    res.validate()?
+    res
+}
+
+test "AudioSynthRequest, AudioSynthResult, and AudioSynthDaemonRequest enforce strict JSON decoding" {
+    let req = AudioSynthRequest {
+        text: .Some("Hello Zonda"),
+        language: "ja",
+        tool_id: .Some("mock.tts.inline"),
+        voice_id: .Some("kuro-1"),
+        speed: .Some(1.25f32),
+        deliverable_id: .Some("deliv-video"),
+        track_id: .Some("track-1"),
+        timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(200)?),
+    }
+    let decoded = AudioSynthRequest.from_json_str(encode_test_audio_synth_request(req))?
+    assert decoded == req
+
+    // Unknown fields, duplicates, missing required language, trailing junk rejected.
+    for bad in [
+        "{\"text\":\"hi\",\"language\":\"en\",\"extra\":1}",
+        "{\"text\":\"hi\",\"language\":\"en\",\"language\":\"fr\"}",
+        "{\"text\":\"hi\"}",
+        "{\"text\":\"hi\",\"language\":\"en\"} trailing",
+        "[]",
+    ] {
+        assert (try AudioSynthRequest.from_json_str(bad)).is_err()
+    }
+
+    // AudioSynthResult validation & roundtrip.
+    let res = AudioSynthResult {
+        job_id: "media-job-local-1",
+        tool_id: "mock.tts.inline",
+        asset_id: "gen-tts-1",
+        relative_path: "assets/gen-tts-1.wav",
+        duration_ticks: zonda.time.Ticks.from_millis(500)?,
+        deliverable_id: .Some("deliv-video"),
+        composition_id: .Some("comp-video"),
+        track_id: .Some("audio-voiceover-1"),
+        clip_id: .Some("clip-gen-tts-1"),
+    }
+    res.validate()?
+    assert decode_test_audio_synth_result(std.bytes.of_str(encode_test_audio_synth_result(res)))? == res
+
+    for bad_path in ["", "assets/", "/assets/a.wav", "assets\\a.wav", "assets/../a.wav", "docs/a.wav", "assets/a\0.wav"] {
+        let bad_res = AudioSynthResult {
+            job_id: "j1",
+            tool_id: "t1",
+            asset_id: "a1",
+            relative_path: bad_path.clone(),
+            duration_ticks: zonda.time.Ticks.new(1i64),
+        }
+        assert (try bad_res.validate()).is_err()
+    }
+    assert (try AudioSynthResult {
+        job_id: "j1",
+        tool_id: "t1",
+        asset_id: "a1",
+        relative_path: "assets/a.wav",
+        duration_ticks: zonda.time.ZERO,
+    }.validate()).is_err()
+
+    // Daemon wrapper strictness.
+    let raw_daemon = "{\"project_dir\":\"/p\",\"request\":{\"text\":\"hi\",\"language\":\"en\"},\"config_dir\":null}"
+    let dreq = decode_audio_synth_daemon_request(std.bytes.of_str(raw_daemon))?
+    assert dreq.project_dir == "/p" && dreq.config_dir is .None && dreq.request.language == "en"
+    assert (try decode_audio_synth_daemon_request(b"{\"project_dir\":\"/p\",\"request\":{\"text\":\"hi\",\"language\":\"en\"},\"extra\":1}")).is_err()
+    assert (try decode_audio_synth_daemon_request(b"{\"project_dir\":\"/p\"}")).is_err()
+}
+
+// --- 2. URL path voice_id validation & dot segment guard ---
+
+test "validate_url_path_voice_id rejects traversal/control/delimiters and percent-encodes safe extras" {
+    assert (try validate_url_path_voice_id(.None)).is_err()
+    assert (try validate_url_path_voice_id(.Some(""))).is_err()
+    for bad in [
+        ".", "..", "a..b", "$${secret:key}", "a/b", "a\\b", "a?x=1", "a#frag",
+        "a%20b", "user@host", "{id}", "a}b", "a b", "a\tb", "a\nb", "a\0b",
+        "a\x7fb", "voix-é", std.text.repeat("v", MAX_AUDIO_SYNTH_VOICE_ID_BYTES + 1),
+    ] {
+        assert (try validate_url_path_voice_id(.Some(bad.clone()))).is_err()
+    }
+    assert validate_url_path_voice_id(.Some("voice.v2_en-US~1"))? == "voice.v2_en-US~1"
+    assert validate_url_path_voice_id(.Some("studio:en+hq!"))? == "studio%3Aen%2Bhq%21"
+
+    assert (try validate_no_dot_url_path_segments("https://api.example.com/v1/tts/.")).is_err()
+    assert (try validate_no_dot_url_path_segments("https://api.example.com/v1/./tts")).is_err()
+    assert (try validate_no_dot_url_path_segments("https://api.example.com/v1/../tts")).is_err()
+    validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice.v2")?
+    validate_no_dot_url_path_segments("https://api.example.com/v1/tts/voice?dot=..")?
+}
+
+// --- 3. Error sanitization & secret redaction ---
+
+test "sanitize_audio_synth_error preserves safe categories and never leaks secrets" {
+    let safe_req = VoiceError.InvalidMediaToolRequest { reason: "bad speed" }
+    assert sanitize_audio_synth_error(safe_req, "collapsed") == .InvalidMediaToolRequest { reason: "bad speed" }
+
+    let timeout = VoiceError.MediaToolTimeout { tool_id: "tts", timeout_ms: 5000 }
+    assert sanitize_audio_synth_error(timeout, "collapsed") == .MediaToolTimeout { tool_id: "tts", timeout_ms: 5000 }
+
+    let failed = VoiceError.MediaToolFailed { tool_id: "tts", exit_code: .Some(1), stderr: "leak ${VOICE_TEST_SECRET}" }
+    assert sanitize_audio_synth_error(failed, "sanitized stderr") == .Transport { reason: "sanitized stderr" }
+
+    let io_err = VoiceError.Io { path: "/tmp/${VOICE_TEST_SECRET}", detail: "denied", not_found: false }
+    assert sanitize_audio_synth_error(io_err, "sanitized io") == .Transport { reason: "sanitized io" }
+
+    // Full redaction + sanitization across both collapsed and preserved variants.
+    let redacted_failed = redact_and_sanitize_audio_synth_error(
+        .MediaToolFailed { tool_id: "tts", exit_code: .Some(2), stderr: "bearer ${VOICE_TEST_SECRET}" },
+        [VOICE_TEST_SECRET],
+    )
+    assert redacted_failed is .Transport { .. }
+    assert !redacted_failed.message().contains(VOICE_TEST_SECRET)
+    assert redacted_failed.message().contains("[REDACTED]")
+
+    let redacted_media = redact_and_sanitize_audio_synth_error(
+        .Media { message: "probe error with ${VOICE_TEST_SECRET}", status: 400 },
+        [VOICE_TEST_SECRET],
+    )
+    assert redacted_media.status() == 400
+    assert !redacted_media.message().contains(VOICE_TEST_SECRET)
+    assert redacted_media.message().contains("[REDACTED]")
+}
+
+// --- 4. Provenance, float formatting, ID allocation, and placement prechecks ---
+
+test "build_audio_synth_provenance_params sanitizes source_copy_doc_path and secrets and omits inline text" {
+    let req = AudioSynthRequest {
+        copy_doc_path: .Some("docs/voiceover.md"),
+        language: "en-US",
+        tool_id: .Some("user.tts.http"),
+        voice_id: .Some("voice-sk-live-secret-123"),
+        speed: .Some(1.25f32),
+    }
+    let dur = zonda.time.Ticks.from_millis(500)?
+    let params = build_audio_synth_provenance_params(
+        req,
+        .Some("docs/$${secret:tts_key}-sk-live-secret-123.md"),
+        dur,
+        ["sk-live-secret-123"],
+    )
+    let copy_val = there(params.lookup("source_copy_doc_path"))?.as_str() ?? ""
+    assert !copy_val.contains("$${secret:") && !copy_val.contains("sk-live-secret-123")
+    let voice_val = there(params.lookup("voice_id"))?.as_str() ?? ""
+    assert !voice_val.contains("sk-live-secret-123") && voice_val.contains("[REDACTED]")
+    assert there(params.lookup("language"))? == .Str { value: "en-US" }
+    assert there(params.lookup("duration_ticks"))? == .Number { value: std.json.Number { text: "${dur.as_i64()}" } }
+    assert there(params.lookup("speed"))?.encode() == "1.25"
+    assert !params.contains("text")
+}
+
+test "track and clip ID allocators avoid collisions cleanly" {
+    let t1 = zonda.doc.AudioTrack {
+        id: "audio-voiceover-1",
+        name: "Voiceover",
+        gain: 1.0f32,
+        muted: false,
+        clips: [zonda.doc.AudioClip {
+            id: "clip-gen-a",
+            name: "Voiceover (en)",
+            media_id: "gen-a",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.from_millis(500)?,
+            source_in: zonda.time.ZERO,
+            playback_rate: zonda.time.Rational { num: 1, den: 1 },
+            gain: 1.0f32,
+            muted: false,
+        }],
+    }
+    assert allocate_unique_voiceover_track_id([]) == "audio-voiceover-1"
+    assert allocate_unique_voiceover_track_id([t1.clone()]) == "audio-voiceover-2"
+    assert allocate_unique_audio_clip_id([], "gen-a") == "clip-gen-a"
+    assert allocate_unique_audio_clip_id([t1], "gen-a") == "clip-gen-a-1"
+}
+
+test "precheck_audio_synth_placement validates timed comps, start bounds, and MAX_AUDIO_TRACKS" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_precheck_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seeded_voice_project(td.path(), "proj")?
+        let proj = zonda.doc.load_project_dir(dir)?
+
+        // No deliverable -> always ok.
+        precheck_audio_synth_placement(proj, AudioSynthRequest { text: .Some("hi"), language: "en" })?
+
+        // Missing deliverable / static composition / start >= duration -> rejected.
+        assert (try precheck_audio_synth_placement(proj, AudioSynthRequest { text: .Some("hi"), language: "en", deliverable_id: .Some("nope") })).is_err()
+        assert (try precheck_audio_synth_placement(proj, AudioSynthRequest { text: .Some("hi"), language: "en", deliverable_id: .Some("deliv-static") })).is_err()
+        assert (try precheck_audio_synth_placement(proj, AudioSynthRequest {
+            text: .Some("hi"),
+            language: "en",
+            deliverable_id: .Some("deliv-video"),
+            timeline_start_ticks: .Some(zonda.time.Ticks.from_seconds(10)?),
+        })).is_err()
+
+        // Valid timed placement.
+        precheck_audio_synth_placement(proj, AudioSynthRequest {
+            text: .Some("hi"),
+            language: "en",
+            deliverable_id: .Some("deliv-video"),
+            timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(200)?),
+        })?
+
+        // Fill up to MAX_AUDIO_TRACKS: existing track allowed, new/auto track rejected.
+        let tracks: Vec<zonda.doc.AudioTrack> = []
+        for idx in 0..zonda.doc.MAX_AUDIO_TRACKS {
+            tracks.push(zonda.doc.AudioTrack { id: "t-${idx}", name: "T ${idx}", gain: 1.0f32, muted: false, clips: [] })
+        }
+        proj.audio_tracks.insert("comp-video", tracks)
+        precheck_audio_synth_placement(proj, AudioSynthRequest {
+            text: .Some("hi"),
+            language: "en",
+            deliverable_id: .Some("deliv-video"),
+            track_id: .Some("t-0"),
+        })?
+        assert (try precheck_audio_synth_placement(proj, AudioSynthRequest {
+            text: .Some("hi"),
+            language: "en",
+            deliverable_id: .Some("deliv-video"),
+            track_id: .Some("brand-new-track"),
+        })).is_err()
+        assert (try precheck_audio_synth_placement(proj, AudioSynthRequest {
+            text: .Some("hi"),
+            language: "en",
+            deliverable_id: .Some("deliv-video"),
+        })).is_err()
+    }
+}
+
+// --- 5. Copy Doc safe bounded reading & voice planning ---
+
+test "read_copy_doc_for_synth rejects traversal, symlinks, FIFOs, oversized, blank, and NUL files" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_copydoc_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seeded_voice_project(td.path(), "proj")?
+
+        let (text, norm) = read_copy_doc_for_synth(dir, "docs/es/locucion.md")?
+        assert norm == "docs/es/locucion.md" && text.contains("Hola desde Zonda!")
+
+        // Traversal and missing file.
+        assert (try read_copy_doc_for_synth(dir, "docs/../../etc/passwd")).is_err()
+        let missing = try read_copy_doc_for_synth(dir, "docs/missing.md")
+        assert missing is .Err(err) && err.status() == 404
+
+        // Symlink escape inside docs/.
+        let outside = std.path.join(td.path(), "secret.md")
+        put_text(outside, "TOP SECRET")?
+        std.sys.Fs.symlink(outside, std.path.join(dir, "docs/escape.md"))?
+        assert (try read_copy_doc_for_synth(dir, "docs/escape.md")).is_err()
+
+        // FIFO inside docs/ must fail fast without blocking.
+        let fifo_doc = std.path.join(dir, "docs/pipe.md")
+        fifo_at(fifo_doc)?
+        let began = std.sys.Clock.now()
+        assert (try read_copy_doc_for_synth(dir, "docs/pipe.md")).is_err()
+        assert std.sys.Clock.now() - began < 2_000_000_000
+
+        // Oversized (> 64 KiB) -> 413.
+        put_text(std.path.join(dir, "docs/big.md"), std.text.repeat("x", MAX_AUDIO_SYNTH_TEXT_BYTES + 1))?
+        let big = try read_copy_doc_for_synth(dir, "docs/big.md")
+        assert big is .Err(err) && err.status() == 413
+
+        // Blank and NUL files -> 400.
+        put_text(std.path.join(dir, "docs/blank.md"), "   \n\t  ")?
+        assert (try read_copy_doc_for_synth(dir, "docs/blank.md")).is_err()
+        std.sys.Fs.write_atomic(std.path.join(dir, "docs/nul.md"), b"hello\0world")?
+        assert (try read_copy_doc_for_synth(dir, "docs/nul.md")).is_err()
+    }
+}
+
+test "plan_voice_call resolves subprocess vs HttpAsync tools and refuses invalid targets early" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = seeded_voice_project(td.path(), "proj")?
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(std.path.join(cfg, "plugins"))?
+
+        let sub_a = voice_tool_manifest("a.tts.sub", PYTHON, ["{output_path}"], .Some("wav"))
+        let sub_b = voice_tool_manifest("b.tts.sub", PYTHON, ["{output_path}"], .Some("wav"))
+        let img = job_tool(.ImageGen, PYTHON, ["{output_path}"])
+        put_text(std.path.join(cfg, "plugins/sub_b.json"), sub_b.to_json_str())?
+        put_text(std.path.join(cfg, "plugins/sub_a.json"), sub_a.to_json_str())?
+        put_text(std.path.join(cfg, "plugins/img.json"), img.to_json_str())?
+
+        let folders = PluginFolders {}
+        // Auto-selects lexicographically first audio_synth tool (`a.tts.sub`).
+        let auto_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\"}}"
+        let plan1 = plan_voice_call(std.bytes.of_str(auto_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict())
+        assert plan1 is .Start(MediaJobSpec { tool: zonda.tools.MediaToolManifest { id: "a.tts.sub", .. }, .. })
+
+        // Wrong tool kind -> 400.
+        let wrong_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\",\"tool_id\":\"test.image\"}}"
+        assert plan_voice_call(std.bytes.of_str(wrong_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Refuse(Reply { status: 400, .. })
+
+        // Unknown tool -> 404.
+        let missing_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\",\"tool_id\":\"no.such.tool\"}}"
+        assert plan_voice_call(std.bytes.of_str(missing_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Refuse(Reply { status: 404, .. })
+
+        // Static composition -> 400.
+        let static_body = "{\"project_dir\":\"${dir}\",\"config_dir\":\"${cfg}\",\"request\":{\"text\":\"hi\",\"language\":\"en\",\"tool_id\":\"a.tts.sub\",\"deliverable_id\":\"deliv-static\"}}"
+        assert plan_voice_call(std.bytes.of_str(static_body), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Refuse(Reply { status: 400, .. })
+    }
+}
+
+// --- 6. End-to-end local voice job execution (probe, import, placement, rollback, security) ---
+
+struct VoiceRun {
+    outcome: JobOutcome
+    voice_outcome: Option<VoiceOutcome>
+    asked: str
+    project: str
+    assets: u64
+    left_cache: u64
+}
+
+fn run_voice_scenario(
+    root: str,
+    name: str,
+    script: str,
+    args_template: Vec<str>,
+    request: AudioSynthRequest,
+    source_copy_doc_path: Option<str>,
+    resolved_text: str,
+    tx_status: str,
+    tx_body: str,
+) -> VoiceRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+    let project = seeded_voice_project(root, name)?
+    let config = std.path.join(root, "${name}-cfg")
+    std.sys.Fs.create_dir_mode(config, 0o700u32)?
+    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+    let _ = store.set_secret("VOICE_API_KEY", VOICE_TEST_SECRET)?
+    let _ = store.save_atomic(config)?
+    let prog = std.path.join(root, "${name}.py")
+    put_text(prog, script)?
+
+    let full_args: Vec<str> = [prog]
+    for a in args_template { full_args.push(a.clone()) }
+    let tool = voice_tool_manifest("test.tts", PYTHON, full_args, .Some("wav"))
+
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("text", .Str { value: resolved_text.clone() })
+    params.insert("language", .Str { value: request.language.clone() })
+    params.insert("voice_id", .Str { value: request.voice_id.clone() ?? "" })
+    params.insert("speed", clean_f32_json_value(request.speed ?? 1.0f32))
+
+    let spec = MediaJobSpec {
+        number: 1,
+        slot: 0,
+        caller: 1,
+        project_dir: project.clone(),
+        config_dir: config,
+        tool,
+        params,
+        voice: .Some(VoiceSynthJobSpec { request: request.clone(), source_copy_doc_path: source_copy_doc_path.clone() }),
+    }
+    let lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move lock) }
+    let _ = lock.send(())
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let expects = tx_status != ""
+    let ((outcome, voice_outcome), asked) = scope {
+        let server = fork { if expects { stand_in(listener, tx_status, tx_body) } else { "" } }
+        let pair = run_media_job_full(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        (pair, std.tasks.Task.join_ok(move server))
+    }
+    let assets = count_files(std.path.join(project, "assets"))
+    let left_cache = count_files(std.path.join(project, ".zonda/cache/media_jobs"))
+    VoiceRun { outcome, voice_outcome, asked, project, assets, left_cache }
+}
+
+test "voiceover job synthesizes WAV, probes exact ticks, imports, places AudioTrack, and redacts secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_e2e_ok_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let req = AudioSynthRequest {
+            text: .Some("Say ${VOICE_TEST_SECRET}"),
+            language: "ja",
+            voice_id: .Some("kuro-1"),
+            speed: .Some(1.25f32),
+            deliverable_id: .Some("deliv-video"),
+            timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(200)?),
+        }
+        let tx_reply = "{\"project_dir\":\"/p\",\"base_revision\":1,\"revision\":2,\"diff\":{\"base_revision\":1,\"revision\":2,\"ops\":[]}}"
+        let run = run_voice_scenario(
+            td.path(), "good", WAV_TOOL_SCRIPT, ["{output_path}", "500"],
+            req, .None, "Say ${VOICE_TEST_SECRET}", "200 OK", tx_reply,
+        )?
+        let .Succeeded { asset_id, relative_path, revision } = run.outcome else { assert false; return }
+        assert revision == 2 && relative_path == "assets/${asset_id}.wav"
+        assert run.assets == 1 && run.left_cache == 0
+        assert run.asked.contains("\"add_smart_media\"") && run.asked.contains("\"add_audio_track\"")
+        assert run.asked.contains("audio-voiceover-1") && run.asked.contains("Voiceover (ja)")
+        assert !run.asked.contains(VOICE_TEST_SECRET)
+        let .Some(.Ok { json }) = run.voice_outcome else { assert false; return }
+        let cur = std.json.Cursor.new(std.bytes.of_str(json))
+        assert cur.u64_or("base_revision", 0)? == 1 && cur.u64_or("revision", 0)? == 2
+        let res_raw = std.text.from_utf8_slice(cur.field("result")?.raw()?)?
+        let parsed = decode_test_audio_synth_result(std.bytes.of_str(res_raw))?
+        assert parsed.job_id == "media-job-local-1"
+        assert parsed.duration_ticks == zonda.time.Ticks.from_millis(500)?
+        assert parsed.deliverable_id == .Some("deliv-video")
+        assert parsed.composition_id == .Some("comp-video")
+        assert parsed.track_id == .Some("audio-voiceover-1")
+        assert parsed.clip_id == .Some("clip-${asset_id}")
+    }
+}
+
+test "voiceover job with Copy Doc stages text_file_path and records source_copy_doc_path" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_copydoc_job_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let req = AudioSynthRequest {
+            copy_doc_path: .Some("docs/es/locucion.md"),
+            language: "es-419",
+            deliverable_id: .Some("deliv-video"),
+            track_id: .Some("track-es"),
+            timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(800)?),
+        }
+        let tx_reply = "{\"project_dir\":\"/p\",\"base_revision\":2,\"revision\":3,\"diff\":{\"base_revision\":2,\"revision\":3,\"ops\":[]}}"
+        let run = run_voice_scenario(
+            td.path(), "copy", WAV_TOOL_SCRIPT, ["{output_path}", "600", "{text_file_path}", "Hola"],
+            req, .Some("docs/es/locucion.md"), "# Guion\n\nHola desde Zonda!\n", "200 OK", tx_reply,
+        )?
+        assert run.outcome is .Succeeded { revision: 3, .. }
+        assert run.asked.contains("\"source_copy_doc_path\":\"docs/es/locucion.md\"")
+        assert run.asked.contains("track-es")
+        assert run.assets == 1 && run.left_cache == 0
+    }
+}
+
+test "corrupt WAV, timeline overflow, refused tx, and symlink/FIFO outputs fail cleanly with full rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_adv_")?
+        defer std.test.TempDir.close_quiet(move td)
+        put_text(std.path.join(td.path(), "secret.txt"), "private")?
+
+        // 1. Corrupt WAV fails probe_audio BEFORE touching assets/.
+        let corrupt = run_voice_scenario(
+            td.path(), "corrupt", "import sys; open(sys.argv[1],'wb').write(b'not a wav'*16)", ["{output_path}"],
+            AudioSynthRequest { text: .Some("hi"), language: "en" }, .None, "hi", "", "",
+        )?
+        assert corrupt.outcome is .Failed { .. } && corrupt.assets == 0 && corrupt.left_cache == 0
+
+        // 2. Clip exceeding 10s timeline duration rolls back imported asset.
+        let overflow = run_voice_scenario(
+            td.path(), "overflow", WAV_TOOL_SCRIPT, ["{output_path}", "500"],
+            AudioSynthRequest {
+                text: .Some("hi"),
+                language: "en",
+                deliverable_id: .Some("deliv-video"),
+                timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(9_800)?),
+            },
+            .None, "hi", "", "",
+        )?
+        assert overflow.outcome is .Failed { .. } && overflow.assets == 0 && overflow.left_cache == 0
+
+        // 3. Refused /v1/projects/tx (e.g. overlapping clip) rolls back imported asset & redacts secret.
+        let refused = run_voice_scenario(
+            td.path(), "overlap", WAV_TOOL_SCRIPT, ["{output_path}", "500"],
+            AudioSynthRequest { text: .Some("hi"), language: "en", deliverable_id: .Some("deliv-video") },
+            .None, "hi", "400 Bad Request", "{\"error\":\"clip overlap with ${VOICE_TEST_SECRET}\"}",
+        )?
+        assert refused.outcome is .Failed { .. } && refused.assets == 0 && refused.left_cache == 0
+        let .Some(.Err { status: 400, message }) = refused.voice_outcome else { assert false; return }
+        assert !message.contains(VOICE_TEST_SECRET) && message.contains("[REDACTED]")
+
+        // 4. Hostile symlink & FIFO outputs rejected safely without following or blocking.
+        let symlink_run = run_voice_scenario(
+            td.path(), "link", "import os,sys; os.symlink('${td.path()}/secret.txt',sys.argv[1])", ["{output_path}"],
+            AudioSynthRequest { text: .Some("hi"), language: "en" }, .None, "hi", "", "",
+        )?
+        assert symlink_run.outcome is .Failed { .. } && symlink_run.assets == 0 && symlink_run.left_cache == 0
+
+        let fifo_run = run_voice_scenario(
+            td.path(), "pipe", "import os,sys; os.mkfifo(sys.argv[1])", ["{output_path}"],
+            AudioSynthRequest { text: .Some("hi"), language: "en" }, .None, "hi", "", "",
+        )?
+        assert fifo_run.outcome is .Failed { .. } && fifo_run.assets == 0 && fifo_run.left_cache == 0
+        assert std.sys.Fs.read_text(std.path.join(td.path(), "secret.txt"))? == "private"
+    }
+}
+
+// --- 7. Provenance race repair, uncertain commit recovery, delete guards, and error wording ---
+
+/// Stands in for the Rust daemon for voice commits: `mode` selects a normal answer, an injected
+/// provenance race, or a lost/malformed answer after committing.
+fn serve_voice_tx(
+    listener: std.os.Fd,
+    project: str,
+    turn: std.sync.Channel<()>,
+    picture: zonda.doc.SmartMedia,
+    rust_id: str,
+    requests: u64,
+    mode: str,
+) -> u64 needs { std.sys.Fs, std.sys.Net } {
+    let served: u64 = 0
+    while served < requests {
+        let conn = std.sys.Net.accept(listener) ?? return served
+        let rx = std.bytes.Bytes.new()
+        let start: u64 = 0
+        loop {
+            let n = std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0
+            start = std.bytes.find(rx.view_of(), 0, rx.len(), b"\r\n\r\n") + 4
+            if n == 0 { break }
+            if start < rx.len() && (try std.json.Cursor.new(rx.view_range(start, rx.len())).raw()).is_ok() { break }
+        }
+        if served == 0 && mode == "race" { let _ = rust_job_ends(project, turn, picture, rust_id) }
+        let tx: Option<zonda.proto.Transaction> = try { zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(rx.view_range(start, rx.len())).field("transaction")?.raw()?)? }
+        let answer = match tx { .Some(tx) => commit_alone(project, turn, |_store: zonda.engine.ProjectStore| tx.clone()), .None => "" }
+        if served == 0 && mode == "lost500" {
+            let _ = try std.sys.Net.send(conn, "HTTP/1.1 500 Oops\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        } else if served == 0 && mode == "bad200" {
+            let bad = "not json"
+            let _ = try std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Length: ${bad.len()}\r\nConnection: close\r\n\r\n${bad}")
+        } else {
+            let status = if answer == "" { "500 Oops" } else { "200 OK" }
+            let _ = try std.sys.Net.send(conn, "HTTP/1.1 ${status}\r\nContent-Length: ${answer.len()}\r\nConnection: close\r\n\r\n${answer}")
+        }
+        let _ = try std.sys.Net.close(move conn)
+        served += 1
+    }
+    served
+}
+
+struct VoiceHttpRun {
+    outcome: JobOutcome
+    voice_outcome: Option<VoiceOutcome>
+    project: str
+    served: u64
+}
+
+fn run_voice_against_server(
+    root: str,
+    name: str,
+    mode: str,
+    requests: u64,
+) -> VoiceHttpRun needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError, zonda.time.TimeError, media_import.MediaError } {
+    let project = seeded_voice_project(root, name)?
+    let config = std.path.join(root, "${name}-cfg")
+    std.sys.Fs.create_dir_mode(config, 0o700u32)?
+    let store = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+    let _ = store.set_secret("VOICE_API_KEY", VOICE_TEST_SECRET)?
+    let _ = store.save_atomic(config)?
+    let prog = std.path.join(root, "${name}.py")
+    put_text(prog, WAV_TOOL_SCRIPT)?
+
+    let request = AudioSynthRequest {
+        text: .Some("Say ${VOICE_TEST_SECRET}"),
+        language: "en",
+        voice_id: .Some("kuro-1"),
+        speed: .Some(1.25f32),
+        deliverable_id: .Some("deliv-video"),
+        timeline_start_ticks: .Some(zonda.time.Ticks.from_millis(200)?),
+    }
+    let tool = voice_tool_manifest("test.tts", PYTHON, [prog, "{output_path}", "500"], .Some("wav"))
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("text", .Str { value: "Say ${VOICE_TEST_SECRET}" })
+    params.insert("language", .Str { value: "en" })
+    params.insert("voice_id", .Str { value: "kuro-1" })
+    params.insert("speed", clean_f32_json_value(1.25f32))
+    let spec = MediaJobSpec {
+        number: 1,
+        slot: 0,
+        caller: 1,
+        project_dir: project.clone(),
+        config_dir: config,
+        tool,
+        params,
+        voice: .Some(VoiceSynthJobSpec { request, source_copy_doc_path: .None }),
+    }
+
+    let draw_prog = std.path.join(root, "${name}_draw.py")
+    put_text(draw_prog, DRAW)?
+    let drawn = std.path.join(root, "${name}.png")
+    let draw = std.sys.command(PYTHON)
+    draw.args = [draw_prog, drawn.clone()]
+    assert std.sys.Process.run_status(draw)?.status is .Code { code: 0 }
+    let picture = media_import.smart_media_import(project, drawn, "picture", media_import.ImportOptions { asset_file_name: .Some("picture.png"), is_ai_generated: true })?
+
+    let lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move lock) }
+    let _ = lock.send(())
+    let turn = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move turn) }
+    let _ = turn.send(())
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let port = std.sys.Net.local_port(listener)?
+    let ((outcome, voice_outcome), served) = scope {
+        let server = fork { serve_voice_tx(listener, project.clone(), turn, picture, "rust-between", requests, mode) }
+        let pair = run_media_job_full(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, || false, |_v: f32| ())
+        (pair, std.tasks.Task.join_ok(move server))
+    }
+    VoiceHttpRun { outcome, voice_outcome, project, served }
+}
+
+test "voice commits detect and repair provenance overwritten between read and transaction" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_race_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let run = run_voice_against_server(td.path(), "race", "race", 2)?
+        assert run.outcome is .Succeeded { .. }
+        assert run.voice_outcome is .Some(.Ok { .. })
+        assert run.served == 2
+        let after = zonda.doc.load_project_dir(run.project)?
+        let record = provenance_of(after)?
+        assert after.media.len() == 2
+        assert record.entries.len() == 2
+        assert record.entries.contains("rust-between")
+        for id in after.media.keys_view() { assert record.entries.contains(id) }
+    }
+}
+
+test "voice commits treat an already-committed asset as success after a lost or malformed answer" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_voice_lost_")?
+        defer std.test.TempDir.close_quiet(move td)
+        for mode in ["lost500", "bad200"] {
+            let run = run_voice_against_server(td.path(), "lost-${mode}", mode, 1)?
+            assert run.outcome is .Succeeded { .. }
+            assert run.served == 1
+            let .Some(.Ok { json }) = run.voice_outcome else { assert false; return }
+            let c = std.json.Cursor.new(std.bytes.of_str(json))
+            let relative = c.field("result")?.field("relative_path")?.as_str()?
+            assert relative.starts_with("assets/")
+            let after = zonda.doc.load_project_dir(run.project)?
+            assert after.media.len() == 1
+            let record = provenance_of(after)?
+            assert record.entries.len() == 1
+        }
+    }
+}
+
+fn voice_spec_for(project: str) -> MediaJobSpec {
+    MediaJobSpec {
+        project_dir: project.clone(),
+        config_dir: "/tmp/cfg",
+        tool: voice_tool_manifest("test.tts", PYTHON, ["{output_path}"], .Some("wav")),
+        params: Map.new(),
+        voice: .Some(VoiceSynthJobSpec {
+            request: AudioSynthRequest { text: .Some("hi"), language: "en" },
+            source_copy_doc_path: .None,
+        }),
+    }
+}
+
+test "voice jobs refuse to start while a project is being deleted and follow active projects" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        asks_delete(mut f, 0, "/p")
+        f.clients.push(Client {
+            conn: http.Conn.open(LIMITS, 0),
+            stage: .Waiting,
+            request: .Some(post_request(VOICE_SYNTH_PATH, "{}")),
+        })
+        f.voice_planned(1, .Start(voice_spec_for("/p")))
+        assert f.media.queue.is_empty() && f.media.store.occupied().is_empty()
+        let reply = std.text.from_utf8_slice(f.clients[1].conn.tx.view_of()) ?? ""
+        assert reply.contains("409") && reply.contains("project `/p` is being deleted")
+
+        let f2 = job_front()?
+        let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move listener) ?? () }
+        f2.port = std.sys.Net.local_port(listener)?
+        f2.clients.push(Client {
+            conn: http.Conn.open(LIMITS, 0),
+            stage: .Waiting,
+            request: .Some(post_request(VOICE_SYNTH_PATH, "{}")),
+        })
+        f2.voice_planned(0, .Start(voice_spec_for("/q")))
+        assert f2.media.store.active_in("/q")
+        assert f2.media.queue.len() == 1
+        assert f2.clients[0].request is .None
+        let followed = for feed in f2.feeds {
+            if feed.project is .Some(p) && p == "/q" { break true }
+        } else { false }
+        assert followed
+        f2.job_ended(1, .Cancelled)
+        assert !f2.media.store.active_in("/q")
+    }
+}
+
+test "voice errors and job error mapping match the Rust daemon wording" {
+    assert VoiceError.MissingSecretReference { reference: "secret:KEY" }.message() == "missing referenced secret `secret:KEY`"
+    assert VoiceError.MediaToolTimeout { tool_id: "tts", timeout_ms: 5_000 }.message() == "media tool `tts` timed out after 5000 ms"
+    assert VoiceError.Transport { reason: "boom" }.message() == "transport error: boom"
+    assert VoiceError.Cancelled.status() == 500
+    assert VoiceError.Cancelled.message() == "transport error: audio_synth job was cancelled"
+    assert voice_cancelled_outcome() == VoiceOutcome.Err { status: 500, message: "transport error: audio_synth job was cancelled" }
+
+    let req_err = map_job_error_for_voice(JobError { status: 400, message: "invalid media tool request: bad speed" }, true)
+    assert req_err == VoiceError.InvalidMediaToolRequest { reason: "bad speed" }
+    assert req_err.message() == "invalid media tool request: bad speed"
+    let missing_err = map_job_error_for_voice(JobError { status: 400, message: "missing referenced secret `secret:KEY`" }, true)
+    assert missing_err == VoiceError.MissingSecretReference { reference: "secret:KEY" }
+    assert missing_err.message() == "missing referenced secret `secret:KEY`"
+    let timeout_err = map_job_error_for_voice(JobError { status: 504, message: "media tool `tts` timed out after 15000 ms" }, true)
+    assert timeout_err == VoiceError.MediaToolTimeout { tool_id: "tts", timeout_ms: 15_000 }
+    let too_large_err = map_job_error_for_voice(JobError { status: 413, message: "media tool `tts` output exceeded maximum limit of 2048 bytes" }, true)
+    assert too_large_err == VoiceError.MediaToolOutputTooLarge { tool_id: "tts", max_bytes: 2_048 }
+    let transport_err = redact_and_sanitize_audio_synth_error(.Transport { reason: "leak ${VOICE_TEST_SECRET}" }, [VOICE_TEST_SECRET])
+    assert transport_err.message() == "transport error: leak [REDACTED]"
+}

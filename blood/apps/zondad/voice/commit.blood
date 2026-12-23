@@ -1,0 +1,458 @@
+/// Audio probing, non-destructive Smart Media import, atomic Transaction construction, and
+/// rollback-safe commit for synthesized voiceover artifacts, ported from
+/// `import_and_commit_audio_synth_artifact` in `crates/zondad/src/media_job.rs`.
+namespace zondad
+
+/// Validated `audio_synth` parameters attached to a tracked `MediaJobSpec`.
+pub struct VoiceSynthJobSpec {
+    pub request: AudioSynthRequest
+    pub source_copy_doc_path: Option<str> = .None
+}
+
+/// Outcome of committing a synthesized voiceover artifact.
+pub struct AudioSynthCommitted {
+    pub asset_id: str
+    pub relative_path: str
+    pub revision: u64
+    pub response_json: str
+}
+
+struct VoicePlacementMeta {
+    deliverable_id: str
+    composition_id: str
+    track_id: str
+    clip_id: str
+}
+
+struct VoiceTxOutcome {
+    base_revision: u64
+    revision: u64
+    diff_raw_json: str
+}
+
+enum VoiceTxReply {
+    /// The transaction ran; `replaced` is the provenance record it took the place of.
+    Done { outcome: VoiceTxOutcome, replaced: Option<zonda.tools.MediaProvenanceExt> },
+    /// The transaction was definitively refused; the new asset file can be removed.
+    Refused(VoiceError),
+    /// The answer was lost or unreadable; reload the project to see whether it committed.
+    Lost { reason: str },
+}
+
+struct VoiceProvenanceBuild {
+    body: str
+    placement: Option<VoicePlacementMeta>
+    read: zonda.tools.MediaProvenanceExt
+    entry: zonda.tools.MediaProvenanceEntry
+}
+
+/// Probes the synthesized audio artifact's exact duration in `zonda.time.Ticks` before touching
+/// `assets/`, re-validates placement under `commit_lock`, imports non-destructively into
+/// `<project>/assets/`, and commits `AddSmartMedia` + `zonda.media_provenance` + optional
+/// `AddAudioTrack`/`AddAudioClip` in a single atomic undoable Transaction via `/v1/projects/tx`.
+/// Rolls back any newly created file in `assets/` if validation or commit fails cleanly.
+pub fn import_and_commit_audio_synth_artifact(
+    spec: MediaJobSpec,
+    voice: VoiceSynthJobSpec,
+    artifact: str,
+    redactions: Vec<str>,
+    own: RustSide,
+    commit_lock: std.sync.Channel<()>,
+) -> AudioSynthCommitted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { VoiceError } {
+    let ext = match file_extension(artifact) {
+        .Some(raw) if zonda.tools.is_supported_audio_synth_extension(raw) => std.text.ascii_lower_str(raw),
+        _ => {
+            fail .InvalidMediaToolRequest {
+                reason: "audio_synth output file extension must be one of wav, mp3, flac, m4a, ogg",
+            }
+        }
+    }
+
+    // Validate and probe audio duration in exact `zonda.time.Ticks` BEFORE touching `assets/`.
+    let probed = try { media_import.probe_audio(artifact)? } catch { e => fail voice_media_error(e) }
+    if probed.duration <= zonda.time.ZERO {
+        fail .InvalidMediaToolRequest {
+            reason: "probed synthesized audio has zero or negative duration",
+        }
+    }
+    let duration_ticks = probed.duration
+
+    // Serialize reload + precheck + import + provenance merge + commit per daemon.
+    let _ = commit_lock.recv() ?? fail .Transport { reason: "the daemon is stopping" }
+    defer { let _ = commit_lock.send(()) }
+
+    let project = try { zonda.doc.load_project_dir(spec.project_dir)? } catch { de => fail .Doc(de) }
+
+    // Re-validate placement before copying into `<project>/assets/`.
+    precheck_audio_synth_placement(project, voice.request)?
+
+    let asset_id = new_asset_id(spec.tool.id, project.media)
+    let asset_file_name = "${asset_id}.${ext}"
+    let existed = std.sys.Fs.exists(std.path.join(spec.project_dir, "assets/${asset_file_name}")) ?? true
+
+    let imported = try {
+        media_import.smart_media_import(
+            spec.project_dir,
+            artifact,
+            asset_id,
+            media_import.ImportOptions {
+                asset_file_name: .Some(asset_file_name.clone()),
+                is_ai_generated: true,
+            },
+        )?
+    } catch { e => fail voice_media_error(e) }
+
+    // Only remove a file that this import created.
+    let created = if !existed && imported.asset_path == "assets/${asset_file_name}" {
+        std.path.join(spec.project_dir, imported.asset_path)
+    } else {
+        ""
+    }
+
+    let prepared = try {
+        if !(imported.kind is .Audio) {
+            fail VoiceError.InvalidMediaToolRequest {
+                reason: "synthesized artifact was not classified as audio SmartMedia",
+            }
+        }
+        imported.duration = .Some(duration_ticks)
+        build_voice_commit_payload(
+            spec,
+            voice,
+            imported,
+            project,
+            duration_ticks,
+            redactions,
+            zonda.secrets.now_rfc3339(),
+        )?
+    }
+    let built = match prepared {
+        .Ok(built) => built,
+        .Err(err) => {
+            discard_job_file(created)
+            fail err
+        }
+    }
+
+    let committed = send_voice_tx(built.body, own)
+    let tx_out = match committed {
+        .Done { outcome, replaced } => VoiceTxOutcome {
+            base_revision: outcome.base_revision,
+            revision: restore_provenance(
+                spec.project_dir,
+                provenance_changes(built.read, replaced ?? built.read),
+                outcome.revision,
+                own,
+            ),
+            diff_raw_json: outcome.diff_raw_json,
+        },
+        .Refused(err) => {
+            discard_job_file(created)
+            fail err
+        },
+        .Lost { reason } => recover_lost_voice_commit(spec, imported, built.entry, reason, own)?,
+    }
+
+    let job_id = "${LOCAL_JOB_ID_PREFIX}${spec.number}"
+    let result = AudioSynthResult {
+        job_id,
+        tool_id: spec.tool.id.clone(),
+        asset_id: imported.id.clone(),
+        relative_path: imported.asset_path.clone(),
+        duration_ticks,
+        deliverable_id: match built.placement { .Some(p) => .Some(p.deliverable_id.clone()), .None => .None },
+        composition_id: match built.placement { .Some(p) => .Some(p.composition_id.clone()), .None => .None },
+        track_id: match built.placement { .Some(p) => .Some(p.track_id.clone()), .None => .None },
+        clip_id: match built.placement { .Some(p) => .Some(p.clip_id.clone()), .None => .None },
+    }
+    try { result.validate()? } catch { pe => fail .Proto(pe) }
+
+    let response_json = encode_audio_synth_response(
+        spec.project_dir,
+        result,
+        tx_out.base_revision,
+        tx_out.revision,
+        tx_out.diff_raw_json,
+    )?
+
+    AudioSynthCommitted {
+        asset_id: imported.id,
+        relative_path: imported.asset_path,
+        revision: tx_out.revision,
+        response_json,
+    }
+}
+
+/// Builds the `/v1/projects/tx` JSON payload, optional placement metadata, and the provenance
+/// record/entry used so a lost answer can still verify and repair the commit.
+fn build_voice_commit_payload(
+    spec: MediaJobSpec,
+    voice: VoiceSynthJobSpec,
+    imported: zonda.doc.SmartMedia,
+    project: zonda.doc.Project,
+    duration_ticks: zonda.time.Ticks,
+    redactions: Vec<str>,
+    now: str,
+) -> VoiceProvenanceBuild fails { VoiceError } {
+    let sanitized_params = build_audio_synth_provenance_params(
+        voice.request,
+        voice.source_copy_doc_path,
+        duration_ticks,
+        redactions,
+    )
+    let entry = zonda.tools.MediaProvenanceEntry {
+        asset_id: imported.id.clone(),
+        relative_path: imported.asset_path.clone(),
+        tool_id: spec.tool.id.clone(),
+        tool_kind: spec.tool.kind,
+        backend_kind: spec.tool.backend_kind(),
+        created_at: now.clone(),
+        sanitized_params,
+        asset_sha256: imported.sha256.clone(),
+    }
+    let (read, prov_json) = try {
+        let read = zonda.tools.read_media_provenance_ext(project)? ?? zonda.tools.MediaProvenanceExt.default()
+        let record = read.clone()
+        record.entries.insert(imported.id.clone(), entry.clone())
+        record.validate()?
+        (read, record.to_json_str())
+    } catch { te => fail .Plugin { message: te.message(), status: 400 } }
+
+    let commands: Vec<zonda.proto.Command> = [
+        .AddSmartMedia { media: imported.clone() },
+        .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(prov_json) },
+    ]
+
+    let placement_meta: Option<VoicePlacementMeta> = if voice.request.deliverable_id is .Some(deliv_id) {
+        let .Some(deliverable) = project.deliverables.lookup(deliv_id) else {
+            fail .Doc(.MissingReference { kind: "deliverable", id: deliv_id.clone() })
+        }
+        let .Some(composition) = project.compositions.lookup(deliverable.composition_id) else {
+            fail .Doc(.MissingReference { kind: "composition", id: deliverable.composition_id.clone() })
+        }
+        let timeline = match composition.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => {
+                fail .InvalidMediaToolRequest {
+                    reason: "audio_synth timeline placement requires a timed Composition",
+                }
+            }
+        }
+        let start = voice.request.timeline_start_ticks ?? zonda.time.ZERO
+        let end = try { start.checked_add(duration_ticks)? } catch {
+            _ => fail .InvalidMediaToolRequest { reason: "audio clip end tick overflow" },
+        }
+        if end > timeline.duration {
+            fail .InvalidMediaToolRequest {
+                reason: "synthesized audio clip exceeds Composition timeline duration",
+            }
+        }
+
+        let existing_tracks = project.audio_tracks_for(composition.id)
+        let clip_id = allocate_unique_audio_clip_id(existing_tracks, imported.id)
+        let clip_name = "Voiceover (${voice.request.language})"
+        let clip = zonda.doc.AudioClip {
+            id: clip_id.clone(),
+            name: clip_name,
+            media_id: imported.id.clone(),
+            timeline_in: start,
+            duration: duration_ticks,
+            source_in: zonda.time.ZERO,
+            playback_rate: zonda.time.Rational { num: 1, den: 1 },
+            gain: 1.0f32,
+            muted: false,
+        }
+
+        let resolved_track_id: str = match voice.request.track_id {
+            .Some(tid) => {
+                let exists = for t in existing_tracks {
+                    if t.id == tid { break true }
+                } else {
+                    false
+                }
+                if exists {
+                    commands.push(.AddAudioClip {
+                        composition_id: composition.id.clone(),
+                        track_id: tid.clone(),
+                        clip,
+                    })
+                } else {
+                    commands.push(.AddAudioTrack {
+                        composition_id: composition.id.clone(),
+                        track: zonda.doc.AudioTrack {
+                            id: tid.clone(),
+                            name: "Voiceover",
+                            gain: 1.0f32,
+                            muted: false,
+                            clips: [clip],
+                        },
+                        index: .None,
+                    })
+                }
+                tid.clone()
+            }
+            .None => {
+                let auto_tid = allocate_unique_voiceover_track_id(existing_tracks)
+                commands.push(.AddAudioTrack {
+                    composition_id: composition.id.clone(),
+                    track: zonda.doc.AudioTrack {
+                        id: auto_tid.clone(),
+                        name: "Voiceover",
+                        gain: 1.0f32,
+                        muted: false,
+                        clips: [clip],
+                    },
+                    index: .None,
+                })
+                auto_tid
+            }
+        }
+
+        .Some(VoicePlacementMeta {
+            deliverable_id: deliv_id.clone(),
+            composition_id: composition.id.clone(),
+            track_id: resolved_track_id,
+            clip_id,
+        })
+    } else {
+        .None
+    }
+
+    let body = try {
+        let tx = zonda.proto.Transaction.new("Synthesize voiceover `${imported.id}` via `${spec.tool.id}`", commands)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("project_dir", spec.project_dir)
+        w.key("transaction")
+        w.begin_object()
+        w.field_str("label", tx.label)
+        w.key("commands")
+        w.begin_array()
+        for c in tx.commands { zonda.proto.write_command(c, mut w)? }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        w.finish()
+    } catch { pe => fail .Proto(pe) }
+
+    if body.len() > MAX_ASSET_TX_BYTES {
+        fail .InvalidMediaToolRequest {
+            reason: "the project's record of generated media is too large to add to",
+        }
+    }
+    VoiceProvenanceBuild { body, placement: placement_meta, read, entry }
+}
+
+/// Recovers a voice commit whose answer was lost or malformed: if the project now holds the
+/// transaction's asset, the commit succeeded and only provenance may still need repair.
+fn recover_lost_voice_commit(
+    spec: MediaJobSpec,
+    imported: zonda.doc.SmartMedia,
+    entry: zonda.tools.MediaProvenanceEntry,
+    reason: str,
+    own: RustSide,
+) -> VoiceTxOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { VoiceError } {
+    let loaded = try zonda.doc.load_project_dir(spec.project_dir)
+    let after = match loaded {
+        .Ok(project) => project,
+        .Err(_) => fail .Transport { reason: reason.clone() },
+    }
+    if !after.media.contains(imported.id) { fail .Transport { reason: reason.clone() } }
+    let history = try zonda.engine.load_history_file(spec.project_dir, zonda.doc.ParseLimits.default())
+    let revision: u64 = match history {
+        .Ok(h) => h.revision,
+        .Err(_) => 0u64,
+    }
+    let provenance = try zonda.tools.read_media_provenance_ext(after)
+    let current = match provenance {
+        .Ok(record) => record ?? zonda.tools.MediaProvenanceExt.default(),
+        .Err(_) => zonda.tools.MediaProvenanceExt.default(),
+    }
+    let final_revision: u64 = if current.entries.lookup(imported.id) == .Some(entry.clone()) {
+        revision
+    } else {
+        restore_provenance(
+            spec.project_dir,
+            [ProvenanceChange { asset_id: imported.id.clone(), entry: .Some(entry.clone()) }],
+            revision,
+            own,
+        )
+    }
+    let base_revision = if final_revision > 0 { final_revision - 1 } else { 0 }
+    let label = "Synthesize voiceover `${imported.id}` via `${spec.tool.id}`"
+    VoiceTxOutcome {
+        base_revision,
+        revision: final_revision,
+        diff_raw_json: voice_lost_diff_json(label, final_revision),
+    }
+}
+
+fn voice_lost_diff_json(label: str, revision: u64) -> str {
+    let base = if revision > 0 { revision - 1 } else { 0 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("base_revision", base)
+    w.field_u64("revision", revision)
+    w.field_str("kind", "commit")
+    w.field_str("label", label)
+    w.key("ops")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Has the atomic voiceover transaction carried out through our own `/v1/projects/tx`.
+fn send_voice_tx(
+    body: str,
+    own: RustSide,
+) -> VoiceTxReply needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let sent = try own.post("/v1/projects/tx", body, COMMIT_MS)
+    match move sent {
+        .Ok((status, answer)) => {
+            if status == 200 {
+                let parsed = try parse_tx_response(answer)
+                return match parsed {
+                    .Ok(outcome) => {
+                        let c = std.json.Cursor.new(answer)
+                        let replaced: Option<zonda.tools.MediaProvenanceExt> = try { replaced_provenance(c.field("diff")?)? }
+                        .Done { outcome, replaced }
+                    }
+                    .Err(err) => .Lost { reason: voice_error_reason(err) },
+                }
+            }
+            let c = std.json.Cursor.new(answer)
+            let reason = c.str_or("error", "") ?? "the project change was refused"
+            if status < 500 {
+                .Refused(.Engine { message: reason })
+            } else {
+                .Lost { reason }
+            }
+        }
+        .Err(.Unreached) => .Refused(.Transport { reason: "the daemon is stopping" }),
+        .Err(.Lost) => .Lost { reason: "the daemon did not say whether the project changed" },
+    }
+}
+
+/// The bare reason of a voice error without its display prefix, for wrapping in a lost-commit
+/// transport failure later.
+fn voice_error_reason(err: VoiceError) -> str {
+    match err {
+        .Transport { reason } => reason.clone(),
+        other => other.message(),
+    }
+}
+
+fn parse_tx_response(body: [u8]) -> VoiceTxOutcome fails { VoiceError } {
+    try {
+        let c = std.json.Cursor.new(body)
+        let base_revision = c.u64_or("base_revision", 0)?
+        let revision = c.u64_or("revision", 0)?
+        let diff_raw = c.field("diff")?.raw()?
+        let diff_str = std.text.from_utf8_slice(diff_raw) ?? fail VoiceError.Transport { reason: "non-UTF-8 diff response from /v1/projects/tx" }
+        VoiceTxOutcome { base_revision, revision, diff_raw_json: diff_str }
+    } catch {
+        std.json.Bad { .. } => fail .Transport { reason: "malformed JSON response from /v1/projects/tx" },
+        err => fail err,
+    }
+}

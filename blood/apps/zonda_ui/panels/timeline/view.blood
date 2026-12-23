@@ -1,0 +1,487 @@
+/// Multi-track Timeline view inside `slot-video-transport` (below the U8 player transport bar).
+///
+/// Ported from `timeline_lane_accent` and `view_video_transport_dock` in
+/// `crates/zonda-ui/src/shell.rs`.
+namespace zonda_ui.panels.timeline
+
+pub const TIMELINE_LABEL_W: f32 = 88.0
+pub const TIMELINE_LANE_GAP: f32 = 8.0
+pub const TIMELINE_LANE_H: f32 = 26.0
+pub const PLAYHEAD_NEEDLE_W: f32 = 3.0
+priv const LANE_PLAYHEAD_W: f32 = 2.0
+priv const RULER_H: f32 = 20.0
+priv const EDIT_BAR_H: f32 = 24.0
+priv const DOCK_PAD_X: f32 = 28.0
+
+/// Lane border accent color and its clip tint, matching `timeline_lane_accent` in
+/// `crates/zonda-ui/src/shell.rs`. Amber is reserved for the playhead and selected clip.
+pub fn timeline_lane_accent(t: kit.Theme, kind: TimelineLaneKind) -> (ui.Color, ui.Color) {
+    match kind {
+        .Video => (t.border_strong, t.bg_surface_raised)
+        .Overlay => (t.status_ok, t.status_ok_soft)
+        .Audio => (t.accent_rose, t.accent_rose_soft)
+        .Captions => (t.accent_blush, t.accent_blush_soft)
+    }
+}
+
+priv fn canvas_pane_width(mut v: ui.View<Msg>, desk: zonda_ui.Desk) -> f32 {
+    let widths = zonda_ui.pane_widths(mut v, desk)
+    let order = desk.layout.pane_order()
+    if order[0] == .Canvas { widths.left }
+    else if order[1] == .Canvas { widths.center }
+    else { widths.right }
+}
+
+/// Renders the timeline edit actions bar, playhead scrub ruler, and multi-track lanes.
+/// Emits directly into `slot-video-transport`'s column (`gap: 6.0`, `pad: xy(14.0, 8.0)`).
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    let .Some(snapshot) = build_timeline_snapshot(m.project, comp_id) else { return }
+
+    if s.clip_drag is .Some(_) {
+        v.key(.Escape, ui.Mods {}, Msg.CancelClipDrag)
+    }
+
+    let t = desk.theme
+    let pane_w = canvas_pane_width(mut v, desk)
+    let rail_w = std.num.max(pane_w - DOCK_PAD_X - TIMELINE_LABEL_W - TIMELINE_LANE_GAP, 120.0)
+    let playhead = s.effective_playhead(desk)
+    let progress = ticks_to_normalized(playhead, snapshot.duration)
+    let active_sel = resolve_selected_clip(m.project, comp_id, s.selected_clip)
+    let avail = compute_edit_availability(m.project, comp_id, active_sel, playhead)
+
+    view_edit_actions_row(mut v, s, desk, pane_w, active_sel.is_some(), avail, t)
+    view_ruler_row(mut v, desk, rail_w, progress, t)
+    view_tracks_container(mut v, s, desk, snapshot, active_sel, rail_w, progress, t)
+}
+
+priv fn view_edit_actions_row(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    pane_w: f32,
+    has_selection: bool,
+    avail: TimelineEditAvailability,
+    t: kit.Theme,
+) {
+    let btn_count: f32 = if s.video_gen_trigger_enabled { 7.0 } else { 6.0 }
+    let avail_w = std.num.max(pane_w - DOCK_PAD_X, 120.0)
+    let approx_btn_w = std.num.max((avail_w - (btn_count - 1.0) * 2.0) / btn_count, 24.0)
+
+    v.row("timeline-edit-actions", ui.Box { w: .Fill, h: .Fixed { pt: EDIT_BAR_H }, gap: 2.0, align: .Center }) { mut v =>
+        probe.name(mut v, "timeline-edit-actions")
+        edit_action_btn(
+            mut v,
+            "btn-timeline-split",
+            desk.say("timeline-action-split"),
+            desk.say("timeline-action-split-tooltip"),
+            avail.can_split || has_selection,
+            false,
+            approx_btn_w,
+            t,
+            Msg.Split,
+        )
+        edit_action_btn(
+            mut v,
+            "btn-timeline-trim-in",
+            desk.say("timeline-action-trim-in"),
+            desk.say("timeline-action-trim-in-tooltip"),
+            avail.can_trim_in,
+            false,
+            approx_btn_w,
+            t,
+            Msg.TrimIn,
+        )
+        edit_action_btn(
+            mut v,
+            "btn-timeline-trim-out",
+            desk.say("timeline-action-trim-out"),
+            desk.say("timeline-action-trim-out-tooltip"),
+            avail.can_trim_out,
+            false,
+            approx_btn_w,
+            t,
+            Msg.TrimOut,
+        )
+        edit_action_btn(
+            mut v,
+            "btn-timeline-move-left",
+            desk.say("timeline-action-move-left"),
+            desk.say("timeline-action-move-left-tooltip"),
+            avail.can_move_left,
+            false,
+            approx_btn_w,
+            t,
+            Msg.Move(-1i64),
+        )
+        edit_action_btn(
+            mut v,
+            "btn-timeline-move-right",
+            desk.say("timeline-action-move-right"),
+            desk.say("timeline-action-move-right-tooltip"),
+            avail.can_move_right,
+            false,
+            approx_btn_w,
+            t,
+            Msg.Move(1i64),
+        )
+        edit_action_btn(
+            mut v,
+            "btn-timeline-ripple-delete",
+            desk.say("timeline-action-ripple-delete"),
+            desk.say("timeline-action-ripple-delete-tooltip"),
+            avail.can_ripple_delete,
+            true,
+            approx_btn_w,
+            t,
+            Msg.RippleDelete,
+        )
+        if s.video_gen_trigger_enabled {
+            let vg_label = desk.say("video-gen-trigger-button")
+            edit_action_btn(
+                mut v,
+                "btn-timeline-generate-video",
+                vg_label,
+                vg_label,
+                true,
+                false,
+                approx_btn_w,
+                t,
+                Msg.OpenVideoGen,
+            )
+        }
+    }
+}
+
+priv fn edit_action_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    tip: str,
+    highlighted: bool,
+    danger: bool,
+    approx_w: f32,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let fill_col = if highlighted { t.bg_surface_raised } else { t.bg_surface }
+    let text_col = if danger && highlighted {
+        t.status_error
+    } else if highlighted {
+        t.text_primary
+    } else {
+        t.text_muted
+    }
+    let look = zonda_ui.pressable(fill_col, t.bg_surface_hover, t, ui.Insets.xy(5.0, 0.0))
+    let font = kit.sans(10.0, ui.FACE_SEMIBOLD)
+    let room = std.num.max(approx_w - 10.0, 12.0)
+    let shown = zonda_ui.cut(mut v, label, font, room)
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: EDIT_BAR_H }, min_w: 0.0, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(move msg)
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, label)
+        probe.note(mut v, .Help, tip)
+        let txt_st = v.style(ui.Style { font, color: .Some(text_col) })
+        zonda_ui.unbroken(mut v, "label", shown, font, txt_st)
+    }
+}
+
+priv fn view_ruler_row(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    rail_w: f32,
+    progress: f32,
+    t: kit.Theme,
+) {
+    let track_label = desk.say("video-playhead-track-label")
+    let scrub_tip = desk.say("timeline-scrub-tooltip")
+    let zero_tc = format_timecode(zonda.time.ZERO)
+    let travel = std.num.max(rail_w - PLAYHEAD_NEEDLE_W, 0.0)
+    let needle_x = progress * travel
+    let fill_w = std.f32.clamp(progress * rail_w, 0.0, rail_w)
+
+    v.row("timeline-ruler-row", ui.Box { w: .Fill, h: .Fixed { pt: RULER_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
+        probe.name(mut v, "timeline-ruler-row")
+        let tc_font = kit.mono_tabular(9.0)
+        let tc_st = v.style(ui.Style { font: tc_font, color: .Some(t.text_muted) })
+        v.row("ruler-tc-wrap", ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fixed { pt: RULER_H }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            zonda_ui.unbroken(mut v, "tc", zero_tc, tc_font, tc_st)
+        }
+        v.stack("video-playhead-track", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: RULER_H }
+            min_w: 0.0
+            style: v.style(ui.Style { bg: .Some(t.bg_input), clip_children: true })
+        }) { mut v =>
+            v.on_drag(|ev| {
+                let frac = ev.ratio_x()
+                let settle = ev.kind is .End
+                match ev.kind {
+                    .Start | .Move | .End => .Some(Msg.Scrub { fraction: frac, settle, track_w: ev.rect.w })
+                    .Cancel => .None
+                }
+            })
+            probe.name(mut v, "video-playhead-track")
+            probe.note(mut v, .Label, track_label)
+            probe.note(mut v, .Help, scrub_tip)
+
+            v.rect("video-playhead-fill", ui.Box {
+                w: .Fixed { pt: fill_w }
+                h: .Fixed { pt: RULER_H }
+                style: v.style(ui.Style { bg: .Some(t.accent_amber_soft) })
+            })
+            probe.name(mut v, "video-playhead-fill")
+            v.decorative()
+
+            v.row("needle-pos", ui.Box {
+                w: .Hug
+                h: .Fixed { pt: RULER_H }
+                style: v.style(ui.Style { pad: ui.Insets { left: needle_x } })
+            }) { mut v =>
+                v.rect("video-playhead-needle", ui.Box {
+                    w: .Fixed { pt: PLAYHEAD_NEEDLE_W }
+                    h: .Fixed { pt: RULER_H }
+                    style: v.style(ui.Style { bg: .Some(t.accent_amber) })
+                })
+                probe.name(mut v, "video-playhead-needle")
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn view_tracks_container(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    snapshot: TimelineSnapshot,
+    active_sel: Option<SelectedTimelineClip>,
+    rail_w: f32,
+    progress: f32,
+    t: kit.Theme,
+) {
+    let empty_lane_hint = desk.say("timeline-lane-empty")
+    let travel = std.num.max(rail_w - PLAYHEAD_NEEDLE_W, 0.0)
+    let needle_x = progress * travel
+
+    let video_idx: u64 = 0u64
+    let overlay_idx: u64 = 0u64
+    let audio_idx: u64 = 0u64
+    let caption_idx: u64 = 0u64
+
+    v.scroll("timeline-tracks-container", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "timeline-tracks-container")
+
+        for lane in snapshot.lanes {
+            let occurrence: u64 = match lane.lane_kind {
+                .Video => { let o = video_idx; video_idx = video_idx.saturating_add(1u64); o }
+                .Overlay => { let o = overlay_idx; overlay_idx = overlay_idx.saturating_add(1u64); o }
+                .Audio => { let o = audio_idx; audio_idx = audio_idx.saturating_add(1u64); o }
+                .Captions => { let o = caption_idx; caption_idx = caption_idx.saturating_add(1u64); o }
+            }
+            let slug = lane.lane_kind.key_slug()
+            let lane_key = if occurrence == 0u64 {
+                "timeline-lane-$slug"
+            } else {
+                "timeline-lane-$slug-$occurrence"
+            }
+            view_lane_row(
+                mut v,
+                s,
+                desk,
+                lane,
+                lane_key,
+                snapshot.duration,
+                active_sel.clone(),
+                empty_lane_hint,
+                rail_w,
+                needle_x,
+                t,
+            )
+        }
+    }
+}
+
+priv fn view_lane_row(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    lane: TimelineLaneView,
+    lane_key: str,
+    timeline_duration: zonda.time.Ticks,
+    active_sel: Option<SelectedTimelineClip>,
+    empty_lane_hint: str,
+    rail_w: f32,
+    needle_x: f32,
+    t: kit.Theme,
+) {
+    let (accent_color, clip_tint) = timeline_lane_accent(t, lane.lane_kind)
+    let lane_title = desk.say(lane.lane_kind.label_key())
+    let header_key = "$lane_key-header"
+    let rail_key = "$lane_key-rail"
+    let playhead_key = "$lane_key-playhead"
+    let empty_key = "$lane_key-empty"
+
+    v.row(lane_key, ui.Box { w: .Fill, h: .Fixed { pt: TIMELINE_LANE_H }, gap: TIMELINE_LANE_GAP, align: .Center }) { mut v =>
+        probe.name(mut v, lane_key)
+
+        v.row(header_key, ui.Box { w: .Fixed { pt: TIMELINE_LABEL_W }, h: .Fixed { pt: TIMELINE_LANE_H }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            probe.name(mut v, header_key)
+            let hdr_font = kit.sans(10.0, ui.FACE_SEMIBOLD)
+            let hdr_col = if lane.clips.is_empty() { t.text_muted } else { t.text_secondary }
+            zonda_ui.line(mut v, "title", lane_title, hdr_font, hdr_col, TIMELINE_LABEL_W)
+        }
+
+        v.stack(rail_key, ui.Box {
+            w: .Fill
+            h: .Fixed { pt: TIMELINE_LANE_H }
+            min_w: 0.0
+            style: v.style(ui.Style { bg: .Some(t.bg_input), clip_children: true })
+        }) { mut v =>
+            probe.name(mut v, rail_key)
+
+            if lane.clips.is_empty() {
+                v.row(empty_key, ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) })
+                }) { mut v =>
+                    probe.name(mut v, empty_key)
+                    let hint_font = kit.sans(9.5, ui.FACE_REGULAR)
+                    zonda_ui.line(mut v, "hint", empty_lane_hint, hint_font, t.text_muted, std.num.max(rail_w - 16.0, 16.0))
+                }
+            } else {
+                for clip in lane.clips {
+                    let is_selected = match active_sel {
+                        .Some(sel) => sel.track_id == clip.track_id && sel.clip_id == clip.clip_id && sel.is_audio == clip.is_audio
+                        .None => false
+                    }
+                    view_clip_block(mut v, s, desk, clip, timeline_duration, is_selected, accent_color, clip_tint, rail_w, t)
+                }
+            }
+
+            // Vertical playhead line overlaid across every track lane.
+            v.row("lane-ph-pos", ui.Box {
+                w: .Hug
+                h: .Fixed { pt: TIMELINE_LANE_H }
+                style: v.style(ui.Style { pad: ui.Insets { left: needle_x } })
+            }) { mut v =>
+                v.rect(playhead_key, ui.Box {
+                    w: .Fixed { pt: LANE_PLAYHEAD_W }
+                    h: .Fixed { pt: TIMELINE_LANE_H }
+                    style: v.style(ui.Style { bg: .Some(t.accent_amber) })
+                })
+                probe.name(mut v, playhead_key)
+                v.decorative()
+            }
+        }
+    }
+}
+
+priv fn view_clip_block(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    clip: TimelineClipView,
+    timeline_duration: zonda.time.Ticks,
+    is_selected: bool,
+    accent_color: ui.Color,
+    clip_tint: ui.Color,
+    rail_w: f32,
+    t: kit.Theme,
+) {
+    // Apply live drag preview geometry if this clip is currently being dragged.
+    let (shown_in, shown_dur) = match s.clip_drag {
+        .Some(drag) if drag.moved && drag.track_id == clip.track_id && drag.clip_id == clip.clip_id && !clip.is_audio =>
+            (drag.preview_timeline_in, drag.preview_duration)
+        _ => (clip.timeline_in, clip.duration)
+    }
+    let start_frac = ticks_to_normalized(shown_in, timeline_duration)
+    let end_ticks = zonda.time.Ticks.new(shown_in.as_i64().saturating_add(shown_dur.as_i64()))
+    let end_frac = ticks_to_normalized(end_ticks, timeline_duration)
+    let width_frac = std.f32.clamp(end_frac - start_frac, 0.0, 1.0 - start_frac)
+
+    let clip_x = std.f32.clamp(start_frac * rail_w, 0.0, std.num.max(rail_w - 4.0, 0.0))
+    let clip_w = std.num.min(std.num.max(width_frac * rail_w, 8.0), std.num.max(rail_w - clip_x, 4.0))
+    let clip_h = TIMELINE_LANE_H - 4.0
+
+    let tip_args = zonda.i18n.Args.new()
+    tip_args.text("name", clip.name)
+    tip_args.text("start", format_timecode(shown_in))
+    tip_args.text("duration", format_timecode(shown_dur))
+    let clip_tip = desk.say_with("timeline-clip-tooltip", tip_args)
+
+    let clip_key = "timeline-clip-${clip.clip_id}"
+    let label_row_key = "timeline-clip-label-row-${clip.clip_id}"
+    let scrim_key = "timeline-clip-scrim-${clip.clip_id}"
+    let track_id = clip.track_id.clone()
+    let clip_id = clip.clip_id.clone()
+    let is_audio = clip.is_audio
+
+    let clip_st = v.style(ui.Style {
+        bg: .Some(clip_tint)
+        hover_bg: .Some(clip_tint)
+        pressed_bg: .Some(clip_tint)
+        border_w: if is_selected { 1.5 } else { 1.0 }
+        border: .Some(if is_selected { t.accent_amber } else { accent_color })
+        hover_border: .Some(if is_selected { t.accent_amber } else { accent_color })
+        pressed_border: .Some(t.accent_amber)
+        corners: .Sharp
+        clip_children: true
+    })
+
+    v.row("pos-${clip.clip_id}", ui.Box {
+        w: .Hug
+        h: .Hug
+        style: v.style(ui.Style { pad: ui.Insets { left: clip_x, top: 2.0 } })
+    }) { mut v =>
+        v.stack(clip_key, ui.Box {
+            w: .Fixed { pt: clip_w }
+            h: .Fixed { pt: clip_h }
+            style: clip_st
+        }) { mut v =>
+            v.on_click(Msg.SelectClip { track_id: track_id.clone(), clip_id: clip_id.clone(), is_audio })
+            v.on_drag(|ev| {
+                .Some(Msg.ClipDrag {
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    is_audio,
+                    event: ev,
+                    rail_w,
+                })
+            })
+            probe.name(mut v, clip_key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, clip.name)
+            probe.note(mut v, .Help, clip_tip)
+            v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+            if clip_w >= 34.0 {
+                v.row(label_row_key, ui.Box {
+                    w: .Fill
+                    h: .Fill
+                    align: .Center
+                    style: v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0) })
+                }) { mut v =>
+                    probe.name(mut v, label_row_key)
+                    v.row(scrim_key, ui.Box {
+                        w: .Hug
+                        h: .Hug
+                        style: v.style(ui.Style { bg: .Some(t.bg_canvas), pad: ui.Insets.xy(4.0, 1.0) })
+                    }) { mut v =>
+                        probe.name(mut v, scrim_key)
+                        let lbl_font = kit.sans(9.5, ui.FACE_SEMIBOLD)
+                        let lbl_w = std.num.max(clip_w - 18.0, 10.0)
+                        let shown = zonda_ui.cut(mut v, clip.name, lbl_font, lbl_w)
+                        let lbl_st = v.style(ui.Style { font: lbl_font, color: .Some(t.text_primary) })
+                        v.text_box("name", shown, .Fixed { pt: lbl_w }, .Hug, lbl_st)
+                        if shown != clip.name { probe.note(mut v, .Label, clip.name) }
+                    }
+                }
+            }
+        }
+    }
+}

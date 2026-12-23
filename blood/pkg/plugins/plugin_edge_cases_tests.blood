@@ -1,0 +1,208 @@
+// Translated edge-case tests from:
+// `crates/zonda-plugin/tests/plugin_edge_cases.rs`
+namespace zonda.plugins
+
+test "same plugin id override replaces stale presets and rejects duplicates" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-override")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        let project_dir = std.path.join(tmp.path(), "project")
+
+        test_write_manifest(
+            std.path.join(global_cfg, PLUGINS_DIR_NAME),
+            "pack.json",
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "shared.pack",
+                name: "Global Shared Pack",
+                version: "1.0.0",
+                description: .None,
+                platform_presets: [
+                    test_make_preset("only-in-v1", 640u32, 480u32),
+                    test_make_preset("kept-preset", 800u32, 800u32),
+                ],
+            },
+        )?
+
+        test_write_manifest(
+            std.path.join(project_dir, PLUGINS_DIR_NAME),
+            "pack.json",
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "shared.pack",
+                name: "Project Shared Pack",
+                version: "2.0.0",
+                description: .None,
+                platform_presets: [test_make_preset("kept-preset", 1024u32, 1024u32)],
+            },
+        )?
+
+        let registry = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
+        assert registry.warnings().is_empty()
+        assert registry.platform_preset("only-in-v1") is .None
+
+        let .Some(kept) = registry.platform_preset("kept-preset") else {
+            assert false
+            return ()
+        }
+        assert kept.source == .ProjectLocal
+        assert kept.preset.width == 1024u32
+        assert kept.preset.height == 1024u32
+
+        let dup_manifest = zonda.presets.PluginManifest {
+            schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "dup.pack",
+            name: "Dup Pack",
+            version: "1.0.0",
+            description: .None,
+            platform_presets: [
+                test_make_preset("same-id", 640u32, 480u32),
+                test_make_preset("same-id", 800u32, 600u32),
+            ],
+        }
+        assert (try dup_manifest.validate()) is .Err(.InvalidField { field: "manifest.platform_presets", .. })
+
+        assert (try registry.apply_platform_preset_commands("nonexistent", "comp_1")) is .Err(.PresetNotFound { .. })
+    }
+}
+
+test "symlinked plugins root nested symlink and max files limit emit warnings" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-limits")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. max_files bound (including read_dir truncation cap > 4 * max_files)
+        let proj_many = std.path.join(tmp.path(), "proj-many")
+        let many_plugins = std.path.join(proj_many, PLUGINS_DIR_NAME)
+        std.sys.Fs.make_dir_all(many_plugins)?
+        for i in 0..12u64 {
+            let name = if i < 10u64 { "0$i.json" } else { "$i.json" }
+            test_write_manifest(
+                many_plugins,
+                name,
+                zonda.presets.PluginManifest {
+                    schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                    id: "pack.$i",
+                    name: "Pack $i",
+                    version: "1.0.0",
+                    description: .None,
+                    platform_presets: [],
+                },
+            )?
+        }
+        let limited = PluginRegistry.discover_with_limits(
+            .None,
+            .Some(proj_many),
+            PluginParseLimits { max_files: 2u64 },
+        )?
+        let too_many_count: u64 = 0u64
+        for w in limited.warnings() {
+            if w.code == .TooManyFiles { too_many_count += 1u64 }
+        }
+        assert too_many_count == 1u64
+
+        // 2. `plugins/` itself is a symlink escaping project_dir.
+        let outside = std.path.join(tmp.path(), "outside-plugins")
+        test_write_manifest(
+            outside,
+            "leak.json",
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "leaked.root",
+                name: "Leaked",
+                version: "1.0.0",
+                description: .None,
+                platform_presets: [],
+            },
+        )?
+        let proj_sym_root = std.path.join(tmp.path(), "proj-sym-root")
+        std.sys.Fs.make_dir_all(proj_sym_root)?
+        std.sys.Fs.symlink(outside, std.path.join(proj_sym_root, PLUGINS_DIR_NAME))?
+
+        let reg_root = PluginRegistry.discover(.None, .Some(proj_sym_root))?
+        assert reg_root.plugin("leaked.root") is .None
+        assert test_has_warning_code(reg_root.warnings(), .PathTraversal)
+
+        // 3. `plugins/subpack/plugin.json` is a symlink escaping `plugins/subpack/`.
+        let proj_nested = std.path.join(tmp.path(), "proj-nested")
+        let pack_dir = std.path.join(std.path.join(proj_nested, PLUGINS_DIR_NAME), "subpack")
+        std.sys.Fs.make_dir_all(pack_dir)?
+        std.sys.Fs.symlink(
+            std.path.join(outside, "leak.json"),
+            std.path.join(pack_dir, PLUGIN_MANIFEST_FILE_NAME),
+        )?
+
+        let reg_nested = PluginRegistry.discover(.None, .Some(proj_nested))?
+        assert reg_nested.plugin("leaked.root") is .None
+        assert test_has_warning_code(reg_nested.warnings(), .PathTraversal)
+    }
+}
+
+test "read applied platform preset handles absent tampered and invalid comp id" {
+    let project = zonda.doc.Project.new("Ext Check", "2026-12-15T00:00:00Z")?
+    assert zonda.presets.read_applied_platform_preset(project, "comp_1")? is .None
+    assert (try zonda.presets.read_applied_platform_preset(project, "../bad")) is .Err(_)
+    assert (try zonda.presets.read_applied_platform_preset(project, "bad comp")) is .Err(_)
+
+    project.ext.insert("zonda.platform_preset.comp_1", "{\"unexpected\":true}")
+    assert (try zonda.presets.read_applied_platform_preset(project, "comp_1")) is .Err(_)
+}
+
+test "replacing shadowing plugin without preset restores lower tier builtin preset" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-plugins-restore")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let global_cfg = std.path.join(tmp.path(), "global")
+        let project_dir = std.path.join(tmp.path(), "project")
+
+        test_write_manifest(
+            std.path.join(global_cfg, PLUGINS_DIR_NAME),
+            "acme.json",
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "acme.presets",
+                name: "Acme Global Presets",
+                version: "1.0.0",
+                description: .None,
+                platform_presets: [
+                    test_make_preset("9:16", 720u32, 1280u32),
+                    test_make_preset("acme-only", 600u32, 600u32),
+                ],
+            },
+        )?
+
+        test_write_manifest(
+            std.path.join(project_dir, PLUGINS_DIR_NAME),
+            "acme.json",
+            zonda.presets.PluginManifest {
+                schema_version: zonda.presets.PLUGIN_MANIFEST_SCHEMA_VERSION,
+                id: "acme.presets",
+                name: "Acme Project Presets",
+                version: "2.0.0",
+                description: .None,
+                platform_presets: [test_make_preset("acme-project", 900u32, 900u32)],
+            },
+        )?
+
+        let registry = PluginRegistry.discover(.Some(global_cfg), .Some(project_dir))?
+        assert registry.warnings().is_empty()
+
+        let .Some(restored_9_16) = registry.platform_preset("9:16") else {
+            assert false
+            return ()
+        }
+        assert restored_9_16.source == .BuiltIn
+        assert restored_9_16.plugin_id == BUILTIN_PLATFORM_PRESETS_PLUGIN_ID
+        assert restored_9_16.preset.width == 1080u32
+        assert restored_9_16.preset.height == 1920u32
+        assert (try registry.apply_platform_preset_commands("9:16", "comp_main")) is .Ok(_)
+
+        assert registry.platform_preset("acme-only") is .None
+        let .Some(project_preset) = registry.platform_preset("acme-project") else {
+            assert false
+            return ()
+        }
+        assert project_preset.source == .ProjectLocal
+    }
+}

@@ -1,9 +1,727 @@
-// Command family stub for E7: transcripts and transcript cuts.
+// E7: registers transcripts and cuts a video by deleting (or keeping) words, ported from
+// `crates/zonda-engine/src/transcript_cut.rs`. Every tick is exact; nothing is changed before all
+// tracks, timed shapes and the transcript have passed. `replay_transcript.blood` undoes and redoes.
 namespace zonda.engine
 
+priv fn cut_err(reason: str) -> EngineError { EngineError.InvalidTranscriptCut { reason: reason.clone() } }
+
+priv fn cut_time_err(e: zonda.time.TimeError) -> EngineError { EngineError.Doc(.Time(e)) }
+
 pub fn apply_transcript_cut_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
+    mut transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    match cmd {
+        .RegisterTranscript { transcript } => apply_register_transcript(mut project, transcript)?,
+        .TranscriptCut { composition_id, transcript_id, mode, spans, timeline_offset } => apply_transcript_cut(
+            mut project,
+            mut transcript_docs,
+            composition_id,
+            transcript_id,
+            mode,
+            spans,
+            timeline_offset ?? zonda.time.ZERO,
+        )?,
+        other => fail .Unsupported { reason: "command `${other.tag_name()}` is not a transcript command" },
+    }
+}
+
+priv fn apply_register_transcript(
+    mut project: zonda.doc.Project,
+    transcript: zonda.doc.TranscriptAsset,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    if project.transcripts.contains(transcript.id) {
+        fail .DuplicateId { kind: "transcript", id: transcript.id.clone() }
+    }
+    try { transcript.validate(project.media)? } catch { e => fail .Doc(e) }
+    project.transcripts.insert(transcript.id.clone(), transcript.clone())
+    (
+        zonda.proto.DiffOp.TranscriptRegistered { transcript: transcript.clone() },
+        zonda.proto.DiffOp.TranscriptRemoved { transcript_id: transcript.id.clone() },
+    )
+}
+
+/// What a cut takes out, as sorted, disjoint ranges of positive length.
+@derive(Eq, Show)
+pub struct CompiledTranscriptCutPlan {
+    pub timeline_removed_ranges: Vec<zonda.time.TimeRange>
+    pub transcript_removed_ranges: Vec<zonda.time.TimeRange>
+    /// The length of all `timeline_removed_ranges` together.
+    pub total_removed_ticks: zonda.time.Ticks
+}
+
+/// Turns word and silence spans into the exact ranges to remove from the transcript and the timeline.
+pub fn compile_transcript_cut_plan(
+    transcript: zonda.doc.TranscriptDocument,
+    mode: zonda.proto.TranscriptCutMode,
+    spans: Vec<zonda.proto.TranscriptCutSpan>,
+    timeline_offset: zonda.time.Ticks,
+    timeline_duration: zonda.time.Ticks,
+) -> CompiledTranscriptCutPlan fails { EngineError } {
+    try { transcript.validate()? } catch { e => fail .Doc(e) }
+    if timeline_offset < zonda.time.ZERO { fail cut_err("timeline_offset cannot be negative") }
+    if timeline_duration <= zonda.time.ZERO { fail cut_err("timeline duration must be strictly positive") }
+    if spans.is_empty() { fail cut_err("transcript cut must specify at least one word or silence span") }
+    if spans.len() > zonda.proto.MAX_TRANSCRIPT_CUT_SPANS {
+        fail cut_err("transcript cut exceeds maximum allowed span count")
+    }
+    let transcript_duration = transcript.duration()
+    let transcript_end = try { timeline_offset.checked_add(transcript_duration)? } catch { e => fail cut_time_err(e) }
+    if transcript_end > timeline_duration {
+        fail cut_err("transcript spans exceed composition timeline duration")
+    }
+
+    // No range below ends after the transcript, so none leaves the timeline.
+    let (transcript_removed, timeline_removed) = match mode {
+        .DeleteSpans => {
+            let removed = coalesce_time_ranges(collect_removed_spans(transcript, spans)?)
+            (removed.clone(), shift_ranges(removed, timeline_offset)?)
+        },
+        .KeepSpans => {
+            let kept = coalesce_time_ranges(collect_kept_spans(transcript, spans)?)
+            let from_transcript = complement_ranges(kept, transcript_duration)
+            let from_timeline = complement_ranges(shift_ranges(kept, timeline_offset)?, timeline_duration)
+            if from_timeline.is_empty() {
+                fail cut_err("transcript cut resolved to zero removable timeline ranges")
+            }
+            (move from_transcript, move from_timeline)
+        },
+    }
+    if timeline_removed.len() > zonda.proto.MAX_TRANSCRIPT_CUT_SPANS + 1 {
+        fail cut_err("compiled transcript cut exceeds maximum allowed range count")
+    }
+
+    let total = zonda.time.ZERO
+    for range in timeline_removed.view_of() {
+        total = try {
+            total.checked_add(range.end.checked_sub(range.start)?)?
+        } catch {
+            e => fail cut_time_err(e),
+        }
+    }
+    CompiledTranscriptCutPlan {
+        timeline_removed_ranges: move timeline_removed,
+        transcript_removed_ranges: move transcript_removed,
+        total_removed_ticks: total,
+    }
+}
+
+priv fn cut_range(start: zonda.time.Ticks, end: zonda.time.Ticks) -> zonda.time.TimeRange fails { EngineError } {
+    try { zonda.time.TimeRange.new(start, end)? } catch { e => fail cut_time_err(e) }
+}
+
+/// From the start of the first word to the end of the last one, pauses between them included.
+priv fn word_span_range(
+    transcript: zonda.doc.TranscriptDocument,
+    start_index: u32,
+    end_index: u32,
+) -> zonda.time.TimeRange fails { EngineError } {
+    if start_index > end_index { fail cut_err("word span start_index must be <= end_index") }
+    if end_index.to_u64() >= transcript.words.len() {
+        fail .WordIndexOutOfRange { index: end_index, word_count: transcript.words.len().to_u32() }
+    }
+    cut_range(transcript.words[start_index.to_u64()].start, transcript.words[end_index.to_u64()].end)?
+}
+
+priv fn silence_range(
+    transcript: zonda.doc.TranscriptDocument,
+    after_word_index: Option<u32>,
+) -> zonda.time.TimeRange fails { EngineError } {
+    let .Some(index) = after_word_index else {
+        let first_start = transcript.words[0].start
+        if first_start <= zonda.time.ZERO { fail cut_err("no leading silence exists before word 0") }
+        return cut_range(zonda.time.ZERO, first_start)?
+    }
+    let at = index.to_u64()
+    if at >= transcript.words.len() {
+        fail .WordIndexOutOfRange { index, word_count: transcript.words.len().to_u32() }
+    }
+    if at + 1 >= transcript.words.len() { fail cut_err("inter-word silence requires a following word") }
+    let start = transcript.words[at].end
+    let end = transcript.words[at + 1].start
+    if end <= start { fail cut_err("no silence gap exists after specified word index") }
+    cut_range(start, end)?
+}
+
+priv fn collect_removed_spans(
+    transcript: zonda.doc.TranscriptDocument,
+    spans: Vec<zonda.proto.TranscriptCutSpan>,
+) -> Vec<zonda.time.TimeRange> fails { EngineError } {
+    let ranges: Vec<zonda.time.TimeRange> = []
+    let shortest: Option<zonda.time.Ticks> = .None
+    for span in spans.view_of() {
+        match span {
+            .Words { start_index, end_index } => ranges.push(word_span_range(transcript, start_index, end_index)?),
+            .Silence { after_word_index } => ranges.push(silence_range(transcript, after_word_index)?),
+            .SilencesOver { min_duration } => {
+                if min_duration <= zonda.time.ZERO {
+                    fail cut_err("silences_over min_duration must be strictly positive")
+                }
+                let known = shortest ?? min_duration
+                shortest = .Some(if known < min_duration { known } else { min_duration })
+            },
+        }
+    }
+    // One scan with the smallest threshold finds what all of them together would.
+    if shortest is .Some(min_duration) {
+        let gap_start = zonda.time.ZERO
+        for word in transcript.words.view_of() {
+            let gap = try { word.start.checked_sub(gap_start)? } catch { e => fail cut_time_err(e) }
+            if gap >= min_duration { ranges.push(cut_range(gap_start, word.start)?) }
+            gap_start = word.end
+        }
+        if ranges.is_empty() { fail cut_err("no silence gaps met the requested minimum duration") }
+    }
+    ranges
+}
+
+priv fn collect_kept_spans(
+    transcript: zonda.doc.TranscriptDocument,
+    spans: Vec<zonda.proto.TranscriptCutSpan>,
+) -> Vec<zonda.time.TimeRange> fails { EngineError } {
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(spans.len())
+    for span in spans.view_of() {
+        match span {
+            .Words { start_index, end_index } => ranges.push(word_span_range(transcript, start_index, end_index)?),
+            .Silence { .. } | .SilencesOver { .. } => fail cut_err("keep_spans mode only accepts word spans"),
+        }
+    }
+    ranges
+}
+
+/// Sorts `ranges` and joins those that overlap or touch.
+priv fn coalesce_time_ranges(ranges: Vec<zonda.time.TimeRange>) -> Vec<zonda.time.TimeRange> {
+    let sorted = ranges.clone()
+    sorted.sort_by(|a: zonda.time.TimeRange, b: zonda.time.TimeRange| -> std.Ordering { a.start.cmp(b.start) })
+    let merged: Vec<zonda.time.TimeRange> = Vec.with_capacity(sorted.len())
+    for range in sorted {
+        if !merged.is_empty() {
+            let last = merged[merged.len() - 1]
+            if range.start <= last.end {
+                if range.end > last.end {
+                    merged[merged.len() - 1] = zonda.time.TimeRange { start: last.start, end: range.end }
+                }
+                continue
+            }
+        }
+        merged.push(range)
+    }
+    merged
+}
+
+/// What sorted, disjoint `kept` ranges leave of `[0, domain_end)`.
+priv fn complement_ranges(
+    kept: Vec<zonda.time.TimeRange>,
+    domain_end: zonda.time.Ticks,
+) -> Vec<zonda.time.TimeRange> {
+    let removed: Vec<zonda.time.TimeRange> = []
+    let cursor = zonda.time.ZERO
+    for range in kept.view_of() {
+        if range.start > cursor { removed.push(zonda.time.TimeRange { start: cursor, end: range.start }) }
+        cursor = range.end
+    }
+    if cursor < domain_end { removed.push(zonda.time.TimeRange { start: cursor, end: domain_end }) }
+    removed
+}
+
+priv fn shift_ranges(
+    ranges: Vec<zonda.time.TimeRange>,
+    offset: zonda.time.Ticks,
+) -> Vec<zonda.time.TimeRange> fails { EngineError } {
+    let out: Vec<zonda.time.TimeRange> = Vec.with_capacity(ranges.len())
+    for range in ranges.view_of() {
+        out.push(try {
+            zonda.time.TimeRange.new(offset.checked_add(range.start)?, offset.checked_add(range.end)?)?
+        } catch {
+            e => fail cut_time_err(e),
+        })
+    }
+    out
+}
+
+priv fn collapse_or(
+    tick: zonda.time.Ticks,
+    ranges: Vec<zonda.time.TimeRange>,
+    reason: str,
+) -> zonda.time.Ticks fails { EngineError } {
+    try {
+        zonda.proto.collapse_tick_across_removed_ranges(tick, ranges)?
+    } catch {
+        _ => fail cut_err(reason),
+    }
+}
+
+/// The transcript without the removed ranges, and the words that went with them.
+priv fn build_updated_transcript(
+    old_doc: zonda.doc.TranscriptDocument,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+) -> (zonda.doc.TranscriptDocument, Vec<zonda.doc.TranscriptWord>) fails { EngineError } {
+    let new_words: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(old_doc.words.len())
+    let removed_words: Vec<zonda.doc.TranscriptWord> = []
+    for word in old_doc.words.view_of() {
+        let word_range = cut_range(word.start, word.end)?
+        let covered = for removed in removed_ranges.view_of() {
+            if removed.start <= word_range.start && word_range.end <= removed.end { break true }
+            if removed.intersects(word_range) {
+                fail cut_err("transcript cut boundary cannot split inside a single word")
+            }
+        } else { false }
+        if covered {
+            removed_words.push(word.clone())
+            continue
+        }
+        let start = collapse_or(word.start, removed_ranges, "failed to remap transcript word start across removed ranges")?
+        let end = collapse_or(word.end, removed_ranges, "failed to remap transcript word end across removed ranges")?
+        let index = new_words.len().to_u32()
+        new_words.push(zonda.doc.TranscriptWord {
+            index,
+            text: word.text.clone(),
+            start,
+            end,
+            confidence_bps: word.confidence_bps,
+        })
+    }
+    if new_words.is_empty() {
+        fail cut_err("transcript cut cannot remove every word in the transcript")
+    }
+    let updated = zonda.doc.TranscriptDocument {
+        schema_version: old_doc.schema_version,
+        id: old_doc.id.clone(),
+        source_media_id: old_doc.source_media_id.clone(),
+        language: old_doc.language.clone(),
+        words: move new_words,
+    }
+    try { updated.validate()? } catch { e => fail .Doc(e) }
+    (move updated, move removed_words)
+}
+
+/// Where a tick lands after the cut, and whether undo can find it again from there.
+priv fn collapse_and_check(
+    tick: zonda.time.Ticks,
+    ranges: Vec<zonda.time.TimeRange>,
+    reason: str,
+) -> (zonda.time.Ticks, bool) fails { EngineError } {
+    let collapsed = collapse_or(tick, ranges, reason)?
+    let expanded = try zonda.proto.expand_tick_across_removed_ranges(collapsed, ranges)
+    let invertible = match expanded {
+        .Ok(back) => back == tick,
+        .Err(_) => false,
+    }
+    (collapsed, invertible)
+}
+
+/// Names only the clips that shifting alone doesn't explain.
+priv fn build_track_clips_delta(
+    track: zonda.doc.Track,
+    transcript_id: str,
+    new_clips: Vec<zonda.doc.Clip>,
+    plan: CompiledTranscriptCutPlan,
+) -> zonda.proto.TrackClipsDelta fails { EngineError } {
+    let removed_clips: Vec<zonda.proto.IndexedClip> = []
+    let inserted_clips: Vec<zonda.proto.IndexedClip> = []
+    let cursor: u64 = 0
+    for old_idx in 0..track.clips.len() {
+        let old_clip = track.clips[old_idx].clone()
+        let shifted = old_clip.clone()
+        let (timeline_in, timeline_back) = collapse_and_check(
+            old_clip.timeline_in,
+            plan.timeline_removed_ranges,
+            "failed to collapse clip timeline_in across removed ranges",
+        )?
+        shifted.timeline_in = timeline_in
+        let invertible = timeline_back
+        if track.kind is .Caption && old_clip.media_id == transcript_id {
+            let (source_in, source_back) = collapse_and_check(
+                old_clip.source_in,
+                plan.transcript_removed_ranges,
+                "failed to collapse caption source_in across transcript_removed_ranges",
+            )?
+            shifted.source_in = source_in
+            invertible = invertible && source_back
+        }
+        let matched: Option<u64> = if invertible {
+            for i in cursor..new_clips.len() {
+                if new_clips[i] == shifted { break .Some(i) }
+            } else { .None }
+        } else { .None }
+        let .Some(target) = matched else {
+            removed_clips.push(zonda.proto.IndexedClip { index: old_idx, clip: move old_clip })
+            continue
+        }
+        for i in cursor..target {
+            inserted_clips.push(zonda.proto.IndexedClip { index: i, clip: new_clips[i].clone() })
+        }
+        cursor = target + 1
+    }
+    for i in cursor..new_clips.len() {
+        inserted_clips.push(zonda.proto.IndexedClip { index: i, clip: new_clips[i].clone() })
+    }
+    let delta = zonda.proto.TrackClipsDelta {
+        track_id: track.id.clone(),
+        removed_clips: move removed_clips,
+        inserted_clips: move inserted_clips,
+    }
+    try { delta.validate()? } catch { _ => fail cut_err("compiled track clips delta failed validation") }
+    delta
+}
+
+priv fn build_audio_track_clips_delta(
+    track: zonda.doc.AudioTrack,
+    new_clips: Vec<zonda.doc.AudioClip>,
+    plan: CompiledTranscriptCutPlan,
+) -> zonda.proto.AudioTrackClipsDelta fails { EngineError } {
+    let removed_clips: Vec<zonda.proto.IndexedAudioClip> = []
+    let inserted_clips: Vec<zonda.proto.IndexedAudioClip> = []
+    let cursor: u64 = 0
+    for old_idx in 0..track.clips.len() {
+        let old_clip = track.clips[old_idx].clone()
+        let shifted = old_clip.clone()
+        let (timeline_in, invertible) = collapse_and_check(
+            old_clip.timeline_in,
+            plan.timeline_removed_ranges,
+            "failed to collapse audio clip timeline_in across removed ranges",
+        )?
+        shifted.timeline_in = timeline_in
+        let matched: Option<u64> = if invertible {
+            for i in cursor..new_clips.len() {
+                if new_clips[i] == shifted { break .Some(i) }
+            } else { .None }
+        } else { .None }
+        let .Some(target) = matched else {
+            removed_clips.push(zonda.proto.IndexedAudioClip { index: old_idx, clip: move old_clip })
+            continue
+        }
+        for i in cursor..target {
+            inserted_clips.push(zonda.proto.IndexedAudioClip { index: i, clip: new_clips[i].clone() })
+        }
+        cursor = target + 1
+    }
+    for i in cursor..new_clips.len() {
+        inserted_clips.push(zonda.proto.IndexedAudioClip { index: i, clip: new_clips[i].clone() })
+    }
+    let delta = zonda.proto.AudioTrackClipsDelta {
+        track_id: track.id.clone(),
+        removed_clips: move removed_clips,
+        inserted_clips: move inserted_clips,
+    }
+    try { delta.validate()? } catch { _ => fail cut_err("compiled audio track clips delta failed validation") }
+    delta
+}
+
+/// The loaded transcript, if it is exactly the one that the project's `TranscriptAsset` describes.
+priv fn checked_transcript_doc(
+    transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+    asset: zonda.doc.TranscriptAsset,
+    transcript_id: str,
+) -> zonda.doc.TranscriptDocument fails { EngineError } {
+    let .Some(doc) = transcript_docs.lookup(transcript_id) else {
+        fail .NotFound { kind: "transcript_document", id: transcript_id.clone() }
+    }
+    try { doc.validate()? } catch { e => fail .Doc(e) }
+    if !transcript_summary_matches(doc, asset) {
+        fail cut_err("transcript document metadata diverged from registered TranscriptAsset")
+    }
+    let rendered = try { doc.to_json_pretty()? } catch { e => fail .Doc(e) }
+    if zonda.doc.sha256_bytes(rendered) != asset.sha256 {
+        fail cut_err("transcript document checksum does not match canonical TranscriptAsset sha256")
+    }
+    doc
+}
+
+/// Another composition's captions would point past the end of the shortened transcript.
+priv fn refuse_shared_transcript(
+    project: zonda.doc.Project,
+    composition_id: str,
+    transcript_id: str,
+) fails { EngineError } {
+    for other_id in project.compositions.keys_view() {
+        if other_id == composition_id { continue }
+        let .Some(other) = project.compositions.get_view(other_id) else { continue }
+        let .Timed { timeline } = other.body else { continue }
+        for track in timeline.tracks.view_of() {
+            if !(track.kind is .Caption) { continue }
+            for clip in track.clips.view_of() {
+                if clip.media_id == transcript_id {
+                    fail cut_err("transcript asset is referenced by another composition; duplicate it before cutting")
+                }
+            }
+        }
+    }
+}
+
+priv fn updated_transcript_asset(
+    old_asset: zonda.doc.TranscriptAsset,
+    new_doc: zonda.doc.TranscriptDocument,
+    media: Map<str, zonda.doc.SmartMedia>,
+) -> zonda.doc.TranscriptAsset fails { EngineError } {
+    let rendered = try { new_doc.to_json_pretty()? } catch { e => fail .Doc(e) }
+    if rendered.len() > zonda.doc.MAX_TRANSCRIPT_BYTES {
+        fail .Doc(.FileTooLarge { actual: rendered.len(), max: zonda.doc.MAX_TRANSCRIPT_BYTES })
+    }
+    let asset = old_asset.clone()
+    asset.sha256 = zonda.doc.sha256_bytes(rendered)
+    asset.size_bytes = rendered.len()
+    asset.word_count = new_doc.words.len().to_u32()
+    asset.duration = new_doc.duration()
+    try { asset.validate(media)? } catch { e => fail .Doc(e) }
+    asset
+}
+
+priv fn cut_track_clips(
+    track: zonda.doc.Track,
+    transcript_id: str,
+    plan: CompiledTranscriptCutPlan,
+    project: zonda.doc.Project,
+    new_transcripts: Map<str, zonda.doc.TranscriptAsset>,
+    new_duration: zonda.time.Ticks,
+    mut used_ids: Set<str>,
+) -> Vec<zonda.doc.Clip> fails { EngineError } {
+    let working = track.clips.clone()
+    // The last range first, so that the others keep their place.
+    let left = plan.timeline_removed_ranges.len()
+    while left > 0 {
+        left -= 1
+        let range = plan.timeline_removed_ranges[left]
+        let removed_dur = try { range.end.checked_sub(range.start)? } catch { e => fail cut_time_err(e) }
+        working = compute_ripple_deleted_clips_for_range(
+            working,
+            track.kind,
+            range,
+            removed_dur,
+            project.media,
+            project.transcripts,
+            mut used_ids,
+        )?
+    }
+    let out: Vec<zonda.doc.Clip> = Vec.with_capacity(working.len())
+    for clip in working.view_of() {
+        let updated = clip.clone()
+        if track.kind is .Caption && clip.media_id == transcript_id {
+            updated.source_in = collapse_or(
+                clip.source_in,
+                plan.transcript_removed_ranges,
+                "failed to remap caption clip source_in across removed ranges",
+            )?
+            validate_clip_source_bounds(
+                SourceBoundsCheck {
+                    clip_id: clip.id.clone(),
+                    track_kind: track.kind,
+                    media_id: clip.media_id.clone(),
+                    duration: clip.duration,
+                    source_in: updated.source_in,
+                    playback_rate: clip.playback_rate,
+                    require_video_duration: false,
+                },
+                project.media,
+                new_transcripts,
+            )?
+        }
+        out.push(move updated)
+    }
+    for clip in out.view_of() {
+        let range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
+        if range.end > new_duration {
+            fail cut_err("resulting clip interval exceeds updated timeline duration")
+        }
+    }
+    out
+}
+
+priv fn cut_audio_clips(
+    track: zonda.doc.AudioTrack,
+    plan: CompiledTranscriptCutPlan,
+    media: Map<str, zonda.doc.SmartMedia>,
+    new_duration: zonda.time.Ticks,
+    mut used_ids: Set<str>,
+) -> Vec<zonda.doc.AudioClip> fails { EngineError } {
+    let working = track.clips.clone()
+    let left = plan.timeline_removed_ranges.len()
+    while left > 0 {
+        left -= 1
+        let range = plan.timeline_removed_ranges[left]
+        let removed_dur = try { range.end.checked_sub(range.start)? } catch { e => fail cut_time_err(e) }
+        working = compute_ripple_deleted_audio_clips_for_range(working, range, removed_dur, media, mut used_ids)?
+    }
+    for clip in working.view_of() {
+        let range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
+        if range.end > new_duration {
+            fail cut_err("resulting audio clip interval exceeds updated timeline duration")
+        }
+    }
+    working
+}
+
+priv fn apply_transcript_cut(
+    mut project: zonda.doc.Project,
+    mut transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+    composition_id: str,
+    transcript_id: str,
+    mode: zonda.proto.TranscriptCutMode,
+    spans: Vec<zonda.proto.TranscriptCutSpan>,
+    timeline_offset: zonda.time.Ticks,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    let .Some(old_asset) = project.transcripts.lookup(transcript_id) else {
+        fail .NotFound { kind: "transcript", id: transcript_id.clone() }
+    }
+    let old_doc = checked_transcript_doc(transcript_docs, old_asset, transcript_id)?
+    refuse_shared_transcript(project, composition_id, transcript_id)?
+
+    let timeline = find_timeline(project, composition_id)?
+    let audio_tracks = project.audio_tracks_for(composition_id)
+    let used_ids: Set<str> = Set.new()
+    for track in timeline.tracks.view_of() {
+        for clip in track.clips.view_of() { let _ = used_ids.insert(clip.id.clone()) }
+    }
+    for track in audio_tracks.view_of() {
+        for clip in track.clips.view_of() { let _ = used_ids.insert(clip.id.clone()) }
+    }
+
+    let old_duration = timeline.duration
+    let plan = compile_transcript_cut_plan(old_doc, mode, spans, timeline_offset, old_duration)?
+    let new_duration = try { old_duration.checked_sub(plan.total_removed_ticks)? } catch { e => fail cut_time_err(e) }
+    if new_duration <= zonda.time.ZERO {
+        fail cut_err("transcript cut cannot reduce timeline duration to zero")
+    }
+    let (new_doc, removed_words) = build_updated_transcript(old_doc, plan.transcript_removed_ranges)?
+    let new_asset = updated_transcript_asset(old_asset, new_doc, project.media)?
+    let new_transcripts = project.transcripts.clone()
+    new_transcripts.insert(transcript_id.clone(), new_asset.clone())
+
+    let new_tracks: Vec<zonda.doc.Track> = Vec.with_capacity(timeline.tracks.len())
+    let track_deltas: Vec<zonda.proto.TrackClipsDelta> = Vec.with_capacity(timeline.tracks.len())
+    for track in timeline.tracks.view_of() {
+        let clips = cut_track_clips(track, transcript_id, plan, project, new_transcripts, new_duration, mut used_ids)?
+        track_deltas.push(build_track_clips_delta(track, transcript_id, clips, plan)?)
+        let updated = track.clone()
+        updated.clips = move clips
+        new_tracks.push(move updated)
+    }
+    let new_audio_tracks: Vec<zonda.doc.AudioTrack> = Vec.with_capacity(audio_tracks.len())
+    let audio_track_deltas: Vec<zonda.proto.AudioTrackClipsDelta> = Vec.with_capacity(audio_tracks.len())
+    for track in audio_tracks.view_of() {
+        let clips = cut_audio_clips(track, plan, project.media, new_duration, mut used_ids)?
+        audio_track_deltas.push(build_audio_track_clips_delta(track, clips, plan)?)
+        let updated = track.clone()
+        updated.clips = move clips
+        new_audio_tracks.push(move updated)
+    }
+    let (new_shapes, shape_transitions) = compute_ripple_timed_shape_transitions(
+        project.timed_shapes_for(composition_id),
+        plan.timeline_removed_ranges,
+    )?
+    for shape in new_shapes.view_of() {
+        let _ = try { shape.validate(new_duration, project.variables)? } catch { e => fail .Doc(e) }
+    }
+
+    // Everything has passed.
+    let new_timeline = timeline.clone()
+    new_timeline.duration = new_duration
+    new_timeline.tracks = move new_tracks
+    replace_timeline(mut project, composition_id, move new_timeline)?
+    if !new_audio_tracks.is_empty() {
+        project.audio_tracks.insert(composition_id.clone(), move new_audio_tracks)
+    }
+    if !shape_transitions.is_empty() { store_timed_shapes(mut project, composition_id, new_shapes) }
+    project.transcripts.insert(transcript_id.clone(), new_asset.clone())
+    transcript_docs.insert(transcript_id.clone(), move new_doc)
+
+    let forward = zonda.proto.DiffOp.TranscriptCutApplied {
+        composition_id: composition_id.clone(),
+        transcript_id: transcript_id.clone(),
+        removed_ranges: plan.timeline_removed_ranges.clone(),
+        transcript_removed_ranges: plan.transcript_removed_ranges.clone(),
+        old_timeline_duration: old_duration,
+        new_timeline_duration: new_duration,
+        track_deltas: track_deltas.clone(),
+        audio_track_deltas: audio_track_deltas.clone(),
+        timed_shape_transitions: shape_transitions.clone(),
+        old_transcript_asset: old_asset.clone(),
+        new_transcript_asset: new_asset.clone(),
+        removed_words: removed_words.clone(),
+        reverted: false,
+    }
+    // The inverse keeps the deltas as they are; `reverted` says to read them backwards.
+    let inverse = zonda.proto.DiffOp.TranscriptCutApplied {
+        composition_id: composition_id.clone(),
+        transcript_id: transcript_id.clone(),
+        removed_ranges: plan.timeline_removed_ranges.clone(),
+        transcript_removed_ranges: plan.transcript_removed_ranges.clone(),
+        old_timeline_duration: new_duration,
+        new_timeline_duration: old_duration,
+        track_deltas: move track_deltas,
+        audio_track_deltas: move audio_track_deltas,
+        timed_shape_transitions: move shape_transitions,
+        old_transcript_asset: move new_asset,
+        new_transcript_asset: move old_asset,
+        removed_words: move removed_words,
+        reverted: true,
+    }
+    (move forward, move inverse)
+}
+
+/// A composition without timed shapes has no key in `timed_shapes`.
+priv fn store_timed_shapes(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    shapes: Vec<zonda.doc.TimedShapeLayer>,
+) {
+    if shapes.is_empty() {
+        let _ = project.timed_shapes.remove(composition_id)
+    } else {
+        project.timed_shapes.insert(composition_id.clone(), shapes.clone())
+    }
+}
+
+/// Whether `doc` has the id, language, word count and duration that `asset` says it has.
+pub fn transcript_summary_matches(doc: zonda.doc.TranscriptDocument, asset: zonda.doc.TranscriptAsset) -> bool {
+    doc.id == asset.id && doc.language == asset.language && doc.words.len() == asset.word_count.to_u64()
+        && doc.duration() == asset.duration
+}
+
+/// Whether `doc` is byte for byte what `asset` was registered with.
+pub fn transcript_doc_matches_asset(doc: zonda.doc.TranscriptDocument, asset: zonda.doc.TranscriptAsset) -> bool {
+    if !transcript_summary_matches(doc, asset) { return false }
+    let rendered = try doc.to_json_pretty()
+    match rendered {
+        .Ok(text) => zonda.doc.sha256_bytes(text) == asset.sha256,
+        .Err(_) => false,
+    }
+}
+
+/// Fails if a loaded transcript is damaged, or isn't the one its project knows by that id.
+pub fn validate_transcript_docs_consistency(
+    project: zonda.doc.Project,
+    transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+) fails { EngineError } {
+    for id in zonda.doc.sorted_keys(transcript_docs) {
+        let .Some(doc) = transcript_docs.get_view(id) else { continue }
+        try { doc.validate()? } catch { e => fail .Doc(e) }
+        if doc.id != id {
+            fail .CorruptHistory { reason: "loaded transcript document key does not match TranscriptDocument.id" }
+        }
+        if project.transcripts.get_view(id) is .Some(asset) && !transcript_summary_matches(doc, asset) {
+            fail .CorruptHistory { reason: "loaded transcript document diverged from registered TranscriptAsset" }
+        }
+    }
+}
+
+/// After the whole project was replaced: unloads every transcript that isn't its exact match any
+/// more. Returns them by id, so that a commit can record how to load them again.
+pub fn drop_replaced_transcript_docs(
+    project: zonda.doc.Project,
+    mut transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
+) -> Map<str, zonda.doc.TranscriptDocument> {
+    let dropped: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    for id in zonda.doc.sorted_keys(transcript_docs) {
+        let .Some(doc) = transcript_docs.lookup(id) else { continue }
+        let kept = match project.transcripts.get_view(id) {
+            .Some(asset) => doc.id == id && transcript_doc_matches_asset(doc, asset),
+            .None => false,
+        }
+        if kept { continue }
+        let _ = transcript_docs.remove(id)
+        dropped.insert(id.clone(), move doc)
+    }
+    dropped
 }

@@ -1,0 +1,129 @@
+/// JSON-RPC as the MCP server speaks it, byte for byte as `crates/zondad/src/mcp.rs` writes it.
+namespace zondad
+
+const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+/// The version of the frozen Rust workspace, which the MCP server calls its own.
+const MCP_SERVER_VERSION: str = "0.3.0"
+const RPC_INVALID_REQUEST: i64 = -32600
+const RPC_UNKNOWN_METHOD: i64 = -32601
+const RPC_INVALID_PARAMS: i64 = -32602
+
+/// One JSON-RPC message. `id` and `params` are JSON; `id` is `""` for a notification.
+struct RpcCall { version: str, id: str, method: str, params: str }
+
+/// Reads a request body, refusing in the words of `decode_bounded_json`.
+fn read_rpc(body: [u8]) -> RpcCall fails { EditError } {
+    let text = bounded_text(body)?
+    let found = try { raw_fields(text, ["jsonrpc", "id", "method", "params"], ["jsonrpc", "method"])? } catch { e => fail bad_json(e) }
+    let id = found.get_cloned("id") ?? "null"
+    let version = try { serde_text(found.get_cloned("jsonrpc") ?? "")? } catch { e => fail bad_json(e) }
+    let method = try { serde_text(found.get_cloned("method") ?? "")? } catch { e => fail bad_json(e) }
+    RpcCall { version, id: if id == "null" { "" } else { as_value(id, false) }, method, params: found.get_cloned("params") ?? "null" }
+}
+
+/// The JSON values of an object's fields: only those of `known`, each once, and all of `required`.
+fn raw_fields(text: str, known: Vec<str>, required: Vec<str>) -> Map<str, str> fails { zonda.doc.DocError } {
+    let found = Map.new<str, str>()
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if !known.contains(key) { fail malformed_body("unknown field `${key}`, expected ${expected(known, [])}") }
+        if found.contains(key) { fail malformed_body("duplicate field `${key}`") }
+        found.insert(key, r.read_raw_value()?)
+    }
+    r.expect_eof()?
+    for name in required { if !found.contains(name) { fail malformed_body("missing field `${name}`") } }
+    found
+}
+
+/// The text a JSON string holds.
+fn serde_text(raw: str) -> str fails { zonda.doc.DocError } {
+    if !raw.starts_with("\"") { fail malformed_body("invalid type: ${serde_kind(raw)}, expected a string") }
+    let r = zonda.doc.JsonReader.new(raw)
+    r.read_str()?
+}
+
+/// What serde calls a value it did not expect.
+fn serde_kind(raw: str) -> str {
+    if raw == "null" { return "null" }
+    if raw == "true" || raw == "false" { return "boolean `${raw}`" }
+    if raw.starts_with("[") { return "sequence" }
+    if raw.starts_with("{") { return "map" }
+    if raw.starts_with("\"") { return "string ${raw}" }
+    if raw.contains(".") || raw.contains("e") || raw.contains("E") { "floating point `${raw}`" } else { "integer `${raw}`" }
+}
+
+fn rpc_result(id: str, result: str) -> Reply { Reply { status: 200, body: "{\"id\":${id},\"jsonrpc\":\"2.0\",\"result\":${result}}" } }
+
+fn rpc_error(id: str, code: i64, message: str) -> Reply {
+    let of = if id == "" { "null" } else { id.clone() }
+    Reply { status: 200, body: "{\"error\":{\"code\":${code},\"message\":${quoted(message)}},\"id\":${of},\"jsonrpc\":\"2.0\"}" }
+}
+
+/// What a tool answers with: `value`, which is JSON as [[as_value]] writes it.
+fn tool_answer(id: str, value: str) -> Reply {
+    let text = std.json.format_pretty(value) ?? "{}"
+    rpc_result(id, "{\"content\":[{\"text\":${quoted(text)},\"type\":\"text\"}],\"isError\":false,\"structuredContent\":${value}}")
+}
+
+/// A tool that did not do what was asked. The agent reads why, so this is an answer like any other.
+fn tool_refusal(id: str, message: str) -> Reply {
+    rpc_result(id, "{\"content\":[{\"text\":${quoted(message)},\"type\":\"text\"}],\"isError\":true}")
+}
+
+/// `text` as Rust writes it after it went through a `serde_json::Value`: keys sorted, no blanks.
+/// `typed` says that `text` is one of Zonda's own types. Their fractions have 32 bits and a `Value`
+/// has 64, so 0.3 becomes 0.30000001192092896. What a project keeps for others in `ext` had 64
+/// from the start.
+fn as_value(text: str, typed: bool) -> str {
+    let value = zonda.acp.parse_json_strict(text) ?? return "null"
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    push_value(mut out, value, typed)
+    out.to_str() ?? "null"
+}
+
+fn push_value(mut out: std.bytes.Bytes, value: std.json.Value, typed: bool) {
+    if !typed { zonda.acp.push_json_value_canonical(mut out, value); return }
+    match value {
+        .Number { value: n } => {
+            let short = std.num.parse_f64(n.text) ?? 0.0
+            if n.text.contains(".") || n.text.contains("e") || n.text.contains("E") {
+                out.push_str(std.json.encode(short.to_f32().to_f64()))
+            } else { zonda.acp.push_json_value_canonical(mut out, value) }
+        }
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                push_value(mut out, items.get(i), true)
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            let places = Map.new<str, u64>()
+            for i in 0..keys.len() { places.insert(keys.get(i).clone(), i) }
+            // The one change of a document that carries foreign values outside `ext`.
+            let foreign = places.get_cloned("op") is .Some(at) && values.get(at) is .Str { value: "project_ext_updated" }
+            out.push_byte('{')
+            let first = true
+            for key in zonda.doc.sorted_keys(places) {
+                let at = places.get_cloned(key) ?? continue
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str(quoted(key))
+                out.push_byte(':')
+                let own = match key {
+                    "ext" | "old_ext" | "new_ext" => false,
+                    "old_value" | "new_value" => !foreign,
+                    _ => true,
+                }
+                push_value(mut out, values.get(at), own)
+            }
+            out.push_byte('}')
+        }
+        _ => zonda.acp.push_json_value_canonical(mut out, value),
+    }
+}

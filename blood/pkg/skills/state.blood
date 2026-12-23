@@ -1,0 +1,412 @@
+// Which skills are off: per user in `skills-state.json`, per project in `zonda.json`. Ported from
+// `crates/zonda-plugin/src/skill.rs`.
+namespace zonda.skills
+
+/// The per-user state, in `<config_dir>/`.
+pub const SKILLS_STATE_FILE_NAME: str = "skills-state.json"
+
+pub const SKILLS_STATE_SCHEMA_VERSION: u32 = 1
+
+/// The key of the per-project state in `Project.ext`.
+pub const SKILLS_EXT_NAMESPACE: str = "zonda.skills"
+
+/// The most ids that one set of turned on or off skills holds.
+pub const MAX_DISABLED_SKILLS: u64 = 512
+
+/// The largest `skills-state.json` that is read (256 KiB), and how deep its JSON may nest.
+pub const DEFAULT_MAX_STATE_BYTES: u64 = 256 * 1024
+pub const DEFAULT_MAX_STATE_DEPTH: u64 = 32
+
+/// The most files that are looked at in one skills folder.
+pub const DEFAULT_MAX_SKILL_FILES: u64 = 256
+
+/// Rust's `PluginParseLimits`.
+@derive(Copy, Eq, Show)
+pub struct SkillLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_STATE_BYTES
+    pub max_depth: u64 = DEFAULT_MAX_STATE_DEPTH
+    pub max_files: u64 = DEFAULT_MAX_SKILL_FILES
+    pub max_skill_bytes: u64 = DEFAULT_MAX_SKILL_BYTES
+}
+
+/// A sorted set of skill ids.
+@derive(Eq, Show)
+pub struct SkillIds { priv ids: Vec<str> = [] }
+
+pub fn SkillIds.new() -> SkillIds { SkillIds { ids: [] } }
+
+pub fn SkillIds.of(ids: Vec<str>) -> SkillIds {
+    let sorted = ids.clone()
+    sorted.sort()
+    let out: Vec<str> = []
+    for id in sorted {
+        if out.is_empty() || out[out.len() - 1] != id { out.push(id.clone()) }
+    }
+    SkillIds { ids: out }
+}
+
+/// Sorted by their bytes.
+pub fn SkillIds.to_vec(s: SkillIds) -> Vec<str> { s.ids.clone() }
+
+pub fn SkillIds.len(s: SkillIds) -> u64 { s.ids.len() }
+
+pub fn SkillIds.is_empty(s: SkillIds) -> bool { s.ids.is_empty() }
+
+pub fn SkillIds.contains(s: SkillIds, id: str) -> bool {
+    let at = s.position(id)
+    at < s.ids.len() && s.ids[at] == id
+}
+
+pub fn SkillIds.insert(mut s: SkillIds, id: str) {
+    if !s.contains(id) {
+        s.ids.push(id.clone())
+        s.ids.sort()
+    }
+}
+
+pub fn SkillIds.remove(mut s: SkillIds, id: str) { s.ids = [kept.clone() for kept in s.ids if kept != id] }
+
+/// Where `id` is or would be.
+priv fn SkillIds.position(s: SkillIds, id: str) -> u64 {
+    let low: u64 = 0
+    let high = s.ids.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if std.text.cmp(s.ids[mid], id) is .Less { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+priv fn SkillIds.write(s: SkillIds, mut w: std.json.Writer) {
+    w.begin_array()
+    for id in s.ids { w.str(id) }
+    w.end_array()
+}
+
+/// The skills a user has turned off.
+@derive(Eq, Show)
+pub struct GlobalSkillsState {
+    pub schema_version: u32 = SKILLS_STATE_SCHEMA_VERSION
+    pub disabled: SkillIds = SkillIds.new()
+}
+
+pub fn GlobalSkillsState.empty() -> GlobalSkillsState {
+    GlobalSkillsState { schema_version: SKILLS_STATE_SCHEMA_VERSION, disabled: SkillIds.new() }
+}
+
+pub fn GlobalSkillsState.validate(s: GlobalSkillsState) fails { SkillError } {
+    if s.schema_version != SKILLS_STATE_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion { found: s.schema_version, expected: SKILLS_STATE_SCHEMA_VERSION }
+    }
+    if s.disabled.len() > MAX_DISABLED_SKILLS { fail too_many_disabled() }
+    for id in s.disabled.ids { validate_skill_id(id)? }
+}
+
+priv fn too_many_disabled() -> SkillError {
+    invalid_field("skills_state.disabled", "disabled skill set exceeds maximum allowed entries")
+}
+
+pub fn GlobalSkillsState.is_disabled(s: GlobalSkillsState, skill_id: str) -> bool { s.disabled.contains(skill_id) }
+
+/// Turns a skill on or off for the user. Nothing is written until `save`.
+pub fn GlobalSkillsState.set_enabled(mut s: GlobalSkillsState, skill_id: str, enabled: bool) fails { SkillError } {
+    validate_skill_id(skill_id)?
+    if enabled {
+        s.disabled.remove(skill_id)
+    } else {
+        if !s.disabled.contains(skill_id) && s.disabled.len() >= MAX_DISABLED_SKILLS { fail too_many_disabled() }
+        s.disabled.insert(skill_id)
+    }
+}
+
+/// Compact JSON.
+pub fn GlobalSkillsState.to_json(s: GlobalSkillsState) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", s.schema_version.to_u64())
+    w.key("disabled")
+    s.disabled.write(mut w)
+    w.end_object()
+    w.finish()
+}
+
+/// Reads `<config_dir>/skills-state.json`; a missing folder or file means that nothing is off.
+pub fn GlobalSkillsState.load(config_dir: str) -> GlobalSkillsState needs { std.sys.Fs } fails { SkillError } {
+    GlobalSkillsState.load_with_limits(config_dir, SkillLimits {})?
+}
+
+pub fn GlobalSkillsState.load_with_limits(config_dir: str, limits: SkillLimits) -> GlobalSkillsState needs { std.sys.Fs } fails { SkillError } {
+    check_no_traversal(config_dir)?
+    if kind_of(config_dir) is .None { return GlobalSkillsState.empty() }
+    let dir = resolve_config_dir(config_dir)?
+    let .Some(path) = existing_child(dir, SKILLS_STATE_FILE_NAME)? else { return GlobalSkillsState.empty() }
+    if !is_file(path) { fail state_not_a_file() }
+    let bytes = try { read_bounded(std.path.OsPath.from_str(path), limits.max_bytes)? } catch {
+        zonda.doc.DocError.FileTooLarge { actual, max } => fail .ManifestTooLarge { actual, max },
+        e => fail .Doc(e),
+    }
+    if !zonda.doc.check_json_depth(bytes, limits.max_depth) { fail .NestingTooDeep { max_depth: limits.max_depth } }
+    let text = decode_utf8(bytes)?
+    let state = try { decode_state(text)? } catch { e => fail json_error(e) }
+    state.validate()?
+    state
+}
+
+/// Writes `<config_dir>/skills-state.json`, creating the folder, and returns its path. The file is
+/// replaced in one step, after its content has reached the disk, and never through a link.
+pub fn GlobalSkillsState.save(s: GlobalSkillsState, config_dir: str) -> str needs { std.sys.Fs } fails { SkillError } {
+    check_no_traversal(config_dir)?
+    s.validate()?
+    try { create_dir_all(config_dir)? } catch { e => fail io_from_doc(config_dir, io_doc_error(config_dir, e)) }
+    let dir = resolve_config_dir(config_dir)?
+    let target = join_path(dir, SKILLS_STATE_FILE_NAME)
+    let is_link = try { std.sys.Fs.stat(target)?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+    if is_link { fail .PathTraversal { path: target } }
+    if existing_child(dir, SKILLS_STATE_FILE_NAME)? is .Some(existing) {
+        if !is_file(existing) { fail state_not_a_file() }
+    }
+    let text = try { zonda.doc.format_pretty_newline(s.to_json())? } catch { e => fail json_error(e) }
+    try { zonda.doc.write_atomic(dir, SKILLS_STATE_FILE_NAME, text)? } catch { e => fail .Doc(e) }
+}
+
+priv fn state_not_a_file() -> SkillError {
+    invalid_field("skills_state", "skills-state.json exists but is not a regular file")
+}
+
+priv fn check_no_traversal(path: str) fails { SkillError } {
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(path) { fail .PathTraversal { path: path.clone() } }
+}
+
+priv fn resolve_config_dir(config_dir: str) -> str needs { std.sys.Fs } fails { SkillError } {
+    let dir = try { zonda.doc.canonicalize_existing(config_dir)? } catch { e => fail io_from_doc(config_dir, e) }
+    if !is_dir(dir) { fail .Doc(.NotADirectory { path: dir }) }
+    dir
+}
+
+/// The file `name` in `dir` with its links resolved, refused when they lead out of `dir`.
+priv fn existing_child(dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { SkillError } {
+    try { zonda.doc.verify_existing_child_within_root(dir, name)? } catch { e => fail .Doc(e) }
+}
+
+priv fn json_error(e: zonda.doc.DocError) -> SkillError {
+    match e {
+        .MalformedJson { class, detail } => SkillError.MalformedJson { class, detail: detail.clone() },
+        other => SkillError.Doc(other.clone()),
+    }
+}
+
+/// What a project says about skills, in `Project.ext["zonda.skills"]`. It wins over the user's state.
+@derive(Eq, Show)
+pub struct ProjectSkillsExt {
+    pub disabled: SkillIds = SkillIds.new()
+    /// On in this project although the user has turned them off.
+    pub enabled: SkillIds = SkillIds.new()
+}
+
+pub fn ProjectSkillsExt.validate(s: ProjectSkillsExt) fails { SkillError } {
+    if s.disabled.len() > MAX_DISABLED_SKILLS || s.enabled.len() > MAX_DISABLED_SKILLS {
+        fail invalid_field(SKILLS_EXT_NAMESPACE, "project skill state exceeds maximum allowed entries")
+    }
+    for id in s.disabled.ids {
+        validate_skill_id(id)?
+        if s.enabled.contains(id) {
+            fail invalid_field(SKILLS_EXT_NAMESPACE, "skill id cannot appear in both disabled and enabled sets")
+        }
+    }
+    for id in s.enabled.ids { validate_skill_id(id)? }
+}
+
+pub fn ProjectSkillsExt.is_empty(s: ProjectSkillsExt) -> bool { s.disabled.is_empty() && s.enabled.is_empty() }
+
+/// `true` when the project turns the skill off, `false` when it turns it on, and `.None` when it
+/// leaves that to the user's state.
+pub fn ProjectSkillsExt.disabled_override(s: ProjectSkillsExt, skill_id: str) -> Option<bool> {
+    if s.disabled.contains(skill_id) { return .Some(true) }
+    if s.enabled.contains(skill_id) { return .Some(false) }
+    .None
+}
+
+/// Compact JSON.
+pub fn ProjectSkillsExt.to_json(s: ProjectSkillsExt) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("disabled")
+    s.disabled.write(mut w)
+    if !s.enabled.is_empty() {
+        w.key("enabled")
+        s.enabled.write(mut w)
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn read_project_skills_ext(project: zonda.doc.Project) -> Option<ProjectSkillsExt> fails { SkillError } {
+    let .Some(raw) = project.ext.get_cloned(SKILLS_EXT_NAMESPACE) else { return .None }
+    let parsed = try { decode_ext(raw)? } catch {
+        // It was JSON when the project was read, so whatever is wrong is wrong with the data.
+        e => fail .MalformedJson { class: .Data, detail: e.foreign_text() ?? e.message() },
+    }
+    parsed.validate()?
+    .Some(parsed)
+}
+
+/// A skill to turn on or off in one project.
+@derive(Eq, Show)
+pub struct SkillToggle {
+    pub skill_id: str
+    pub enabled: bool
+    /// Whether the user has it off. Only then does turning it on need an entry of its own.
+    pub global_disabled: bool = false
+}
+
+/// The command that brings `toggle` about in `project`.
+pub fn build_set_project_skill_enabled_command(project: zonda.doc.Project, toggle: SkillToggle) -> zonda.proto.Command fails { SkillError } {
+    let id = toggle.skill_id
+    validate_skill_id(id)?
+    let state = read_project_skills_ext(project)? ?? ProjectSkillsExt {}
+    state.disabled.remove(id)
+    state.enabled.remove(id)
+    if !toggle.enabled {
+        if state.disabled.len() >= MAX_DISABLED_SKILLS {
+            fail invalid_field(
+                "zonda.skills.disabled",
+                "project disabled skill override set exceeds maximum allowed entries",
+            )
+        }
+        state.disabled.insert(id)
+    } else if toggle.global_disabled {
+        if state.enabled.len() >= MAX_DISABLED_SKILLS {
+            fail invalid_field(
+                "zonda.skills.enabled",
+                "project enabled skill override set exceeds maximum allowed entries",
+            )
+        }
+        state.enabled.insert(id)
+    }
+    state.validate()?
+    let value: Option<str> = if state.is_empty() { .None } else { .Some(state.to_json()) }
+    let command = zonda.proto.Command.SetProjectExt { r#namespace: SKILLS_EXT_NAMESPACE, value }
+    try { command.validate()? } catch { e => fail .Proto(e) }
+    command
+}
+
+pub fn build_set_project_skill_enabled_transaction(project: zonda.doc.Project, toggle: SkillToggle) -> zonda.proto.Transaction fails { SkillError } {
+    let command = build_set_project_skill_enabled_command(project, toggle)?
+    let action = if toggle.enabled { "Enable" } else { "Disable" }
+    try { zonda.proto.Transaction.single("$action project skill ${toggle.skill_id}", move command)? } catch {
+        e => fail .Proto(e),
+    }
+}
+
+// Decoding as serde does: a struct may also be written as an array of its fields in order, and an
+// unknown or repeated field is refused before its value is read.
+
+priv fn wrong_data(detail: str) -> zonda.doc.DocError { zonda.doc.malformed(.Data, detail) }
+
+/// The next key of an object, without its `:`, or `.None` before the closing `}`.
+priv fn next_field(mut r: zonda.doc.JsonReader, first: bool) -> Option<str> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('}') { return .None }
+    if !first { r.expect_byte(',', "`,` or `}`")? }
+    if r.peek() is .Some(b) {
+        if b != '"' { fail zonda.doc.malformed(.Syntax, "key must be a string") }
+    }
+    .Some(r.read_str()?)
+}
+
+/// Refuses `01` and a number that no `f64` holds. serde reads a number to its end before it looks at
+/// the type it wants, so to it `1e999` is bad JSON even where a list is expected.
+priv fn check_number(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    let .Some(b) = r.peek() else { return () }
+    if b != '-' && (b < '0' || b > '9') { return () }
+    let ahead = r.clone()
+    let token = ahead.read_raw_value()?
+    if (token == "0" || token == "-0") && ahead.at < ahead.src.len() {
+        let next = ahead.src.byte(ahead.at)
+        if next >= '0' && next <= '9' { fail zonda.doc.malformed(.Syntax, "invalid number") }
+    }
+    let value = try std.num.parse_f64(token)
+    if value is .Ok(v) && v.is_finite() { return () }
+    fail zonda.doc.malformed(.Syntax, "number out of range")
+}
+
+priv fn read_ids(mut r: zonda.doc.JsonReader) -> SkillIds fails { zonda.doc.DocError } {
+    check_number(mut r)?
+    r.begin_array()?
+    let ids: Vec<str> = []
+    while r.next_elem(ids.is_empty())? {
+        check_number(mut r)?
+        ids.push(r.read_str()?)
+    }
+    SkillIds.of(ids)
+}
+
+priv fn decode_state(text: str) -> GlobalSkillsState fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(text)
+    let version: Option<u32> = .None
+    let disabled: Option<SkillIds> = .None
+    check_number(mut r)?
+    if r.peek() is .Some('[') {
+        r.begin_array()?
+        if !r.next_elem(true)? { fail wrong_data("invalid length 0, expected struct GlobalSkillsState") }
+        check_number(mut r)?
+        version = .Some(r.read_u32()?)
+        if r.next_elem(false)? {
+            disabled = .Some(read_ids(mut r)?)
+            r.expect_array_end()?
+        }
+    } else {
+        r.begin_object()?
+        let first = true
+        while next_field(mut r, first)? is .Some(key) {
+            first = false
+            match key {
+                "schema_version" => {
+                    if version is .Some(_) { fail wrong_data("duplicate field `schema_version`") }
+                    r.expect_byte(':', "`:`")?
+                    check_number(mut r)?
+                    version = .Some(r.read_u32()?)
+                },
+                "disabled" => {
+                    if disabled is .Some(_) { fail wrong_data("duplicate field `disabled`") }
+                    r.expect_byte(':', "`:`")?
+                    disabled = .Some(read_ids(mut r)?)
+                },
+                _ => fail wrong_data("unknown field `$key`, expected `schema_version` or `disabled`"),
+            }
+        }
+        if version is .None { fail wrong_data("missing field `schema_version`") }
+        r.expect_byte('}', "`}`")?
+    }
+    r.expect_eof()?
+    GlobalSkillsState { schema_version: version ?? 0, disabled: disabled ?? SkillIds.new() }
+}
+
+priv fn decode_ext(text: str) -> ProjectSkillsExt fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(text)
+    let disabled: Option<SkillIds> = .None
+    let enabled: Option<SkillIds> = .None
+    if r.peek() is .Some('[') {
+        r.begin_array()?
+        if r.next_elem(true)? {
+            disabled = .Some(read_ids(mut r)?)
+            if r.next_elem(false)? {
+                enabled = .Some(read_ids(mut r)?)
+                r.expect_array_end()?
+            }
+        }
+    } else {
+        // `Project.ext` holds what `serde_json::Value` would, so no key is there twice.
+        r.begin_object()?
+        let first = true
+        while next_field(mut r, first)? is .Some(key) {
+            first = false
+            r.expect_byte(':', "`:`")?
+            match key {
+                "disabled" => disabled = .Some(read_ids(mut r)?),
+                "enabled" => enabled = .Some(read_ids(mut r)?),
+                _ => fail wrong_data("unknown field `$key`, expected `disabled` or `enabled`"),
+            }
+        }
+    }
+    ProjectSkillsExt { disabled: disabled ?? SkillIds.new(), enabled: enabled ?? SkillIds.new() }
+}

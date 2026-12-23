@@ -1,0 +1,157 @@
+// What agents see and do of our jobs over MCP, and what of it the Rust daemon is asked first.
+namespace zondad
+
+fn mcp_body(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}" }
+
+fn job_call(body: str) -> (McpCall, str) { read_mcp_call(std.bytes.of_str(body)) ?? (McpCall.Other, "unreadable") }
+
+test "a call about one of our jobs asks the Rust daemon for the list of the same project" {
+    for name in ["media_job_status", "media_job_cancel"] {
+        let (call, instead) = job_call(mcp_body(name, "{\"project_dir\":\"/p\",\"job_id\":\"media-job-local-3\",\"x\":[1.50]}"))
+        let id = match call { .Get { job_id } => job_id, .Cancel { job_id } => job_id, _ => "" }
+        assert id == "media-job-local-3" && (call is .Cancel { .. }) == (name == "media_job_cancel")
+        assert std.json.Value.parse(instead)? == std.json.Value.parse(mcp_body("media_job_status", "{\"project_dir\":\"/p\",\"x\":[1.50]}"))?
+    }
+    assert job_call(mcp_body("media_job_status", "{\"project_dir\":\"/p\"}")) == (McpCall.List, "")
+    // An agent need not say which project, because its token does.
+    for args in ["{\"job_id\":null}", "{}", "null"] { assert job_call(mcp_body("media_job_status", args)) == (McpCall.List, "") }
+}
+
+test "everything else goes to the Rust daemon as it came" {
+    for body in [
+        mcp_body("media_job_status", "{\"job_id\":\"media-job-3\"}"), mcp_body("media_job_cancel", "{\"job_id\":\"media-job-3\"}"), mcp_body("media_job_cancel", "{}"),
+        mcp_body("delete_project", "{}"), mcp_body("list_projects", "null"), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
+    ] { assert job_call(body) == (McpCall.Other, "") }
+    for body in ["", "x", "[", "{\"method\":\"tools/call\",\"params\":3}"] { assert job_call(body) == (McpCall.Other, "unreadable") }
+}
+
+test "no way to write a delete gets past us" {
+    for body in [
+        mcp_body("delete_project", "{\"project_dir\":\"/p\",\"confirm_title\":\"P\"}"),
+        mcp_body("d\\u0065lete_project", "{\"pr\\u006fject_dir\":\"\\/p\"}"),
+        // The Rust daemon takes the last of two arguments with one name, and arrays for objects.
+        mcp_body("delete_project", "{\"project_dir\":\"/q\",\"project_dir\":\"/p\"}"),
+        "[\"2.0\",1,\"tools/call\",[\"delete_project\",{\"project_dir\":\"/p\"}]]",
+    ] {
+        let (call, instead) = job_call(body)
+        assert call is .Delete { project_dir } && project_dir == "/p"
+        assert std.json.Cursor.new(std.bytes.of_str(instead)).field("method")?.as_str()? == "ping"
+        assert !instead.contains("delete")
+    }
+}
+
+fn job_front() -> Front needs { std.sys.Poll } fails { std.sys.IoError } {
+    Front {
+        poller: std.sys.Poll.open()?, listener: -1, accepting: false, gate: Gate.new(0, "tok", "inner"), lines: routes(), pid: 1, config_dir: .None, agents_dir: .None,
+        secret_cache: SecretCache.new(["${JOB_SECRET}\n"]), port: 0, token: "inner", clients: [], feeds: [], turns: Turns.new(), jobs: [], now: http.Now { ms: 0, date: [0u8; 37] }, stopping: false,
+    }
+}
+
+fn ok_answer(result: str) -> Vec<u8> { std.bytes.of_str("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\"id\":\"q\",\"jsonrpc\":\"2.0\",\"result\":${result}}") }
+
+/// The Rust daemon's list of the project `/p`, which has one job of its own.
+fn their_list() -> Vec<u8> {
+    ok_answer("{\"content\":[],\"isError\":false,\"structuredContent\":{\"jobs\":[{\"created_at\":\"2026-01-01\",\"job_id\":\"media-job-1\"}],\"project_dir\":\"/p\"}}")
+}
+
+/// The tool result in our answer to `call`: its value, or the text of a refusal.
+fn told(mut f: Front, call: McpCall, raw: [u8]) -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.json.Bad, std.Malformed } {
+    let answer = std.json.Cursor.new(std.bytes.of_str(f.mcp_reply(call, raw)?))
+    if answer.field("id")?.as_str()? != "q" || answer.field("jsonrpc")?.as_str()? != "2.0" { fail std.Malformed { at: 0 } }
+    let result = answer.field("result")?
+    let text = result.field("content")?.index(0)?.field("text")?.as_str()?
+    if result.field("isError")?.as_bool()? { text } else { std.text.from_utf8_slice(result.field("structuredContent")?.raw()?)? }
+}
+
+test "an agent sees, lists and cancels a running local job" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        let job = add_job(mut f.media.store, "/p", "2026-01-02")?.job_id
+        let _ = f.media.store.progress(1, 0.5f32, "2026-01-02")
+        let one = std.json.Cursor.new(std.bytes.of_str(told(mut f, .Get { job_id: job.clone() }, their_list())?)).field("job")?
+        assert one.field("job_id")?.as_str()? == job && one.field("state")?.field("progress")?.as_f64()? == 0.5
+        let list = std.json.Cursor.new(std.bytes.of_str(told(mut f, .List, their_list())?)).field("jobs")?
+        assert list.index(0)?.field("job_id")?.as_str()? == job && list.index(1)?.field("job_id")?.as_str()? == "media-job-1"
+        assert told(mut f, .Get { job_id: "media-job-local-9" }, their_list())? == "AgentHost rejected operation: media job `media-job-local-9` not found"
+        assert f.media.stops.is_empty()
+
+        let cancelled = std.json.Cursor.new(std.bytes.of_str(told(mut f, .Cancel { job_id: job.clone() }, their_list())?))
+        assert cancelled.field("cancelled")?.as_bool()? && cancelled.field("job_id")?.as_str()? == job
+        assert f.media.stops == [(0, 1)]
+        f.job_ended(1, .Cancelled)
+        assert there(f.media.store.get("/p", job))?.state == .Cancelled
+    }
+}
+
+test "what the Rust daemon refuses, we refuse, and nothing happens" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        let job = add_job(mut f.media.store, "/p", "2026-01-02")?.job_id
+        for raw in [
+            std.bytes.of_str("HTTP/1.1 401 Unauthorized\r\n\r\n{\"error\":\"invalid bearer token\"}"), ok_answer("{\"content\":[],\"isError\":true}"),
+            std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n{\"id\":\"q\",\"error\":{\"code\":-32600}}"), std.bytes.of_str("HTTP/1.1 200 OK"),
+        ] {
+            for call in [McpCall.Get { job_id: job.clone() }, .Cancel { job_id: job.clone() }, .List, .Refuse_delete { project_dir: "/p" }] {
+                // A `ping` has no tool result to look at.
+                if call is .Refuse_delete { .. } && std.bytes.find(raw, 0, raw.len(), b"\"result\"") < raw.len() { continue }
+                let said: Option<str> = try f.mcp_reply(call, raw)
+                assert said is .None
+            }
+        }
+        // A job of a project the agent may not see is not there for it.
+        let _ = add_job(mut f.media.store, "/other", "2026-01-02")?
+        assert told(mut f, .Cancel { job_id: "media-job-local-2" }, their_list())?.contains("not found")
+        assert f.media.stops.is_empty()
+    }
+}
+
+/// Client `i` asked to delete the project `dir`, and its turn has come.
+fn asks_delete(mut f: Front, i: u64, dir: str) {
+    let request = post_request(MCP_PATH, mcp_body("delete_project", "{\"project_dir\":\"/some/name\",\"confirm_title\":\"P\"}"))
+    f.clients.push(Client { conn: http.Conn.open(LIMITS, 0), stage: .Passed })
+    f.mind_our_jobs(i, dir, mut request)
+    f.clients[i].request = .Some(move request)
+    f.guard_delete(i)
+}
+
+test "a project is not deleted under an active job, and no job starts under a delete" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        let _ = add_job(mut f.media.store, "/p", "2026-01-02")?
+        asks_delete(mut f, 0, "/p")
+        asks_delete(mut f, 1, "/free")
+        let .Some(held) = std.mem.take(mut f.clients[0].request) else { assert false; return }
+        assert !(held.body.to_str()?.contains("delete")) && f.clients[0].scrub_response
+        assert told(mut f, f.clients[0].mcp.clone(), ok_answer("{}"))? == "AgentHost rejected operation: project `/p` is currently active and cannot be deleted: project has an active media job"
+        let .Some(passed) = std.mem.take(mut f.clients[1].request) else { assert false; return }
+        assert passed.body.to_str()?.contains("delete_project") && !f.clients[1].scrub_response
+        assert f.deleting("/free") && !f.deleting("/p")
+        f.job_ended(1, .Cancelled)
+        assert !f.media.store.active_in("/p")
+    }
+}
+
+test "a project is not deleted under an active export job" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        f.exports.insert("/p", exp_record("export-1", "/p", 2u64))
+        asks_delete(mut f, 0, "/p")
+        assert f.clients[0].mcp == .Refuse_delete { project_dir: "/p", active: "export" }
+        assert told(mut f, f.clients[0].mcp.clone(), ok_answer("{}"))? == "AgentHost rejected operation: project `/p` is currently active and cannot be deleted: project has an active export job"
+        let _ = f.exports.transition("/p", "export-1", .Cancelled { current_frame: 0, total_frames: 2 }, "t")
+        asks_delete(mut f, 1, "/p")
+        assert f.clients[1].mcp is .Delete { .. } && f.deleting("/p")
+    }
+}
+
+test "a secret that ends in a newline is in no record, event or list" {
+    provide { std.sys.Host } {
+        let f = job_front()?
+        let job = add_job(mut f.media.store, "/p", "2026-01-02")?.job_id
+        f.feeds.push(Feed { stage: .Live, project: .Some("/p"), followers: [] })
+        f.job_ended(1, .Failed { reason: "bad key ${JOB_SECRET}" })
+        assert there(f.media.store.get("/p", job))?.state == .Failed { reason: "bad key [REDACTED]" }
+        assert !told(mut f, .List, their_list())?.contains(JOB_SECRET)
+        assert !job_event(there(f.media.store.get("/p", job))?, 1).contains(JOB_SECRET)
+    }
+}

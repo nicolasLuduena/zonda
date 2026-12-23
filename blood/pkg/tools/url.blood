@@ -1,0 +1,884 @@
+// Outbound HTTP/HTTPS endpoint & download URL validation, SSRF guards, percent-decoding,
+// credential-shape detection, and secret/env key validation, ported from
+// `crates/zonda-plugin/src/media_tool_general.rs`.
+namespace zonda.tools
+
+const MAX_SECRET_KEY_BYTES: u64 = 64
+const MAX_URL_BYTES: u64 = 2048
+
+/// Host-controlled policy governing outbound HTTP endpoints for `HttpAsync` Media Tools.
+///
+/// Intentionally NOT JSON-deserializable so untrusted plugin manifests can never opt themselves
+/// into loopback HTTP access.
+@derive(Copy, Eq, Show)
+pub struct HttpEndpointPolicy {
+    priv allow_loopback_http: bool
+}
+
+/// Default production policy: HTTPS-only, blocking loopback, private, link-local, and
+/// metadata IP ranges.
+pub fn HttpEndpointPolicy.strict() -> HttpEndpointPolicy {
+    HttpEndpointPolicy { allow_loopback_http: false }
+}
+
+/// Explicit test-only policy permitting loopback HTTP/HTTPS (`127.0.0.1`, `[::1]`, `localhost`)
+/// solely for hermetic local/CI mock HTTP servers while still blocking private/link-local/metadata
+/// SSRF targets and non-loopback `http://`.
+pub fn HttpEndpointPolicy.allow_loopback_for_tests() -> HttpEndpointPolicy {
+    HttpEndpointPolicy { allow_loopback_http: true }
+}
+
+/// Returns `true` only when this host policy explicitly enables test-only loopback HTTP access.
+pub fn HttpEndpointPolicy.allows_loopback_for_tests(p: HttpEndpointPolicy) -> bool {
+    p.allow_loopback_http
+}
+
+/// Validated and parsed outbound HTTP/HTTPS endpoint URL components.
+@derive(Eq, Show)
+pub struct ParsedHttpEndpointUrl {
+    pub is_https: bool
+    pub host: str
+    pub port: u16
+    pub host_header: str
+    pub path_and_query: str
+}
+
+/// Validates a named user secret key (`1..=64` ASCII `[A-Za-z0-9_-]`, no traversal, no whitespace).
+pub fn validate_secret_key_name(name: str) fails { ToolError } {
+    if name.is_empty() || name.len() > MAX_SECRET_KEY_BYTES {
+        fail .InvalidField {
+            field: "secret.key",
+            reason: "secret key name must be 1..=64 ASCII characters",
+        }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' {
+            fail .InvalidField {
+                field: "secret.key",
+                reason: "secret key name may only contain ASCII letters, digits, '_' or '-'",
+            }
+        }
+    }
+}
+
+/// Validates an ASCII environment variable name (`[A-Za-z_][A-Za-z0-9_]*`, 1..=64 bytes).
+pub fn validate_env_var_name(name: str, field: str) fails { ToolError } {
+    if name.is_empty() || name.len() > MAX_SECRET_KEY_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "environment variable name must be 1..=64 ASCII characters",
+        }
+    }
+    let first = name.byte(0)
+    if !is_ascii_alpha(first) && first != '_' {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "environment variable name must match [A-Za-z_][A-Za-z0-9_]*",
+        }
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum(b) && b != '_' {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "environment variable name must match [A-Za-z_][A-Za-z0-9_]*",
+            }
+        }
+    }
+}
+
+/// Validates and parses an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
+/// raw-credential-free, `${...}`-reference-free, and SSRF rules.
+pub fn parse_validated_http_endpoint_url(
+    url: str,
+    policy: HttpEndpointPolicy,
+) -> ParsedHttpEndpointUrl fails { ToolError } {
+    parse_validated_http_url_inner(url, policy, false)?
+}
+
+/// Validates and parses a runtime artifact download URL (`result_url`) against Zonda's
+/// HTTPS-only, userinfo-free, and SSRF rules while permitting ephemeral cloud presigned query
+/// parameters (e.g. S3 `X-Amz-Credential` / `X-Amz-Security-Token`, GCS `token`).
+pub fn parse_validated_download_url(
+    url: str,
+    policy: HttpEndpointPolicy,
+) -> ParsedHttpEndpointUrl fails { ToolError } {
+    parse_validated_http_url_inner(url, policy, true)?
+}
+
+/// Validates an outbound HTTP/HTTPS endpoint URL against Zonda's HTTPS-only,
+/// raw-credential-free, and SSRF rules.
+pub fn validate_http_endpoint_url(url: str, policy: HttpEndpointPolicy) fails { ToolError } {
+    let _ = parse_validated_http_endpoint_url(url, policy)?
+}
+
+/// Validates a runtime artifact download URL (`result_url`) against HTTPS-only, no-userinfo,
+/// and SSRF rules while allowing ephemeral presigned query parameters.
+pub fn validate_http_download_url(url: str, policy: HttpEndpointPolicy) fails { ToolError } {
+    let _ = parse_validated_download_url(url, policy)?
+}
+
+priv fn parse_validated_http_url_inner(
+    url: str,
+    policy: HttpEndpointPolicy,
+    allow_url_credentials: bool,
+) -> ParsedHttpEndpointUrl fails { ToolError } {
+    if url.is_empty() || url.len() > MAX_URL_BYTES {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "URL cannot be empty or exceed 2048 bytes",
+        }
+    }
+    for cp in url.chars() {
+        if zonda.doc.is_control(cp) || zonda.doc.is_unicode_whitespace(cp) {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "URL cannot contain control or whitespace characters",
+            }
+        }
+    }
+
+    if !allow_url_credentials && percent_decode(url).contains("$${") {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "$${...} references are not resolved in endpoint URLs; pass secrets via headers or body_template",
+        }
+    }
+
+    let .Some((scheme, after_scheme)) = split_once(url, "://") else {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "URL must include an explicit scheme (https://)",
+        }
+    }
+    let scheme_lower = ascii_lower(scheme)
+    let is_https = match scheme_lower {
+        "https" => true,
+        "http" => false,
+        _ => fail .InvalidField {
+            field: "http.url",
+            reason: "only https:// URLs are permitted for HttpAsync endpoints",
+        },
+    }
+
+    let authority_end = find_any_3(after_scheme, '/', '?', '#')
+    let authority = "${after_scheme[0..authority_end]}"
+    if authority.is_empty() {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "URL must include a non-empty host",
+        }
+    }
+    if authority.contains("@") {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "URL cannot embed userinfo credentials",
+        }
+    }
+
+    let (host, port_opt) = parse_authority_host_port(authority)?
+    let default_port: u16 = if is_https { 443u16 } else { 80u16 }
+    let port: u16 = match port_opt {
+        .Some(port_str) => match parse_rust_u16(port_str) {
+            .Some(p) => p,
+            .None => fail .InvalidField {
+                field: "http.url",
+                reason: "URL port must be a valid u16",
+            },
+        },
+        .None => default_port,
+    }
+
+    let rest = "${after_scheme[authority_end..after_scheme.len()]}"
+    let without_fragment = match split_once(rest, "#") {
+        .Some((before, _)) => before,
+        .None => rest.clone(),
+    }
+    if !allow_url_credentials {
+        if split_once(without_fragment, "?") is .Some((_, query)) {
+            validate_url_query_no_raw_credentials(query)?
+        }
+        // `rest` includes the fragment: it is never sent, but the manifest is saved in the Project.
+        if contains_url_credential(rest) {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "raw credentials are forbidden in endpoint URLs; pass secrets via headers using $${secret:...}",
+            }
+        }
+    }
+
+    let host_lower = ascii_lower(host)
+    let is_loopback_target = is_loopback_host(host_lower)
+
+    if !is_https {
+        if !(policy.allows_loopback_for_tests() && is_loopback_target) {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "plain http:// is forbidden (https:// required except under explicit test loopback policy)",
+            }
+        }
+    } else if is_loopback_target {
+        if !policy.allows_loopback_for_tests() {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "loopback targets are blocked by default SSRF policy",
+            }
+        }
+    } else {
+        validate_non_ssrf_host(host_lower)?
+    }
+
+    let path_and_query = if without_fragment.is_empty() {
+        "/"
+    } else if without_fragment.starts_with("?") {
+        "/$without_fragment"
+    } else {
+        without_fragment.clone()
+    }
+    let host_header = if port == default_port {
+        if host.contains(":") { "[$host]" } else { host.clone() }
+    } else if host.contains(":") {
+        "[$host]:$port"
+    } else {
+        "$host:$port"
+    }
+
+    ParsedHttpEndpointUrl {
+        is_https,
+        host,
+        port,
+        host_header,
+        path_and_query,
+    }
+}
+
+priv fn parse_authority_host_port(authority: str) -> (str, Option<str>) fails { ToolError } {
+    if authority.starts_with("[") {
+        let after_open = "${authority[1..authority.len()]}"
+        let close_opt: Option<u64> = try { .Some(after_open.find("]")?) } catch { std.NotFound => .None }
+        let .Some(close_idx) = close_opt else {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "unclosed IPv6 bracket in URL host",
+            }
+        }
+        let host = "${after_open[0..close_idx]}"
+        let rest = "${after_open[close_idx + 1..after_open.len()]}"
+        if rest.is_empty() {
+            return (host, .None)
+        }
+        if rest.starts_with(":") {
+            let port = "${rest[1..rest.len()]}"
+            if port.is_empty() {
+                fail .InvalidField {
+                    field: "http.url",
+                    reason: "empty port after colon in URL",
+                }
+            }
+            return (host, .Some(port))
+        }
+        fail .InvalidField {
+            field: "http.url",
+            reason: "invalid suffix after IPv6 host literal",
+        }
+    }
+    if rsplit_once_byte(authority, ':') is .Some((host, port)) {
+        if host.contains(":") {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "IPv6 literals in URLs must be enclosed in brackets",
+            }
+        }
+        if host.is_empty() || port.is_empty() {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "invalid host:port in URL",
+            }
+        }
+        return (host, .Some(port))
+    }
+    (authority.clone(), .None)
+}
+
+/// Matches Rust `str::parse::<u16>()`: optional leading `+`, followed by 1+ ASCII digits,
+/// total value `0..=65535`.
+priv fn parse_rust_u16(raw: str) -> Option<u16> {
+    let n = raw.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    if raw.byte(0) == '+' {
+        i = 1
+        if i >= n { return .None }
+    }
+    let val: u32 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u32 + (b - '0').to_u32()
+        if val > 65535u32 { return .None }
+        i += 1
+    }
+    .Some(val.to_u16())
+}
+
+priv fn is_loopback_host(host_lower: str) -> bool {
+    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+        return true
+    }
+    if parse_ip_addr(host_lower) is .Some(ip) {
+        return match ip {
+            .V4(v4) => v4.is_loopback(),
+            .V6(v6) => v6.is_loopback(),
+        }
+    }
+    false
+}
+
+priv fn validate_non_ssrf_host(host_lower: str) fails { ToolError } {
+    if host_lower.is_empty()
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower == "metadata.google.internal"
+    {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "local/internal metadata hostname blocked by SSRF policy",
+        }
+    }
+    if parse_ip_addr(host_lower) is .Some(ip) {
+        if is_forbidden_endpoint_ip(ip, HttpEndpointPolicy.strict()) {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "private, link-local, loopback, or reserved IP blocked by SSRF policy",
+            }
+        }
+        return ()
+    }
+    let bad = host_lower.starts_with(".")
+        || host_lower.ends_with(".")
+        || host_lower.contains("..")
+    if !bad {
+        for i in 0..host_lower.len() {
+            let b = host_lower.byte(i)
+            if !is_ascii_alnum(b) && b != '-' && b != '.' {
+                bad = true
+                break
+            }
+        }
+    }
+    if bad {
+        fail .InvalidField {
+            field: "http.url",
+            reason: "invalid hostname syntax",
+        }
+    }
+}
+
+priv fn validate_url_query_no_raw_credentials(query: str) fails { ToolError } {
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let (raw_key, raw_val) = match split_once(pair, "=") {
+            .Some((k, v)) => (k, v),
+            .None => (pair.clone(), ""),
+        }
+        let key_lower = ascii_lower(raw_key)
+        let is_credential_param = key_lower == "key" || is_sensitive_key_name(key_lower)
+        if is_credential_param && !raw_val.is_empty() {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "raw credential query parameters are forbidden in endpoint URLs; pass secrets via headers using $${secret:...}",
+            }
+        }
+        if looks_like_raw_credential_value(raw_val) {
+            fail .InvalidField {
+                field: "http.url",
+                reason: "raw credential tokens are forbidden in endpoint URL query strings",
+            }
+        }
+    }
+}
+
+/// Returns `true` when the decoded path, query, or fragment of an endpoint URL carries a credential,
+/// either as a sensitive `name=value` pair or as text shaped like a known token.
+priv fn contains_url_credential(path_query_fragment: str) -> bool {
+    let (before_fragment, fragment) = match split_once(path_query_fragment, "#") {
+        .Some((b, f)) => (b, f),
+        .None => (path_query_fragment.clone(), ""),
+    }
+    let (path, query) = match split_once(before_fragment, "?") {
+        .Some((p, q)) => (p, q),
+        .None => (before_fragment.clone(), ""),
+    }
+    // Split before decoding: an escaped delimiter belongs to the value it appears in.
+    let decoded_path = percent_decode(path)
+    if contains_sensitive_pair(decoded_path) || contains_credential_token(decoded_path) {
+        return true
+    }
+    for part in query.split("&") {
+        let decoded = percent_decode(part)
+        if contains_sensitive_pair(decoded) || contains_credential_token(decoded) {
+            return true
+        }
+    }
+    for part in fragment.split("&") {
+        let decoded = percent_decode(part)
+        if contains_sensitive_pair(decoded) || contains_credential_token(decoded) {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches `name=value` anywhere in `text`. The value runs to the end of `text`, since a credential
+/// may itself contain, or start with, a character that also delimits names.
+priv fn contains_sensitive_pair(text: str) -> bool {
+    let n = text.len()
+    for equals in 0..n {
+        if text.byte(equals) != '=' { continue }
+        // `value` runs from `equals..n`; `value != "="` iff `equals + 1 < n`.
+        if equals + 1 >= n { continue }
+        // `name` is the suffix of `text[..equals]` after the last `/`, `?`, `#`, `&`, `;`, `,`.
+        let name_start = equals
+        while name_start > 0 {
+            let b = text.byte(name_start - 1)
+            if b == '/' || b == '?' || b == '#' || b == '&' || b == ';' || b == ',' {
+                break
+            }
+            name_start -= 1
+        }
+        let name = "${text[name_start..equals]}"
+        // In `filter=author=x` only the first `=` separates a name from its value.
+        if !name.contains("=") && (ascii_lower(name) == "key" || is_sensitive_key_name(name)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Decodes `%XX` escapes once, as a server would, and replaces ill-formed UTF-8 byte sequences
+/// with U+FFFD using WHATWG/Rust maximal-subpart rules (`percent_decode_str().decode_utf8_lossy()`).
+pub fn percent_decode(text: str) -> str {
+    let n = text.len()
+    let raw = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_digit(text.byte(i + 1)) is .Some(hi) {
+                if hex_digit(text.byte(i + 2)) is .Some(lo) {
+                    raw.push_byte((hi << 4u8) | lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        raw.push_byte(b)
+        i += 1
+    }
+    decode_utf8_lossy(raw.view_of())
+}
+
+/// Replaces ill-formed UTF-8 sequences with U+FFFD using maximal-subpart semantics matching
+/// Rust `String::from_utf8_lossy`.
+priv fn decode_utf8_lossy(bytes: [u8]) -> str {
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            out.push_byte(b0)
+            i += 1
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1 < n && is_utf8_cont(bytes[i + 1]) {
+                out.push_byte(b0)
+                out.push_byte(bytes[i + 1])
+                i += 2
+            } else {
+                push_fffd(mut out)
+                i += 1
+            }
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 1 < n && is_valid_utf8_3_second(b0, bytes[i + 1]) {
+                if i + 2 < n && is_utf8_cont(bytes[i + 2]) {
+                    out.push_byte(b0)
+                    out.push_byte(bytes[i + 1])
+                    out.push_byte(bytes[i + 2])
+                    i += 3
+                } else {
+                    push_fffd(mut out)
+                    i += 2
+                }
+            } else {
+                push_fffd(mut out)
+                i += 1
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 1 < n && is_valid_utf8_4_second(b0, bytes[i + 1]) {
+                if i + 2 < n && is_utf8_cont(bytes[i + 2]) {
+                    if i + 3 < n && is_utf8_cont(bytes[i + 3]) {
+                        out.push_byte(b0)
+                        out.push_byte(bytes[i + 1])
+                        out.push_byte(bytes[i + 2])
+                        out.push_byte(bytes[i + 3])
+                        i += 4
+                    } else {
+                        push_fffd(mut out)
+                        i += 3
+                    }
+                } else {
+                    push_fffd(mut out)
+                    i += 2
+                }
+            } else {
+                push_fffd(mut out)
+                i += 1
+            }
+        } else {
+            push_fffd(mut out)
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "\u{FFFD}" }
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xBFu8
+}
+
+priv fn is_valid_utf8_3_second(b0: u8, b1: u8) -> bool {
+    if b0 == 0xE0u8 { b1 >= 0xA0u8 && b1 <= 0xBFu8 }
+    else if b0 == 0xEDu8 { b1 >= 0x80u8 && b1 <= 0x9Fu8 }
+    else { is_utf8_cont(b1) }
+}
+
+priv fn is_valid_utf8_4_second(b0: u8, b1: u8) -> bool {
+    if b0 == 0xF0u8 { b1 >= 0x90u8 && b1 <= 0xBFu8 }
+    else if b0 == 0xF4u8 { b1 >= 0x80u8 && b1 <= 0x8Fu8 }
+    else { is_utf8_cont(b1) }
+}
+
+priv fn push_fffd(mut out: std.bytes.Bytes) {
+    out.push_byte(0xEFu8)
+    out.push_byte(0xBFu8)
+    out.push_byte(0xBDu8)
+}
+
+/// Key prefixes that do not occur in ordinary text.
+priv fn distinct_key_prefixes() -> Vec<str> {
+    [
+        "sk_live_",
+        "sk_test_",
+        "ghp_",
+        "github_pat_",
+        "AIza",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+    ]
+}
+
+/// Key prefixes that also occur in ordinary paths, such as `task-runs` or `opus-mt-sk-en`.
+priv fn ambiguous_key_prefixes() -> Vec<str> {
+    ["sk-", "r8_"]
+}
+
+pub fn looks_like_raw_credential_value(text: str) -> bool {
+    for prefix in distinct_key_prefixes() {
+        if text.contains(prefix) { return true }
+    }
+    for prefix in ambiguous_key_prefixes() {
+        if text.contains(prefix) { return true }
+    }
+    let lower = ascii_lower(text)
+    if lower.starts_with("bearer ") {
+        let after = "${lower[7..lower.len()]}"
+        let trimmed = trim_unicode_ws(after)
+        if !trimmed.is_empty() && !trimmed.contains("$${") {
+            return true
+        }
+    }
+    if lower.starts_with("basic ") {
+        let after = "${lower[6..lower.len()]}"
+        let trimmed = trim_unicode_ws(after)
+        if !trimmed.is_empty() && !trimmed.contains("$${") {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches known credential formats in decoded URL text.
+priv fn contains_credential_token(text: str) -> bool {
+    for prefix in distinct_key_prefixes() {
+        if text.contains(prefix) { return true }
+    }
+    if ascii_lower(text).contains("bearer ") {
+        return true
+    }
+    for prefix in ambiguous_key_prefixes() {
+        let plen = prefix.len()
+        let pos: u64 = 0
+        while pos <= text.len() {
+            let found: Option<u64> = try {
+                .Some(text.find_from(prefix, pos)?)
+            } catch {
+                std.NotFound => .None,
+            }
+            let .Some(start) = found else { break }
+            let before = "${text[0..start]}"
+            let after = "${text[start + plen..text.len()]}"
+            let is_ordinary_word = prefix == "sk-" && ends_word_in_sk(before)
+            if is_key_after_prefix(after, is_ordinary_word) {
+                return true
+            }
+            pos = start + plen
+        }
+    }
+    false
+}
+
+/// Treats what follows an ambiguous prefix as a key unless all of it reads as words, as in
+/// `sk-SK-LukasNeural`. After an ordinary word such as `task-`, ids are expected, so only a vendor
+/// key format such as `sk-live-<key>` counts.
+priv fn is_key_after_prefix(after: str, is_ordinary_word: bool) -> bool {
+    let token_end: u64 = 0
+    while token_end < after.len() {
+        let b = after.byte(token_end)
+        if b == '/' || b == '?' || b == '#' || b == '&' || b == ';' || b == ',' || b == '=' {
+            break
+        }
+        token_end += 1
+    }
+    let token = "${after[0..token_end]}"
+
+    // Split `token` into non-empty runs of ASCII alphanumeric bytes.
+    let pieces: Vec<str> = []
+    let i: u64 = 0
+    while i < token.len() {
+        while i < token.len() && !is_ascii_alnum(token.byte(i)) { i += 1 }
+        if i >= token.len() { break }
+        let start = i
+        while i < token.len() && is_ascii_alnum(token.byte(i)) { i += 1 }
+        pieces.push("${token[start..i]}")
+    }
+
+    let reads_as_words = for piece in pieces {
+        if !is_word_shaped(piece) { break false }
+    } else {
+        true
+    }
+
+    let has_vendor_kind = pieces.len() >= 2 && is_vendor_key_kind(pieces[0])
+    if is_ordinary_word {
+        has_vendor_kind && !reads_as_words
+    } else {
+        has_vendor_kind || !reads_as_words
+    }
+}
+
+priv fn is_vendor_key_kind(kind: str) -> bool {
+    match kind {
+        "live" | "test" | "proj" | "svcacct" | "admin" | "ant" => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when `before` followed by `sk` ends in an ordinary word: `task`, or the last part
+/// of `videoTask`. A longer word that merely ends the same way, such as `datask`, does not count.
+priv fn ends_word_in_sk(before: str) -> bool {
+    let n = before.len()
+    let tail_start = n
+    while tail_start > 0 && is_ascii_lower(before.byte(tail_start - 1)) {
+        tail_start -= 1
+    }
+    let word: str = ""
+    if tail_start > 0 {
+        let prev = before.byte(tail_start - 1)
+        if is_ascii_upper(prev) {
+            word.push(ascii_lower("${before[tail_start - 1..tail_start]}"))
+        }
+    }
+    word.push("${before[tail_start..n]}")
+    word.push("sk")
+    match word {
+        "ask"
+        | "task"
+        | "subtask"
+        | "multitask"
+        | "mask"
+        | "bitmask"
+        | "disk"
+        | "desk"
+        | "helpdesk"
+        | "risk"
+        | "flask"
+        | "kiosk" => true,
+        _ => false,
+    }
+}
+
+/// Matches one piece of a readable name: a word or camel-case name with a short number (`female001`,
+/// `LukasNeural`), a version (`v2`), an abbreviation (`HD`), or a number up to a date (`20200616`).
+priv fn is_word_shaped(piece: str) -> bool {
+    let letters_end = piece.len()
+    while letters_end > 0 && is_ascii_digit(piece.byte(letters_end - 1)) {
+        letters_end -= 1
+    }
+    let digit_count = piece.len() - letters_end
+    if letters_end == 0 {
+        return digit_count <= 8
+    }
+    let all_upper = true
+    let all_alpha = true
+    for i in 0..letters_end {
+        let b = piece.byte(i)
+        if !is_ascii_upper(b) { all_upper = false }
+        if !is_ascii_alpha(b) { all_alpha = false }
+    }
+    if all_upper {
+        return letters_end <= 3 && digit_count == 0
+    }
+    if !all_alpha {
+        return false
+    }
+    let letters = "${piece[0..letters_end]}"
+    // A number much longer than its word is an id: `abc123`.
+    let is_short_number =
+        digit_count <= 3 && (letters_end >= 2 * digit_count || (letters == "v" && digit_count <= 2))
+    is_short_number && is_name_cased(letters)
+}
+
+/// Matches `word`, `Word`, and camel case such as `LukasNeural`: at most three capitals, each
+/// followed by three or more small letters. Random letters switch case far more often.
+priv fn is_name_cased(letters: str) -> bool {
+    let n = letters.len()
+    if n == 0 { return true }
+    let capitalized = is_ascii_upper(letters.byte(0))
+    let inner_all_lower = true
+    let capitals: u64 = if capitalized { 1 } else { 0 }
+    for i in 1..n {
+        let b = letters.byte(i)
+        if !is_ascii_lower(b) { inner_all_lower = false }
+        if is_ascii_upper(b) { capitals += 1 }
+    }
+    if inner_all_lower {
+        return true
+    }
+    if capitals > 3 {
+        return false
+    }
+    // Check `letters.split(is_ascii_uppercase).skip(if capitalized { 1 } else { 0 }).all(|w| w.len() >= 3)`.
+    let seg_start: u64 = 0
+    let skipped = false
+    for i in 0..=n {
+        if i == n || is_ascii_upper(letters.byte(i)) {
+            let seg_len = i - seg_start
+            if capitalized && !skipped {
+                skipped = true
+            } else if seg_len < 3 {
+                return false
+            }
+            seg_start = i + 1
+        }
+    }
+    true
+}
+
+/// Returns `true` when `name` resembles a credential-bearing header, env var, or parameter key.
+pub fn is_sensitive_key_name(name: str) -> bool {
+    let lower = ascii_lower(name)
+    match lower {
+        "authorization"
+        | "proxy-authorization"
+        | "x-api-key"
+        | "api-key"
+        | "api_key"
+        | "apikey"
+        | "x-auth-token"
+        | "x-goog-api-key"
+        | "xi-api-key"
+        | "cookie" => return true,
+        _ => {},
+    }
+    lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("auth")
+        || lower.contains("credential")
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+}
+
+// ── Shared ASCII / string helpers ─────────────────────────────────────────────
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_ascii_alpha(b: u8) -> bool { is_ascii_lower(b) || is_ascii_upper(b) }
+priv fn is_ascii_alnum(b: u8) -> bool { is_ascii_alpha(b) || is_ascii_digit(b) }
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_ascii_upper(b) {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn split_once(s: str, pat: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try { .Some(s.find(pat)?) } catch { std.NotFound => .None }
+    match idx {
+        .Some(i) => .Some(("${s[0..i]}", "${s[i + pat.len()..s.len()]}")),
+        .None => .None,
+    }
+}
+
+priv fn rsplit_once_byte(s: str, target: u8) -> Option<(str, str)> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(("${s[0..i]}", "${s[i + 1..s.len()]}"))
+        }
+    }
+    .None
+}
+
+priv fn find_any_3(s: str, a: u8, b: u8, c: u8) -> u64 {
+    for i in 0..s.len() {
+        let x = s.byte(i)
+        if x == a || x == b || x == c { return i }
+    }
+    s.len()
+}
+
+priv fn trim_unicode_ws(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let dec = std.text.decode_char(s, start)
+        if !zonda.doc.is_unicode_whitespace(dec.c) { break }
+        start += dec.len
+    }
+    let end = start
+    let pos = start
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !zonda.doc.is_unicode_whitespace(dec.c) {
+            end = pos
+        }
+    }
+    "${s[start..end]}"
+}

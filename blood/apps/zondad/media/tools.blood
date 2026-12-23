@@ -1,0 +1,415 @@
+/// MCP Smart Media tool helpers (`import_media_tool`, `media_status_tool`, `relink_media_tool`,
+/// `consolidate_media_tool`) and what checks the arguments of the export tools, ported from
+/// `crates/zondad/src/mcp_media_export.rs`.
+namespace zondad
+
+/// Result returned by an MCP media tool helper: structured JSON payload, optional committed
+/// WebSocket diff event, and optional pre-turn auto-snapshot ID captured before mutation.
+@derive(Eq, Show)
+pub struct MediaToolOutcome {
+    pub json: str,
+    pub change: Option<Change> = .None,
+    pub pre_snapshot_id: Option<str> = .None,
+}
+
+/// Commits `tx` against `s`, optionally capturing an automatic pre-turn Time Travel Snapshot
+/// only after dry-run validating `tx` against the current project so failed commits never create
+/// orphan snapshots.
+priv fn commit_session_with_optional_pre_snapshot(
+    mut s: Session,
+    tx: zonda.proto.Transaction,
+    timestamp: str,
+    pre_turn_snapshot_label: Option<str>,
+) -> (zonda.proto.DocumentDiff, Option<str>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let pre_snapshot_id: Option<str> = .None
+    if pre_turn_snapshot_label is .Some(label) {
+        try {
+            let dry = zonda.engine.CommandBus.new(s.store.project())?
+            let _ = dry.commit(tx, timestamp)?
+        } catch {
+            e => fail engine_failure(move e),
+        }
+        let meta = s.snapshot(label, .Auto, timestamp)?
+        pre_snapshot_id = .Some(meta.snapshot_id)
+    }
+    let diff = try {
+        s.store.commit(tx, timestamp)?
+    } catch {
+        e => fail engine_failure(move e),
+    }
+    (diff, pre_snapshot_id)
+}
+
+/// Non-destructively imports a source media file into Smart Media and commits atomically with
+/// optional pre-turn snapshot capture and diff event generation (`import_media_tool`).
+pub fn import_media_tool(
+    mut d: Desk,
+    canonical_dir: str,
+    source_path: str,
+    media_id: Option<str>,
+    pre_turn_snapshot_label: Option<str>,
+    check: bool,
+) -> MediaToolOutcome needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    validate_regular_source_path(source_path, "source_path")?
+    if media_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
+    }
+    check_regular_source_lstat(source_path, "source_path")?
+
+    d.open(canonical_dir, check)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+
+    let chosen_id = match media_id {
+        .Some(id) => {
+            if s.store.project().media.contains(id) {
+                d.session = .Some(move s)
+                fail EditError.Engine(.DuplicateId { kind: "smart_media", id: id.clone() })
+            }
+            id.clone()
+        }
+        .None => derive_media_id(source_path, s.store.project().media),
+    }
+
+    let existing_assets_before = asset_files(d.project)
+    let imported_res = try media_import.smart_media_import(
+        d.project,
+        source_path,
+        chosen_id,
+        media_import.ImportOptions.default(),
+    )
+    let imported = match imported_res {
+        .Ok(m) => m,
+        .Err(err) => {
+            d.session = .Some(move s)
+            fail EditError.Media(err)
+        }
+    }
+
+    let newly_created_asset = detect_newly_created_asset(d.project, imported, existing_assets_before)
+    let built = try zonda.proto.Transaction.single(
+        "Import smart media `${imported.id}`",
+        zonda.proto.Command.AddSmartMedia { media: imported.clone() },
+    )
+    let tx = match built {
+        .Ok(t) => t,
+        .Err(err) => {
+            if newly_created_asset is .Some(created) {
+                rollback_imported_asset_file(d.project, created)
+            }
+            d.session = .Some(move s)
+            fail EditError.Proto(err)
+        }
+    }
+
+    let made = try commit_session_with_optional_pre_snapshot(
+        mut s,
+        tx,
+        zonda.secrets.now_rfc3339(),
+        pre_turn_snapshot_label,
+    )
+    if made is .Err(_) {
+        if newly_created_asset is .Some(created) {
+            rollback_imported_asset_file(d.project, created)
+        }
+    }
+    let kept = try s.wrote()
+    match made {
+        .Err(err) => {
+            d.news.wrote = kept is .Err(_) || s.seen != before
+            if kept is .Ok(_) && !d.news.wrote { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok((diff, pre_snapshot_id)) => {
+            d.news.wrote = true
+            let project = s.store.project()
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
+            let (_, change) = Change.of(d.project, diff)?
+            let font = describe_imported_font(d.project, project, imported)
+            let json = import_media_json(d.project, imported, missing, diff, font)?
+            MediaToolOutcome { json, change: .Some(change), pre_snapshot_id }
+        }
+    }
+}
+
+/// Reports missing, broken, and path-referenced Smart Media records for a Project
+/// (`media_status_tool`).
+pub fn media_status_tool(
+    mut d: Desk,
+    canonical_dir: str,
+    check: bool,
+) -> MediaToolOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    d.open(canonical_dir, check)?
+    let .Some(s) = d.session else { fail not_open() }
+    let project = s.store.project()
+    let total_media = project.media.len()
+    let missing = missing_media(d.project, project)?
+    MediaToolOutcome {
+        json: media_status_json(d.project, total_media, missing),
+        change: .None,
+        pre_snapshot_id: .None,
+    }
+}
+
+/// Relinks an existing Smart Media record to a relocated source file without mutating the source,
+/// enforcing exact SHA-256 checksum matching (`relink_media_tool`).
+pub fn relink_media_tool(
+    mut d: Desk,
+    canonical_dir: str,
+    media_id: str,
+    new_source_path: str,
+    pre_turn_snapshot_label: Option<str>,
+    check: bool,
+) -> MediaToolOutcome needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    try { zonda.doc.validate_identifier(media_id, "media_id")? } catch { e => fail EditError.Doc(e) }
+    validate_regular_source_path(new_source_path, "new_source_path")?
+    check_regular_source_lstat(new_source_path, "new_source_path")?
+
+    d.open(canonical_dir, check)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+
+    let .Some(existing) = s.store.project().media.get_cloned(media_id) else {
+        d.session = .Some(move s)
+        fail EditError.Media(.MediaNotFound { media_id: media_id.clone() })
+    }
+
+    let relinked = try media_import.relink_smart_media(
+        d.project,
+        existing,
+        new_source_path,
+        media_import.RelinkOptions { require_checksum_match: true },
+    )
+    let outcome = match relinked {
+        .Ok(o) => o,
+        .Err(err) => {
+            d.session = .Some(move s)
+            fail EditError.Media(err)
+        }
+    }
+
+    let built = try zonda.proto.Transaction.single(
+        "Relink missing media `${outcome.media_id}`",
+        zonda.proto.Command.UpdateSmartMedia { media: outcome.media.clone() },
+    )
+    let tx = match built {
+        .Ok(t) => t,
+        .Err(err) => {
+            media_import.rollback_relinked_files([outcome], d.project)
+            d.session = .Some(move s)
+            fail EditError.Proto(err)
+        }
+    }
+
+    let made = try commit_session_with_optional_pre_snapshot(
+        mut s,
+        tx,
+        zonda.secrets.now_rfc3339(),
+        pre_turn_snapshot_label,
+    )
+    if made is .Err(_) {
+        media_import.rollback_relinked_files([outcome.clone()], d.project)
+    }
+    let kept = try s.wrote()
+    match made {
+        .Err(err) => {
+            d.news.wrote = kept is .Err(_) || s.seen != before
+            if kept is .Ok(_) && !d.news.wrote { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok((diff, pre_snapshot_id)) => {
+            d.news.wrote = true
+            let project = s.store.project()
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
+            let base_revision = diff.base_revision
+            let revision = diff.revision
+            let (_, change) = Change.of(d.project, diff)?
+            let json = relink_media_json(d.project, [outcome], missing, base_revision, revision, .Some(diff))?
+            MediaToolOutcome { json, change: .Some(change), pre_snapshot_id }
+        }
+    }
+}
+
+/// Consolidates external `PathReference` Smart Media assets into `<project>/assets/`
+/// (`consolidate_media_tool`).
+pub fn consolidate_media_tool(
+    mut d: Desk,
+    canonical_dir: str,
+    media_id: Option<str>,
+    pre_turn_snapshot_label: Option<str>,
+    check: bool,
+) -> MediaToolOutcome needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let media_ids: Vec<str> = match media_id {
+        .Some(id) => {
+            try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
+            [id.clone()]
+        }
+        .None => [],
+    }
+
+    d.open(canonical_dir, check)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+
+    let report_res = try media_import.consolidate_project_media(d.project, s.store.project(), media_ids)
+    let report = match report_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            d.session = .Some(move s)
+            fail EditError.Media(err)
+        }
+    }
+
+    if report.consolidated.is_empty() {
+        let rev = s.store.revision()
+        d.session = .Some(move s)
+        let json = consolidate_media_json(d.project, [], report.already_local_count, rev, rev, .None)?
+        return MediaToolOutcome { json, change: .None, pre_snapshot_id: .None }
+    }
+
+    let commands: Vec<zonda.proto.Command> = []
+    for entry in report.consolidated {
+        commands.push(zonda.proto.Command.UpdateSmartMedia { media: entry.media.clone() })
+    }
+    let built = try zonda.proto.Transaction.new("Consolidate media into project", move commands)
+    let tx = match built {
+        .Ok(t) => t,
+        .Err(err) => {
+            report.rollback_created_files(d.project)
+            d.session = .Some(move s)
+            fail EditError.Proto(err)
+        }
+    }
+
+    let made = try commit_session_with_optional_pre_snapshot(
+        mut s,
+        tx,
+        zonda.secrets.now_rfc3339(),
+        pre_turn_snapshot_label,
+    )
+    if made is .Err(_) {
+        report.rollback_created_files(d.project)
+    }
+    let kept = try s.wrote()
+    match made {
+        .Err(err) => {
+            d.news.wrote = kept is .Err(_) || s.seen != before
+            if kept is .Ok(_) && !d.news.wrote { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok((diff, pre_snapshot_id)) => {
+            d.news.wrote = true
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let base_revision = diff.base_revision
+            let revision = diff.revision
+            let (_, change) = Change.of(d.project, diff)?
+            let json = consolidate_media_json(
+                d.project,
+                report.consolidated,
+                report.already_local_count,
+                base_revision,
+                revision,
+                .Some(diff),
+            )?
+            MediaToolOutcome { json, change: .Some(change), pre_snapshot_id }
+        }
+    }
+}
+
+/// Validates `canonical_dir` (ensuring the project can open) and optional `job_id` for
+/// `export_status` MCP calls, delegating live job lookup to the caller's export registry
+/// (`export_status_tool` in `crates/zondad/src/mcp_media_export.rs`).
+pub fn export_status_tool(
+    mut d: Desk,
+    canonical_dir: str,
+    job_id: Option<str>,
+    check: bool,
+) -> (str, Option<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    d.open(canonical_dir, check)?
+    if job_id is .Some(id) {
+        try { validate_export_job_id(id)? } catch { e => fail e.to_edit_error() }
+        return (d.project.clone(), .Some(id.clone()))
+    }
+    (d.project.clone(), .None)
+}
+
+/// Validates MCP `export_start` arguments (`format` without PDF per #212, and optional
+/// `output_name`) for S7/S4 wiring.
+pub fn validate_export_start_args(
+    format: str,
+    output_name: Option<str>,
+) -> zonda.doc.ExportFormat fails { EditError } {
+    try {
+        let parsed = parse_export_format(format)?
+        if output_name is .Some(name) { validate_export_output_name(name)? }
+        parsed
+    } catch { e => fail e.to_edit_error() }
+}
+
+/// Calls the media and export tools from an MCP request (`import_media`, `media_status`,
+/// `relink_media`, `consolidate_media`, `export_status`). No request gets here yet: [[tool_home]]
+/// still gives these tools to the Rust daemon. Taking them over means an arm for each in
+/// [[read_tool]] and [[Desk.use_tool]], in place of this function.
+pub fn Desk.answer_media_mcp_bridge(
+    mut d: Desk,
+    body: [u8],
+    check: bool,
+) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let text = check_media_json_body(body)?
+    let root = std.json.Value.parse(text) ?? fail EditError.Refused { status: 400, message: "malformed JSON payload" }
+    let .Some(params) = root.get_view("params") else {
+        fail EditError.NotOurs { reason: "MCP call awaits S7 Blood cutover" }
+    }
+    let tool_name = match params.get_view("name") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let .Some(args) = params.get_view("arguments") else {
+        fail EditError.NotOurs { reason: "MCP call awaits S7 Blood cutover" }
+    }
+    let project_dir = match args.get_view("project_dir") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+    let pre_label: Option<str> = match args.get_view("pre_turn_snapshot_label") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    match tool_name {
+        "import_media" => {
+            let source_path = match args.get_view("source_path") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let media_id: Option<str> = match args.get_view("media_id") { .Some(v) => v.as_str(), .None => .None }
+            let out = import_media_tool(mut d, project_dir, source_path, media_id, pre_label, check)?
+            (Reply { status: 200, body: out.json }, out.change)
+        }
+        "media_status" => {
+            let out = media_status_tool(mut d, project_dir, check)?
+            (Reply { status: 200, body: out.json }, out.change)
+        }
+        "relink_media" => {
+            let media_id = match args.get_view("media_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let new_source = match args.get_view("new_source_path") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let out = relink_media_tool(mut d, project_dir, media_id, new_source, pre_label, check)?
+            (Reply { status: 200, body: out.json }, out.change)
+        }
+        "consolidate_media" => {
+            let media_id: Option<str> = match args.get_view("media_id") { .Some(v) => v.as_str(), .None => .None }
+            let out = consolidate_media_tool(mut d, project_dir, media_id, pre_label, check)?
+            (Reply { status: 200, body: out.json }, out.change)
+        }
+        "export_status" => {
+            let job_id: Option<str> = match args.get_view("job_id") { .Some(v) => v.as_str(), .None => .None }
+            let _ = export_status_tool(mut d, project_dir, job_id, check)?
+            fail EditError.NotOurs { reason: "export_status registry lookup awaits S4/S7 Blood cutover" }
+        }
+        "export_start" => {
+            let format = match args.get_view("format") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let output_name: Option<str> = match args.get_view("output_name") { .Some(v) => v.as_str(), .None => .None }
+            let _ = validate_export_start_args(format, output_name)?
+            fail EditError.NotOurs { reason: "export_start awaits S4/S7 Blood cutover" }
+        }
+        _ => fail EditError.NotOurs { reason: "MCP tool `${tool_name}` awaits S7 Blood cutover" },
+    }
+}

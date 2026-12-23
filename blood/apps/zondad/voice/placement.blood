@@ -1,0 +1,152 @@
+/// Voiceover placement prechecks, track/clip ID allocation, clean float JSON formatting, and
+/// sanitized media provenance parameters, ported from `crates/zondad/src/media_job.rs`.
+namespace zondad
+
+/// Formats a finite `f32` cleanly for JSON parameters (avoiding `f32 -> f64` representation
+/// artifacts like `1.100000023841858`), matching `clean_f32_json_value` in Rust.
+pub fn clean_f32_json_value(value: f32) -> std.json.Value {
+    let w = std.json.Writer.new()
+    w.f32(value)
+    let formatted = w.finish()
+    let parsed = try std.json.Value.parse(formatted)
+    match parsed {
+        .Ok(val) => val,
+        .Err(_) => .Str { value: formatted },
+    }
+}
+
+/// Allocates a unique voiceover `AudioTrack` ID (`audio-voiceover-1`, `audio-voiceover-2`, …)
+/// within `existing`, matching `allocate_unique_voiceover_track_id` in Rust.
+pub fn allocate_unique_voiceover_track_id(existing: Vec<zonda.doc.AudioTrack>) -> str {
+    let n: u64 = 1
+    while n <= 10_000 {
+        let candidate = "audio-voiceover-${n}"
+        let taken = for track in existing {
+            if track.id == candidate { break true }
+        } else {
+            false
+        }
+        if !taken { return candidate }
+        n += 1
+    }
+    let fallback = existing.len() + 10_001
+    loop {
+        let candidate = "audio-voiceover-${fallback}"
+        let taken = for track in existing {
+            if track.id == candidate { break true }
+        } else {
+            false
+        }
+        if !taken { return candidate }
+        fallback += 1
+    }
+}
+
+/// Allocates a unique `AudioClip` ID (`clip-<asset_id>`, `clip-<asset_id>-1`, …) across all
+/// audio tracks of a composition, matching `allocate_unique_audio_clip_id` in Rust.
+pub fn allocate_unique_audio_clip_id(existing: Vec<zonda.doc.AudioTrack>, asset_id: str) -> str {
+    let base = "clip-${asset_id}"
+    if !audio_clip_id_exists(existing, base) { return base }
+    let n: u64 = 1
+    while n <= 10_000 {
+        let candidate = "${base}-${n}"
+        if !audio_clip_id_exists(existing, candidate) { return candidate }
+        n += 1
+    }
+    let fallback: u64 = 1
+    loop {
+        let candidate = "clip-vo-${fallback}"
+        if !audio_clip_id_exists(existing, candidate) { return candidate }
+        fallback += 1
+    }
+}
+
+priv fn audio_clip_id_exists(existing: Vec<zonda.doc.AudioTrack>, id: str) -> bool {
+    for track in existing {
+        for clip in track.clips {
+            if clip.id == id { return true }
+        }
+    }
+    false
+}
+
+/// Validates requested `audio_synth` timeline placement against `project` before invoking an
+/// external TTS binary or cloud provider so invalid targets fail fast without side effects.
+pub fn precheck_audio_synth_placement(
+    project: zonda.doc.Project,
+    request: AudioSynthRequest,
+) fails { VoiceError } {
+    let .Some(deliv_id) = request.deliverable_id else { return }
+    let .Some(deliverable) = project.deliverables.lookup(deliv_id) else {
+        fail .Doc(.MissingReference { kind: "deliverable", id: deliv_id.clone() })
+    }
+    let .Some(composition) = project.compositions.lookup(deliverable.composition_id) else {
+        fail .Doc(.MissingReference { kind: "composition", id: deliverable.composition_id.clone() })
+    }
+    let timeline = match composition.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => {
+            fail .InvalidMediaToolRequest {
+                reason: "audio_synth timeline placement requires a timed Composition",
+            }
+        }
+    }
+    let start = request.timeline_start_ticks ?? zonda.time.ZERO
+    if start < zonda.time.ZERO || start >= timeline.duration {
+        fail .InvalidMediaToolRequest {
+            reason: "audio_synth timeline_start_ticks must lie within the Composition timeline duration",
+        }
+    }
+    let existing_tracks = project.audio_tracks_for(composition.id)
+    let creates_new_track = match request.track_id {
+        .Some(tid) => {
+            let found = for t in existing_tracks {
+                if t.id == tid { break true }
+            } else {
+                false
+            }
+            !found
+        }
+        .None => true,
+    }
+    if creates_new_track && existing_tracks.len() >= zonda.doc.MAX_AUDIO_TRACKS {
+        fail .InvalidMediaToolRequest {
+            reason: "composition already reached MAX_AUDIO_TRACKS",
+        }
+    }
+}
+
+/// Builds sanitized provenance parameters for `ext["zonda.media_provenance"]` on a synthesized
+/// voiceover asset, redacting secrets and template strings and omitting inline `text`.
+pub fn build_audio_synth_provenance_params(
+    request: AudioSynthRequest,
+    source_copy_doc_path: Option<str>,
+    duration_ticks: zonda.time.Ticks,
+    redactions: Vec<str>,
+) -> Map<str, std.json.Value> {
+    let sanitized_params: Map<str, std.json.Value> = Map.new()
+    sanitized_params.insert(
+        "language",
+        sanitize_job_value(.Str { value: request.language.clone() }, redactions, 0),
+    )
+    sanitized_params.insert(
+        "duration_ticks",
+        .Number { value: std.json.Number { text: "${duration_ticks.as_i64()}" } },
+    )
+    if request.voice_id is .Some(vid) {
+        sanitized_params.insert(
+            "voice_id",
+            sanitize_job_value(.Str { value: vid.clone() }, redactions, 0),
+        )
+    }
+    if request.speed is .Some(spd) {
+        sanitized_params.insert("speed", clean_f32_json_value(spd))
+    }
+    if source_copy_doc_path is .Some(copy_doc_path) {
+        sanitized_params.insert(
+            "source_copy_doc_path",
+            sanitize_job_value(.Str { value: copy_doc_path.clone() }, redactions, 0),
+        )
+    }
+    sanitized_params
+}

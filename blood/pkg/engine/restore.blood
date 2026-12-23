@@ -1,9 +1,103 @@
-// Command family stub for E8: document and transcript snapshot restores.
+// E8: document and transcript snapshot restores, ported from `crates/zonda-engine/src/bus.rs`
+// (`Command::RestoreDocument` / `Command::RestoreTranscriptDocs` in `apply_command`).
 namespace zonda.engine
 
 pub fn apply_restore_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
+    mut copy_docs: Map<str, str>,
+    mut transcript_docs: Map<str, zonda.doc.TranscriptDocument>,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    match cmd {
+        .RestoreDocument { document, copy_docs: next_copy_docs } => {
+            try { document.validate()? } catch { e => fail .Doc(e) }
+            validate_copy_docs_consistency(document, next_copy_docs)?
+            let previous = project.clone()
+
+            // Store only changed, added, or removed Copy Docs in DocumentReplaced so undo history
+            // stays proportional to the change instead of duplicating unchanged Markdown files.
+            let diff_prev_copy_docs: Map<str, str> = Map.new()
+            for path in zonda.doc.sorted_keys(copy_docs) {
+                let .Some(old_val) = copy_docs.get_view(path) else { continue }
+                let same = match next_copy_docs.get_view(path) {
+                    .Some(new_val) => new_val == old_val,
+                    .None => false,
+                }
+                if !same {
+                    diff_prev_copy_docs.insert(path.clone(), old_val.to_owned())
+                }
+            }
+            let diff_next_copy_docs: Map<str, str> = Map.new()
+            for path in zonda.doc.sorted_keys(next_copy_docs) {
+                let .Some(new_val) = next_copy_docs.get_view(path) else { continue }
+                let same = match copy_docs.get_view(path) {
+                    .Some(old_val) => old_val == new_val,
+                    .None => false,
+                }
+                if !same {
+                    diff_next_copy_docs.insert(path.clone(), new_val.to_owned())
+                }
+            }
+
+            project = document.clone()
+            copy_docs = next_copy_docs.clone()
+            (
+                zonda.proto.DiffOp.DocumentReplaced {
+                    previous: previous.clone(),
+                    next: document.clone(),
+                    previous_copy_docs: diff_prev_copy_docs.clone(),
+                    next_copy_docs: diff_next_copy_docs.clone(),
+                },
+                zonda.proto.DiffOp.DocumentReplaced {
+                    previous: document.clone(),
+                    next: previous.clone(),
+                    previous_copy_docs: diff_next_copy_docs,
+                    next_copy_docs: diff_prev_copy_docs,
+                },
+            )
+        },
+        .RestoreTranscriptDocs { transcripts } => {
+            let forward_updates: Map<str, zonda.proto.TranscriptDocDelta> = Map.new()
+            let inverse_updates: Map<str, zonda.proto.TranscriptDocDelta> = Map.new()
+            for transcript_id in zonda.doc.sorted_keys(transcripts) {
+                let .Some(entry) = transcripts.get_view(transcript_id) else { continue }
+                let new_doc: Option<zonda.doc.TranscriptDocument> = match entry {
+                    .Some(doc) => .Some(doc.clone()),
+                    .None => .None,
+                }
+                if new_doc is .Some(doc) {
+                    try { doc.validate()? } catch { e => fail .Doc(e) }
+                    if doc.id != transcript_id {
+                        fail .InvalidTranscriptCut {
+                            reason: "transcript document id must match transcript_id",
+                        }
+                    }
+                }
+                let old_doc: Option<zonda.doc.TranscriptDocument> = match new_doc {
+                    .Some(doc) => {
+                        let old = transcript_docs.lookup(transcript_id)
+                        transcript_docs.insert(transcript_id.clone(), doc.clone())
+                        old
+                    },
+                    .None => transcript_docs.remove(transcript_id),
+                }
+                let forward_delta = try {
+                    zonda.proto.TranscriptDocDelta.from_docs(old_doc, new_doc)?
+                } catch {
+                    e => fail .Proto(e),
+                }
+                let inverse_delta = try { forward_delta.invert()? } catch { e => fail .Proto(e) }
+                forward_updates.insert(transcript_id.clone(), forward_delta)
+                inverse_updates.insert(transcript_id.clone(), inverse_delta)
+            }
+            (
+                zonda.proto.DiffOp.TranscriptDocsUpdated { updates: forward_updates },
+                zonda.proto.DiffOp.TranscriptDocsUpdated { updates: inverse_updates },
+            )
+        },
+        other => fail .Unsupported {
+            reason: "command `${other.tag_name()}` is not a restore command",
+        },
+    }
 }

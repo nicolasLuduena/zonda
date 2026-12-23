@@ -1,0 +1,323 @@
+namespace zondad
+
+const NOW: str = "2026-12-20T12:00:00Z"
+
+/// A project with one timed composition and one clip of two seconds.
+fn timed_project(root: str, name: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let folder = init_project_in(root, name, NOW)?
+    let clip = "{\"id\":\"clip-a\",\"name\":\"A\",\"media_id\":\"m\",\"timeline_in\":0,\"duration\":1411200000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}"
+    let text = "{\"schema_version\":1,\"title\":\"${name}\",\"created_at\":\"${NOW}\",\"updated_at\":\"${NOW}\",\"media\":{\"m\":{\"id\":\"m\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/m.mp4\",\"sha256\":\"${"a".repeat(64)}\",\"size_bytes\":4096,\"width\":128,\"height\":96,\"duration\":1411200000}},\"compositions\":{\"c\":{\"id\":\"c\",\"name\":\"C\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1411200000,\"tracks\":[{\"id\":\"t\",\"name\":\"T\",\"kind\":\"video\",\"visible\":true,\"clips\":[${clip}]}]}}}},\"ext\":{}}"
+    let project = try { zonda.doc.Project.from_json_bytes(std.bytes.of_str(text))? } catch { e => fail EditError.Doc(e) }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+const SPLIT: str = "{\"label\":\"Split\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"clip-a\",\"split_at\":705600000,\"new_clip_id\":\"clip-b\"}]}"
+
+/// Replaces the whole project with what it is via `restore_document`.
+fn replacing(folder: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let project = try { zonda.doc.load_project_dir(folder)?.to_json_pretty()? } catch { e => fail EditError.Doc(e) }
+    "{\"label\":\"Replace\",\"commands\":[{\"type\":\"restore_document\",\"document\":${project}}]}"
+}
+
+fn posted(path: str, body: str) -> Request {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(body)
+    Request { method: .Post, method_text: "POST", target: path.clone(), path: path.clone(), query: "", headers: std.bytes.Bytes.new(), socket_key: "", body: move bytes }
+}
+
+/// A desk whose project is open already, so that it never asks a Rust daemon.
+fn desk_for(folder: str) -> Desk needs { std.sys.Fs } fails { EditError } {
+    let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
+    Desk { project: folder.clone(), session: .Some(Session.open(folder)?), rust: nobody, news: News {} }
+}
+
+fn Desk.told(mut d: Desk, path: str, body: str) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move lock) }
+    let skills_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move skills_lock) }
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+    d.answer(posted(path, body), Facts { pid: 1, stopping: false }, false, lock, skills_lock, cache)?
+}
+
+test "a project created here has the files the Rust daemon makes, and is not created twice" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_new_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project_in(std.path.join(td.path(), "projects"), "My film", NOW)?
+        assert folder.ends_with("/projects/My film")
+        assert std.sys.Fs.read_text(std.path.join(folder, ".gitignore"))? == ".zonda/\n"
+        assert registry_path_is_dir(std.path.join(folder, ".zonda"))
+        let again = try init_project_in(std.path.join(td.path(), "projects"), "My film", NOW)
+        assert again is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains("project already exists at ")
+        let odd = try init_project_in(td.path(), "a/b", NOW)
+        assert odd is .Err(.Doc(.InvalidProjectName { .. }))
+
+        let kept = std.path.join(td.path(), "kept")
+        std.sys.Fs.make_dir_all(kept)?
+        std.sys.write_text(std.path.join(kept, ".gitignore"), "target")?
+        let made = init_project(kept, "Kept", NOW)?
+        assert std.sys.Fs.read_text(std.path.join(made, ".gitignore"))? == "target\n.zonda/\n"
+    }
+}
+
+test "an edit changes the files, the session and the event alike, and undo and redo follow" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_tx_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "edit")?
+        let d = desk_for(folder)?
+        let (reply, change) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${SPLIT}}")?
+        assert reply.status == 200
+        let .Some(c) = change else { fail Failure { message: "no event" } }
+        assert c.base == 0 && c.revision == 1 && c.project == folder
+        // The event is the answer with a type, as both are the same struct in Rust.
+        assert c.event == "{\"type\":\"diff\",${reply.body[1..reply.body.len()]}"
+        assert d.news.wrote && d.session is .Some(_) && d.is_as_blood_left_it()
+        let (undone, _) = d.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder)}}")?
+        assert undone.body.contains("\"revision\":2,")
+        let (redone, _) = d.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder)}}")?
+        assert redone.body.contains("\"revision\":3,")
+        let nothing = try d.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder)}}")
+        assert nothing is .Err(e) && e.to_reply().status == 400 && e.to_reply().body == "{\"error\":\"nothing to redo\"}"
+        assert !d.news.wrote && d.is_as_blood_left_it()
+        let (state, _) = d.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
+        assert state.body.contains("\"revision\":3,\"can_undo\":true,\"can_redo\":false,\"project\":{")
+        assert state.body.contains("\"clip-b\"") && state.body.contains("\"missing_media\":[{\"media_id\":\"m\",\"kind\":\"video\",\"storage\":\"copied_asset\"")
+        let fresh = Session.open(folder)?
+        assert fresh.store.revision() == 3
+    }
+}
+
+test "restore_document transaction is applied natively in Blood" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_restore_doc_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "restore_doc")?
+        let d = desk_for(folder)?
+        let (reply, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${replacing(folder)?}}")?
+        assert reply.status == 200 && reply.body.contains("\"revision\":1")
+        assert d.news.wrote && d.is_as_blood_left_it()
+    }
+}
+
+test "a request body is read as strictly as in Rust" {
+    let full = read_edit_body(b"{\"path\":\"/a\",\"config_dir\":null}", ["path"], ["config_dir"])?
+    assert full.text("path") == "/a" && full.texts.get_cloned("config_dir") is .None
+    for (body, words) in [
+        ("{\"path\":\"/a\",\"x\":1}", "unknown field `x`, expected `path` or `config_dir`"),
+        ("{\"path\":\"/a\",\"path\":\"/b\"}", "duplicate field `path`"),
+        ("{}", "missing field `path`"),
+        ("{\"path\":\"/a\"} x", "malformed JSON payload"),
+        ("[]", "malformed JSON payload"),
+        ("", "malformed JSON payload"),
+    ] {
+        let read = try read_edit_body(std.bytes.of_str(body), ["path"], ["config_dir"])
+        assert read is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(words)
+    }
+    let deep = try read_edit_body(std.bytes.of_str("{\"path\":${"[".repeat(80)}${"]".repeat(80)}}"), ["path"], [])
+    assert deep is .Err(e) && e.to_reply().status == 400 && e.to_reply().body == "{\"error\":\"JSON nesting depth exceeds maximum allowed depth of 64\"}"
+    let empty = try read_edit_body(b"{\"project_dir\":\"/a\",\"transaction\":{\"label\":\"x\",\"commands\":[]}}", ["project_dir", "transaction"], [])
+    assert empty is .Err(e) && e.to_reply().body.contains("transaction must contain at least one command")
+}
+
+test "compact JSON keeps the blanks inside texts" {
+    assert compact_json("{\n  \"a b\": \"c \\\" d\\\\\",\n  \"e\": [1, 2]\n}\n") == "{\"a b\":\"c \\\" d\\\\\",\"e\":[1,2]}"
+    assert compact_json("") == ""
+}
+
+test "opening a project refuses links and folders without a project" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_open_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project_in(td.path(), "real", NOW)?
+        assert existing_project("${folder}/./")? == folder
+        let link = std.path.join(td.path(), "link")
+        std.sys.Fs.symlink(folder, link)?
+        assert (try existing_project("${link}/")) is .Err(.Doc(.PathTraversal { .. }))
+        assert (try existing_project("  ")) is .Err(.Refused { .. })
+        assert (try existing_project(td.path())) is .Err(.Doc(.MissingProjectFile { .. }))
+        let nowhere = try existing_project(std.path.join(td.path(), "nowhere"))
+        assert nowhere is .Err(e) && e.to_reply().status == 404
+    }
+}
+
+test "a snapshot is kept, listed, and restored natively in Blood" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_snap_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "snap")?
+        let d = desk_for(folder)?
+        let (made, none) = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(folder)},\"label\":\"before\"}")?
+        assert made.status == 200 && none is .None
+        let before = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
+        let (listed, _) = d.told("/v1/projects/snapshots/list", "{\"project_dir\":${quoted(folder)}}")?
+        assert listed.body.contains("\"label\":\"before\",\"kind\":\"named\"")
+        let (edited, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${SPLIT}}")?
+        assert edited.status == 200 && edited.body.contains("\"revision\":1")
+        let (restored, _) = d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(before)}}")?
+        assert restored.status == 200 && restored.body.contains("\"revision\":2")
+        let (after, _) = d.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
+        assert !after.body.contains("\"clip-b\"")
+        let missing = try d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":\"${before}0\"}")
+        assert missing is .Err(e) && !(e is .NotOurs { .. })
+        assert d.is_as_blood_left_it()
+    }
+}
+
+/// The words of transcript `tr` as the session has them, or `""`.
+fn heard(mut d: Desk) -> str needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let (reply, _) = d.told("/v1/projects/transcript/doc", "{\"project_dir\":${quoted(d.project)},\"transcript_id\":\"tr\"}")?
+    let words: Vec<str> = []
+    for word in ["one", "two", "three"] { if reply.body.contains("\"text\":\"${word}\"") { words.push(word.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// The transcripts in a Time Travel Snapshot taken now.
+fn kept_transcripts(mut d: Desk) -> Map<str, str> needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let _ = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(d.project)},\"label\":\"now\"}")?
+    try {
+        let newest = zonda.snapshots.list_snapshots(d.project)?[0].snapshot_id.clone()
+        zonda.snapshots.load_snapshot(d.project, newest, zonda.snapshots.ParseLimits.default())?.transcript_docs
+    } catch { e => fail EditError.Snapshot(e) }
+}
+
+test "a transcript follows every edit: registered, cut, undone and done again" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_transcript_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "transcript")?
+        let third: i64 = 235_200_000
+        let words: Vec<zonda.doc.TranscriptWord> = []
+        for text in ["one", "two", "three"] {
+            let at = words.len().to_i64() * third
+            words.push(zonda.doc.TranscriptWord { index: words.len().to_u32(), text: text.clone(), start: zonda.time.Ticks.new(at), end: zonda.time.Ticks.new(at + third) })
+        }
+        let doc = zonda.doc.TranscriptDocument { schema_version: 1, id: "tr", language: "en", words }
+        let d = desk_for(folder)?
+        assert heard(mut d)? == ""
+
+        let asset = zonda.doc.save_transcript_asset(folder, doc, .None)?
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_asset(asset, mut w)
+        let (added, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":{\"label\":\"Register\",\"commands\":[{\"type\":\"register_transcript\",\"transcript\":${w.finish()}}]}}")?
+        assert added.status == 200
+        assert heard(mut d)? == "one two three"
+        assert kept_transcripts(mut d)?.get_cloned("tr") == .Some(doc.to_json_pretty()?)
+
+        let cut = "{\"type\":\"transcript_cut\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":1,\"end_index\":1}]}"
+        let (cutting, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":{\"label\":\"Cut\",\"commands\":[${cut}]}}")?
+        assert cutting.status == 200
+        assert heard(mut d)? == "one three"
+        assert kept_transcripts(mut d)?.get_cloned("tr") is .Some(text) && !text.contains("two")
+
+        let one = "{\"project_dir\":${quoted(folder)}}"
+        for (path, words) in [
+            ("/v1/projects/undo", "one two three"), ("/v1/projects/undo", ""),
+            ("/v1/projects/redo", "one two three"), ("/v1/projects/redo", "one three"),
+        ] {
+            let _ = d.told(path, one)?
+            assert heard(mut d)? == words
+            assert kept_transcripts(mut d)?.contains("tr") == (words != "")
+            // A session that starts afresh knows the same.
+            let fresh = desk_for(folder)?
+            assert heard(mut fresh)? == words
+        }
+    }
+}
+
+test "a pipe in place of .gitignore is refused and not waited for" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_pipe_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, std.path.join(td.path(), ".gitignore"))
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let made = try init_project(td.path(), "Piped", NOW)
+        assert made is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains("expected a regular file at ")
+        assert !(std.sys.Fs.exists(std.path.join(td.path(), "zonda.json"))?)
+    }
+}
+
+test "only a tool that changes the list of projects is counted as changing it" {
+    for (body, lists) in [
+        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"create_project\",\"arguments\":{\"name\":\"x\"}}}", true),
+        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\"}}", true),
+        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch_transaction\"}}", false),
+        ("{\"method\":\"tools/list\"}", false),
+        ("[{\"method\":\"tools/list\"}]", true),
+    ] { assert posted(MCP_PATH, body).lists_project() == lists }
+    assert posted("/v1/projects/new", "{}").lists_project() && !posted("/v1/plugins/reload", "{}").lists_project()
+}
+
+test "before a request that may touch any project, the Rust daemon is told of all that Blood changed" {
+    let e = Edits {}
+    e.keep("/a", Standing { ahead: true, rust_has_it: true })
+    e.keep("/b", Standing { rust_has_it: true })
+    e.keep("/c", Standing { ahead: true, rust_has_it: true })
+    e.keep("/d", Standing { ahead: true })
+    assert e.outdated("/b", false) == []
+    assert e.outdated("/a", false) == ["/a"]
+    assert e.outdated("", false) == []
+    assert e.outdated("", true) == ["/a", "/c"]
+    // It opens `/d` as the files are.
+    assert e.standings.get_view("/d") is .Some(d) && !d.ahead
+}
+
+test "a running media job is seen, and an answer that makes no sense counts as one" {
+    assert !has_running_job(b"{\"project_dir\":\"/a\",\"jobs\":[]}")
+    assert !has_running_job(b"{\"jobs\":[{\"job_id\":\"1\",\"state\":{\"state\":\"succeeded\",\"asset_id\":\"x\"}},{\"state\":{\"state\":\"failed\"}},{\"state\":{\"state\":\"cancelled\"}}]}")
+    assert has_running_job(b"{\"jobs\":[{\"state\":{\"state\":\"running\",\"progress\":0.5}}]}")
+    assert has_running_job(b"{\"jobs\":[{\"state\":{\"state\":\"queued\"}}]}")
+    assert has_running_job(b"nonsense")
+}
+
+test "a feed leaves out the notice of Blood's own change once, and only that one" {
+    let feed = Feed {}
+    let notice = b"{\"type\":\"resync_required\",\"project_dir\":\"/a\",\"latest_revision\":4}"
+    feed.expected.insert("/a", Notice { revision: 4, until: 100 })
+    assert !feed.is_news(.Some("resync_required"), notice, 50)
+    assert feed.is_news(.Some("resync_required"), notice, 51)
+    assert feed.seen.lookup("/a") == .Some(4)
+    feed.expected.insert("/a", Notice { revision: 5, until: 100 })
+    assert feed.is_news(.Some("resync_required"), notice, 52)
+    feed.expected.insert("/a", Notice { revision: 4, until: 100 })
+    assert feed.is_news(.Some("resync_required"), notice, 101)
+    feed.expected.insert("/a", Notice { revision: 5, until: 100 })
+    assert feed.is_news(.Some("diff"), b"{\"type\":\"diff\",\"project_dir\":\"/a\",\"base_revision\":4,\"revision\":5}", 60)
+    assert feed.expected.len() == 0 && feed.seen.lookup("/a") == .Some(5)
+    assert feed.is_news(.Some("agent_event"), b"{}", 60)
+}
+
+test "the Rust daemon is given an address of its own at our port" {
+    let own = std.sys.SocketAddr.parse("127.0.0.1:7000")?
+    assert "${rust_address(own, 7000)}" == "127.0.0.2:7000"
+    assert "${rust_address(std.sys.SocketAddr.parse("127.0.0.2:0")?, 7001)}" == "127.0.0.3:7001"
+    assert "${rust_address(std.sys.SocketAddr.parse("[::1]:0")?, 7002)}" == "127.0.0.2:7002"
+}
+
+test "a request's project is found in its query too" {
+    assert named_project(asked_with_query(.Get, "/v1/plugins", "config_dir=%2Fc&project=%2Fa+b")) == "/a b"
+    assert named_project(asked(.Get, "/v1/plugins")) == ""
+    assert named_project(posted("/v1/projects/tx", "{\"project_dir\":\"/a\"}")) == "/a"
+}
+
+test "a change that is on disk counts, even when the files can't be looked at afterwards" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_kept_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "kept")?
+        let d = desk_for(folder)?
+        // A folder of Copy Docs that nobody may read keeps anyone from comparing the files.
+        let docs = std.path.join(folder, "docs")
+        std.sys.Fs.create_dir_mode(docs, 0u32)?
+        defer std.sys.Fs.remove_tree(docs) ?? ()
+        assert (try project_hashes(folder)) is .Err(_)
+        let diff = d.apply(.Commit { tx: zonda.proto.Transaction.from_json_bytes(std.bytes.of_str(SPLIT))? })?
+        assert diff.revision == 1 && d.news.wrote && d.session is .None
+        assert zonda.doc.load_project_dir(folder)?.to_json_pretty()?.contains("clip-b")
+    }
+}

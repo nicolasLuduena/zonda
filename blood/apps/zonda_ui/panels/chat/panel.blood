@@ -1,19 +1,80 @@
-/// The agent chat: what happened (U9), the composer (U9b), turns, previews and permissions (U10).
-/// U9 provides the full state machine, preview validation/cache, and event reducer; views remain
-/// stubs until U9b and U10.
+/// The agent chat: state machine (U9), composer/pickers/context bar (U9b),
+/// turns, steps, live previews, and permissions (U10).
 namespace zonda_ui.panels.chat
 
 pub const TAG_LIST: str = "chat-list"
 pub const TAG_GET: str = "chat-get"
+pub const TAG_START: str = "chat-start"
 pub const TAG_REFRESH: str = "chat-refresh"
 pub const TAG_CANCEL: str = "chat-cancel"
 pub const TAG_PERMISSION: str = "chat-permission"
+pub const TAG_SKILLS: str = "chat-skills"
+pub const TAG_AGENT_CHECK: str = "chat-agent-check"
+pub const TAG_AGENT_INSTALL: str = "chat-agent-install"
+pub const TAG_CONFIG_START: str = "chat-config-start"
+pub const TAG_CONFIG: str = "chat-config"
+pub const TAG_PROMPT_START: str = "chat-prompt-start"
+pub const TAG_PROMPT: str = "chat-prompt"
+pub const TAG_ATTACH_PICK: str = "chat-attach-pick"
+pub const TAG_UNDO_TURN: str = "chat-undo-turn"
+
+pub struct PendingChatConfig {
+    pub thread_id: str
+    pub profile: zonda.chats.AgentProfileKind
+    pub config_id: Option<str> = .None
+    pub value: Option<str> = .None
+    pub fallback_permission_policy: Option<zonda.acp.FallbackPermissionPolicy> = .None
+}
+
+pub struct PendingChatPrompt {
+    pub thread_id: Option<str> = .None
+    pub profile: zonda.chats.AgentProfileKind
+    pub prompt: str
+    pub attachments: Vec<ChatAttachmentInput> = []
+    pub workspace_context: WorkspaceContextPayload
+}
 
 pub struct State {
     pub pane: ChatPaneState = ChatPaneState {}
     pub preview_cache: BoundedPreviewCache<Vec<u8>> = BoundedPreviewCache.new(64u64, 128u64)
+    /// Decoded preview thumbnail dimensions `(width, height)` keyed alongside `preview_cache`.
+    pub preview_dims: Map<ChatPreviewKey, (u32, u32)> = Map.new()
+    /// Uploaded GPU image handles for decoded previews, keyed alongside `preview_cache`.
+    pub preview_images: Map<ChatPreviewKey, ui.ImageId> = Map.new()
+    /// Pending preview decode jobs queued for `pump_previews` (where `std.sys.Fs` + `ui.WindowHost` live).
+    pub preview_jobs: Vec<ChatPreviewJob> = []
+    /// GPU image handles retired by project switches/clears, waiting for `sh.release_image`.
+    pub preview_retired_images: Vec<ui.ImageId> = []
+    /// Monotonic revision bumped whenever GPU preview handles are uploaded or released.
+    pub preview_upload_rev: u64 = 0
     /// Thread currently being re-read from the daemon, so at most one refresh runs at a time.
     pub refresh_pending: Option<str> = .None
+    /// Live composer text input.
+    pub composer_input: str = ""
+    /// Transient picker and attach popover state.
+    pub composer_ui: ChatComposerUiState = ChatComposerUiState {}
+    pub submit_pending: bool = false
+    pub pending_prompt: Option<str> = .None
+    pub pending_attachments: Vec<StagedChatAttachment> = []
+    pub pending_submit: Option<PendingChatPrompt> = .None
+    pub pending_config: Option<PendingChatConfig> = .None
+    pub mock_config_check_pending: bool = false
+    /// Active `(thread_id, turn_id)` currently open in Before/After Compare mode (U10/U18).
+    pub comparing_turn: Option<(str, str)> = .None
+    /// Running turn the chat viewport is currently following.
+    pub followed_turn: Option<FollowedTurn> = .None
+    /// Whether the user scrolled away from the bottom of the chat list by hand.
+    pub scrolled_by_hand: bool = false
+    /// Set when a prompt was just submitted so even an instantly finished turn comes into view.
+    pub turn_just_sent: bool = false
+    /// Scroll offset (in points) for virtualized large conversations (> 64 turns).
+    pub turn_scroll_y: f32 = 0.0
+    /// Most recently observed chat turns viewport height (in points) for scroll clamping & auto-follow.
+    pub turn_viewport_h: f32 = 520.0
+    /// Prevents overlapping 1-click turn undo requests.
+    pub undo_in_flight: bool = false
+    pub launch_applied: bool = false
+    pub bootstrapped_for: Option<str> = .None
 }
 
 pub enum Msg {
@@ -26,6 +87,8 @@ pub enum Msg {
     CancelTurn
     CheckAgent { profile: zonda.chats.AgentProfileKind, force: bool }
     InstallAgent(zonda.chats.AgentProfileKind)
+    RecheckSelectedAgent
+    InstallSelectedAgent
     AgentStatusChecked {
         profile: zonda.chats.AgentProfileKind
         status: ChatAgentStatus
@@ -42,6 +105,10 @@ pub enum Msg {
     RestorePendingAttachments(Vec<StagedChatAttachment>)
     SetDropHovered(bool)
     AnswerPermission { thread_id: str, request_id: str, option_id: Option<str> }
+    ReviewPermissionThread(str)
+    ToggleCompareTurn { thread_id: str, turn_id: str }
+    UndoTurn { thread_id: str, turn_id: str }
+    ScrollTurns { dy: f32, view_h: f32 }
     BeginOptimisticTurn {
         thread_id: str
         turn_id: str
@@ -53,27 +120,223 @@ pub enum Msg {
     SyncThreadProfile(zonda.chats.AgentProfileKind)
     SubmitPrompt(str)
     PreviewResult(ChatPreviewResult)
+    ComposerInput(str)
+    /// The composer's field got the keyboard, or lost it.
+    Typing(bool)
+    SubmitComposer
+    ToggleModelPicker
+    ToggleModelPickerAt(ui.Rect)
+    ToggleEffortPicker
+    ToggleEffortPickerAt(ui.Rect)
+    ToggleModePicker
+    ToggleModePickerAt(ui.Rect)
+    ToggleAttachPopover
+    ToggleAttachPopoverAt(ui.Rect)
+    CloseComposerOverlays
+    AttachSearchChanged(str)
+    BrowseAttachFiles
+    PickProjectAsset(ProjectAttachableAsset)
+    ChooseModel(str)
+    ChooseEffort(str)
+    ChooseMode(str)
+    ChooseFallbackPolicy(zonda.acp.FallbackPermissionPolicy)
 }
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    v.col("slot-chat-acp-body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+priv fn chat_body_width<M>(mut v: ui.View<M>, desk: zonda_ui.Desk) -> f32 {
+    let widths = zonda_ui.pane_widths(mut v, desk)
+    let pane_w = match desk.layout.mode() {
+        .ChatFirst => widths.center,
+        .EditorFirst => widths.right,
+    }
+    std.num.max<f32>(160.0, pane_w - 32.0)
+}
+
+@overflow(wrap)
+priv fn chat_body_memo_rev(s: State, desk: zonda_ui.Desk, avail_w: f32, view_h: f32) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    h = (h ^ pane_revision(s.pane)) * 0x1000_0000_01B3u64
+    h = (h ^ preview_cache_revision(s.preview_cache)) * 0x1000_0000_01B3u64
+    h = (h ^ s.preview_upload_rev) * 0x1000_0000_01B3u64
+    h = mix_str_hash(h, desk.i18n.resolved_locale())
+    if desk.project_dir() is .Some(dir) {
+        h = mix_str_hash(h, dir)
+    }
+    if s.comparing_turn is .Some((tid, tuid)) {
+        h = mix_str_hash(h, tid)
+        h = mix_str_hash(h, tuid)
+    }
+    let cmp_active: u64 = if desk.over_canvas == .Some(.Compare) { 1u64 } else { 0u64 }
+    h = (h ^ cmp_active) * 0x1000_0000_01B3u64
+    let mode_tag: u64 = match desk.layout.mode() { .ChatFirst => 1u64, .EditorFirst => 2u64 }
+    h = (h ^ mode_tag) * 0x1000_0000_01B3u64
+    let w_bucket = std.f32.round(avail_w * 4.0).to_u64()
+    h = (h ^ w_bucket) * 0x1000_0000_01B3u64
+    let h_bucket = std.f32.round(std.num.max<f32>(0.0, view_h) * 4.0).to_u64()
+    h = (h ^ h_bucket) * 0x1000_0000_01B3u64
+    let scroll_bucket = std.f32.round(std.num.max<f32>(0.0, s.turn_scroll_y) * 4.0).to_u64()
+    h = (h ^ scroll_bucket) * 0x1000_0000_01B3u64
+    if h == 0u64 { 1u64 } else { h }
+}
+
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let avail_w = chat_body_width(mut v, desk)
+    let memo_rev = chat_body_memo_rev(s, desk, avail_w, v.height())
+    v.col_rev("slot-chat-acp-body", memo_rev, ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
         probe.name(mut v, "slot-chat-acp-body")
-        zonda_ui.stub(mut v, "chat", "U9", desk)
+        view_context_bar(mut v, s, desk)
+        view_thread_bar(mut v, s, desk, avail_w)
+        if !pane_unreadable_chats(s.pane).is_empty() {
+            kit.banner(
+                mut v,
+                "chat-unreadable-notice",
+                .Warning,
+                unreadable_chats_notice(desk, s.pane),
+                desk.theme,
+            )
+        }
+        if pane_chat_error(s.pane) is .Some(err) {
+            kit.banner(mut v, "chat-error-banner", .Error, err, desk.theme)
+        }
+        view_messages(mut v, s, desk, avail_w)
     }
 }
 
-pub fn view_composer(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    v.col("slot-chat-composer", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 16.0, bottom: 14.0 } }) }) { mut v =>
-        probe.name(mut v, "slot-chat-composer")
-        zonda_ui.stub(mut v, "chat-composer", "U9b", desk)
-    }
+pub fn view_composer(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    view_acp_chat_composer(mut v, s, desk)
+}
+
+/// Floating pickers and attach popover mounted at window root so they never shift the transcript.
+pub fn view_overlay(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    view_composer_overlays(mut v, s, desk)
+}
+
+/// Whether a chat composer picker or attach popover is currently open.
+pub fn has_open_popover(s: State) -> bool {
+    s.composer_ui.has_open_popover()
 }
 
 /// Below the pane's header, over every tab, while an agent waits for a permission. U10.
-pub fn view_banner(mut _v: ui.View<Msg>, _s: State, _desk: zonda_ui.Desk) {}
+pub fn view_banner(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    view_global_permission_banner(mut v, s, desk)
+}
 
 /// While true, the frame marks the Chat tab in amber when another tab is open. U10.
 pub fn waits_for_answer(s: State) -> bool { s.pane.has_pending_permissions() }
+
+/// Retires every uploaded GPU preview handle so the next `pump_previews` or `release_previews`
+/// releases them cleanly on the window host.
+priv fn State.retire_all_preview_images(mut s: State) {
+    let keys: Vec<ChatPreviewKey> = []
+    for k in s.preview_images.keys_view() {
+        keys.push(k.clone())
+    }
+    let retired_any = false
+    for k in move keys {
+        if s.preview_images.remove(k) is .Some(img_id) && !img_id.is_none() {
+            s.preview_retired_images.push(img_id)
+            retired_any = true
+        }
+    }
+    s.preview_jobs.clear()
+    if retired_any {
+        s.preview_upload_rev = bump_u64(s.preview_upload_rev)
+    }
+}
+
+/// Decodes pending `render_frame` visual QA PNG previews with full symlink/`O_NOFOLLOW`/IHDR
+/// bounds checks, uploads RGBA thumbnails to `ui.Window` via `replace_image`, and releases
+/// evicted or retired GPU image handles. Called by `Shell.pump` between frames.
+pub fn State.pump_previews(mut s: State, mut sh: ui.Window, desk: zonda_ui.Desk) -> bool
+    needs { ui.WindowHost, std.sys.Fs }
+{
+    let changed = false
+
+    // 1. Release any handles retired by project switches or explicit cache clears.
+    let retired = std.mem.replace(mut s.preview_retired_images, [])
+    for img_id in move retired {
+        if !img_id.is_none() {
+            sh.release_image(img_id)
+            changed = true
+        }
+    }
+
+    // 2. Collect any untracked preview jobs from the active thread.
+    mark_pending_previews(mut s, desk)
+
+    // 3. Decode queued preview jobs through the hardened `decode_preview_batch` pipeline.
+    if !s.preview_jobs.is_empty() {
+        let batch = std.mem.replace(mut s.preview_jobs, [])
+        let (results, _) = decode_preview_batch(batch.view_of())
+        for res in move results {
+            if res.failed || res.width == 0u32 || res.height == 0u32 {
+                s.preview_cache.insert_failed(res.key.clone())
+                let _ = s.preview_dims.remove(res.key)
+                if s.preview_images.remove(res.key) is .Some(old_id) && !old_id.is_none() {
+                    sh.release_image(old_id)
+                }
+            } else {
+                s.preview_dims.insert(res.key.clone(), (res.width, res.height))
+                s.preview_cache.insert_pixel(res.key.clone(), move res.rgba)
+            }
+            changed = true
+        }
+    }
+
+    // 4. Release any uploaded image handles whose entries were evicted or cleared from `preview_cache`.
+    let stale_keys: Vec<ChatPreviewKey> = []
+    for k in s.preview_images.keys_view() {
+        if !preview_cache_has_pixel(s.preview_cache, k) {
+            stale_keys.push(k.clone())
+        }
+    }
+    for k in move stale_keys {
+        if s.preview_images.remove(k) is .Some(old_id) && !old_id.is_none() {
+            sh.release_image(old_id)
+            s.preview_upload_rev = bump_u64(s.preview_upload_rev)
+            changed = true
+        }
+    }
+
+    // 5. Upload RGBA buffers for any decoded previews that do not yet have a GPU handle.
+    let cached_keys: Vec<ChatPreviewKey> = [k.clone() for k in preview_cache_pixel_keys(s.preview_cache)]
+    for k in move cached_keys {
+        let already_uploaded = s.preview_images.lookup(k) is .Some(existing) && !existing.is_none()
+        if already_uploaded { continue }
+        let .Some((w, h)) = s.preview_dims.lookup(k) else { continue }
+        if w == 0u32 || h == 0u32 { continue }
+        let .Some(rgba_vec) = preview_cache_get_pixel(s.preview_cache, k) else { continue }
+        let expected_bytes = w.to_u64() * h.to_u64() * 4u64
+        if rgba_vec.len() != expected_bytes { continue }
+        let next_id = sh.replace_image(ui.ImageId.none(), rgba_vec.view_of(), w.to_u64(), h.to_u64())
+        if !next_id.is_none() {
+            s.preview_images.insert(k, next_id)
+            s.preview_upload_rev = bump_u64(s.preview_upload_rev)
+            changed = true
+        }
+    }
+
+    changed
+}
+
+/// Releases every uploaded GPU preview image handle held by the Chat panel.
+pub fn State.release_previews(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let retired = std.mem.replace(mut s.preview_retired_images, [])
+    for img_id in move retired {
+        if !img_id.is_none() {
+            sh.release_image(img_id)
+        }
+    }
+    let keys: Vec<ChatPreviewKey> = []
+    for k in s.preview_images.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in move keys {
+        if s.preview_images.remove(k) is .Some(img_id) && !img_id.is_none() {
+            sh.release_image(img_id)
+        }
+    }
+    s.preview_upload_rev = bump_u64(s.preview_upload_rev)
+}
 
 /// Asks the daemon for the project's chat listing (read-only POST).
 priv fn request_list(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
@@ -96,6 +359,18 @@ priv fn refresh_tag_thread_id(tag: str) -> Option<str> {
     let prefix = "${TAG_REFRESH}:"
     if tag.starts_with(prefix) {
         return .Some("${tag[prefix.len()..]}")
+    }
+    .None
+}
+
+priv fn config_tag_for(profile: zonda.chats.AgentProfileKind) -> str {
+    "${TAG_CONFIG}:${profile_as_str(profile)}"
+}
+
+priv fn config_tag_profile(tag: str) -> Option<zonda.chats.AgentProfileKind> {
+    let prefix = "${TAG_CONFIG}:"
+    if tag.starts_with(prefix) {
+        return profile_from_cli_arg("${tag[prefix.len()..]}")
     }
     .None
 }
@@ -163,37 +438,408 @@ priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out)
     out.call_project_edit(desk, TAG_CANCEL, "/v1/chats/cancel", .Some(move body))
 }
 
+/// Queues any untracked `render_frame` visual QA previews in the active thread for decoding in
+/// `pump_previews`.
 priv fn mark_pending_previews(mut s: State, desk: zonda_ui.Desk) {
     let .Some(dir) = desk.project_dir() else { return }
     let jobs = s.pane.collect_preview_jobs(dir)
     let max_pixels = s.preview_cache.max_pixels()
     let start = if jobs.len() > max_pixels { jobs.len() - max_pixels } else { 0u64 }
     for i in start..jobs.len() {
-        let key = jobs[i].key.clone()
-        if !s.preview_cache.is_tracked(key) {
-            s.preview_cache.mark_in_flight(move key)
+        let job = jobs[i].clone()
+        if !s.preview_cache.is_tracked(job.key) {
+            s.preview_cache.mark_in_flight(job.key.clone())
+            s.preview_jobs.push(move job)
         }
+    }
+}
+
+/// Updates `s.followed_turn` and snaps `s.turn_scroll_y` when a running or just-sent turn
+/// needs to be brought into view.
+priv fn apply_follow_running_chat_turn(mut s: State, desk: zonda_ui.Desk) {
+    let on_screen = desk.layout.selection.active_chat_tab == .Chat
+    if follow_running_chat_turn(mut s, on_screen) {
+        s.turn_scroll_y = scroll_y_for_followed_turn(s)
+    }
+}
+
+priv fn agent_check_tag_for(profile: zonda.chats.AgentProfileKind) -> str {
+    "${TAG_AGENT_CHECK}:${profile_as_str(profile)}"
+}
+
+priv fn agent_check_tag_profile(tag: str) -> Option<zonda.chats.AgentProfileKind> {
+    let prefix = "${TAG_AGENT_CHECK}:"
+    if tag.starts_with(prefix) {
+        return profile_from_cli_arg("${tag[prefix.len()..]}")
+    }
+    .None
+}
+
+priv fn agent_install_tag_for(profile: zonda.chats.AgentProfileKind) -> str {
+    "${TAG_AGENT_INSTALL}:${profile_as_str(profile)}"
+}
+
+priv fn agent_install_tag_profile(tag: str) -> Option<zonda.chats.AgentProfileKind> {
+    let prefix = "${TAG_AGENT_INSTALL}:"
+    if tag.starts_with(prefix) {
+        return profile_from_cli_arg("${tag[prefix.len()..]}")
+    }
+    .None
+}
+
+priv fn chat_agent_checks_enabled(desk: zonda_ui.Desk) -> bool {
+    !desk.headless || desk.launch.check_agents
+}
+
+/// Applies `--chat-profile`, `--chat-thread`, and `--chat-prompt` once from `desk.launch`.
+pub fn State.apply_launch(mut s: State, desk: zonda_ui.Desk) {
+    if s.launch_applied { return }
+    s.launch_applied = true
+    if desk.launch.chat_profile is .Some(raw) {
+        if profile_from_cli_arg(raw) is .Some(profile) {
+            s.pane.set_selected_profile(profile)
+        }
+    }
+    if desk.launch.chat_thread is .Some(tid) {
+        s.pane.set_preferred_thread_id(.Some(tid.clone()))
+    }
+    if desk.launch.chat_prompt is .Some(prompt) {
+        s.composer_input = prompt.clone()
+    }
+}
+
+/// Fetches enabled localized Markdown Skills badges from the daemon (read-only GET).
+priv fn request_active_skills(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() { return }
+    let .Some(route) = active_skills_route(
+        desk.project_dir(),
+        desk.launch.config_dir,
+        desk.i18n.resolved_locale(),
+    ) else { return }
+    out.call_project(desk, TAG_SKILLS, route, .None)
+}
+
+/// Asks `zondad` whether the selected agent can be reached (read-only POST `/v1/chats/agent-status`).
+/// Ported from `ShellState::request_chat_agent_check` in `crates/zonda-ui/src/shell.rs:909-955`.
+pub fn request_chat_agent_check(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+    force: bool,
+) {
+    request_chat_agent_check_for(mut s, s.pane.selected_profile(), desk, mut out, force)
+}
+
+priv fn request_chat_agent_check_for(
+    mut s: State,
+    profile: zonda.chats.AgentProfileKind,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+    force: bool,
+) {
+    let .Some(dir) = desk.project_dir() else { return }
+    if !desk.is_connected() { return }
+    if profile == .Mock {
+        if s.pane.session_config.contains(profile_as_str(profile)) || s.mock_config_check_pending {
+            return
+        }
+        s.mock_config_check_pending = true
+        out.call_project(desk, agent_check_tag_for(profile), "/v1/chats/agent-status", .Some(agent_status_request_body(dir, profile)))
+        return
+    }
+    if !chat_agent_checks_enabled(desk) || !s.pane.begin_agent_check(profile, force) {
+        return
+    }
+    out.call_project(desk, agent_check_tag_for(profile), "/v1/chats/agent-status", .Some(agent_status_request_body(dir, profile)))
+}
+
+/// Asks `zondad` to install the selected agent into Zonda's folder (mutating POST `/v1/chats/agent-install`).
+/// Ported from `ShellState::request_chat_agent_install` in `crates/zonda-ui/src/shell.rs:959-981`.
+pub fn request_chat_agent_install(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    request_chat_agent_install_for(mut s, s.pane.selected_profile(), desk, mut out)
+}
+
+priv fn request_chat_agent_install_for(
+    mut s: State,
+    profile: zonda.chats.AgentProfileKind,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(dir) = desk.project_dir() else { return }
+    if !desk.is_connected() { return }
+    if !s.pane.begin_agent_install(profile) { return }
+    out.call_project_edit(desk, agent_install_tag_for(profile), "/v1/chats/agent-install", .Some(agent_status_request_body(dir, profile)))
+}
+
+/// Bootstraps chat listing, active skills, and initial agent check once connected to the daemon.
+priv fn bootstrap_chat(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() { return }
+    let .Some(dir) = desk.project_dir() else { return }
+    if s.bootstrapped_for == .Some(dir.clone()) { return }
+    s.bootstrapped_for = .Some(dir)
+    request_active_skills(desk, mut out)
+    request_list(desk, mut out)
+    request_chat_agent_check(mut s, desk, mut out, false)
+}
+
+/// Sends a chat config/fallback-policy update to `zondad`, ensuring the thread exists first.
+/// Ported from `send_chat_config_update` in `crates/zonda-ui/src/shell.rs:7308-7344`.
+pub fn send_chat_config_update(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+    config_id: Option<str>,
+    value: Option<str>,
+    fallback_permission_policy: Option<zonda.acp.FallbackPermissionPolicy>,
+) {
+    if !desk.is_connected() { return }
+    let .Some(dir) = desk.project_dir() else { return }
+    let (thread_id, has_existing) = match s.pane.active_thread() {
+        .Some(active) => (active.id.clone(), true),
+        .None => match s.pane.preferred_thread_id() {
+            .Some(tid) => (tid, false),
+            .None => {
+                let (entropy, pid_mix) = thread_id_entropy(s, desk)
+                (s.pane.ensure_preferred_thread_id(entropy, pid_mix), false)
+            }
+        },
+    }
+    let profile = s.pane.selected_profile()
+    if has_existing {
+        let body = chat_config_request_body(dir, thread_id, config_id, value, fallback_permission_policy, .Some(profile))
+        out.call_project_edit(desk, config_tag_for(profile), "/v1/chats/config", .Some(move body))
+    } else {
+        s.pending_config = .Some(PendingChatConfig {
+            thread_id: thread_id.clone(),
+            profile,
+            config_id: config_id.clone(),
+            value: value.clone(),
+            fallback_permission_policy,
+        })
+        let start_body = chat_start_request_body(dir, profile, .Some(thread_id), .None)
+        out.call_project_edit(desk, TAG_CONFIG_START, "/v1/chats/start", .Some(move start_body))
+    }
+}
+
+priv fn choose_category_option(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+    category: zonda.acp.SessionConfigCategory,
+    value: str,
+) {
+    let .Some(cfg) = s.pane.active_session_config() else { return }
+    let opt_opt: Option<zonda.acp.SessionConfigOption> = match category {
+        .Model => cfg.model_option(),
+        .ThoughtLevel => cfg.effort_option(),
+        .Mode => cfg.mode_option(),
+        .Other => .None,
+    }
+    let .Some(opt) = opt_opt else { return }
+    let offered = for choice in opt.options {
+        if choice.value == value { break true }
+    } else { false }
+    if !offered { return }
+    let option_id = opt.id.clone()
+    // Wait for daemon confirmation (`TAG_CONFIG:<profile>`) instead of unrolled-back optimistic mutation,
+    // matching Rust `ShellState::chat_choose_{model,effort,mode}` (`shell.rs:7451-7507`).
+    send_chat_config_update(mut s, desk, mut out, .Some(option_id), .Some(value.clone()), .None)
+}
+
+priv fn submit_composer(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if pane_is_turn_running(s.pane) || s.submit_pending { return }
+    let .Some(dir) = desk.project_dir() else { return }
+    if !s.pane.can_submit_prompt(s.composer_input) { return }
+
+    let trimmed = "${s.composer_input.trim()}"
+    let workspace_context = capture_workspace_context(desk)
+    let staged: Vec<StagedChatAttachment> = []
+    for a in pane_staged_attachments(s.pane) {
+        staged.push(a.clone())
+    }
+    let attachments: Vec<ChatAttachmentInput> = [chat_attachment_input(a) for a in staged]
+
+    s.composer_input = ""
+    s.composer_ui.close_all()
+    s.submit_pending = true
+    s.pending_prompt = .Some(trimmed.clone())
+    s.pending_attachments = move staged
+    s.pane.set_chat_error(.None)
+    s.pane.clear_staged_attachments()
+
+    let existing_thread_id: Option<str> = match s.pane.active_thread() {
+        .Some(t) => .Some(t.id.clone()),
+        .None => .None,
+    }
+    let create_thread_id: Option<str> = if existing_thread_id.is_none() {
+        s.pane.preferred_thread_id()
+    } else {
+        .None
+    }
+    let profile = pane_active_profile(s.pane)
+
+    match existing_thread_id {
+        .Some(tid) => {
+            let body = chat_prompt_request_body(
+                dir,
+                tid,
+                trimmed,
+                attachments.view_of(),
+                .Some(profile),
+                .Some(workspace_context.clone()),
+            )
+            s.pending_submit = .Some(PendingChatPrompt {
+                thread_id: .Some(tid),
+                profile,
+                prompt: trimmed,
+                attachments: move attachments,
+                workspace_context,
+            })
+            out.call_project_edit(desk, TAG_PROMPT, "/v1/chats/prompt", .Some(move body))
+        }
+        .None => {
+            let start_body = chat_start_request_body(dir, profile, create_thread_id, .None)
+            s.pending_submit = .Some(PendingChatPrompt {
+                thread_id: create_thread_id,
+                profile,
+                prompt: trimmed,
+                attachments: move attachments,
+                workspace_context,
+            })
+            out.call_project_edit(desk, TAG_PROMPT_START, "/v1/chats/start", .Some(move start_body))
+        }
+    }
+}
+
+priv fn restore_failed_submit(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, reason: str) {
+    request_chat_agent_check(mut s, desk, mut out, true)
+    s.submit_pending = false
+    s.pending_submit = .None
+    if std.mem.replace(mut s.pending_prompt, .None) is .Some(pending) {
+        if s.composer_input.is_empty() {
+            s.composer_input = pending
+        }
+    }
+    let pending_att = std.mem.replace(mut s.pending_attachments, [])
+    s.pane.restore_pending_attachments(move pending_att)
+    s.pane.set_cancel_requested(false)
+    s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+}
+
+priv fn request_start_thread(desk: zonda_ui.Desk, mut out: zonda_ui.Out, profile: zonda.chats.AgentProfileKind) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"profile\":${zonda_ui.json_text(profile_as_str(profile))}}"
+    out.call_project_edit(desk, TAG_START, "/v1/chats/start", .Some(move body))
+}
+
+/// What the open thread knows of the project before and after this turn.
+priv fn turn_snapshot_link(s: State, thread_id: str, turn_id: str) -> Option<zonda.chats.TurnSnapshotLink> {
+    if s.pane.active_thread() is .Some(th) && th.id == thread_id {
+        for t in th.turns { if t.turn_id == turn_id { return t.snapshot_link.clone() } }
+    }
+    .None
+}
+
+priv fn trigger_undo_turn(mut s: State, thread_id: str, turn_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.undo_in_flight { return }
+    let .Some(dir) = desk.project_dir() else {
+        let reason = desk.say("time-travel-err-no-active-project")
+        let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+        s.pane.set_chat_error(.Some(msg.clone()))
+        out.ask(.Say(msg))
+        return
+    }
+    let has_valid_link = match s.pane.active_thread() {
+        .Some(th) if th.id == thread_id => {
+            for t in th.turns {
+                if t.turn_id == turn_id {
+                    break t.snapshot_link is .Some(l) && is_valid_snapshot_link(l)
+                }
+            } else { false }
+        }
+        _ => false,
+    }
+    let guard = check_turn_undo_guard(pane_is_turn_running(s.pane), false, has_valid_link)
+    if guard != .Allowed {
+        if localize_turn_undo_guard(desk, guard) is .Some(reason) {
+            let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+            s.pane.set_chat_error(.Some(msg.clone()))
+            out.ask(.Say(msg))
+        }
+        return
+    }
+    s.comparing_turn = .None
+    s.pane.set_chat_error(.None)
+    s.undo_in_flight = true
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"turn_id\":${zonda_ui.json_text(turn_id)}}"
+    out.call_project_edit(desk, TAG_UNDO_TURN, "/v1/chats/undo-turn", .Some(move body))
+}
+
+priv fn toggle_overlay_at(mut s: State, kind: OpenComposerOverlay, anchor: Option<ui.Rect>) {
+    if s.composer_ui.open_overlay == kind {
+        s.composer_ui.close_all()
+    } else {
+        s.composer_ui.close_all()
+        s.composer_ui.open_overlay = kind
+        s.composer_ui.overlay_anchor = anchor
     }
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Nothing => {}
-        .SelectProfile(profile) => s.pane.set_selected_profile(profile)
-        .SelectThread(thread_id) => request_thread(desk, mut out, thread_id)
+        .Typing(yes) => out.ask(.Typing(yes))
+        .SelectProfile(profile) => {
+            s.pane.set_selected_profile(profile)
+            s.composer_ui.close_all()
+            request_chat_agent_check(mut s, desk, mut out, false)
+        }
+        .SelectThread(thread_id) => {
+            s.turn_scroll_y = 0.0
+            s.scrolled_by_hand = false
+            request_thread(desk, mut out, thread_id)
+        }
         .NewThread => {
             s.pane.clear_active_thread()
             s.pane.set_preferred_thread_id(.None)
+            s.turn_scroll_y = 0.0
+            s.scrolled_by_hand = false
+            s.followed_turn = .None
             let (entropy, pid_mix) = thread_id_entropy(s, desk)
             let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
+            if desk.is_connected() && desk.project_dir().is_some() {
+                request_start_thread(desk, mut out, s.pane.selected_profile())
+            }
         }
         .RefreshList => request_list(desk, mut out)
-        .ToggleStep(tool_call_id) => { let _ = s.pane.toggle_step_expanded(tool_call_id) }
+        .ToggleStep(tool_call_id) => {
+            let _ = s.pane.toggle_step_expanded(tool_call_id)
+            // Once nothing new can arrive, the row just clicked matters more than the end of the turn.
+            if !pane_is_turn_running(s.pane) {
+                s.followed_turn = .None
+            }
+        }
         .CancelTurn => request_cancel(mut s, desk, mut out)
-        .CheckAgent { profile, force } => { let _ = s.pane.begin_agent_check(profile, force) }
-        .InstallAgent(profile) => { let _ = s.pane.begin_agent_install(profile) }
+        .CheckAgent { profile, force } => {
+            if desk.is_connected() && desk.project_dir().is_some() {
+                request_chat_agent_check_for(mut s, profile, desk, mut out, force)
+            } else {
+                let _ = s.pane.begin_agent_check(profile, force)
+            }
+        }
+        .InstallAgent(profile) => {
+            if desk.is_connected() && desk.project_dir().is_some() {
+                request_chat_agent_install_for(mut s, profile, desk, mut out)
+            } else {
+                let _ = s.pane.begin_agent_install(profile)
+            }
+        }
+        .RecheckSelectedAgent => request_chat_agent_check(mut s, desk, mut out, true)
+        .InstallSelectedAgent => request_chat_agent_install(mut s, desk, mut out)
         .AgentStatusChecked { profile, status, session_config, prompt_capabilities } => {
-            if profile != .Mock {
+            if profile == .Mock {
+                s.mock_config_check_pending = false
+            } else {
                 s.pane.set_agent_status(profile, status.clone())
             }
             s.pane.apply_agent_status_config(profile, session_config, prompt_capabilities)
@@ -219,8 +865,45 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 }
             }
         }
+        .ReviewPermissionThread(thread_id) => {
+            s.turn_scroll_y = 0.0
+            s.scrolled_by_hand = false
+            out.ask(.ShowTab(.Chat))
+            request_thread(desk, mut out, thread_id)
+        }
+        .ToggleCompareTurn { thread_id, turn_id } => {
+            let same = desk.over_canvas == .Some(.Compare) && match s.comparing_turn {
+                .Some((tid, tuid)) => tid == thread_id && tuid == turn_id,
+                .None => false,
+            }
+            if same {
+                s.comparing_turn = .None
+                out.ask(.UncoverCanvas(.Compare))
+            } else if turn_snapshot_link(s, thread_id, turn_id) is .Some(link) {
+                s.comparing_turn = .Some((thread_id.clone(), turn_id.clone()))
+                out.ask(.CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link })
+            }
+        }
+        .UndoTurn { thread_id, turn_id } => trigger_undo_turn(mut s, thread_id, turn_id, desk, mut out)
+        .ScrollTurns { dy, view_h } => {
+            if std.f32.is_finite(view_h) && view_h > 1.0 {
+                s.turn_viewport_h = view_h
+            }
+            if std.f32.is_finite(dy) {
+                let max_y = max_virtual_turn_scroll(s.pane, s.turn_viewport_h)
+                let next = std.num.clamp<f32>(s.turn_scroll_y + dy, 0.0, max_y)
+                s.turn_scroll_y = next
+                if dy < 0.0 {
+                    s.scrolled_by_hand = true
+                } else if dy > 0.0 && next >= max_y - 1.0 {
+                    s.scrolled_by_hand = false
+                }
+            }
+        }
         .BeginOptimisticTurn { thread_id, turn_id, turn_index, prompt, started_at, attachments } => {
             s.pane.begin_optimistic_turn(thread_id, turn_id, turn_index, prompt, started_at)
+            s.turn_just_sent = true
+            apply_follow_running_chat_turn(mut s, desk)
             if !attachments.is_empty() {
                 let _ = s.pane.fill_optimistic_turn_attachments(turn_id, attachments.clone())
             }
@@ -232,11 +915,56 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
             let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
         }
         .PreviewResult(res) => {
-            if res.failed {
+            if res.failed || res.width == 0u32 || res.height == 0u32 {
                 s.preview_cache.insert_failed(res.key.clone())
+                let _ = s.preview_dims.remove(res.key)
             } else {
+                s.preview_dims.insert(res.key.clone(), (res.width, res.height))
                 s.preview_cache.insert_pixel(res.key.clone(), res.rgba.clone())
             }
+        }
+        .ComposerInput(txt) => s.composer_input = txt.clone()
+        .SubmitComposer => submit_composer(mut s, desk, mut out)
+        .ToggleModelPicker => toggle_overlay_at(mut s, .ModelPicker, .None)
+        .ToggleModelPickerAt(rect) => toggle_overlay_at(mut s, .ModelPicker, .Some(rect))
+        .ToggleEffortPicker => toggle_overlay_at(mut s, .EffortPicker, .None)
+        .ToggleEffortPickerAt(rect) => toggle_overlay_at(mut s, .EffortPicker, .Some(rect))
+        .ToggleModePicker => toggle_overlay_at(mut s, .ModePicker, .None)
+        .ToggleModePickerAt(rect) => toggle_overlay_at(mut s, .ModePicker, .Some(rect))
+        .ToggleAttachPopover => toggle_overlay_at(mut s, .AttachPopover, .None)
+        .ToggleAttachPopoverAt(rect) => toggle_overlay_at(mut s, .AttachPopover, .Some(rect))
+        .CloseComposerOverlays => s.composer_ui.close_all()
+        .AttachSearchChanged(txt) => s.composer_ui.attach_search = txt.clone()
+        .BrowseAttachFiles => {
+            s.composer_ui.close_attach_popover()
+            out.ask(.PickFiles {
+                tag: TAG_ATTACH_PICK,
+                title: desk.say("chat-attach-browse"),
+                extensions: [],
+                many: true,
+            })
+        }
+        .PickProjectAsset(asset) => {
+            s.composer_ui.close_attach_popover()
+            s.pane.stage_project_asset(asset)
+        }
+        .ChooseModel(value) => {
+            s.composer_ui.close_all()
+            choose_category_option(mut s, desk, mut out, .Model, value)
+        }
+        .ChooseEffort(value) => {
+            s.composer_ui.close_all()
+            choose_category_option(mut s, desk, mut out, .ThoughtLevel, value)
+        }
+        .ChooseMode(value) => {
+            s.composer_ui.close_all()
+            choose_category_option(mut s, desk, mut out, .Mode, value)
+        }
+        .ChooseFallbackPolicy(policy) => {
+            s.composer_ui.close_all()
+            // Wait for daemon confirmation (`TAG_CONFIG:<profile>`) instead of unrolled-back optimistic mutation,
+            // matching Rust `ShellState::chat_choose_fallback_policy` (`shell.rs:7505-7507`).
+            send_chat_config_update(mut s, desk, mut out, .None, .None, .Some(policy))
         }
     }
 }
@@ -244,9 +972,37 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .ProjectChanged => {
+            let was_applied = s.launch_applied
             s.pane.reset_for_project()
             s.preview_cache.clear_all()
+            s.preview_dims = Map.new()
+            s.retire_all_preview_images()
             s.refresh_pending = .None
+            s.composer_ui.close_all()
+            s.submit_pending = false
+            s.pending_prompt = .None
+            s.pending_attachments.clear()
+            s.pending_submit = .None
+            s.pending_config = .None
+            s.mock_config_check_pending = false
+            s.comparing_turn = .None
+            s.followed_turn = .None
+            s.scrolled_by_hand = false
+            s.turn_just_sent = false
+            s.turn_scroll_y = 0.0
+            s.undo_in_flight = false
+            s.bootstrapped_for = .None
+            if !was_applied {
+                s.apply_launch(desk)
+            } else {
+                s.composer_input = ""
+                s.pane.set_preferred_thread_id(.None)
+            }
+            bootstrap_chat(mut s, desk, mut out)
+        }
+        .Connected => {
+            s.apply_launch(desk)
+            bootstrap_chat(mut s, desk, mut out)
         }
         .Disconnected => {
             let reason: Option<str> = match desk.status {
@@ -255,13 +1011,42 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
             s.pane.mark_disconnected(reason)
             s.preview_cache.clear_in_flight()
+            s.preview_jobs.clear()
             s.refresh_pending = .None
+            s.submit_pending = false
+            s.pending_submit = .None
+            s.pending_config = .None
+            s.mock_config_check_pending = false
+            s.undo_in_flight = false
+            s.bootstrapped_for = .None
+        }
+        .LocaleChanged => {
+            request_active_skills(desk, mut out)
+        }
+        .OverlayChanged { now, .. } => {
+            if now.is_some() {
+                s.composer_ui.close_all()
+            }
+        }
+        .SelectionChanged => {
+            if desk.over_canvas != .Some(.Compare) {
+                s.comparing_turn = .None
+            }
+            if desk.layout.selection.active_chat_tab != .Chat {
+                s.composer_ui.close_all()
+            }
+            apply_follow_running_chat_turn(mut s, desk)
         }
         .EventsMissed => {
             request_refresh(mut s, desk, mut out)
         }
         .Live { event: ws_ev } => {
             handle_ws_event(mut s, ws_ev, desk, mut out)
+        }
+        .Picked { tag, paths } => {
+            if tag == TAG_ATTACH_PICK && !paths.is_empty() {
+                s.pane.stage_local_files(paths.view_of())
+            }
         }
         .Answer { tag, result } => {
             handle_answer(mut s, tag, result, desk, mut out)
@@ -273,6 +1058,23 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
                 }
             } else if tag == TAG_CANCEL {
                 s.pane.set_cancel_requested(false)
+            } else if tag == TAG_PROMPT || tag == TAG_PROMPT_START {
+                s.submit_pending = false
+                s.pending_prompt = .None
+                s.pending_attachments.clear()
+                s.pending_submit = .None
+            } else if tag == TAG_CONFIG_START || config_tag_profile(tag).is_some() {
+                s.pending_config = .None
+            } else if agent_check_tag_profile(tag) is .Some(profile) {
+                if profile == .Mock {
+                    s.mock_config_check_pending = false
+                } else {
+                    s.pane.clear_agent_status_if_in_flight(profile)
+                }
+            } else if agent_install_tag_profile(tag) is .Some(profile) {
+                s.pane.clear_agent_status_if_in_flight(profile)
+            } else if tag == TAG_UNDO_TURN {
+                s.undo_in_flight = false
             }
         }
         _ => {}
@@ -292,6 +1094,7 @@ priv fn handle_ws_event(
             if parsed is .Ok(ev) {
                 if s.pane.apply_agent_event(thread_id, turn_id, sequence, ev) {
                     mark_pending_previews(mut s, desk)
+                    apply_follow_running_chat_turn(mut s, desk)
                 }
             }
             if s.pane.take_refresh_request() {
@@ -347,25 +1150,266 @@ priv fn handle_answer(
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
+    if tag == TAG_SKILLS {
+        if result is .Ok(body) {
+            let decoded = try decode_active_skills_response(body)
+            if move decoded is .Ok(skills) {
+                s.pane.set_active_skills(move skills)
+            }
+        }
+        return
+    }
+    if agent_check_tag_profile(tag) is .Some(profile) {
+        if profile == .Mock {
+            s.mock_config_check_pending = false
+        }
+        match result {
+            .Ok(body) => match decode_agent_status_response(body) {
+                .Ok(report) => {
+                    if !desk.is_open(report.project_dir) {
+                        if profile != .Mock {
+                            s.pane.clear_agent_status_if_in_flight(profile)
+                        }
+                        return
+                    }
+                    if profile != .Mock {
+                        s.pane.set_agent_status(profile, report.status)
+                    }
+                    s.pane.apply_agent_status_config(profile, report.session_config, report.prompt_capabilities)
+                }
+                .Err(reason) => {
+                    if profile == .Mock {
+                        s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                    } else {
+                        s.pane.set_agent_status(profile, .Failed { reason })
+                    }
+                }
+            }
+            .Err(reason) => {
+                if profile == .Mock {
+                    s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                } else {
+                    s.pane.set_agent_status(profile, .Failed { reason: reason.clone() })
+                }
+            }
+        }
+        return
+    }
+    if agent_install_tag_profile(tag) is .Some(profile) {
+        match result {
+            .Ok(body) => match decode_agent_status_response(body) {
+                .Ok(report) => {
+                    if !desk.is_open(report.project_dir) {
+                        s.pane.clear_agent_status_if_in_flight(profile)
+                        return
+                    }
+                    s.pane.set_agent_status(profile, report.status)
+                    s.pane.apply_agent_status_config(profile, report.session_config, report.prompt_capabilities)
+                }
+                .Err(reason) => s.pane.set_agent_status(profile, .InstallFailed { reason })
+            }
+            .Err(reason) => s.pane.set_agent_status(profile, .InstallFailed { reason: reason.clone() })
+        }
+        return
+    }
+    if tag == TAG_CONFIG_START {
+        let .Some(pending) = std.mem.replace(mut s.pending_config, .None) else { return }
+        let .Some(dir) = desk.project_dir() else { return }
+        let ok_to_proceed = match result {
+            .Ok(body) => {
+                let decoded = try decode_chat_thread_response(body)
+                if move decoded is .Ok(snap) {
+                    s.pane.list_thread(snap.thread)
+                }
+                true
+            }
+            .Err(reason) => reason.contains("409") || reason.contains("already exists"),
+        }
+        if ok_to_proceed {
+            if pending.profile != s.pane.selected_profile() {
+                return
+            }
+            let body = chat_config_request_body(
+                dir,
+                pending.thread_id,
+                pending.config_id,
+                pending.value,
+                pending.fallback_permission_policy,
+                .Some(pending.profile),
+            )
+            out.call_project_edit(desk, config_tag_for(pending.profile), "/v1/chats/config", .Some(move body))
+        } else if result is .Err(reason) {
+            s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+        }
+        return
+    }
+    if config_tag_profile(tag) is .Some(origin_profile) {
+        match result {
+            .Ok(body) => match decode_chat_config_response(body) {
+                .Ok(resp) => {
+                    if !desk.is_open(resp.project_dir) { return }
+                    if origin_profile != s.pane.selected_profile() { return }
+                    let matches_thread = match s.pane.active_thread() {
+                        .Some(active) => active.id == resp.thread_id,
+                        .None => s.pane.preferred_thread_id() == .Some(resp.thread_id.clone()),
+                    }
+                    if matches_thread {
+                        s.pane.sync_active_thread_profile(origin_profile)
+                        s.pane.apply_session_config_update(resp.session_config)
+                        s.pane.prompt_capabilities.insert(profile_as_str(origin_profile), resp.prompt_capabilities)
+                        s.pane.set_fallback_permission_policy(resp.preferences.fallback_permission_policy)
+                    }
+                }
+                .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+            }
+            .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+        }
+        return
+    }
+    if tag == TAG_PROMPT_START {
+        let .Some(pending) = std.mem.replace(mut s.pending_submit, .None) else { return }
+        let .Some(dir) = desk.project_dir() else {
+            restore_failed_submit(mut s, desk, mut out, "no active project")
+            return
+        }
+        let resolved_thread_id: Option<str> = match result {
+            .Ok(body) => {
+                let decoded = try decode_chat_thread_response(body)
+                match move decoded {
+                    .Ok(snap) => {
+                        let tid = snap.thread.id.clone()
+                        s.pane.list_thread(snap.thread)
+                        s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence)
+                        .Some(tid)
+                    }
+                    .Err(_) => pending.thread_id.clone(),
+                }
+            }
+            .Err(reason) => {
+                if (reason.contains("409") || reason.contains("already exists")) && pending.thread_id is .Some(tid) {
+                    .Some(tid.clone())
+                } else {
+                    restore_failed_submit(mut s, desk, mut out, reason)
+                    return
+                }
+            }
+        }
+        let .Some(tid) = resolved_thread_id else {
+            restore_failed_submit(mut s, desk, mut out, "failed to create chat thread")
+            return
+        }
+        let body = chat_prompt_request_body(
+            dir,
+            tid,
+            pending.prompt.clone(),
+            pending.attachments.view_of(),
+            .Some(pending.profile),
+            .Some(pending.workspace_context.clone()),
+        )
+        s.pending_submit = .Some(PendingChatPrompt {
+            thread_id: .Some(tid),
+            profile: pending.profile,
+            prompt: pending.prompt,
+            attachments: pending.attachments,
+            workspace_context: pending.workspace_context,
+        })
+        out.call_project_edit(desk, TAG_PROMPT, "/v1/chats/prompt", .Some(move body))
+        return
+    }
+    if tag == TAG_PROMPT {
+        let pending_submit = std.mem.replace(mut s.pending_submit, .None)
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_chat_prompt_ack(body)
+                match decoded {
+                    .Ok(ack) => {
+                        let pending_attachments = std.mem.replace(mut s.pending_attachments, [])
+                        let prompt = std.mem.replace(mut s.pending_prompt, .None) ?? (if pending_submit is .Some(p) { p.prompt.clone() } else { "" })
+                        s.submit_pending = false
+                        if desk.is_open(ack.project_dir) {
+                            s.pane.begin_optimistic_turn(
+                                ack.thread_id.clone(),
+                                ack.turn_id.clone(),
+                                ack.turn_index,
+                                prompt,
+                                "",
+                            )
+                            s.turn_just_sent = true
+                            apply_follow_running_chat_turn(mut s, desk)
+                            if !pending_attachments.is_empty() {
+                                let records: Vec<zonda.chats.ChatAttachmentRecord> = [
+                                    optimistic_attachment_record(a) for a in pending_attachments
+                                ]
+                                let _ = s.pane.fill_optimistic_turn_attachments(ack.turn_id, move records)
+                            }
+                            request_thread(desk, mut out, ack.thread_id)
+                            request_list(desk, mut out)
+                        }
+                    }
+                    .Err(bad) => restore_failed_submit(mut s, desk, mut out, "invalid chat prompt ack JSON (expected ${bad.expected})")
+                }
+            }
+            .Err(reason) => restore_failed_submit(mut s, desk, mut out, reason)
+        }
+        return
+    }
+    if tag == TAG_PERMISSION {
+        if result is .Err(reason) {
+            s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+        }
+        return
+    }
     if tag == TAG_LIST {
         if result is .Ok(body) {
             let decoded = try decode_chat_listing_response(body)
             if move decoded is .Ok(listing) {
+                let wanted: Option<str> = if s.pane.active_thread().is_none() {
+                    match s.pane.preferred_thread_id() {
+                        .Some(pref) => {
+                            let listed = for t in listing.threads {
+                                if t.id == pref { break true }
+                            } else { false }
+                            if listed {
+                                .Some(pref)
+                            } else if !listing.threads.is_empty() {
+                                .Some(listing.threads[0].id.clone())
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => if !listing.threads.is_empty() { .Some(listing.threads[0].id.clone()) } else { .None },
+                    }
+                } else {
+                    .None
+                }
                 s.pane.set_listing(move listing)
+                if wanted is .Some(tid) {
+                    request_thread(desk, mut out, tid)
+                }
             }
         }
         // On error, keep the existing list on screen (never wipe on transient refresh failure).
         return
     }
-    if tag == TAG_GET {
+    if tag == TAG_GET || tag == TAG_START {
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
                 match move decoded {
                     .Ok(snap) => {
+                        let prev_tid: Option<str> = match s.pane.active_thread() {
+                            .Some(a) => .Some(a.id.clone()),
+                            .None => .None,
+                        }
+                        let switched = prev_tid != .Some(snap.thread.id.clone())
                         s.pane.list_thread(snap.thread)
                         s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence)
+                        if switched {
+                            s.turn_scroll_y = 0.0
+                            s.scrolled_by_hand = false
+                        }
                         mark_pending_previews(mut s, desk)
+                        apply_follow_running_chat_turn(mut s, desk)
                     }
                     .Err(bad) => {
                         let reason = "invalid chat thread JSON (expected ${bad.expected})"
@@ -374,6 +1418,15 @@ priv fn handle_answer(
                 }
             }
             .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason))),
+        }
+        return
+    }
+    if tag == TAG_UNDO_TURN {
+        s.undo_in_flight = false
+        if result is .Err(reason) {
+            let msg = desk.say_about("turn-receipt-undo-failed", "reason", reason)
+            s.pane.set_chat_error(.Some(msg.clone()))
+            out.ask(.Say(msg))
         }
         return
     }
@@ -388,6 +1441,7 @@ priv fn handle_answer(
                     .Ok(snap) => {
                         if snap.thread.id == refreshed_id && s.pane.refresh_active_thread(move snap) {
                             mark_pending_previews(mut s, desk)
+                            apply_follow_running_chat_turn(mut s, desk)
                         }
                     }
                     .Err(bad) => {

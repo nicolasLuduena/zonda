@@ -1,0 +1,110 @@
+/// How the MCP server handles the files it makes itself: the pictures an agent looks at, in
+/// `.zonda/cache/qa/`. `render_frame` is the Rust daemon's until that tool moves; these are its
+/// checks, from `crates/zondad/src/mcp.rs` and `mcp_plugins.rs`.
+namespace zondad
+
+const CACHE_DIR_NAME: str = "cache"
+const QA_CACHE_DIR_NAME: str = "qa"
+const MAX_QA_SLUG_CHARS: u64 = 48
+const PNG_MIN_HEADER_BYTES: u64 = 24
+const MAX_CACHED_SNAPSHOT_PNG_BYTES: u64 = 16 * 1024 * 1024
+const MAX_CACHED_SNAPSHOT_DIMENSION: u32 = 8_192
+const MAX_CACHED_SNAPSHOT_PIXELS: u64 = 33_554_432
+
+/// The folder `parent/child`, made if need be, and whether it was. It is never a link and never
+/// outside `parent`, which is canonical (`ensure_checked_non_symlink_subdir`).
+priv fn checked_folder(parent: str, child: str) -> (str, bool) needs { std.sys.Fs } fails { EditError } {
+    let path = std.path.join(parent, child)
+    let made = false
+    let before = try std.sys.Fs.stat(path)
+    match before {
+        .Ok(st) => real_folder(path, st.kind)?,
+        .Err(e) if e.kind is .NotFound => {
+            let created = try std.sys.Fs.create_dir_mode(path, 0o777)
+            match created {
+                .Ok(_) => made = true,
+                .Err(e2) if e2.kind is .Exists => (),
+                .Err(e2) => fail agent_io(path, e2.kind),
+            }
+        }
+        .Err(e) => fail agent_io(path, e.kind),
+    }
+    // Someone may have put something else there in the meantime.
+    real_folder(path, link_kind(path)?)?
+    let real = try { zonda.doc.canonicalize_existing(path)? } catch { e => fail EditError.Doc(e) }
+    if !is_within(real, parent) { fail EditError.Doc(.PathTraversal { path: real }) }
+    (real, made)
+}
+
+priv fn real_folder(path: str, kind: std.sys.FileKind) fails { EditError } {
+    match kind {
+        .Dir => (),
+        .Symlink => fail EditError.Doc(.PathTraversal { path: path.clone() }),
+        _ => fail EditError.Doc(.NotADirectory { path: path.clone() }),
+    }
+}
+
+/// Where a project's pictures for agents go (`ensure_checked_qa_cache_dir`).
+priv fn qa_folder(project: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let (internals, _) = checked_folder(project, zonda.doc.INTERNALS_DIR_NAME)?
+    let (cache, _) = checked_folder(internals, CACHE_DIR_NAME)?
+    let (qa, _) = checked_folder(cache, QA_CACHE_DIR_NAME)?
+    qa
+}
+
+/// The whole file at `path`, if it is a regular one of at most `max` bytes and not a link
+/// (`read_bounded_regular_file_nofollow`).
+priv fn read_plain_file(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .ReadNonBlockNoFollow)
+    let .Ok(fd) = move opened else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(st.kind is .File) || st.len > max { return .None }
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(st.len, 1024 * 1024))
+    // It may grow while it is read, so one byte more than allowed is asked for.
+    while out.len() <= max {
+        let n = std.sys.Fs.read_some_max(fd, mut out, max + 1 - out.len()) ?? return .None
+        if n == 0 { break }
+    }
+    if out.len() > max { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The width and height a PNG claims, read before anything is unpacked
+/// (`parse_png_ihdr_dimensions`).
+priv fn png_size(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len < PNG_MIN_HEADER_BYTES || !std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n") { return .None }
+    if big_endian(bytes, 8) != 13 || !std.bytes.starts_with(bytes[12..16], b"IHDR") { return .None }
+    let width = big_endian(bytes, 16)
+    let height = big_endian(bytes, 20)
+    if width == 0 || height == 0 { .None } else { .Some((width, height)) }
+}
+
+priv fn big_endian(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24) | (bytes[at + 1].to_u32() << 16) | (bytes[at + 2].to_u32() << 8) | bytes[at + 3].to_u32()
+}
+
+/// The cached picture at `path`, if its header says that it is `width` by `height` and within the
+/// limits: the checks of `load_validated_cached_png` that come before it unpacks the picture.
+priv fn cached_png(path: str, width: u32, height: u32) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let .Some(bytes) = read_plain_file(path, MAX_CACHED_SNAPSHOT_PNG_BYTES) else { return .None }
+    let .Some((w, h)) = png_size(bytes) else { return .None }
+    if w > MAX_CACHED_SNAPSHOT_DIMENSION || h > MAX_CACHED_SNAPSHOT_DIMENSION { return .None }
+    if w.to_u64() * h.to_u64() > MAX_CACHED_SNAPSHOT_PIXELS || w != width || h != height { return .None }
+    .Some(bytes)
+}
+
+/// `raw` as part of a file name (`sanitize_qa_slug`).
+priv fn qa_slug(raw: str) -> str {
+    let out = ""
+    let bytes = std.bytes.of_str(raw)
+    for i in 0..bytes.len() {
+        if out.len() >= MAX_QA_SLUG_CHARS { break }
+        let b = bytes[i]
+        // The later bytes of a character: the character has its `_` already.
+        if b >= 0x80 && b < 0xC0 { continue }
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        out.push(if plain { "${raw[i..i + 1]}" } else { "_" })
+    }
+    if out == "" { "deliverable" } else { out }
+}

@@ -1,0 +1,197 @@
+/// Runs a job whose tool is a provider behind HTTPS: submits it, asks how it goes until it is done,
+/// and fetches the result. `zonda.https_client` guards every request: certificates, the addresses
+/// a name resolves to, sizes, and that a redirect leads nowhere.
+namespace zondad
+
+/// How long a pause lasts before it looks whether the job was cancelled.
+const PAUSE_LOOK_MS: u64 = 20
+
+/// Leaves the provider's artifact at `files.artifact`. Answers `false` when the job was cancelled.
+/// The secrets that go to the provider are added to `secrets`.
+fn execute_https_job(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, zonda.https_client.HttpsFfi } fails { JobError } {
+    let until = std.sys.Clock.now().saturating_add(cfg.timeout_ms.saturating_mul(1_000_000))
+    secrets = echoed_forms(secrets)
+    let tls = trusted_roots()?
+    let submit = submit_request(spec, cfg, store, mut secrets, tls)?
+    let .Some(answer) = ask_provider(submit, until, stopped)? else { return false }
+    let first = try { zonda.https_client.parse_bounded_json(answer)? } catch { e => fail job_https_error(e) }
+    let last = first
+    if cfg.poll is .Some(poll) {
+        let .Some(settled) = poll_provider(spec, cfg, poll, last, store, mut secrets, tls, until, stopped, report)? else { return false }
+        last = settled
+    }
+    let max = job_artifact_limit(spec.tool)
+    let .Some(artifact) = provider_result(spec, cfg, last, secrets, tls, max, until, stopped)? else { return false }
+    if artifact.is_empty() { fail invalid_job("downloaded media artifact is empty") }
+    if stopped() { return false }
+    files.artifact = allocate_job_file(spec.project_dir, cfg.result.output_extension)?
+    write_new_job_file(files.artifact, artifact.view_of())?
+    true
+}
+
+/// The request that starts the job at the provider. Its timeout is set when it is sent.
+fn submit_request(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, tls: zonda.https_client.TlsConfig) -> zonda.https_client.HttpRequest needs { std.sys.Env, std.sys.Fs } fails { JobError } {
+    let params = spec.params.clone()
+    let budget = zonda.https_client.MAX_HTTP_BODY_BYTES
+    if zonda.https_client.http_submit_requires_inline_image(cfg.submit.method, cfg.submit.body_template) {
+        let .Some(path) = spec.media_path else { fail invalid_job("submit.body_template requires {input_image_base64} but no input image was provided") }
+        let .Some(picture) = read_job_file(path, MAX_JOB_IMAGE_BYTES)? else { fail invalid_job("source image exceeds maximum size for inline base64 HTTP submit body") }
+        if picture.is_empty() { fail invalid_job("source image is empty or exceeds base64 HTTP submit byte limit") }
+        params.insert("input_image_base64", std.json.Value.Str { value: zonda.https_client.encode_base64_standard(picture.view_of()) })
+        budget = zonda.https_client.MAX_HTTP_MEDIA_BODY_BYTES
+    }
+    let headers = provider_headers(cfg.submit.headers, store, mut secrets)?
+    let body: Option<Vec<u8>> = match cfg.submit.method {
+        .Get => .None,
+        .Post | .Put => .Some(submit_body(spec, cfg, params, budget, store, mut secrets)?),
+    }
+    let url = cfg.submit.url.clone()
+    if url.contains("{voice_id}") {
+        let voice: Option<str> = match spec.params.lookup("voice_id") { .Some(.Str { value }) => .Some(value), _ => .None }
+        let encoded = try { zonda.https_client.validate_url_path_voice_id(voice)? } catch { e => fail job_https_error(e) }
+        url = url.replace("{voice_id}", encoded)
+        try { zonda.tools.validate_http_endpoint_url(url, spec.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
+        try { zonda.https_client.validate_no_dot_url_path_segments(url)? } catch { e => fail job_https_error(e) }
+    }
+    zonda.https_client.HttpRequest {
+        url, method: cfg.submit.method, headers, body, timeout_ms: 0, max_response_bytes: cfg.max_response_bytes,
+        policy: spec.policy, tls: tls.clone(), redactions: secrets.clone(),
+    }
+}
+
+fn submit_body(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, params: Map<str, std.json.Value>, budget: u64, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>) -> Vec<u8> needs { std.sys.Env } fails { JobError } {
+    let paths = zonda.https_client.ResolvedVideoRefPaths { input_image_path: spec.media_path.clone() }
+    let used: Vec<str> = []
+    let rendered = try zonda.https_client.render_body_template_with_budget_and_video_refs(cfg.submit.body_template, params, paths, store, |key: str| -> Option<str> { std.sys.Env.var(key) }, mut used, budget)
+    learn_secrets(mut secrets, used)
+    match rendered {
+        .Ok(body) => {
+            let text = zonda.https_client.serialize_json_value(body)
+            if text.len() > budget { fail invalid_job("rendered HTTP submit body exceeds maximum allowed byte size") }
+            std.bytes.of_str(text)
+        }
+        .Err(e) => fail job_https_error(e),
+    }
+}
+
+fn provider_headers(templates: Map<str, str>, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>) -> Vec<zonda.https_client.HttpHeader> needs { std.sys.Env } fails { JobError } {
+    let used: Vec<str> = []
+    let headers = try zonda.https_client.resolve_headers(templates, store, |key: str| -> Option<str> { std.sys.Env.var(key) }, mut used)
+    learn_secrets(mut secrets, used)
+    match headers { .Ok(h) => h, .Err(e) => fail job_https_error(e) }
+}
+
+/// Asks how the job goes until it is done, and answers what the provider said then, or `None` when
+/// the job was cancelled.
+fn poll_provider(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, poll: zonda.tools.HttpPollSpec, submitted: std.json.Value, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, tls: zonda.https_client.TlsConfig, until: u64, stopped: || -> bool, report: |f32| -> ()) -> Option<std.json.Value> needs { std.sys.Clock, std.sys.Env, zonda.https_client.HttpsFfi } fails { JobError } {
+    let url = poll.url_template.clone()
+    let url_mode: zonda.https_client.HttpUrlMode = .ManifestEndpoint
+    if url.contains("{job_id}") {
+        let .Some(path) = cfg.submit.job_id_path else { fail invalid_job("HttpAsync poll spec requires submit.job_id_path when poll.url_template contains {job_id}") }
+        let .Some(id) = zonda.https_client.extract_json_string(submitted, path) else { fail invalid_job("submit response missing string job_id at submit.job_id_path") }
+        try { zonda.https_client.validate_remote_job_id(id)? } catch { e => fail job_https_error(e) }
+        url = url.replace("{job_id}", id)
+        url_mode = .PollWithJobId
+    }
+    let headers = provider_headers(poll.headers, store, mut secrets)?
+    let request = zonda.https_client.HttpRequest {
+        url, url_mode, method: poll.method, headers, body: .None, timeout_ms: 0, max_response_bytes: cfg.max_response_bytes,
+        policy: spec.policy, tls: tls.clone(), redactions: secrets.clone(),
+    }
+    let attempts = poll.max_attempts.to_u64()
+    for attempt in 1..attempts + 1 {
+        let .Some(answer) = ask_provider(request, until, stopped)? else { return .None }
+        let said = try { zonda.https_client.parse_bounded_json(answer)? } catch { e => fail job_https_error(e) }
+        if poll.progress_path is .Some(path) && zonda.https_client.extract_json_f32(said, path) is .Some(value) {
+            // Some providers count to 100.
+            report(if value > 1.0f32 && value <= 100.0f32 { value / 100.0f32 } else { value })
+        }
+        let .Some(status) = zonda.https_client.extract_json_string(said, poll.status_path) else { fail invalid_job("poll response missing string status at poll.status_path") }
+        if poll.succeeded_values.contains(status) { return .Some(said) }
+        if poll.failed_values.contains(status) {
+            let reason: Option<str> = match poll.error_path { .Some(path) => zonda.https_client.extract_json_string(said, path), .None => .None }
+            fail provider_error(reason ?? "provider reported failed status `${status}`")
+        }
+        if attempt < attempts && !wait_unless_stopped(std.num.min<u64>(poll.interval_ms, ms_left(until)?), stopped) { return .None }
+    }
+    fail provider_error("HttpAsync polling exceeded maximum attempts (${attempts})")
+}
+
+/// The artifact, which the provider's last answer holds or names, or `None` when the job was
+/// cancelled.
+fn provider_result(spec: MediaJobSpec, cfg: zonda.tools.HttpAsyncBackendConfig, last: std.json.Value, secrets: Vec<str>, tls: zonda.https_client.TlsConfig, max: u64, until: u64, stopped: || -> bool) -> Option<Vec<u8>> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { JobError } {
+    if cfg.result.result_url_path is .Some(path) && zonda.https_client.extract_json_string(last, path) is .Some(url) {
+        // The provider chose this address, so it gets no header of ours and may point nowhere private.
+        try { zonda.tools.validate_http_download_url(url, spec.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
+        return ask_provider(zonda.https_client.HttpRequest {
+            url, url_mode: .PresignedDownload, method: .Get, timeout_ms: 0, max_response_bytes: max,
+            policy: spec.policy, tls: tls.clone(), redactions: secrets.clone(),
+        }, until, stopped)?
+    }
+    if cfg.result.result_base64_path is .Some(path) && zonda.https_client.extract_json_string(last, path) is .Some(text) {
+        return .Some(try { zonda.https_client.decode_base64_bounded(text, max)? } catch { e => fail job_https_error(e) })
+    }
+    fail invalid_job("provider result missing configured result_url_path / result_base64_path")
+}
+
+/// Sends `request` with the time the job has left, and answers the body, or `None` when the job
+/// was cancelled.
+fn ask_provider(request: zonda.https_client.HttpRequest, until: u64, stopped: || -> bool) -> Option<Vec<u8>> needs { std.sys.Clock, zonda.https_client.HttpsFfi } fails { JobError } {
+    let timed = request.clone()
+    timed.timeout_ms = ms_left(until)?
+    let sent = try zonda.https_client.send_bounded_http_request_until(timed, stopped)
+    match move sent {
+        .Ok(.Body(bytes)) => .Some(bytes),
+        .Ok(.Cancelled) => .None,
+        .Err(e) => fail job_https_error(e),
+    }
+}
+
+fn ms_left(until: u64) -> u64 needs { std.sys.Clock } fails { JobError } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail provider_error("media job timed out") }
+    (until - now + 999_999) / 1_000_000
+}
+
+/// Waits `ms`, and answers `false` when the job was cancelled meanwhile.
+fn wait_unless_stopped(ms: u64, stopped: || -> bool) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+    loop {
+        if stopped() { return false }
+        let now = std.sys.Clock.now()
+        if now >= until { return true }
+        std.sys.Clock.sleep(std.time.nanos(std.num.min<u64>(until - now, PAUSE_LOOK_MS * 1_000_000)))
+    }
+}
+
+fn provider_error(reason: str) -> JobError { JobError { status: 502, message: "transport error: ${reason}" } }
+
+fn job_https_error(e: zonda.https_client.HttpsError) -> JobError { JobError { status: 502, message: e.message() } }
+
+fn learn_secrets(mut secrets: Vec<str>, used: Vec<str>) {
+    let all = secrets.clone()
+    for form in echoed_forms(secret_forms(used)) { all.push(form.clone()) }
+    secrets = zonda.redact.normalize_secret_list(all)
+}
+
+/// `secrets`, and how each looks inside a JSON text, or in one that is quoted in another. A provider
+/// that quotes what we sent does so in its own JSON, whose writers differ in what they escape beyond
+/// the necessary: characters that are not ASCII (Python), slashes (PHP), or those that mean
+/// something in HTML (Go).
+pub fn echoed_forms(secrets: Vec<str>) -> Vec<str> { json_forms(json_forms(secrets)) }
+
+fn json_forms(secrets: Vec<str>) -> Vec<str> {
+    let out = secrets.clone()
+    for secret in secrets {
+        for ascii in [false, true] {
+            let quoted = std.bytes.Bytes.new()
+            std.json.push_str_with(mut quoted, secret, std.json.PutStrOptions { escape_non_ascii: ascii })
+            let text = quoted.to_str() ?? continue
+            let inner = "${text[1..text.len() - 1]}"
+            out.push(inner.replace("/", "\\/"))
+            out.push(inner.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
+            out.push(inner)
+        }
+    }
+    zonda.redact.normalize_secret_list(out)
+}

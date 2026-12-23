@@ -1,0 +1,355 @@
+/// Multi-line UAX #29 grapheme-safe text editing controller backed by `ui.doc.Document` and
+/// `ui.SharedDocument` (for `kit.editor_doc`): the text, its caret and selection, what was
+/// scrolled, and local undo/redo.
+///
+/// Whatever depends on where the text stands on screen (Up, Down, Home, End, clicks, drags) is
+/// answered by the `kit.EditorView` that was drawn, and arrives here as a `kit.TextPos`.
+namespace zonda_ui.panels.copy_docs
+
+priv const SHARED_DOC_KEY: str = "copy-doc-shared-document"
+priv const SHARED_PANE_KEY: str = "copy-doc-shared-pane"
+/// Default window ID created by `ui.Scene.open`.
+priv const DEFAULT_WINDOW_ID: u64 = 1u64
+
+/// Horizontal caret movement direction and granularity.
+@derive(Copy, Eq, Show)
+pub enum HorizontalMove { Left, Right, WordLeft, WordRight }
+
+/// Whether caret movement collapses or extends the active selection.
+@derive(Copy, Eq, Show)
+pub enum SelectMode { Collapse, Extend }
+
+/// The text that a press took hold of, and how many clicks it was.
+@derive(Copy)
+priv struct Press { lo: u64, hi: u64, clicks: u32 }
+
+pub struct MultiLineEdit {
+    priv doc: ui.doc.Document
+    pub selection: ui.doc.Selection
+    /// The caret stands at the end of a wrapped row, not at the start of the next one.
+    pub upstream: bool = false
+    /// The x that Up and Down keep to, while nothing else moves the caret.
+    pub column: Option<f32> = .None
+    /// How far the text was scrolled when it was last touched.
+    pub scroll: f32 = 0.0
+    /// Whether the caret has to be in view, scrolling on from there if needed.
+    pub follow_caret: bool = false
+    /// What the pointer pressed on: a drag selects from there on, whole words after a double click.
+    priv press: Option<Press> = .None
+    /// The text has changed since `learn_widths` saw all of it.
+    priv unmeasured: bool = true
+    pub shared: Option<ui.SharedDocument> = .None
+    pub pane: Option<ui.authority.Owner> = .None
+}
+
+priv fn make_shared(text: str, sel: ui.doc.Selection) -> (Option<ui.SharedDocument>, Option<ui.authority.Owner>) {
+    let .Some(s) = ui.SharedDocument.new(ui.key(SHARED_DOC_KEY), text.clone(), ui.doc.HistoryLimit {}, 2u64) else {
+        return (.None, .None)
+    }
+    let .Some(pane) = s.mount(ui.key(SHARED_PANE_KEY), DEFAULT_WINDOW_ID) else {
+        return (.None, .None)
+    }
+    let _ = s.position(pane, 0u64, sel, 0.0)
+    (.Some(move s), .Some(pane))
+}
+
+pub fn MultiLineEdit.new(text: str = "") -> MultiLineEdit {
+    let len = text.len()
+    let sel = ui.doc.Selection { anchor: len, caret: len }
+    let (shared, pane) = make_shared(text, sel)
+    MultiLineEdit {
+        doc: ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {})
+        selection: sel
+        shared: move shared
+        pane
+    }
+}
+
+pub fn MultiLineEdit.text(ed: MultiLineEdit) -> str {
+    ed.doc.to_str()
+}
+
+pub fn MultiLineEdit.len(ed: MultiLineEdit) -> u64 {
+    ed.doc.len()
+}
+
+pub fn MultiLineEdit.selection_bounds(ed: MultiLineEdit) -> (u64, u64) {
+    if ed.selection.anchor <= ed.selection.caret {
+        (ed.selection.anchor, ed.selection.caret)
+    } else {
+        (ed.selection.caret, ed.selection.anchor)
+    }
+}
+
+pub fn MultiLineEdit.has_selection(ed: MultiLineEdit) -> bool {
+    ed.selection.anchor != ed.selection.caret
+}
+
+pub fn MultiLineEdit.selected_text(ed: MultiLineEdit) -> str {
+    let (lo, hi) = ed.selection_bounds()
+    if lo == hi { return "" }
+    let s = ed.doc.to_str()
+    "${s[lo..hi]}"
+}
+
+priv fn MultiLineEdit.rebuild_shared(mut ed: MultiLineEdit) {
+    let (shared, pane) = make_shared(ed.doc.to_str(), ed.selection)
+    ed.shared = move shared
+    ed.pane = pane
+    ed.press = .None
+    ed.unmeasured = true
+}
+
+/// Whether `learn_widths` has something to do.
+pub fn MultiLineEdit.is_unmeasured(ed: MultiLineEdit) -> bool { ed.unmeasured }
+
+/// Has `widths` learn up to `limit` characters and pairs of the text. Says whether there were any.
+pub fn MultiLineEdit.learn_widths(mut ed: MultiLineEdit, mut widths: kit.GlyphWidths, limit: u64, measure: |str| -> f32) -> bool {
+    let learned = widths.learn(ed.doc.to_str(), limit, measure)
+    ed.unmeasured = learned >= limit
+    learned > 0u64
+}
+
+priv fn MultiLineEdit.sync_selection(mut ed: MultiLineEdit) {
+    if std.mem.replace(mut ed.shared, .None) is .Some(sh) {
+        if ed.pane is .Some(p) {
+            let _ = sh.position(p, 0u64, ed.selection, 0.0)
+        }
+        ed.shared = .Some(move sh)
+    }
+}
+
+/// The caret was put somewhere on purpose: show it, in no particular column.
+priv fn MultiLineEdit.caret_moved(mut ed: MultiLineEdit) {
+    ed.upstream = false
+    ed.column = .None
+    ed.follow_caret = true
+}
+
+/// Resets the buffer to `next` (used on doc switch, revert, or external reload) with caret at end,
+/// and shows its first lines.
+pub fn MultiLineEdit.set_text(mut ed: MultiLineEdit, next: str) {
+    let len = next.len()
+    ed.doc = ui.doc.Document.new(next.clone(), ui.doc.HistoryLimit {})
+    ed.selection = ui.doc.Selection { anchor: len, caret: len }
+    ed.caret_moved()
+    ed.scroll = 0.0
+    ed.follow_caret = false
+    ed.press = .None
+    ed.rebuild_shared()
+}
+
+/// Sets the selection `(anchor, caret)` in UTF-8 byte offsets, snapped to UAX #29 grapheme edges.
+pub fn MultiLineEdit.set_text_selection(mut ed: MultiLineEdit, anchor: u64, caret: u64) {
+    let s = ed.doc.to_str()
+    let a = ui.doc.boundary(s, anchor, .Before)
+    let c = ui.doc.boundary(s, caret, .Before)
+    ed.selection = ui.doc.Selection { anchor: a, caret: c }
+    ed.caret_moved()
+    ed.sync_selection()
+}
+
+/// Selects the entire document (`0..len`).
+pub fn MultiLineEdit.select_all(mut ed: MultiLineEdit) {
+    let len = ed.doc.len()
+    ed.selection = ui.doc.Selection { anchor: 0u64, caret: len }
+    ed.caret_moved()
+    ed.sync_selection()
+}
+
+/// Collapses any active non-empty selection to the caret. Returns `true` if a selection existed.
+pub fn MultiLineEdit.collapse_selection(mut ed: MultiLineEdit) -> bool {
+    if ed.selection.anchor == ed.selection.caret { return false }
+    ed.selection = ui.doc.Selection { anchor: ed.selection.caret, caret: ed.selection.caret }
+    ed.caret_moved()
+    ed.sync_selection()
+    true
+}
+
+/// Replaces the currently selected range (or inserts at caret when empty) with `replacement`.
+/// Returns `true` when the document text changed.
+pub fn MultiLineEdit.replace_selected_text(mut ed: MultiLineEdit, replacement: str) -> bool {
+    let (lo, hi) = ed.selection_bounds()
+    if lo == hi && replacement.is_empty() { return false }
+    let applied = ed.doc.apply(
+        ed.doc.rev(),
+        ui.doc.Edit.Replace { selection: ed.selection, text: replacement.clone() },
+    )
+    match applied {
+        .Some(delta) => {
+            let pos = delta.at + delta.inserted_len
+            ed.selection = ui.doc.Selection { anchor: pos, caret: pos }
+            ed.caret_moved()
+            ed.rebuild_shared()
+            true
+        }
+        .None => {
+            // Identical replacement (e.g. Ctrl+A + paste same text): collapse caret to end.
+            let pos = lo + replacement.len()
+            let s = ed.doc.to_str()
+            let snapped = ui.doc.boundary(s, pos, .Before)
+            ed.selection = ui.doc.Selection { anchor: snapped, caret: snapped }
+            ed.caret_moved()
+            ed.sync_selection()
+            false
+        }
+    }
+}
+
+/// Moves the caret horizontally by one grapheme or word, optionally extending selection.
+pub fn MultiLineEdit.move_horizontal(mut ed: MultiLineEdit, dir: HorizontalMove, mode: SelectMode) {
+    let right = dir is .Right | .WordRight
+    let word = dir is .WordLeft | .WordRight
+    let extend = mode is .Extend
+    ed.caret_moved()
+    if !extend && ed.selection.anchor != ed.selection.caret {
+        let (lo, hi) = ed.selection_bounds()
+        let to = if right { hi } else { lo }
+        ed.selection = ui.doc.Selection { anchor: to, caret: to }
+        ed.sync_selection()
+        return
+    }
+    let s = ed.doc.to_str()
+    let unit: ui.CaretUnit = if word { .Word } else { .Grapheme }
+    let next = ui.edit_step(s, 0u64, s.len(), ed.selection.caret, right, unit)
+    ed.selection = if extend {
+        ui.doc.Selection { anchor: ed.selection.anchor, caret: next }
+    } else {
+        ui.doc.Selection { anchor: next, caret: next }
+    }
+    ed.sync_selection()
+}
+
+priv fn line_bounds(s: str, pos: u64) -> (u64, u64) {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    let start = p
+    while start > 0u64 && s.byte(start - 1u64) != 10u8 {
+        start -= 1u64
+    }
+    let end = p
+    while end < n && s.byte(end) != 10u8 {
+        end += 1u64
+    }
+    (start, end)
+}
+
+/// Puts the caret at `pos`. `column` is what the next Up or Down keeps to.
+pub fn MultiLineEdit.place(mut ed: MultiLineEdit, pos: kit.TextPos, column: Option<f32>, mode: SelectMode) {
+    let caret = std.num.min(pos.at, ed.doc.len())
+    ed.selection = ui.doc.Selection { anchor: if mode is .Extend { ed.selection.anchor } else { caret }, caret }
+    ed.caret_moved()
+    ed.upstream = pos.upstream
+    ed.column = column
+    ed.sync_selection()
+}
+
+/// Moves the caret to the start of its paragraph, or of the one before or after it.
+pub fn MultiLineEdit.move_paragraph(mut ed: MultiLineEdit, down: bool, mode: SelectMode) {
+    let s = ed.doc.to_str()
+    let (start, end) = line_bounds(s, ed.selection.caret)
+    let to = if down {
+        std.num.min(end + 1u64, s.len())
+    } else if ed.selection.caret > start || start == 0u64 {
+        start
+    } else {
+        line_bounds(s, start - 1u64).0
+    }
+    ed.place(kit.TextPos { at: to }, .None, mode)
+}
+
+/// Deletes selection if non-empty, else deletes one grapheme (or word) before the caret.
+pub fn MultiLineEdit.backspace(mut ed: MultiLineEdit, word: bool) -> bool {
+    if ed.selection.anchor != ed.selection.caret {
+        return ed.replace_selected_text("")
+    }
+    if ed.selection.caret == 0u64 { return false }
+    let s = ed.doc.to_str()
+    let unit: ui.CaretUnit = if word { .Word } else { .Grapheme }
+    let prev = ui.edit_step(s, 0u64, s.len(), ed.selection.caret, false, unit)
+    if prev == ed.selection.caret { return false }
+    ed.selection = ui.doc.Selection { anchor: prev, caret: ed.selection.caret }
+    ed.replace_selected_text("")
+}
+
+/// Deletes selection if non-empty, else deletes one grapheme (or word) after the caret.
+pub fn MultiLineEdit.delete_forward(mut ed: MultiLineEdit, word: bool) -> bool {
+    if ed.selection.anchor != ed.selection.caret {
+        return ed.replace_selected_text("")
+    }
+    let s = ed.doc.to_str()
+    if ed.selection.caret >= s.len() { return false }
+    let unit: ui.CaretUnit = if word { .Word } else { .Grapheme }
+    let next = ui.edit_step(s, 0u64, s.len(), ed.selection.caret, true, unit)
+    if next == ed.selection.caret { return false }
+    ed.selection = ui.doc.Selection { anchor: ed.selection.caret, caret: next }
+    ed.replace_selected_text("")
+}
+
+/// Local text undo inside the active Copy Doc buffer.
+pub fn MultiLineEdit.undo(mut ed: MultiLineEdit) -> bool {
+    let .Some(delta) = ed.doc.apply(ed.doc.rev(), ui.doc.Edit.Undo) else { return false }
+    let pos = delta.at + delta.inserted_len
+    ed.selection = ui.doc.Selection { anchor: pos, caret: pos }
+    ed.caret_moved()
+    ed.rebuild_shared()
+    true
+}
+
+/// Local text redo inside the active Copy Doc buffer.
+pub fn MultiLineEdit.redo(mut ed: MultiLineEdit) -> bool {
+    let .Some(delta) = ed.doc.apply(ed.doc.rev(), ui.doc.Edit.Redo) else { return false }
+    let pos = delta.at + delta.inserted_len
+    ed.selection = ui.doc.Selection { anchor: pos, caret: pos }
+    ed.caret_moved()
+    ed.rebuild_shared()
+    true
+}
+
+/// What `clicks` presses at `at` take hold of: a place, a word, or a line.
+priv fn unit_at(s: str, at: u64, clicks: u32) -> (u64, u64) {
+    if clicks >= 3u32 { return line_bounds(s, at) }
+    if clicks == 2u32 && !s.is_empty() { return ui.edit_run(s, 0u64, s.len(), at) }
+    (at, at)
+}
+
+/// The pointer was pressed at `pos`: the caret goes there, and a double or triple click selects
+/// the word or line there. With Shift the selection is stretched to `pos` instead.
+pub fn MultiLineEdit.press(mut ed: MultiLineEdit, pos: kit.TextPos, clicks: u32, shift: bool) {
+    let s = ed.doc.to_str()
+    if shift && clicks < 2u32 {
+        let anchor = ed.selection.anchor
+        ed.press = .Some(Press { lo: anchor, hi: anchor, clicks: 1u32 })
+        ed.place(pos, .None, .Extend)
+        return
+    }
+    let (lo, hi) = unit_at(s, std.num.min(pos.at, s.len()), clicks)
+    ed.press = .Some(Press { lo, hi, clicks })
+    ed.place(kit.TextPos { at: hi, upstream: pos.upstream && hi == pos.at }, .None, .Collapse)
+    ed.selection.anchor = lo
+    ed.sync_selection()
+}
+
+/// The pressed pointer moved to `pos`: selects from what was pressed on up to there.
+pub fn MultiLineEdit.drag(mut ed: MultiLineEdit, pos: kit.TextPos) {
+    let .Some(from) = ed.press else { return }
+    let s = ed.doc.to_str()
+    let (lo, hi) = unit_at(s, std.num.min(pos.at, s.len()), from.clicks)
+    let back = lo < from.lo
+    let caret = if back { lo } else { std.num.max(hi, from.hi) }
+    ed.place(kit.TextPos { at: caret, upstream: pos.upstream && caret == pos.at }, .None, .Collapse)
+    ed.selection.anchor = if back { from.hi } else { from.lo }
+    ed.sync_selection()
+}
+
+/// The pointer was let go.
+pub fn MultiLineEdit.release(mut ed: MultiLineEdit) { ed.press = .None }
+
+/// Whether the pointer is down on the text.
+pub fn MultiLineEdit.is_pressed(ed: MultiLineEdit) -> bool { ed.press is .Some(_) }
+
+/// Scrolls to `y` and leaves the caret where it is, in view or not.
+pub fn MultiLineEdit.scroll_to(mut ed: MultiLineEdit, y: f32) {
+    ed.scroll = y
+    ed.follow_caret = false
+}

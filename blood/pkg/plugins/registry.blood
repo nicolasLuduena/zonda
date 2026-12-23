@@ -1,0 +1,1964 @@
+// Unified declarative Plugin Registry discovering Platform Presets, Animated Caption Styles,
+// Markdown Skills, and Media Tools across built-in, global (`<config_dir>/plugins/`,
+// `<config_dir>/caption-styles.json`, `<config_dir>/skills/`), and project-local
+// (`<project>/plugins/`, `<project>/plugins/skills/`) tiers, ported from
+// `crates/zonda-plugin/src/registry.rs`.
+//
+// Settled scope (#209, #213, #214): custom shader packs, social copy templates, and brand kits
+// are left out. Encountering one in a `plugins/` folder emits one clear warning naming it and
+// continues loading all other valid presets, caption styles, skills, and media tools.
+namespace zonda.plugins
+
+/// Standard plugins directory name under `<config_dir>/plugins/` and `<project>/plugins/`.
+pub const PLUGINS_DIR_NAME: str = "plugins"
+
+/// Standard manifest filename inside a plugin pack subdirectory (`<plugins>/<pack>/plugin.json`).
+pub const PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
+
+/// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
+pub const MEDIA_TOOL_MANIFEST_FILE_NAME: str = "tool.json"
+
+/// Standard manifest filename for Animated Caption Style packs (`caption-styles.json`).
+pub const CAPTION_STYLE_MANIFEST_FILE_NAME: str = "caption-styles.json"
+
+/// Standard skills directory name under `<config_dir>/skills/` and `<project>/plugins/skills/`.
+pub const SKILLS_DIR_NAME: str = "skills"
+
+/// Global per-user skills disable state file under `<config_dir>/skills-state.json`.
+pub const SKILLS_STATE_FILE_NAME: str = "skills-state.json"
+
+/// Left-out Brand Kit manifest filename (#214) — emits a warning when encountered on disk.
+pub const BRAND_KIT_MANIFEST_FILE_NAME: str = "brand-kit.json"
+
+/// Left-out Social Copy manifest filename (#213) — emits a warning when encountered on disk.
+pub const SOCIAL_COPY_MANIFEST_FILE_NAME: str = "social-copy.json"
+
+/// Left-out custom Shader Pack manifest filename (#209) — emits a warning when encountered on disk.
+pub const SHADER_PACK_MANIFEST_FILE_NAME: str = zonda.presets.SHADER_PACK_MANIFEST_FILE_NAME
+
+/// Default maximum byte size allowed when loading untrusted plugin manifests (256 KiB).
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024
+
+/// Default maximum JSON container nesting depth allowed when loading untrusted plugin manifests.
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH: u64 = 32
+
+/// Default maximum number of entries scanned per plugin or skills directory tier.
+pub const DEFAULT_MAX_PLUGIN_FILES: u64 = 256
+
+/// Default maximum byte size allowed when loading markdown skills (128 KiB).
+pub const DEFAULT_MAX_SKILL_BYTES: u64 = 128 * 1024
+
+/// Canonical plugin ID for Zonda's built-in Platform Presets pack.
+pub const BUILTIN_PLATFORM_PRESETS_PLUGIN_ID: str = zonda.presets.BUILTIN_PLATFORM_PRESETS_PLUGIN_ID
+
+/// Canonical plugin ID for Zonda's built-in Whisper Media Tool pack.
+pub const BUILTIN_WHISPER_PLUGIN_ID: str = "zonda.builtin.whisper"
+
+/// Canonical Media Tool ID for Zonda's built-in local Whisper transcription tool.
+pub const BUILTIN_WHISPER_TOOL_ID: str = zonda.tools.BUILTIN_WHISPER_TOOL_ID
+
+/// Canonical plugin ID for Zonda's built-in BYOK AI video generation starter template.
+pub const BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID: str = zonda.tools.BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID
+
+/// Canonical Media Tool ID for Zonda's built-in BYOK AI video generation starter template.
+pub const BUILTIN_VIDEO_GEN_STARTER_TOOL_ID: str = zonda.tools.BUILTIN_VIDEO_GEN_STARTER_TOOL_ID
+
+/// Canonical plugin ID for Zonda's built-in Animated Caption Style Pack.
+pub const BUILTIN_CAPTION_STYLES_PLUGIN_ID: str = zonda.caption_styles.BUILTIN_CAPTION_STYLES_PLUGIN_ID
+
+/// Canonical plugin ID for Zonda's built-in WGSL Shader Effects Pack.
+pub const BUILTIN_SHADER_PACK_PLUGIN_ID: str = zonda.presets.BUILTIN_SHADER_PACK_PLUGIN_ID
+
+/// Pre-decode resource bounds enforced when parsing untrusted plugin manifests and scanning directories.
+@derive(Copy, Eq, Show)
+pub struct PluginParseLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_PLUGIN_MANIFEST_BYTES
+    pub max_depth: u64 = DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH
+    pub max_files: u64 = DEFAULT_MAX_PLUGIN_FILES
+    pub max_skill_bytes: u64 = DEFAULT_MAX_SKILL_BYTES
+}
+
+pub fn PluginParseLimits.default() -> PluginParseLimits {
+    PluginParseLimits {
+        max_bytes: DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+        max_depth: DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+        max_files: DEFAULT_MAX_PLUGIN_FILES,
+        max_skill_bytes: DEFAULT_MAX_SKILL_BYTES,
+    }
+}
+
+priv fn PluginParseLimits.to_presets(l: PluginParseLimits) -> zonda.presets.PluginParseLimits {
+    zonda.presets.PluginParseLimits {
+        max_bytes: l.max_bytes,
+        max_depth: l.max_depth,
+        max_files: l.max_files,
+        max_skill_bytes: l.max_skill_bytes,
+    }
+}
+
+priv fn PluginParseLimits.to_tools(l: PluginParseLimits) -> zonda.tools.PluginParseLimits {
+    zonda.tools.PluginParseLimits {
+        max_bytes: l.max_bytes,
+        max_depth: l.max_depth,
+    }
+}
+
+priv fn PluginParseLimits.to_caption_styles(
+    l: PluginParseLimits,
+) -> zonda.caption_styles.PluginParseLimits {
+    zonda.caption_styles.PluginParseLimits {
+        max_bytes: l.max_bytes,
+        max_depth: l.max_depth,
+        max_files: l.max_files,
+    }
+}
+
+priv fn PluginParseLimits.to_skills(l: PluginParseLimits) -> zonda.skills.SkillLimits {
+    zonda.skills.SkillLimits {
+        max_bytes: l.max_bytes,
+        max_depth: l.max_depth,
+        max_files: l.max_files,
+        max_skill_bytes: l.max_skill_bytes,
+    }
+}
+
+/// Discovery tier from which a plugin or preset was loaded (ordered lowest to highest precedence).
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PluginSource {
+    BuiltIn
+    Global
+    ProjectLocal
+}
+
+pub fn PluginSource.rank(s: PluginSource) -> u8 {
+    match s {
+        .BuiltIn => 0u8,
+        .Global => 1u8,
+        .ProjectLocal => 2u8,
+    }
+}
+
+pub fn PluginSource.as_str(s: PluginSource) -> str {
+    match s {
+        .BuiltIn => "built_in",
+        .Global => "global",
+        .ProjectLocal => "project_local",
+    }
+}
+
+pub fn PluginSource.from_skill_source(s: zonda.skills.SkillSource) -> PluginSource {
+    match s {
+        .Builtin => .BuiltIn,
+        .Global => .Global,
+        .Project => .ProjectLocal,
+    }
+}
+
+/// Machine-readable classification for non-fatal untrusted plugin manifest or skill warnings.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PluginWarningCode {
+    ManifestTooLarge
+    NestingTooDeep
+    MalformedManifest
+    InvalidManifest
+    SkillTooLarge
+    MalformedSkill
+    InvalidSkill
+    ShaderTooLarge
+    InvalidShader
+    PathTraversal
+    TooManyFiles
+    IoError
+}
+
+pub fn PluginWarningCode.as_str(c: PluginWarningCode) -> str {
+    match c {
+        .ManifestTooLarge => "manifest_too_large",
+        .NestingTooDeep => "nesting_too_deep",
+        .MalformedManifest => "malformed_manifest",
+        .InvalidManifest => "invalid_manifest",
+        .SkillTooLarge => "skill_too_large",
+        .MalformedSkill => "malformed_skill",
+        .InvalidSkill => "invalid_skill",
+        .ShaderTooLarge => "shader_too_large",
+        .InvalidShader => "invalid_shader",
+        .PathTraversal => "path_traversal",
+        .TooManyFiles => "too_many_files",
+        .IoError => "io_error",
+    }
+}
+
+/// Structured warning emitted when an untrusted global or project-local plugin manifest or skill is rejected.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PluginWarning {
+    pub source: PluginSource
+    pub path: str
+    pub code: PluginWarningCode
+    pub message: str
+}
+
+/// Registered declarative plugin manifest paired with its winning discovery tier.
+@derive(Eq, Show)
+pub struct LoadedPlugin {
+    pub manifest: zonda.presets.PluginManifest
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+}
+
+/// Resolved Platform Preset entry paired with its owning plugin ID and winning discovery tier.
+@derive(Eq, Show)
+pub struct ResolvedPlatformPreset {
+    pub preset: zonda.presets.PlatformPreset
+    pub plugin_id: str
+    pub source: PluginSource
+}
+
+/// Resolved external-process or HTTP Media Tool entry paired with its owning plugin ID and winning tier.
+@derive(Eq)
+pub struct ResolvedMediaTool {
+    pub tool: zonda.tools.MediaToolManifest
+    pub plugin_id: str
+    pub source: PluginSource
+}
+
+/// Resolved declarative Animated Caption Style preset paired with its owning plugin ID and tier.
+@derive(Eq, Show)
+pub struct ResolvedCaptionStyle {
+    pub preset: zonda.caption_styles.CaptionStylePreset
+    pub plugin_id: str
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+}
+
+/// Resolved built-in WGSL runtime shader effect paired with its owning plugin ID, winning tier,
+/// validated WGSL source, and lowercase SHA-256 hex digest.
+@derive(Eq, Show)
+pub struct ResolvedShaderEffect {
+    pub shader: zonda.presets.ShaderPackEntry
+    pub plugin_id: str
+    pub source: PluginSource
+    pub manifest_path: Option<str> = .None
+    pub wgsl_source: str
+    pub sha256: str
+}
+
+/// Unified declarative Plugin Registry holding merged Built-in -> Global -> Project-local packs,
+/// media tools, caption styles, built-in shader effects, skills, and warnings.
+pub struct PluginRegistry {
+    priv plugins_map: Map<str, LoadedPlugin>
+    priv platform_presets_map: Map<str, ResolvedPlatformPreset>
+    priv media_tools_map: Map<str, ResolvedMediaTool>
+    priv skills_map: Map<str, zonda.skills.ResolvedSkill>
+    priv caption_styles_map: Map<str, ResolvedCaptionStyle>
+    priv shader_effects_map: Map<str, ResolvedShaderEffect>
+    priv warnings_list: Vec<PluginWarning>
+}
+
+/// Constructs a pure registry containing only Zonda's built-in Platform Presets, built-in Media Tools,
+/// built-in starter Markdown Skills, built-in Animated Caption Styles, and built-in WGSL Shader Effects
+/// (no filesystem access required).
+pub fn PluginRegistry.builtin() -> PluginRegistry fails { PluginError } {
+    let reg = PluginRegistry {
+        plugins_map: Map.new(),
+        platform_presets_map: Map.new(),
+        media_tools_map: Map.new(),
+        skills_map: Map.new(),
+        caption_styles_map: Map.new(),
+        shader_effects_map: Map.new(),
+        warnings_list: [],
+    }
+
+    // 1. Built-in Platform Presets & four built-in WGSL shader effects.
+    let builtin_presets_reg = try {
+        zonda.presets.PluginRegistry.builtin()?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+    for loaded in move builtin_presets_reg.plugins() {
+        reg.register_manifest(move loaded.manifest, .BuiltIn, .None)
+    }
+    for effect in move builtin_presets_reg.shader_effects() {
+        let id = effect.shader.id.clone()
+        reg.shader_effects_map.insert(
+            move id,
+            ResolvedShaderEffect {
+                shader: move effect.shader,
+                plugin_id: move effect.plugin_id,
+                source: .BuiltIn,
+                manifest_path: .None,
+                wgsl_source: move effect.wgsl_source,
+                sha256: move effect.sha256,
+            },
+        )
+    }
+
+    // 2. Built-in Whisper & BYOK Video Gen starter Media Tools.
+    let builtin_whisper = zonda.tools.builtin_whisper_media_tool_manifest()
+    try { builtin_whisper.validate()? } catch { e => fail from_tool_error(e) }
+    reg.register_media_tool(move builtin_whisper, BUILTIN_WHISPER_PLUGIN_ID, .BuiltIn)
+
+    let builtin_video_gen = try {
+        zonda.tools.builtin_video_gen_starter_manifest()?
+    } catch {
+        e => fail from_tool_error(e),
+    }
+    try { builtin_video_gen.validate()? } catch { e => fail from_tool_error(e) }
+    reg.register_media_tool(move builtin_video_gen, BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID, .BuiltIn)
+
+    // 3. Built-in starter Markdown Skills.
+    let starter_skills = try {
+        zonda.skills.builtin_starter_skills()?
+    } catch {
+        e => fail from_skill_error(e),
+    }
+    for skill in move starter_skills {
+        reg.register_skill(move skill, .Builtin, .None)
+    }
+
+    // 4. Built-in Animated Caption Style Pack.
+    let builtin_caption_styles = zonda.caption_styles.builtin_caption_styles_manifest()
+    try { builtin_caption_styles.validate()? } catch { e => fail from_caption_style_error(e) }
+    reg.register_caption_style_pack(move builtin_caption_styles, .BuiltIn, .None)
+
+    reg.rebuild_platform_presets()
+    reg
+}
+
+/// Discovers declarative plugins across built-in, optional global (`<config_dir>/plugins/`,
+/// `<config_dir>/caption-styles.json`, `<config_dir>/skills/`), and optional project-local
+/// (`<project_dir>/plugins/`, `<project_dir>/plugins/skills/`) tiers using `PluginParseLimits.default()`.
+pub fn PluginRegistry.discover(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+) -> PluginRegistry needs { std.sys.Fs } fails { PluginError } {
+    PluginRegistry.discover_with_limits(global_config_dir, project_dir, PluginParseLimits.default())?
+}
+
+/// Discovers declarative plugins with explicit pre-decode resource `PluginParseLimits` and
+/// strict default `HttpEndpointPolicy.strict()`.
+///
+/// Explicit path traversal (`..`) in `global_config_dir` or `project_dir` returns an error.
+/// Untrusted or malformed plugin files inside discovered directories emit structured
+/// `PluginWarning` entries and are skipped without panicking or failing discovery.
+pub fn PluginRegistry.discover_with_limits(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+    limits: PluginParseLimits,
+) -> PluginRegistry needs { std.sys.Fs } fails { PluginError } {
+    PluginRegistry.discover_with_policy(
+        global_config_dir,
+        project_dir,
+        limits,
+        zonda.tools.HttpEndpointPolicy.strict(),
+    )?
+}
+
+/// Discovers declarative plugins with explicit pre-decode resource `PluginParseLimits` and
+/// host `HttpEndpointPolicy`.
+pub fn PluginRegistry.discover_with_policy(
+    global_config_dir: Option<str>,
+    project_dir: Option<str>,
+    limits: PluginParseLimits,
+    http_policy: zonda.tools.HttpEndpointPolicy,
+) -> PluginRegistry needs { std.sys.Fs } fails { PluginError } {
+    if global_config_dir is .Some(dir) {
+        try {
+            zonda.doc.validate_no_traversal_str(dir)?
+        } catch {
+            _ => fail .PathTraversal { path: dir.clone() },
+        }
+    }
+    if project_dir is .Some(dir) {
+        try {
+            zonda.doc.validate_no_traversal_str(dir)?
+        } catch {
+            _ => fail .PathTraversal { path: dir.clone() },
+        }
+    }
+
+    // 1. Built-in packs and starter skills (lowest precedence).
+    let reg = PluginRegistry.builtin()?
+
+    // 2. Global user plugins (`<config_dir>/caption-styles.json`, `<config_dir>/plugins/`, `<config_dir>/skills/`).
+    if global_config_dir is .Some(cfg_dir) {
+        reg.scan_global_caption_styles_file(cfg_dir, limits)
+        reg.scan_parent_plugins_dir(cfg_dir, .Global, limits, http_policy)
+        reg.scan_global_skills_dir(cfg_dir, limits)
+    }
+
+    // 3. Project-local plugins (`<project>/plugins/`) and skills (`<project>/plugins/skills/`, highest precedence).
+    if project_dir is .Some(proj_dir) {
+        reg.scan_parent_plugins_dir(proj_dir, .ProjectLocal, limits, http_policy)
+        reg.scan_project_skills_dir(proj_dir, limits)
+    }
+
+    // Rebuild resolved presets from the settled winning plugins in ascending tier order so
+    // replacing a plugin never deletes a lower-tier preset it had been shadowing.
+    reg.rebuild_platform_presets()
+
+    // 4. Apply persisted per-user (`skills-state.json`) and optional per-project (`ext["zonda.skills"]`) disable flags.
+    let global_state = match global_config_dir {
+        .Some(cfg_dir) => reg.load_global_skills_state_nonfatal(cfg_dir, limits),
+        .None => zonda.skills.GlobalSkillsState.empty(),
+    }
+    let project_ext: Option<zonda.skills.ProjectSkillsExt> = match project_dir {
+        .Some(proj_dir) => reg.load_project_skills_ext_nonfatal(proj_dir),
+        .None => .None,
+    }
+    reg.apply_disable_state(global_state, project_ext)
+
+    reg
+}
+
+// ---------------------------------------------------------------------------
+// Queries (all sorted deterministically by ID)
+// ---------------------------------------------------------------------------
+
+/// Returns all active plugins sorted deterministically by plugin ID.
+pub fn PluginRegistry.plugins(reg: PluginRegistry) -> Vec<LoadedPlugin> {
+    let out: Vec<LoadedPlugin> = []
+    for key in zonda.doc.sorted_keys(reg.plugins_map) {
+        let .Some(p) = reg.plugins_map.lookup(key) else { continue }
+        out.push(move p)
+    }
+    out
+}
+
+/// Looks up an active plugin by ID.
+pub fn PluginRegistry.plugin(reg: PluginRegistry, id: str) -> Option<LoadedPlugin> {
+    reg.plugins_map.lookup(id)
+}
+
+/// Returns all active Platform Presets sorted deterministically by preset ID.
+pub fn PluginRegistry.platform_presets(reg: PluginRegistry) -> Vec<ResolvedPlatformPreset> {
+    let out: Vec<ResolvedPlatformPreset> = []
+    for key in zonda.doc.sorted_keys(reg.platform_presets_map) {
+        let .Some(p) = reg.platform_presets_map.lookup(key) else { continue }
+        out.push(move p)
+    }
+    out
+}
+
+/// Looks up an active Platform Preset by ID.
+pub fn PluginRegistry.platform_preset(reg: PluginRegistry, id: str) -> Option<ResolvedPlatformPreset> {
+    reg.platform_presets_map.lookup(id)
+}
+
+/// Returns all active Media Tools sorted deterministically by tool ID.
+pub fn PluginRegistry.media_tools(reg: PluginRegistry) -> Vec<ResolvedMediaTool> {
+    let out: Vec<ResolvedMediaTool> = []
+    for key in zonda.doc.sorted_keys(reg.media_tools_map) {
+        let .Some(t) = reg.media_tools_map.lookup(key) else { continue }
+        out.push(move t)
+    }
+    out
+}
+
+/// Returns all active Media Tools matching `kind` sorted deterministically by tool ID.
+pub fn PluginRegistry.media_tools_by_kind(
+    reg: PluginRegistry,
+    kind: zonda.tools.MediaToolKind,
+) -> Vec<ResolvedMediaTool> {
+    let out: Vec<ResolvedMediaTool> = []
+    for key in zonda.doc.sorted_keys(reg.media_tools_map) {
+        let .Some(t) = reg.media_tools_map.lookup(key) else { continue }
+        if t.tool.kind == kind {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+/// Looks up an active Media Tool by ID.
+pub fn PluginRegistry.media_tool(reg: PluginRegistry, id: str) -> Option<ResolvedMediaTool> {
+    reg.media_tools_map.lookup(id)
+}
+
+/// Returns all discovered Markdown Skills (enabled and disabled) sorted deterministically by ID.
+pub fn PluginRegistry.skills(reg: PluginRegistry) -> Vec<zonda.skills.ResolvedSkill> {
+    let out: Vec<zonda.skills.ResolvedSkill> = []
+    for key in zonda.doc.sorted_keys(reg.skills_map) {
+        let .Some(s) = reg.skills_map.lookup(key) else { continue }
+        out.push(move s)
+    }
+    out
+}
+
+/// Returns only active (non-disabled) Markdown Skills sorted deterministically by ID.
+pub fn PluginRegistry.active_skills(reg: PluginRegistry) -> Vec<zonda.skills.ResolvedSkill> {
+    let out: Vec<zonda.skills.ResolvedSkill> = []
+    for key in zonda.doc.sorted_keys(reg.skills_map) {
+        let .Some(s) = reg.skills_map.lookup(key) else { continue }
+        if s.enabled {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Looks up a discovered Markdown Skill by ID regardless of enabled/disabled status.
+pub fn PluginRegistry.skill(reg: PluginRegistry, id: str) -> Option<zonda.skills.ResolvedSkill> {
+    reg.skills_map.lookup(id)
+}
+
+/// Looks up an active (enabled) Markdown Skill by ID; returns `.None` when disabled or absent.
+pub fn PluginRegistry.active_skill(
+    reg: PluginRegistry,
+    id: str,
+) -> Option<zonda.skills.ResolvedSkill> {
+    match reg.skills_map.lookup(id) {
+        .Some(s) if s.enabled => .Some(move s),
+        _ => .None,
+    }
+}
+
+/// Returns all active Animated Caption Style presets sorted deterministically by preset ID.
+pub fn PluginRegistry.caption_styles(reg: PluginRegistry) -> Vec<ResolvedCaptionStyle> {
+    let out: Vec<ResolvedCaptionStyle> = []
+    for key in zonda.doc.sorted_keys(reg.caption_styles_map) {
+        let .Some(cs) = reg.caption_styles_map.lookup(key) else { continue }
+        out.push(move cs)
+    }
+    out
+}
+
+/// Looks up an active Animated Caption Style preset by preset ID.
+pub fn PluginRegistry.caption_style(
+    reg: PluginRegistry,
+    preset_id: str,
+) -> Option<ResolvedCaptionStyle> {
+    reg.caption_styles_map.lookup(preset_id)
+}
+
+/// Returns all resolved built-in WGSL runtime shader effects sorted deterministically by ID.
+pub fn PluginRegistry.shader_effects(reg: PluginRegistry) -> Vec<ResolvedShaderEffect> {
+    let out: Vec<ResolvedShaderEffect> = []
+    for key in zonda.doc.sorted_keys(reg.shader_effects_map) {
+        let .Some(e) = reg.shader_effects_map.lookup(key) else { continue }
+        out.push(move e)
+    }
+    out
+}
+
+/// Looks up a resolved built-in WGSL runtime shader effect by ID.
+pub fn PluginRegistry.shader_effect(
+    reg: PluginRegistry,
+    shader_id: str,
+) -> Option<ResolvedShaderEffect> {
+    reg.shader_effects_map.lookup(shader_id)
+}
+
+/// Returns structured warnings emitted while loading untrusted global or project-local manifests.
+pub fn PluginRegistry.warnings(reg: PluginRegistry) -> Vec<PluginWarning> {
+    reg.warnings_list.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Skill disable state mutators
+// ---------------------------------------------------------------------------
+
+/// Recomputes effective `enabled` status across all discovered skills from persisted global and
+/// optional per-project state without rescanning `.md` files on disk.
+pub fn PluginRegistry.apply_disable_state(
+    mut reg: PluginRegistry,
+    global: zonda.skills.GlobalSkillsState,
+    project: Option<zonda.skills.ProjectSkillsExt>,
+) {
+    let keys = zonda.doc.sorted_keys(reg.skills_map)
+    for id in keys {
+        let .Some(resolved) = reg.skills_map.lookup(id) else { continue }
+        let disabled_by_global = global.is_disabled(id)
+        let disabled_by_project: Option<bool> = match project {
+            .Some(ext) => ext.disabled_override(id),
+            .None => .None,
+        }
+        resolved.disabled_by_global = disabled_by_global
+        resolved.disabled_by_project = disabled_by_project
+        resolved.enabled = match disabled_by_project {
+            .Some(true) => false,
+            .Some(false) => true,
+            .None => !disabled_by_global,
+        }
+        reg.skills_map.insert(id.clone(), move resolved)
+    }
+}
+
+/// Updates global disable flags in-place while preserving each skill's existing per-project override.
+pub fn PluginRegistry.apply_global_disable_state(
+    mut reg: PluginRegistry,
+    global: zonda.skills.GlobalSkillsState,
+) {
+    let keys = zonda.doc.sorted_keys(reg.skills_map)
+    for id in keys {
+        let .Some(resolved) = reg.skills_map.lookup(id) else { continue }
+        let disabled_by_global = global.is_disabled(id)
+        resolved.disabled_by_global = disabled_by_global
+        resolved.enabled = match resolved.disabled_by_project {
+            .Some(true) => false,
+            .Some(false) => true,
+            .None => !disabled_by_global,
+        }
+        reg.skills_map.insert(id.clone(), move resolved)
+    }
+}
+
+/// Updates per-project disable overrides in-place while preserving each skill's existing global flag.
+pub fn PluginRegistry.apply_project_disable_state(
+    mut reg: PluginRegistry,
+    project: Option<zonda.skills.ProjectSkillsExt>,
+) {
+    let keys = zonda.doc.sorted_keys(reg.skills_map)
+    for id in keys {
+        let .Some(resolved) = reg.skills_map.lookup(id) else { continue }
+        let disabled_by_project: Option<bool> = match project {
+            .Some(ext) => ext.disabled_override(id),
+            .None => .None,
+        }
+        resolved.disabled_by_project = disabled_by_project
+        resolved.enabled = match disabled_by_project {
+            .Some(true) => false,
+            .Some(false) => true,
+            .None => !resolved.disabled_by_global,
+        }
+        reg.skills_map.insert(id.clone(), move resolved)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure Command / Transaction apply builders (ADR-0001)
+// ---------------------------------------------------------------------------
+
+/// Emits typed `zonda.proto.Command`s applying `preset_id` to `composition_id` without
+/// mutating `zonda.doc.Project` directly (ADR-0001).
+pub fn PluginRegistry.apply_platform_preset_commands(
+    reg: PluginRegistry,
+    preset_id: str,
+    composition_id: str,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.platform_presets_map.get_view(preset_id) else {
+        fail .PresetNotFound { preset_id: preset_id.clone() }
+    }
+    try {
+        resolved.preset.apply_commands(resolved.plugin_id, composition_id)?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying `preset_id` to `composition_id`.
+pub fn PluginRegistry.build_apply_platform_preset_transaction(
+    reg: PluginRegistry,
+    preset_id: str,
+    composition_id: str,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let .Some(resolved) = reg.platform_presets_map.get_view(preset_id) else {
+        fail .PresetNotFound { preset_id: preset_id.clone() }
+    }
+    let commands = try {
+        resolved.preset.apply_commands(resolved.plugin_id, composition_id)?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+    let label = "Apply Platform Preset ${resolved.preset.id}"
+    try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail .Proto(e) }
+}
+
+/// Emits typed `zonda.proto.Command`s applying caption style `preset_id` onto `project`
+/// without mutating `project` directly (ADR-0001).
+pub fn PluginRegistry.apply_caption_style_commands(
+    reg: PluginRegistry,
+    preset_id: str,
+    project: zonda.doc.Project,
+    options: zonda.caption_styles.ApplyCaptionStyleOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.caption_styles_map.get_view(preset_id) else {
+        fail .CaptionStyleNotFound { preset_id: preset_id.clone() }
+    }
+    try {
+        resolved.preset.apply_commands(resolved.plugin_id, project, options)?
+    } catch {
+        e => fail from_caption_style_error(e),
+    }
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying caption style `preset_id` onto `project`.
+pub fn PluginRegistry.build_apply_caption_style_transaction(
+    reg: PluginRegistry,
+    preset_id: str,
+    project: zonda.doc.Project,
+    options: zonda.caption_styles.ApplyCaptionStyleOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let .Some(resolved) = reg.caption_styles_map.get_view(preset_id) else {
+        fail .CaptionStyleNotFound { preset_id: preset_id.clone() }
+    }
+    try {
+        resolved.preset.build_apply_transaction(resolved.plugin_id, project, options)?
+    } catch {
+        e => fail from_caption_style_error(e),
+    }
+}
+
+/// Emits typed `zonda.proto.Command`s applying a built-in `.wgsl` filter shader onto a static
+/// Page Layer or timed Track Clip without mutating `project` directly (ADR-0001).
+pub fn PluginRegistry.apply_shader_filter_commands(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: zonda.presets.ApplyShaderFilterOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.shader_effects_map.get_view(shader_id) else {
+        fail .ShaderNotFound { shader_id: shader_id.clone() }
+    }
+    try {
+        zonda.presets.build_apply_shader_filter_commands(
+            resolved.shader,
+            resolved.wgsl_source,
+            resolved.sha256,
+            project,
+            options,
+        )?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying a built-in `.wgsl` filter shader.
+pub fn PluginRegistry.build_apply_shader_filter_transaction(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: zonda.presets.ApplyShaderFilterOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let commands = reg.apply_shader_filter_commands(shader_id, project, options)?
+    try {
+        zonda.presets.build_shader_effects_transaction("Apply WGSL Filter $shader_id", move commands)?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+}
+
+/// Emits typed `zonda.proto.Command`s applying a built-in `.wgsl` clip-to-clip transition shader.
+pub fn PluginRegistry.apply_clip_transition_commands(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: zonda.presets.ApplyClipTransitionOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    let .Some(resolved) = reg.shader_effects_map.get_view(shader_id) else {
+        fail .ShaderNotFound { shader_id: shader_id.clone() }
+    }
+    try {
+        zonda.presets.build_apply_clip_transition_commands(
+            resolved.shader,
+            resolved.wgsl_source,
+            resolved.sha256,
+            project,
+            options,
+        )?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` applying a built-in `.wgsl` clip transition.
+pub fn PluginRegistry.build_apply_clip_transition_transaction(
+    reg: PluginRegistry,
+    shader_id: str,
+    project: zonda.doc.Project,
+    options: zonda.presets.ApplyClipTransitionOptions,
+) -> zonda.proto.Transaction fails { PluginError } {
+    let commands = reg.apply_clip_transition_commands(shader_id, project, options)?
+    try {
+        zonda.presets.build_shader_effects_transaction(
+            "Apply WGSL Transition $shader_id",
+            move commands,
+        )?
+    } catch {
+        e => fail from_presets_error(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal registration & precedence
+// ---------------------------------------------------------------------------
+
+priv fn PluginRegistry.register_manifest(
+    mut reg: PluginRegistry,
+    move manifest: zonda.presets.PluginManifest,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    let id = manifest.id.clone()
+    reg.plugins_map.insert(
+        move id,
+        LoadedPlugin {
+            manifest: move manifest,
+            source,
+            manifest_path: manifest_path.clone(),
+        },
+    )
+}
+
+priv fn PluginRegistry.register_media_tool(
+    mut reg: PluginRegistry,
+    move tool: zonda.tools.MediaToolManifest,
+    plugin_id: str,
+    source: PluginSource,
+) {
+    let should_insert = match reg.media_tools_map.get_view(tool.id) {
+        .Some(existing) => source.rank() >= existing.source.rank(),
+        .None => true,
+    }
+    if should_insert {
+        let id = tool.id.clone()
+        reg.media_tools_map.insert(
+            move id,
+            ResolvedMediaTool {
+                tool: move tool,
+                plugin_id: plugin_id.clone(),
+                source,
+            },
+        )
+    }
+}
+
+priv fn PluginRegistry.register_skill(
+    mut reg: PluginRegistry,
+    move skill: zonda.skills.MarkdownSkill,
+    source: zonda.skills.SkillSource,
+    path: Option<str>,
+) {
+    let should_insert = match reg.skills_map.get_view(skill.id) {
+        .Some(existing) => source.rank() >= existing.source.rank(),
+        .None => true,
+    }
+    if should_insert {
+        let id = skill.id.clone()
+        reg.skills_map.insert(
+            move id,
+            zonda.skills.ResolvedSkill {
+                skill: move skill,
+                source,
+                enabled: true,
+                path: path.clone(),
+                disabled_by_global: false,
+                disabled_by_project: .None,
+            },
+        )
+    }
+}
+
+priv fn PluginRegistry.register_caption_style_pack(
+    mut reg: PluginRegistry,
+    move manifest: zonda.caption_styles.CaptionStylePackManifest,
+    source: PluginSource,
+    manifest_path: Option<str>,
+) {
+    let plugin_id = manifest.id.clone()
+    for preset in manifest.caption_styles {
+        let should_insert = match reg.caption_styles_map.get_view(preset.id) {
+            .Some(existing) => source.rank() >= existing.source.rank(),
+            .None => true,
+        }
+        if should_insert {
+            let pid = preset.id.clone()
+            reg.caption_styles_map.insert(
+                move pid,
+                ResolvedCaptionStyle {
+                    preset: preset.clone(),
+                    plugin_id: plugin_id.clone(),
+                    source,
+                    manifest_path: manifest_path.clone(),
+                },
+            )
+        }
+    }
+}
+
+priv fn PluginRegistry.rebuild_platform_presets(mut reg: PluginRegistry) {
+    reg.platform_presets_map = Map.new()
+    let tiers: [PluginSource; 3] = [.BuiltIn, .Global, .ProjectLocal]
+    let plugin_keys = zonda.doc.sorted_keys(reg.plugins_map)
+    for tier in tiers {
+        for key in plugin_keys {
+            let .Some(loaded) = reg.plugins_map.get_view(key) else { continue }
+            if loaded.source != tier { continue }
+            for preset in loaded.manifest.platform_presets {
+                reg.platform_presets_map.insert(
+                    preset.id.clone(),
+                    ResolvedPlatformPreset {
+                        preset: preset.clone(),
+                        plugin_id: loaded.manifest.id.clone(),
+                        source: loaded.source,
+                    },
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Directory scanning (FIFO-safe, symlink-safe, bounded)
+// ---------------------------------------------------------------------------
+
+priv struct DirEntryName {
+    text: str
+    raw: Vec<u8>
+}
+
+priv fn PluginRegistry.scan_global_caption_styles_file(
+    mut reg: PluginRegistry,
+    cfg_dir: str,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let canonical_cfg = match (try zonda.doc.canonicalize_existing(cfg_dir)) {
+        .Ok(path) => path,
+        .Err(_) => return (),
+    }
+    if !path_is_dir(canonical_cfg) { return () }
+
+    let check = try zonda.doc.verify_existing_child_within_root(
+        canonical_cfg,
+        CAPTION_STYLE_MANIFEST_FILE_NAME,
+    )
+    match check {
+        .Ok(.Some(path)) => {
+            if path_is_file(path) {
+                reg.load_caption_style_file(path, .Global, limits)
+            } else {
+                reg.warnings_list.push(PluginWarning {
+                    source: .Global,
+                    path: path.clone(),
+                    code: .InvalidManifest,
+                    message: "$CAPTION_STYLE_MANIFEST_FILE_NAME is not a regular file",
+                })
+            }
+        },
+        .Ok(.None) => {},
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "$CAPTION_STYLE_MANIFEST_FILE_NAME escapes config root via symlink",
+            })
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: join_path(canonical_cfg, CAPTION_STYLE_MANIFEST_FILE_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+        },
+    }
+}
+
+priv fn PluginRegistry.scan_parent_plugins_dir(
+    mut reg: PluginRegistry,
+    parent_dir: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+    http_policy: zonda.tools.HttpEndpointPolicy,
+) needs { std.sys.Fs } {
+    let canonical_parent = match (try zonda.doc.canonicalize_existing(parent_dir)) {
+        .Ok(path) => path,
+        .Err(.Io { kind: "NotFound", .. }) => return (),
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: parent_dir.clone(),
+                code: .IoError,
+                message: "failed to canonicalize plugin parent directory: ${err.foreign_text() ?? err.message()}",
+            })
+            return ()
+        },
+    }
+
+    if !path_is_dir(canonical_parent) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: canonical_parent.clone(),
+            code: .InvalidManifest,
+            message: "plugin parent path is not a directory",
+        })
+        return ()
+    }
+
+    let plugins_check = try zonda.doc.verify_existing_child_within_root(
+        canonical_parent,
+        PLUGINS_DIR_NAME,
+    )
+    let plugins_root = match plugins_check {
+        .Ok(.Some(path)) => path,
+        .Ok(.None) => return (),
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "plugins directory escapes root boundary via symlink",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: join_path(canonical_parent, PLUGINS_DIR_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+
+    if !path_is_dir(plugins_root) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: plugins_root.clone(),
+            code: .InvalidManifest,
+            message: "plugins path exists but is not a directory",
+        })
+        return ()
+    }
+
+    let listed = match (try std.sys.Fs.list_lossless(plugins_root)) {
+        .Ok(l) => l,
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: plugins_root.clone(),
+                code: .IoError,
+                message: "failed to read plugins directory: ${err.kind.message()}",
+            })
+            return ()
+        },
+    }
+
+    let mult = limits.max_files.saturating_mul(4u64)
+    let read_cap: u64 = if mult < 1u64 { 1u64 } else { mult }
+    let entries: Vec<DirEntryName> = []
+    let truncated_valid = for entry in listed.entries {
+        if entries.len() >= read_cap {
+            break true
+        }
+        entries.push(DirEntryName {
+            text: entry.name.clone(),
+            raw: std.bytes.of_str(entry.name),
+        })
+    } else {
+        false
+    }
+    let dir_truncated = if truncated_valid {
+        true
+    } else {
+        for raw in listed.invalid {
+            if entries.len() >= read_cap {
+                break true
+            }
+            entries.push(DirEntryName {
+                text: std.text.from_utf8_lossy(raw),
+                raw: raw.clone(),
+            })
+        } else {
+            false
+        }
+    }
+    entries.sort_by(|a: DirEntryName, b: DirEntryName| -> std.Ordering { std.text.cmp(a.text, b.text) })
+
+    let scanned: u64 = 0u64
+    let emitted_too_many = for item in entries {
+        if scanned >= limits.max_files {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: plugins_root.clone(),
+                code: .TooManyFiles,
+                message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
+            })
+            break true
+        }
+        scanned = scanned.saturating_add(1u64)
+
+        let entry_name = item.text.clone()
+        let entry_path = join_path(plugins_root, entry_name)
+        let utf8_name = try std.text.from_utf8_slice(item.raw)
+        if utf8_name is .Err(_) {
+            // Non-UTF-8 entry name: never follow symlinks; reject symlinks as PathTraversal.
+            let raw_os = std.path.OsPath.from_bytes(raw_child_path(plugins_root, item.raw))
+            let st_res = try std.sys.Fs.stat_os(raw_os)
+            if st_res is .Ok(st) && st.kind is .Symlink {
+                reg.warnings_list.push(PluginWarning {
+                    source,
+                    path: entry_path.clone(),
+                    code: .PathTraversal,
+                    message: "plugin entry escapes plugins root via symlink",
+                })
+            }
+            continue
+        }
+
+        let canonical_entry = match (try zonda.doc.canonicalize_existing(entry_path)) {
+            .Ok(path) => path,
+            .Err(.Io { kind: "NotFound", .. }) => {
+                reg.warnings_list.push(PluginWarning {
+                    source,
+                    path: entry_path.clone(),
+                    code: .PathTraversal,
+                    message: "dangling symlink or unreadable plugin entry rejected",
+                })
+                continue
+            },
+            .Err(err) => {
+                reg.warnings_list.push(PluginWarning {
+                    source,
+                    path: entry_path.clone(),
+                    code: .IoError,
+                    message: "failed to resolve plugin entry `$entry_name`: ${err.foreign_text() ?? err.message()}",
+                })
+                continue
+            },
+        }
+
+        if !path_within(canonical_entry, plugins_root) {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: entry_path.clone(),
+                code: .PathTraversal,
+                message: "plugin entry escapes plugins root via symlink",
+            })
+            continue
+        }
+
+        if path_is_file(canonical_entry) {
+            if has_json_extension(canonical_entry) {
+                reg.load_manifest_file(canonical_entry, source, limits, http_policy)
+            }
+        } else if path_is_dir(canonical_entry) {
+            if source == .ProjectLocal && entry_name == SKILLS_DIR_NAME {
+                // Handled by `scan_project_skills_dir` (`<project>/plugins/skills/*.md`).
+                continue
+            }
+            let manifest_files: [str; 6] = [
+                PLUGIN_MANIFEST_FILE_NAME,
+                MEDIA_TOOL_MANIFEST_FILE_NAME,
+                BRAND_KIT_MANIFEST_FILE_NAME,
+                SOCIAL_COPY_MANIFEST_FILE_NAME,
+                CAPTION_STYLE_MANIFEST_FILE_NAME,
+                SHADER_PACK_MANIFEST_FILE_NAME,
+            ]
+            for manifest_file_name in manifest_files {
+                let child_check = try zonda.doc.verify_existing_child_within_root(
+                    canonical_entry,
+                    manifest_file_name,
+                )
+                match child_check {
+                    .Ok(.Some(manifest_path)) => {
+                        if !path_within(manifest_path, plugins_root) {
+                            reg.warnings_list.push(PluginWarning {
+                                source,
+                                path: join_path(canonical_entry, manifest_file_name),
+                                code: .PathTraversal,
+                                message: "$manifest_file_name escapes plugins root via symlink",
+                            })
+                            continue
+                        }
+                        if path_is_file(manifest_path) {
+                            if manifest_file_name == MEDIA_TOOL_MANIFEST_FILE_NAME {
+                                reg.load_media_tool_file(manifest_path, source, limits, http_policy)
+                            } else if manifest_file_name == BRAND_KIT_MANIFEST_FILE_NAME {
+                                reg.warn_left_out_manifest_file(
+                                    manifest_path,
+                                    source,
+                                    "brand kit",
+                                    BRAND_KIT_MANIFEST_FILE_NAME,
+                                )
+                            } else if manifest_file_name == SOCIAL_COPY_MANIFEST_FILE_NAME {
+                                reg.warn_left_out_manifest_file(
+                                    manifest_path,
+                                    source,
+                                    "social copy",
+                                    SOCIAL_COPY_MANIFEST_FILE_NAME,
+                                )
+                            } else if manifest_file_name == CAPTION_STYLE_MANIFEST_FILE_NAME {
+                                reg.load_caption_style_file(manifest_path, source, limits)
+                            } else if manifest_file_name == SHADER_PACK_MANIFEST_FILE_NAME {
+                                reg.warn_left_out_manifest_file(
+                                    manifest_path,
+                                    source,
+                                    "shader pack",
+                                    SHADER_PACK_MANIFEST_FILE_NAME,
+                                )
+                            } else {
+                                reg.load_manifest_file(manifest_path, source, limits, http_policy)
+                            }
+                        } else {
+                            reg.warnings_list.push(PluginWarning {
+                                source,
+                                path: manifest_path.clone(),
+                                code: .InvalidManifest,
+                                message: "$manifest_file_name is not a regular file",
+                            })
+                        }
+                    },
+                    .Ok(.None) => {},
+                    .Err(.PathTraversal { path }) => {
+                        reg.warnings_list.push(PluginWarning {
+                            source,
+                            path: path.clone(),
+                            code: .PathTraversal,
+                            message: "$manifest_file_name escapes plugin directory via symlink",
+                        })
+                    },
+                    .Err(err) => {
+                        reg.warnings_list.push(PluginWarning {
+                            source,
+                            path: join_path(canonical_entry, manifest_file_name),
+                            code: .IoError,
+                            message: err.message(),
+                        })
+                    },
+                }
+            }
+        }
+    } else {
+        false
+    }
+
+    if dir_truncated && !emitted_too_many {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: plugins_root.clone(),
+            code: .TooManyFiles,
+            message: "plugins directory exceeded maximum scanned entry limit (${limits.max_files})",
+        })
+    }
+}
+
+/// Safely verifies a left-out manifest file (`brand-kit.json`, `social-copy.json`, or `shaders.json`)
+/// with `.ReadNonBlockNoFollow` + `stat_fd` and emits one clear warning naming the dropped feature.
+priv fn PluginRegistry.warn_left_out_manifest_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    feature_name: str,
+    file_name: str,
+) needs { std.sys.Fs } {
+    match (try verify_regular_file_safe(manifest_path)) {
+        .Ok(_) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .InvalidManifest,
+                message: "$feature_name manifest `$file_name` is not supported and was skipped",
+            })
+        },
+        .Err(err) => reg.push_manifest_warning(manifest_path, source, err),
+    }
+}
+
+priv fn PluginRegistry.load_manifest_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+    http_policy: zonda.tools.HttpEndpointPolicy,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "plugin manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            return ()
+        },
+    }
+
+    if looks_like_media_tool_manifest(bytes.view_of(), limits) {
+        let res = try zonda.tools.MediaToolManifest.from_json_bytes_with_policy(
+            bytes.view_of(),
+            limits.to_tools(),
+            http_policy,
+        )
+        match res {
+            .Ok(tool) => {
+                let plugin_id = tool.id.clone()
+                reg.register_media_tool(move tool, plugin_id, source)
+            },
+            .Err(err) => reg.push_manifest_warning(manifest_path, source, from_tool_error(err)),
+        }
+        return ()
+    }
+
+    if looks_like_brand_kit_manifest(bytes.view_of(), limits) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: manifest_path.clone(),
+            code: .InvalidManifest,
+            message: "brand kit manifest is not supported and was skipped",
+        })
+        return ()
+    }
+
+    if looks_like_social_copy_manifest(bytes.view_of(), limits) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: manifest_path.clone(),
+            code: .InvalidManifest,
+            message: "social copy manifest is not supported and was skipped",
+        })
+        return ()
+    }
+
+    if looks_like_caption_style_manifest(bytes.view_of(), limits) {
+        reg.parse_and_register_caption_styles(manifest_path, bytes.view_of(), source, limits)
+        return ()
+    }
+
+    if looks_like_shader_pack_manifest(bytes.view_of(), limits) {
+        reg.warnings_list.push(PluginWarning {
+            source,
+            path: manifest_path.clone(),
+            code: .InvalidManifest,
+            message: "shader pack manifest is not supported and was skipped",
+        })
+        return ()
+    }
+
+    let parsed = try zonda.presets.PluginManifest.from_json_bytes_with_limits(
+        bytes.view_of(),
+        limits.to_presets(),
+    )
+    match parsed {
+        .Ok(manifest) => reg.register_manifest(move manifest, source, .Some(manifest_path.clone())),
+        .Err(err) => reg.push_manifest_warning(manifest_path, source, from_presets_error(err)),
+    }
+}
+
+priv fn PluginRegistry.load_media_tool_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+    http_policy: zonda.tools.HttpEndpointPolicy,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "media tool manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            return ()
+        },
+    }
+
+    let res = try zonda.tools.MediaToolManifest.from_json_bytes_with_policy(
+        bytes.view_of(),
+        limits.to_tools(),
+        http_policy,
+    )
+    match res {
+        .Ok(tool) => {
+            let plugin_id = tool.id.clone()
+            reg.register_media_tool(move tool, plugin_id, source)
+        },
+        .Err(err) => reg.push_manifest_warning(manifest_path, source, from_tool_error(err)),
+    }
+}
+
+priv fn PluginRegistry.load_caption_style_file(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let bytes = match (try read_bounded_regular_file(manifest_path, limits.max_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source,
+                path: manifest_path.clone(),
+                code: .ManifestTooLarge,
+                message: "caption style pack manifest exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, err)
+            return ()
+        },
+    }
+    reg.parse_and_register_caption_styles(manifest_path, bytes.view_of(), source, limits)
+}
+
+priv fn PluginRegistry.parse_and_register_caption_styles(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    bytes: [u8],
+    source: PluginSource,
+    limits: PluginParseLimits,
+) {
+    let res = try zonda.caption_styles.CaptionStylePackManifest.from_json_bytes_with_limits(
+        bytes,
+        limits.to_caption_styles(),
+    )
+    match res {
+        .Ok(manifest) => {
+            reg.register_caption_style_pack(move manifest, source, .Some(manifest_path.clone()))
+        },
+        .Err(err) => {
+            reg.push_manifest_warning(manifest_path, source, from_caption_style_error(err))
+        },
+    }
+}
+
+priv fn PluginRegistry.push_manifest_warning(
+    mut reg: PluginRegistry,
+    manifest_path: str,
+    source: PluginSource,
+    err: PluginError,
+) {
+    let code: PluginWarningCode = match err {
+        .ManifestTooLarge { .. } | .OutputTooLarge { .. } => .ManifestTooLarge,
+        .NestingTooDeep { .. } => .NestingTooDeep,
+        .MalformedJson { .. } | .InvalidUtf8 { .. } => .MalformedManifest,
+        .UnsupportedSchemaVersion { .. }
+        | .InvalidField { .. }
+        | .PresetNotFound { .. }
+        | .BrandKitNotFound { .. }
+        | .VariableTypeMismatch { .. }
+        | .ToolNotFound { .. }
+        | .SkillNotFound { .. }
+        | .CopyGuideNotFound { .. }
+        | .CopyTemplateNotFound { .. }
+        | .CaptionStyleNotFound { .. }
+        | .ShaderNotFound { .. }
+        | .MockBinaryNotFound
+        | .Proto(_) => .InvalidManifest,
+        .ShaderTooLarge { .. } => .ShaderTooLarge,
+        .InvalidShader { .. } => .InvalidShader,
+        .SkillTooLarge { .. } => .SkillTooLarge,
+        .MalformedSkill { .. } => .MalformedSkill,
+        .PathTraversal { .. } => .PathTraversal,
+        .Doc(.PathTraversal { .. }) => .PathTraversal,
+        .Doc(.NestingTooDeep { .. }) => .NestingTooDeep,
+        .Doc(.FileTooLarge { .. }) => .ManifestTooLarge,
+        .Doc(.InvalidField { .. }) | .Doc(.InvalidProjectName { .. }) => .InvalidManifest,
+        .Doc(_) | .Io { .. } => .IoError,
+    }
+    reg.warnings_list.push(PluginWarning {
+        source,
+        path: manifest_path.clone(),
+        code,
+        message: err.message(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Skills directory scanning and persisted disable state loading
+// ---------------------------------------------------------------------------
+
+priv fn PluginRegistry.scan_global_skills_dir(
+    mut reg: PluginRegistry,
+    cfg_dir: str,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let canonical_cfg = match (try zonda.doc.canonicalize_existing(cfg_dir)) {
+        .Ok(path) => path,
+        .Err(.Io { kind: "NotFound", .. }) => return (),
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: cfg_dir.clone(),
+                code: .IoError,
+                message: "failed to canonicalize global config directory: ${err.foreign_text() ?? err.message()}",
+            })
+            return ()
+        },
+    }
+    if !path_is_dir(canonical_cfg) { return () }
+
+    let check = try zonda.doc.verify_existing_child_within_root(canonical_cfg, SKILLS_DIR_NAME)
+    let skills_root = match check {
+        .Ok(.Some(path)) => path,
+        .Ok(.None) => return (),
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "global skills directory escapes config root via symlink",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .Global,
+                path: join_path(canonical_cfg, SKILLS_DIR_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+
+    if !path_is_dir(skills_root) {
+        reg.warnings_list.push(PluginWarning {
+            source: .Global,
+            path: skills_root.clone(),
+            code: .InvalidSkill,
+            message: "global skills path exists but is not a directory",
+        })
+        return ()
+    }
+
+    reg.scan_skills_root(skills_root, .Global, limits)
+}
+
+priv fn PluginRegistry.scan_project_skills_dir(
+    mut reg: PluginRegistry,
+    project_dir: str,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let canonical_proj = match (try zonda.doc.canonicalize_existing(project_dir)) {
+        .Ok(path) => path,
+        .Err(.Io { kind: "NotFound", .. }) => return (),
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .ProjectLocal,
+                path: project_dir.clone(),
+                code: .IoError,
+                message: "failed to canonicalize project directory: ${err.foreign_text() ?? err.message()}",
+            })
+            return ()
+        },
+    }
+    if !path_is_dir(canonical_proj) { return () }
+
+    let plugins_check = try zonda.doc.verify_existing_child_within_root(
+        canonical_proj,
+        PLUGINS_DIR_NAME,
+    )
+    let plugins_root = match plugins_check {
+        .Ok(.Some(path)) => {
+            if !path_is_dir(path) { return () }
+            path
+        },
+        _ => return (),
+    }
+
+    let skills_check = try zonda.doc.verify_existing_child_within_root(
+        plugins_root,
+        SKILLS_DIR_NAME,
+    )
+    let skills_root = match skills_check {
+        .Ok(.Some(path)) => path,
+        .Ok(.None) => return (),
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .ProjectLocal,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "project skills directory escapes plugins root via symlink",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .ProjectLocal,
+                path: join_path(plugins_root, SKILLS_DIR_NAME),
+                code: .IoError,
+                message: err.message(),
+            })
+            return ()
+        },
+    }
+
+    if !path_within(skills_root, canonical_proj) {
+        reg.warnings_list.push(PluginWarning {
+            source: .ProjectLocal,
+            path: skills_root.clone(),
+            code: .PathTraversal,
+            message: "project skills directory escapes project root via symlink",
+        })
+        return ()
+    }
+
+    if !path_is_dir(skills_root) {
+        reg.warnings_list.push(PluginWarning {
+            source: .ProjectLocal,
+            path: skills_root.clone(),
+            code: .InvalidSkill,
+            message: "project skills path exists but is not a directory",
+        })
+        return ()
+    }
+
+    reg.scan_skills_root(skills_root, .Project, limits)
+}
+
+priv fn PluginRegistry.scan_skills_root(
+    mut reg: PluginRegistry,
+    skills_root: str,
+    skill_source: zonda.skills.SkillSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let warn_source = PluginSource.from_skill_source(skill_source)
+    let listed = match (try std.sys.Fs.list_lossless(skills_root)) {
+        .Ok(l) => l,
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: warn_source,
+                path: skills_root.clone(),
+                code: .IoError,
+                message: "failed to read skills directory: ${err.kind.message()}",
+            })
+            return ()
+        },
+    }
+
+    let mult = limits.max_files.saturating_mul(4u64)
+    let read_cap: u64 = if mult < 1u64 { 1u64 } else { mult }
+    let entries: Vec<DirEntryName> = []
+    let truncated_valid = for entry in listed.entries {
+        if entries.len() >= read_cap {
+            break true
+        }
+        entries.push(DirEntryName {
+            text: entry.name.clone(),
+            raw: std.bytes.of_str(entry.name),
+        })
+    } else {
+        false
+    }
+    let dir_truncated = if truncated_valid {
+        true
+    } else {
+        for raw in listed.invalid {
+            if entries.len() >= read_cap {
+                break true
+            }
+            entries.push(DirEntryName {
+                text: std.text.from_utf8_lossy(raw),
+                raw: raw.clone(),
+            })
+        } else {
+            false
+        }
+    }
+    entries.sort_by(|a: DirEntryName, b: DirEntryName| -> std.Ordering { std.text.cmp(a.text, b.text) })
+
+    let scanned: u64 = 0u64
+    let emitted_too_many = for item in entries {
+        if scanned >= limits.max_files {
+            reg.warnings_list.push(PluginWarning {
+                source: warn_source,
+                path: skills_root.clone(),
+                code: .TooManyFiles,
+                message: "skills directory exceeded maximum scanned entry limit (${limits.max_files})",
+            })
+            break true
+        }
+        scanned = scanned.saturating_add(1u64)
+
+        let shown = join_path(skills_root, item.text)
+        let utf8 = try std.text.from_utf8_slice(item.raw)
+        let file = match utf8 {
+            .Ok(name) => {
+                let resolved = match (try zonda.doc.canonicalize_existing(join_path(skills_root, name))) {
+                    .Ok(p) => p,
+                    .Err(.Io { kind: "NotFound", .. }) => {
+                        reg.warnings_list.push(PluginWarning {
+                            source: warn_source,
+                            path: shown.clone(),
+                            code: .PathTraversal,
+                            message: "dangling symlink or unreadable skill entry rejected",
+                        })
+                        continue
+                    },
+                    .Err(err) => {
+                        reg.warnings_list.push(PluginWarning {
+                            source: warn_source,
+                            path: shown.clone(),
+                            code: .IoError,
+                            message: "failed to resolve skill entry `$name`: ${err.foreign_text() ?? err.message()}",
+                        })
+                        continue
+                    },
+                }
+                if !path_within(resolved, skills_root) {
+                    reg.warnings_list.push(PluginWarning {
+                        source: warn_source,
+                        path: shown.clone(),
+                        code: .PathTraversal,
+                        message: "skill entry escapes skills root via symlink",
+                    })
+                    continue
+                }
+                if !path_is_file(resolved) { continue }
+                std.path.OsPath.from_str(resolved)
+            },
+            .Err(_) => {
+                let path = std.path.OsPath.from_bytes(raw_child_path(skills_root, item.raw))
+                let kind = try { std.sys.Fs.stat_os(path)?.kind } catch { std.sys.IoError { .. } => continue }
+                if kind is .Symlink {
+                    reg.warnings_list.push(PluginWarning {
+                        source: warn_source,
+                        path: shown.clone(),
+                        code: .PathTraversal,
+                        message: "skill entry escapes skills root via symlink",
+                    })
+                }
+                if !(kind is .File) { continue }
+                path
+            },
+        }
+
+        let .Some(stem) = markdown_stem(item.raw) else { continue }
+        let fallback_id: Option<str> = try {
+            Option.Some(std.text.from_utf8_slice(stem)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        reg.load_skill_file(file, fallback_id, skill_source, limits)
+    } else {
+        false
+    }
+
+    if dir_truncated && !emitted_too_many {
+        reg.warnings_list.push(PluginWarning {
+            source: warn_source,
+            path: skills_root.clone(),
+            code: .TooManyFiles,
+            message: "skills directory exceeded maximum scanned entry limit (${limits.max_files})",
+        })
+    }
+}
+
+priv fn PluginRegistry.load_skill_file(
+    mut reg: PluginRegistry,
+    skill_path: std.path.OsPath,
+    fallback_id: Option<str>,
+    skill_source: zonda.skills.SkillSource,
+    limits: PluginParseLimits,
+) needs { std.sys.Fs } {
+    let warn_source = PluginSource.from_skill_source(skill_source)
+    let shown = std.text.from_utf8_lossy(skill_path.view_of())
+    let bytes = match (try read_bounded_regular_file_os(skill_path, limits.max_skill_bytes)) {
+        .Ok(b) => b,
+        .Err(.ManifestTooLarge { actual, max }) => {
+            reg.warnings_list.push(PluginWarning {
+                source: warn_source,
+                path: shown.clone(),
+                code: .SkillTooLarge,
+                message: "skill markdown exceeds size limit ($actual bytes > $max bytes)",
+            })
+            return ()
+        },
+        .Err(err) => {
+            reg.push_skill_warning(shown, warn_source, err)
+            return ()
+        },
+    }
+
+    let parsed = try zonda.skills.MarkdownSkill.parse_bytes(
+        bytes.view_of(),
+        fallback_id,
+        limits.max_skill_bytes,
+    )
+    match parsed {
+        .Ok(skill) => reg.register_skill(move skill, skill_source, .Some(shown)),
+        .Err(err) => reg.push_skill_warning(shown, warn_source, from_skill_error(err)),
+    }
+}
+
+priv fn PluginRegistry.load_global_skills_state_nonfatal(
+    mut reg: PluginRegistry,
+    cfg_dir: str,
+    limits: PluginParseLimits,
+) -> zonda.skills.GlobalSkillsState needs { std.sys.Fs } {
+    match (try zonda.skills.GlobalSkillsState.load_with_limits(cfg_dir, limits.to_skills())) {
+        .Ok(state) => state,
+        .Err(err) => {
+            let state_path = join_path(cfg_dir, SKILLS_STATE_FILE_NAME)
+            reg.push_skill_warning(state_path, .Global, from_skill_error(err))
+            zonda.skills.GlobalSkillsState.empty()
+        },
+    }
+}
+
+priv fn PluginRegistry.load_project_skills_ext_nonfatal(
+    mut reg: PluginRegistry,
+    project_dir: str,
+) -> Option<zonda.skills.ProjectSkillsExt> needs { std.sys.Fs } {
+    let canonical_proj = match (try zonda.doc.canonicalize_existing(project_dir)) {
+        .Ok(path) => path,
+        .Err(_) => return .None,
+    }
+    if !path_is_dir(canonical_proj) { return .None }
+
+    let project_file = join_path(canonical_proj, zonda.doc.PROJECT_FILE_NAME)
+    let child = try zonda.doc.verify_existing_child_within_root(
+        canonical_proj,
+        zonda.doc.PROJECT_FILE_NAME,
+    )
+    match child {
+        .Ok(.Some(_)) => {},
+        .Ok(.None) => return .None,
+        .Err(.PathTraversal { path }) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .ProjectLocal,
+                path: path.clone(),
+                code: .PathTraversal,
+                message: "zonda.json escapes project root via symlink",
+            })
+            return .None
+        },
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .ProjectLocal,
+                path: project_file.clone(),
+                code: .IoError,
+                message: err.message(),
+            })
+            return .None
+        },
+    }
+
+    let project = match (try zonda.doc.load_project_dir(canonical_proj)) {
+        .Ok(p) => p,
+        .Err(err) => {
+            reg.warnings_list.push(PluginWarning {
+                source: .ProjectLocal,
+                path: project_file.clone(),
+                code: .InvalidSkill,
+                message: "failed to read project skill overrides from zonda.json: ${err.message()}",
+            })
+            return .None
+        },
+    }
+
+    match (try zonda.skills.read_project_skills_ext(project)) {
+        .Ok(ext) => ext,
+        .Err(err) => {
+            reg.push_skill_warning(project_file, .ProjectLocal, from_skill_error(err))
+            .None
+        },
+    }
+}
+
+priv fn PluginRegistry.push_skill_warning(
+    mut reg: PluginRegistry,
+    skill_path: str,
+    source: PluginSource,
+    err: PluginError,
+) {
+    let code: PluginWarningCode = match err {
+        .SkillTooLarge { .. }
+        | .ManifestTooLarge { .. }
+        | .OutputTooLarge { .. }
+        | .Doc(.FileTooLarge { .. }) => .SkillTooLarge,
+        .ShaderTooLarge { .. } => .ShaderTooLarge,
+        .InvalidShader { .. } => .InvalidShader,
+        .NestingTooDeep { .. } | .Doc(.NestingTooDeep { .. }) => .NestingTooDeep,
+        .MalformedSkill { .. } | .MalformedJson { .. } | .InvalidUtf8 { .. } => .MalformedSkill,
+        .PathTraversal { .. } | .Doc(.PathTraversal { .. }) => .PathTraversal,
+        .UnsupportedSchemaVersion { .. }
+        | .InvalidField { .. }
+        | .PresetNotFound { .. }
+        | .BrandKitNotFound { .. }
+        | .VariableTypeMismatch { .. }
+        | .ToolNotFound { .. }
+        | .SkillNotFound { .. }
+        | .CopyGuideNotFound { .. }
+        | .CopyTemplateNotFound { .. }
+        | .CaptionStyleNotFound { .. }
+        | .ShaderNotFound { .. }
+        | .MockBinaryNotFound
+        | .Proto(_)
+        | .Doc(.InvalidField { .. })
+        | .Doc(.InvalidProjectName { .. }) => .InvalidSkill,
+        .Doc(_) | .Io { .. } => .IoError,
+    }
+    reg.warnings_list.push(PluginWarning {
+        source,
+        path: skill_path.clone(),
+        code,
+        message: err.message(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Canonical compact JSON writers matching Rust serde_json field order
+// ---------------------------------------------------------------------------
+
+/// Encodes `LoadedPlugin` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_loaded_plugin(p: LoadedPlugin, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("manifest")
+    zonda.presets.write_plugin_manifest(p.manifest, mut w)
+    w.field_str("source", p.source.as_str())
+    w.key("manifest_path")
+    match p.manifest_path {
+        .Some(path) => w.str(path),
+        .None => w.null(),
+    }
+    w.end_object()
+}
+
+/// Encodes `ResolvedPlatformPreset` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_resolved_platform_preset(r: ResolvedPlatformPreset, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("preset")
+    zonda.presets.write_platform_preset(r.preset, mut w)
+    w.field_str("plugin_id", r.plugin_id)
+    w.field_str("source", r.source.as_str())
+    w.end_object()
+}
+
+/// Encodes `ResolvedMediaTool` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_resolved_media_tool(r: ResolvedMediaTool, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("tool")
+    try { w.raw(r.tool.to_json_str())? } catch { std.json.Bad { .. } => w.null() }
+    w.field_str("plugin_id", r.plugin_id)
+    w.field_str("source", r.source.as_str())
+    w.end_object()
+}
+
+/// Encodes `ResolvedCaptionStyle` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_resolved_caption_style(r: ResolvedCaptionStyle, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("preset")
+    zonda.caption_styles.write_caption_style_preset(r.preset, mut w)
+    w.field_str("plugin_id", r.plugin_id)
+    w.field_str("source", r.source.as_str())
+    if r.manifest_path is .Some(p) { w.field_str("manifest_path", p) }
+    w.end_object()
+}
+
+/// Encodes `PluginWarning` to canonical compact JSON matching Rust `serde_json`.
+pub fn write_plugin_warning(warn: PluginWarning, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("source", warn.source.as_str())
+    w.field_str("path", warn.path)
+    w.field_str("code", warn.code.as_str())
+    w.field_str("message", warn.message)
+    w.end_object()
+}

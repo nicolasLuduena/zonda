@@ -1,0 +1,824 @@
+// Bounded PNG mask validation, safe `O_NOFOLLOW` regular-file and cache-mask helpers,
+// temporary mask materialization, and bounded source/output image probing, ported from
+// `crates/zondad/src/inpaint.rs`, `crates/zondad/src/media_job.rs`, and `crates/zondad/src/media_tool.rs`.
+namespace zonda.mask
+
+const MAX_IMAGE_DECODE_CHUNKS: u64 = zonda.doc.MAX_COPY_IMPORT_BYTES / 2 + 1
+const MAX_IMAGE_DECODE_PIXELS: u64 = MAX_IMAGE_DECODE_ALLOC_BYTES / 4
+
+priv fn bytes_start_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn bytes_match_at(bytes: [u8], at: u64, prefix: [u8]) -> bool {
+    if at > bytes.len() || bytes.len() - at < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[at + i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn read_be32(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len() || bytes.len() - at < 4 { return .None }
+    .Some(
+        (bytes[at].to_u32() << 24)
+            | (bytes[at + 1].to_u32() << 16)
+            | (bytes[at + 2].to_u32() << 8)
+            | bytes[at + 3].to_u32(),
+    )
+}
+
+priv fn join_path(dir: str, child: str) -> str {
+    if dir.ends_with("/") { "$dir$child" } else { "$dir/$child" }
+}
+
+priv fn path_starts_with(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let normalized = "${root[..end]}"
+    if normalized == "/" {
+        path.starts_with("/")
+    } else if path == normalized {
+        true
+    } else {
+        path.starts_with("$normalized/")
+    }
+}
+
+priv fn canonicalize_mask_path(path: str) -> str needs { std.sys.Fs } fails { MaskError } {
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { err => fail mask_io_error(path, err) }
+    let _ = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        err => fail mask_io_error(path, err)
+    }
+    resolved
+}
+
+/// Parses PNG `IHDR` and pre-`IDAT` info chunks stopping at the `IDAT` chunk header (without
+/// requiring the `IDAT` payload to be complete), matching `png::Decoder::read_info()` inside
+/// Rust's `ImageReader::into_dimensions()`. Returns `(width, height, native_bytes_per_pixel)`.
+priv fn parse_png_info_header(bytes: [u8]) -> Option<(u32, u32, u64)> {
+    if bytes.len() < 33 { return .None }
+    if !bytes_start_with(bytes, MASK_PNG_SIG) { return .None }
+    let .Some(ihdr_len) = read_be32(bytes, 8) else { return .None }
+    if ihdr_len != 13u32 || !bytes_match_at(bytes, 12, b"IHDR") { return .None }
+    let .Some(ihdr_crc) = read_be32(bytes, 29) else { return .None }
+    if ihdr_crc != std.hash.crc32(bytes[12..29]) { return .None }
+
+    let .Some(w) = read_be32(bytes, 16) else { return .None }
+    let .Some(h) = read_be32(bytes, 20) else { return .None }
+    if w == 0u32 || h == 0u32 || w > 0x7FFF_FFFFu32 || h > 0x7FFF_FFFFu32 { return .None }
+
+    let depth = bytes[24]
+    let color = bytes[25]
+    let comp = bytes[26]
+    let filt = bytes[27]
+    let interlace = bytes[28]
+    if comp != 0u8 || filt != 0u8 || interlace > 1u8 { return .None }
+
+    let valid_depth = match color {
+        0u8 => depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8 || depth == 16u8,
+        2u8 | 4u8 | 6u8 => depth == 8u8 || depth == 16u8,
+        3u8 => depth == 1u8 || depth == 2u8 || depth == 4u8 || depth == 8u8,
+        _ => false,
+    }
+    if !valid_depth { return .None }
+
+    let channels: u64 = match color {
+        0u8 => 1,
+        2u8 => 3,
+        3u8 => 3,
+        4u8 => 2,
+        6u8 => 4,
+        _ => return .None,
+    }
+    let sample_bytes: u64 = if depth == 16u8 { 2 } else { 1 }
+    let native_bpp = channels * sample_bytes
+
+    // Scan chunks until the first `IDAT` chunk header (or fail if `IEND`/EOF/bad chunk arrives first).
+    let at: u64 = 33
+    let chunks: u64 = 0
+    let saw_plte = false
+    let saw_trns = false
+    while at < bytes.len() {
+        chunks += 1
+        if chunks > MAX_IMAGE_DECODE_CHUNKS { return .None }
+        if bytes.len() - at < 8 { return .None }
+        let .Some(len_u32) = read_be32(bytes, at) else { return .None }
+        let len = len_u32.to_u64()
+        if len >= 0x8000_0000u64 { return .None }
+        for ci in 0..4u64 {
+            let c = bytes[at + 4 + ci]
+            if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { return .None }
+        }
+        if bytes_match_at(bytes, at + 4, b"IDAT") {
+            if color == 3u8 && !saw_plte { return .None }
+            return .Some((w, h, native_bpp))
+        }
+        if bytes_match_at(bytes, at + 4, b"IHDR") || bytes_match_at(bytes, at + 4, b"IEND") {
+            return .None
+        }
+        let payload = at + 8
+        if bytes.len() - payload < len + 4 { return .None }
+        let crc_at = payload + len
+        let .Some(want_crc) = read_be32(bytes, crc_at) else { return .None }
+        if bytes_match_at(bytes, at + 4, b"PLTE") {
+            if saw_plte || saw_trns || len == 0 || len % 3 != 0 || len > 768 { return .None }
+            if want_crc != std.hash.crc32(bytes[at + 4..crc_at]) { return .None }
+            saw_plte = true
+        } else if bytes_match_at(bytes, at + 4, b"tRNS") {
+            if saw_trns { return .None }
+            if want_crc != std.hash.crc32(bytes[at + 4..crc_at]) { return .None }
+            saw_trns = true
+        } else if (bytes[at + 4] & 0x20u8) == 0u8 {
+            // Unknown critical chunk.
+            return .None
+        }
+        at = crc_at + 4
+    }
+    .None
+}
+
+/// Slices a PNG right after its last complete consecutive `IDAT` chunk and appends a canonical
+/// `IEND` chunk. Matches Rust `png::Decoder::next_frame()`, which stops once all scanlines are
+/// decoded from `IDAT` without requiring a complete trailing `IEND` chunk or exact EOF after `IDAT`.
+priv fn png_trimmed_to_idat_with_iend(bytes: [u8]) -> Option<Vec<u8>> {
+    if bytes.len() < 33 { return .None }
+    let at: u64 = 33
+    let chunks: u64 = 0
+    let saw_idat = false
+    let idat_end: u64 = 0
+    while at < bytes.len() {
+        chunks += 1
+        if chunks > MAX_IMAGE_DECODE_CHUNKS { return .None }
+        if bytes.len() - at < 8 { break }
+        let .Some(len_u32) = read_be32(bytes, at) else { break }
+        let len = len_u32.to_u64()
+        if len >= 0x8000_0000u64 { break }
+        let payload = at + 8
+        if bytes.len() - payload < len + 4 { break }
+        let next = payload + len + 4
+        if bytes_match_at(bytes, at + 4, b"IDAT") {
+            saw_idat = true
+            idat_end = next
+        } else if saw_idat {
+            break
+        }
+        at = next
+    }
+    if !saw_idat { return .None }
+    // Rust's `png::Decoder::next_frame()` reads the 8-byte `IEND` chunk header (`len == 0` + `"IEND"`)
+    // after the final `IDAT` chunk, stopping before verifying `IEND`'s trailing 4-byte CRC.
+    if bytes.len() - idat_end < 8 { return .None }
+    let .Some(iend_len) = read_be32(bytes, idat_end) else { return .None }
+    if iend_len != 0u32 || !bytes_match_at(bytes, idat_end + 4, b"IEND") { return .None }
+    let out = std.bytes.Bytes.with_capacity(idat_end + 12)
+    out.push_bytes(bytes[0..idat_end])
+    out.push_u32_be(0u32)
+    out.push_bytes(b"IEND")
+    out.push_u32_be(0xAE42_6082u32)
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Validates PNG mask bytes against expected `(expected_width, expected_height)` and
+/// `MAX_IMAGE_DECODE_ALLOC_BYTES`, matching `crates/zondad/src/inpaint.rs::validate_png_mask_bytes`.
+pub fn validate_png_mask_bytes(
+    bytes: [u8],
+    expected_width: u32,
+    expected_height: u32,
+) fails { MaskError } {
+    if !bytes_start_with(bytes, MASK_PNG_SIG) {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path does not contain a valid PNG signature",
+        }
+    }
+
+    // Header check BEFORE decoding pixels to prevent decompression bombs.
+    let .Some((w, h, native_bpp)) = parse_png_info_header(bytes) else {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path dimensions exceed expected bounds or PNG header is invalid",
+        }
+    }
+
+    // Match Rust `ImageReader::limits(bounded_image_limits(expected_width, expected_height)).into_dimensions()`:
+    // dimensions strictly exceeding expected bounds fail at the header/limits check first, while
+    // smaller mismatched dimensions fail with the explicit dimension mismatch error.
+    if w > expected_width || h > expected_height {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path dimensions exceed expected bounds or PNG header is invalid",
+        }
+    }
+    let native_bytes = w.to_u64().saturating_mul(h.to_u64()).saturating_mul(native_bpp)
+    if native_bytes > MAX_IMAGE_DECODE_ALLOC_BYTES {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path dimensions exceed expected bounds or PNG header is invalid",
+        }
+    }
+    if w != expected_width || h != expected_height {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path dimensions do not match source image dimensions",
+        }
+    }
+
+    let max_pixels = expected_width.to_u64().saturating_mul(expected_height.to_u64())
+    let decode_caps = image.Caps {
+        max_pixels: if max_pixels < MAX_IMAGE_DECODE_PIXELS { max_pixels } else { MAX_IMAGE_DECODE_PIXELS },
+        max_chunks: MAX_IMAGE_DECODE_CHUNKS,
+    }
+    let decoded_res = try image.decode(bytes, decode_caps)
+    let decoded = match decoded_res {
+        .Ok(img) => img,
+        .Err(_) => {
+            let .Some(trimmed) = png_trimmed_to_idat_with_iend(bytes) else {
+                fail .InvalidMediaToolRequest {
+                    reason: "cache_mask_path could not be decoded as a bounded PNG image",
+                }
+            }
+            let retry_res = try image.decode(trimmed.view_of(), decode_caps)
+            match retry_res {
+                .Ok(img) => img,
+                .Err(_) => fail .InvalidMediaToolRequest {
+                    reason: "cache_mask_path could not be decoded as a bounded PNG image",
+                },
+            }
+        },
+    }
+    if decoded.w != expected_width || decoded.h != expected_height {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path dimensions do not match source image dimensions",
+        }
+    }
+}
+
+/// Opens a regular non-symlink file using `.ReadNonBlockNoFollow` + `stat_fd` to close symlink
+/// TOCTOU races and avoid blocking on FIFOs/pipes.
+pub fn open_regular_file_nofollow(path: str) -> (std.os.Fd, std.sys.Stat) needs { std.sys.Fs } fails { MaskError } {
+    let lstat = try { std.sys.Fs.stat(path)? } catch { err => fail mask_io_error(path, err) }
+    if lstat.kind is .Symlink {
+        fail .Doc(.PathTraversal { path: path.clone() })
+    }
+    if !(lstat.kind is .File) {
+        fail .NotAFile { path: path.clone() }
+    }
+
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        err => {
+            if mask_is_eloop(err) {
+                fail .Doc(.PathTraversal { path: path.clone() })
+            }
+            fail mask_io_error(path, err)
+        },
+    }
+    let meta = try { std.sys.Fs.stat_fd(fd)? } catch {
+        err => {
+            std.sys.Fs.close_quiet(move fd)
+            fail mask_io_error(path, err)
+        },
+    }
+    if !(meta.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail .NotAFile { path: path.clone() }
+    }
+    (fd, meta)
+}
+
+/// Reads a regular non-symlink file bounded strictly to `max_bytes`.
+pub fn read_regular_file_bounded(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { MaskError } {
+    let (fd, meta) = open_regular_file_nofollow(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if meta.len > max_bytes {
+        fail .PayloadTooLarge { actual: meta.len, max: max_bytes }
+    }
+
+    let cap = if meta.len < max_bytes { meta.len } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_limit = max_bytes.saturating_add(1)
+    let total: u64 = 0
+    while total < read_limit {
+        let want = read_limit - total
+        let got = try { std.sys.Fs.read_some_max(fd, mut buf, want)? } catch {
+            err => fail mask_io_error(path, err)
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail .PayloadTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    bytes
+}
+
+/// Resolves a caller-supplied `.zonda/cache/**/*.png` mask file path inside `project_dir`,
+/// rejecting symlinks at every path component and verifying canonical containment.
+pub fn resolve_checked_cache_mask_file(
+    project_dir: str,
+    relative_mask_path: str,
+) -> str needs { std.sys.Fs } fails { MaskError } {
+    let proj_meta = try { std.sys.Fs.stat(project_dir)? } catch {
+        err => fail mask_io_error(project_dir, err)
+    }
+    if proj_meta.kind is .Symlink {
+        fail .Doc(.PathTraversal { path: project_dir.clone() })
+    }
+    if !(proj_meta.kind is .Dir) {
+        fail .Doc(.NotADirectory { path: project_dir.clone() })
+    }
+    let canonical_project = canonicalize_mask_path(project_dir)?
+
+    let expected_prefix = "${zonda.doc.INTERNALS_DIR_NAME}/$CACHE_DIR_NAME/"
+    let .Some(rel_under_cache) = strip_prefix_opt(relative_mask_path, expected_prefix) else {
+        fail .InvalidMediaToolRequest {
+            reason: "cache_mask_path must reside strictly under .zonda/cache/",
+        }
+    }
+
+    let internals_dir = join_path(canonical_project, zonda.doc.INTERNALS_DIR_NAME)
+    let internals_meta = try { std.sys.Fs.stat(internals_dir)? } catch {
+        err => fail mask_io_error(internals_dir, err)
+    }
+    if internals_meta.kind is .Symlink || !(internals_meta.kind is .Dir) {
+        fail .Doc(.PathTraversal { path: internals_dir.clone() })
+    }
+
+    let cache_dir = join_path(internals_dir, CACHE_DIR_NAME)
+    let cache_meta = try { std.sys.Fs.stat(cache_dir)? } catch {
+        err => fail mask_io_error(cache_dir, err)
+    }
+    if cache_meta.kind is .Symlink || !(cache_meta.kind is .Dir) {
+        fail .Doc(.PathTraversal { path: cache_dir.clone() })
+    }
+    let canonical_cache = canonicalize_mask_path(cache_dir)?
+
+    let current = canonical_cache.clone()
+    let segments = rel_under_cache.split("/")
+    let seg_count = segments.len()
+    for idx in 0..seg_count {
+        let seg = segments[idx]
+        current = join_path(current, seg)
+        let meta = try { std.sys.Fs.stat(current)? } catch {
+            err => fail mask_io_error(current, err)
+        }
+        if meta.kind is .Symlink {
+            fail .Doc(.PathTraversal { path: current.clone() })
+        }
+        let is_last = idx + 1 == seg_count
+        if is_last {
+            if !(meta.kind is .File) {
+                fail .NotAFile { path: current.clone() }
+            }
+        } else if !(meta.kind is .Dir) {
+            fail .Doc(.NotADirectory { path: current.clone() })
+        }
+    }
+
+    let canonical_file = canonicalize_mask_path(current)?
+    if !path_starts_with(canonical_file, canonical_cache) {
+        fail .Doc(.PathTraversal { path: canonical_file.clone() })
+    }
+    canonical_file
+}
+
+/// Validates and reads a caller-provided `.zonda/cache/**/*.png` mask file without following symlinks.
+pub fn read_checked_cache_mask(
+    project_dir: str,
+    relative_mask_path: str,
+    expected_width: u32,
+    expected_height: u32,
+) -> Vec<u8> needs { std.sys.Fs } fails { MaskError } {
+    let canonical_file = resolve_checked_cache_mask_file(project_dir, relative_mask_path)?
+    let bytes = read_regular_file_bounded(canonical_file, zonda.doc.MAX_COPY_IMPORT_BYTES)?
+    validate_png_mask_bytes(bytes.view_of(), expected_width, expected_height)?
+    bytes
+}
+
+/// The directory `child_name` strictly inside `canonical_parent`, if there is one. Anything else of
+/// that name fails.
+priv fn existing_checked_subdir(
+    canonical_parent: str,
+    child_name: str,
+) -> Option<str> needs { std.sys.Fs } fails { MaskError } {
+    let existing = try { zonda.doc.verify_existing_child_within_root(canonical_parent, child_name)? } catch {
+        de => fail .Doc(de)
+    }
+    let .Some(path) = existing else { return .None }
+    let st = try { std.sys.Fs.stat(path)? } catch { err => fail mask_io_error(path, err) }
+    if !(st.kind is .Dir) {
+        fail .Doc(.NotADirectory { path: path.clone() })
+    }
+    if !path_starts_with(path, canonical_parent) {
+        fail .Doc(.PathTraversal { path: path.clone() })
+    }
+    .Some(path)
+}
+
+/// Ensures `child_name` exists as a non-symlink directory strictly inside `canonical_parent`.
+pub fn ensure_checked_subdir(
+    canonical_parent: str,
+    child_name: str,
+) -> str needs { std.sys.Fs } fails { MaskError } {
+    match existing_checked_subdir(canonical_parent, child_name)? {
+        .Some(path) => path,
+        .None => {
+            let dir = join_path(canonical_parent, child_name)
+            let made = try std.sys.Fs.create_dir_mode(dir, 493u32)
+            if made is .Err(err) {
+                // Another job may have made it since. Then it is checked like one that was there.
+                if err.kind is .Exists && existing_checked_subdir(canonical_parent, child_name)? is .Some(path) {
+                    return path
+                }
+                fail mask_io_error(dir, err)
+            }
+            let canonical = canonicalize_mask_path(dir)?
+            if !path_starts_with(canonical, canonical_parent) {
+                fail .Doc(.PathTraversal { path: canonical.clone() })
+            }
+            canonical
+        },
+    }
+}
+
+priv fn sanitize_ext(ext: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    let count: u64 = 0
+    for i in 0..ext.len() {
+        if count >= 16 { break }
+        let b = ext.byte(i)
+        if is_ascii_alnum(b) {
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32u8)
+            } else {
+                out.push_byte(b)
+            }
+            count += 1
+        }
+    }
+    if count == 0 { return "bin" }
+    try { out.to_str()? } catch { std.Malformed { .. } => "bin" }
+}
+
+priv fn format_hex8(v: u32) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(8)
+    let shift: u32 = 28
+    for _ in 0..8u64 {
+        let nibble = ((v >> shift) & 0xFu32).to_u64()
+        out.push_byte(digits[nibble])
+        if shift >= 4 { shift -= 4 }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "00000000" }
+}
+
+/// Naming specification for a temporary file created under `<project>/.zonda/cache/<subdir>/`.
+@derive(Eq, Show)
+pub struct CacheTempSpec {
+    pub subdir: str
+    pub prefix: str
+    pub ext: str
+}
+
+/// Allocates a validated unique temporary file path under `<canonical_project_dir>/.zonda/cache/<subdir>/`,
+/// verifying that the project directory and `zonda.json` exist and are not symlinks before creating
+/// any cache subdirectories.
+pub fn allocate_checked_cache_temp_path(
+    canonical_project_dir: str,
+    spec: CacheTempSpec,
+) -> str needs { std.sys.Fs } fails { MaskError } {
+    let dir_meta = try { std.sys.Fs.stat(canonical_project_dir)? } catch {
+        err => fail mask_io_error(canonical_project_dir, err)
+    }
+    if dir_meta.kind is .Symlink {
+        fail .Doc(.PathTraversal { path: canonical_project_dir.clone() })
+    }
+    if !(dir_meta.kind is .Dir) {
+        fail .Doc(.NotADirectory { path: canonical_project_dir.clone() })
+    }
+    let manifest_path = join_path(canonical_project_dir, zonda.doc.PROJECT_FILE_NAME)
+    let manifest_meta = try { std.sys.Fs.stat(manifest_path)? } catch {
+        err => fail mask_io_error(manifest_path, err)
+    }
+    if manifest_meta.kind is .Symlink {
+        fail .Doc(.PathTraversal { path: manifest_path.clone() })
+    }
+    if !(manifest_meta.kind is .File) {
+        fail .NotAFile { path: manifest_path.clone() }
+    }
+
+    let internals = ensure_checked_subdir(canonical_project_dir, zonda.doc.INTERNALS_DIR_NAME)?
+    let cache_dir = ensure_checked_subdir(internals, CACHE_DIR_NAME)?
+    let target_dir = ensure_checked_subdir(cache_dir, spec.subdir)?
+
+    let safe_ext = sanitize_ext(spec.ext)
+    let (pid, seed) = std.sys.Fs.temp_seed(spec.prefix)
+    let rng = std.rand.seeded(seed)
+    let suffix = format_hex8(rng.next().to_u32())
+    let path = join_path(target_dir, "${spec.prefix}-$pid-$seed-$suffix.$safe_ext")
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { de => fail .Doc(de) }
+    path
+}
+
+/// Atomically creates a brand-new private (`0o600`) file without following symlinks and writes `bytes`.
+pub fn write_new_file_exclusive_nofollow(
+    path: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { MaskError } {
+    // Reject an existing symlink explicitly as `Doc.PathTraversal` before exclusive create.
+    let pre = try std.sys.Fs.stat(path)
+    if pre is .Ok(st) {
+        if st.kind is .Symlink {
+            fail .Doc(.PathTraversal { path: path.clone() })
+        }
+    }
+    // `O_CREAT | O_EXCL` (mode 0o600 = 384) atomically refuses to follow any symlink at `path`.
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384u32)?
+    } catch {
+        err => {
+            if mask_is_eloop(err) {
+                fail .Doc(.PathTraversal { path: path.clone() })
+            }
+            fail mask_io_error(path, err)
+        },
+    }
+    let write_res = try std.sys.Fs.write_all(fd, bytes)
+    let close_res = try std.sys.Fs.close(move fd)
+    match write_res {
+        .Ok(_) => {},
+        .Err(err) => fail mask_io_error(path, err),
+    }
+    match close_res {
+        .Ok(_) => {},
+        .Err(err) => fail mask_io_error(path, err),
+    }
+}
+
+/// Handle to a daemon-created temporary mask PNG under `<project>/.zonda/cache/inpaint_masks/`.
+/// Call `cleanup(move handle)` (e.g. via `defer`) to remove the temporary file on completion or error.
+@derive(Eq, Show)
+pub struct TempInpaintMaskFile {
+    pub path: str
+}
+
+pub fn TempInpaintMaskFile.cleanup(move guard: TempInpaintMaskFile) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(guard.path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Materializes an `InpaintMask` (or pre-validated `CacheMaskPath` bytes) into a private
+/// daemon-managed temp PNG strictly under `<canonical_project_dir>/.zonda/cache/inpaint_masks/`.
+pub fn materialize_inpaint_mask_temp_file(
+    mask: InpaintMask,
+    move prefetched_cache_mask_bytes: Option<Vec<u8>>,
+    width: u32,
+    height: u32,
+    canonical_project_dir: str,
+    is_cancelled: () -> bool,
+) -> TempInpaintMaskFile needs { std.sys.Fs } fails { MaskError } {
+    if is_cancelled() {
+        fail .MediaJobCancelled
+    }
+    let png_bytes = if mask is .CacheMaskPath { .. } {
+        match move prefetched_cache_mask_bytes {
+            .Some(prefetched) => move prefetched,
+            .None => rasterize_inpaint_mask_png_cancellable(
+                mask,
+                width,
+                height,
+                canonical_project_dir,
+                is_cancelled,
+            )?,
+        }
+    } else {
+        rasterize_inpaint_mask_png_cancellable(
+            mask,
+            width,
+            height,
+            canonical_project_dir,
+            is_cancelled,
+        )?
+    }
+    if is_cancelled() {
+        fail .MediaJobCancelled
+    }
+
+    let mask_path = allocate_checked_cache_temp_path(
+        canonical_project_dir,
+        CacheTempSpec {
+            subdir: INPAINT_MASKS_CACHE_SUBDIR,
+            prefix: "mask",
+            ext: "png",
+        },
+    )?
+    write_new_file_exclusive_nofollow(mask_path, png_bytes.view_of())?
+    TempInpaintMaskFile { path: move mask_path }
+}
+
+/// Strictly read-only, header-only streaming probe of a source image's pixel dimensions
+/// (`1..=MAX_CANVAS_DIMENSION`), avoiding reading multi-megabyte files into RAM.
+pub fn probe_image_dimensions_bounded(path: str) -> (u32, u32) needs { std.sys.Fs } fails { MaskError } {
+    let (fd, meta) = open_regular_file_nofollow(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if meta.len == 0 || meta.len > zonda.doc.MAX_COPY_IMPORT_BYTES {
+        fail .InvalidMediaToolRequest {
+            reason: "source image byte size is empty or exceeds maximum allowed size",
+        }
+    }
+
+    // Read progressively starting with a 64 KiB header window so typical multi-MB images
+    // never load their full payload into RAM; expand only if metadata precedes frame header.
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    let limit = zonda.doc.MAX_COPY_IMPORT_BYTES
+    let caps = image.Caps {
+        max_pixels: MAX_IMAGE_DECODE_PIXELS,
+        max_chunks: MAX_IMAGE_DECODE_CHUNKS,
+    }
+    let chunk_target: u64 = 65_536
+    let eof = false
+    let detected = false
+    let probed_w: u32 = 0
+    let probed_h: u32 = 0
+
+    while !eof {
+        let want_total = if chunk_target < limit { chunk_target } else { limit }
+        while buf.len() < want_total {
+            let got = try {
+                std.sys.Fs.read_some_max(fd, mut buf, want_total - buf.len())?
+            } catch {
+                err => fail mask_io_error(path, err)
+            }
+            if got == 0 {
+                eof = true
+                break
+            }
+        }
+        if buf.len() == 0 {
+            fail .InvalidMediaToolRequest {
+                reason: "source image byte size is empty or exceeds maximum allowed size",
+            }
+        }
+        let view_bytes = buf.view_of()
+        if !has_known_image_signature(view_bytes) {
+            fail .InvalidMediaToolRequest {
+                reason: "source image format could not be detected",
+            }
+        }
+        // Fast header-only check for PNG IHDR (first 33 bytes) so huge PNGs don't read IDAT.
+        if bytes_start_with(view_bytes, MASK_PNG_SIG) {
+            if view_bytes.len() >= 33
+                && read_be32(view_bytes, 8) is .Some(13u32)
+                && bytes_match_at(view_bytes, 12, b"IHDR")
+            {
+                let crc = std.hash.crc32(view_bytes[12..29])
+                if read_be32(view_bytes, 29) is .Some(want_crc) && crc == want_crc {
+                    if read_be32(view_bytes, 16) is .Some(w) {
+                        if read_be32(view_bytes, 20) is .Some(h) {
+                            probed_w = w
+                            probed_h = h
+                            detected = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let inspected_probe = try image.inspect(view_bytes, caps)
+        match inspected_probe {
+            .Ok(header) => {
+                probed_w = header.w
+                probed_h = header.h
+                detected = true
+                break
+            },
+            .Err(.PixelLimit { w, h }) => {
+                if w > zonda.doc.MAX_CANVAS_DIMENSION || h > zonda.doc.MAX_CANVAS_DIMENSION {
+                    fail .InvalidMediaToolRequest {
+                        reason: "source image dimensions exceed allowed bounds",
+                    }
+                }
+                fail .InvalidMediaToolRequest {
+                    reason: "source image dimensions could not be read",
+                }
+            },
+            .Err(.Unsupported) => {
+                fail .InvalidMediaToolRequest {
+                    reason: "source image format could not be detected",
+                }
+            },
+            .Err(.Malformed) => {
+                if eof || buf.len() >= limit {
+                    fail .InvalidMediaToolRequest {
+                        reason: "source image dimensions could not be read",
+                    }
+                }
+                chunk_target = chunk_target.saturating_mul(4)
+            },
+        }
+    }
+
+    if !detected {
+        fail .InvalidMediaToolRequest {
+            reason: "source image dimensions could not be read",
+        }
+    }
+    if probed_w == 0
+        || probed_h == 0
+        || probed_w > zonda.doc.MAX_CANVAS_DIMENSION
+        || probed_h > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidMediaToolRequest {
+            reason: "source image dimensions exceed allowed bounds",
+        }
+    }
+    (probed_w, probed_h)
+}
+
+priv fn has_known_image_signature(bytes: [u8]) -> bool {
+    if bytes_start_with(bytes, MASK_PNG_SIG) { return true }
+    if bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 { return true }
+    if bytes.len() >= 12 && bytes_match_at(bytes, 0, b"RIFF") && bytes_match_at(bytes, 8, b"WEBP") { return true }
+    if bytes.len() >= 6 && (bytes_start_with(bytes, b"GIF87a") || bytes_start_with(bytes, b"GIF89a")) { return true }
+    if bytes.len() >= 2 && bytes[0] == 0x42u8 && bytes[1] == 0x4Du8 { return true }
+    if bytes.len() >= 4 && bytes_start_with(bytes, b"qoif") { return true }
+    false
+}
+
+/// Validates an edited image artifact produced by an `inpaint_edit` tool before importing it into
+/// `<project>/assets/`. Accepts only valid PNG, JPEG, or WebP images within dimension & byte limits.
+pub fn validate_inpaint_output_image(path: str) -> (u32, u32) needs { std.sys.Fs } fails { MaskError } {
+    let bytes = read_regular_file_bounded(path, zonda.doc.MAX_COPY_IMPORT_BYTES)?
+    if bytes.is_empty() {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool produced an empty image artifact",
+        }
+    }
+    let view_bytes = bytes.view_of()
+    let is_png = bytes_start_with(view_bytes, MASK_PNG_SIG)
+    let is_jpeg = view_bytes.len() >= 2 && view_bytes[0] == 0xFFu8 && view_bytes[1] == 0xD8u8
+    let is_webp = view_bytes.len() >= 12
+        && bytes_match_at(view_bytes, 0, b"RIFF")
+        && bytes_match_at(view_bytes, 8, b"WEBP")
+    if !is_png && !is_jpeg && !is_webp {
+        if has_known_image_signature(view_bytes) {
+            fail .InvalidMediaToolRequest {
+                reason: "inpaint_edit tool output must be PNG, JPEG, or WebP",
+            }
+        }
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output format could not be identified (expected PNG, JPEG, or WebP)",
+        }
+    }
+
+    let caps = image.Caps {
+        max_pixels: MAX_IMAGE_DECODE_PIXELS,
+        max_chunks: MAX_IMAGE_DECODE_CHUNKS,
+    }
+    let size: Option<(u32, u32)> = if is_png {
+        // Only the header: a PNG that breaks off after it has a size, and fails to decode below.
+        match parse_png_info_header(view_bytes) {
+            .Some((w, h, native_bpp)) if w.to_u64().saturating_mul(h.to_u64()).saturating_mul(native_bpp) <= MAX_IMAGE_DECODE_ALLOC_BYTES => .Some((w, h)),
+            _ => .None,
+        }
+    } else {
+        let inspected_out = try image.inspect(view_bytes, caps)
+        match inspected_out { .Ok(h) => .Some((h.w, h.h)), .Err(_) => .None }
+    }
+    let .Some((header_w, header_h)) = size else {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output image header dimensions exceed allowed bounds",
+        }
+    }
+    if header_w == 0
+        || header_h == 0
+        || header_w > zonda.doc.MAX_CANVAS_DIMENSION
+        || header_h > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output image dimensions exceed allowed bounds",
+        }
+    }
+    let decoded_out = try image.decode(view_bytes, caps)
+    let decoded = match decoded_out {
+        .Ok(img) => img,
+        .Err(_) => fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output failed bounded image decoding",
+        },
+    }
+    if decoded.w == 0
+        || decoded.h == 0
+        || decoded.w > zonda.doc.MAX_CANVAS_DIMENSION
+        || decoded.h > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidMediaToolRequest {
+            reason: "inpaint_edit tool output image dimensions exceed allowed bounds",
+        }
+    }
+    (decoded.w, decoded.h)
+}

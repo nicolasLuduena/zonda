@@ -1,0 +1,103 @@
+/// Removing a picture's background (`matte_segment`) and editing it inside a mask (`inpaint_edit`):
+/// two routes for the user's programs, and a tool of the same name for agents. The rules, the
+/// drawing of masks and the checks of files are in `zonda.mask`; this folder fits them into the
+/// jobs of `jobs/`, as `generate/` does for new pictures and videos.
+namespace zondad
+
+pub const MATTE_PATH: str = "/v1/media-jobs/matte-segment"
+pub const INPAINT_PATH: str = "/v1/media-jobs/inpaint"
+const MATTE_TOOL: str = "matte_segment"
+const INPAINT_TOOL: str = "inpaint_edit"
+
+pub fn mask_jobs() -> Group { Group { name: "mask_jobs", paths: [MATTE_PATH, INPAINT_PATH] } }
+
+/// Works out what a `POST` to one of the two paths asks for.
+fn plan_mask_start(path: str, body: [u8], settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    if path == MATTE_PATH {
+        let read = try read_matte_start(body)
+        return match move read {
+            .Ok(start) => plan_matte(JobPlace { project_dir: start.project_dir, config_dir: start.config_dir }, start.request, settings)?,
+            .Err(e) => .Refuse(e.to_reply()),
+        }
+    }
+    let read = try read_inpaint_start(body)
+    match move read {
+        .Ok(start) => plan_inpaint(JobPlace { project_dir: start.project_dir, config_dir: start.config_dir }, start.request, settings)?,
+        .Err(e) => .Refuse(e.to_reply()),
+    }
+}
+
+// ---- Reading ----
+
+fn matte_request_fields() -> Vec<str> { ["asset_id", "composition_id", "page_id", "layer_id", "tool_id", "foreground_hint", "apply_mode"] }
+fn inpaint_request_fields() -> Vec<str> { ["asset_id", "composition_id", "page_id", "layer_id", "tool_id", "mask", "prompt", "seed", "apply_mode"] }
+
+/// Reads the body of [[MATTE_PATH]], where the request's fields stand beside the project's.
+fn read_matte_start(body: [u8]) -> TypedStart<zonda.mask.MatteSegmentRequest> fails { EditError } {
+    let text = bounded_text(body)?
+    try {
+        let known = matte_request_fields()
+        known.push("project_dir")
+        known.push("config_dir")
+        let fields = raw_fields(text, known, ["project_dir"])?
+        let project_dir = text_field(fields, "project_dir")?
+        let config_dir = text_field_if_any(fields, "config_dir")?
+        let _ = fields.remove("project_dir")
+        let _ = fields.remove("config_dir")
+        let request = try { zonda.mask.MatteSegmentRequest.from_json_str(raw_object(fields))? } catch { e => fail malformed_body(proto_detail(e)) }
+        TypedStart { project_dir, config_dir, request }
+    } catch { e => fail bad_json(e) }
+}
+
+/// Reads the body of [[INPAINT_PATH]], where the request is an object of its own.
+fn read_inpaint_start(body: [u8]) -> TypedStart<zonda.mask.InpaintEditRequest> fails { EditError } {
+    let text = bounded_text(body)?
+    try {
+        let fields = raw_fields(text, ["project_dir", "request", "config_dir"], ["project_dir", "request"])?
+        let raw = fields.get_cloned("request") ?? ""
+        if !raw.starts_with("{") { fail malformed_body("invalid type: ${serde_kind(raw)}, expected struct InpaintEditRequest") }
+        let request = try { zonda.mask.InpaintEditRequest.from_json_str(raw)? } catch { e => fail malformed_body(proto_detail(e)) }
+        TypedStart { project_dir: text_field(fields, "project_dir")?, config_dir: text_field_if_any(fields, "config_dir")?, request }
+    } catch { e => fail bad_json(e) }
+}
+
+/// What is wrong with some JSON, without the words around it.
+fn proto_detail(e: zonda.proto.ProtoError) -> str {
+    match e {
+        .MalformedJson { detail, .. } => detail.clone(),
+        .Doc(.MalformedJson { detail, .. }) => detail.clone(),
+        other => other.message(),
+    }
+}
+
+// ---- Agents ----
+
+/// [[plan_agent_job]] for the two tools here. A cutout is worth waiting for; an edit is worth a job
+/// id at once.
+fn plan_agent_mask_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let matte = tool == MATTE_TOOL
+    let allowed: Vec<str> = if matte { matte_request_fields() } else { inpaint_request_fields() }
+    allowed.push("project_dir")
+    args.only(allowed)?
+    let project = canonical_if_there(caller.project(asked)?)
+    let fields = args.fields.clone()
+    let _ = fields.remove("project_dir")
+    // As in Rust, what is wrong first in the order of the names is told.
+    let json = as_value(raw_object(fields), false)
+    let place = JobPlace { project_dir: project.clone() }
+
+    let planned = if matte {
+        let request = try { zonda.mask.MatteSegmentRequest.from_json_str(json)? } catch { e => fail Failure { message: "invalid matte_segment arguments: ${proto_detail(e)}" } }
+        try { request.validate()? } catch { e => fail Failure { message: e.message() } }
+        try plan_matte(place, request, settings)
+    } else {
+        let request = try { zonda.mask.InpaintEditRequest.from_json_str(json)? } catch { e => fail Failure { message: "invalid inpaint_edit request: ${proto_detail(e)}" } }
+        try plan_inpaint(place, request, settings)
+    }
+    match move planned {
+        .Ok(.Start(spec)) => .Job { id: id.clone(), project, spec, waits: matte },
+        .Ok(_) => .Rust { project },
+        .Err(e) => fail Failure { message: if e.to_agent != "" { e.to_agent } else { job_refusal(e.message) } },
+    }
+}

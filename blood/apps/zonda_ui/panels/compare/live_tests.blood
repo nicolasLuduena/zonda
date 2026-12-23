@@ -1,0 +1,120 @@
+/// `headless_turn_receipt_compare_overlay_and_guarded_undo_turn_e2e` from
+/// `crates/zonda-ui/tests/acceptance_turn_diff_ui.rs`: the whole app on a real daemon with the mock
+/// agent. Needs `ZONDA_DAEMON_BIN` and `ZONDA_MOCK_ACP_BIN`; without them the test says so and passes.
+///
+/// Its third part, Undo with unsaved copy docs, needs the editor of U11 and isn't here.
+namespace zonda_ui.panels.compare
+
+priv const CAPTION: str = "# Launch Caption\n\nOriginal launch copy before AI turn.\n"
+
+priv const LIVE_PROJECT: str = """
+    {"schema_version":1,"title":"Turn Diff UI Studio","created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:00Z",
+     "compositions":{"comp-main":{"id":"comp-main","name":"Main Comp","body":{"kind":"static","pages":[
+       {"id":"page-1","name":"Original Slide 1","width":320,"height":240,"background":{"r":0.08,"g":0.13,"b":0.23,"a":1.0},"layers":[]}]}}},
+     "deliverables":{"deliv-main":{"id":"deliv-main","name":"Launch Poster","composition_id":"comp-main","format":"png","width":320,"height":240,
+       "copy_docs":[{"id":"copy-caption","title":"Launch Caption","path":"docs/caption.md","language":"en"}]}}}
+    """
+
+/// Plays `script` in the thread `thread_id` and leaves the trees NAME.0.json and on, then NAME.json.
+priv fn run_live(root: str, project: str, name: str, thread_id: str, prompt: str, script: str, trees: str, at: str) -> u8
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, probe.Refused } {
+    let script_path = std.path.join(root, "$name-script.json")
+    std.sys.write_text(script_path, script)?
+    let args: Vec<str> = ["--script", script_path, "--tree", std.path.join(root, "$name.json"), "--fps", "120", "--at", at.clone()]
+    if trees != "" { args.push("--tree-at"); args.push(trees.clone()) }
+    let rest: Vec<str> = [
+        "--runtime-dir", std.path.join(root, "runtime"), "--config-dir", std.path.join(root, "config"), "--projects-dir", std.path.join(root, "ZondaProjects")
+        "--project", project.clone(), "--layout", "chat-first", "--locale", "en", "--chat-profile", "mock", "--chat-thread", thread_id.clone()
+    ]
+    if prompt != "" { rest.push("--chat-prompt"); rest.push(prompt.clone()) }
+    zonda_ui.run_shell(probe.Plan { rest: move rest, ..probe.Plan.parse(args)? })
+}
+
+priv fn save_live_project(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(dir, "docs"))?
+    std.sys.write_text(std.path.join(dir, "zonda.json"), LIVE_PROJECT)?
+    std.sys.write_text(std.path.join(dir, "docs/caption.md"), CAPTION)?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn live_tree(root: str, name: str) -> probe.Tree needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, probe.Refused } {
+    let t = probe.Tree.parse(std.sys.Fs.read_text(std.path.join(root, "$name.json"))?)?
+    assert t.warnings == []
+    t
+}
+
+priv fn mode_text(t: probe.Tree) -> str { if t.find(VIEWPORT_COMPARE_MODE_LABEL_KEY) is .Some(e) { e.text ?? "" } else { "" } }
+
+test "live: a turn's receipt, comparing it, a turn that changes nothing, and Undo with its guard" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        if (std.sys.Env.var("ZONDA_DAEMON_BIN") ?? "") == "" || (std.sys.Env.var("ZONDA_MOCK_ACP_BIN") ?? "") == "" {
+            std.sys.Stdio.eprintln("skipped: set ZONDA_DAEMON_BIN and ZONDA_MOCK_ACP_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-compare-live-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        defer {
+            let info = try zonda.client.DiscoveryInfo.read_from_dir(std.path.join(root, "runtime"))
+            if info is .Ok(at) {
+                let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+                if client is .Ok(c) { let _ = try c.shutdown() }
+            }
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+        let project = save_live_project(std.path.join(root, "ZondaProjects/turn-diff-studio"))?
+        let notes = std.path.join(project, "docs/notes.md")
+
+        // 1. A turn that changes the project: receipt, comparison, the other view, and out again.
+        assert run_live(root, project, "compare", "thread-diff", "[mcp-edit] Update slide title and launch copy", """
+            [{"t": 0.04, "type": "tap", "key": "chat-send-btn", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.10, "type": "move", "key": "chat-turn-receipt-0", "wait_s": 15.0},
+             {"t": 0.16, "type": "tap", "key": "chat-turn-compare-btn-0", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.22, "type": "move", "key": "viewport-compare-divider", "wait_s": 10.0},
+             {"t": 0.28, "type": "tap", "key": "viewport-compare-toggle-btn", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.36, "type": "tap", "key": "viewport-compare-exit-btn", "hold": 0.02, "wait_s": 5.0}]
+            """, "0.12,0.24,0.32", "0.42")? == 0
+        let receipt = live_tree(root, "compare.0")?
+        for key in ["chat-turn-receipt-0", "chat-turn-receipt-rev-0", "chat-turn-receipt-summary-0", "chat-turn-compare-btn-0", "chat-turn-undo-btn-0"] { assert receipt.find(key) is .Some(_) }
+        assert receipt.find(VIEWPORT_COMPARE_OVERLAY_KEY) is .None
+        let split = live_tree(root, "compare.1")?
+        for key in [VIEWPORT_COMPARE_OVERLAY_KEY, VIEWPORT_COMPARE_BAR_KEY, VIEWPORT_COMPARE_MODE_LABEL_KEY, VIEWPORT_COMPARE_DIVIDER_KEY, VIEWPORT_COMPARE_TOGGLE_BTN_KEY, VIEWPORT_COMPARE_EXIT_BTN_KEY] { assert split.find(key) is .Some(_) }
+        let toggled = live_tree(root, "compare.2")?
+        assert toggled.find(VIEWPORT_COMPARE_OVERLAY_KEY) is .Some(_) && mode_text(split) != "" && mode_text(toggled) != mode_text(split)
+        assert live_tree(root, "compare")?.find(VIEWPORT_COMPARE_OVERLAY_KEY) is .None
+        assert std.sys.Fs.exists(notes)?
+
+        // 2. A turn that only reads leaves no receipt. In a project without a thread: with one there, the
+        // chat sends the prompt to it instead of starting `--chat-thread`, as Rust would.
+        let fresh = save_live_project(std.path.join(root, "ZondaProjects/readonly-studio"))?
+        assert run_live(root, fresh, "readonly", "thread-readonly", "[mcp-inspect-only] Inspect only", """
+            [{"t": 0.04, "type": "tap", "key": "chat-send-btn", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.12, "type": "move", "key": "chat-turn-status-completed-0", "wait_s": 15.0}]
+            """, "", "0.20")? == 0
+        let readonly = live_tree(root, "readonly")?
+        assert readonly.find("chat-turn-status-completed-0") is .Some(_) && readonly.find("chat-turn-receipt-0") is .None
+
+        // 4. While the agent works, Undo says why it won't.
+        assert run_live(root, project, "busy", "thread-diff", "[slow] active turn guard check", """
+            [{"t": 0.04, "type": "tap", "key": "chat-send-btn", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.10, "type": "move", "key": "chat-cancel-btn", "wait_s": 10.0},
+             {"t": 0.14, "type": "tap", "key": "chat-turn-undo-btn-0", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.24, "type": "tap", "key": "chat-cancel-btn", "hold": 0.02, "wait_s": 5.0},
+             {"t": 0.30, "type": "move", "key": "chat-send-btn", "wait_s": 10.0}]
+            """, "0.20", "0.36")? == 0
+        let _ = live_tree(root, "busy")?
+        let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+        let guard = zonda_ui.panels.chat.localize_turn_undo_guard(desk, .AgentTurnRunning) ?? "?"
+        let said = false
+        for e in live_tree(root, "busy.0")?.elements { if (e.text ?? "").contains(guard) || (e.label ?? "").contains(guard) { said = true } }
+        assert said && std.sys.Fs.exists(notes)?
+
+        // 5. Undo puts everything back as it was before the turn.
+        assert run_live(root, project, "undo", "thread-diff", "", "[{\"t\": 0.06, \"type\": \"tap\", \"key\": \"chat-turn-undo-btn-0\", \"hold\": 0.02, \"wait_s\": 5.0}]", "", "0.40")? == 0
+        let _ = live_tree(root, "undo")?
+        assert std.sys.Fs.read_text(std.path.join(project, "docs/caption.md"))? == CAPTION && !std.sys.Fs.exists(notes)?
+    }
+}

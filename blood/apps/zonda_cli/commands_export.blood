@@ -1,0 +1,504 @@
+// Static image export, timed MP4 export, and single-frame PNG rendering, ported from
+// `TopCommand::Export` and `TopCommand::RenderFrame` in `crates/zonda/src/main.rs`.
+namespace zonda_cli
+
+priv fn run_export(
+    png: bool,
+    jpg: bool,
+    webp: bool,
+    pdf: bool,
+    mp4: bool,
+    project: str,
+    deliverable: Option<str>,
+    composition: Option<str>,
+    out: Option<str>,
+    out_dir: Option<str>,
+    json: bool,
+) -> () needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    export.ExportControl,
+    export.ExportFastFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe,
+} fails { CliError } {
+    let format: zonda.doc.ExportFormat = select_export_format(png, jpg, webp, pdf, mp4)?
+    if deliverable is .Some(_) && composition is .Some(_) {
+        fail CliError.ConflictingRenderTarget
+    }
+    // Dropped feature #212: refuse PDF cleanly before touching the Project or creating files.
+    if format is .Pdf {
+        fail CliError.UnsupportedFeature { feature: "PDF export" }
+    }
+
+    let doc: zonda.doc.Project = try { zonda.doc.load_project_dir(project)? } catch {
+        e => fail CliError.Doc(e),
+    }
+    let canonical_dir: str = try { zonda.doc.canonicalize_existing(project)? } catch {
+        e => fail CliError.Doc(e),
+    }
+
+    if format is .Mp4 {
+        run_mp4_export(
+            canonical_dir,
+            doc,
+            deliverable,
+            composition,
+            out,
+            out_dir,
+            json,
+        )?
+    } else {
+        run_static_export_cli(
+            canonical_dir,
+            doc,
+            deliverable,
+            composition,
+            format,
+            out,
+            out_dir,
+            json,
+        )?
+    }
+    ()
+}
+
+priv fn select_export_format(
+    png: bool,
+    jpg: bool,
+    webp: bool,
+    pdf: bool,
+    mp4: bool,
+) -> zonda.doc.ExportFormat fails { CliError } {
+    let selected: u64 = 0u64
+    let format: zonda.doc.ExportFormat = .Png
+    if png {
+        selected += 1u64
+        format = .Png
+    }
+    if jpg {
+        selected += 1u64
+        format = .Jpg
+    }
+    if webp {
+        selected += 1u64
+        format = .Webp
+    }
+    if pdf {
+        selected += 1u64
+        format = .Pdf
+    }
+    if mp4 {
+        selected += 1u64
+        format = .Mp4
+    }
+    if selected == 0u64 {
+        fail CliError.MissingExportFormat
+    }
+    if selected > 1u64 {
+        fail CliError.MultipleExportFormats
+    }
+    format
+}
+
+priv fn run_static_export_cli(
+    canonical_dir: str,
+    doc: zonda.doc.Project,
+    deliverable: Option<str>,
+    composition: Option<str>,
+    format: zonda.doc.ExportFormat,
+    out: Option<str>,
+    out_dir: Option<str>,
+    json: bool,
+) -> () needs {
+    export.ExportControl,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { CliError } {
+    let request_deliverable: Option<str> = .None
+    let request_composition: Option<str> = .None
+    if composition is .Some(comp_id) {
+        request_composition = .Some(comp_id.clone())
+    } else {
+        let deliverable_id: str = match deliverable {
+            .Some(explicit) => explicit.clone(),
+            .None => match doc.deliverables.len() {
+                0u64 => fail CliError.NoDeliverables,
+                1u64 => {
+                    let keys = doc.deliverables.keys_view()
+                    keys[0].clone()
+                },
+                count => fail CliError.AmbiguousDeliverable { count },
+            },
+        }
+        request_deliverable = .Some(deliverable_id)
+    }
+
+    let gpu: render.OffscreenGpu = try { render.OffscreenGpu.new()? } catch {
+        e => fail CliError.Render(e),
+    }
+    defer gpu.close()
+    let req: export.StaticExportRequest = export.StaticExportRequest {
+        project_dir: canonical_dir.clone(),
+        project: doc.clone(),
+        deliverable_id: request_deliverable,
+        composition_id: request_composition,
+        format,
+        base_rel_out: out.clone(),
+        out_dir: out_dir.clone(),
+    }
+    let outcome: export.StaticExportOutcome = try {
+        export.run_static_export(mut gpu, req)?
+    } catch {
+        e => fail CliError.Export(e),
+    }
+    let report: export.StaticExportReport = match outcome {
+        .Completed(rep) => rep,
+        .Cancelled { .. } => fail CliError.Export(export.ExportError.ExportCancelled),
+    }
+
+    if json {
+        let output_paths: Vec<str> = []
+        for path in report.output_paths {
+            output_paths.push(json_str(path))
+        }
+        let payload: str = make_object([
+            ("target_id", json_str(report.target_id)),
+            ("format", json_str(report.format.extension())),
+            ("output_paths", make_array(output_paths)),
+            ("page_count", "${report.page_dimensions.len()}"),
+        ])
+        say_raw(pretty_newline(payload)?)
+        return ()
+    }
+
+    if report.output_paths.len() == 1u64 {
+        let only_path: str = report.output_paths[0].clone()
+        if report.page_dimensions.len() == 1u64 {
+            let dims: (u32, u32) = report.page_dimensions[0]
+            say("Exported deliverable `${report.target_id}` to $only_path (${dims.0}x${dims.1})")
+        } else {
+            say("Exported deliverable `${report.target_id}` (${report.page_dimensions.len()} pages) to $only_path")
+        }
+        return ()
+    }
+    let idx: u64 = 0u64
+    while idx < report.output_paths.len() {
+        let path: str = report.output_paths[idx].clone()
+        let dims: (u32, u32) = report.page_dimensions[idx]
+        say("Exported deliverable `${report.target_id}` page ${idx + 1u64} to $path (${dims.0}x${dims.1})")
+        idx += 1u64
+    }
+    ()
+}
+
+priv fn run_mp4_export(
+    canonical_dir: str,
+    doc: zonda.doc.Project,
+    deliverable: Option<str>,
+    composition: Option<str>,
+    out: Option<str>,
+    out_dir: Option<str>,
+    json: bool,
+) -> () needs {
+    export.ExportControl,
+    export.ExportFastFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { CliError } {
+    try { doc.validate()? } catch { e => fail CliError.Doc(e) }
+
+    let (target_id, deliv_id_opt, composition_id, dims_opt): (
+        str,
+        Option<str>,
+        str,
+        Option<(u32, u32)>,
+    ) = if deliverable is .Some(deliv_id) {
+        let .Some(deliv) = doc.deliverables.get_view(deliv_id) else {
+            fail CliError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "deliverable",
+                id: deliv_id.clone(),
+            })
+        }
+        (
+            deliv_id.clone(),
+            .Some(deliv_id.clone()),
+            deliv.composition_id.clone(),
+            .Some((deliv.width, deliv.height)),
+        )
+    } else if composition is .Some(comp_id) {
+        if !doc.compositions.contains(comp_id.clone()) {
+            fail CliError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "composition",
+                id: comp_id.clone(),
+            })
+        }
+        (comp_id.clone(), .None, comp_id.clone(), .None)
+    } else if doc.deliverables.len() == 1u64 {
+        let keys = doc.deliverables.keys_view()
+        let deliv_id: str = keys[0].clone()
+        let .Some(deliv) = doc.deliverables.get_view(deliv_id) else {
+            fail CliError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "deliverable",
+                id: deliv_id,
+            })
+        }
+        (
+            deliv.id.clone(),
+            .Some(deliv.id.clone()),
+            deliv.composition_id.clone(),
+            .Some((deliv.width, deliv.height)),
+        )
+    } else if doc.deliverables.is_empty() && doc.compositions.len() == 1u64 {
+        let keys = doc.compositions.keys_view()
+        let comp_id: str = keys[0].clone()
+        (comp_id.clone(), .None, comp_id, .None)
+    } else if doc.deliverables.len() > 1u64 {
+        fail CliError.AmbiguousDeliverable {
+            count: doc.deliverables.len(),
+        }
+    } else if doc.compositions.len() > 1u64 {
+        fail CliError.AmbiguousComposition {
+            count: doc.compositions.len(),
+        }
+    } else {
+        fail CliError.NoDeliverables
+    }
+
+    let .Some(comp) = doc.compositions.get_view(composition_id.clone()) else {
+        fail CliError.Doc(zonda.doc.DocError.MissingReference {
+            kind: "composition",
+            id: composition_id.clone(),
+        })
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { pages: _ } => fail CliError.Doc(zonda.doc.DocError.InvalidField {
+            field: "composition.body",
+            reason: "MP4 export requires a timed composition",
+        }),
+    }
+    let (output_width, output_height): (u32, u32) = match dims_opt {
+        .Some(pair) => pair,
+        .None => (timeline.width, timeline.height),
+    }
+    let base_rel_out: str = match out {
+        .Some(explicit) => explicit,
+        .None => "$target_id.mp4",
+    }
+    let rel_out: str = try {
+        zonda.doc.format_export_page_rel_path(base_rel_out, .Mp4, 0u64, 1u64)?
+    } catch {
+        e => fail CliError.Doc(e),
+    }
+    match out_dir {
+        .Some(dir) => {
+            let _ = try {
+                zonda.doc.resolve_export_path_in_dir(dir, rel_out)?
+            } catch {
+                e => fail CliError.Doc(e),
+            }
+        },
+        .None => {
+            let _ = try {
+                zonda.doc.resolve_project_export_path(canonical_dir, rel_out)?
+            } catch {
+                e => fail CliError.Doc(e),
+            }
+        },
+    }
+
+    let gpu: render.OffscreenGpu = try { render.OffscreenGpu.new()? } catch {
+        e => fail CliError.Render(e),
+    }
+    defer gpu.close()
+    let req: export.TimedMp4ExportRequest = export.TimedMp4ExportRequest {
+        project_dir: canonical_dir.clone(),
+        project: doc.clone(),
+        deliverable_id: deliv_id_opt,
+        composition_id,
+        output_width,
+        output_height,
+        rel_out,
+        out_dir: out_dir.clone(),
+    }
+    let outcome: export.TimedMp4ExportOutcome = try {
+        export.run_timed_mp4_export(mut gpu, req)?
+    } catch {
+        e => fail CliError.Export(e),
+    }
+    let report: export.TimedMp4ExportReport = match outcome {
+        .Completed(rep) => rep,
+        .Cancelled { .. } => fail CliError.Export(export.ExportError.ExportCancelled),
+    }
+    let enc = report.encode_report
+
+    if json {
+        let json_out: std.bytes.Bytes = std.bytes.Bytes.new()
+        json_out.push_str("{\"output_path\":")
+        std.json.push_str_with(mut json_out, enc.output_path, std.json.PutStrOptions {})
+        json_out.push_str(",\"width\":")
+        json_out.push_u64(enc.width.to_u64())
+        json_out.push_str(",\"height\":")
+        json_out.push_u64(enc.height.to_u64())
+        json_out.push_str(",\"frames_encoded\":")
+        json_out.push_u64(enc.frames_encoded)
+        json_out.push_str(",\"encoder_name\":")
+        std.json.push_str_with(mut json_out, enc.encoder_name, std.json.PutStrOptions {})
+        match enc.audio_encoder_name {
+            .Some(audio_enc) => {
+                json_out.push_str(",\"audio_encoder_name\":")
+                std.json.push_str_with(mut json_out, audio_enc, std.json.PutStrOptions {})
+                json_out.push_str(",\"audio_samples_encoded\":")
+                json_out.push_u64(enc.audio_samples_encoded)
+            },
+            .None => (),
+        }
+        json_out.push_str(",\"progress\":")
+        json_out.push_str(enc.progress.to_json())
+        json_out.push_str("}")
+        let compact: str = json_out.to_str() ?? "{}"
+        say_raw(pretty_newline(compact)?)
+        return ()
+    }
+
+    match enc.audio_encoder_name {
+        .Some(audio_enc) => say(
+            "Exported `$target_id` (${enc.frames_encoded} frames, ${enc.width}x${enc.height}, ${enc.encoder_name} + $audio_enc) to ${enc.output_path}",
+        ),
+        .None => say(
+            "Exported `$target_id` (${enc.frames_encoded} frames, ${enc.width}x${enc.height}, ${enc.encoder_name}) to ${enc.output_path}",
+        ),
+    }
+    ()
+}
+
+pub fn run_render_frame(
+    t: i64,
+    project: str,
+    composition: Option<str>,
+    deliverable: Option<str>,
+    out: Option<str>,
+) -> () needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    frames.FramesFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe,
+} fails { CliError } {
+    validate_render_frame_args(t, composition is .Some(_), deliverable is .Some(_))?
+
+    let ticks: zonda.time.Ticks = zonda.time.Ticks.new(t)
+    let doc: zonda.doc.Project = try { zonda.doc.load_project_dir(project)? } catch {
+        e => fail CliError.Doc(e),
+    }
+    let canonical_dir: str = try { zonda.doc.canonicalize_existing(project)? } catch {
+        e => fail CliError.Doc(e),
+    }
+    let rel_out: str = match out {
+        .Some(explicit) => explicit,
+        .None => "frame-${t}.png",
+    }
+    let output_path: str = try {
+        zonda.doc.resolve_project_export_path(canonical_dir, rel_out)?
+    } catch {
+        e => fail CliError.Doc(e),
+    }
+
+    let selected_deliv: Option<str> = .None
+    let selected_comp: Option<str> = .None
+    let frame_comp_id: str = ""
+    if deliverable is .Some(deliv_id) {
+        selected_deliv = .Some(deliv_id.clone())
+        let .Some(deliv) = doc.deliverables.get_view(deliv_id) else {
+            fail CliError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "deliverable",
+                id: deliv_id.clone(),
+            })
+        }
+        frame_comp_id = deliv.composition_id.clone()
+    } else if composition is .Some(comp_id) {
+        selected_comp = .Some(comp_id.clone())
+        frame_comp_id = comp_id.clone()
+    } else if doc.deliverables.len() == 1u64 {
+        let keys = doc.deliverables.keys_view()
+        let deliv_id: str = keys[0].clone()
+        selected_deliv = .Some(deliv_id.clone())
+        let .Some(deliv) = doc.deliverables.get_view(deliv_id) else {
+            fail CliError.Doc(zonda.doc.DocError.MissingReference {
+                kind: "deliverable",
+                id: deliv_id,
+            })
+        }
+        frame_comp_id = deliv.composition_id.clone()
+    } else {
+        match doc.compositions.len() {
+            0u64 => fail CliError.NoCompositions,
+            1u64 => {
+                let keys = doc.compositions.keys_view()
+                let comp_id: str = keys[0].clone()
+                selected_comp = .Some(comp_id.clone())
+                frame_comp_id = comp_id.clone()
+            },
+            count => fail CliError.AmbiguousComposition { count },
+        }
+    }
+
+    let gpu: render.OffscreenGpu = try { render.OffscreenGpu.new()? } catch {
+        e => fail CliError.Render(e),
+    }
+    defer gpu.close()
+    let req: export.FrameRenderRequest = export.FrameRenderRequest {
+        project_dir: canonical_dir.clone(),
+        project: doc.clone(),
+        deliverable_id: selected_deliv,
+        composition_id: selected_comp,
+        time: ticks,
+    }
+    let res: export.FrameRenderResult = try {
+        export.export_project_frame_png(mut gpu, req, rel_out, .None)?
+    } catch {
+        e => fail CliError.Export(e),
+    }
+    say("Rendered frame at t=$t for `$frame_comp_id` to $output_path (${res.image.width}x${res.image.height})")
+    ()
+}
+
+priv fn validate_render_frame_args(
+    t: i64,
+    has_composition: bool,
+    has_deliverable: bool,
+) -> () fails { CliError } {
+    if t < 0i64 {
+        fail CliError.Doc(zonda.doc.DocError.InvalidField {
+            field: "t",
+            reason: "render-frame timestamp cannot be negative",
+        })
+    }
+    if has_composition && has_deliverable {
+        fail CliError.ConflictingRenderTarget
+    }
+    ()
+}

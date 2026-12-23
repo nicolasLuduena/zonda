@@ -1,0 +1,329 @@
+/// The event loop's side of editing: which daemon gets a request, when, and in what order the
+/// followers of a project hear of the changes of both (`docs/adr/0007`).
+///
+/// Both daemons keep open projects in memory and compare them with the files before each use, so
+/// the files are what they share. The loop sees to it that they never use a project at the same
+/// time in ways that matter, and that nobody is told about a change twice.
+namespace zondad
+
+const EDIT_WORKERS: u64 = 4
+/// How long an event of Blood's waits for the Rust daemon's event before it, which has been sent
+/// but may still be on its way.
+const ORDER_MS: u64 = 250
+/// How long the Rust daemon's notice of a change of Blood's may be on its way, once that daemon has
+/// said that it looked at the files.
+const EXPECT_MS: u64 = 5_000
+/// Marks Blood's turns, which end with the work and not with the client who asked for it.
+const BLOOD_TURN: u64 = 1 << 63
+
+/// What the loop knows about one project.
+struct Standing {
+    /// Its open session, unless a worker has it.
+    session: Option<Session> = .None,
+    /// Work for this project, of which the first is given out when `working` is false.
+    queue: Vec<EditWork> = [],
+    working: bool = false,
+    /// The Rust daemon has had a turn, so it may be doing something by itself.
+    uncertain: bool = true,
+    /// [[Edits.everywhere]] when `uncertain` was last cleared.
+    everywhere: u64 = 0,
+    /// Blood changed the files and the Rust daemon has not looked since.
+    ahead: bool = false,
+    /// The Rust daemon has the project open, so it will notice the change.
+    rust_has_it: bool = false,
+    /// Clients whose requests wait until the Rust daemon has noticed.
+    held: Vec<u64> = [],
+    handing_over: bool = false,
+    /// When a request that writes last left the Rust daemon.
+    rust_wrote_at: u64 = 0,
+}
+
+/// An answered request whose event has to wait for an earlier one.
+struct Late { project: str, who: u64, turn: u64, reply: Reply, change: Change, reread: bool, until: u64 }
+
+struct Edits {
+    standings: Map<str, Standing> = Map.new(),
+    /// Work the main loop gives to the edit workers after this round.
+    jobs: Vec<EditJob> = [],
+    late: Vec<Late> = [],
+    /// Turns given to Blood's requests so far, and how many of them have not ended.
+    turns: u64 = 0,
+    open: u64 = 0,
+    /// How many turns everywhere have ended, and when the last one did.
+    everywhere: u64 = 0,
+    everywhere_at: u64 = 0,
+}
+
+fn Edits.take(mut e: Edits, project: str) -> Standing { e.standings.remove(project) ?? Standing {} }
+
+fn Edits.keep(mut e: Edits, project: str, move s: Standing) { e.standings.insert(project.clone(), move s) }
+
+/// Gives out the next job of the project, if nobody works on it.
+fn Edits.next(mut e: Edits, project: str) {
+    let s = e.take(project)
+    if !s.working && s.queue.len() > 0 {
+        s.working = true
+        let work = s.queue.remove(0) ?? { e.keep(project, move s); return }
+        e.jobs.push(EditJob { project: project.clone(), session: std.mem.take(mut s.session), work: move work })
+    }
+    e.keep(project, move s)
+}
+
+fn Edits.add(mut e: Edits, project: str, move work: EditWork) {
+    let s = e.take(project)
+    s.queue.push(move work)
+    e.keep(project, move s)
+    e.next(project)
+}
+
+/// The project a request is about, as it names it.
+fn named_project(request: Request) -> str {
+    if !(request.method is .Get) { return project_of(request.body.view_of()) }
+    for pair in request.query.split("&") {
+        let eq = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        if eq < pair.len() && pair[0..eq] == "project" { return decode_form_component(pair[eq + 1..pair.len()]) ?? "" }
+    }
+    ""
+}
+
+/// Takes in client `i`'s request to open, read or change a project.
+fn Front.edit(mut f: Front, i: u64, move request: Request, writes: bool) needs { std.sys.Net, std.sys.Poll } {
+    let reads = request.path == "/v1/projects/snapshot" && request.method is .Get
+    if !reads && !(request.method is .Post) { f.answer(i, Reply.error(405, "method not allowed")); return }
+    let project = if request.path == "/v1/projects/new" { "" } else { named_project(request) }
+    f.clients[i].edits = true
+    f.clients[i].writes = writes
+    if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
+    f.clients[i].request = .Some(move request)
+    if project == "" { f.place(i, "") } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
+}
+
+/// Gives client `i`'s request about `project` to one of the daemons. Blood takes it when it can
+/// start at once, or else it goes where the project's work is.
+fn Front.place(mut f: Front, i: u64, project: str) needs { std.sys.Net, std.sys.Poll } {
+    let listed = f.clients[i].request is .Some(r) && lists_path(r.path)
+    if !f.clients[i].edits { f.enter_rust(i, project, f.clients[i].everywhere); return }
+    let local_plugin_tool = match f.clients[i].tool {
+        .Some(call) => call.work is .List_plugins { .. } || call.work is .Reload_plugins,
+        .None => false,
+    }
+    if (project != "" || listed) && !local_plugin_tool && f.turns.rust_near(project) {
+        f.enter_rust(i, project, listed); return
+    }
+    let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
+    let tool = std.mem.take(mut f.clients[i].tool)
+    f.edits.turns += 1
+    f.edits.open += 1
+    let turn = BLOOD_TURN | f.edits.turns
+    let _ = f.turns.enter(project, turn, .Blood)
+    let s = f.edits.take(project)
+    let check = s.uncertain || s.everywhere != f.edits.everywhere
+    f.edits.keep(project, move s)
+    f.edits.add(project, .Answer { who: f.name(i), turn, request: move request, facts: f.facts(), check, tool: move tool })
+}
+
+/// Queues client `i`'s request for the Rust daemon.
+fn Front.enter_rust(mut f: Front, i: u64, project: str, everywhere: bool) needs { std.sys.Net, std.sys.Poll } {
+    f.clients[i].edits = false
+    f.clients[i].everywhere = everywhere
+    f.clients[i].project = project.clone()
+    let lists = f.clients[i].request is .Some(r) && r.lists_project()
+    let ready = if everywhere { f.turns.enter_everywhere(f.name(i), lists) } else { project == "" || f.turns.enter(project, f.name(i), .Rust) }
+    if ready { f.hand_over(i) }
+}
+
+/// The projects a request may touch, `one` or all of them if `everywhere`, that the Rust daemon has
+/// open but not as Blood left them. The others it will read as they are, so it is no longer behind.
+fn Edits.outdated(mut e: Edits, one: str, everywhere: bool) -> Vec<str> {
+    let found: Vec<str> = []
+    let touched: Vec<str> = if everywhere { zonda.doc.sorted_keys(e.standings) } else { [one.clone()] }
+    for project in touched {
+        let s = e.take(project)
+        if s.ahead && s.rust_has_it { found.push(project.clone()) } else { s.ahead = false }
+        e.keep(project, move s)
+    }
+    found
+}
+
+/// Passes client `i`'s request on, once the Rust daemon knows the project as Blood left it. A
+/// request that may touch any project, as an agent's tool that names none, waits until it knows all.
+fn Front.hand_over(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let outdated = f.edits.outdated(f.clients[i].project, f.clients[i].everywhere)
+    f.clients[i].handovers = outdated.len()
+    if outdated.len() == 0 { f.pass_on(i); return }
+    for project in outdated {
+        let s = f.edits.take(project)
+        s.held.push(f.name(i))
+        let first = !s.handing_over
+        s.handing_over = true
+        f.edits.keep(project, move s)
+        if first { f.edits.add(project, .HandOver) }
+    }
+}
+
+/// Client `i`'s request to the Rust daemon is over.
+fn Front.note_rust_done(mut f: Front, i: u64) {
+    if f.clients[i].everywhere {
+        f.edits.everywhere += 1
+        f.edits.everywhere_at = f.now.ms
+    }
+    if f.clients[i].writes && f.clients[i].project != "" {
+        let s = f.edits.take(f.clients[i].project)
+        s.uncertain = true
+        s.rust_wrote_at = f.now.ms
+        f.edits.keep(f.clients[i].project, move s)
+    }
+}
+
+/// Starts the requests whose turn has come.
+fn Front.start(mut f: Front, ready: Vec<u64>) needs { std.sys.Net, std.sys.Poll } {
+    for who in ready { if f.find(who) is .Some(next) { f.hand_over(next); f.settle(next) } }
+}
+
+/// A worker finished a job.
+fn Front.edited(mut f: Front, move done: EditDone) needs { std.sys.Net, std.sys.Poll } {
+    let EditDone { project, session, result } = move done
+    let s = f.edits.take(project)
+    s.working = false
+    // Requests without a project share a place in the queue, not a session.
+    s.session = if project == "" { .None } else { move session }
+    let news = match result { .Answered { news, .. } | .NotOurs { news, .. } => news, .HandedOver { .. } => News {} }
+    if news.quiet {
+        s.uncertain = false
+        s.everywhere = f.edits.everywhere
+        s.rust_has_it = true
+    }
+    // It looked before Blood wrote, if both happened.
+    if news.touched { s.ahead = false }
+    if news.wrote { s.ahead = true }
+    let held: Vec<u64> = []
+    if result is .HandedOver { .. } {
+        s.ahead = false
+        s.handing_over = false
+        held = std.mem.take(mut s.held)
+    }
+    f.edits.keep(project, move s)
+    match move result {
+        .HandedOver { expected, changed } => {
+            if expected { f.notice_is_sent(project) } else { f.expect_nothing(project) }
+            if changed is .Some(revision) {
+                let resync = Resync { r#type: "resync_required", project_dir: project.clone(), latest_revision: revision }
+                f.tell(project, std.json.encode(resync), revision)
+            }
+            for who in held {
+                let .Some(i) = f.find(who) else { continue }
+                f.clients[i].handovers -= 1
+                if f.clients[i].handovers == 0 { f.pass_on(i); f.settle(i) }
+            }
+        }
+        .NotOurs { who, turn, request, .. } => {
+            if f.find(who) is .Some(i) {
+                let everywhere = lists_path(request.path)
+                f.clients[i].request = .Some(move request)
+                f.enter_rust(i, project, everywhere)
+                f.settle(i)
+            }
+            f.end_blood_turn(project, turn)
+        }
+        .Answered { who, turn, reply, change: .None, .. } => f.deliver(project, who, turn, reply),
+        .Answered { who, turn, reply, change: .Some(change), news } => {
+            f.edits.late.push(Late { project: project.clone(), who, turn, reply, change, reread: news.reread, until: f.now.ms + ORDER_MS })
+            f.send_late()
+        }
+    }
+    f.edits.next(project)
+}
+
+fn Front.end_blood_turn(mut f: Front, project: str, turn: u64) needs { std.sys.Net, std.sys.Poll } {
+    f.edits.open -= 1
+    f.start(f.turns.leave(project, turn))
+}
+
+fn Front.deliver(mut f: Front, project: str, who: u64, turn: u64, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
+    if f.find(who) is .Some(i) { f.answer(i, reply); f.settle(i) }
+    f.end_blood_turn(project, turn)
+}
+
+/// Sends the events whose turn it is, each before the answer to the request that caused it.
+fn Front.send_late(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
+    let waiting: Vec<str> = []
+    let all = std.mem.take(mut f.edits.late)
+    for one in move all {
+        if waiting.contains(one.project) || (f.now.ms < one.until && f.expects_earlier(one)) {
+            waiting.push(one.project.clone())
+            f.edits.late.push(move one)
+            continue
+        }
+        let Late { project, who, turn, reply, change, .. } = move one
+        f.tell(change.project, change.event, change.revision)
+        f.deliver(project, who, turn, reply)
+    }
+}
+
+/// Whether some follower has yet to get an event of the Rust daemon that comes before `one`.
+fn Front.expects_earlier(f: Front, one: Late) -> bool {
+    let wrote_at = std.num.max<u64>(f.edits.everywhere_at, match f.edits.standings.get_view(one.project) { .Some(s) => s.rust_wrote_at, .None => 0 })
+    for feed in f.feeds {
+        if !(feed.stage is .Live) || !feed.covers(one.project) { continue }
+        match feed.seen.lookup(one.project) {
+            .Some(n) => if n < one.change.base { return true },
+            .None => if one.reread && wrote_at > 0 && wrote_at >= feed.live_at { return true },
+        }
+    }
+    false
+}
+
+fn Feed.covers(feed: Feed, project: str) -> bool { match feed.project { .Some(p) => p == project, .None => true } }
+
+/// Sends everyone who follows the project an event of Blood's own, which leaves them at `revision`.
+fn Front.tell(mut f: Front, project: str, event: str, revision: u64) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..f.feeds.len() {
+        if !(f.feeds[k].stage is .Live) || !f.feeds[k].covers(project) { continue }
+        f.feeds[k].ring.push(text_frame(event))
+        f.feeds[k].revision = revision
+        f.feeds[k].seen.insert(project.clone(), revision)
+        f.feeds[k].release_held(f.now.ms)
+        f.share(k)
+    }
+}
+
+/// The Rust daemon is about to notice Blood's change to `project`, which everyone knows already.
+fn Front.expect_notice(mut f: Front, project: str, revision: u64) {
+    for k in 0..f.feeds.len() {
+        if !(f.feeds[k].stage is .Live) || !f.feeds[k].covers(project) { continue }
+        f.feeds[k].expected.insert(project.clone(), Notice { revision, until: std.u64.MAX })
+    }
+}
+
+/// Any notice about `project` is news again: better one too many than none about a real change.
+fn Front.expect_nothing(mut f: Front, project: str) {
+    for feed in mut f.feeds { let _ = feed.expected.remove(project) }
+}
+
+/// The Rust daemon has looked at `project`. It sends its notice first and answers then, but the
+/// two come on different connections; and it sends none when it knew the files already.
+fn Front.notice_is_sent(mut f: Front, project: str) {
+    for k in 0..f.feeds.len() {
+        let Notice { revision, .. } = f.feeds[k].expected.lookup(project) ?? continue
+        f.feeds[k].expected.insert(project.clone(), Notice { revision, until: f.now.ms + EXPECT_MS })
+    }
+}
+
+/// The notice a feed will get about a change it has passed on already.
+@derive(Eq, Show, Copy)
+struct Notice { revision: u64, until: u64 }
+
+/// Takes note of the Rust daemon's event `payload` of kind `kind` on a feed, and answers whether
+/// it says anything new.
+fn Feed.is_news(mut feed: Feed, kind: Option<str>, payload: [u8], now_ms: u64) -> bool {
+    if !(kind is .Some("diff")) && !(kind is .Some("resync_required")) { return true }
+    let .Some(revision) = revision_of(payload) else { return true }
+    let project = try { std.json.Cursor.new(payload).str_or("project_dir", "")? } catch { std.json.Bad { .. } => return true }
+    let known = kind is .Some("resync_required")
+        && feed.expected.lookup(project) is .Some(e) && e.revision == revision && now_ms <= e.until
+    let _ = feed.expected.remove(project)
+    if known { return false }
+    if feed.project is .Some(_) { feed.revision = revision }
+    feed.seen.insert(project, revision)
+    true
+}

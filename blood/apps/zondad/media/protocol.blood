@@ -1,0 +1,298 @@
+/// JSON request decoders, response encoders, and error mapping for `/v1/projects/media/*`
+/// matching `crates/zondad/src/protocol.rs` and `ApiError::into_response` in `server.rs`.
+namespace zondad
+
+/// Request payload for `POST /v1/projects/media/import`.
+@derive(Eq, Show)
+pub struct ImportMediaRequest {
+    pub project_dir: str,
+    pub source_path: str,
+    pub media_id: Option<str> = .None,
+    pub asset_file_name: Option<str> = .None,
+    pub is_ai_generated: bool = false,
+}
+
+/// Request payload for `POST /v1/projects/media/relink`.
+@derive(Eq, Show)
+pub struct RelinkMediaRequest {
+    pub project_dir: str,
+    pub media_id: Option<str> = .None,
+    pub candidate_path: Option<str> = .None,
+    pub search_dir: Option<str> = .None,
+    pub require_checksum_match: bool = false,
+}
+
+/// Request payload for `POST /v1/projects/media/consolidate`.
+@derive(Eq, Show)
+pub struct ConsolidateMediaRequest {
+    pub project_dir: str,
+    pub media_ids: Vec<str> = [],
+}
+
+/// Maps `media_import.MediaError` to the exact HTTP status codes and message format of Rust
+/// `ApiError::into_response` (`crates/zondad/src/server.rs`).
+pub fn media_error_reply(err: media_import.MediaError) -> Reply {
+    let status: u16 = match err {
+        .AudioLimitExceeded { .. } => 413,
+        .MediaNotFound { .. } | .MissingSource { .. } | .RelinkCandidateNotFound { .. } => 404,
+        .Io { errno, .. } if errno == std.os.ENOENT => 404,
+        .Doc(_)
+        | .Time(_)
+        | .NoVideoStream { .. }
+        | .NoAudioStream { .. }
+        | .OpenFailed { .. }
+        | .InvalidDimensions { .. }
+        | .UnsupportedFormat { .. }
+        | .KindMismatch { .. }
+        | .ChecksumMismatch { .. }
+        | .BatchLimitExceeded { .. } => 400,
+        .FfmpegInit { .. } | .DecodeFailed { .. } | .Io { .. } => 500,
+    }
+    Reply.error(status, err.message())
+}
+
+/// Validates body byte bound, JSON nesting depth, and UTF-8 before strict field decoding.
+priv fn check_media_json_body(body: [u8]) -> str fails { EditError } {
+    if body.len > MAX_BODY {
+        fail EditError.Proto(.PayloadTooLarge { actual: body.len, max: MAX_BODY })
+    }
+    try {
+        zonda.doc.validate_json_depth(body, zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    } catch {
+        _ => fail EditError.Proto(.NestingTooDeep { max_depth: zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH }),
+    }
+    std.text.from_utf8_slice(body) ?? fail EditError.Refused {
+        status: 400,
+        message: "invalid UTF-8 in JSON payload: invalid utf-8 sequence",
+    }
+}
+
+priv fn read_nullable_str(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let raw = r.read_raw_value()?
+        if raw != "null" { fail malformed_body("expected null or string") }
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+priv fn read_media_str_array(mut r: zonda.doc.JsonReader) -> Vec<str> fails { zonda.doc.DocError } {
+    let out: Vec<str> = []
+    r.begin_array()?
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        out.push(r.read_str()?)
+    }
+    out
+}
+
+/// Decodes `ImportMediaRequest` with `deny_unknown_fields` and duplicate-field rejection.
+pub fn decode_import_media_request(body: [u8]) -> ImportMediaRequest fails { EditError } {
+    let text = check_media_json_body(body)?
+    try {
+        decode_import_media_text(text)?
+    } catch {
+        e => fail bad_json(e),
+    }
+}
+
+priv fn decode_import_media_text(text: str) -> ImportMediaRequest fails { zonda.doc.DocError } {
+    let project_dir: Option<str> = .None
+    let source_path: Option<str> = .None
+    let media_id: Option<str> = .None
+    let asset_file_name: Option<str> = .None
+    let is_ai_generated = false
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if seen.contains(key) { fail malformed_body("duplicate field `${key}`") }
+        seen.push(key.clone())
+        match key {
+            "project_dir" => project_dir = .Some(r.read_str()?),
+            "source_path" => source_path = .Some(r.read_str()?),
+            "media_id" => media_id = read_nullable_str(mut r)?,
+            "asset_file_name" => asset_file_name = read_nullable_str(mut r)?,
+            "is_ai_generated" => is_ai_generated = r.read_bool()?,
+            other => fail malformed_body("unknown field `${other}`, expected one of `project_dir`, `source_path`, `media_id`, `asset_file_name`, `is_ai_generated`"),
+        }
+    }
+    r.expect_eof()?
+    let .Some(dir) = project_dir else { fail malformed_body("missing field `project_dir`") }
+    let .Some(src) = source_path else { fail malformed_body("missing field `source_path`") }
+    ImportMediaRequest { project_dir: dir, source_path: src, media_id, asset_file_name, is_ai_generated }
+}
+
+/// Decodes `RelinkMediaRequest` with `deny_unknown_fields` and duplicate-field rejection.
+pub fn decode_relink_media_request(body: [u8]) -> RelinkMediaRequest fails { EditError } {
+    let text = check_media_json_body(body)?
+    try {
+        decode_relink_media_text(text)?
+    } catch {
+        e => fail bad_json(e),
+    }
+}
+
+priv fn decode_relink_media_text(text: str) -> RelinkMediaRequest fails { zonda.doc.DocError } {
+    let project_dir: Option<str> = .None
+    let media_id: Option<str> = .None
+    let candidate_path: Option<str> = .None
+    let search_dir: Option<str> = .None
+    let require_checksum_match = false
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if seen.contains(key) { fail malformed_body("duplicate field `${key}`") }
+        seen.push(key.clone())
+        match key {
+            "project_dir" => project_dir = .Some(r.read_str()?),
+            "media_id" => media_id = read_nullable_str(mut r)?,
+            "candidate_path" => candidate_path = read_nullable_str(mut r)?,
+            "search_dir" => search_dir = read_nullable_str(mut r)?,
+            "require_checksum_match" => require_checksum_match = r.read_bool()?,
+            other => fail malformed_body("unknown field `${other}`, expected one of `project_dir`, `media_id`, `candidate_path`, `search_dir`, `require_checksum_match`"),
+        }
+    }
+    r.expect_eof()?
+    let .Some(dir) = project_dir else { fail malformed_body("missing field `project_dir`") }
+    RelinkMediaRequest { project_dir: dir, media_id, candidate_path, search_dir, require_checksum_match }
+}
+
+/// Decodes `ConsolidateMediaRequest` with `deny_unknown_fields` and duplicate-field rejection.
+pub fn decode_consolidate_media_request(body: [u8]) -> ConsolidateMediaRequest fails { EditError } {
+    let text = check_media_json_body(body)?
+    try {
+        decode_consolidate_media_text(text)?
+    } catch {
+        e => fail bad_json(e),
+    }
+}
+
+priv fn decode_consolidate_media_text(text: str) -> ConsolidateMediaRequest fails { zonda.doc.DocError } {
+    let project_dir: Option<str> = .None
+    let media_ids: Vec<str> = []
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if seen.contains(key) { fail malformed_body("duplicate field `${key}`") }
+        seen.push(key.clone())
+        match key {
+            "project_dir" => project_dir = .Some(r.read_str()?),
+            "media_ids" => media_ids = read_media_str_array(mut r)?,
+            other => fail malformed_body("unknown field `${other}`, expected `project_dir` or `media_ids`"),
+        }
+    }
+    r.expect_eof()?
+    let .Some(dir) = project_dir else { fail malformed_body("missing field `project_dir`") }
+    ConsolidateMediaRequest { project_dir: dir, media_ids }
+}
+
+/// Encodes a `Vec<zonda.doc.MissingMedia>` as a JSON array (always present, including `[]`).
+pub fn missing_media_array_json(missing: Vec<zonda.doc.MissingMedia>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in missing {
+        w.begin_object()
+        w.field_str("media_id", m.media_id)
+        w.field_str("kind", m.kind.as_str())
+        w.field_str("storage", m.storage.as_str())
+        w.field_str("expected_path", m.expected_path)
+        w.field_str("last_known_sha256", m.last_known_sha256)
+        w.field_u64("last_known_size_bytes", m.last_known_size_bytes)
+        w.field_str("reason", m.reason.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn smart_media_json(media: zonda.doc.SmartMedia) -> str {
+    let w = std.json.Writer.new()
+    zonda.doc.write_smart_media(media, mut w)
+    w.finish()
+}
+
+/// Encodes `ImportMediaResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn import_media_json(
+    project_dir: str,
+    media: zonda.doc.SmartMedia,
+    missing_media: Vec<zonda.doc.MissingMedia>,
+    diff: zonda.proto.DocumentDiff,
+    font: Option<zonda.doc.ImportedFont>,
+) -> str fails { EditError } {
+    let base_revision = diff.base_revision
+    let revision = diff.revision
+    let diff_json = diff_text(diff)?
+    let extra = ""
+    if font is .Some(f) {
+        extra.push(",\"font_family\":${quoted(f.family_name)}")
+        extra.push(",\"font_usage\":${quoted(f.usage.as_str())}")
+        if !f.replaces.is_empty() {
+            let quoted_ids: Vec<str> = []
+            for id in f.replaces { quoted_ids.push(quoted(id)) }
+            extra.push(",\"font_replaces\":[${std.text.join(quoted_ids, ",")}]")
+        }
+    }
+    "{\"project_dir\":${quoted(project_dir)},\"media\":${smart_media_json(media)},\"missing_media\":${missing_media_array_json(missing_media)},\"base_revision\":${base_revision},\"revision\":${revision},\"diff\":${diff_json}${extra}}"
+}
+
+/// Encodes `MediaStatusResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn media_status_json(
+    project_dir: str,
+    total_media: u64,
+    missing_media: Vec<zonda.doc.MissingMedia>,
+) -> str {
+    "{\"project_dir\":${quoted(project_dir)},\"total_media\":${total_media},\"missing_media\":${missing_media_array_json(missing_media)}}"
+}
+
+/// Encodes `RelinkMediaResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn relink_media_json(
+    project_dir: str,
+    relinked: Vec<media_import.RelinkOutcome>,
+    missing_media: Vec<zonda.doc.MissingMedia>,
+    base_revision: u64,
+    revision: u64,
+    diff: Option<zonda.proto.DocumentDiff>,
+) -> str fails { EditError } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for outcome in relinked { media_import.write_relink_outcome(outcome, mut w) }
+    w.end_array()
+    let diff_part = match diff {
+        .Some(d) => ",\"diff\":${diff_text(d)?}",
+        .None => "",
+    }
+    "{\"project_dir\":${quoted(project_dir)},\"relinked\":${w.finish()},\"missing_media\":${missing_media_array_json(missing_media)},\"base_revision\":${base_revision},\"revision\":${revision}${diff_part}}"
+}
+
+/// Encodes `ConsolidateMediaResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn consolidate_media_json(
+    project_dir: str,
+    consolidated: Vec<media_import.ConsolidateEntry>,
+    already_local_count: u64,
+    base_revision: u64,
+    revision: u64,
+    diff: Option<zonda.proto.DocumentDiff>,
+) -> str fails { EditError } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for entry in consolidated { media_import.write_consolidate_entry(entry, mut w) }
+    w.end_array()
+    let diff_part = match diff {
+        .Some(d) => ",\"diff\":${diff_text(d)?}",
+        .None => "",
+    }
+    "{\"project_dir\":${quoted(project_dir)},\"consolidated\":${w.finish()},\"already_local_count\":${already_local_count},\"base_revision\":${base_revision},\"revision\":${revision}${diff_part}}"
+}

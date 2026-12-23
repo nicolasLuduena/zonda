@@ -1,0 +1,170 @@
+/// The bodies of edit requests and their answers, field for field as in
+/// `crates/zondad/src/protocol.rs`.
+namespace zondad
+
+/// The text fields of a request body, and its transaction when it has one.
+struct EditBody { texts: Map<str, str>, transaction: Option<zonda.proto.Transaction> }
+
+/// The value of a field that [[read_edit_body]] made sure of.
+fn EditBody.text(b: EditBody, name: str) -> str { b.texts.get_cloned(name) ?? "" }
+
+/// The field whose value is a transaction and not a text.
+const TRANSACTION: str = "transaction"
+
+/// A request body as text, within the limits on its size and depth.
+fn bounded_text(body: [u8]) -> str fails { EditError } {
+    if body.len > MAX_BODY { fail EditError.Proto(.PayloadTooLarge { actual: body.len, max: MAX_BODY }) }
+    try { zonda.doc.validate_json_depth(body, zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH)? } catch {
+        e => fail EditError.Doc(e),
+    }
+    std.text.from_utf8_slice(body) ?? fail EditError.Refused { status: 400, message: "invalid UTF-8 in JSON payload: invalid utf-8 sequence" }
+}
+
+/// Reads a JSON object that has every field of `required`, may have those of `optional`, and no
+/// others (`decode_bounded_json`).
+fn read_edit_body(body: [u8], required: Vec<str>, optional: Vec<str>) -> EditBody fails { EditError } {
+    let text = bounded_text(body)?
+    let found = try { read_fields(text, required, optional)? } catch { e => fail bad_json(e) }
+    let transaction: Option<zonda.proto.Transaction> = .None
+    if found.texts.remove(TRANSACTION) is .Some(raw) {
+        // The size and depth of the whole body are within the limits, so these are too.
+        transaction = .Some(try { zonda.proto.Transaction.from_json_bytes(std.bytes.of_str(raw))? } catch {
+            zonda.proto.ProtoError.MalformedJson { detail, .. } => fail EditError.Refused { status: 400, message: "malformed JSON payload: ${detail}" },
+            e => fail EditError.Proto(e),
+        })
+    }
+    EditBody { texts: found.texts, transaction }
+}
+
+fn bad_json(e: zonda.doc.DocError) -> EditError {
+    let detail = match e { .MalformedJson { detail, .. } => detail, other => other.message() }
+    EditError.Refused { status: 400, message: "malformed JSON payload: ${detail}" }
+}
+
+fn malformed_body(detail: str) -> zonda.doc.DocError { zonda.doc.DocError.MalformedJson { class: .Data, detail: detail.clone() } }
+
+fn read_fields(text: str, required: Vec<str>, optional: Vec<str>) -> EditBody fails { zonda.doc.DocError } {
+    let texts = Map.new<str, str>()
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if !required.contains(key) && !optional.contains(key) { fail malformed_body("unknown field `${key}`, expected ${expected(required, optional)}") }
+        if seen.contains(key) { fail malformed_body("duplicate field `${key}`") }
+        seen.push(key.clone())
+        if key == TRANSACTION { texts.insert(key, r.read_raw_value()?); continue }
+        if optional.contains(key) && r.peek() is .Some('n') { let _ = r.read_raw_value()?; continue }
+        texts.insert(key, r.read_str()?)
+    }
+    r.expect_eof()?
+    for name in required { if !texts.contains(name) { fail malformed_body("missing field `${name}`") } }
+    EditBody { texts, transaction: .None }
+}
+
+/// The field names in serde's words.
+fn expected(required: Vec<str>, optional: Vec<str>) -> str {
+    let names: Vec<str> = []
+    for name in required { names.push("`${name}`") }
+    for name in optional { names.push("`${name}`") }
+    if names.len() == 1 { return names[0].clone() }
+    if names.len() == 2 { return "${names[0]} or ${names[1]}" }
+    "one of ${std.text.join(names, ", ")}"
+}
+
+/// `pretty` without the blanks between its values: what `serde_json::to_string` writes.
+pub fn compact_json(pretty: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pretty.len())
+    let quoted = false
+    let from: u64 = 0
+    let i: u64 = 0
+    let text = std.bytes.of_str(pretty)
+    while i < text.len() {
+        let b = text[i]
+        if quoted {
+            if b == '\\' { i += 1 } else if b == '"' { quoted = false }
+        } else if b == '"' { quoted = true } else if b == ' ' || b == '\n' || b == '\r' || b == '\t' {
+            out.push_bytes(text.view_of()[from..i])
+            from = i + 1
+        }
+        i += 1
+    }
+    if from < text.len() { out.push_bytes(text.view_of()[from..text.len()]) }
+    out.to_str() ?? ""
+}
+
+/// `text` as a JSON string.
+fn quoted(text: str) -> str { std.json.encode(text) }
+
+fn project_text(p: zonda.doc.Project) -> str fails { EditError } {
+    compact_json(try { p.to_json_pretty()? } catch { e => fail EditError.Doc(e) })
+}
+
+fn diff_text(d: zonda.proto.DocumentDiff) -> str fails { EditError } {
+    compact_json(try { d.to_json_pretty()? } catch { e => fail EditError.Proto(e) })
+}
+
+/// The `,"missing_media":[..]` of an answer, or nothing when all media is there.
+fn missing_text(missing: Vec<zonda.doc.MissingMedia>) -> str {
+    if missing.len() == 0 { return "" }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in missing {
+        w.begin_object()
+        w.field_str("media_id", m.media_id)
+        w.field_str("kind", m.kind.as_str())
+        w.field_str("storage", m.storage.as_str())
+        w.field_str("expected_path", m.expected_path)
+        w.field_str("last_known_sha256", m.last_known_sha256)
+        w.field_u64("last_known_size_bytes", m.last_known_size_bytes)
+        w.field_str("reason", m.reason.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    ",\"missing_media\":${w.finish()}"
+}
+
+/// `ProjectInfoResponse`.
+fn info_reply(folder: str, project: zonda.doc.Project, revision: u64, missing: Vec<zonda.doc.MissingMedia>) -> Reply fails { EditError } {
+    Reply { status: 200, body: "{\"project_dir\":${quoted(folder)},\"title\":${quoted(project.title)},\"revision\":${revision},\"project\":${project_text(project)?}${missing_text(missing)}}" }
+}
+
+/// `ProjectSnapshot`.
+fn state_reply(folder: str, s: Session, missing: Vec<zonda.doc.MissingMedia>) -> Reply fails { EditError } {
+    let docs = ""
+    let held = s.store.copy_docs()
+    if held.len() > 0 {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        for name in zonda.doc.sorted_keys(held) { w.field_str(name, held.get_cloned(name) ?? "") }
+        w.end_object()
+        docs = ",\"copy_docs\":${w.finish()}"
+    }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(folder)},\"revision\":${s.store.revision()},\"can_undo\":${s.store.can_undo()},\"can_redo\":${s.store.can_redo()},\"project\":${project_text(s.store.project())?}${docs}${missing_text(missing)}}" }
+}
+
+/// `TranscriptDocResponse`.
+fn transcript_reply(folder: str, id: str, doc: Option<zonda.doc.TranscriptDocument>) -> Reply {
+    let transcript = ""
+    if doc is .Some(d) {
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_document(d, mut w)
+        transcript = ",\"transcript\":${w.finish()}"
+    }
+    Reply { status: 200, body: "{\"project_dir\":${quoted(folder)},\"transcript_id\":${quoted(id)}${transcript}}" }
+}
+
+/// One committed change: its answer (`TxResponse`) and the event for everyone who follows the
+/// project, which is the same with a `type`.
+@derive(Eq, Show)
+pub struct Change { project: str, base: u64, revision: u64, event: str }
+
+fn Change.of(folder: str, diff: zonda.proto.DocumentDiff) -> (Reply, Change) fails { EditError } {
+    let fields = "\"project_dir\":${quoted(folder)},\"base_revision\":${diff.base_revision},\"revision\":${diff.revision},\"diff\":${diff_text(diff)?}}"
+    (
+        Reply { status: 200, body: "{${fields}" },
+        Change { project: folder.clone(), base: diff.base_revision, revision: diff.revision, event: "{\"type\":\"diff\",${fields}" },
+    )
+}

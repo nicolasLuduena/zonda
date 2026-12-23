@@ -1,0 +1,167 @@
+// Reading one `.md` skill: the frontmatter between `---` lines and the text after it, ported from
+// `crates/zonda-plugin/src/skill.rs`. The frontmatter looks like YAML but only these few forms are read.
+namespace zonda.skills
+
+/// Rust's `str::trim_end_matches(['\r', '\n'])`.
+priv fn is_fence(line: str) -> bool {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == '\r' || line.byte(end - 1) == '\n') { end -= 1 }
+    end == 3 && line.starts_with("---")
+}
+
+priv struct Parts {
+    frontmatter: Option<str>
+    body: str
+}
+
+/// Cuts `input` at the `---` lines. Text that doesn't start with one has no frontmatter.
+priv fn split_frontmatter(input: str) -> Parts fails { SkillError } {
+    let start: u64 = if input.starts_with("---\n") {
+        4
+    } else if input.starts_with("---\r\n") {
+        5
+    } else {
+        return Parts { frontmatter: .None, body: input.clone() }
+    }
+    let at = start
+    let lines: u64 = 0
+    while at < input.len() {
+        let end = line_end(input, at)
+        lines += 1
+        let line: view str = input[at..end]
+        if is_fence(line) {
+            return Parts { frontmatter: .Some("${input[start..at]}"), body: "${input[end..]}" }
+        }
+        at = end
+        if at - start > MAX_SKILL_FRONTMATTER_BYTES || lines > MAX_SKILL_FRONTMATTER_LINES {
+            fail malformed_skill("skill frontmatter exceeds size or line bounds")
+        }
+    }
+    fail malformed_skill("unclosed YAML frontmatter delimiter (`---`)")
+}
+
+priv struct Frontmatter {
+    id: Option<str> = .None
+    name: Option<str> = .None
+    description: Option<str> = .None
+    version: Option<str> = .None
+    locale: Option<str> = .None
+    tags: Vec<str> = []
+}
+
+priv fn too_many_tags() -> SkillError { invalid_field("skill.tags", "skill exceeds maximum allowed tag count") }
+
+priv fn parse_frontmatter(raw: str) -> Frontmatter fails { SkillError } {
+    let out = Frontmatter {}
+    let in_tags = false
+    let seen: Vec<str> = []
+    for raw_line in raw.split("\n") {
+        let line = trim(raw_line)
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("- ") {
+            if !in_tags { fail malformed_skill("unexpected YAML list item outside `tags`") }
+            if out.tags.len() >= MAX_SKILL_TAGS { fail too_many_tags() }
+            out.tags.push(parse_scalar(trim(line[2..]))?)
+            continue
+        }
+        in_tags = false
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { fail malformed_skill("malformed frontmatter line (missing `:`): `$line`") }
+        let key = trim(line[..colon])
+        let value = trim(line[colon + 1..])
+        // Only the known keys get past the match below, so this list stays short.
+        if seen.contains(key) { fail malformed_skill("duplicate frontmatter key `$key`") }
+        seen.push(key.clone())
+        match key {
+            "id" => out.id = .Some(parse_scalar(value)?),
+            "name" => out.name = .Some(parse_scalar(value)?),
+            "description" => out.description = .Some(parse_scalar(value)?),
+            "version" => out.version = .Some(parse_scalar(value)?),
+            "locale" => out.locale = .Some(parse_scalar(value)?),
+            "tags" => {
+                if value.is_empty() { in_tags = true } else { out.tags = parse_inline_list(value)? }
+            },
+            _ => fail malformed_skill("unsupported frontmatter key `$key`"),
+        }
+    }
+    out
+}
+
+/// A plain, `"double"` or `'single'` quoted value.
+priv fn parse_scalar(raw: str) -> str fails { SkillError } {
+    if raw.is_empty() { fail malformed_skill("frontmatter scalar value cannot be empty") }
+    if raw.starts_with("\"") {
+        if raw.len() < 2 || !raw.ends_with("\"") {
+            fail malformed_skill("unclosed double-quoted frontmatter value")
+        }
+        return unescape(raw[1..raw.len() - 1])?
+    }
+    if raw.starts_with("'") {
+        if raw.len() < 2 || !raw.ends_with("'") {
+            fail malformed_skill("unclosed single-quoted frontmatter value")
+        }
+        return "${raw[1..raw.len() - 1]}".replace("''", "'")
+    }
+    raw.clone()
+}
+
+/// Reads `\"`, `\\`, `\n` and `\t`; any other escape stays as it is written.
+priv fn unescape(inner: str) -> str fails { SkillError } {
+    let out: str = ""
+    // Where the text that is still to be copied starts.
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < inner.len() {
+        if inner.byte(at) != '\\' {
+            at += 1
+            continue
+        }
+        if at + 1 == inner.len() { fail malformed_skill("dangling escape in double-quoted frontmatter value") }
+        let known = match inner.byte(at + 1) {
+            '"' => "\"",
+            '\\' => "\\",
+            'n' => "\n",
+            't' => "\t",
+            _ => "",
+        }
+        if !known.is_empty() {
+            std.text.push(mut out, inner[from..at])
+            std.text.push(mut out, known)
+            from = at + 2
+        }
+        at += 2
+    }
+    std.text.push(mut out, inner[from..])
+    out
+}
+
+/// `[a, "b"]`. A comma always separates, even inside quotes.
+priv fn parse_inline_list(raw: str) -> Vec<str> fails { SkillError } {
+    if !raw.starts_with("[") { fail malformed_skill("inline `tags` list must start with `[`") }
+    if !raw.ends_with("]") { fail malformed_skill("unclosed inline `tags` list (missing `]`)") }
+    let items: Vec<str> = []
+    let inner = trim(raw[1..raw.len() - 1])
+    if inner.is_empty() { return items }
+    for part in inner.split(",") {
+        let item = trim(part)
+        if item.is_empty() { fail malformed_skill("empty entry in inline `tags` list") }
+        if items.len() >= MAX_SKILL_TAGS { fail too_many_tags() }
+        items.push(parse_scalar(item)?)
+    }
+    items
+}
+
+/// The first `# Title` line, which names a skill without a `name`.
+priv fn first_heading(body: str) -> Option<str> {
+    let at: u64 = 0
+    while at < body.len() {
+        let end = line_end(body, at)
+        let line = trim(body[at..end])
+        at = end
+        if line.starts_with("# ") {
+            // `line` is trimmed, so something follows the space.
+            return .Some(trim(line[2..]))
+        }
+    }
+    .None
+}

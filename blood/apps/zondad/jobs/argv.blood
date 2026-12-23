@@ -1,0 +1,153 @@
+/// Turns a tool's `args_template` into the arguments its program gets. Arguments go to the system
+/// one by one and never through a shell, so nothing in them has a meaning of its own.
+namespace zondad
+
+/// The files a job's arguments may name. All of them were chosen by the daemon. The reference and
+/// frame paths belong to the typed picture and video requests (`generate/`).
+pub struct JobPaths {
+    pub output: str,
+    pub input: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub mask: Option<str> = .None,
+    pub references: Vec<str> = [],
+    pub reference_image: Option<str> = .None,
+    pub end_frame: Option<str> = .None,
+}
+
+@derive(Copy)
+struct ArgvBudget { arg: u64, total: u64 }
+
+const SECRET_IN_ARGS: str = "$${secret:...} and $${env:...} references are forbidden in subprocess args_template; pass them via backend.env"
+
+pub fn render_job_argv(template: Vec<str>, params: Map<str, std.json.Value>, paths: JobPaths) -> Vec<str> fails { JobError } {
+    let named = paths.references.clone()
+    named.push(paths.output.clone())
+    for path in [paths.input.clone(), paths.text.clone(), paths.mask.clone(), paths.reference_image.clone(), paths.end_frame.clone()] {
+        if path is .Some(p) { named.push(p.clone()) }
+    }
+    for path in named { try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) } }
+
+    let budget = ArgvBudget { arg: 0, total: MAX_RENDERED_SUBPROCESS_TOTAL_ARGV_BYTES }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < template.len() {
+        // `--seed {seed}` goes as a whole when there is no seed.
+        if template[i].starts_with("-") && i + 1 < template.len() && standalone_placeholder(template[i + 1]) is .Some(name) {
+            let absent = if name == "reference_paths" { paths.references.is_empty() } else { !is_reserved_job_param(name) && !params.contains(name) }
+            if absent { i += 2; continue }
+        }
+        budget.arg = MAX_RENDERED_SUBPROCESS_ARG_BYTES
+        out.push(render_job_arg(template[i], params, paths, mut budget)?)
+        i += 1
+    }
+    out
+}
+
+/// The name in an entry that is one placeholder and nothing else.
+fn standalone_placeholder(entry: str) -> Option<str> {
+    let n = entry.len()
+    if n < 3 || entry.byte(0) != '{' || entry.byte(n - 1) != '}' { return .None }
+    let name = "${entry[1..n - 1]}"
+    if name.contains("{") || name.contains("}") { .None } else { .Some(name) }
+}
+
+fn render_job_arg(entry: str, params: Map<str, std.json.Value>, paths: JobPaths, mut budget: ArgvBudget) -> str fails { JobError } {
+    if entry.contains("$${secret:") || entry.contains("$${env:") { fail invalid_job(SECRET_IN_ARGS) }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = std.bytes.find_byte(entry, at, entry.len(), '{')
+        if open < entry.len() && open > at && entry.byte(open - 1) == '$' { fail invalid_job(SECRET_IN_ARGS) }
+        push_argv(mut out, "${entry[at..open]}", mut budget)?
+        if open == entry.len() { return out }
+        let close = std.bytes.find_byte(entry, open, entry.len(), '}')
+        if close == entry.len() { fail invalid_job("unclosed placeholder in args_template") }
+        push_placeholder(mut out, "${entry[open + 1..close]}", params, paths, mut budget)?
+        at = close + 1
+    }
+}
+
+fn push_placeholder(mut out: str, name: str, params: Map<str, std.json.Value>, paths: JobPaths, mut budget: ArgvBudget) fails { JobError } {
+    match name {
+        "output_path" => push_argv(mut out, paths.output, mut budget)?,
+        "output_prefix" => push_argv(mut out, without_extension(paths.output), mut budget)?,
+        "input_path" | "media_path" | "input_image_path" => {
+            let .Some(path) = paths.input else { fail invalid_job("tool args_template requires {input_path} / {input_image_path} but no media_id was provided") }
+            push_argv(mut out, path, mut budget)?
+        }
+        "text_file_path" => {
+            let .Some(path) = paths.text else { fail invalid_job("tool args_template requires {text_file_path} but no text input file was prepared") }
+            push_argv(mut out, path, mut budget)?
+        }
+        "mask_path" => {
+            let .Some(path) = paths.mask else { fail invalid_job("tool args_template requires {mask_path} but no inpaint mask was prepared") }
+            push_argv(mut out, path, mut budget)?
+        }
+        "reference_paths" => {
+            if paths.references.is_empty() { fail invalid_job("tool args_template requires {reference_paths} but no reference assets were provided") }
+            for i in 0..paths.references.len() {
+                if i > 0 { push_argv(mut out, ",", mut budget)? }
+                push_argv(mut out, paths.references[i], mut budget)?
+            }
+        }
+        "reference_image_path" => push_argv(mut out, paths.reference_image ?? "", mut budget)?,
+        "end_frame_path" => push_argv(mut out, paths.end_frame ?? "", mut budget)?,
+        _ => {
+            // A parameter the caller left out leaves nothing behind.
+            let .Some(value) = params.lookup(name) else { return }
+            let text = param_text(value, std.num.min<u64>(budget.arg, budget.total))?
+            if zonda.doc.contains_nul(text) { fail invalid_job("parameter value cannot contain NUL bytes") }
+            push_argv(mut out, text, mut budget)?
+        }
+    }
+}
+
+const ARG_TOO_LONG: str = "rendered subprocess argument exceeds maximum byte length"
+
+fn push_argv(mut out: str, piece: str, mut budget: ArgvBudget) fails { JobError } {
+    if piece.len() > budget.arg { fail invalid_job(ARG_TOO_LONG) }
+    if piece.len() > budget.total { fail invalid_job("rendered subprocess argv exceeds maximum total byte length") }
+    budget.arg -= piece.len()
+    budget.total -= piece.len()
+    out.push(piece)
+}
+
+/// How a parameter reads inside an argument: text as it is, lists and objects as JSON.
+fn param_text(value: std.json.Value, max: u64) -> str fails { JobError } {
+    let text = match value {
+        .Str { value: text } => text.clone(),
+        .Null => "",
+        .Number { value: n } => n.text.clone(),
+        .Bool { value: b } => if b { "true" } else { "false" },
+        .List { .. } | .Object { .. } => {
+            if !shallower_than(value, 33) { fail invalid_job("body_template nesting depth exceeded") }
+            value.encode()
+        }
+    }
+    if text.len() > max { fail invalid_job(ARG_TOO_LONG) }
+    text
+}
+
+fn shallower_than(value: std.json.Value, levels: u64) -> bool {
+    if levels == 0 { return false }
+    match value {
+        .List { items } => { for i in 0..items.len() { if !shallower_than(items[i], levels - 1) { return false } } }
+        .Object { values, .. } => { for i in 0..values.len() { if !shallower_than(values[i], levels - 1) { return false } } }
+        _ => (),
+    }
+    true
+}
+
+/// Where the name in `path` has its last dot, or `None` when it has no extension.
+fn extension_dot(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 1 && path.byte(i - 1) != '/' {
+        i -= 1
+        if path.byte(i) == '.' { return if path.byte(i - 1) == '/' { .None } else { .Some(i) } }
+    }
+    .None
+}
+
+fn without_extension(path: str) -> str { match extension_dot(path) { .Some(dot) => "${path[0..dot]}", .None => path.clone() } }
+
+fn file_extension(path: str) -> Option<str> { match extension_dot(path) { .Some(dot) => .Some("${path[dot + 1..path.len()]}"), .None => .None } }

@@ -1,0 +1,288 @@
+/// What a tool call asks for, read in the order in which `dispatch_mcp_tool_call` reads it, so that
+/// a call with several mistakes is refused for the same one.
+namespace zondad
+
+/// A call Blood carries out. `id` is the JSON of the request it answers.
+struct ToolCall {
+    id: str,
+    /// The project as the caller named it, or the agent's own.
+    project: str,
+    work: ToolWork,
+}
+
+enum ToolWork {
+    Inspect_project,
+    Inspect_deliverable { deliverable: str },
+    Inspect_copy_docs { path: Option<str> },
+    Inspect_transcript { media: Option<str>, path: Option<str> },
+    Dispatch { tx: zonda.proto.Transaction },
+    Undo,
+    Redo,
+    List_snapshots,
+    Create_snapshot { label: Option<str> },
+    Restore_snapshot { snapshot: str },
+    List_media,
+    Verify_media { media: Option<str> },
+    Probe_media { media: Option<str> },
+    List_plugins { kind: Option<str> },
+    Reload_plugins,
+    Apply_platform_preset { composition_id: str, preset_id: str },
+    Apply_caption_style {
+        composition_id: str,
+        track_id: str,
+        preset_id: str,
+        clip_ids: Option<Vec<str>>,
+    },
+    Apply_shader_filter {
+        shader_id: str,
+        target: zonda.presets.ShaderFilterTarget,
+        binding_id: Option<str>,
+        params: Map<str, zonda.doc.ShaderParamValue>,
+    },
+    Apply_clip_transition {
+        shader_id: str,
+        composition_id: str,
+        from_track_id: str,
+        from_clip_id: str,
+        to_track_id: str,
+        to_clip_id: str,
+        transition_id: Option<str>,
+        params: Map<str, zonda.doc.ShaderParamValue>,
+    },
+}
+
+/// Whether it can change the project.
+fn ToolWork.writes(w: ToolWork) -> bool {
+    w is .Dispatch { .. } || w is .Undo || w is .Redo || w is .Restore_snapshot { .. }
+        || w is .Create_snapshot { .. } || w is .Apply_platform_preset { .. }
+        || w is .Apply_caption_style { .. } || w is .Apply_shader_filter { .. }
+        || w is .Apply_clip_transition { .. }
+}
+
+/// The arguments of a call: the JSON of each by its name.
+struct ToolArgs { fields: Map<str, str> }
+
+fn ToolArgs.read(raw: str) -> ToolArgs fails { Failure } {
+    if raw == "null" { return ToolArgs { fields: Map.new<str, str>() } }
+    let r = zonda.doc.JsonReader.new(raw)
+    let fields = r.read_raw_map() ?? fail Failure { message: "MCP tool arguments must be a JSON object" }
+    ToolArgs { fields }
+}
+
+fn ToolArgs.only(a: ToolArgs, allowed: Vec<str>) fails { Failure } {
+    for key in zonda.doc.sorted_keys(a.fields) { if !allowed.contains(key) { fail Failure { message: "unexpected argument `${key}`" } } }
+}
+
+fn ToolArgs.text(a: ToolArgs, name: str) -> Option<str> fails { Failure } {
+    let raw = a.fields.get_cloned(name) ?? "null"
+    if raw == "null" { return .None }
+    .Some(argument_text(raw, name)?)
+}
+
+fn ToolArgs.needed(a: ToolArgs, name: str) -> str fails { Failure } {
+    let .Some(raw) = a.fields.get_cloned(name) else { fail Failure { message: "missing required string argument `${name}`" } }
+    argument_text(raw, name)?
+}
+
+fn argument_text(raw: str, name: str) -> str fails { Failure } {
+    if !raw.starts_with("\"") { fail Failure { message: "argument `${name}` must be a string" } }
+    let r = zonda.doc.JsonReader.new(raw)
+    r.read_str() ?? fail Failure { message: "argument `${name}` must be a string" }
+}
+
+/// The arguments `run_media_tool` passes to the tool it runs.
+fn ToolArgs.nested(a: ToolArgs) -> ToolArgs fails { Failure } {
+    let raw = a.fields.get_cloned("args") ?? "null"
+    if raw != "null" && !raw.starts_with("{") { fail Failure { message: "argument `args` must be a JSON object" } }
+    ToolArgs.read(raw)?
+}
+
+/// A nested argument that is left out of account when it is not text.
+fn ToolArgs.text_if_any(a: ToolArgs, name: str) -> Option<str> { a.text(name) ?? .None }
+
+/// An optional JSON array of strings. Null or absent means None; any other type is refused.
+fn ToolArgs.string_list(a: ToolArgs, name: str) -> Option<Vec<str>> fails { Failure } {
+    let raw = a.fields.get_cloned(name) ?? "null"
+    if raw == "null" { return .None }
+    let wrong = "argument `${name}` must be an array of strings"
+    if !raw.starts_with("[") { fail Failure { message: wrong.clone() } }
+    let r = zonda.doc.JsonReader.new(raw)
+    try { r.begin_array()? } catch { _ => fail Failure { message: wrong.clone() } }
+    let out: Vec<str> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { _ => fail Failure { message: wrong.clone() } }
+        if !more { break }
+        first = false
+        let item = try { r.read_str()? } catch { _ => fail Failure { message: wrong.clone() } }
+        out.push(item)
+    }
+    try { r.expect_eof()? } catch { _ => fail Failure { message: wrong.clone() } }
+    .Some(out)
+}
+
+/// A raw JSON object field, used for shader targets and parameter maps.
+fn ToolArgs.raw_object(a: ToolArgs, name: str) -> Option<str> fails { Failure } {
+    let raw = a.fields.get_cloned(name) ?? "null"
+    if raw == "null" { return .None }
+    if !raw.starts_with("{") { fail Failure { message: "argument `${name}` must be a JSON object" } }
+    .Some(raw)
+}
+
+fn tool_shader_target(raw: str) -> zonda.presets.ShaderFilterTarget fails { Failure } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let target = try { zonda.presets.decode_shader_filter_target(mut r)? } catch {
+        e => fail Failure { message: "invalid shader filter `target`: ${e.message()}" },
+    }
+    try { r.expect_eof()? } catch {
+        e => fail Failure { message: "invalid shader filter `target`: ${e.message()}" },
+    }
+    target
+}
+
+fn tool_shader_params(raw: str, what: str) -> Map<str, zonda.doc.ShaderParamValue> fails { Failure } {
+    let r = zonda.doc.JsonReader.new(raw)
+    try { r.begin_object()? } catch {
+        e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
+    }
+    let out: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch {
+            e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
+        }
+        let .Some(key) = next else { break }
+        first = false
+        let value = try { zonda.doc.decode_shader_param_value(mut r)? } catch {
+            e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
+        }
+        out.insert(key, value)
+    }
+    try { r.expect_eof()? } catch {
+        e => fail Failure { message: "invalid ${what} `params`: ${e.message()}" },
+    }
+    out
+}
+
+/// Reads a call of one of Blood's tools that works on a project. `None` when `tool` is not one.
+fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolCall> needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let own: Vec<str> = match tool {
+        "inspect_project" | "undo" | "redo" | "list_snapshots" => [],
+        "inspect_deliverable" => ["deliverable_id"],
+        "inspect_copy_docs" => ["path"],
+        "inspect_transcript" => ["media_id", "path"],
+        "dispatch_transaction" => ["transaction"],
+        "create_snapshot" => ["label"],
+        "restore_snapshot" => ["snapshot_id"],
+        "run_media_tool" => ["tool_name", "args"],
+        "list_plugins" => ["kind"],
+        "reload_plugins" => [],
+        "apply_platform_preset" => ["composition_id", "preset_id"],
+        "apply_caption_style" => ["composition_id", "track_id", "preset_id", "clip_ids"],
+        "apply_shader_filter" => ["shader_id", "target", "binding_id", "params"],
+        "apply_clip_transition" => [
+            "shader_id", "composition_id", "from_track_id", "from_clip_id",
+            "to_track_id", "to_clip_id", "transition_id", "params",
+        ],
+        _ => return .None,
+    }
+    own.push("project_dir")
+    args.only(own)?
+    let project = if tool == "list_plugins" || tool == "reload_plugins" {
+        match caller.project_if_any(asked)? {
+            .Some(path) => path,
+            .None => "",
+        }
+    } else {
+        caller.project(asked)?
+    }
+    let work: ToolWork = match tool {
+        "inspect_project" => .Inspect_project,
+        "inspect_deliverable" => {
+            let deliverable = args.needed("deliverable_id")?
+            identifier(deliverable, "deliverable_id")?
+            .Inspect_deliverable { deliverable }
+        }
+        "inspect_copy_docs" => .Inspect_copy_docs { path: args.text("path")? },
+        "inspect_transcript" => {
+            let media = args.text("media_id")?
+            let path = args.text("path")?
+            if media is .Some(m) { identifier(m, "media_id")? }
+            .Inspect_transcript { media, path }
+        }
+        "dispatch_transaction" => .Dispatch { tx: transaction_in(args)? },
+        "undo" => .Undo,
+        "redo" => .Redo,
+        "list_snapshots" => .List_snapshots,
+        "create_snapshot" => .Create_snapshot { label: args.text("label")? },
+        "restore_snapshot" => .Restore_snapshot { snapshot: args.needed("snapshot_id")? },
+        "list_plugins" => .List_plugins { kind: args.text("kind")? },
+        "reload_plugins" => .Reload_plugins,
+        "apply_platform_preset" => {
+            let composition_id = args.needed("composition_id")?
+            let preset_id = args.needed("preset_id")?
+            .Apply_platform_preset { composition_id, preset_id }
+        },
+        "apply_caption_style" => {
+            let composition_id = args.needed("composition_id")?
+            let track_id = args.needed("track_id")?
+            let preset_id = args.needed("preset_id")?
+            let clip_ids = args.string_list("clip_ids")?
+            .Apply_caption_style { composition_id, track_id, preset_id, clip_ids }
+        },
+        "apply_shader_filter" => {
+            let shader_id = args.needed("shader_id")?
+            let .Some(raw_target) = args.raw_object("target")? else {
+                fail Failure { message: "missing required object argument `target`" }
+            }
+            let target = tool_shader_target(raw_target)?
+            let binding_id = args.text("binding_id")?
+            let params = match args.raw_object("params")? {
+                .Some(raw) => tool_shader_params(raw, "shader")?,
+                .None => Map.new<str, zonda.doc.ShaderParamValue>(),
+            }
+            .Apply_shader_filter { shader_id, target, binding_id, params }
+        },
+        "apply_clip_transition" => {
+            let shader_id = args.needed("shader_id")?
+            let composition_id = args.needed("composition_id")?
+            let from_track_id = args.needed("from_track_id")?
+            let from_clip_id = args.needed("from_clip_id")?
+            let to_track_id = args.needed("to_track_id")?
+            let to_clip_id = args.needed("to_clip_id")?
+            let transition_id = args.text("transition_id")?
+            let params = match args.raw_object("params")? {
+                .Some(raw) => tool_shader_params(raw, "clip transition")?,
+                .None => Map.new<str, zonda.doc.ShaderParamValue>(),
+            }
+            .Apply_clip_transition {
+                shader_id, composition_id, from_track_id, from_clip_id,
+                to_track_id, to_clip_id, transition_id, params,
+            }
+        },
+        _ => {
+            let name = args.needed("tool_name")?
+            let nested = args.nested()?
+            match name {
+                "list_media" => .List_media,
+                "verify_media" => .Verify_media { media: nested.text_if_any("media_id") },
+                "probe_media" => .Probe_media { media: nested.text_if_any("media_id") },
+                _ => return .None,
+            }
+        }
+    }
+    .Some(ToolCall { id: id.clone(), project, work })
+}
+
+fn identifier(id: str, field: str) fails { Failure } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { e => fail Failure { message: tool_error(.Doc(e)) } }
+}
+
+fn transaction_in(args: ToolArgs) -> zonda.proto.Transaction fails { Failure } {
+    let .Some(raw) = args.fields.get_cloned("transaction") else { fail Failure { message: "dispatch_transaction requires object `transaction`" } }
+    try { zonda.proto.Transaction.from_json_bytes(std.bytes.of_str(raw))? } catch {
+        zonda.proto.ProtoError.MalformedJson { detail, .. } => fail Failure { message: "invalid transaction: ${detail}" },
+        e => fail Failure { message: tool_error(.Proto(e)) },
+    }
+}

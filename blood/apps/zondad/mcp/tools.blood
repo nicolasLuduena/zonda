@@ -1,0 +1,341 @@
+/// The tools that look at a project, edit it and go through its history: `DaemonAgentHost` of
+/// `crates/zondad/src/mcp.rs`, and `mcp_history.rs`. They run on the edit workers, one at a time
+/// per project and in turn with the Rust daemon, like every other edit (`edit/`).
+///
+/// While an agent's turn runs, [[Desk.open]] leaves its calls to the Rust daemon. That one runs the
+/// chats, and keeps for each turn what the project was like before the turn first changed it.
+namespace zondad
+
+/// Carries out `call`, and answers in the tool's own way also when it fails. Only what Blood must
+/// leave to the Rust daemon comes back as an error.
+fn Desk.use_tool(
+    mut d: Desk,
+    call: ToolCall,
+    check: bool,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let made = try d.tool_result(call, check, facts, cache)
+    match move made {
+        .Ok((text, change)) => (tool_answer(call.id, as_value(text, true)), change),
+        .Err(.NotOurs { reason }) => fail EditError.NotOurs { reason: reason.clone() },
+        .Err(e) => (tool_refusal(call.id, tool_error(e)), .None),
+    }
+}
+
+/// Why a tool failed (`map_daemon_error`).
+fn tool_error(e: EditError) -> str {
+    let failure: zonda.acp.AcpError = match e {
+        .Chat(err) => err,
+        .Doc(.PathTraversal { path }) => .PathTraversal { path: path.clone() },
+        .Engine(.NotFound { kind, id }) => .HostNotFound { reason: "${kind} `${id}` not found" },
+        .Doc(err) => .HostRejected { reason: err.message() },
+        .Proto(err) => .HostRejected { reason: err.message() },
+        .Engine(err) => .HostRejected { reason: err.message() },
+        .Snapshot(err) => .HostRejected { reason: zonda.snapshots.error_message(err) },
+        .Registry(err) => .HostRejected { reason: err.message() },
+        .Media(err) => .HostRejected { reason: err.message() },
+        .Plugin(err) => .HostRejected { reason: err.message() },
+        .Refused { message, .. } => .HostRejected { reason: message.clone() },
+        .NotOurs { reason } => .HostRejected { reason: reason.clone() },
+    }
+    failure.message()
+}
+
+fn not_found(reason: str) -> EditError { EditError.Chat(.HostNotFound { reason: reason.clone() }) }
+
+/// An error in a file the agent asked for, which keeps its kind only as text.
+fn rejected(e: zonda.doc.DocError) -> EditError { EditError.Chat(.HostRejected { reason: e.message() }) }
+
+/// What the tool found or did, as JSON, and the change it made.
+fn Desk.tool_result(
+    mut d: Desk,
+    call: ToolCall,
+    check: bool,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    match call.work {
+        .List_plugins { kind } => {
+            let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
+            let canonical = normalize_optional_project_dir(project)?
+            let cfg_dir = resolve_plugin_config_dir(cache, canonical, .None, facts.config_dir)?
+            let registry = get_or_load_plugins(cache, cfg_dir, canonical)?
+            let registry = refresh_project_skill_state(registry, canonical)
+            let payload = try { plugins_payload_for_kind(registry, kind)? } catch { e => fail EditError.Plugin(e) }
+            return (payload, .None)
+        },
+        .Reload_plugins => {
+            let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
+            let canonical = normalize_optional_project_dir(project)?
+            let cfg_dir = resolve_plugin_config_dir(cache, canonical, .None, facts.config_dir)?
+            let registry = reload_plugins_registry(cache, cfg_dir, canonical)?
+            let registry = refresh_project_skill_state(registry, canonical)
+            d.rust.mirror_plugin_reload(canonical, cfg_dir)
+            return (plugins_response_json(registry), .None)
+        },
+        _ => (),
+    }
+    d.open(call.project, check)?
+    let folder = d.project.clone()
+    match call.work {
+        .Dispatch { tx } => {
+            let diff = d.apply(.Commit { tx: tx.clone() })?
+            let (_, change) = Change.of(folder, diff)?
+            return (diff_text(diff)?, .Some(change))
+        }
+        .Undo => { let (reply, change) = d.change(.Undo)?; return (reply.body, change) }
+        .Redo => { let (reply, change) = d.change(.Redo)?; return (reply.body, change) }
+        .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (reply.body, change) }
+        .Apply_platform_preset { composition_id, preset_id } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let tx = try {
+                registry.build_apply_platform_preset_transaction(preset_id, composition_id)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        .Apply_caption_style { composition_id, track_id, preset_id, clip_ids } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.caption_styles.ApplyCaptionStyleOptions {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                clip_ids: clip_ids.clone(),
+            }
+            let tx = try {
+                registry.build_apply_caption_style_transaction(preset_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        .Apply_shader_filter { shader_id, target, binding_id, params } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.presets.ApplyShaderFilterOptions {
+                target: target.clone(),
+                binding_id: binding_id.clone(),
+                params: params.clone(),
+            }
+            let tx = try {
+                registry.build_apply_shader_filter_transaction(shader_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        .Apply_clip_transition {
+            shader_id, composition_id, from_track_id, from_clip_id,
+            to_track_id, to_clip_id, transition_id, params,
+        } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.presets.ApplyClipTransitionOptions {
+                composition_id: composition_id.clone(),
+                from_track_id: from_track_id.clone(),
+                from_clip_id: from_clip_id.clone(),
+                to_track_id: to_track_id.clone(),
+                to_clip_id: to_clip_id.clone(),
+                transition_id: transition_id.clone(),
+                params: params.clone(),
+            }
+            let tx = try {
+                registry.build_apply_clip_transition_transaction(shader_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        _ => (),
+    }
+    let .Some(s) = d.session else { fail not_open() }
+    let head = "{\"project_dir\":${quoted(folder)}"
+    let found = match call.work {
+        .Inspect_project => "${head},\"revision\":${s.store.revision()},\"can_undo\":${s.store.can_undo()},\"can_redo\":${s.store.can_redo()},\"copy_docs\":${std.json.encode(zonda.doc.sorted_keys(s.store.copy_docs()))},\"project\":${project_text(s.store.project())?}}",
+        .Inspect_deliverable { deliverable } => {
+            let project = s.store.project()
+            let .Some(it) = project.deliverables.get_view(deliverable) else { fail not_found("deliverable `${deliverable}` not found") }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.key("deliverable")
+            zonda.doc.write_deliverable(it, mut w)
+            w.key("composition")
+            match project.compositions.get_view(it.composition_id) { .Some(c) => zonda.doc.write_composition(c, mut w), .None => w.null() }
+            w.end_object()
+            let both = w.finish()
+            "${head},\"revision\":${s.store.revision()},\"copy_docs\":${std.json.encode(zonda.doc.sorted_keys(s.store.copy_docs()))},${both[1..both.len()]}"
+        }
+        .Inspect_copy_docs { path } => "${head},\"docs\":[${std.text.join(copy_docs_found(folder, path)?, ",")}]}",
+        .Inspect_transcript { media, path } => "${head},\"transcripts\":[${std.text.join(transcripts_found(folder, media, path)?, ",")}]}",
+        .List_snapshots => {
+            let texts: Vec<str> = []
+            let listed = try { zonda.snapshots.list_snapshots(folder)? } catch { e => fail EditError.Snapshot(e) }
+            for one in listed { texts.push(one.to_json()) }
+            "${head},\"snapshots\":[${std.text.join(texts, ",")}]}"
+        }
+        .Create_snapshot { label } => {
+            if label is .Some(l) { try { zonda.doc.validate_label(l, "label")? } catch { e => fail EditError.Doc(e) } }
+            let taken = s.snapshot(label ?? "MCP snapshot (rev ${s.store.revision()})", .Named, zonda.secrets.now_rfc3339())?
+            "${head},\"snapshot\":${taken.to_json()}}"
+        }
+        .List_media => "${head},\"tool\":\"list_media\",\"media\":[${std.text.join(media_listed(folder, s.store.project()), ",")}]}",
+        .Verify_media { media } => "${head},\"tool\":\"verify_media\",${media_verified(folder, s.store.project(), media)?}}",
+        .Probe_media { media } => "${head},\"tool\":\"probe_media\",${media_probed(folder, s.store.project(), media)?}}",
+        _ => fail EditError.NotOurs { reason: "not a tool of Blood's" },
+    }
+    (found, .None)
+}
+
+// ---- Copy Docs and transcripts ----
+
+/// A file's text with its size and checksum. `about` starts the object.
+fn text_file(about: str, content: str) -> str {
+    let bytes = std.bytes.of_str(content)
+    "{${about},\"content\":${quoted(content)},\"bytes\":${bytes.len()},\"sha256\":\"${zonda.doc.sha256_bytes(bytes)}\"}"
+}
+
+fn copy_docs_found(folder: str, path: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { EditError } {
+    let found: Vec<str> = []
+    if path is .Some(asked) {
+        let name = try { zonda.doc.validate_copy_doc_path(asked)? } catch { e => fail rejected(e) }
+        let content = try { zonda.doc.read_copy_doc(folder, name)? } catch {
+            zonda.doc.DocError.Io { kind: "NotFound", .. } => fail not_found("Copy Doc `${name}` not found"),
+            e => fail rejected(e),
+        }
+        found.push(text_file("\"path\":${quoted(name)}", content))
+        return found
+    }
+    let docs = try { zonda.doc.read_copy_docs(folder)? } catch { e => fail rejected(e) }
+    for name in zonda.doc.sorted_keys(docs) { found.push(text_file("\"path\":${quoted(name)}", docs.get_cloned(name) ?? "")) }
+    found
+}
+
+const TRANSCRIPTS_SUBDIR: str = "transcripts"
+const MAX_TRANSCRIPT_FILES: u64 = 64
+
+/// The transcript files of a project (`load_transcripts`): the one at `path`, or all in
+/// `assets/transcripts/`, or of those the one of Smart Media `media`.
+fn transcripts_found(folder: str, media: Option<str>, path: Option<str>) -> Vec<str> needs { std.sys.Fs } fails { EditError } {
+    let found: Vec<str> = []
+    if path is .Some(asked) {
+        let real = try { zonda.doc.resolve_project_asset_path(folder, asked)? } catch {
+            zonda.doc.DocError.Io { kind: "NotFound", .. } => fail not_found("transcript `${asked}` not found"),
+            e => fail rejected(e),
+        }
+        if !(link_kind(real)? is .File) { fail EditError.Doc(.PathTraversal { path: real }) }
+        let named = match media { .Some(m) => quoted(m), .None => "null" }
+        found.push(text_file("\"path\":${quoted(asked)},\"media_id\":${named}", transcript_text(real)?))
+        return found
+    }
+    let inside = try { zonda.doc.verify_existing_child_within_root(folder, zonda.doc.ASSETS_DIR_NAME)? } catch { e => fail rejected(e) }
+    let .Some(assets) = inside else { return found }
+    if !registry_path_is_dir(assets) { return found }
+    let below = try { zonda.doc.verify_existing_child_within_root(assets, TRANSCRIPTS_SUBDIR)? } catch { e => fail rejected(e) }
+    let .Some(home) = below else { return found }
+    let named = std.path.join(assets, TRANSCRIPTS_SUBDIR)
+    if !(link_kind(named)? is .Dir) { fail EditError.Doc(.PathTraversal { path: named }) }
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list(home)? } catch { std.sys.IoError { kind, .. } => fail agent_io(home, kind) }
+    for entry in entries { if !entry.name.starts_with(".") { names.push(entry.name.clone()) } }
+    names.sort()
+    for name in names {
+        let file = std.path.join(home, name)
+        let kind = link_kind(file)?
+        if kind is .Symlink { fail EditError.Doc(.PathTraversal { path: file }) }
+        if !(kind is .File) { continue }
+        let (stem, extension) = split_name(name)
+        match extension { "json" | "srt" | "vtt" | "txt" | "md" => (), _ => continue }
+        if media is .Some(m) && m != stem { continue }
+        if found.len() >= MAX_TRANSCRIPT_FILES { break }
+        let shown = "${zonda.doc.ASSETS_DIR_NAME}/${TRANSCRIPTS_SUBDIR}/${name}"
+        found.push(text_file("\"path\":${quoted(shown)},\"media_id\":${quoted(stem)}", transcript_text(file)?))
+    }
+    found
+}
+
+fn transcript_text(path: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let limits = zonda.doc.ParseLimits { max_bytes: zonda.doc.MAX_COPY_DOC_BYTES, max_depth: 32 }
+    let bytes = try { zonda.doc.read_bounded_file(path, limits)? } catch { e => fail rejected(e) }
+    let valid = zonda.acp.utf8_valid_up_to(bytes)
+    std.text.from_utf8_slice(bytes) ?? fail EditError.Chat(.InvalidUtf8 { valid_up_to: valid, reason: "invalid utf-8 sequence of 1 bytes from index ${valid}" })
+}
+
+/// A file name without its extension, and the extension.
+fn split_name(name: str) -> (str, str) {
+    let at = name.len()
+    while at > 1 && name.byte(at - 1) != '.' { at -= 1 }
+    if at <= 1 { (name.clone(), "") } else { ("${name[0..at - 1]}", "${name[at..name.len()]}") }
+}
+
+/// What is at `path` itself, which may be a link.
+fn link_kind(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { EditError } {
+    try { std.sys.Fs.stat(path)?.kind } catch { std.sys.IoError { kind, .. } => fail agent_io(path, kind) }
+}
+
+fn agent_io(path: str, kind: std.sys.IoKind) -> EditError { EditError.Chat(.Io { path: path.clone(), kind: "Io", reason: os_error(kind) }) }
+
+// ---- Smart Media ----
+
+fn media_ids(project: zonda.doc.Project) -> Vec<str> { zonda.doc.sorted_keys(project.media) }
+
+fn media_listed(folder: str, project: zonda.doc.Project) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for id in media_ids(project) {
+        let m = project.media.get_cloned(id) ?? continue
+        let there = try zonda.doc.resolve_smart_media_path(folder, m)
+        let exists = there is .Ok(path) && registry_path_is_file(path)
+        found.push("{\"id\":${quoted(m.id)},\"kind\":${quoted(m.kind.as_str())},\"storage\":${quoted(m.storage.as_str())},\"asset_path\":${quoted(m.asset_path)},\"size_bytes\":${m.size_bytes},\"width\":${m.width},\"height\":${m.height},\"sha256\":${quoted(m.sha256)},\"exists\":${exists}}")
+    }
+    found
+}
+
+/// Compares files with the checksums they had when they came into the project.
+fn media_verified(folder: str, project: zonda.doc.Project, only: Option<str>) -> str needs { std.sys.Fs } fails { EditError } {
+    let ids = media_ids(project)
+    if only is .Some(id) {
+        let _ = known_media(project, id)?
+        ids = [id.clone()]
+    }
+    let all = true
+    let results: Vec<str> = []
+    for id in ids {
+        let m = project.media.get_cloned(id) ?? continue
+        let there = try zonda.doc.resolve_smart_media_path(folder, m)
+        match move there {
+            .Ok(path) => {
+                let actual = try { zonda.doc.sha256_file(path)? } catch { e => fail rejected(e) }
+                let same = actual == m.sha256
+                all = all && same
+                results.push("{\"media_id\":${quoted(m.id)},\"exists\":true,\"checksum_match\":${same},\"expected_sha256\":${quoted(m.sha256)},\"actual_sha256\":\"${actual}\"}")
+            }
+            .Err(e) => {
+                all = false
+                results.push("{\"media_id\":${quoted(m.id)},\"exists\":false,\"checksum_match\":false,\"error\":${quoted(e.message())}}")
+            }
+        }
+    }
+    "\"verified\":${all},\"results\":[${std.text.join(results, ",")}]"
+}
+
+fn media_probed(folder: str, project: zonda.doc.Project, asked: Option<str>) -> str needs { std.sys.Fs } fails { EditError } {
+    let .Some(id) = asked else { fail EditError.Chat(.HostRejected { reason: "probe_media requires string `args.media_id`" }) }
+    let m = known_media(project, id)?
+    let path = try { zonda.doc.resolve_smart_media_path(folder, m)? } catch { e => fail rejected(e) }
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { kind, .. } => fail agent_io(path, kind) }
+    let actual = try { zonda.doc.sha256_file(path)? } catch { e => fail rejected(e) }
+    let w = std.json.Writer.new()
+    zonda.doc.write_smart_media(m, mut w)
+    "\"media\":${w.finish()},\"disk_bytes\":${size},\"checksum_match\":${actual == m.sha256}"
+}
+
+fn known_media(project: zonda.doc.Project, id: str) -> zonda.doc.SmartMedia fails { EditError } {
+    try { zonda.doc.validate_identifier(id, "args.media_id")? } catch { e => fail rejected(e) }
+    project.media.get_cloned(id) ?? fail not_found("Smart Media `${id}` not found")
+}

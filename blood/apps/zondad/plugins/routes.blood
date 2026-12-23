@@ -1,3 +1,56 @@
+/// `GET /v1/plugins` and `POST /v1/plugins/reload`: list and reload declarative plugins,
+/// presets, caption styles, built-in shader effects, media tools and skills.
 namespace zondad
 
-pub fn plugins() -> Group { Group { name: "plugins", paths: ["/v1/plugins", "/v1/plugins/reload"] } }
+pub fn plugins() -> Group {
+    Group {
+        name: "plugins",
+        paths: ["/v1/plugins", "/v1/plugins/reload"],
+        reads: ["/v1/plugins"],
+    }
+}
+
+/// Answers the `.Blood` `plugins` group.
+pub fn answer_plugins(
+    request: Request,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    rust: RustSide,
+) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    match (request.path, request.method) {
+        ("/v1/plugins", .Get) => {
+            let (project, config_dir) = try { plugins_query(request.query)? } catch {
+                Failure { message } => return Reply.error(400, message),
+            }
+            let registry = try {
+                load_plugins_response(cache, project, config_dir, false, facts.config_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            Reply { status: 200, body: plugins_response_json(registry) }
+        },
+        ("/v1/plugins/reload", .Post) => {
+            let req = try { read_plugin_reload_body(request.body.view_of())? } catch {
+                e => return e.to_reply(),
+            }
+            let project_dir = try {
+                normalize_optional_project_dir(req.project_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let cfg_dir = try {
+                resolve_plugin_config_dir(cache, project_dir, req.config_dir, facts.config_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            let registry = try {
+                load_plugins_response(cache, project_dir, .Some(cfg_dir.clone()), true, facts.config_dir)?
+            } catch {
+                e => return e.to_reply(),
+            }
+            rust.mirror_plugin_reload(project_dir, cfg_dir);
+            Reply { status: 200, body: plugins_response_json(registry) }
+        },
+        _ => Reply.error(405, "method not allowed"),
+    }
+}

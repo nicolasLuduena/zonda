@@ -1,0 +1,271 @@
+namespace zondad
+
+test "plugins payload for kind matches expected keys" {
+    provide { Machine } {
+        let registry = zonda.plugins.PluginRegistry.builtin()?
+        let all = plugins_payload_for_kind(registry, .None)?
+        for key in ["plugins", "platform_presets", "media_tools", "skills", "caption_styles", "shader_effects", "warnings"] {
+            assert all.contains("\"${key}\":")
+        }
+        for gone in ["brand_kits", "copy_guides", "copy_templates"] {
+            assert !all.contains("\"${gone}\"")
+        }
+
+        let skills = plugins_payload_for_kind(registry, .Some("skills"))?
+        assert skills.contains("\"kind\":\"skills\"")
+        assert skills.contains("\"skills\":[")
+        assert skills.contains("\"warnings\":[")
+        assert !skills.contains("\"shader_effects\"")
+
+        let shaders = plugins_payload_for_kind(registry, .Some("shaders"))?
+        assert shaders.contains("\"kind\":\"shaders\"")
+        assert shaders.contains("\"shader_effects\":[")
+        assert shaders.contains("\"id\":\"color-grade\"")
+
+        let presets = plugins_payload_for_kind(registry, .Some("platform_presets"))?
+        assert presets.contains("\"kind\":\"platform_presets\"")
+        assert presets.contains("\"id\":\"9:16\"")
+
+        let captions = plugins_payload_for_kind(registry, .Some("caption_styles"))?
+        assert captions.contains("\"kind\":\"caption_styles\"")
+        assert captions.contains("\"id\":\"word-highlight\"")
+
+        let tools = plugins_payload_for_kind(registry, .Some("media_tools"))?
+        assert tools.contains("\"kind\":\"media_tools\"")
+        assert tools.contains("\"media_tools\":[")
+
+        let bad = try { plugins_payload_for_kind(registry, .Some("not-a-kind"))? }
+        assert bad is .Err(.InvalidField { field: "kind", .. })
+    }
+}
+
+test "normalize optional project dir rejects traversal and non-directories" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_dir_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let none = try normalize_optional_project_dir(.None)
+        assert none is .Ok(.None)
+
+        let trav = try normalize_optional_project_dir(.Some("../outside"))
+        assert trav is .Err(.Doc(.PathTraversal { .. }))
+
+        let missing = std.path.join(td.path(), "missing")
+        let gone = try normalize_optional_project_dir(.Some(missing))
+        assert gone is .Err(.Doc(.Io { .. }))
+
+        let file = std.path.join(td.path(), "not-a-dir.txt")
+        std.sys.write_text(file, "x")?
+        let not_dir = try normalize_optional_project_dir(.Some(file))
+        assert not_dir is .Err(.Doc(.NotADirectory { .. }))
+
+        let canonical = std.sys.Fs.resolve(td.path())?
+        let found = try normalize_optional_project_dir(.Some(td.path()))
+        let .Ok(.Some(actual)) = found else { assert false; return () }
+        assert actual == canonical
+    }
+}
+
+test "plugin cache is bounded and a global reload clears project views" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_cache_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+
+        let _ = get_or_load_plugins(cache, cfg, .None)?
+        let i: u64 = 0
+        while i < 70 {
+            let proj = std.path.join(td.path(), "p${i}")
+            let _ = get_or_load_plugins(cache, cfg, .Some(proj))?
+            i += 1
+        }
+        let count = std.sync.Shared.with_mutex<PluginCache, u64>(
+            cache,
+            |mut c: PluginCache| -> u64 { c.entries.len() },
+        )
+        assert count == MAX_CACHED_PLUGIN_VIEWS
+        let kept_global = std.sync.Shared.with_mutex<PluginCache, bool>(
+            cache,
+            |mut c: PluginCache| -> bool {
+                let keys = c.entries.keys_view()
+                for k in keys {
+                    let .Some(view) = c.entries.get_view(k) else { continue }
+                    if view.project is .None { return true }
+                }
+                false
+            },
+        )
+        assert kept_global
+
+        let _ = reload_plugins_registry(cache, cfg, .None)?
+        let after = std.sync.Shared.with_mutex<PluginCache, u64>(
+            cache,
+            |mut c: PluginCache| -> u64 { c.entries.len() },
+        )
+        assert after == 1
+        let project_views = std.sync.Shared.with_mutex<PluginCache, u64>(
+            cache,
+            |mut c: PluginCache| -> u64 {
+                let keys = c.entries.keys_view()
+                let n: u64 = 0
+                for k in keys {
+                    let .Some(view) = c.entries.get_view(k) else { continue }
+                    if view.project is .Some(_) { n += 1 }
+                }
+                n
+            },
+        )
+        assert project_views == 0
+    }
+}
+
+test "plugin responses list builtin effects captions presets and localized skills" {
+    provide { Machine } {
+        let registry = zonda.plugins.PluginRegistry.discover(.None, .None)?
+        let text = plugins_response_json(registry)
+        assert text.contains("\"id\":\"9:16\"")
+        assert text.contains("\"id\":\"word-highlight\"")
+        assert text.contains("\"id\":\"color-grade\"")
+        assert text.contains("\"wgsl_source\":")
+        assert text.contains("\"sha256\":")
+        assert text.contains("\"id\":\"hook-writer\"")
+        assert text.contains("\"disabled_by_project\":null")
+        assert !text.contains("\"brand_kits\"")
+
+        let es = skills_response_json(registry, false, .Some("es"))
+        assert es.contains("\"locale\":\"es\"")
+        let active = skills_response_json(registry, true, .None)
+        assert active.contains("\"id\":\"hook-writer\"")
+    }
+}
+
+priv fn cached_view_count(cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>) -> u64 {
+    std.sync.Shared.with_mutex<PluginCache, u64>(
+        cache,
+        |mut c: PluginCache| -> u64 { c.entries.len() },
+    )
+}
+
+test "concurrent global skill toggles serialize state and cached views" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_toggle_conc_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let p1 = std.path.join(td.path(), "p1")
+        let p2 = std.path.join(td.path(), "p2")
+        std.sys.Fs.make_dir_all(p1)?
+        std.sys.Fs.make_dir_all(p2)?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let initial = zonda.plugins.PluginRegistry.builtin()?
+
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            tasks.push_linear(fork {
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                let lk = lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                match (try toggle_global_skill(
+                    pc,
+                    lk,
+                    cfg.clone(),
+                    zonda.skills.SKILL_ID_HOOK_WRITER,
+                    false,
+                    .Some(p1.clone()),
+                    initial.clone(),
+                )) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            })
+            tasks.push_linear(fork {
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                let lk = lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                match (try toggle_global_skill(
+                    pc,
+                    lk,
+                    cfg.clone(),
+                    zonda.skills.SKILL_ID_REPURPOSER,
+                    false,
+                    .Some(p2.clone()),
+                    initial.clone(),
+                )) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            })
+            for task in move tasks { assert std.tasks.Task.join_ok(move task) }
+        }
+
+        let saved = zonda.skills.GlobalSkillsState.load(cfg)?
+        assert saved.is_disabled(zonda.skills.SKILL_ID_HOOK_WRITER)
+        assert saved.is_disabled(zonda.skills.SKILL_ID_REPURPOSER)
+
+        let cfg_key = plugin_config_cache_key(cfg)
+        let projects = [p1, p2]
+        for project in projects {
+            let key = plugin_project_view_key(cfg_key, project)
+            let disabled = std.sync.Shared.with_mutex<PluginCache, bool>(
+                cache,
+                |mut c: PluginCache| -> bool {
+                    let .Some(view) = c.entries.get_view(key) else { return false }
+                    let .Some(hook) = view.registry.skill(zonda.skills.SKILL_ID_HOOK_WRITER) else { return false }
+                    let .Some(repurposer) = view.registry.skill(zonda.skills.SKILL_ID_REPURPOSER) else {
+                        return false
+                    }
+                    hook.disabled_by_global && repurposer.disabled_by_global
+                },
+            )
+            assert disabled
+        }
+    }
+}
+
+test "toggle cache misses evict so the cache stays bounded at 64" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_toggle_bound_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let initial = zonda.plugins.PluginRegistry.builtin()?
+
+        let i: u64 = 0
+        while i < MAX_CACHED_PLUGIN_VIEWS {
+            let proj = std.path.join(td.path(), "p${i}")
+            let _ = get_or_load_plugins(cache, cfg, .Some(proj))?
+            i += 1
+        }
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
+
+        let new_global = std.path.join(td.path(), "new-global-project")
+        let _ = toggle_global_skill(
+            cache,
+            lock,
+            cfg,
+            zonda.skills.SKILL_ID_HOOK_WRITER,
+            false,
+            .Some(new_global),
+            initial,
+        )?
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
+
+        let new_project = std.path.join(td.path(), "new-project")
+        let _ = update_cached_project_skill_state(cache, cfg, new_project, .None, initial)
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
+    }
+}

@@ -1,0 +1,310 @@
+/// Request decoding and response encoding for the transcript routes, matching the strict JSON
+/// shapes of `crates/zondad/src/protocol.rs` and the MCP `transcribe_media` helper arguments
+/// (`crates/zondad/src/mcp.rs`).
+namespace zondad
+
+/// Request body of `POST /v1/plugins/tools/transcribe` (`TranscribeMediaRequest`).
+@derive(Eq, Show)
+pub struct TranscribeRequest {
+    pub project_dir: str
+    pub composition_id: str
+    pub media_id: Option<str> = .None
+    pub source_path: Option<str> = .None
+    pub language: str
+    pub tool_id: Option<str> = .None
+    pub model_path: Option<str> = .None
+    pub transcript_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub track_name: Option<str> = .None
+    pub config_dir: Option<str> = .None
+}
+
+/// Request body of `POST /v1/projects/transcript/cut` (`TranscriptCutRequest`).
+@derive(Eq, Show)
+pub struct TranscriptCutRequest {
+    pub project_dir: str
+    pub composition_id: str
+    pub transcript_id: str
+    pub mode: zonda.proto.TranscriptCutMode
+    pub spans: Vec<zonda.proto.TranscriptCutSpan>
+    pub timeline_offset: Option<zonda.time.Ticks> = .None
+    pub label: Option<str> = .None
+}
+
+/// Error returned by the MCP `transcribe_media` argument helper.
+@derive(Eq, Show)
+pub struct McpArgError { pub message: str }
+
+fn transcript_bad_json(e: zonda.doc.DocError) -> EditError {
+    let detail = match e {
+        .MalformedJson { detail, .. } => detail.clone(),
+        other => other.message(),
+    }
+    EditError.Refused { status: 400, message: "malformed JSON payload: ${detail}" }
+}
+
+fn transcript_malformed(detail: str) -> zonda.doc.DocError {
+    zonda.doc.malformed(.Data, detail)
+}
+
+fn check_transcript_json_body(body: [u8]) -> str fails { EditError } {
+    if body.len > MAX_BODY {
+        fail EditError.Proto(.PayloadTooLarge { actual: body.len, max: MAX_BODY })
+    }
+    try {
+        zonda.doc.validate_json_depth(body, zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    } catch {
+        _ => fail EditError.Proto(.NestingTooDeep { max_depth: zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH }),
+    }
+    std.text.from_utf8_slice(body) ?? fail EditError.Refused {
+        status: 400,
+        message: "invalid UTF-8 in JSON payload: invalid utf-8 sequence",
+    }
+}
+
+fn transcript_read_nullable_str(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if zonda.doc.doc_json_try_null(mut r) { return .None }
+    .Some(r.read_str()?)
+}
+
+fn proto_error_to_doc(e: zonda.proto.ProtoError) -> zonda.doc.DocError {
+    match e {
+        .MalformedJson { class, detail } => .MalformedJson { class, detail: detail.clone() },
+        .Doc(de) => de.clone(),
+        other => transcript_malformed(other.message()),
+    }
+}
+
+/// Decodes `TranscribeMediaRequest` with `deny_unknown_fields` and duplicate-field rejection.
+pub fn decode_transcribe_request(body: [u8]) -> TranscribeRequest fails { EditError } {
+    let text = check_transcript_json_body(body)?
+    try { decode_transcribe_text(text)? } catch { e => fail transcript_bad_json(e) }
+}
+
+fn decode_transcribe_text(text: str) -> TranscribeRequest fails { zonda.doc.DocError } {
+    let project_dir: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let media_id: Option<str> = .None
+    let source_path: Option<str> = .None
+    let language: Option<str> = .None
+    let tool_id: Option<str> = .None
+    let model_path: Option<str> = .None
+    let transcript_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let track_name: Option<str> = .None
+    let config_dir: Option<str> = .None
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if seen.contains(key) { fail transcript_malformed("duplicate field `${key}`") }
+        seen.push(key.clone())
+        match key {
+            "project_dir" => project_dir = .Some(r.read_str()?),
+            "composition_id" => composition_id = .Some(r.read_str()?),
+            "media_id" => media_id = transcript_read_nullable_str(mut r)?,
+            "source_path" => source_path = transcript_read_nullable_str(mut r)?,
+            "language" => language = .Some(r.read_str()?),
+            "tool_id" => tool_id = transcript_read_nullable_str(mut r)?,
+            "model_path" => model_path = transcript_read_nullable_str(mut r)?,
+            "transcript_id" => transcript_id = transcript_read_nullable_str(mut r)?,
+            "track_id" => track_id = transcript_read_nullable_str(mut r)?,
+            "track_name" => track_name = transcript_read_nullable_str(mut r)?,
+            "config_dir" => config_dir = transcript_read_nullable_str(mut r)?,
+            other => fail transcript_malformed("unknown field `${other}`, expected one of `project_dir`, `composition_id`, `media_id`, `source_path`, `language`, `tool_id`, `model_path`, `transcript_id`, `track_id`, `track_name`, `config_dir`"),
+        }
+    }
+    r.expect_eof()?
+    let .Some(project_dir) = project_dir else { fail transcript_malformed("missing field `project_dir`") }
+    let .Some(composition_id) = composition_id else { fail transcript_malformed("missing field `composition_id`") }
+    let .Some(language) = language else { fail transcript_malformed("missing field `language`") }
+    TranscribeRequest {
+        project_dir,
+        composition_id,
+        media_id,
+        source_path,
+        language,
+        tool_id,
+        model_path,
+        transcript_id,
+        track_id,
+        track_name,
+        config_dir,
+    }
+}
+
+/// Decodes `TranscriptCutRequest` with `deny_unknown_fields` and duplicate-field rejection.
+pub fn decode_transcript_cut_request(body: [u8]) -> TranscriptCutRequest fails { EditError } {
+    let text = check_transcript_json_body(body)?
+    try { decode_transcript_cut_text(text)? } catch { e => fail transcript_bad_json(e) }
+}
+
+fn decode_transcript_cut_text(text: str) -> TranscriptCutRequest fails { zonda.doc.DocError } {
+    let project_dir: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let transcript_id: Option<str> = .None
+    let mode: Option<zonda.proto.TranscriptCutMode> = .None
+    let spans: Option<Vec<zonda.proto.TranscriptCutSpan>> = .None
+    let timeline_offset: Option<zonda.time.Ticks> = .None
+    let label: Option<str> = .None
+    let seen: Vec<str> = []
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let first = true
+    loop {
+        let .Some(key) = r.next_key(first)? else { break }
+        first = false
+        if seen.contains(key) { fail transcript_malformed("duplicate field `${key}`") }
+        seen.push(key.clone())
+        match key {
+            "project_dir" => project_dir = .Some(r.read_str()?),
+            "composition_id" => composition_id = .Some(r.read_str()?),
+            "transcript_id" => transcript_id = .Some(r.read_str()?),
+            "mode" => {
+                let raw = r.read_raw_value()?
+                let parsed = try { zonda.proto.parse_raw_cut_mode_c(raw)? } catch { e => fail proto_error_to_doc(e) }
+                mode = .Some(parsed)
+            },
+            "spans" => {
+                let raw = r.read_raw_value()?
+                let parsed = try { zonda.proto.parse_raw_cut_spans_c(raw)? } catch { e => fail proto_error_to_doc(e) }
+                spans = .Some(parsed)
+            },
+            "timeline_offset" => timeline_offset = zonda.doc.doc_json_read_opt_ticks(mut r)?,
+            "label" => label = transcript_read_nullable_str(mut r)?,
+            other => fail transcript_malformed("unknown field `${other}`, expected one of `project_dir`, `composition_id`, `transcript_id`, `mode`, `spans`, `timeline_offset`, `label`"),
+        }
+    }
+    r.expect_eof()?
+    let .Some(project_dir) = project_dir else { fail transcript_malformed("missing field `project_dir`") }
+    let .Some(composition_id) = composition_id else { fail transcript_malformed("missing field `composition_id`") }
+    let .Some(transcript_id) = transcript_id else { fail transcript_malformed("missing field `transcript_id`") }
+    let .Some(mode) = mode else { fail transcript_malformed("missing field `mode`") }
+    let .Some(spans) = spans else { fail transcript_malformed("missing field `spans`") }
+    TranscriptCutRequest { project_dir, composition_id, transcript_id, mode, spans, timeline_offset, label }
+}
+
+/// Parses the MCP `transcribe_media` arguments with Rust `parse_transcribe_args` semantics:
+/// required `composition_id` and `language`, optional nullable `media_id`, `source_path`,
+/// `tool_id`, `model_path`; `project_dir` is accepted and ignored here.
+priv fn parse_transcribe_mcp_args(args_json: str) -> TranscribeRequest fails { McpArgError } {
+    let res = decode_transcribe_mcp_args(args_json)
+    match res {
+        .Ok(req) => req,
+        .Err(message) => fail McpArgError { message: message.clone() },
+    }
+}
+
+priv fn decode_transcribe_mcp_args(args_json: str) -> Result<TranscribeRequest, str> {
+    let parsed = decode_transcribe_mcp_text(args_json)
+    match parsed {
+        .Ok(req) => Result.Ok(req),
+        .Err(e) => {
+            let message = match e {
+                .MalformedJson { detail, .. } => detail.clone(),
+                other => other.message(),
+            }
+            Result.Err("invalid transcribe_media args: ${message}")
+        }
+    }
+}
+
+priv fn decode_transcribe_mcp_text(args_json: str) -> Result<TranscribeRequest, zonda.doc.DocError> {
+    let req: Result<TranscribeRequest, zonda.doc.DocError> = try {
+        let r = zonda.doc.JsonReader.new(args_json)
+        r.skip_ws()
+        if r.at >= r.src.len() { fail transcript_malformed("EOF while parsing a value") }
+        if r.src.byte(r.at) != '{' {
+            r.skip_any_value()?
+            fail transcript_malformed("invalid type: expected a JSON object")
+        }
+        let project_dir: Option<str> = .None
+        let composition_id: Option<str> = .None
+        let language: Option<str> = .None
+        let media_id: Option<str> = .None
+        let source_path: Option<str> = .None
+        let tool_id: Option<str> = .None
+        let model_path: Option<str> = .None
+        let seen: Vec<str> = []
+        r.begin_object()?
+        let first = true
+        loop {
+            let .Some(key) = r.next_key(first)? else { break }
+            first = false
+            if seen.contains(key) { fail transcript_malformed("duplicate argument `${key}`") }
+            seen.push(key.clone())
+            match key {
+                "project_dir" => project_dir = transcript_read_nullable_str(mut r)?,
+                "composition_id" => composition_id = .Some(r.read_str()?),
+                "language" => language = .Some(r.read_str()?),
+                "media_id" => media_id = transcript_read_nullable_str(mut r)?,
+                "source_path" => source_path = transcript_read_nullable_str(mut r)?,
+                "tool_id" => tool_id = transcript_read_nullable_str(mut r)?,
+                "model_path" => model_path = transcript_read_nullable_str(mut r)?,
+                other => fail transcript_malformed("unknown argument `${other}`"),
+            }
+        }
+        r.expect_eof()?
+        let .Some(composition_id) = composition_id else { fail transcript_malformed("missing required string argument `composition_id`") }
+        let .Some(language) = language else { fail transcript_malformed("missing required string argument `language`") }
+        TranscribeRequest {
+            project_dir: project_dir ?? "",
+            composition_id,
+            media_id,
+            source_path,
+            language,
+            tool_id,
+            model_path,
+            transcript_id: .None,
+            track_id: .None,
+            track_name: .None,
+            config_dir: .None,
+        }
+    }
+    req
+}
+
+fn transcript_ranges_json(ranges: Vec<zonda.time.TimeRange>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for range in ranges {
+        w.begin_object()
+        w.field_i64("start", range.start.as_i64())
+        w.field_i64("end", range.end.as_i64())
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Encodes `TranscriptCutResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn transcript_cut_response_json(
+    project_dir: str,
+    transcript: zonda.doc.TranscriptAsset,
+    removed_ranges: Vec<zonda.time.TimeRange>,
+    diff: zonda.proto.DocumentDiff,
+) -> str fails { EditError } {
+    let diff_json = diff_text(diff)?
+    let asset_writer = std.json.Writer.new()
+    zonda.doc.write_transcript_asset(transcript, mut asset_writer)
+    let asset_json = asset_writer.finish()
+    "{\"project_dir\":${quoted(project_dir)},\"transcript\":${asset_json},\"removed_ranges\":${transcript_ranges_json(removed_ranges)},\"remaining_word_count\":${transcript.word_count},\"base_revision\":${diff.base_revision},\"revision\":${diff.revision},\"diff\":${diff_json}}"
+}
+
+/// Encodes `TranscribeMediaResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn transcribe_response_json(
+    project_dir: str,
+    transcript: zonda.doc.TranscriptAsset,
+    track_id: str,
+    clip_count: u64,
+    diff: zonda.proto.DocumentDiff,
+) -> str fails { EditError } {
+    let diff_json = diff_text(diff)?
+    let asset_writer = std.json.Writer.new()
+    zonda.doc.write_transcript_asset(transcript, mut asset_writer)
+    let asset_json = asset_writer.finish()
+    "{\"project_dir\":${quoted(project_dir)},\"transcript\":${asset_json},\"track_id\":${quoted(track_id)},\"clip_count\":${clip_count},\"base_revision\":${diff.base_revision},\"revision\":${diff.revision},\"diff\":${diff_json}}"
+}

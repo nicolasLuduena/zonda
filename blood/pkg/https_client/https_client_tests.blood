@@ -1,0 +1,911 @@
+// Live localhost HTTPS/TLS/SSRF integration tests for `zonda.https_client`.
+//
+// Generates real ECDSA P-256 certificates on the fly (trusted CA, untrusted CA, expired leaf,
+// wrong-SAN leaf) in a temporary directory and runs real local TLS servers covering:
+//  - valid cert -> exact status, headers, and body (GET, POST, PUT, chunked, localhost SNI + IP pinning)
+//  - untrusted CA cert -> refused (TlsError)
+//  - default system CA store vs self-signed test CA -> refused (TlsError)
+//  - expired cert -> refused (TlsError)
+//  - wrong hostname / SAN mismatch cert -> refused (TlsError)
+//  - Content-Length without TLS close_notify -> succeeds
+//  - close-delimited WITHOUT TLS close_notify -> refused (prevents silent TLS truncation)
+//  - close-delimited WITH TLS close_notify -> succeeds (including presigned download query params)
+//  - truncated Content-Length -> refused
+//  - oversized response > max_response_bytes -> refused (PayloadTooLarge) without buffering full body
+//  - stalled/slowloris server exceeding timeout -> refused promptly (Timeout)
+//  - mid-flight cancellation via HttpsCancelFlag -> returns Cancelled promptly
+//  - HTTP 302 redirect -> NOT followed automatically
+//  - SSRF protection: loopback/private/link-local/CGNAT rejected under strict policy; exact resolved
+//    IP dialed when loopback test policy is explicitly enabled
+//  - secret hygiene: Authorization/API-key secrets NEVER appear in error text on TLS/timeout/HTTP failure
+namespace zonda.https_client
+
+priv struct LiveTlsHarness {
+    ca_pem: str
+    localhost_ip: str
+    port_valid_v4: u16
+    port_valid_localhost: u16
+    port_untrusted: u16
+    port_expired: u16
+    port_wrong_host: u16
+    port_http_v4: u16
+    tmp_dir: str
+}
+
+priv fn python_tls_server_script() -> str {
+    r#"import json, os, socket, ssl, subprocess, sys, threading, time
+d = sys.argv[1]
+lh_ip = sys.argv[2]
+def run(cmd):
+    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ca_key = os.path.join(d, 'ca.key')
+ca_crt = os.path.join(d, 'ca.crt')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', ca_key])
+run(['openssl', 'req', '-x509', '-new', '-key', ca_key, '-sha256', '-days', '365',
+     '-subj', '/CN=ZondaTestCA', '-addext', 'basicConstraints=critical,CA:TRUE',
+     '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca_crt])
+ca2_key = os.path.join(d, 'ca2.key')
+ca2_crt = os.path.join(d, 'ca2.crt')
+run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', ca2_key])
+run(['openssl', 'req', '-x509', '-new', '-key', ca2_key, '-sha256', '-days', '365',
+     '-subj', '/CN=UntrustedCA', '-addext', 'basicConstraints=critical,CA:TRUE',
+     '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-out', ca2_crt])
+def make_leaf(name, sign_key, sign_crt, cn, san, expired=False):
+    k = os.path.join(d, name + '.key')
+    csr = os.path.join(d, name + '.csr')
+    crt = os.path.join(d, name + '.crt')
+    ext = os.path.join(d, name + '.ext')
+    run(['openssl', 'ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', k])
+    run(['openssl', 'req', '-new', '-key', k, '-subj', '/CN=' + cn, '-out', csr])
+    with open(ext, 'w') as f:
+        f.write('basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=' + san + '\n')
+    if expired:
+        ca_dir = os.path.join(d, 'cadb_' + name)
+        os.makedirs(ca_dir, exist_ok=True)
+        open(os.path.join(ca_dir, 'index.txt'), 'w').close()
+        with open(os.path.join(ca_dir, 'serial'), 'w') as f:
+            f.write('1000\n')
+        cfg = os.path.join(ca_dir, 'ca.cnf')
+        with open(cfg, 'w') as f:
+            f.write('[ca]\ndefault_ca = ca_def\n[ca_def]\ndir = ' + ca_dir + '\ndatabase = $dir/index.txt\nnew_certs_dir = $dir\nserial = $dir/serial\ndefault_md = sha256\npolicy = pol\ncopy_extensions = none\n[pol]\ncommonName = supplied\n')
+        run(['openssl', 'ca', '-batch', '-config', cfg, '-cert', sign_crt, '-keyfile', sign_key,
+             '-startdate', '20200101000000Z', '-enddate', '20200102000000Z',
+             '-extfile', ext, '-in', csr, '-out', crt])
+    else:
+        run(['openssl', 'x509', '-req', '-in', csr, '-CA', sign_crt, '-CAkey', sign_key,
+             '-CAcreateserial', '-out', crt, '-days', '30', '-sha256', '-extfile', ext])
+    return k, crt
+valid_san = 'DNS:localhost,IP:127.0.0.1,IP:::1'
+k_valid, c_valid = make_leaf('valid', ca_key, ca_crt, 'localhost', valid_san)
+k_untr, c_untr = make_leaf('untr', ca2_key, ca2_crt, 'localhost', valid_san)
+k_exp, c_exp = make_leaf('exp', ca_key, ca_crt, 'localhost', valid_san, expired=True)
+k_wrong, c_wrong = make_leaf('wrong', ca_key, ca_crt, 'other.example.invalid', 'DNS:other.example.invalid')
+def handle_http_conn(conn, raw_sock, is_tls):
+    try:
+        buf = b''
+        while b'\r\n\r\n' not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        head_part, rest = buf.split(b'\r\n\r\n', 1)
+        lines = head_part.decode('latin-1').split('\r\n')
+        parts = lines[0].split(' ')
+        method = parts[0]
+        path = parts[1] if len(parts) > 1 else '/'
+        hdrs = {}
+        for ln in lines[1:]:
+            if ':' in ln:
+                hk, hv = ln.split(':', 1)
+                hdrs[hk.strip().lower()] = hv.strip()
+        cl = int(hdrs.get('content-length', '0'))
+        body = rest
+        while len(body) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+        body = body[:cl]
+        route = path.split('?', 1)[0]
+        if route == '/ok':
+            payload = b'{"ok":true,"msg":"hello-https"}'
+            resp = f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Zonda-Test: verified-header\r\nContent-Length: {len(payload)}\r\n\r\n'.encode() + payload
+            conn.sendall(resp)
+            if is_tls:
+                conn.unwrap()
+        elif route == '/echo':
+            out = json.dumps({'method': method, 'ct': hdrs.get('content-type', ''), 'custom': hdrs.get('x-custom', ''), 'body': body.decode('utf-8', 'replace')}).encode()
+            resp = f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(out)}\r\n\r\n'.encode() + out
+            conn.sendall(resp)
+            if is_tls:
+                conn.unwrap()
+        elif route == '/no-close-notify-cl':
+            payload = b'{"ok":true,"source":"tls-no-close-notify"}'
+            resp = f'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n'.encode() + payload
+            conn.sendall(resp)
+            os.close(raw_sock.detach())
+            return
+        elif route == '/close-delimited-no-cn':
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npartial-no-close-notify')
+            os.close(raw_sock.detach())
+            return
+        elif route == '/close-delimited-cn':
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\ncomplete-artifact')
+            if is_tls:
+                conn.unwrap()
+        elif route == '/chunked':
+            conn.sendall(b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n')
+            if is_tls:
+                conn.unwrap()
+        elif route == '/truncated-cl':
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort')
+            os.close(raw_sock.detach())
+            return
+        elif route == '/oversized':
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 262144\r\n\r\n')
+            chunk = b'Z' * 8192
+            for _ in range(32):
+                conn.sendall(chunk)
+            if is_tls:
+                conn.unwrap()
+        elif route == '/slow':
+            conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n')
+            for _ in range(50):
+                time.sleep(0.04)
+                conn.sendall(b'x')
+            if is_tls:
+                conn.unwrap()
+        elif route == '/redirect':
+            conn.sendall(b'HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:1/forbidden\r\nContent-Length: 4\r\n\r\nmove')
+            if is_tls:
+                conn.unwrap()
+        elif route == '/echo-auth-error':
+            auth = hdrs.get('authorization', '')
+            akey = hdrs.get('x-api-key', '')
+            msg = ('denied auth=' + auth + ' key=' + akey).encode()
+            resp = f'HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: {len(msg)}\r\n\r\n'.encode() + msg
+            conn.sendall(resp)
+            if is_tls:
+                conn.unwrap()
+        else:
+            conn.sendall(b'HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot-found')
+            if is_tls:
+                conn.unwrap()
+    except Exception:
+        pass
+    finally:
+        try:
+            raw_sock.close()
+        except Exception:
+            pass
+def start_srv(bind_ip, key, crt):
+    af = socket.AF_INET6 if ':' in bind_ip else socket.AF_INET
+    srv = socket.socket(af, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((bind_ip, 0))
+    srv.listen(32)
+    port = srv.getsockname()[1]
+    ctx = None
+    if key is not None:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(crt, key)
+    def accept_loop():
+        while True:
+            try:
+                raw, _ = srv.accept()
+            except OSError:
+                return
+            def worker(s):
+                try:
+                    if ctx is not None:
+                        tls = ctx.wrap_socket(s, server_side=True)
+                        handle_http_conn(tls, s, True)
+                    else:
+                        handle_http_conn(s, s, False)
+                except Exception:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            threading.Thread(target=worker, args=(raw,), daemon=True).start()
+    threading.Thread(target=accept_loop, daemon=True).start()
+    return srv, port
+s_v4, p_v4 = start_srv('127.0.0.1', k_valid, c_valid)
+s_lh, p_lh = start_srv(lh_ip, k_valid, c_valid)
+s_untr, p_untr = start_srv('127.0.0.1', k_untr, c_untr)
+s_exp, p_exp = start_srv('127.0.0.1', k_exp, c_exp)
+s_wrong, p_wrong = start_srv('127.0.0.1', k_wrong, c_wrong)
+s_http, p_http = start_srv('127.0.0.1', None, None)
+info = {'ca_crt': ca_crt, 'v4': p_v4, 'lh': p_lh, 'untr': p_untr, 'exp': p_exp, 'wrong': p_wrong, 'http': p_http}
+sys.stdout.write(json.dumps(info) + '\n')
+sys.stdout.flush()
+sys.stdin.read()
+"#
+}
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(tag)
+    let dir = "/tmp/zonda_https_${tag}_${pid}_${seed}"
+    std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    dir
+}
+
+priv fn cleanup_dir_quiet(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+priv fn read_line_from_child(
+    mut child: std.sys.IoChild,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(1024)
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms * 1_000_000u64)
+    while std.sys.Clock.now() < deadline {
+        chunk.clear()
+        let got = try {
+            child.read_stdout_within(mut chunk, 20_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got > 0 {
+            buf.push_bytes(chunk.view_of())
+            let s = try { std.bytes.to_str(buf.view_of())? } catch { std.Malformed { .. } => "\u{FFFD}" }
+            let nl: Option<u64> = try { .Some(s.find("\n")?) } catch { std.NotFound => .None }
+            if nl is .Some(idx) {
+                return "${s[0..idx]}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn start_live_tls_server() -> (std.sys.IoChild, LiveTlsHarness) needs {
+    HttpsFfi, std.sys.Fs, std.sys.Process, std.sys.Clock
+} fails { std.sys.IoError, HttpsError } {
+    let tmp_dir = make_temp_dir("tls")?
+    let script_path = "$tmp_dir/server.py"
+    std.sys.Fs.write(script_path, std.bytes.of_str(python_tls_server_script()))?
+
+    let lh_ip = resolve_validated_ip(
+        "localhost",
+        443u16,
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+    )?
+
+    let cmd = std.sys.command("python3")
+    cmd.args = [script_path, tmp_dir.clone(), lh_ip.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+
+    let line = read_line_from_child(mut child, 15_000u64)
+    if line.is_empty() {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "live TLS test server exited before reporting ports" }
+    }
+    let info_res = try parse_bounded_json(std.bytes.of_str(line).view_of())
+    let info = match info_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            child.abort()
+            cleanup_dir_quiet(tmp_dir)
+            fail e
+        },
+    }
+    let .Some(ca_path) = extract_json_string(info, "ca_crt") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing ca_crt" }
+    }
+    let .Some(p_v4_s) = extract_json_string(info, "v4") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing v4" }
+    }
+    let .Some(p_lh_s) = extract_json_string(info, "lh") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing lh" }
+    }
+    let .Some(p_untr_s) = extract_json_string(info, "untr") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing untr" }
+    }
+    let .Some(p_exp_s) = extract_json_string(info, "exp") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing exp" }
+    }
+    let .Some(p_wrong_s) = extract_json_string(info, "wrong") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing wrong" }
+    }
+    let .Some(p_http_s) = extract_json_string(info, "http") else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "missing http" }
+    }
+
+    let ca_pem_opt: Option<str> = try std.sys.Fs.read_text(ca_path)
+    let .Some(ca_pem) = ca_pem_opt else {
+        child.abort()
+        cleanup_dir_quiet(tmp_dir)
+        fail .Transport { reason: "failed to read test CA pem" }
+    }
+    let h = LiveTlsHarness {
+        ca_pem,
+        localhost_ip: lh_ip,
+        port_valid_v4: parse_u16_or_zero(p_v4_s),
+        port_valid_localhost: parse_u16_or_zero(p_lh_s),
+        port_untrusted: parse_u16_or_zero(p_untr_s),
+        port_expired: parse_u16_or_zero(p_exp_s),
+        port_wrong_host: parse_u16_or_zero(p_wrong_s),
+        port_http_v4: parse_u16_or_zero(p_http_s),
+        tmp_dir,
+    }
+    (move child, h)
+}
+
+priv fn parse_u16_or_zero(s: str) -> u16 {
+    try {
+        std.num.parse_u16(s)?
+    } catch {
+        std.Malformed { .. } | std.Overflow => 0u16,
+    }
+}
+
+priv fn find_header_ci(headers: Vec<HttpHeader>, name_lower: str) -> Option<str> {
+    for h in headers {
+        if ascii_lower(h.name) == name_lower {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+test "live HTTPS TLS verification SSRF pinning bounds timeout cancel and secret redaction" {
+    provide { HttpsFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let (child, h) = start_live_tls_server()?
+        defer {
+            child.abort()
+            cleanup_dir_quiet(h.tmp_dir)
+        }
+
+        let strict_policy = zonda.tools.HttpEndpointPolicy.strict()
+        let loopback_policy = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        let custom_tls = TlsConfig.with_custom_ca_pem(h.ca_pem)
+
+        // 1. Valid cert over 127.0.0.1 -> exact status, headers, and body.
+        let r_ok = send_http_request_raw(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_ok {
+            .Response(resp) => {
+                assert resp.status == 200u16
+                assert find_header_ci(resp.headers, "x-zonda-test") == .Some("verified-header")
+                assert find_header_ci(resp.headers, "content-type") == .Some("application/json")
+                let body_str = std.bytes.to_str(resp.body.view_of())?
+                assert body_str == "{\"ok\":true,\"msg\":\"hello-https\"}"
+            },
+            .Cancelled => assert false,
+        }
+
+        // 2. Valid cert over `localhost` -> DNS resolved once, validated, pinned IP dialed, SNI+SAN verified!
+        let r_lh = send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://localhost:${h.port_valid_localhost}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        assert r_lh is .Body(_)
+
+        // 2b. Direct IPv6 literal `[::1]` when localhost resolves to `::1`.
+        if h.localhost_ip == "::1" {
+            let r_v6 = send_bounded_http_request_with_tls(HttpRequest {
+                url: "https://[::1]:${h.port_valid_localhost}/ok",
+                method: .Get,
+                timeout_ms: 5000,
+                max_response_bytes: 4096,
+                policy: loopback_policy,
+                tls: custom_tls.clone(),
+            }, .None)?
+            assert r_v6 is .Body(_)
+        }
+
+        // 3. POST with JSON body auto-adds Content-Type: application/json and sends custom headers.
+        let r_post = send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/echo",
+            method: .Post,
+            headers: [HttpHeader { name: "X-Custom", value: "alpha" }],
+            body: .Some(std.bytes.of_str("{\"prompt\":\"hi\"}")),
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_post {
+            .Body(bytes) => {
+                let j = parse_bounded_json(bytes.view_of())?
+                assert extract_json_string(j, "method") == .Some("POST")
+                assert extract_json_string(j, "ct") == .Some("application/json")
+                assert extract_json_string(j, "custom") == .Some("alpha")
+                assert extract_json_string(j, "body") == .Some("{\"prompt\":\"hi\"}")
+            },
+            .Cancelled => assert false,
+        }
+
+        // 4. PUT sends exact body and method.
+        let r_put = send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/echo",
+            method: .Put,
+            body: .Some(std.bytes.of_str("put-payload")),
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_put {
+            .Body(bytes) => {
+                let j = parse_bounded_json(bytes.view_of())?
+                assert extract_json_string(j, "method") == .Some("PUT")
+                assert extract_json_string(j, "body") == .Some("put-payload")
+            },
+            .Cancelled => assert false,
+        }
+
+        // 5. Untrusted CA cert -> REFUSED with TlsError!
+        let secret_token = "sk-live-DO-NOT-LEAK-987654321"
+        let auth_headers: Vec<HttpHeader> = [
+            HttpHeader { name: "Authorization", value: "Bearer $secret_token" },
+            HttpHeader { name: "X-Api-Key", value: "akey-secret-XYZ123" },
+        ]
+        let r_untr = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_untrusted}/ok",
+            method: .Get,
+            headers: auth_headers.clone(),
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+            redactions: [secret_token.clone(), "akey-secret-XYZ123"],
+        }, .None)
+        match r_untr {
+            .Err(err) => {
+                assert err is .TlsError { .. }
+                let msg = err.message()
+                assert !msg.contains(secret_token)
+                assert !msg.contains("akey-secret-XYZ123")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // 6. Default system CA store rejects our custom-CA-signed cert -> REFUSED with TlsError!
+        let r_sys_ca = try send_bounded_http_request(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+        }, .None)
+        assert r_sys_ca is .Err(.TlsError { .. })
+
+        // 7. Expired cert signed by trusted CA -> REFUSED with TlsError!
+        let r_exp = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_expired}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)
+        assert r_exp is .Err(.TlsError { .. })
+
+        // 8. Wrong hostname / SAN mismatch cert signed by trusted CA -> REFUSED with TlsError!
+        let r_wrong = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_wrong_host}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)
+        assert r_wrong is .Err(.TlsError { .. })
+
+        // 9. Content-Length without TLS close_notify -> SUCCEEDS (parity with Rust).
+        let r_cl_nocn = send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/no-close-notify-cl",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_cl_nocn {
+            .Body(bytes) => {
+                assert std.bytes.to_str(bytes.view_of())? == "{\"ok\":true,\"source\":\"tls-no-close-notify\"}"
+            },
+            .Cancelled => assert false,
+        }
+
+        // 10. Close-delimited WITHOUT TLS close_notify -> REFUSED (prevents silent TLS truncation!).
+        let r_cd_nocn = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/close-delimited-no-cn",
+            url_mode: .PresignedDownload,
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)
+        assert r_cd_nocn is .Err(_)
+
+        // 11. Close-delimited WITH TLS close_notify + presigned query params -> SUCCEEDS.
+        let r_cd_cn = send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/close-delimited-cn?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE&X-Amz-Security-Token=tok123",
+            url_mode: .PresignedDownload,
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_cd_cn {
+            .Body(bytes) => assert std.bytes.to_str(bytes.view_of())? == "complete-artifact",
+            .Cancelled => assert false,
+        }
+
+        // 12. Chunked Transfer-Encoding over HTTPS -> SUCCEEDS.
+        let r_chunked = send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/chunked",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_chunked {
+            .Body(bytes) => assert std.bytes.to_str(bytes.view_of())? == "hello world",
+            .Cancelled => assert false,
+        }
+
+        // 13. Truncated Content-Length -> REFUSED!
+        let r_trunc = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/truncated-cl",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)
+        assert r_trunc is .Err(_)
+
+        // 14. Oversized response (256 KiB) with 1024-byte cap -> REFUSED with PayloadTooLarge!
+        let r_big = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/oversized",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 1024,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)
+        assert r_big is .Err(.PayloadTooLarge { actual: 1025, max: 1024 })
+
+        // 15. Slowloris server exceeding timeout -> REFUSED promptly with Timeout + no secret leak!
+        let t0 = std.sys.Clock.now()
+        let r_slow = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/slow",
+            method: .Get,
+            headers: auth_headers.clone(),
+            timeout_ms: 150,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+            redactions: [secret_token.clone(), "akey-secret-XYZ123"],
+        }, .None)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        match r_slow {
+            .Err(err) => {
+                assert err is .Timeout { timeout_ms: 150 }
+                assert elapsed_ms < 2000
+                let msg = err.message()
+                assert !msg.contains(secret_token)
+                assert !msg.contains("akey-secret-XYZ123")
+            },
+            .Ok(_) => assert false,
+        }
+
+        // 16. Mid-flight cancellation via HttpsCancelFlag aborts slow request cleanly -> Cancelled!
+        let cancel_flag = HttpsCancelFlag.new()
+        let cancel_tok = cancel_flag.token()
+        let slow_url = "https://127.0.0.1:${h.port_valid_v4}/slow"
+        let cancel_outcome: Result<HttpTransferOutcome, HttpsError> = scope {
+            let req_task = fork {
+                try send_bounded_http_request_with_tls(HttpRequest {
+                    url: slow_url.clone(),
+                    method: .Get,
+                    timeout_ms: 10_000,
+                    max_response_bytes: 4096,
+                    policy: loopback_policy,
+                    tls: custom_tls.clone(),
+                }, .Some(cancel_tok))
+            }
+            std.sys.Clock.sleep(std.time.millis(60))
+            cancel_flag.cancel()
+            req_task.join_ok()
+        }
+        cancel_flag.close()
+        assert cancel_outcome is .Ok(.Cancelled)
+
+        // 16b. Structured concurrency scope cancellation also aborts slow request cleanly -> Cancelled!
+        let scope_cancel_outcome: Result<HttpTransferOutcome, HttpsError> = scope {
+            let tok = std.tasks.scope_token()
+            let req_task = fork {
+                try send_bounded_http_request_with_tls(HttpRequest {
+                    url: slow_url.clone(),
+                    method: .Get,
+                    timeout_ms: 10_000,
+                    max_response_bytes: 4096,
+                    policy: loopback_policy,
+                    tls: custom_tls.clone(),
+                }, .None)
+            }
+            std.sys.Clock.sleep(std.time.millis(60))
+            tok.cancel()
+            req_task.join_ok()
+        }
+        assert scope_cancel_outcome is .Ok(.Cancelled)
+
+        // 17. HTTP 302 redirect is NEVER followed automatically.
+        let r_redir_raw = send_http_request_raw(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/redirect",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)?
+        match r_redir_raw {
+            .Response(resp) => assert resp.status == 302u16,
+            .Cancelled => assert false,
+        }
+        let r_redir_bounded = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/redirect",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+        }, .None)
+        assert r_redir_bounded is .Err(.HttpStatus { status: 302u16, .. })
+
+        // 18. HTTP 401 server echoing back Authorization & X-Api-Key headers MUST have secrets redacted!
+        let r_401 = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/echo-auth-error",
+            method: .Get,
+            headers: auth_headers.clone(),
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+            tls: custom_tls.clone(),
+            // Deliberately pass empty caller redactions to prove sensitive header values are STILL scrubbed!
+            redactions: [],
+        }, .None)
+        match r_401 {
+            .Err(.HttpStatus { status, message }) => {
+                assert status == 401u16
+                assert !message.contains(secret_token)
+                assert !message.contains("akey-secret-XYZ123")
+                assert message.contains("[REDACTED]")
+            },
+            _ => assert false,
+        }
+
+        // 19. Plain HTTP loopback allowed ONLY under explicit loopback test policy; blocked under strict.
+        let r_http_ok = send_bounded_http_request(HttpRequest {
+            url: "http://127.0.0.1:${h.port_http_v4}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: loopback_policy,
+        }, .None)?
+        assert r_http_ok is .Body(_)
+
+        let r_http_strict = try send_bounded_http_request(HttpRequest {
+            url: "http://127.0.0.1:${h.port_http_v4}/ok",
+            method: .Get,
+            timeout_ms: 5000,
+            max_response_bytes: 4096,
+            policy: strict_policy,
+        }, .None)
+        assert r_http_strict is .Err(.SsrfBlocked { .. })
+
+        // 20. SSRF blocking under strict policy: loopback, private, link-local, CGNAT, IPv6 loopback, DNS->loopback.
+        let ssrf_urls: Vec<str> = [
+            "https://127.0.0.1:${h.port_valid_v4}/ok",
+            "https://localhost:${h.port_valid_localhost}/ok",
+            "https://[::1]:${h.port_valid_localhost}/ok",
+            "https://10.0.0.1/v1/secret",
+            "https://172.16.0.1/v1/secret",
+            "https://192.168.1.1/v1/secret",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/v1/cgnat",
+            "https://metadata.google.internal/computeMetadata/v1/",
+        ]
+        for bad_url in ssrf_urls {
+            let res = try send_bounded_http_request_with_tls(HttpRequest {
+                url: bad_url.clone(),
+                method: .Get,
+                timeout_ms: 5000,
+                max_response_bytes: 4096,
+                policy: strict_policy,
+                tls: custom_tls.clone(),
+            }, .None)
+            assert res is .Err(.SsrfBlocked { .. })
+        }
+
+        // Direct DNS resolver SSRF check rejects `localhost` under strict policy!
+        let dns_strict = try resolve_validated_ip("localhost", h.port_valid_localhost, strict_policy)
+        assert dns_strict is .Err(.SsrfBlocked { .. })
+    }
+}
+
+test "SSRF URL and DNS policy blocks private loopback link-local CGNAT and metadata targets" {
+    provide { HttpsFfi } {
+        let strict = zonda.tools.HttpEndpointPolicy.strict()
+        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // Strict policy rejects loopback DNS resolution.
+        let r_dns_strict = try resolve_validated_ip("localhost", 443u16, strict)
+        assert r_dns_strict is .Err(.SsrfBlocked { .. })
+
+        // Test loopback policy allows `localhost` and returns a valid loopback IP literal.
+        let resolved_lh = resolve_validated_ip("localhost", 443u16, loopback)?
+        let .Some(ip) = zonda.tools.parse_ip_addr(resolved_lh) else {
+            assert false
+            return ()
+        }
+        assert !zonda.tools.is_forbidden_endpoint_ip(ip, loopback)
+        assert zonda.tools.is_forbidden_endpoint_ip(ip, strict)
+
+        // Private/link-local/CGNAT/metadata IPs are rejected even under loopback test policy!
+        let still_blocked: Vec<str> = [
+            "https://10.0.0.1/api",
+            "https://172.16.0.1/api",
+            "https://192.168.1.1/api",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/api",
+            "https://[fe80::1]/api",
+            "https://[fc00::1]/api",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "http://93.184.216.34/plain-http-forbidden",
+        ]
+        for url in still_blocked {
+            let res = try send_bounded_http_request(HttpRequest {
+                url: url.clone(),
+                method: .Get,
+                timeout_ms: 1000,
+                max_response_bytes: 1024,
+                policy: loopback,
+            }, .None)
+            assert res is .Err(_)
+        }
+    }
+}
+
+test "request validation rejects zero timeout framing headers and raw credentials in manifest URL" {
+    provide { HttpsFfi } {
+        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+
+        // Zero timeout rejected before network access.
+        let r_zero = try send_bounded_http_request(HttpRequest {
+            url: "https://127.0.0.1:443/ok",
+            method: .Get,
+            timeout_ms: 0,
+            max_response_bytes: 1024,
+            policy: loopback,
+        }, .None)
+        assert r_zero is .Err(.InvalidRequest { .. })
+
+        // Manifest-supplied framing header rejected before network access.
+        let r_framing = try send_bounded_http_request(HttpRequest {
+            url: "https://127.0.0.1:443/ok",
+            method: .Get,
+            headers: [HttpHeader { name: "Host", value: "evil.example" }],
+            timeout_ms: 1000,
+            max_response_bytes: 1024,
+            policy: loopback,
+        }, .None)
+        assert r_framing is .Err(.InvalidRequest { .. })
+
+        // Raw credential in ManifestEndpoint URL rejected before network access.
+        let r_cred = try send_bounded_http_request(HttpRequest {
+            url: "https://127.0.0.1:443/ok?api_key=sk-live-secret123456",
+            url_mode: .ManifestEndpoint,
+            method: .Get,
+            timeout_ms: 1000,
+            max_response_bytes: 1024,
+            policy: loopback,
+        }, .None)
+        assert r_cred is .Err(.Tool(_))
+
+        // Empty custom CA PEM fails closed with TlsError (never silently falls back to system CA).
+        let r_empty_ca = try send_bounded_http_request_with_tls(HttpRequest {
+            url: "https://127.0.0.1:443/ok",
+            method: .Get,
+            timeout_ms: 1000,
+            max_response_bytes: 1024,
+            policy: loopback,
+            tls: TlsConfig.with_custom_ca_pem("   \n  "),
+        }, .None)
+        assert r_empty_ca is .Err(.TlsError { .. })
+
+        // Closed/stale HttpsCancelFlag token fails closed as Cancelled (zero UAF).
+        let stale_flag = HttpsCancelFlag.new()
+        let stale_tok = stale_flag.token()
+        stale_flag.close()
+        assert stale_tok.is_cancelled()
+        let r_stale = send_bounded_http_request(HttpRequest {
+            url: "https://127.0.0.1:443/ok",
+            method: .Get,
+            timeout_ms: 1000,
+            max_response_bytes: 1024,
+            policy: loopback,
+        }, .Some(stale_tok))?
+        assert r_stale is .Cancelled
+    }
+}
+
+test "a stopped closure ends a request at once, and an error excerpt shows no part of a secret" {
+    provide { HttpsFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let (child, h) = start_live_tls_server()?
+        defer {
+            child.abort()
+            cleanup_dir_quiet(h.tmp_dir)
+        }
+        let slow = HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/slow",
+            timeout_ms: 10_000,
+            max_response_bytes: 4096,
+            policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+            tls: TlsConfig.with_custom_ca_pem(h.ca_pem),
+        }
+        let begun = std.sys.Clock.now()
+        assert send_bounded_http_request_until(slow, || std.sys.Clock.now() > begun + 60_000_000)? is .Cancelled
+        assert std.sys.Clock.now() - begun < 2_000_000_000
+        assert send_bounded_http_request_until(slow, || true)? is .Cancelled
+        // Stopped a little later each time: the lookup lets go of its thread, whichever ends first.
+        for i in 0u64..32 {
+            let from = std.sys.Clock.now()
+            assert send_bounded_http_request_until(slow, || std.sys.Clock.now() > from + i * 50_000)? is .Cancelled
+        }
+    }
+    let secret = "sk-é-0123456789"
+    let pad = std.text.repeat("x", HTTP_ERROR_EXCERPT_MAX_BYTES - 5)
+    // The limit goes through the secret, and once through one of its characters.
+    assert error_excerpt(std.bytes.of_str("${pad}${secret}"), [secret.clone()]) == pad
+    assert error_excerpt(std.bytes.of_str("xx${pad}${secret}"), [secret.clone()]) == "xx${pad}"
+    assert error_excerpt(std.bytes.of_str("xxx${pad}é"), []).starts_with("xxx${pad}")
+    assert error_excerpt(std.bytes.of_str("no ${secret}"), [secret.clone()]) == "no [REDACTED]"
+}
+
+test "errors read like the Rust daemon's" {
+    assert HttpsError.Timeout { timeout_ms: 5 }.message() == "transport error: HTTP request timed out after 5 ms"
+    assert HttpsError.PayloadTooLarge { actual: 3, max: 2 }.message() == "request payload exceeds maximum allowed size (3 bytes > 2 bytes)"
+    assert HttpsError.HttpStatus { status: 404u16, message: "no" }.message() == "HTTP request failed (status 404): no"
+    assert HttpsError.InvalidUtf8 { detail: "x" }.message() == "invalid UTF-8 in JSON payload: x"
+}

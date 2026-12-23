@@ -23,6 +23,8 @@ pub struct ChatPaneState {
     priv active_thread_origin_profile: Option<zonda.chats.AgentProfileKind> = .None
     priv active_skills_val: Vec<ActiveSkillBadge> = []
     priv expanded_steps: Set<str> = Set.new()
+    /// Precomputed full-thread unique step keys for the active thread (O(1) lookup while scrolling).
+    priv step_keys_val: Vec<Vec<StepRenderKeys>> = []
     priv last_sequences: Map<TurnSeqKey, u64> = Map.new()
     /// What the pane shows of the active thread may differ from what the daemon has: a turn ended
     /// or an event went missing.
@@ -352,6 +354,42 @@ fn ChatPaneState.begin_agent_check(
     true
 }
 
+/// Clears `.Checking`/`.Installing` status for `profile` so a refused check/install never
+/// permanently deadlocks subsequent retries.
+fn ChatPaneState.clear_agent_status_if_in_flight(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+) {
+    let key = profile_as_str(profile)
+    let in_flight = match s.agent_status_map.get_view(key) {
+        .Some(.Checking) | .Some(.Installing) => true,
+        _ => false,
+    }
+    if in_flight {
+        let _ = s.agent_status_map.remove(key)
+        s.bump_revision()
+    }
+}
+
+/// Clears all `.Checking`/`.Installing` entries across every agent profile (used on disconnect).
+fn ChatPaneState.clear_in_flight_agent_statuses(mut s: ChatPaneState) {
+    let cleared = false
+    for p in ALL_PROFILES {
+        let key = profile_as_str(p)
+        let in_flight = match s.agent_status_map.get_view(key) {
+            .Some(.Checking) | .Some(.Installing) => true,
+            _ => false,
+        }
+        if in_flight {
+            let _ = s.agent_status_map.remove(key)
+            cleared = true
+        }
+    }
+    if cleared {
+        s.bump_revision()
+    }
+}
+
 /// Marks `profile` as being installed and returns true when an install should be sent.
 fn ChatPaneState.begin_agent_install(
     mut s: ChatPaneState,
@@ -635,6 +673,17 @@ fn ChatPaneState.set_cancel_requested(mut s: ChatPaneState, requested: bool) {
     s.bump_revision()
 }
 
+priv fn pane_step_keys(s: ChatPaneState) -> [Vec<StepRenderKeys>] {
+    s.step_keys_val.view_of()
+}
+
+priv fn ChatPaneState.rebuild_step_keys(mut s: ChatPaneState) {
+    s.step_keys_val = match s.active_thread_val {
+        .Some(th) => compute_unique_step_keys(th.turns.view_of()),
+        .None => [],
+    }
+}
+
 fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
     s.threads_val.clear()
     s.unreadable_chats_val.clear()
@@ -645,6 +694,7 @@ fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
     s.thread_session_config = .None
     s.active_skills_val.clear()
     s.expanded_steps = Set.new()
+    s.step_keys_val.clear()
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
     s.staged_attachments_val.clear()
@@ -656,11 +706,12 @@ fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
 }
 
 /// Transitions any locally streaming turn out of `Running` when the daemon disconnects so the
-/// UI never remains permanently stuck in `Streaming…`.
+/// UI never remains permanently stuck in `Streaming…`, and clears any in-flight agent checks/installs.
 fn ChatPaneState.mark_disconnected(mut s: ChatPaneState, reason: Option<str>) {
     s.cancel_requested_val = false
     s.last_sequences = Map.new()
     s.pending_permissions.clear()
+    s.clear_in_flight_agent_statuses()
     if s.active_thread_val is .Some(thread) {
         let updated = thread.clone()
         for i in 0..updated.turns.len() {
@@ -682,6 +733,7 @@ fn ChatPaneState.clear_active_thread(mut s: ChatPaneState) {
     s.active_thread_origin_profile = .None
     s.thread_session_config = .None
     s.expanded_steps = Set.new()
+    s.step_keys_val.clear()
     s.cancel_requested_val = false
     s.chat_error_val = .None
     s.bump_revision()
@@ -717,6 +769,7 @@ fn ChatPaneState.select_loaded_thread(mut s: ChatPaneState, move thread: zonda.c
     s.active_thread_origin_profile = .Some(thread_profile)
     s.preferred_thread_id_val = .Some(thread.id.clone())
     s.active_thread_val = .Some(move thread)
+    s.rebuild_step_keys()
     s.chat_error_val = .None
     s.bump_revision()
 }
@@ -753,6 +806,7 @@ fn ChatPaneState.refresh_active_thread(
         updated.updated_at = thread.updated_at.clone()
         s.active_thread_val = .Some(move updated)
     }
+    s.rebuild_step_keys()
     s.bump_revision()
     true
 }
@@ -882,6 +936,7 @@ fn ChatPaneState.begin_optimistic_turn(
     })
     let new_turn_count = updated.turns.len()
     s.active_thread_val = .Some(move updated)
+    s.rebuild_step_keys()
     for i in 0..s.threads_val.len() {
         if s.threads_val[i].id == thread_id {
             s.threads_val[i].turn_count = new_turn_count
@@ -1155,7 +1210,11 @@ fn ChatPaneState.apply_agent_event(
     }
 
     let new_turn_count = updated.turns.len()
+    let rebuild_keys = !is_known_turn || event is .ToolCall(_) | .ToolCallUpdate(_)
     s.active_thread_val = .Some(move updated)
+    if rebuild_keys {
+        s.rebuild_step_keys()
+    }
     for i in 0..s.threads_val.len() {
         if s.threads_val[i].id == thread_id {
             s.threads_val[i].turn_count = new_turn_count

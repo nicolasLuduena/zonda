@@ -34,7 +34,7 @@ pub enum Msg {
 }
 
 /// A request that has no answer yet.
-priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool }
+priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
 
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
@@ -68,10 +68,22 @@ impl ui.App<Msg> for Shell {
             .SetLocale(tag) => s.set_locale(tag)
             .Toggle(one) => s.toggle(one)
             .Show(one) => s.show(one)
-            .ToggleMask => if s.desk.overlay is .None { s.desk.over_canvas = if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) } }
+            .ToggleMask => if s.desk.overlay is .None {
+                if s.desk.over_canvas == .Some(.Mask) {
+                    s.cancel_inpaint_mask_overlay()
+                } else {
+                    s.enter_inpaint_mask_overlay()
+                }
+            }
             .Escape => s.escape()
             .Section(section) => s.desk.layout.selection.active_resource_section = section
-            .Tab(tab) => s.desk.layout.selection.active_chat_tab = tab
+            .Tab(tab) => {
+                if s.desk.layout.selection.active_chat_tab != tab {
+                    s.desk.layout.selection.active_chat_tab = tab
+                    s.desk.typing = false
+                    s.tell(.Some(.Chat), .SelectionChanged)
+                }
+            }
             .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
             .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
             .Undo => s.edit_history("edit.undo", .Undo)
@@ -119,13 +131,63 @@ priv fn Shell.toggle(mut s: Shell, one: Overlay) {
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
     if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
-    else if s.desk.over_canvas is .Some(_) { s.desk.over_canvas = .None }
-    else { s.dragging = .None }
+    else if s.desk.over_canvas == .Some(.Mask) { s.cancel_inpaint_mask_overlay() }
+    else if s.dragging is .Some(_) { s.dragging = .None }
+    else { s.cover(.None) }
+}
+
+/// Lays something over the canvas, or takes it away, and tells those who care.
+fn Shell.cover(mut s: Shell, now: Option<OverCanvas>) {
+    if s.desk.over_canvas == .Some(.Mask) && now != .Some(.Mask) {
+        s.panels.mask.cancel_overlay()
+    }
+    s.desk.over_canvas = now
+    s.tell(.Some(.Chat), .SelectionChanged)
+    s.tell(.Some(.Compare), .SelectionChanged)
+}
+
+fn Shell.uncover(mut s: Shell, one: OverCanvas) { if s.desk.over_canvas == .Some(one) { s.cover(.None) } }
+
+/// Leaves this for the next `pump`. What changes the project ends a comparison at once.
+priv fn Shell.push_errand(mut s: Shell, from: PanelId, move ask: Ask) {
+    if zonda_ui.panels.compare.ends_compare(ask) { s.uncover(.Compare) }
+    s.errands.push(Errand { from, ask: move ask })
+}
+
+/// Validates the selected static Image Layer and enters Mask Overlay Mode without mutating the document.
+pub fn Shell.enter_inpaint_mask_overlay(mut s: Shell) {
+    let sel_id = s.panels.canvas.effective_selected_layer_id(s.desk)
+    match s.panels.mask.try_enter(s.desk, s.panels.canvas.active_static, sel_id) {
+        .Ok(()) => {
+            s.desk.notice = .None
+            s.panels.canvas.cancel_active_drag()
+            s.cover(.Some(.Mask))
+        }
+        .Err(err) => {
+            s.desk.notice = .Some(Notice { text: s.desk.say(err.message_key()) })
+        }
+    }
+}
+
+/// Exits Mask Overlay Mode and clears local mask geometry and prompt text.
+pub fn Shell.cancel_inpaint_mask_overlay(mut s: Shell) {
+    s.panels.mask.cancel_overlay()
+    if s.desk.over_canvas == .Some(.Mask) {
+        s.cover(.None)
+    }
+}
+
+/// Cancels Mask Overlay Mode whenever the active mirror, page, or target Image Layer is no longer valid.
+fn Shell.reconcile_inpaint_mask_overlay(mut s: Shell) {
+    if !s.panels.mask.is_active() && s.desk.over_canvas != .Some(.Mask) { return }
+    if !s.panels.mask.is_still_valid(s.desk, s.panels.canvas.active_static) {
+        s.cancel_inpaint_mask_overlay()
+    }
 }
 
 /// Undo and Redo from the keyboard: not under an open drawer, and only when the daemon offers them.
 fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
-    if !s.desk.has_blocking_modal() && s.desk.is_command_enabled(command) { s.errands.push(Errand { from: .Projects, ask: move ask }) }
+    if !s.desk.has_blocking_modal() && s.desk.is_command_enabled(command) { s.push_errand(.Projects, move ask) }
 }
 
 fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
@@ -149,22 +211,37 @@ fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: k
 fn Shell.settle(mut s: Shell) {
     for _ in 0u64..8 {
         let asks = s.out.take()
-        if asks.is_empty() { return }
+        if asks.is_empty() { break }
         for (from, ask) in move asks { s.do_ask(from, move ask) }
     }
+    s.panels.media.has_video_gen_secret = s.panels.providers.has_secret("VIDEO_GEN_API_KEY")
 }
 
 fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
     match ask {
         .Show(one) => s.show(one)
-        .CoverCanvas(one) => s.desk.over_canvas = .Some(one)
+        .CoverCanvas(one) => if one == .Mask { s.enter_inpaint_mask_overlay() } else { s.cover(.Some(one)) }
+        .UncoverCanvas(one) => s.uncover(one)
+        .CompareTurn { thread_id, turn_id, link } => {
+            s.cover(.Some(.Compare))
+            s.tell(.Some(.Compare), .CompareTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone(), link: link.clone() })
+        }
+        .PlayheadAt { ticks, settled } => s.tell(.Some(.Compare), .PlayheadAt { ticks, settled })
+        .Typing(yes) => s.desk.typing = yes
         .Close => s.escape()
-        .ShowTab(tab) => s.desk.layout.selection.active_chat_tab = tab
+        .ShowTab(tab) => {
+            if s.desk.layout.selection.active_chat_tab != tab {
+                s.desk.layout.selection.active_chat_tab = tab
+                s.desk.typing = false
+                s.tell(.Some(.Chat), .SelectionChanged)
+            }
+        }
         .ShowSection(section) => s.desk.layout.selection.active_resource_section = section
         .SelectDeliverable(id) => {
             if s.desk.layout.selection.selected_deliverable_id != id {
                 s.desk.layout.selection.selected_deliverable_id = id.clone()
                 s.tell(.None, .SelectionChanged)
+                s.reconcile_inpaint_mask_overlay()
             }
         }
         .SelectComposition { id, page_id } => {
@@ -172,15 +249,22 @@ fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
                 s.desk.composition_id = id.clone()
                 s.desk.page_id = page_id.clone()
                 s.tell(.None, .SelectionChanged)
+                s.reconcile_inpaint_mask_overlay()
             }
         }
-        .SelectLayer(id) => s.desk.layout.selection.selected_layer_id = id.clone()
+        .SelectLayer(id) => {
+            if s.panels.mask.is_active() && s.panels.mask.target_layer_id() != id {
+                s.cancel_inpaint_mask_overlay()
+            }
+            s.desk.layout.selection.selected_layer_id = id.clone()
+        }
+        .SelectTimelineClip { track_id, clip_id } => s.panels.timeline.select_timeline_clip_from_tree(s.desk, track_id, clip_id)
         .SetMode(mode) => s.desk.layout.set_mode(mode)
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .RevealExportPath { .. } =>
-            s.errands.push(Errand { from, ask: move ask })
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } | .WriteClipboard { .. } | .RevealExportPath { .. } =>
+            s.push_errand(from, move ask)
     }
 }
 
@@ -220,17 +304,24 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
     s.pump_end(mut sh, changed)
 }
 
-priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool needs { std.sys.Clock } {
+priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    s.panels.copy_docs.tick_clock(std.sys.Clock.now())
+    let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
-    if s.desk.headless && s.desk.status is .Connecting { return s.wait_for(news, HEADLESS_START_NS) }
-    false
+    if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
+    changed
 }
 
 priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
-    dialog_changed || img_changed || changed
+    let fonts_changed = s.panels.media.sync_fonts(s.desk)
+    let compare_img_changed = s.panels.compare.sync_images(mut sh, s.desk)
+    let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
+    let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
+    let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
+    dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || changed
 }
 
 /// Whether it is worth looking again soon.
@@ -286,6 +377,13 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
                 return true
             }
         }
+        .WriteClipboard { tag, text } => {
+            let ok = sh.clipboard_write(text)
+            let result: Result<str, str> = if ok { .Ok("") } else { .Err("clipboard write failed") }
+            s.tell(.Some(from), .Answer { tag: tag.clone(), result })
+            s.settle()
+            return true
+        }
         .RevealExportPath { project_dir, raw_path } => {
             if !s.desk.is_open(project_dir) { return false }
             let result = zonda_ui.panels.export.reveal_export_output_headless(project_dir, raw_path)
@@ -298,12 +396,32 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
     false
 }
 
+/// Whether `order` is a transaction containing an `update_copy_doc` command (matching Rust
+/// `shell.rs:4541` so refused Copy Doc saves derive `keeps_draft` directly from the command).
+priv fn order_is_copy_doc_save(order: Order) -> bool {
+    let .Edit { transaction } = order else { return false }
+    let parsed = try std.json.Value.parse(transaction)
+    let .Ok(val) = move parsed else { return false }
+    let .Some(cmds) = val.get_view("commands") else { return false }
+    if !cmds.is_array() { return false }
+    for i in 0u64..cmds.len() {
+        if cmds.at_view(i) is .Some(cmd)
+            && cmd.get_view("type") is .Some(tv)
+            && tv.as_str() == .Some("update_copy_doc")
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: PanelId, tag: str, project_dir: Option<str>, edits: bool, move order: Order) {
     // A new action makes the last message old.
     if !(order is .Call { .. }) { s.desk.notice = .None }
+    let is_copy_doc_save = order_is_copy_doc_save(order)
     let id = s.next_id
     s.next_id += 1
-    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits })
+    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits, is_copy_doc_save })
     let _ = orders.send(Request { id, project_dir: project_dir.clone(), order: move order })
 }
 
@@ -352,9 +470,10 @@ fn Shell.take_in(mut s: Shell, move news: News) {
             s.tell(.None, .Disconnected)
         }
         .Opened(picture) => s.opened(move picture)
-        .Synced { ours, picture } => {
+        .Synced { ours, history, picture } => {
             s.adopt(move picture)
-            s.tell(.None, .Synced { ours })
+            s.tell(.None, .Synced { ours, history })
+            s.reconcile_inpaint_mask_overlay()
         }
         .RecentChanged(recent) => s.desk.recent = move recent
         .Live(event) => s.tell(.None, .Live { event: move event })
@@ -381,6 +500,8 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     // read, it goes when the project it is about is open again.
     let keep = if s.desk.notice is .Some(n) && n.refused_for is .Some(about) { now != .Some(about.clone()) || !n.seen } else { false }
     if !keep { s.desk.notice = .None }
+    // The composer is gone, and can't say any more that it lost the keyboard.
+    if now is .None { s.desk.typing = false }
     if before == now {
         // Opening the open project again starts a new event stream; what came in between is lost.
         s.tell(.None, .EventsMissed)
@@ -391,6 +512,7 @@ priv fn Shell.opened(mut s: Shell, move picture: Picture) {
     s.desk.composition_id = .None
     s.desk.page_id = .None
     s.desk.over_canvas = .None
+    s.panels.mask.cancel_overlay()
     s.tell(.None, .ProjectChanged)
 }
 
@@ -405,7 +527,8 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
             s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Err(reason) })
         }
         .Refused { project_dir } => {
-            if asked.edits { s.show_refused(project_dir, false) }
+            let keeps_draft = asked.is_copy_doc_save && s.panels.copy_docs.editor.keeps_draft_of(project_dir)
+            if asked.edits { s.show_refused(project_dir, keeps_draft) }
             s.tell(.Some(asked.from), .Refused { tag: asked.tag, project_dir })
         }
     }

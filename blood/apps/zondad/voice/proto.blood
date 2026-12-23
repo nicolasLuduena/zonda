@@ -1,0 +1,529 @@
+/// Typed request, result, daemon wire payloads, and URL path voice_id validation for
+/// `audio_synth` voiceover synthesis, ported from `crates/zonda-proto/src/audio_synth.rs`,
+/// `crates/zondad/src/protocol.rs`, and `crates/zondad/src/media_job.rs`.
+namespace zondad
+
+/// Maximum UTF-8 byte length accepted for inline voiceover synthesis text (64 KiB).
+pub const MAX_AUDIO_SYNTH_TEXT_BYTES: u64 = 64 * 1024
+
+/// Maximum UTF-8 byte length accepted for an optional `voice_id` parameter.
+pub const MAX_AUDIO_SYNTH_VOICE_ID_BYTES: u64 = 128
+
+/// Minimum allowed playback/speech speed multiplier for voiceover synthesis.
+pub const MIN_AUDIO_SYNTH_SPEED: f32 = 0.25f32
+
+/// Maximum allowed playback/speech speed multiplier for voiceover synthesis.
+pub const MAX_AUDIO_SYNTH_SPEED: f32 = 4.0f32
+
+/// Typed request parameters for the `audio_synth` voiceover & TTS Media Tool capability.
+///
+/// Exactly one of `text` (bounded inline UTF-8) or `copy_doc_path` (canonical `docs/*.md` path)
+/// must be provided. Language tags are validated as generic BCP-47 strings without hardcoding a
+/// fixed language set. Optional timeline placement fields (`deliverable_id`, `track_id`,
+/// `timeline_start_ticks`) use exact integer `zonda.time.Ticks`.
+@derive(Eq, Show)
+pub struct AudioSynthRequest {
+    pub text: Option<str> = .None
+    pub copy_doc_path: Option<str> = .None
+    pub language: str
+    pub tool_id: Option<str> = .None
+    pub voice_id: Option<str> = .None
+    pub speed: Option<f32> = .None
+    pub deliverable_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub timeline_start_ticks: Option<zonda.time.Ticks> = .None
+}
+
+/// Validates an optional `voice_id` parameter against length, control characters, path traversal,
+/// and secret/environment template injection.
+pub fn validate_voice_id(voice_id: str) fails { zonda.proto.ProtoError } {
+    if zonda.doc.is_blank(voice_id) {
+        fail .InvalidField {
+            field: "audio_synth.voice_id",
+            reason: "voice_id cannot be empty or whitespace",
+        }
+    }
+    if voice_id.len() > MAX_AUDIO_SYNTH_VOICE_ID_BYTES {
+        fail .InvalidField {
+            field: "audio_synth.voice_id",
+            reason: "voice_id exceeds MAX_AUDIO_SYNTH_VOICE_ID_BYTES",
+        }
+    }
+    if zonda.doc.contains_nul(voice_id) || zonda.doc.contains_control(voice_id) {
+        fail .InvalidField {
+            field: "audio_synth.voice_id",
+            reason: "voice_id cannot contain NUL or control characters",
+        }
+    }
+    let trimmed = "${voice_id.trim()}"
+    if trimmed == "."
+        || voice_id.contains("/")
+        || voice_id.contains("\\")
+        || voice_id.contains("..")
+    {
+        fail .InvalidField {
+            field: "audio_synth.voice_id",
+            reason: "voice_id cannot contain path separators or traversal segments",
+        }
+    }
+    if voice_id.contains("$${") {
+        fail .InvalidField {
+            field: "audio_synth.voice_id",
+            reason: "voice_id cannot contain secret or environment variable template references",
+        }
+    }
+}
+
+/// Validates all `AudioSynthRequest` invariants, mutual exclusivity, generic BCP-47 language tag,
+/// bounded UTF-8 text, canonical `docs/` Copy Doc path, bounded speed, and exact-tick timeline
+/// placement rules.
+pub fn AudioSynthRequest.validate(req: AudioSynthRequest) fails { zonda.proto.ProtoError } {
+    match (req.text, req.copy_doc_path) {
+        (.Some(raw_text), .None) => {
+            if zonda.doc.is_blank(raw_text) {
+                fail .InvalidField {
+                    field: "audio_synth.text",
+                    reason: "text cannot be empty or whitespace",
+                }
+            }
+            if zonda.doc.contains_nul(raw_text) {
+                fail .InvalidField {
+                    field: "audio_synth.text",
+                    reason: "text cannot contain NUL bytes",
+                }
+            }
+            if raw_text.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
+                fail .InvalidField {
+                    field: "audio_synth.text",
+                    reason: "text exceeds MAX_AUDIO_SYNTH_TEXT_BYTES",
+                }
+            }
+        }
+        (.None, .Some(rel_path)) => {
+            let _ = try { zonda.doc.validate_copy_doc_path(rel_path)? } catch { de => fail .Doc(de) }
+        }
+        (.None, .None) => {
+            fail .InvalidField {
+                field: "audio_synth.text",
+                reason: "exactly one of `text` or `copy_doc_path` is required",
+            }
+        }
+        (.Some(_), .Some(_)) => {
+            fail .InvalidField {
+                field: "audio_synth.text",
+                reason: "`text` and `copy_doc_path` are mutually exclusive",
+            }
+        }
+    }
+
+    try { zonda.doc.validate_bcp47_language_tag(req.language)? } catch { de => fail .Doc(de) }
+
+    if req.tool_id is .Some(tid) {
+        try { zonda.doc.validate_identifier(tid, "audio_synth.tool_id")? } catch { de => fail .Doc(de) }
+        if tid.contains("..") {
+            fail .InvalidField {
+                field: "audio_synth.tool_id",
+                reason: "tool_id cannot contain relative traversal segments",
+            }
+        }
+    }
+
+    if req.voice_id is .Some(vid) {
+        validate_voice_id(vid)?
+    }
+
+    if req.speed is .Some(spd) {
+        if !zonda.doc.is_finite_f32(spd)
+            || spd < MIN_AUDIO_SYNTH_SPEED
+            || spd > MAX_AUDIO_SYNTH_SPEED
+        {
+            fail .InvalidField {
+                field: "audio_synth.speed",
+                reason: "speed must be finite and within [MIN_AUDIO_SYNTH_SPEED, MAX_AUDIO_SYNTH_SPEED]",
+            }
+        }
+    }
+
+    match req.deliverable_id {
+        .Some(deliv_id) => {
+            try { zonda.doc.validate_identifier(deliv_id, "audio_synth.deliverable_id")? } catch { de => fail .Doc(de) }
+            if deliv_id.contains("..") {
+                fail .InvalidField {
+                    field: "audio_synth.deliverable_id",
+                    reason: "deliverable_id cannot contain relative traversal segments",
+                }
+            }
+            if req.track_id is .Some(tid) {
+                try { zonda.doc.validate_identifier(tid, "audio_synth.track_id")? } catch { de => fail .Doc(de) }
+                if tid.contains("..") {
+                    fail .InvalidField {
+                        field: "audio_synth.track_id",
+                        reason: "track_id cannot contain relative traversal segments",
+                    }
+                }
+            }
+            if req.timeline_start_ticks is .Some(start) && start < zonda.time.ZERO {
+                fail .InvalidField {
+                    field: "audio_synth.timeline_start_ticks",
+                    reason: "timeline_start_ticks cannot be negative",
+                }
+            }
+        }
+        .None => {
+            if req.track_id is .Some(_) {
+                fail .InvalidField {
+                    field: "audio_synth.track_id",
+                    reason: "track_id requires deliverable_id",
+                }
+            }
+            if req.timeline_start_ticks is .Some(_) {
+                fail .InvalidField {
+                    field: "audio_synth.timeline_start_ticks",
+                    reason: "timeline_start_ticks requires deliverable_id",
+                }
+            }
+        }
+    }
+}
+
+/// Decodes and validates an untrusted JSON byte slice using `ProtoParseLimits.default()`.
+pub fn AudioSynthRequest.from_json_bytes(bytes: [u8]) -> AudioSynthRequest fails { zonda.proto.ProtoError } {
+    AudioSynthRequest.from_json_bytes_with_limits(bytes, zonda.proto.ProtoParseLimits.default())?
+}
+
+/// Decodes and validates an untrusted JSON byte slice with explicit pre-decode resource bounds.
+pub fn AudioSynthRequest.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: zonda.proto.ProtoParseLimits,
+) -> AudioSynthRequest fails { zonda.proto.ProtoError } {
+    let text = zonda.proto.check_proto_bytes_and_utf8(bytes, limits)?
+    let r = zonda.doc.JsonReader.new(text)
+    let req = decode_audio_synth_request_reader(mut r)?
+    try { r.expect_eof()? } catch { de => fail zonda.proto.map_reader_doc_err(de) }
+    req.validate()?
+    req
+}
+
+/// Decodes and validates an untrusted UTF-8 JSON string using `ProtoParseLimits.default()`.
+pub fn AudioSynthRequest.from_json_str(input: str) -> AudioSynthRequest fails { zonda.proto.ProtoError } {
+    AudioSynthRequest.from_json_bytes(std.bytes.of_str(input))?
+}
+
+/// Decodes an `AudioSynthRequest` object strictly (`deny_unknown_fields`, no duplicate keys)
+/// from `r` without calling `.validate()`.
+pub fn decode_audio_synth_request_reader(mut r: zonda.doc.JsonReader) -> AudioSynthRequest fails { zonda.proto.ProtoError } {
+    try {
+        r.begin_object()?
+        let seen: Vec<str> = []
+        let text: Option<str> = .None
+        let copy_doc_path: Option<str> = .None
+        let language: Option<str> = .None
+        let tool_id: Option<str> = .None
+        let voice_id: Option<str> = .None
+        let speed: Option<f32> = .None
+        let deliverable_id: Option<str> = .None
+        let track_id: Option<str> = .None
+        let timeline_start_ticks: Option<zonda.time.Ticks> = .None
+        while r.next_key(seen.is_empty())? is .Some(key) {
+            if seen.contains(key) {
+                fail zonda.doc.malformed(.Data, "duplicate field `${key}`")
+            }
+            match key {
+                "text" => text = read_opt_str_strict(mut r)?,
+                "copy_doc_path" => copy_doc_path = read_opt_str_strict(mut r)?,
+                "language" => language = .Some(r.read_str()?),
+                "tool_id" => tool_id = read_opt_str_strict(mut r)?,
+                "voice_id" => voice_id = read_opt_str_strict(mut r)?,
+                "speed" => speed = read_opt_f32_strict(mut r)?,
+                "deliverable_id" => deliverable_id = read_opt_str_strict(mut r)?,
+                "track_id" => track_id = read_opt_str_strict(mut r)?,
+                "timeline_start_ticks" => {
+                    let opt = r.read_opt_i64()?
+                    timeline_start_ticks = match opt {
+                        .Some(n) => .Some(zonda.time.Ticks.new(n)),
+                        .None => .None,
+                    }
+                }
+                _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+            }
+            seen.push(key)
+        }
+        let .Some(lang) = language else {
+            fail zonda.doc.malformed(.Data, "missing field `language`")
+        }
+        AudioSynthRequest {
+            text,
+            copy_doc_path,
+            language: lang,
+            tool_id,
+            voice_id,
+            speed,
+            deliverable_id,
+            track_id,
+            timeline_start_ticks,
+        }
+    } catch { de => fail zonda.proto.map_reader_doc_err(de) }
+}
+
+fn read_opt_str_strict(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let _ = r.read_canonical_value()?
+        return .None
+    }
+    .Some(r.read_str()?)
+}
+
+priv fn read_opt_f32_strict(mut r: zonda.doc.JsonReader) -> Option<f32> fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let _ = r.read_canonical_value()?
+        return .None
+    }
+    .Some(r.read_f32()?)
+}
+
+/// Typed result returned after synthesizing voiceover audio, probing its exact duration in
+/// `zonda.time.Ticks`, importing it non-destructively into `<project>/assets/`, and optionally
+/// placing an audio Clip onto a timed Composition's audio Track.
+@derive(Eq, Show)
+pub struct AudioSynthResult {
+    pub job_id: str
+    pub tool_id: str
+    pub asset_id: str
+    pub relative_path: str
+    pub duration_ticks: zonda.time.Ticks
+    pub deliverable_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub clip_id: Option<str> = .None
+}
+
+/// Validates result identifiers, non-traversal project asset path, positive exact tick duration,
+/// and optional timeline placement fields.
+pub fn AudioSynthResult.validate(res: AudioSynthResult) fails { zonda.proto.ProtoError } {
+    try { zonda.doc.validate_identifier(res.job_id, "audio_synth_result.job_id")? } catch { de => fail .Doc(de) }
+    try { zonda.doc.validate_identifier(res.tool_id, "audio_synth_result.tool_id")? } catch { de => fail .Doc(de) }
+    try { zonda.doc.validate_identifier(res.asset_id, "audio_synth_result.asset_id")? } catch { de => fail .Doc(de) }
+
+    if zonda.doc.is_blank(res.relative_path)
+        || zonda.doc.contains_nul(res.relative_path)
+        || res.relative_path.contains("\\")
+        || res.relative_path.starts_with("/")
+    {
+        fail .InvalidField {
+            field: "audio_synth_result.relative_path",
+            reason: "relative_path must be a safe project-relative asset path",
+        }
+    }
+    try { zonda.doc.validate_no_traversal_str(res.relative_path)? } catch { de => fail .Doc(de) }
+    let assets_prefix = "${zonda.doc.ASSETS_DIR_NAME}/"
+    if !res.relative_path.starts_with(assets_prefix) || res.relative_path.len() <= assets_prefix.len() {
+        fail .InvalidField {
+            field: "audio_synth_result.relative_path",
+            reason: "relative_path must reside inside assets/",
+        }
+    }
+
+    if res.duration_ticks <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "audio_synth_result.duration_ticks",
+            reason: "duration_ticks must be strictly positive",
+        }
+    }
+
+    if res.deliverable_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "audio_synth_result.deliverable_id")? } catch { de => fail .Doc(de) }
+    }
+    if res.composition_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "audio_synth_result.composition_id")? } catch { de => fail .Doc(de) }
+    }
+    if res.track_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "audio_synth_result.track_id")? } catch { de => fail .Doc(de) }
+    }
+    if res.clip_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "audio_synth_result.clip_id")? } catch { de => fail .Doc(de) }
+    }
+}
+
+pub fn write_audio_synth_result(res: AudioSynthResult, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("job_id", res.job_id)
+    w.field_str("tool_id", res.tool_id)
+    w.field_str("asset_id", res.asset_id)
+    w.field_str("relative_path", res.relative_path)
+    w.field_i64("duration_ticks", res.duration_ticks.as_i64())
+    if res.deliverable_id is .Some(id) { w.field_str("deliverable_id", id) }
+    if res.composition_id is .Some(id) { w.field_str("composition_id", id) }
+    if res.track_id is .Some(id) { w.field_str("track_id", id) }
+    if res.clip_id is .Some(id) { w.field_str("clip_id", id) }
+    w.end_object()
+}
+
+/// Request payload for `POST /v1/media-tools/audio-synth` (`AudioSynthDaemonRequest` in Rust).
+@derive(Eq, Show)
+pub struct AudioSynthDaemonRequest {
+    pub project_dir: str
+    pub request: AudioSynthRequest
+    pub config_dir: Option<str> = .None
+}
+
+/// Strictly decodes and validates `AudioSynthDaemonRequest` (`deny_unknown_fields`, bounded bytes & depth).
+pub fn decode_audio_synth_daemon_request(bytes: [u8]) -> AudioSynthDaemonRequest fails { VoiceError } {
+    let text = try {
+        zonda.proto.check_proto_bytes_and_utf8(bytes, zonda.proto.ProtoParseLimits.default())?
+    } catch { pe => fail .Proto(pe) }
+    let r = zonda.doc.JsonReader.new(text)
+    let seen: Vec<str> = []
+    let project_dir: Option<str> = .None
+    let request: Option<AudioSynthRequest> = .None
+    let config_dir: Option<str> = .None
+    try { r.begin_object()? } catch { de => fail .Proto(zonda.proto.map_reader_doc_err(de)) }
+    loop {
+        let next = try { r.next_key(seen.is_empty())? } catch { de => fail .Proto(zonda.proto.map_reader_doc_err(de)) }
+        let .Some(key) = next else { break }
+        if seen.contains(key) {
+            fail .Proto(zonda.proto.proto_malformed(.Data, "duplicate field `${key}`"))
+        }
+        match key {
+            "project_dir" => {
+                let v = try { r.read_str()? } catch { de => fail .Proto(zonda.proto.map_reader_doc_err(de)) }
+                project_dir = .Some(v)
+            }
+            "request" => {
+                let raw_req = try { r.read_raw_value()? } catch { de => fail .Proto(zonda.proto.map_reader_doc_err(de)) }
+                let req = try { AudioSynthRequest.from_json_str(raw_req)? } catch { pe => fail .Proto(pe) }
+                request = .Some(req)
+            }
+            "config_dir" => {
+                let v = try { read_opt_str_strict(mut r)? } catch { de => fail .Proto(zonda.proto.map_reader_doc_err(de)) }
+                config_dir = v
+            }
+            _ => fail .Proto(zonda.proto.proto_malformed(.Data, "unknown field `${key}`")),
+        }
+        seen.push(key)
+    }
+    try { r.expect_eof()? } catch { de => fail .Proto(zonda.proto.map_reader_doc_err(de)) }
+    let .Some(dir) = project_dir else {
+        fail .Proto(zonda.proto.proto_malformed(.Data, "missing field `project_dir`"))
+    }
+    let .Some(req) = request else {
+        fail .Proto(zonda.proto.proto_malformed(.Data, "missing field `request`"))
+    }
+    AudioSynthDaemonRequest { project_dir: dir, request: req, config_dir }
+}
+
+/// Encodes `AudioSynthResponse` matching `crates/zondad/src/protocol.rs`.
+pub fn encode_audio_synth_response(
+    project_dir: str,
+    result: AudioSynthResult,
+    base_revision: u64,
+    revision: u64,
+    diff_raw_json: str,
+) -> str fails { VoiceError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.key("result")
+    write_audio_synth_result(result, mut w)
+    w.field_u64("base_revision", base_revision)
+    w.field_u64("revision", revision)
+    w.key("diff")
+    try { w.raw(diff_raw_json)? } catch {
+        std.json.Bad { .. } => fail .Transport { reason: "failed to encode transaction diff JSON" },
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Validates and percent-encodes an optional `voice_id` before substituting `{voice_id}` into an
+/// `HttpAsync` `submit.url` path segment. Rejects missing/empty values and URL structure or
+/// injection characters while safely percent-encoding non-delimiter characters such as `:` or `+`.
+pub fn validate_url_path_voice_id(raw_voice: Option<str>) -> str fails { VoiceError } {
+    let voice = match raw_voice {
+        .Some(v) if !v.is_empty() => v,
+        _ => {
+            fail .InvalidMediaToolRequest {
+                reason: "HttpAsync submit.url contains {voice_id} placeholder but request.voice_id was not provided",
+            }
+        }
+    }
+    if voice == "."
+        || voice.len() > MAX_AUDIO_SYNTH_VOICE_ID_BYTES
+        || voice.contains("..")
+        || voice.contains("$${")
+    {
+        fail .InvalidMediaToolRequest {
+            reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+        }
+    }
+    for i in 0..voice.len() {
+        let b = voice.byte(i)
+        if b > 0x7fu8
+            || b < 0x20u8
+            || b == 0x7fu8
+            || b == ' '
+            || b == '\t'
+            || b == '\n'
+            || b == '\r'
+            || b == 0x0cu8
+            || b == '/'
+            || b == '\\'
+            || b == '?'
+            || b == '#'
+            || b == '%'
+            || b == '@'
+            || b == '{'
+            || b == '}'
+        {
+            fail .InvalidMediaToolRequest {
+                reason: "voice_id contains characters disallowed in HttpAsync submit.url path segment",
+            }
+        }
+    }
+    let hex_digits = "0123456789ABCDEF"
+    let encoded = ""
+    for i in 0..voice.len() {
+        let b = voice.byte(i)
+        let is_unreserved = (b >= '0' && b <= '9')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || b == '.'
+            || b == '_'
+            || b == '~'
+            || b == '-'
+        if is_unreserved {
+            encoded.push("${voice[i..i + 1]}")
+        } else {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0fu8).to_u64()
+            encoded.push("%")
+            encoded.push("${hex_digits[hi..hi + 1]}")
+            encoded.push("${hex_digits[lo..lo + 1]}")
+        }
+    }
+    encoded
+}
+
+/// Rejects `.` or `..` path segments anywhere in an expanded `HttpAsync` `submit.url`.
+pub fn validate_no_dot_url_path_segments(url: str) fails { VoiceError } {
+    let scheme_end = std.bytes.find(url, 0, url.len(), b"://")
+    let after_scheme = if scheme_end < url.len() {
+        "${url[scheme_end + 3..url.len()]}"
+    } else {
+        url.clone()
+    }
+    let slash = std.bytes.find_byte(after_scheme, 0, after_scheme.len(), '/')
+    if slash < after_scheme.len() {
+        let path_and_query = "${after_scheme[slash + 1..after_scheme.len()]}"
+        let q = std.bytes.find_byte(path_and_query, 0, path_and_query.len(), '?')
+        let h = std.bytes.find_byte(path_and_query, 0, path_and_query.len(), '#')
+        let end = std.num.min<u64>(q, h)
+        let path_only = "${path_and_query[0..end]}"
+        for seg in path_only.split("/") {
+            if seg == "." || seg == ".." {
+                fail .InvalidMediaToolRequest {
+                    reason: "expanded HttpAsync submit.url cannot contain dot path segments",
+                }
+            }
+        }
+    }
+}

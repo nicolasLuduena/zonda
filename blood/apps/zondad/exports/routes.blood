@@ -1,3 +1,80 @@
+/// Export Job HTTP routes (`/v1/exports/*`), answered by Blood's asynchronous export manager.
 namespace zondad
 
-pub fn exports() -> Group { Group { name: "exports", paths: ["/v1/exports/*"], reads: ["/v1/exports/list", "/v1/exports/get"] } }
+pub fn exports() -> Group {
+    Group {
+        name: "exports",
+        paths: ["/v1/exports/start", "/v1/exports/list", "/v1/exports/get", "/v1/exports/cancel"],
+        reads: ["/v1/exports/list", "/v1/exports/get"],
+    }
+}
+
+/// Runs on a general worker: parses the request, validates the project and export plan, and
+/// hands the result to the event loop (so rendering itself never runs on an HTTP worker).
+pub fn export_request_done(who: u64, request: Request) -> Done needs { std.sys.Fs } {
+    if !(request.method is .Post) {
+        return Done.Answered { who, reply: Reply.error(405, "method not allowed") }
+    }
+    let path = request.path.clone()
+    match path {
+        "/v1/exports/start" => {
+            let body = try {
+                read_export_start_body(request.body.view_of())?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            let plan = try {
+                build_export_plan(body.project_dir, body.deliverable_id, body.format, body.output_name)?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            Done.ExportStart { who, plan }
+        },
+        "/v1/exports/list" => {
+            let raw = try {
+                read_export_list_body(request.body.view_of())?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            let project_dir = try {
+                open_export_project_for_status(raw)?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            Done.ExportList { who, project_dir }
+        },
+        "/v1/exports/get" => {
+            let body = try {
+                read_export_job_ref_body(request.body.view_of())?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            let project_dir = try {
+                open_export_project_for_status(body.project_dir)?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            Done.ExportGet { who, project_dir, job_id: body.job_id }
+        },
+        "/v1/exports/cancel" => {
+            let body = try {
+                read_export_job_ref_body(request.body.view_of())?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            let project_dir = try {
+                open_export_project_for_status(body.project_dir)?
+            } catch {
+                err => return Done.Answered { who, reply: err.to_reply() }
+            }
+            Done.ExportCancel { who, project_dir, job_id: body.job_id }
+        },
+        _ => Done.Answered { who, reply: Reply.error(404, "not found") },
+    }
+}
+
+fn open_export_project_for_status(raw_project_dir: str) -> str needs { std.sys.Fs } fails { ExportFailure } {
+    let (canonical, project) = open_export_project(raw_project_dir)?
+    let _ = project
+    canonical
+}

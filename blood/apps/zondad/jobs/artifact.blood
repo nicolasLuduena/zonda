@@ -1,0 +1,137 @@
+/// The temporary files of a job. They live in `<project>/.zonda/cache/media_jobs`, and a program
+/// we do not trust writes some of them, so nothing here follows a symbolic link or waits on a pipe.
+namespace zondad
+
+/// Makes up the path of a new file in the project's cache. Every folder on the way is checked, so
+/// a project cannot send the daemon's writes elsewhere with a link.
+pub fn allocate_job_file(project_dir: str, ext: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
+    let folder = lstat_job_path(project_dir)?
+    if folder.kind is .Symlink { fail traversal(project_dir) }
+    if !(folder.kind is .Dir) { fail job_doc_error(.NotADirectory { path: project_dir.clone() }) }
+    let manifest = std.path.join(project_dir, zonda.doc.PROJECT_FILE_NAME)
+    let file = lstat_job_path(manifest)?
+    if file.kind is .Symlink { fail traversal(manifest) }
+    if !(file.kind is .File) { fail not_a_file(manifest) }
+
+    let dir = project_dir.clone()
+    for name in [zonda.doc.INTERNALS_DIR_NAME, "cache", "media_jobs"] { dir = checked_subfolder(dir, name)? }
+    let path = std.path.join(dir, "artifact-${std.sys.Process.pid()}-${std.sys.Clock.now()}-${random_hex8()}.${safe_extension(ext)}")
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) }
+    path
+}
+
+/// Two jobs may start at once and both make the folder.
+fn checked_subfolder(parent: str, name: str) -> str needs { std.sys.Fs } fails { JobError } {
+    let made = try zonda.run_tool.ensure_checked_subdir(parent, name)
+    match made {
+        .Ok(dir) => dir,
+        .Err(.Io { kind, .. }) if kind == "AlreadyExists" => try { zonda.run_tool.ensure_checked_subdir(parent, name)? } catch { e => fail job_tool_error(e) },
+        .Err(e) => fail job_tool_error(e),
+    }
+}
+
+fn traversal(path: str) -> JobError { job_doc_error(.PathTraversal { path: path.clone() }) }
+fn not_a_file(path: str) -> JobError { JobError { status: 400, message: "expected a regular file at ${path}" } }
+
+fn lstat_job_path(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { JobError } {
+    try { std.sys.Fs.lstat(path)? } catch { e => fail job_io_error(path, e) }
+}
+
+fn safe_extension(ext: str) -> str {
+    let out = ""
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        let good = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if good && out.len() < 16 { out.push("${ext[i..i + 1]}") }
+    }
+    if out == "" { "bin" } else { std.text.ascii_lower_str(out) }
+}
+
+pub fn random_hex8() -> str needs { std.sys.Clock, std.sys.Random } {
+    let bytes = std.sys.Random.bytes(4) ?? []
+    // Without randomness the clock still tells two names apart.
+    let n: u32 = if bytes.len() == 4 { std.bytes.load_u32_be(bytes.view_of(), 0) } else { (std.sys.Clock.now() & 0xffff_ffff).to_u32() }
+    let out = ""
+    std.text.push_hex_u64(mut out, n.to_u64(), 8)
+    out
+}
+
+/// Removes what a job left at `path`, whatever it is, without following a link.
+pub fn discard_job_file(path: str) needs { std.sys.Fs } {
+    if path == "" { return }
+    let there = std.sys.Fs.lstat(path) ?? return
+    if there.kind is .Dir { std.sys.Fs.remove_tree(path) ?? () } else { std.sys.Fs.remove(path) ?? () }
+}
+
+/// Writes a file that must not exist yet, so a link planted under its name is not followed.
+pub fn write_new_job_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { JobError } {
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch { e => fail job_io_error(path, e) }
+}
+
+/// Opens the regular file at `path` for reading and answers its size. A link, a pipe or a folder
+/// is refused, also when it takes the file's place at the last moment.
+fn open_job_file(path: str) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { JobError } {
+    let opened = try { zonda.doc.open_regular_file(path)? } catch { e => fail job_doc_error(e) }
+    match move opened {
+        .Some((fd, stat)) => (move fd, stat.len),
+        .None => fail not_a_file(path),
+    }
+}
+
+/// Checks that a program left a regular file of at most `max` bytes, and answers its size.
+pub fn verify_bounded_artifact_file(path: str, tool_id: str, max: u64) -> u64 needs { std.sys.Fs } fails { JobError } {
+    let (fd, size) = open_job_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if size > max { fail too_large(tool_id, max) }
+    // The size may lie, as it does while something still writes. The bytes do not.
+    let total: u64 = 0
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        chunk.clear()
+        let n = try { std.sys.Fs.read_some_max(fd, mut chunk, 65_536)? } catch { e => fail job_io_error(path, e) }
+        if n == 0 { return total }
+        total += n
+        if total > max { fail too_large(tool_id, max) }
+    }
+}
+
+fn too_large(tool_id: str, max: u64) -> JobError { job_tool_error(.OutputTooLarge { tool_id: tool_id.clone(), max_bytes: max }) }
+
+/// Reads a whole regular file that must fit `max` bytes, or `None` when it does not.
+pub fn read_job_file(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { JobError } {
+    let (fd, size) = open_job_file(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if size > max { return .None }
+    let out = std.bytes.Bytes.with_capacity(size)
+    while out.len() <= max {
+        let want = max + 1 - out.len()
+        let n = try { std.sys.Fs.read_some_max(fd, mut out, want)? } catch { e => fail job_io_error(path, e) }
+        if n == 0 { return .Some(std.bytes.Bytes.into_vec(move out)) }
+    }
+    .None
+}
+
+/// Copies a picture for a program to work on, read-only, so that not even a hostile program gets
+/// the path of the user's own file.
+pub fn stage_job_input(source: str, copy: str) needs { std.sys.Fs } fails { JobError } {
+    let bytes = read_job_file(source, MAX_JOB_IMAGE_BYTES)? ?? []
+    if bytes.is_empty() { fail invalid_job("source image is empty or exceeds maximum supported byte size") }
+    write_new_job_file(copy, bytes.view_of())?
+    try {
+        let fd = std.sys.Fs.open(copy, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o444)?
+    } catch { e => fail job_io_error(copy, e) }
+}
+
+/// How large an artifact may be: pictures are imported by copying, which has a limit of its own.
+pub fn effective_max_artifact_bytes(kind: zonda.tools.MediaToolKind, configured: u64) -> u64 {
+    match kind {
+        .ImageGen | .MatteSegment => std.num.min<u64>(configured, MAX_JOB_IMAGE_BYTES),
+        .Transcribe | .AudioSynth | .VideoGen | .InpaintEdit => configured,
+    }
+}
