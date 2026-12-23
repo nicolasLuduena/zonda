@@ -156,8 +156,13 @@ into every `zonda` so that both sides read the same clock. Snapshot ids count up
 - Exports render on the GPU of this machine. Another GPU, or none, may give other pixels, but both
   sides then run on the same one.
 - Only PNG export is covered: no JPG, WebP, PDF, video, fonts or text layers.
-- `proto.transaction` generates 15 of the 55 commands, and `proto.diff` has committed cases only. The
-  tickets that port the others bring their generators.
+- `proto.transaction` generates all 59 `Command` variants (each optional field present and absent,
+  values at and just past every bound, each validation path, and missing, unknown, duplicated or
+  wrongly typed fields), and `proto.diff` generates all 58 `DiffOp` variants, including the inverse
+  shapes `zonda-engine` derives. Generated cases carry their variant tag, so the summary lists
+  commands and diff variants with fewer than 50 successes; `ZONDA_PROTO_ALL=1` lists every one. A
+  test in `pkg/compare/proto_check.blood` reads the variant lists from the frozen Rust source and
+  fails if either has no generator row.
 - What a program writes to stderr while it answers requests, and its exit code at the end, are not
   compared. For commands, both are.
 - A crash that no single request explains fails the run, but its report can't name a case.

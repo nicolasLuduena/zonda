@@ -1,13 +1,24 @@
-// `zonda-proto` transactions as JSON text. They aim at `../cases/base_project.json`: most commands
-// name something that exists, some name something that doesn't, and some carry a value the model
-// refuses. Half of what `proto.transaction` gets is then damaged as text.
+// `zonda-proto` transactions and diffs as untrusted JSON. The command and diff shapes come from
+// the tables in `proto_commands.blood` and `proto_diffs.blood`; this file adds transaction-level
+// modes (label, empty, too many commands, bytes, depth, UTF-8) and the damaged-field cases.
 namespace zonda.compare
 
-/// The limits of `crates/zonda-proto/src/bounds.rs`. Written out, because the driver must not lean on
-/// the code it judges.
-const MAX_BYTES: u64 = 1 << 20
-const MAX_DEPTH: u64 = 64
-const MAX_COMMANDS: u64 = 256
+/// A raw JSON string for a label. About one in thirty is one the validator refuses.
+fn tx_label(mut r: std.rand.Rng) -> str {
+    if r.below(32) == 0 {
+        return q(pick(mut r, ["", "  ", "a\u{0}b", "\u{0}"]))
+    }
+    q(pick(mut r, ["Edit 1", "Undo me", "Título ñ 🎬", "Transactions", "x"]))
+}
+
+fn minimal_title_command() -> str {
+    "{\"type\":\"set_project_title\",\"title\":\"x\"}"
+}
+
+fn pick_command_row(mut r: std.rand.Rng) -> CommandRow {
+    let rows = command_rows()
+    rows[r.below(rows.len())].clone()
+}
 
 /// Values for one field: mostly one that works, so that longer runs get somewhere.
 struct Choices {
@@ -34,9 +45,7 @@ priv fn floats() -> Choices {
     }
 }
 
-priv fn pick(mut r: std.rand.Rng, from: [str]) -> str { from[r.below(from.len())].clone() }
-
-priv fn number(mut r: std.rand.Rng) -> str { floats().pick(mut r) }
+priv fn base_number(mut r: std.rand.Rng) -> str { floats().pick(mut r) }
 
 /// Mostly a side of a canvas.
 priv fn side(mut r: std.rand.Rng) -> str {
@@ -48,18 +57,18 @@ priv fn length(mut r: std.rand.Rng) -> str {
     Choices { good: ["1", "0.1", "16", "16384", "1e-1"], odd: ["0", "-0.0", "-3", "16384.001", "16385", "1e39"] }.pick(mut r)
 }
 
-priv fn color(mut r: std.rand.Rng) -> str {
+priv fn base_color(mut r: std.rand.Rng) -> str {
     "{\"r\":${parts().pick(mut r)},\"g\":${parts().pick(mut r)},\"b\":${parts().pick(mut r)},\"a\":${parts().pick(mut r)}}"
 }
 
-priv fn transform(mut r: std.rand.Rng) -> str {
-    "{\"x\":${number(mut r)},\"y\":${number(mut r)},\"scale_x\":${number(mut r)},\"scale_y\":${number(mut r)},\"rotation_deg\":${number(mut r)}}"
+priv fn base_transform(mut r: std.rand.Rng) -> str {
+    "{\"x\":${base_number(mut r)},\"y\":${base_number(mut r)},\"scale_x\":${base_number(mut r)},\"scale_y\":${base_number(mut r)},\"rotation_deg\":${base_number(mut r)}}"
 }
 
-priv fn shape(mut r: std.rand.Rng) -> str {
+priv fn base_shape(mut r: std.rand.Rng) -> str {
     let geometry = match r.below(4) {
         0 => "\"ellipse\",\"width\":${length(mut r)},\"height\":${length(mut r)}",
-        1 => "\"line\",\"x2\":${number(mut r)},\"y2\":${number(mut r)}",
+        1 => "\"line\",\"x2\":${base_number(mut r)},\"y2\":${base_number(mut r)}",
         2 => "\"rect\",\"width\":${length(mut r)},\"height\":${length(mut r)},\"corner_radius\":${pick(mut r, ["0", "0.05", "0.5", "-1", "9000"])}",
         _ => "\"rect\",\"width\":${length(mut r)},\"height\":${length(mut r)}",
     }
@@ -67,12 +76,12 @@ priv fn shape(mut r: std.rand.Rng) -> str {
         0 => "{\"kind\":\"none\"}",
         1 => {
             let count = match r.below(10) { 0 => 1u64, 1 | 2 => 3, _ => 2 }
-            let stops = ["{\"offset\":${parts().pick(mut r)},\"color\":${color(mut r)}}" for _ in 0..count]
-            "{\"kind\":\"linear_gradient\",\"angle_deg\":${number(mut r)},\"stops\":[${std.text.join(stops, ",")}]}"
+            let stops = ["{\"offset\":${parts().pick(mut r)},\"color\":${base_color(mut r)}}" for _ in 0..count]
+            "{\"kind\":\"linear_gradient\",\"angle_deg\":${base_number(mut r)},\"stops\":[${std.text.join(stops, ",")}]}"
         },
-        _ => color(mut r).replace("{", "{\"kind\":\"solid\","),
+        _ => base_color(mut r).replace("{", "{\"kind\":\"solid\","),
     }
-    let stroke = if r.below(3) == 0 { ",\"stroke\":{\"color\":${color(mut r)},\"width\":${pick(mut r, ["1", "0.5", "1024", "0", "1024.5"])}}" } else { "" }
+    let stroke = if r.below(3) == 0 { ",\"stroke\":{\"color\":${base_color(mut r)},\"width\":${pick(mut r, ["1", "0.5", "1024", "0", "1024.5"])}}" } else { "" }
     "{\"geometry\":{\"primitive\":$geometry},\"fill\":$fill$stroke}"
 }
 
@@ -81,7 +90,7 @@ priv fn maybe(mut r: std.rand.Rng, text: str) -> str { if r.below(3) == 0 { "" }
 
 priv fn new_layer(mut r: std.rand.Rng, id: str) -> str {
     let locked = maybe(mut r, "\"locked\":${r.below(2) == 0},")
-    "{\"id\":\"$id\",\"name\":\"${names().pick(mut r)}\",\"visible\":${r.below(2) == 0},$locked\"opacity\":${parts().pick(mut r)},\"transform\":${transform(mut r)},\"content\":${shape(mut r).replace("{\"geometry\"", "{\"kind\":\"shape\",\"geometry\"")}}"
+    "{\"id\":\"$id\",\"name\":\"${names().pick(mut r)}\",\"visible\":${r.below(2) == 0},$locked\"opacity\":${parts().pick(mut r)},\"transform\":${base_transform(mut r)},\"content\":${base_shape(mut r).replace("{\"geometry\"", "{\"kind\":\"shape\",\"geometry\"")}}"
 }
 
 priv fn command(mut r: std.rand.Rng) -> str {
@@ -104,26 +113,26 @@ priv fn command(mut r: std.rand.Rng) -> str {
         1 => "\"rename_page\",$on_page,\"name\":\"$name\"",
         2 => {
             let layers = if r.below(3) == 0 { new_layer(mut r, "layer-of-$new") } else { "" }
-            "\"add_page\",\"composition_id\":\"comp-main\"$place,\"page\":{\"id\":\"$new\",\"name\":\"$name\",\"width\":${side(mut r)},\"height\":${side(mut r)},\"background\":${color(mut r)},\"layers\":[$layers]}"
+            "\"add_page\",\"composition_id\":\"comp-main\"$place,\"page\":{\"id\":\"$new\",\"name\":\"$name\",\"width\":${side(mut r)},\"height\":${side(mut r)},\"background\":${base_color(mut r)},\"layers\":[$layers]}"
         },
         3 => "\"reorder_page\",$on_page,\"to_index\":$index",
-        4 | 5 => "\"transform_layer\",$on_layer,\"transform\":${transform(mut r)}",
+        4 | 5 => "\"transform_layer\",$on_layer,\"transform\":${base_transform(mut r)}",
         6 => "\"reorder_layer\",$on_layer,\"to_index\":$index",
         7 => "\"set_layer_visibility\",$on_layer,\"visible\":$flag",
         8 => "\"set_layer_lock\",$on_layer,\"locked\":$flag",
         9 => {
             let named = maybe(mut r, ",\"name\":\"$name\"")
-            let seen = maybe(mut r, ",\"opacity\":${number(mut r)}")
-            let moved = maybe(mut r, ",\"transform\":${transform(mut r)}")
+            let seen = maybe(mut r, ",\"opacity\":${base_number(mut r)}")
+            let moved = maybe(mut r, ",\"transform\":${base_transform(mut r)}")
             "\"update_layer\",$on_layer$named$seen$moved"
         },
         10 => "\"remove_layer\",$on_layer",
         11 => "\"remove_page\",$on_page",
-        12 => "\"set_page_background\",$on_page,\"background\":${color(mut r)}",
+        12 => "\"set_page_background\",$on_page,\"background\":${base_color(mut r)}",
         13 => {
             let seen = maybe(mut r, ",\"visible\":$flag,\"opacity\":${parts().pick(mut r)}")
             let locked = maybe(mut r, ",\"locked\":$flag")
-            "\"add_shape_layer\",$on_page,\"layer_id\":\"$new\",\"name\":\"$name\"$seen$locked,\"transform\":${transform(mut r)},\"shape\":${shape(mut r)}$place"
+            "\"add_shape_layer\",$on_page,\"layer_id\":\"$new\",\"name\":\"$name\"$seen$locked,\"transform\":${base_transform(mut r)},\"shape\":${base_shape(mut r)}$place"
         },
         14 => "\"set_project_title\",\"title\":\"$name\"",
         _ => "\"resize_composition\",\"composition_id\":\"comp-main\",\"width\":${side(mut r)},\"height\":${side(mut r)}",
@@ -131,6 +140,8 @@ priv fn command(mut r: std.rand.Rng) -> str {
     "{\"type\":$body}"
 }
 
+/// A transaction aimed at `../cases/base_project.json`: most commands name something that exists,
+/// some name something that doesn't, and some carry a value the model refuses. `bus.run` uses this.
 pub fn transaction(mut r: std.rand.Rng) -> str {
     let commands = match r.below(100) {
         0 | 1 => "",
@@ -143,38 +154,84 @@ pub fn transaction(mut r: std.rand.Rng) -> str {
     "{\"label\":\"${if r.below(30) == 0 { "" } else { "Edit ${r.below(100)}" }}\",\"commands\":[$commands]}"
 }
 
-/// The arguments for an operation that reads untrusted `text`: half the time the text as it is, else
-/// broken in one place or stretched to a limit.
-pub fn damaged(mut r: std.rand.Rng, text: str) -> str {
-    let at = text.floor_char_boundary(r.below(text.len()))
-    let next = text.floor_char_boundary(std.num.min(at + 4, text.len()))
-    // Right after one of the first few braces that open an object.
-    let inside: u64 = 1
-    for _ in 0..r.below(8) { inside = (text.find_from("{", inside) ?? inside - 1) + 1 }
-    let (start, end) = ("${text[..at]}", "${text[at..]}")
-    let broken = match r.below(200) {
-        n if n < 20 => start,
-        n if n < 40 => "$start${text[next..]}",
-        n if n < 55 => "$start${pick(mut r, ["\"", "{", "}", ",", "null", "1e999", "\\u0000", "\\ud800", " ", "\u{feff}", "\n"])}$end",
-        n if n < 60 => text.replace("\"type\"", "\"kind\""),
-        n if n < 65 => text.replace("\"page-1\"", pick(mut r, ["1", "null", "[]", "\"\\u0070age-1\""])),
-        // A field the object doesn't have, or has twice.
-        n if n < 85 => "${text[..inside]}${pick(mut r, ["\"extra\":1,", "\"id\":\"page-1\",", "\"r\":1,", "\"type\":\"remove_page\",", "\"label\":\"x\","])}${text[inside..]}",
-        n if n < 90 => "$text${pick(mut r, ["}", "{}", " x", ",", "\u{0}", " \n\t"])}",
-        // Containers around the limit of their depth, real ones and ones inside a text.
-        n if n < 94 => "[".repeat(MAX_DEPTH - 1 + r.below(3)),
-        n if n < 96 => text.replace("\"label\":\"", "\"label\":\"\\\"${"[{".repeat(MAX_DEPTH)}"),
-        // The size around its limit. `\t` makes the answer longer than the request.
-        n if n < 97 => {
-            let missing = MAX_BYTES + r.below(3) - 1 - text.len()
-            text.replace("\"label\":\"", "\"label\":\"${"x".repeat(missing % 2)}${"\\t".repeat(missing / 2 - 1)}xx")
+/// A transaction with the generated command's tag beside the text, for the summary.
+fn tagged_transaction(tag: str, text: str) -> str {
+    "{\"_variant\":${q(tag)},\"text\":${q(text)}}"
+}
+
+fn sized_transaction(extra: u64) -> str {
+    let prefix = "{\"label\":\""
+    let suffix = "\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"x\"}]}"
+    let total = MAX_BYTES + extra
+    let pad = total - prefix.len() - suffix.len()
+    let body = "x".repeat(pad)
+    "$prefix$body$suffix"
+}
+
+/// The arguments for a case whose damage is at the transaction level, not one command field.
+fn transaction_outer_damage(mut r: std.rand.Rng) -> str {
+    let base = "{\"label\":\"x\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"T\"}]}"
+    match r.below(20) {
+        0 => return "{\"text\":${q("{\"label\":\"x\",\"commands\":[")}}",
+        1 => return "{\"text\":${q(" $base")}}",
+        2 => return "{\"text\":${q("{\"label\":\"x\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"T\"}]} x")}}",
+        3 => return "{\"text\":${q("{\"label\":\"x\",\"label\":\"y\",\"commands\":[{\"type\":\"set_project_title\",\"title\":\"T\"}]}")}}",
+        4 => return "{\"text\":${q("{\"label\":\"x\",\"extra\":1,\"commands\":[{\"type\":\"set_project_title\",\"title\":\"T\"}]}")}}",
+        5 => return "{\"text\":${q("{\"label\":7,\"commands\":[{\"type\":\"set_project_title\",\"title\":\"T\"}]}")}}",
+        6 => return "{\"text\":${q("{\"label\":\"x\",\"commands\":{\"type\":\"set_project_title\"}}")}}",
+        7 => return "{\"text\":${q("{\"label\":\"x\",\"commands\":[]}")}}",
+        8 => {
+            let one = minimal_title_command()
+            let text = "{\"label\":\"x\",\"commands\":[${std.text.join([one.clone() for _ in 0..MAX_COMMANDS + 1], ",")}]}"
+            return "{\"text\":${q(text)}}"
         },
-        // Bytes that are not UTF-8, which only `hex` can carry.
-        n if n < 100 => {
-            let bytes = pick(mut r, ["ff", "80", "c328", "c080", "eda080", "e282", "f4908080", "f09f8e"])
-            return "{\"hex\":\"${hex(std.bytes.of_str(start))}$bytes${hex(std.bytes.of_str(end))}\"}"
-        },
-        _ => text.clone(),
+        9 => return "{\"text\":${q("[".repeat(MAX_DEPTH - 1 + r.below(3)))}}",
+        10 => return "{\"text\":${q("[".repeat(MAX_DEPTH))}}",
+        11 => return "{\"text\":${q(sized_transaction(0))}}",
+        12 => return "{\"text\":${q(sized_transaction(1))}}",
+        13 => return "{\"hex\":\"7b226c6162656c223a2278222c22636f6d6d616e6473223a5b7b2274797065223a227365745f70726f6a6563745f7469746c65222c227469746c65223a22ff227d5d7d\"}",
+        14 => return "{\"text\":\"null\"}",
+        15 => return "{\"text\":\"3\"}",
+        16 => return "{\"text\":${q("{\"label\":\"x\",\"commands\":[null]}")}}",
+        17 => return "{\"text\":${q("{\"label\":\"x\",\"commands\":[${minimal_title_command()}]}")}}",
+        18 => return "{\"text\":${q(base.replace("\"label\":\"x\"", "\"label\":\"\u{0}\""))}}",
+        _ => return "{\"text\":${q(base.replace("\"title\":\"T\"", "\"title\":\"\""))}}"
     }
-    "{\"text\":${std.json.encode(broken)}}"
+}
+
+/// One generated case for `proto.transaction`: 60% undamaged, 40% damaged (mostly one missing,
+/// unknown, duplicated or wrongly typed field of one command).
+pub fn transaction_case(mut r: std.rand.Rng) -> str {
+    if r.below(5) < 2 {
+        if r.below(10) == 0 { return transaction_outer_damage(mut r) }
+        let row = pick_command_row(mut r)
+        let tag = row.tag.clone()
+        let kvs = build_kvs(row, mut r)
+        let kind = r.below(4)
+        let damaged = damage_kvs(kvs, kind, mut r)
+        let text = "{\"label\":${tx_label(mut r)},\"commands\":[$damaged]}"
+        return tagged_transaction(tag, text)
+    }
+    let row = pick_command_row(mut r)
+    let tag = row.tag.clone()
+    if r.below(64) == 0 {
+        let label = tx_label(mut r)
+        return tagged_transaction(tag, "{\"label\":$label,\"commands\":[]}")
+    }
+    if r.below(128) == 0 {
+        let one = minimal_title_command()
+        let label = tx_label(mut r)
+        let commands = std.text.join([one.clone() for _ in 0..MAX_COMMANDS], ",")
+        return tagged_transaction(tag, "{\"label\":$label,\"commands\":[$commands]}")
+    }
+    if r.below(64) == 0 {
+        let one = minimal_title_command()
+        let label = tx_label(mut r)
+        let commands = std.text.join([one.clone() for _ in 0..MAX_COMMANDS + 1], ",")
+        return tagged_transaction(tag, "{\"label\":$label,\"commands\":[$commands]}")
+    }
+    let obj = render_command(row, mut r)
+    let label = tx_label(mut r)
+    let text = "{\"label\":$label,\"commands\":[$obj]}"
+    tagged_transaction(tag, text)
 }
