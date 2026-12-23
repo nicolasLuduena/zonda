@@ -1,0 +1,371 @@
+// Tests translated from `crates/zonda-doc/tests/acceptance_wgsl_shader_effects.rs`
+// (adversarial bounds, path validation, SHA-256 verification, uniform packing,
+// filter/transition contract validation, and lossless roundtrip).
+namespace zonda.doc
+
+priv const SAMPLE_FILTER_WGSL: str = "\nstruct EffectUniforms {\n    control: vec4<f32>,\n    resolution: vec4<f32>,\n    p0: vec4<f32>,\n    p1: vec4<f32>,\n    p2: vec4<f32>,\n    p3: vec4<f32>,\n}\n@group(0) @binding(0) var<uniform> params: EffectUniforms;\n@group(1) @binding(0) var input_tex: texture_2d<f32>;\n@group(1) @binding(1) var input_sampler: sampler;\n@fragment fn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let c = textureSample(input_tex, input_sampler, uv);\n    return vec4<f32>(c.rgb * params.p0.rgb, c.a * params.control.y);\n}\n"
+
+priv const SAMPLE_TRANSITION_WGSL: str = "\nstruct EffectUniforms {\n    control: vec4<f32>,\n    resolution: vec4<f32>,\n    p0: vec4<f32>,\n    p1: vec4<f32>,\n    p2: vec4<f32>,\n    p3: vec4<f32>,\n}\n@group(0) @binding(0) var<uniform> params: EffectUniforms;\n@group(1) @binding(0) var from_tex: texture_2d<f32>;\n@group(1) @binding(1) var to_tex: texture_2d<f32>;\n@group(1) @binding(2) var input_sampler: sampler;\n@fragment fn fs_transition(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let a = textureSample(from_tex, input_sampler, uv);\n    let b = textureSample(to_tex, input_sampler, uv);\n    return mix(a, b, clamp(params.control.x, 0.0, 1.0));\n}\n"
+
+priv fn fx_ms(millis: i64) -> zonda.time.Ticks fails { DocError } {
+    try { zonda.time.Ticks.from_millis(millis)? } catch { te => fail .Time(te) }
+}
+
+priv fn make_filter_asset(id: str, move source: ShaderSource, sha256: Option<str>) -> ShaderAsset {
+    ShaderAsset {
+        id: id.clone(),
+        name: "Tint Filter",
+        kind: .Filter,
+        source: move source,
+        sha256: sha256.clone(),
+        params: [
+            ShaderParamSpec {
+                name: "tint",
+                slot: 0u8,
+                component: 0u8,
+                default: .Color(ColorRgba.from_u8(255, 255, 255, 255)),
+                min: .Some(0.0f32),
+                max: .Some(1.0f32),
+            },
+            ShaderParamSpec {
+                name: "intensity",
+                slot: 1u8,
+                component: 0u8,
+                default: .Float(0.5f32),
+                min: .Some(0.0f32),
+                max: .Some(1.0f32),
+            },
+            ShaderParamSpec {
+                name: "offset",
+                slot: 1u8,
+                component: 1u8,
+                default: .Vec2([0.1f32, 0.2f32]),
+                min: .Some(-1.0f32),
+                max: .Some(1.0f32),
+            },
+        ],
+    }
+}
+
+priv fn make_transition_asset(id: str) -> ShaderAsset {
+    ShaderAsset {
+        id: id.clone(),
+        name: "Crossfade",
+        kind: .Transition,
+        source: .Inline { wgsl: SAMPLE_TRANSITION_WGSL.clone() },
+        sha256: .Some(sha256_bytes(SAMPLE_TRANSITION_WGSL)),
+        params: [
+            ShaderParamSpec {
+                name: "softness",
+                slot: 0u8,
+                component: 0u8,
+                default: .Float(0.05f32),
+                min: .Some(0.0f32),
+                max: .Some(0.5f32),
+            },
+        ],
+    }
+}
+
+priv fn build_shader_test_project() -> Project fails { DocError } {
+    let project = Project.new("Shader Effects Test", "2026-04-10T00:00:00Z")?
+    let sha_a = "a".repeat(64)
+    project.media.insert(
+        "img-a",
+        SmartMedia {
+            id: "img-a",
+            kind: .Image,
+            storage: .CopiedAsset,
+            asset_path: "assets/img-a.png",
+            sha256: sha_a.clone(),
+            size_bytes: 256,
+            width: 128,
+            height: 96,
+        },
+    )
+    project.media.insert(
+        "img-b",
+        SmartMedia {
+            id: "img-b",
+            kind: .Image,
+            storage: .CopiedAsset,
+            asset_path: "assets/img-b.png",
+            sha256: sha_a,
+            size_bytes: 256,
+            width: 128,
+            height: 96,
+        },
+    )
+
+    let hero_page = Page {
+        id: "page-1",
+        name: "Page 1",
+        width: 128,
+        height: 96,
+        background: ColorRgba.from_u8(12, 14, 18, 255),
+        layers: [
+            Layer {
+                id: "layer-hero",
+                name: "Hero",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                content: .Image { media_id: "img-a" },
+            },
+        ],
+    }
+    project.compositions.insert(
+        "comp-static",
+        Composition {
+            id: "comp-static",
+            name: "Static",
+            body: .Static { pages: [move hero_page] },
+        },
+    )
+
+    let fps_30 = try { zonda.time.FrameRate.new(30, 1)? } catch { te => fail .Time(te) }
+    let rate_one = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Time(te) }
+    project.compositions.insert(
+        "comp-timed",
+        Composition {
+            id: "comp-timed",
+            name: "Timed",
+            body: .Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: fps_30,
+                    duration: fx_ms(2_000)?,
+                    tracks: [
+                        Track {
+                            id: "track-a",
+                            name: "Clip A",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [
+                                Clip {
+                                    id: "clip-a",
+                                    name: "A",
+                                    media_id: "img-a",
+                                    timeline_in: fx_ms(0)?,
+                                    duration: fx_ms(1_500)?,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rate_one,
+                                    opacity: 1.0f32,
+                                    transform: Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                                },
+                            ],
+                        },
+                        Track {
+                            id: "track-b",
+                            name: "Clip B",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [
+                                Clip {
+                                    id: "clip-b",
+                                    name: "B",
+                                    media_id: "img-b",
+                                    timeline_in: fx_ms(500)?,
+                                    duration: fx_ms(1_500)?,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rate_one,
+                                    opacity: 1.0f32,
+                                    transform: Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    project
+}
+
+test "sha256 matches NIST FIPS 180-4 test vectors" {
+    assert sha256_bytes("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_bytes("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+}
+
+test "runtime wgsl filters transitions roundtrip uniform packing and stale edit tolerance" {
+    let project = build_shader_test_project()?
+
+    let ext = AppliedShaderEffectsExt.default()
+    ext.shaders.insert(
+        "tint",
+        make_filter_asset(
+            "tint",
+            .AssetFile { path: "assets/shaders/tint.wgsl" },
+            .Some(sha256_bytes(SAMPLE_FILTER_WGSL)),
+        ),
+    )
+    ext.shaders.insert("crossfade", make_transition_asset("crossfade"))
+
+    let filter_params: Map<str, ShaderParamValue> = Map.new()
+    filter_params.insert("tint", .Color(ColorRgba.from_u8(255, 128, 0, 255)))
+    filter_params.insert("intensity", .Float(0.8f32))
+
+    // Verify deterministic uniform packing matches Rust (`p0 = tint`, `p1 = [0.8, 0.1, 0.2, 0.0]`).
+    let .Some(tint_asset) = ext.shaders.get_view("tint") else { assert false; return () }
+    let packed = tint_asset.resolve_uniform_params(filter_params)?
+    assert packed[0][0] == 1.0f32
+    assert packed[1][0] == 0.8f32
+    assert packed[1][1] == 0.1f32
+    assert packed[1][2] == 0.2f32
+    assert packed[1][3] == 0.0f32
+
+    let lf_layers: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    lf_layers.insert("layer-hero", [ShaderFilterBinding { id: "fx-tint-1", shader_id: "tint", enabled: true, params: filter_params.clone() }])
+    let lf_pages: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    lf_pages.insert("page-1", move lf_layers)
+    ext.layer_filters.insert("comp-static", move lf_pages)
+
+    let cf_clips: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    cf_clips.insert("clip-a", [ShaderFilterBinding { id: "fx-clip-a", shader_id: "tint", enabled: true, params: move filter_params }])
+    let cf_tracks: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    cf_tracks.insert("track-a", move cf_clips)
+    ext.clip_filters.insert("comp-timed", move cf_tracks)
+
+    let tr_params: Map<str, ShaderParamValue> = Map.new()
+    tr_params.insert("softness", .Float(0.1f32))
+    ext.transitions.insert("comp-timed", [
+        ClipTransitionBinding {
+            id: "tr-ab",
+            from_track_id: "track-a",
+            from_clip_id: "clip-a",
+            to_track_id: "track-b",
+            to_clip_id: "clip-b",
+            shader_id: "crossfade",
+            enabled: true,
+            params: move tr_params,
+        },
+    ])
+
+    write_shader_effects_ext(mut project, ext)?
+    let first_json = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(first_json)?
+    let second_json = reloaded.to_json_pretty()?
+    assert first_json == second_json
+    assert reloaded.has_shader_transitions("comp-timed")
+    assert !reloaded.has_shader_transitions("comp-static")
+
+    // Stale transition overlap or deleted filtered layer remains valid for Project.validate().
+    let .Some(comp_t) = reloaded.compositions.lookup("comp-timed") else { assert false; return () }
+    let trimmed_body = match comp_t.body {
+        .Timed { timeline } => {
+            let tl = timeline.clone()
+            tl.tracks[0].clips[0].duration = fx_ms(400)?
+            CompositionKind.Timed { timeline: move tl }
+        },
+        .Static { pages } => CompositionKind.Static { pages: pages.clone() },
+    }
+    reloaded.compositions.insert("comp-timed", Composition { id: "comp-timed", name: "Timed", body: move trimmed_body })
+    reloaded.validate()?
+}
+
+test "adversarial shader ext validation rejects bounds paths and contract violations" {
+    let project = build_shader_test_project()?
+
+    // 1. Oversized inline WGSL (> MAX_WGSL_SHADER_BYTES) rejected.
+    let oversized = ShaderAsset {
+        id: "huge",
+        name: "Huge",
+        kind: .Filter,
+        source: .Inline { wgsl: "a".repeat(MAX_WGSL_SHADER_BYTES + 1) },
+    }
+    assert (try oversized.validate()) is .Err(.FileTooLarge { .. })
+
+    // 2. Excessive nesting depth rejected pre-parse.
+    let deep = "${"(".repeat(MAX_WGSL_NESTING_DEPTH + 1)}${")".repeat(MAX_WGSL_NESTING_DEPTH + 1)}"
+    let deep_asset = ShaderAsset {
+        id: "deep",
+        name: "Deep",
+        kind: .Filter,
+        source: .Inline { wgsl: deep },
+    }
+    assert (try deep_asset.validate()) is .Err(.NestingTooDeep { .. })
+
+    // 3. Path traversal and non-wgsl extensions rejected; plugins/ root accepted.
+    validate_relative_shader_path("assets/shaders/tint.wgsl")?
+    validate_relative_shader_path("plugins/pack/glow.wgsl")?
+    validate_relative_shader_path("assets/./tint.wgsl")?
+    assert (try validate_relative_shader_path("assets/../../etc/passwd.wgsl")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_shader_path("./assets/tint.wgsl")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_shader_path("other/tint.wgsl")) is .Err(.PathTraversal { .. })
+    assert (try validate_relative_shader_path("assets/tint.txt")) is .Err(.InvalidField { field: "shader.source.path", .. })
+
+    // 4. Filter shader bound as transition rejected.
+    let bad_kind_ext = AppliedShaderEffectsExt.default()
+    bad_kind_ext.shaders.insert(
+        "only-filter",
+        make_filter_asset("only-filter", .Inline { wgsl: SAMPLE_FILTER_WGSL.clone() }, .None),
+    )
+    bad_kind_ext.transitions.insert("comp-timed", [
+        ClipTransitionBinding {
+            id: "tr-bad",
+            from_track_id: "track-a",
+            from_clip_id: "clip-a",
+            to_track_id: "track-b",
+            to_clip_id: "clip-b",
+            shader_id: "only-filter",
+            enabled: true,
+        },
+    ])
+    assert (try write_shader_effects_ext(mut project, bad_kind_ext)) is .Err(.InvalidField { field: "shader_transition.shader_id", .. })
+
+    // 5. Out-of-range or NaN uniform parameter override rejected.
+    let nan_ext = AppliedShaderEffectsExt.default()
+    nan_ext.shaders.insert(
+        "only-filter",
+        make_filter_asset("only-filter", .Inline { wgsl: SAMPLE_FILTER_WGSL.clone() }, .None),
+    )
+    let bad_params: Map<str, ShaderParamValue> = Map.new()
+    bad_params.insert("intensity", .Float(std.f32.from_bits(0x7fc0_0000u32)))
+    let lf_l: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    lf_l.insert("layer-hero", [ShaderFilterBinding { id: "fx-nan", shader_id: "only-filter", enabled: true, params: move bad_params }])
+    let lf_p: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    lf_p.insert("page-1", move lf_l)
+    nan_ext.layer_filters.insert("comp-static", move lf_p)
+    assert (try write_shader_effects_ext(mut project, nan_ext)) is .Err(.InvalidField { field: "shader.param.value", .. })
+
+    // 6. Non-overlapping clips in a transition rejected.
+    let .Some(comp_t) = project.compositions.lookup("comp-timed") else { assert false; return () }
+    let non_overlap_body = match comp_t.body {
+        .Timed { timeline } => {
+            let tl = timeline.clone()
+            tl.tracks[0].clips[0].duration = fx_ms(500)?
+            CompositionKind.Timed { timeline: move tl }
+        },
+        .Static { pages } => CompositionKind.Static { pages: pages.clone() },
+    }
+    project.compositions.insert("comp-timed", Composition { id: "comp-timed", name: "Timed", body: move non_overlap_body })
+    let non_overlap_ext = AppliedShaderEffectsExt.default()
+    non_overlap_ext.shaders.insert("xfade", make_transition_asset("xfade"))
+    non_overlap_ext.transitions.insert("comp-timed", [
+        ClipTransitionBinding {
+            id: "tr-no-overlap",
+            from_track_id: "track-a",
+            from_clip_id: "clip-a",
+            to_track_id: "track-b",
+            to_clip_id: "clip-b",
+            shader_id: "xfade",
+            enabled: true,
+        },
+    ])
+    assert (try write_shader_effects_ext(mut project, non_overlap_ext)) is .Err(.InvalidField { field: "shader_transition", .. })
+
+    // 7. Inline SHA-256 mismatch rejected.
+    let bad_sha = ShaderAsset {
+        id: "bad-sha",
+        name: "Bad Sha",
+        kind: .Filter,
+        source: .Inline { wgsl: SAMPLE_FILTER_WGSL.clone() },
+        sha256: .Some("0".repeat(64)),
+    }
+    assert (try bad_sha.validate()) is .Err(.InvalidField { field: "shader.sha256", .. })
+}

@@ -1,0 +1,497 @@
+// Tests translated from `crates/zonda-doc/src/variables.rs`,
+// `crates/zonda-doc/tests/acceptance_variables_and_bindings.rs` (3 of 4 tests),
+// and `crates/zonda-doc/tests/variables_edge_cases.rs`.
+namespace zonda.doc
+
+priv fn seed_static_project_with_text_image_shape() -> Project fails { DocError } {
+    let project = Project.new("A6 Variables Core", "2026-12-15T15:00:00Z")?
+    project.media.insert(
+        "media-quad",
+        SmartMedia {
+            id: "media-quad",
+            kind: .Image,
+            storage: .CopiedAsset,
+            asset_path: "assets/quad.png",
+            sha256: "a".repeat(64),
+            size_bytes: 256,
+            width: 320,
+            height: 160,
+        },
+    )
+    let page = Page {
+        id: "page-1",
+        name: "Slide 1",
+        width: 320,
+        height: 160,
+        background: ColorRgba.from_u8(12, 16, 24, 255),
+        layers: [
+            Layer {
+                id: "layer-img",
+                name: "Background Quad",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: Transform2D { x: 40.0f32, y: 40.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                content: .Image { media_id: "media-quad" },
+            },
+            Layer {
+                id: "layer-headline",
+                name: "Text layer-headline",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: Transform2D { x: 160.0f32, y: 80.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                content: .Text {
+                    text: "Literal Headline",
+                    language: "en",
+                    style: TextStyle {
+                        font_family: "sans-serif",
+                        font_size: 32.0f32,
+                        font_weight: 700u16,
+                        color: ColorRgba.from_u8(255, 255, 255, 255),
+                        alignment: .Center,
+                        max_width: .Some(280.0f32),
+                    },
+                },
+            },
+            Layer {
+                id: "layer-shape",
+                name: "Badge",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: Transform2D { x: 60.0f32, y: 60.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                content: .Shape(ShapeLayer {
+                    geometry: .Rect { width: 80.0f32, height: 40.0f32, corner_radius: 4.0f32 },
+                    fill: .Solid(ColorRgba.from_u8(255, 0, 0, 255)),
+                    stroke: .None,
+                }),
+            },
+        ],
+    }
+    project.compositions.insert(
+        "comp-main",
+        Composition {
+            id: "comp-main",
+            name: "Main Comp",
+            body: .Static { pages: [move page] },
+        },
+    )
+    project
+}
+
+priv fn make_simple_text_page(pid: str, pname: str, lid: str) -> Page {
+    Page {
+        id: pid,
+        name: pname,
+        width: 200,
+        height: 100,
+        background: ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [
+            Layer {
+                id: lid.clone(),
+                name: "Layer $lid",
+                visible: true,
+                locked: false,
+                opacity: 1.0f32,
+                transform: Transform2D { x: 100.0f32, y: 50.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                content: .Text {
+                    text: "Literal",
+                    language: "en",
+                    style: TextStyle {
+                        font_family: "sans-serif",
+                        font_size: 24.0f32,
+                        font_weight: 400u16,
+                        color: ColorRgba.from_u8(255, 255, 255, 255),
+                        alignment: .Start,
+                        max_width: .None,
+                    },
+                },
+            },
+        ],
+    }
+}
+
+priv fn two_page_project() -> Project fails { DocError } {
+    let project = Project.new("Edge Variables", "2026-12-15T15:00:00Z")?
+    project.compositions.insert(
+        "comp-1",
+        Composition {
+            id: "comp-1",
+            name: "Multi Page",
+            body: .Static { pages: [make_simple_text_page("p1", "Page 1", "t1"), make_simple_text_page("p2", "Page 2", "t2")] },
+        },
+    )
+    project
+}
+
+test "variable value json roundtrip covers all four variants" {
+    let cases: Vec<VariableValue> = [
+        .Color(ColorRgba.from_u8(12, 34, 56, 255)),
+        .String("Generic copy value"),
+        .Scalar(42.5f32),
+        .Font("Liberation Sans"),
+    ]
+    for value in cases {
+        value.validate()?
+        let w = std.json.Writer.new()
+        write_variable_value(value, mut w)
+        let json = w.finish()
+        let r = JsonReader.new(json)
+        let decoded = decode_variable_value(mut r)?
+        r.expect_eof()?
+        assert decoded == value
+    }
+}
+
+test "variable ext map rejects excessive entries and deep nesting" {
+    let too_many: Map<str, str> = Map.new()
+    for idx in 0..(MAX_EXT_ENTRIES + 1) {
+        too_many.insert("org.example.k$idx", "$idx")
+    }
+    let res_many = try validate_ext_map(too_many, "variable.ext", DEFAULT_MAX_JSON_DEPTH)
+    assert res_many is .Err(.InvalidField { field: "variable.ext", .. })
+
+    let deep = "1"
+    for _ in 0..9u64 {
+        deep = "{\"nested\":$deep}"
+    }
+    let ext: Map<str, str> = Map.new()
+    ext.insert("org.example.deep", deep)
+    let res_deep = try validate_ext_map(ext, "variable.ext", 4)
+    assert res_deep is .Err(.NestingTooDeep { max_depth: 4 })
+}
+
+test "generic variables namespaced ext and layer bindings roundtrip byte identically" {
+    let project = seed_static_project_with_text_image_shape()?
+
+    let color_id = VariableId.new("color.accent")?
+    let font_id = VariableId.new("font.heading")?
+    let size_id = VariableId.new("size.heading")?
+    let text_id = VariableId.new("copy.title")?
+    let opacity_id = VariableId.new("opacity.badge")?
+
+    let bound_color = ColorRgba.from_u8(230, 40, 60, 255)
+    let color_ext: Map<str, str> = Map.new()
+    let r_ext = JsonReader.new("{\"slot\":1,\"group\":\"accent\"}")
+    color_ext.insert("org.example.tokens", r_ext.read_canonical_value()?)
+
+    project.variables.insert(
+        color_id.as_str(),
+        Variable { id: color_id.clone(), name: .Some("Accent Color"), value: .Color(bound_color), ext: move color_ext },
+    )
+    project.variables.insert(
+        font_id.as_str(),
+        Variable { id: font_id.clone(), name: .Some("Heading Font"), value: .Font("Liberation Sans") },
+    )
+    project.variables.insert(
+        size_id.as_str(),
+        Variable { id: size_id.clone(), value: .Scalar(48.0f32) },
+    )
+    project.variables.insert(
+        text_id.as_str(),
+        Variable { id: text_id.clone(), name: .Some("Headline Copy"), value: .String("Resolved Token Headline") },
+    )
+    project.variables.insert(
+        opacity_id.as_str(),
+        Variable { id: opacity_id.clone(), value: .Scalar(0.5f32) },
+    )
+
+    project.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextColor,
+        variable_id: color_id.clone(),
+    })
+    project.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextFontFamily,
+        variable_id: font_id.clone(),
+    })
+    project.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextFontSize,
+        variable_id: size_id.clone(),
+    })
+    project.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextContent,
+        variable_id: text_id.clone(),
+    })
+    project.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-img",
+        property: .Opacity,
+        variable_id: opacity_id.clone(),
+    })
+
+    // Preserve unknown project ext records byte-for-byte alongside modelled variables.
+    let r_custom = JsonReader.new("{\"z\":2,\"a\":[1,2,3]}")
+    project.ext.insert("org.example.custom", r_custom.read_canonical_value()?)
+
+    let first_json = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(first_json)?
+    let second_json = reloaded.to_json_pretty()?
+    assert first_json == second_json
+
+    // Lookup helpers return expected variable and binding.
+    let .Some(found_var) = reloaded.variable("color.accent") else { assert false; return () }
+    assert found_var.value_type() == .Color
+    assert reloaded.layer_binding("comp-main", "page-1", "layer-headline", .TextColor) == .Some(color_id)
+    assert reloaded.ext.lookup("org.example.custom") == .Some("{\"a\":[1,2,3],\"z\":2}")
+}
+
+test "validation rejects undefined variable type mismatch and invalid binding targets" {
+    // 1. Binding referencing undefined VariableId.
+    let missing_var = seed_static_project_with_text_image_shape()?
+    missing_var.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextColor,
+        variable_id: VariableId.new("color.does_not_exist")?,
+    })
+    assert (try missing_var.validate()) is .Err(.MissingReference { kind: "variable", .. })
+
+    // 2. Binding referencing Variable of wrong type (String bound to TextColor).
+    let wrong_type = seed_static_project_with_text_image_shape()?
+    let str_id = VariableId.new("copy.label")?
+    wrong_type.variables.insert(
+        str_id.as_str(),
+        Variable { id: str_id.clone(), value: .String("not a color") },
+    )
+    wrong_type.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextColor,
+        variable_id: str_id,
+    })
+    assert (try wrong_type.validate()) is .Err(.VariableTypeMismatch { expected: .Color, actual: .String, .. })
+
+    // 3. Binding TextColor onto an Image layer is rejected, and ShapeFillColor onto Text layer is rejected.
+    let unsupported_target = seed_static_project_with_text_image_shape()?
+    let color_id = VariableId.new("color.primary")?
+    unsupported_target.variables.insert(
+        color_id.as_str(),
+        Variable { id: color_id.clone(), value: .Color(ColorRgba.from_u8(10, 20, 30, 255)) },
+    )
+    unsupported_target.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-img",
+        property: .TextColor,
+        variable_id: color_id.clone(),
+    })
+    assert (try unsupported_target.validate()) is .Err(.UnsupportedBindingTarget { property: .TextColor, .. })
+
+    let unsupported_shape = seed_static_project_with_text_image_shape()?
+    unsupported_shape.variables.insert(
+        color_id.as_str(),
+        Variable { id: color_id.clone(), value: .Color(ColorRgba.from_u8(10, 20, 30, 255)) },
+    )
+    unsupported_shape.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .ShapeFillColor,
+        variable_id: color_id.clone(),
+    })
+    assert (try unsupported_shape.validate()) is .Err(.UnsupportedBindingTarget { property: .ShapeFillColor, .. })
+
+    // 4. Duplicate binding on the same (composition, page, layer, property) is rejected.
+    let duplicate_binding = seed_static_project_with_text_image_shape()?
+    duplicate_binding.variables.insert(
+        color_id.as_str(),
+        Variable { id: color_id.clone(), value: .Color(ColorRgba.from_u8(10, 20, 30, 255)) },
+    )
+    for _ in 0..2u64 {
+        duplicate_binding.variable_bindings.push(LayerVariableBinding {
+            composition_id: "comp-main",
+            page_id: "page-1",
+            layer_id: "layer-headline",
+            property: .TextColor,
+            variable_id: color_id.clone(),
+        })
+    }
+    assert (try duplicate_binding.validate()) is .Err(.InvalidField { field: "variable_bindings", .. })
+
+    // 5. Out-of-range scalar bound to Opacity or TextFontSize is rejected.
+    let bad_opacity = seed_static_project_with_text_image_shape()?
+    let op_id = VariableId.new("scalar.bad_opacity")?
+    bad_opacity.variables.insert(
+        op_id.as_str(),
+        Variable { id: op_id.clone(), value: .Scalar(1.5f32) },
+    )
+    bad_opacity.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-img",
+        property: .Opacity,
+        variable_id: op_id,
+    })
+    assert (try bad_opacity.validate()) is .Err(.InvalidField { field: "layer.opacity", .. })
+
+    let bad_font_size = seed_static_project_with_text_image_shape()?
+    let fs_id = VariableId.new("scalar.bad_size")?
+    bad_font_size.variables.insert(
+        fs_id.as_str(),
+        Variable { id: fs_id.clone(), value: .Scalar(1025.0f32) },
+    )
+    bad_font_size.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-main",
+        page_id: "page-1",
+        layer_id: "layer-headline",
+        property: .TextFontSize,
+        variable_id: fs_id,
+    })
+    assert (try bad_font_size.validate()) is .Err(.InvalidField { field: "layer.content.style.font_size", .. })
+}
+
+test "adversarial variable bounds and namespaced ext validation" {
+    let long_id = "x".repeat(MAX_VARIABLE_ID_BYTES + 1)
+    let bad_ids = ["", "   ", "has space", "../escape", "a/b", "a\\b", "bad\0id", long_id]
+    for bad in bad_ids {
+        assert (try VariableId.new(bad)).is_err()
+    }
+
+    let long_str = "a".repeat(MAX_VARIABLE_STRING_BYTES + 1)
+    assert (try VariableValue.String(long_str).validate()) is .Err(.VariableStringTooLong { .. })
+    assert (try VariableValue.String("bad\0text").validate()).is_err()
+    let nan = std.f32.from_bits(0x7fc0_0000u32)
+    let inf = std.f32.from_bits(std.f32.INF)
+    assert (try VariableValue.Scalar(nan).validate()).is_err()
+    assert (try VariableValue.Scalar(inf).validate()).is_err()
+    assert (try VariableValue.Color(ColorRgba { r: 1.2f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }).validate()).is_err()
+    assert (try VariableValue.Font("   ").validate()).is_err()
+
+    let id = VariableId.new("color.test")?
+    for bad_ns in ["", "unnamespaced", ".leading", "trailing.", "a..b", "bad ns.key"] {
+        let ext: Map<str, str> = Map.new()
+        ext.insert(bad_ns.clone(), "1")
+        let v = Variable { id: id.clone(), value: .Color(ColorRgba.from_u8(0, 0, 0, 255)), ext: move ext }
+        assert (try v.validate()).is_err()
+    }
+
+    let rogue_json = "{\"schema_version\":1,\"title\":\"Rogue\",\"created_at\":\"2026-12-15T15:00:00Z\",\"updated_at\":\"2026-12-15T15:00:00Z\",\"variables\":{\"color.a\":{\"id\":\"color.a\",\"value\":{\"type\":\"color\",\"value\":{\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}},\"unexpected\":true}}}"
+    assert (try Project.from_json_str(rogue_json)) is .Err(.MalformedJson { class: .Data, .. })
+}
+
+test "set layer binding maintains deterministic order replaces in place and clears" {
+    let project = two_page_project()?
+    let accent = VariableId.new("color.shared")?
+    let alt = VariableId.new("color.alt")?
+    project.variables.insert(
+        accent.as_str(),
+        Variable { id: accent.clone(), name: .Some("Shared Accent"), value: .Color(ColorRgba.from_u8(255, 90, 70, 255)) },
+    )
+    project.variables.insert(
+        alt.as_str(),
+        Variable { id: alt.clone(), value: .Color(ColorRgba.from_u8(10, 20, 30, 255)) },
+    )
+
+    assert project.set_layer_binding("comp-1", "p2", "t2", .TextColor, .Some(accent.clone())) == .None
+    assert project.set_layer_binding("comp-1", "p1", "t1", .TextColor, .Some(accent.clone())) == .None
+    assert project.variable_bindings.len() == 2
+    assert project.variable_bindings[0].page_id == "p1"
+    assert project.variable_bindings[1].page_id == "p2"
+
+    // Replace existing slot in place.
+    assert project.set_layer_binding("comp-1", "p1", "t1", .TextColor, .Some(alt.clone())) == .Some(accent.clone())
+    assert project.layer_binding("comp-1", "p1", "t1", .TextColor) == .Some(alt.clone())
+
+    // Unbind page 1.
+    assert project.set_layer_binding("comp-1", "p1", "t1", .TextColor, .None) == .Some(alt)
+    assert project.variable_bindings.len() == 1
+    assert project.variable_bindings[0].page_id == "p2"
+    project.validate()?
+}
+
+test "validation rejects mismatched map key missing targets timed comp and bad ext" {
+    // 1. Variable map key != Variable.id
+    let bad_key = two_page_project()?
+    bad_key.variables.insert(
+        "color.key",
+        Variable { id: VariableId.new("color.other")?, value: .Color(ColorRgba.from_u8(1, 2, 3, 255)) },
+    )
+    assert (try bad_key.validate()) is .Err(.InvalidField { field: "variables", .. })
+
+    // 2. Binding targeting missing composition / page / layer
+    let cid = VariableId.new("color.a")?
+    let missing_comp = two_page_project()?
+    missing_comp.variables.insert(
+        cid.as_str(),
+        Variable { id: cid.clone(), value: .Color(ColorRgba.from_u8(1, 2, 3, 255)) },
+    )
+    missing_comp.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-missing",
+        page_id: "p1",
+        layer_id: "t1",
+        property: .TextColor,
+        variable_id: cid.clone(),
+    })
+    assert (try missing_comp.validate()) is .Err(.MissingReference { kind: "composition", .. })
+
+    // 3. Binding targeting timed composition
+    let timed = two_page_project()?
+    timed.variables.insert(
+        cid.as_str(),
+        Variable { id: cid.clone(), value: .Color(ColorRgba.from_u8(1, 2, 3, 255)) },
+    )
+    let fps_30 = zonda.time.FrameRate.new(30, 1)?
+    let dur_1s = zonda.time.Ticks.from_seconds(1)?
+    timed.compositions.insert(
+        "comp-timed",
+        Composition {
+            id: "comp-timed",
+            name: "Timed",
+            body: .Timed {
+                timeline: Timeline {
+                    width: 128,
+                    height: 128,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: fps_30,
+                    duration: dur_1s,
+                    tracks: [],
+                },
+            },
+        },
+    )
+    timed.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-timed",
+        page_id: "p1",
+        layer_id: "t1",
+        property: .TextColor,
+        variable_id: cid,
+    })
+    assert (try timed.validate()) is .Err(.InvalidField { field: "variable_bindings", .. })
+
+    // 4. Scalar below MIN_FONT_SIZE bound to TextFontSize
+    let tiny_font = two_page_project()?
+    let fid = VariableId.new("scalar.tiny")?
+    tiny_font.variables.insert(
+        fid.as_str(),
+        Variable { id: fid.clone(), value: .Scalar(0.5f32) },
+    )
+    tiny_font.variable_bindings.push(LayerVariableBinding {
+        composition_id: "comp-1",
+        page_id: "p1",
+        layer_id: "t1",
+        property: .TextFontSize,
+        variable_id: fid,
+    })
+    assert (try tiny_font.validate()) is .Err(.InvalidField { field: "layer.content.style.font_size", .. })
+
+    // 5. Project.ext control char key rejected
+    let bad_ext = two_page_project()?
+    bad_ext.ext.insert("bad\0key", "true")
+    assert (try bad_ext.validate()) is .Err(.InvalidField { field: "ext", .. })
+}
