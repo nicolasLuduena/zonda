@@ -1,0 +1,134 @@
+/// What a tool call asks for, read in the order in which `dispatch_mcp_tool_call` reads it, so that
+/// a call with several mistakes is refused for the same one.
+namespace zondad
+
+/// A call Blood carries out. `id` is the JSON of the request it answers.
+struct ToolCall {
+    id: str,
+    /// The project as the caller named it, or the agent's own.
+    project: str,
+    work: ToolWork,
+}
+
+enum ToolWork {
+    Inspect_project,
+    Inspect_deliverable { deliverable: str },
+    Inspect_copy_docs { path: Option<str> },
+    Inspect_transcript { media: Option<str>, path: Option<str> },
+    Dispatch { tx: zonda.proto.Transaction },
+    Undo,
+    Redo,
+    List_snapshots,
+    Create_snapshot { label: Option<str> },
+    Restore_snapshot { snapshot: str },
+    List_media,
+    Verify_media { media: Option<str> },
+    Probe_media { media: Option<str> },
+}
+
+/// Whether it can change the project.
+fn ToolWork.writes(w: ToolWork) -> bool { w is .Dispatch { .. } || w is .Undo || w is .Redo || w is .Restore_snapshot { .. } || w is .Create_snapshot { .. } }
+
+/// The arguments of a call: the JSON of each by its name.
+struct ToolArgs { fields: Map<str, str> }
+
+fn ToolArgs.read(raw: str) -> ToolArgs fails { Failure } {
+    if raw == "null" { return ToolArgs { fields: Map.new<str, str>() } }
+    let r = zonda.doc.JsonReader.new(raw)
+    let fields = r.read_raw_map() ?? fail Failure { message: "MCP tool arguments must be a JSON object" }
+    ToolArgs { fields }
+}
+
+fn ToolArgs.only(a: ToolArgs, allowed: Vec<str>) fails { Failure } {
+    for key in zonda.doc.sorted_keys(a.fields) { if !allowed.contains(key) { fail Failure { message: "unexpected argument `${key}`" } } }
+}
+
+fn ToolArgs.text(a: ToolArgs, name: str) -> Option<str> fails { Failure } {
+    let raw = a.fields.get_cloned(name) ?? "null"
+    if raw == "null" { return .None }
+    .Some(argument_text(raw, name)?)
+}
+
+fn ToolArgs.needed(a: ToolArgs, name: str) -> str fails { Failure } {
+    let .Some(raw) = a.fields.get_cloned(name) else { fail Failure { message: "missing required string argument `${name}`" } }
+    argument_text(raw, name)?
+}
+
+fn argument_text(raw: str, name: str) -> str fails { Failure } {
+    if !raw.starts_with("\"") { fail Failure { message: "argument `${name}` must be a string" } }
+    let r = zonda.doc.JsonReader.new(raw)
+    r.read_str() ?? fail Failure { message: "argument `${name}` must be a string" }
+}
+
+/// The arguments `run_media_tool` passes to the tool it runs.
+fn ToolArgs.nested(a: ToolArgs) -> ToolArgs fails { Failure } {
+    let raw = a.fields.get_cloned("args") ?? "null"
+    if raw != "null" && !raw.starts_with("{") { fail Failure { message: "argument `args` must be a JSON object" } }
+    ToolArgs.read(raw)?
+}
+
+/// A nested argument that is left out of account when it is not text.
+fn ToolArgs.text_if_any(a: ToolArgs, name: str) -> Option<str> { a.text(name) ?? .None }
+
+/// Reads a call of one of Blood's tools that works on a project. `None` when `tool` is not one.
+fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolCall> needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let own: Vec<str> = match tool {
+        "inspect_project" | "undo" | "redo" | "list_snapshots" => [],
+        "inspect_deliverable" => ["deliverable_id"],
+        "inspect_copy_docs" => ["path"],
+        "inspect_transcript" => ["media_id", "path"],
+        "dispatch_transaction" => ["transaction"],
+        "create_snapshot" => ["label"],
+        "restore_snapshot" => ["snapshot_id"],
+        "run_media_tool" => ["tool_name", "args"],
+        _ => return .None,
+    }
+    own.push("project_dir")
+    args.only(own)?
+    let project = caller.project(asked)?
+    let work: ToolWork = match tool {
+        "inspect_project" => .Inspect_project,
+        "inspect_deliverable" => {
+            let deliverable = args.needed("deliverable_id")?
+            identifier(deliverable, "deliverable_id")?
+            .Inspect_deliverable { deliverable }
+        }
+        "inspect_copy_docs" => .Inspect_copy_docs { path: args.text("path")? },
+        "inspect_transcript" => {
+            let media = args.text("media_id")?
+            let path = args.text("path")?
+            if media is .Some(m) { identifier(m, "media_id")? }
+            .Inspect_transcript { media, path }
+        }
+        "dispatch_transaction" => .Dispatch { tx: transaction_in(args)? },
+        "undo" => .Undo,
+        "redo" => .Redo,
+        "list_snapshots" => .List_snapshots,
+        "create_snapshot" => .Create_snapshot { label: args.text("label")? },
+        "restore_snapshot" => .Restore_snapshot { snapshot: args.needed("snapshot_id")? },
+        _ => {
+            let name = args.needed("tool_name")?
+            let nested = args.nested()?
+            match name {
+                "list_media" => .List_media,
+                "verify_media" => .Verify_media { media: nested.text_if_any("media_id") },
+                "probe_media" => .Probe_media { media: nested.text_if_any("media_id") },
+                _ => return .None,
+            }
+        }
+    }
+    .Some(ToolCall { id: id.clone(), project, work })
+}
+
+fn identifier(id: str, field: str) fails { Failure } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { e => fail Failure { message: tool_error(.Doc(e)) } }
+}
+
+fn transaction_in(args: ToolArgs) -> zonda.proto.Transaction fails { Failure } {
+    let .Some(raw) = args.fields.get_cloned("transaction") else { fail Failure { message: "dispatch_transaction requires object `transaction`" } }
+    try { zonda.proto.Transaction.from_json_bytes(std.bytes.of_str(raw))? } catch {
+        zonda.proto.ProtoError.MalformedJson { detail, .. } => fail Failure { message: "invalid transaction: ${detail}" },
+        e => fail Failure { message: tool_error(.Proto(e)) },
+    }
+}
