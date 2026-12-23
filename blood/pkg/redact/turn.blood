@@ -1,0 +1,110 @@
+/// Turn-level secret redaction and unfinished checkpoint hold-back, ported from
+/// `crates/zondad/src/chat.rs` (`scrub_turn_secrets` lines 1782-1802 and
+/// `scrub_unfinished_turn_secrets` lines 1658-1674).
+///
+/// Kept dependency-free so any layer (`zondad`, `zonda.acp`, tests) can redact chat turn
+/// text, tool-call payloads, and aligned step offsets without circular dependencies.
+namespace zonda.redact
+
+/// Scrubbable text and JSON payload fields of a tool-call step within a chat turn.
+@derive(Eq)
+pub struct ScrubToolStep {
+    pub tool_call_id: str
+    pub title: str
+    pub kind: Option<str> = .None
+    pub raw_input: Option<std.json.Value> = .None
+    pub raw_output: Option<std.json.Value> = .None
+    pub text_offset: Option<u64> = .None
+}
+
+/// Scrubbable text, error, and step fields of a chat turn.
+@derive(Eq)
+pub struct ScrubTurn {
+    pub assistant_text: str
+    pub thought_text: Option<str> = .None
+    pub error: Option<str> = .None
+    pub steps: Vec<ScrubToolStep> = []
+}
+
+/// Holds back partial secrets on every text field of `step` except `tool_call_id`
+/// (which later updates reference by exact id).
+priv fn hold_back_step_text(mut step: ScrubToolStep, secrets: Vec<str>) {
+    hold_back_partial_secret(mut step.title, secrets)
+    if step.kind is .Some(k) {
+        let held = k.clone()
+        hold_back_partial_secret(mut held, secrets)
+        step.kind = .Some(held)
+    }
+    if step.raw_input is .Some(v) {
+        step.raw_input = .Some(hold_back_json_value(v, secrets))
+    }
+    if step.raw_output is .Some(v) {
+        step.raw_output = .Some(hold_back_json_value(v, secrets))
+    }
+}
+
+/// Scrubs every text field of `step` except `tool_call_id`.
+priv fn scrub_step_text(mut step: ScrubToolStep, secrets: Vec<str>) {
+    scrub_string_secrets(mut step.title, secrets)
+    if step.kind is .Some(k) {
+        let clean = k.clone()
+        scrub_string_secrets(mut clean, secrets)
+        step.kind = .Some(clean)
+    }
+    if step.raw_input is .Some(v) {
+        step.raw_input = .Some(scrub_json_value(v, secrets))
+    }
+    if step.raw_output is .Some(v) {
+        step.raw_output = .Some(scrub_json_value(v, secrets))
+    }
+}
+
+/// Redacts every secret in `turn`, remapping each step's `text_offset` via
+/// [[offset_after_redaction]] so steps stay aligned to the redacted `assistant_text`
+/// without ever splitting [[REDACTED_VALUE]].
+/// Ported from `crates/zondad/src/chat.rs:scrub_turn_secrets`.
+pub fn scrub_turn_secrets(mut turn: ScrubTurn, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    let redactions = redact_string_secrets(mut turn.assistant_text, secrets)
+    for step in mut turn.steps {
+        if step.text_offset is .Some(orig) {
+            step.text_offset = .Some(offset_after_redaction(redactions, orig))
+        }
+    }
+    if turn.thought_text is .Some(thought) {
+        let clean = thought.clone()
+        scrub_string_secrets(mut clean, secrets)
+        turn.thought_text = .Some(clean)
+    }
+    if turn.error is .Some(err) {
+        let clean = err.clone()
+        scrub_string_secrets(mut clean, secrets)
+        turn.error = .Some(clean)
+    }
+    for step in mut turn.steps {
+        scrub_string_secrets(mut step.tool_call_id, secrets)
+        scrub_step_text(mut step, secrets)
+    }
+}
+
+/// Prepares an unfinished running turn for disk checkpointing: holds back any trailing
+/// partial secret before redacting complete secrets, clamping step offsets so they stay
+/// within the truncated `assistant_text`.
+/// Ported from `crates/zondad/src/chat.rs:scrub_unfinished_turn_secrets`.
+pub fn scrub_unfinished_turn_secrets(mut turn: ScrubTurn, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    hold_back_partial_secret(mut turn.assistant_text, secrets)
+    if turn.thought_text is .Some(thought) {
+        let held = thought.clone()
+        hold_back_partial_secret(mut held, secrets)
+        turn.thought_text = .Some(held)
+    }
+    let end = turn.assistant_text.len()
+    for step in mut turn.steps {
+        if step.text_offset is .Some(off) {
+            step.text_offset = .Some(if end < off { end } else { off })
+        }
+        hold_back_step_text(mut step, secrets)
+    }
+    scrub_turn_secrets(mut turn, secrets)
+}
