@@ -18,7 +18,7 @@
      let pdf_out = run_zonda(
          &[
              "export",
-@@ -325,50 +325,18 @@
+@@ -325,32 +325,27 @@
          &projects_dir,
      );
      assert!(
@@ -38,27 +38,6 @@
 -            .map(|p| (p.width_pt, p.height_pt))
 -            .collect::<Vec<_>>(),
 -        expected_dims.to_vec()
--    );
--
--    // 5. Export into an explicit validated output directory via `--out-dir`.
--    let custom_out_dir = tmp.path().join("validated-out");
--    fs::create_dir_all(&custom_out_dir).expect("mkdir custom_out_dir");
--    let custom_dir_str = custom_out_dir.to_string_lossy().to_string();
--    let dir_out = run_zonda(
--        &[
--            "export",
--            "--pdf",
--            "--project",
--            &proj_str,
--            "--deliverable",
--            "deliv-carousel",
--            "--out-dir",
--            &custom_dir_str,
--            "--out",
--            "deck.pdf",
--        ],
--        &config_dir,
--        &projects_dir,
 +        !pdf_out.status.success(),
 +        "zonda export --pdf must fail in this build"
 +    );
@@ -66,15 +45,48 @@
 +    assert!(
 +        stderr.trim_end().ends_with("PDF export is not supported in this version"),
 +        "unexpected --pdf stderr: {stderr}"
-     );
-     assert!(
--        dir_out.status.success(),
--        "zonda export --pdf --out-dir failed:\nstderr:\n{}",
--        String::from_utf8_lossy(&dir_out.stderr)
++    );
++    assert!(
 +        !exports_dir.join("deliv-carousel.pdf").exists(),
 +        "rejected --pdf must not create a PDF"
      );
+ 
+-    // 5. Export into an explicit validated output directory via `--out-dir`.
++    // 5. Export into an explicit validated output directory via `--out-dir` (as PNG pages, not PDF).
+     let custom_out_dir = tmp.path().join("validated-out");
+     fs::create_dir_all(&custom_out_dir).expect("mkdir custom_out_dir");
+     let custom_dir_str = custom_out_dir.to_string_lossy().to_string();
+     let dir_out = run_zonda(
+         &[
+             "export",
+-            "--pdf",
++            "--png",
+             "--project",
+             &proj_str,
+             "--deliverable",
+@@ -358,17 +353,22 @@
+             "--out-dir",
+             &custom_dir_str,
+             "--out",
+-            "deck.pdf",
++            "deck",
+         ],
+         &config_dir,
+         &projects_dir,
+     );
+     assert!(
+         dir_out.status.success(),
+-        "zonda export --pdf --out-dir failed:\nstderr:\n{}",
++        "zonda export --png --out-dir failed:\nstderr:\n{}",
+         String::from_utf8_lossy(&dir_out.stderr)
+     );
 -    assert!(custom_out_dir.join("deck.pdf").is_file());
++    for (idx, reference) in png_refs.iter().enumerate() {
++        let path = custom_out_dir.join(format!("deck-page-{:02}.png", idx + 1));
++        assert!(path.is_file(), "missing expected PNG {}", path.display());
++        let img = decode_image_bytes(&fs::read(&path).expect("read deck png")).expect("decode");
++        assert_eq!(&img, reference, "--out-dir page {} differs", idx + 1);
++    }
  }
  
  #[test]
@@ -276,12 +288,58 @@
          });
 --- a/crates/zonda/tests/acceptance_text_export_cli.rs
 +++ b/crates/zonda/tests/acceptance_text_export_cli.rs
-@@ -254,9 +254,18 @@
+@@ -8,7 +8,7 @@
+     LayerKind, MAX_TEXT_LAYER_BYTES, Page, TextAlignment, TextStyle, Transform2D, load_project_dir,
+     save_project_dir,
+ };
+-use zonda_render::{compare_rgba_images, decode_png_bytes};
++use zonda_render::{RgbaImageBuffer, compare_rgba_images, decode_png_bytes};
+ 
+ fn zonda_bin() -> &'static str {
+     env!("CARGO_BIN_EXE_zonda")
+@@ -46,6 +46,21 @@
+         .expect("execute zonda binary")
+ }
+ 
++/// `[min_x, min_y, max_x, max_y]` of what isn't the card's background within `[x0, y0, x1, y1]`.
++fn non_bg_bbox(img: &RgbaImageBuffer, [x0, y0, x1, y1]: [u32; 4]) -> Option<[u32; 4]> {
++    let mut found: Option<[u32; 4]> = None;
++    for y in y0..y1.min(img.height) {
++        for x in x0..x1.min(img.width) {
++            let at = (y as usize * img.width as usize + x as usize) * 4;
++            if img.pixels[at..at + 4] != [16, 22, 34, 255] {
++                let [l, t, r, b] = found.unwrap_or([x, y, x, y]);
++                found = Some([l.min(x), t.min(y), r.max(x), b.max(y)]);
++            }
++        }
++    }
++    found
++}
++
+ #[test]
+ fn cli_export_png_renders_en_and_es_text_layers_matching_golden_pixel_for_pixel() {
+     let tmp = TempDir::new().expect("tempdir");
+@@ -254,9 +269,33 @@
      assert_eq!(exported_img.width, golden_img.width);
      assert_eq!(exported_img.height, golden_img.height);
      let parity = compare_rgba_images(&exported_img, &golden_img).expect("compare cli golden");
-+    // Blood rasterizes canvas text with unhinted edges unlike Rust's golden, so compare with the
-+    // same ADR-0008 text-edge tolerance as the R4/R5 render goldens (mean channel delta < 12).
++    // Blood draws canvas text with unhinted edges, unlike Rust's golden (ADR-0008), so single
++    // pixels may differ. The text must still stand where it stands in the golden: what differs from
++    // the background is compared for the whole card and for each text layer (within 2 px, as in
++    // the R4/R5 render goldens), so that a card without one of its texts fails.
++    for (label, region) in [
++        ("card", [0, 0, 400, 200]),
++        ("English headline", [70, 0, 400, 100]),
++        ("Spanish subtitle", [0, 100, 400, 200]),
++    ] {
++        let ours = non_bg_bbox(&exported_img, region)
++            .unwrap_or_else(|| panic!("{label} is blank in the exported PNG"));
++        let golden = non_bg_bbox(&golden_img, region).expect("golden is not blank");
++        assert!(
++            ours.iter().zip(golden).all(|(a, b)| a.abs_diff(b) <= 2),
++            "{label} must cover the golden's bounding box within 2 px: {ours:?} vs {golden:?}"
++        );
++    }
 +    let mean_abs_delta = exported_img
 +        .pixels
 +        .iter()
@@ -292,8 +350,8 @@
      assert!(
 -        parity.max_channel_delta <= 2 && parity.psnr_db >= 45.0,
 -        "zonda export --png with en + es (`áéíóúñ¿¡`) text layers must match committed golden within cross-adapter Vulkan parity (Δ <= 2, PSNR >= 45 dB): {parity:?}"
-+        mean_abs_delta < 12.0,
-+        "zonda export --png with en + es (`áéíóúñ¿¡`) text layers must match committed golden text layout/edges: mean_abs_delta={mean_abs_delta:.3}, {parity:?}"
++        mean_abs_delta < 2.0 && parity.psnr_db >= 30.0,
++        "zonda export --png with en + es (`áéíóúñ¿¡`) text layers must match committed golden text layout/edges (mean Δ < 2, PSNR >= 30 dB): mean_abs_delta={mean_abs_delta:.3}, {parity:?}"
      );
  }
  
