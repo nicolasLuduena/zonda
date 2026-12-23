@@ -19,6 +19,7 @@ mod i18n;
 mod presets;
 mod proto;
 mod proto_layout;
+mod skills;
 mod snapshots;
 mod time;
 mod tool;
@@ -53,6 +54,7 @@ const TABLES: &[Table] = &[
     presets::OPS,
     proto::OPS,
     proto_layout::OPS,
+    skills::OPS,
     snapshots::OPS,
     time::OPS,
     tool::OPS,
