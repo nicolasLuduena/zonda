@@ -1,0 +1,728 @@
+namespace zonda.client
+
+/// Per-phase timeouts for loopback HTTP requests to `zondad`.
+@derive(Copy, Eq, Show)
+pub struct ClientTimeouts {
+    pub connect_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub headers_ms: u64 = DEFAULT_HEADERS_TIMEOUT_MS
+    pub read_ms: u64 = DEFAULT_READ_TIMEOUT_MS
+    pub total_ms: u64 = DEFAULT_TOTAL_TIMEOUT_MS
+}
+
+pub fn ClientTimeouts.default() -> ClientTimeouts {
+    ClientTimeouts {}
+}
+
+/// HTTP methods supported by `DaemonClient.call_method`.
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Post
+    Put
+    Patch
+    Delete
+}
+
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Patch => "PATCH",
+        .Delete => "DELETE",
+    }
+}
+
+/// Decoded loopback HTTP response from `zondad`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub body: Vec<u8>
+}
+
+@derive(Copy)
+priv enum BodyFraming {
+    Empty
+    Sized { len: u64 }
+    Chunked
+    UntilClose
+}
+
+@derive(Copy)
+priv struct ParsedHead {
+    status: u16
+    framing: BodyFraming
+}
+
+priv fn deadline_after(now_ns: u64, ms: u64) -> u64 {
+    let ns: u64 = if ms > 18_000_000_000u64 { 18_000_000_000_000_000u64 } else { ms * 1_000_000u64 }
+    if std.u64.MAX - now_ns <= ns { std.u64.MAX } else { now_ns + ns }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn ms_to_timespec(ms: u64) -> std.os.Timespec {
+    let clamped: u64 = if ms == 0u64 { 1u64 } else if ms > 2_000_000_000u64 { 2_000_000_000u64 } else { ms }
+    std.os.Timespec {
+        sec: (clamped / 1_000u64).cast_signed(),
+        nsec: ((clamped % 1_000u64) * 1_000_000u64).cast_signed(),
+    }
+}
+
+/// Connects strictly to a loopback `zondad` TCP socket.
+///
+/// If `explicit_endpoint` is `Some(ep)`, dials ONLY that validated loopback endpoint.
+/// Otherwise tries `127.0.0.1:<port>` first, then falls back to `[::1]:<port>` (matching Rust's
+/// `connect_loopback_stream`), never performing DNS lookups or dialing non-loopback addresses.
+pub fn dial_loopback(
+    explicit_endpoint: Option<LoopbackEndpoint>,
+    port: u16,
+    connect_timeout_ms: u64,
+) -> (std.os.Fd, str) needs { std.sys.Net } fails { ClientError } {
+    if port == 0u16 {
+        fail ClientError.InvalidDiscovery { field: "port", reason: "port must be non-zero" }
+    }
+    let ts: Option<std.os.Timespec> = .Some(ms_to_timespec(connect_timeout_ms))
+    match explicit_endpoint {
+        .Some(ep) => {
+            let fd: std.os.Fd = try { std.sys.Net.connect(ep.socket_addr(), ts)? } catch {
+                err => {
+                    if err.kind is std.sys.IoKind.TimedOut {
+                        fail ClientError.Timeout { phase: "connect" }
+                    }
+                    fail ClientError.Transport { reason: "failed to connect to loopback ${ep.host_header()}: ${err.kind}" }
+                },
+            }
+            (move fd, ep.host_header())
+        },
+        .None => {
+            let v4_addr: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+            let v4_res: Result<std.os.Fd, std.sys.IoError> = try {
+                Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Net.connect(v4_addr, ts)?)
+            } catch {
+                err => Result<std.os.Fd, std.sys.IoError>.Err(err),
+            }
+            match move v4_res {
+                .Ok(fd) => (move fd, "127.0.0.1:$port"),
+                .Err(v4_err) => {
+                    if v4_err.kind is std.sys.IoKind.TimedOut {
+                        fail ClientError.Timeout { phase: "connect" }
+                    }
+                    let v6_addr: std.sys.SocketAddr = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port }
+                    let fd: std.os.Fd = try { std.sys.Net.connect(v6_addr, ts)? } catch {
+                        v6_err => {
+                            if v6_err.kind is std.sys.IoKind.TimedOut {
+                                fail ClientError.Timeout { phase: "connect" }
+                            }
+                            fail ClientError.Transport {
+                                reason: "failed to connect to loopback zondad on port $port: ${v4_err.kind}",
+                            }
+                        },
+                    }
+                    (move fd, "[::1]:$port")
+                },
+            }
+        },
+    }
+}
+
+/// Executes one authenticated loopback HTTP/1.1 request with strict connect, headers, idle-read,
+/// and total timeouts and strict incremental response size enforcement.
+pub fn http_exchange(
+    explicit_endpoint: Option<LoopbackEndpoint>,
+    port: u16,
+    token: str,
+    method: HttpMethod,
+    route: str,
+    body: Option<str>,
+    timeouts: ClientTimeouts,
+    max_response_bytes: u64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_route(route)?
+    validate_token(token)?
+
+    let start_ns: u64 = std.sys.Clock.now()
+    let total_dl: u64 = deadline_after(start_ns, timeouts.total_ms)
+    let effective_connect_ms: u64 = min_u64(timeouts.connect_ms, timeouts.total_ms)
+    let (fd, host_header): (std.os.Fd, str) = dial_loopback(explicit_endpoint, port, effective_connect_ms)?
+
+    let sock: http.Socket = try { http.Socket.from_fd(move fd)? } catch {
+        err => fail ClientError.Transport { reason: "failed to initialize loopback socket: ${err.kind}" },
+    }
+
+    let req_bytes: std.bytes.Bytes = build_http_request(method, route, host_header, token, body)
+    let head_dl: u64 = min_u64(deadline_after(std.sys.Clock.now(), timeouts.headers_ms), total_dl)
+
+    let res: Result<HttpResponse, ClientError> = try {
+        Result<HttpResponse, ClientError>.Ok(
+            run_http_on_socket(mut sock, req_bytes.view_of(), head_dl, total_dl, timeouts.read_ms, max_response_bytes)?,
+        )
+    } catch {
+        err => Result<HttpResponse, ClientError>.Err(err),
+    }
+
+    // Wipe request buffer holding the Bearer header before returning.
+    let req_vec: Vec<u8> = std.bytes.Bytes.into_vec(move req_bytes)
+    std.crypto.Wipe.wipe_in_place(mut req_vec)
+    sock.close_before(0u64)
+
+    match move res {
+        .Ok(resp) => resp,
+        .Err(ClientError.Transport { reason }) => fail ClientError.Transport {
+            reason: redact_token(reason, token),
+        },
+        .Err(err) => fail err,
+    }
+}
+
+priv fn build_http_request(
+    method: HttpMethod,
+    route: str,
+    host_header: str,
+    token: str,
+    body: Option<str>,
+) -> std.bytes.Bytes {
+    let body_len: u64 = match body {
+        .Some(b) => b.len(),
+        .None => 0u64,
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + route.len() + token.len() + body_len)
+    out.push_str(method.as_str())
+    out.push_str(" ")
+    out.push_str(route)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(host_header)
+    out.push_str("\r\nAuthorization: Bearer ")
+    out.push_str(token)
+    out.push_str("\r\nConnection: close\r\n")
+    match body {
+        .Some(b) => {
+            if !b.is_empty() {
+                out.push_str("Content-Type: application/json\r\n")
+            }
+            out.push_str("Content-Length: ")
+            out.push_u64(b.len())
+            out.push_str("\r\n\r\n")
+            out.push_str(b)
+        },
+        .None => {
+            if method is .Post | .Put | .Patch {
+                out.push_str("Content-Length: 0\r\n")
+            }
+            out.push_str("\r\n")
+        },
+    }
+    out
+}
+
+priv fn run_http_on_socket(
+    mut sock: http.Socket,
+    req_bytes: [u8],
+    head_dl: u64,
+    total_dl: u64,
+    read_ms: u64,
+    max_response_bytes: u64,
+) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    // 1. Write full HTTP request before head_dl.
+    try {
+        sock.write_all(req_bytes, head_dl)?
+    } catch {
+        std.sys.IoError { kind, path } =>
+            fail map_socket_err(std.sys.IoError { kind, path }, "request write", head_dl, total_dl),
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+            | tls.Error.Truncated { .. } | tls.Error.Io { .. } =>
+            fail ClientError.Transport { reason: "unexpected TLS error on loopback HTTP write" },
+    }
+
+    // 2. Read until a non-1xx final response head completes, bounded by MAX_HEAD_BYTES and head_dl.
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096u64)
+    let scan: u64 = 0u64
+    let interim_count: u8 = 0u8
+    let parsed: ParsedHead = ParsedHead { status: 0u16, framing: .Empty }
+    let body_start: u64 = 0u64
+
+    loop {
+        let head_end_opt: Option<u64> = try {
+            .Some(http.scan_head(rx.view_of(), mut scan)?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if head_end_opt is .Some(head_end) {
+            if head_end > MAX_HEAD_BYTES {
+                fail ClientError.PayloadTooLarge { actual: head_end, max: MAX_HEAD_BYTES }
+            }
+            let h: ParsedHead = parse_response_head(rx.view_of()[0u64..head_end], max_response_bytes)?
+            if h.status >= 100u16 && h.status < 200u16 && h.status != 101u16 {
+                interim_count += 1u8
+                if interim_count > 4u8 {
+                    fail ClientError.Transport { reason: "too many 1xx interim HTTP responses" }
+                }
+                let rem: Vec<u8> = Vec.with_capacity(rx.len() - head_end)
+                rem.push_bytes(rx.view_of()[head_end..rx.len()])
+                rx = std.bytes.Bytes.from_vec(move rem)
+                scan = 0u64
+                continue
+            }
+            parsed = h
+            body_start = head_end
+            break
+        }
+        if rx.len() >= MAX_HEAD_BYTES {
+            fail ClientError.PayloadTooLarge { actual: rx.len(), max: MAX_HEAD_BYTES }
+        }
+        let budget: u64 = MAX_HEAD_BYTES - rx.len() + 1u64
+        let chunk_max: u64 = min_u64(budget, 8_192u64)
+        let n: u64 = try { sock.read(mut rx, chunk_max, head_dl)? } catch {
+            std.sys.IoError { kind, path } =>
+                fail map_socket_err(std.sys.IoError { kind, path }, "headers", head_dl, total_dl),
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+                | tls.Error.Truncated { .. } | tls.Error.Io { .. } =>
+                fail ClientError.Transport { reason: "unexpected TLS error on loopback HTTP headers" },
+        }
+        if n == 0u64 {
+            fail ClientError.Transport { reason: "unexpected EOF while reading HTTP response headers" }
+        }
+    }
+
+    // 3. Read response body according to framing, enforcing max_response_bytes & idle/total timeouts.
+    let body_vec: Vec<u8> = match parsed.framing {
+        .Empty => [],
+        .Sized { len } => read_sized_body(mut sock, rx.view_of(), body_start, len, total_dl, read_ms)?,
+        .Chunked => read_chunked_body(mut sock, rx.view_of(), body_start, max_response_bytes, total_dl, read_ms)?,
+        .UntilClose => read_until_close_body(mut sock, rx.view_of(), body_start, max_response_bytes, total_dl, read_ms)?,
+    }
+
+    HttpResponse { status: parsed.status, body: move body_vec }
+}
+
+priv fn read_sized_body(
+    mut sock: http.Socket,
+    initial_rx: [u8],
+    body_start: u64,
+    expected_len: u64,
+    total_dl: u64,
+    read_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected_len)
+    let avail: u64 = initial_rx.len() - body_start
+    if avail > 0u64 {
+        let take: u64 = min_u64(avail, expected_len)
+        out.push_bytes(initial_rx[body_start..body_start + take])
+    }
+    while out.len() < expected_len {
+        let step_dl: u64 = min_u64(deadline_after(std.sys.Clock.now(), read_ms), total_dl)
+        let need: u64 = expected_len - out.len()
+        let chunk: u64 = min_u64(need, 65_536u64)
+        let n: u64 = try { sock.read(mut out, chunk, step_dl)? } catch {
+            std.sys.IoError { kind, path } =>
+                fail map_socket_err(std.sys.IoError { kind, path }, "body", step_dl, total_dl),
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+                | tls.Error.Truncated { .. } | tls.Error.Io { .. } =>
+                fail ClientError.Transport { reason: "unexpected TLS error on loopback HTTP body" },
+        }
+        if n == 0u64 {
+            fail ClientError.Transport {
+                reason: "truncated HTTP response body (received ${out.len()} of $expected_len bytes)",
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_chunked_body(
+    mut sock: http.Socket,
+    initial_rx: [u8],
+    body_start: u64,
+    max_response_bytes: u64,
+    total_dl: u64,
+    read_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let decoder: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let decoded: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wire_seen: u64 = 0u64
+    let max_wire: u64 = max_response_bytes + MAX_HEAD_BYTES
+
+    let initial_tail: [u8] = initial_rx[body_start..initial_rx.len()]
+    if initial_tail.len() > 0u64 {
+        wire_seen += initial_tail.len()
+        if wire_seen > max_wire {
+            fail ClientError.PayloadTooLarge { actual: wire_seen, max: max_response_bytes }
+        }
+        let _ = try { decoder.feed_bounded(initial_tail, mut decoded, max_response_bytes)? } catch {
+            http.BodyTooLarge { len, max } => fail ClientError.PayloadTooLarge { actual: len, max },
+            http.BadReply { at } => fail ClientError.Transport { reason: "malformed chunked response at $at" },
+        }
+    }
+
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64)
+    while !decoder.is_done() {
+        tmp.clear()
+        let step_dl: u64 = min_u64(deadline_after(std.sys.Clock.now(), read_ms), total_dl)
+        let n: u64 = try { sock.read(mut tmp, 16_384u64, step_dl)? } catch {
+            std.sys.IoError { kind, path } =>
+                fail map_socket_err(std.sys.IoError { kind, path }, "chunked body", step_dl, total_dl),
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+                | tls.Error.Truncated { .. } | tls.Error.Io { .. } =>
+                fail ClientError.Transport { reason: "unexpected TLS error on loopback chunked HTTP body" },
+        }
+        if n == 0u64 {
+            fail ClientError.Transport { reason: "unexpected EOF before end of chunked HTTP body" }
+        }
+        wire_seen += n
+        if wire_seen > max_wire {
+            fail ClientError.PayloadTooLarge { actual: wire_seen, max: max_response_bytes }
+        }
+        let _ = try { decoder.feed_bounded(tmp.view_of(), mut decoded, max_response_bytes)? } catch {
+            http.BodyTooLarge { len, max } => fail ClientError.PayloadTooLarge { actual: len, max },
+            http.BadReply { at } => fail ClientError.Transport { reason: "malformed chunked response at $at" },
+        }
+    }
+    try { decoder.finish()? } catch {
+        http.BadReply { at } => fail ClientError.Transport { reason: "incomplete chunked response at $at" },
+    }
+    std.bytes.Bytes.into_vec(move decoded)
+}
+
+priv fn read_until_close_body(
+    mut sock: http.Socket,
+    initial_rx: [u8],
+    body_start: u64,
+    max_response_bytes: u64,
+    total_dl: u64,
+    read_ms: u64,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let avail: u64 = initial_rx.len() - body_start
+    if avail > max_response_bytes {
+        fail ClientError.PayloadTooLarge { actual: avail, max: max_response_bytes }
+    }
+    if avail > 0u64 {
+        out.push_bytes(initial_rx[body_start..initial_rx.len()])
+    }
+    loop {
+        let step_dl: u64 = min_u64(deadline_after(std.sys.Clock.now(), read_ms), total_dl)
+        let remaining_cap: u64 = max_response_bytes - out.len() + 1u64
+        let chunk: u64 = min_u64(remaining_cap, 32_768u64)
+        let n: u64 = try { sock.read(mut out, chunk, step_dl)? } catch {
+            std.sys.IoError { kind, path } =>
+                fail map_socket_err(std.sys.IoError { kind, path }, "body", step_dl, total_dl),
+            tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. }
+                | tls.Error.Truncated { .. } | tls.Error.Io { .. } =>
+                fail ClientError.Transport { reason: "unexpected TLS error on loopback HTTP body" },
+        }
+        if out.len() > max_response_bytes {
+            fail ClientError.PayloadTooLarge { actual: out.len(), max: max_response_bytes }
+        }
+        if n == 0u64 { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn map_socket_err(
+    err: std.sys.IoError,
+    phase: str,
+    step_dl: u64,
+    total_dl: u64,
+) -> ClientError needs { std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    if (err.kind is std.sys.IoKind.TimedOut) || now >= step_dl || now >= total_dl {
+        let which: str = if now >= total_dl { "total" } else { phase.clone() }
+        return ClientError.Timeout { phase: which }
+    }
+    ClientError.Transport { reason: "HTTP $phase I/O error: ${err.kind}" }
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i: u64 in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_strict_content_length(val: str) -> u64 fails { ClientError } {
+    if val.is_empty() || val.len() > 20u64 || !is_all_ascii_digits(val) {
+        fail ClientError.Transport { reason: "invalid Content-Length header" }
+    }
+    try { std.num.parse_u64(val)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail ClientError.Transport { reason: "invalid Content-Length header" },
+    }
+}
+
+priv fn parse_response_head(head_bytes: [u8], max_response_bytes: u64) -> ParsedHead fails { ClientError } {
+    let head_str: str = try { std.text.from_utf8_slice(head_bytes)? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+    let lines: Vec<str> = head_str.split("\r\n")
+    if lines.len() == 0u64 {
+        fail ClientError.Transport { reason: "empty HTTP response status line" }
+    }
+    let status_line: str = lines[0u64]
+    if !status_line.starts_with("HTTP/1.") || status_line.len() < 12u64 || status_line.byte(8u64) != 32u8 {
+        fail ClientError.Transport { reason: "malformed HTTP/1.x status line" }
+    }
+    let code_str: str = "${status_line[9u64..12u64]}"
+    if !is_all_ascii_digits(code_str) {
+        fail ClientError.Transport { reason: "invalid HTTP status code" }
+    }
+    let code_u64: u64 = try { std.num.parse_u64(code_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail ClientError.Transport { reason: "invalid HTTP status code" },
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        fail ClientError.Transport { reason: "out-of-range HTTP status code $code_u64" }
+    }
+    let status: u16 = code_u64.to_u16()
+
+    let content_length: Option<u64> = .None
+    let saw_transfer_encoding: bool = false
+    let chunked_seen: bool = false
+    for i: u64 in 1u64..lines.len() {
+        let line: str = lines[i]
+        if line.is_empty() { break }
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch {
+            std.NotFound { .. } => .None,
+        }
+        let .Some(colon) = colon_opt else {
+            fail ClientError.Transport { reason: "malformed HTTP response header line" }
+        }
+        let name: str = "${line[0u64..colon]}".trim()
+        let val: str = "${line[colon + 1u64..line.len()]}".trim()
+        if std.text.eq_ignore_ascii_case(name, "transfer-encoding") {
+            saw_transfer_encoding = true
+            let parts: Vec<str> = val.split(",")
+            if parts.len() == 0u64 {
+                fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+            }
+            for j: u64 in 0u64..parts.len() {
+                let tok: str = parts[j].trim()
+                if tok.is_empty() {
+                    fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+                }
+                let lower_tok: str = std.text.lower(tok)
+                if lower_tok == "chunked" {
+                    if chunked_seen {
+                        fail ClientError.Transport { reason: "duplicate chunked Transfer-Encoding header" }
+                    }
+                    chunked_seen = true
+                } else {
+                    if chunked_seen {
+                        fail ClientError.Transport {
+                            reason: "Transfer-Encoding chunked must be the final encoding",
+                        }
+                    }
+                    fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+                }
+            }
+        } else if std.text.eq_ignore_ascii_case(name, "content-length") {
+            let parsed_len: u64 = parse_strict_content_length(val)?
+            if content_length is .Some(prev) {
+                if prev != parsed_len {
+                    fail ClientError.Transport { reason: "conflicting duplicate Content-Length headers" }
+                }
+            }
+            content_length = .Some(parsed_len)
+        }
+    }
+
+    if saw_transfer_encoding && !chunked_seen {
+        fail ClientError.Transport { reason: "unsupported Transfer-Encoding header" }
+    }
+    let is_chunked: bool = chunked_seen
+
+    if is_chunked && (content_length is .Some { .. }) {
+        fail ClientError.Transport { reason: "conflicting Transfer-Encoding and Content-Length headers" }
+    }
+
+    let framing: BodyFraming = if (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16 {
+        .Empty
+    } else if is_chunked {
+        .Chunked
+    } else if content_length is .Some(len) {
+        if len > max_response_bytes {
+            fail ClientError.PayloadTooLarge { actual: len, max: max_response_bytes }
+        }
+        if len == 0u64 { .Empty } else { .Sized { len } }
+    } else {
+        .UntilClose
+    }
+
+    ParsedHead { status, framing }
+}
+
+/// Computes the clamped WebSocket handshake deadline (`min(start + sat(connect + headers), start + total)`).
+pub fn ws_handshake_deadline(start_ns: u64, timeouts: ClientTimeouts) -> u64 {
+    let connect_plus_headers_ms: u64 = saturating_add_u64(timeouts.connect_ms, timeouts.headers_ms)
+    min_u64(
+        deadline_after(start_ns, connect_plus_headers_ms),
+        deadline_after(start_ns, timeouts.total_ms),
+    )
+}
+
+/// Authenticated loopback WebSocket stream receiving [`WsEvent`] frames from `zondad`.
+///
+/// Linear wrapper around `http.WsConn`: consume with `WsStream.close` or `WsStream.abort`.
+pub struct WsStream {
+    priv conn: http.WsConn
+    priv max_message_bytes: u64
+    priv token: str
+}
+
+/// Opens an authenticated loopback WebSocket stream to `/v1/ws` (optionally scoped to `project_dir`).
+pub fn open_ws_stream(
+    explicit_endpoint: Option<LoopbackEndpoint>,
+    port: u16,
+    token: str,
+    project_dir: Option<str>,
+    timeouts: ClientTimeouts,
+    max_message_bytes: u64,
+) -> WsStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    validate_token(token)?
+    let target: str = match project_dir {
+        .Some(dir) => {
+            validate_no_traversal(dir)?
+            "/v1/ws?project=${percent_encode_query_value(dir)}"
+        },
+        .None => "/v1/ws",
+    }
+
+    let start_ns: u64 = std.sys.Clock.now()
+    let handshake_dl: u64 = ws_handshake_deadline(start_ns, timeouts)
+    let effective_connect_ms: u64 = min_u64(timeouts.connect_ms, timeouts.total_ms)
+    let (fd, host_header): (std.os.Fd, str) = dial_loopback(explicit_endpoint, port, effective_connect_ms)?
+
+    let sock: http.Socket = try { http.Socket.from_fd(move fd)? } catch {
+        err => fail ClientError.Transport { reason: "failed to wrap WS socket: ${err.kind}" },
+    }
+
+    let nonce_vec: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch {
+        err => {
+            sock.close_before(0u64)
+            fail ClientError.Transport { reason: "failed to generate WS nonce (errno ${err.code})" }
+        },
+    }
+    if nonce_vec.len() != 16u64 {
+        std.crypto.Wipe.wipe_in_place(mut nonce_vec)
+        sock.close_before(0u64)
+        fail ClientError.Transport { reason: "short random nonce for WS handshake" }
+    }
+    let nonce: [u8; 16] = [0u8; 16]
+    for i: u64 in 0u64..16u64 { nonce[i] = nonce_vec[i] }
+    std.crypto.Wipe.wipe_in_place(mut nonce_vec)
+
+    let ws_cfg: http.WsClientConfig = http.WsClientConfig {
+        max_frame_bytes: max_message_bytes,
+        max_message_bytes,
+        max_header_bytes: MAX_HEAD_BYTES,
+        auto_pong: true,
+    }
+    let auth_header: str = "Bearer $token"
+    let extra: Vec<(str, str)> = [("Authorization", auth_header)]
+
+    let ws_client_res: Result<http.WsClient, http.WsError> = try {
+        Result<http.WsClient, http.WsError>.Ok(
+            http.WsClient.connect(host_header, target, nonce, extra.view_of(), .None, ws_cfg)?,
+        )
+    } catch {
+        err => Result<http.WsClient, http.WsError>.Err(err),
+    }
+    std.mem.volatile_zero(mut nonce)
+
+    let ws_client: http.WsClient = match move ws_client_res {
+        .Ok(c) => c,
+        .Err(err) => {
+            sock.close_before(0u64)
+            fail map_ws_error(err, max_message_bytes, token)
+        },
+    }
+
+    let conn: http.WsConn = try {
+        http.WsConn.from_socket(move sock, move ws_client, handshake_dl)?
+    } catch {
+        err => fail map_ws_conn_error(err, "websocket handshake", max_message_bytes, token),
+    }
+    WsStream { conn: move conn, max_message_bytes, token: token.clone() }
+}
+
+/// Reads the next decoded [`WsEvent`] from `ws` within `timeout_ms`, transparently handling
+/// WebSocket Ping/Pong control frames.
+///
+/// Returns `Ok(None)` cleanly on peer close or abnormal EOF (such as daemon termination).
+/// Fails `ClientError.Timeout` if `timeout_ms` elapses before an event arrives.
+pub fn WsStream.next_event(
+    mut ws: WsStream,
+    timeout_ms: u64,
+) -> Option<WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let deadline: u64 = deadline_after(std.sys.Clock.now(), timeout_ms)
+    loop {
+        let ev_opt: Option<http.WsEvent> = try { ws.conn.next_event(deadline)? } catch {
+            err => fail map_ws_conn_error(err, "websocket read", ws.max_message_bytes, ws.token),
+        }
+        let .Some(ev) = ev_opt else { return .None }
+        match move ev {
+            .Opened { .. } | .Ping(_) | .Pong(_) => continue,
+            .Closed(_) => return .None,
+            .Message(msg) => match move msg {
+                .Text(text) => return .Some(parse_ws_event(text, ws.max_message_bytes)?),
+                .Binary(_) => fail ClientError.Transport {
+                    reason: "unexpected binary WebSocket frame from zondad",
+                },
+            },
+        }
+    }
+}
+
+/// Performs a graceful RFC 6455 closing handshake (bounded by `timeout_ms`) and consumes `ws`.
+pub fn WsStream.close(
+    move ws: WsStream,
+    timeout_ms: u64 = 500u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    ws.conn.close(http.WsClose.normal(), timeout_ms)
+}
+
+/// Immediately closes the underlying socket without sending a Close frame.
+pub fn WsStream.abort(move ws: WsStream) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    ws.conn.abort()
+}
+
+priv fn map_ws_error(err: http.WsError, max_bytes: u64, token: str) -> ClientError {
+    match err {
+        .BadUpgrade { status, why } => {
+            let safe_why: str = redact_token(why, token)
+            if status == 401u16 || status == 403u16 || status == 400u16 {
+                ClientError.HttpStatus { status, message: safe_why }
+            } else {
+                ClientError.Transport { reason: "WebSocket upgrade rejected (HTTP $status): $safe_why" }
+            }
+        },
+        .TooLarge { len, max } => ClientError.PayloadTooLarge { actual: len, max },
+        .HeaderTooLarge { len, max } => ClientError.PayloadTooLarge { actual: len, max },
+        .InvalidUtf8 => ClientError.InvalidUtf8 { at: 0u64 },
+        other => {
+            let safe_other: str = redact_token("$other", token)
+            ClientError.Transport { reason: "WebSocket protocol error (cap $max_bytes): $safe_other" }
+        },
+    }
+}
+
+priv fn map_ws_conn_error(err: http.WsConnError, phase: str, max_bytes: u64, token: str) -> ClientError {
+    match err {
+        .Protocol(perr) => map_ws_error(perr, max_bytes, token),
+        .Transport(ferr) => match ferr {
+            .Timeout {} => ClientError.Timeout { phase: phase.clone() },
+            .TooLarge { err: tl } => ClientError.PayloadTooLarge { actual: tl.len, max: tl.max },
+            other => {
+                let safe_other: str = redact_token("$other", token)
+                ClientError.Transport { reason: "WebSocket transport error: $safe_other" }
+            },
+        },
+    }
+}
