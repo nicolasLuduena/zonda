@@ -1,0 +1,646 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs` and
+/// `crates/zonda-ui/src/safe_zones.rs` unit tests.
+namespace zonda_ui.panels.canvas
+
+priv fn sz_preset_ext_json(
+    preset_id: str,
+    name: str,
+    aspect_ratio: str,
+    width: u32,
+    height: u32,
+    platforms: [str],
+    action_safe: [f32; 4],
+    title_safe: [f32; 4],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("preset_id", preset_id)
+    w.field_str("plugin_id", "zonda.builtin.platform_presets")
+    w.field_str("name", name)
+    w.field_str("aspect_ratio", aspect_ratio)
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.key("platforms")
+    w.begin_array()
+    for p in platforms { w.str(p) }
+    w.end_array()
+    w.key("export_defaults")
+    w.begin_object()
+    w.field_str("format", "png")
+    w.key("frame_rate")
+    w.begin_object()
+    w.field_u64("num", 30)
+    w.field_u64("den", 1)
+    w.end_object()
+    w.end_object()
+    w.key("safe_zones")
+    w.begin_object()
+    w.key("action_safe")
+    w.begin_object()
+    w.field_f64("x", action_safe[0].to_f64())
+    w.field_f64("y", action_safe[1].to_f64())
+    w.field_f64("width", action_safe[2].to_f64())
+    w.field_f64("height", action_safe[3].to_f64())
+    w.end_object()
+    w.key("title_safe")
+    w.begin_object()
+    w.field_f64("x", title_safe[0].to_f64())
+    w.field_f64("y", title_safe[1].to_f64())
+    w.field_f64("width", title_safe[2].to_f64())
+    w.field_f64("height", title_safe[3].to_f64())
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn sz_make_solid_project(
+    comp_id: str,
+    width: u32,
+    height: u32,
+    ext_preset: Option<str>,
+) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let project = zonda.doc.Project.new("Reel Cut", "2026-12-15T00:00:00Z")?
+    let page = zonda.doc.Page {
+        id: "page-1",
+        name: "Frame 1",
+        width,
+        height,
+        background: zonda.doc.ColorRgba.from_u8(26u8, 30u8, 42u8, 255u8),
+        layers: [],
+    }
+    project.compositions.insert(comp_id.clone(), zonda.doc.Composition {
+        id: comp_id.clone(),
+        name: "Social Reel",
+        body: .Static { pages: [move page] },
+    })
+    project.deliverables.insert("deliv-social", zonda.doc.Deliverable {
+        id: "deliv-social",
+        name: "Social Cut",
+        composition_id: comp_id.clone(),
+        format: .Png,
+        width,
+        height,
+        copy_docs: [],
+    })
+    if ext_preset is .Some(val) {
+        project.ext.insert("$PLATFORM_PRESET_EXT_NAMESPACE.$comp_id", val.clone())
+    }
+    project
+}
+
+priv fn sz_stage_from_project(
+    project: zonda.doc.Project,
+    dir: str,
+    locale: str = "en",
+    layout: zonda.layout.WorkspaceMode = .EditorFirst,
+) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let json = project.to_json_pretty()?
+    let cfg = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(layout) }
+    let shell = zonda_ui.Shell.new(cfg, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror {
+        project_dir: dir.clone(),
+        revision: 0,
+        project: project.clone(),
+        project_json: json,
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: dir.clone(), title: "Reel Cut" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: [],
+    }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage
+}
+
+priv fn sz_collect_tree_texts(t: probe.Tree) -> str {
+    let parts: Vec<str> = []
+    for e in t.elements {
+        parts.push("${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}")
+    }
+    std.text.join(parts, "\n")
+}
+
+// --- Unit tests from `crates/zonda-ui/src/safe_zones.rs` ---
+
+test "safe_zones unit: gcd reduces P1 and custom dimensions cleanly" {
+    assert infer_preset_from_dimensions(1080u32, 1920u32) is .Some(p) && p.aspect_ratio == "9:16"
+    assert infer_preset_from_dimensions(1080u32, 1350u32) is .Some(p) && p.aspect_ratio == "4:5"
+    assert infer_preset_from_dimensions(1080u32, 1080u32) is .Some(p) && p.aspect_ratio == "1:1"
+    assert infer_preset_from_dimensions(1920u32, 1080u32) is .Some(p) && p.aspect_ratio == "16:9"
+    assert infer_preset_from_dimensions(640u32, 480u32) is .Some(p) && p.aspect_ratio == "4:3"
+    assert infer_preset_from_dimensions(0u32, 100u32) is .None
+}
+
+test "safe_zones unit: normalized_safe_rect rejects out-of-bounds and overflowing f32 rects" {
+    let std_zones = SafeZoneRects.standard_90_80()
+    assert (try std_zones.validate()) is .Ok(_)
+
+    let .Some(px) = std_zones.action_safe.to_pixel_rect([100.0, 50.0, 200.0, 400.0]) else {
+        assert false
+        return
+    }
+    assert std.f32.abs(px[0] - 110.0) < 1.0e-4
+    assert std.f32.abs(px[1] - 70.0) < 1.0e-4
+    assert std.f32.abs(px[2] - 180.0) < 1.0e-4
+    assert std.f32.abs(px[3] - 360.0) < 1.0e-4
+
+    // Overflowing f64 -> f32 addition must return None rather than infinity.
+    assert std_zones.action_safe.to_pixel_rect([std.f32.MAX, 0.0, std.f32.MAX, 100.0]) is .None
+
+    let oob = NormalizedSafeRect { x: 0.6, y: 0.1, width: 0.5, height: 0.8 }
+    assert (try oob.validate()) is .Err(.InvalidRect { .. })
+    assert oob.to_pixel_rect([0.0, 0.0, 200.0, 200.0]) is .None
+}
+
+// --- Acceptance tests from `crates/zonda-ui/tests/acceptance_safe_zone_overlay.rs` ---
+
+test "preset ext parsing and guide config matches all four P1 presets and custom zones" {
+    let p1_specs: [(str, str, u32, u32); 4] = [
+        ("9:16", "Vertical Video (9:16)", 1080u32, 1920u32),
+        ("4:5", "Feed Portrait (4:5)", 1080u32, 1350u32),
+        ("1:1", "Square Feed (1:1)", 1080u32, 1080u32),
+        ("16:9", "Widescreen (16:9)", 1920u32, 1080u32),
+    ]
+
+    for idx in 0u64..4 {
+        let (preset_id, name, w, h) = p1_specs[idx]
+        let comp_id = "comp-p1-$idx"
+        assert preset_ext_key(comp_id)? == "$PLATFORM_PRESET_EXT_NAMESPACE.$comp_id"
+
+        let ext_val = sz_preset_ext_json(
+            preset_id,
+            name,
+            preset_id,
+            w,
+            h,
+            ["Instagram Feed"],
+            [0.05, 0.05, 0.90, 0.90],
+            [0.10, 0.10, 0.80, 0.80],
+        )
+        let project = sz_make_solid_project(comp_id, w, h, .Some(ext_val))?
+        let .Some(parsed) = parse_applied_preset_metadata(project, comp_id)? else {
+            assert false
+            return
+        }
+        assert parsed.preset_id == preset_id
+        assert parsed.name == .Some(name.clone())
+        assert parsed.aspect_ratio == preset_id
+        assert parsed.width == w && parsed.height == h
+        assert parsed.source == .AppliedPreset
+        assert parsed.safe_zones == SafeZoneRects.standard_90_80()
+
+        // Guides disabled -> None
+        assert build_guide_overlay_config(false, .Some(parsed.clone())) is .None
+        assert build_guide_overlay_config(true, .None) is .None
+
+        // Guides enabled -> GuideOverlayConfig with exact 90% action-safe & 80% title-safe
+        let .Some(cfg) = build_guide_overlay_config(true, .Some(parsed)) else {
+            assert false
+            return
+        }
+        assert cfg.enabled
+        assert cfg.rects.len() == 2
+        assert std.f32.abs(cfg.rects[0].x - 0.05) < 1.0e-6
+        assert std.f32.abs(cfg.rects[0].y - 0.05) < 1.0e-6
+        assert std.f32.abs(cfg.rects[0].width - 0.90) < 1.0e-6
+        assert std.f32.abs(cfg.rects[0].height - 0.90) < 1.0e-6
+        assert std.f32.abs(cfg.rects[1].x - 0.10) < 1.0e-6
+        assert std.f32.abs(cfg.rects[1].y - 0.10) < 1.0e-6
+        assert std.f32.abs(cfg.rects[1].width - 0.80) < 1.0e-6
+        assert std.f32.abs(cfg.rects[1].height - 0.80) < 1.0e-6
+        assert cfg.rects[0].color != cfg.rects[1].color
+    }
+
+    // Custom plugin-defined asymmetric safe zones must be preserved verbatim.
+    let custom_action = [0.04f32, 0.08, 0.92, 0.78]
+    let custom_title = [0.08f32, 0.12, 0.84, 0.68]
+    let custom_proj = sz_make_solid_project(
+        "comp-custom",
+        1080u32,
+        1920u32,
+        .Some(sz_preset_ext_json(
+            "tiktok-custom",
+            "TikTok Custom UI Safe",
+            "9:16",
+            1080u32,
+            1920u32,
+            ["TikTok"],
+            custom_action,
+            custom_title,
+        )),
+    )?
+    let .Some(custom_parsed) = parse_applied_preset_metadata(custom_proj, "comp-custom")? else {
+        assert false
+        return
+    }
+    assert custom_parsed.source == .AppliedPreset
+    assert custom_parsed.safe_zones.action_safe.as_array() == custom_action
+    assert custom_parsed.safe_zones.title_safe.as_array() == custom_title
+
+    // Fallback inference when Project.ext has no preset metadata
+    let no_ext_proj = sz_make_solid_project("comp-plain", 1080u32, 1350u32, .None)?
+    assert parse_applied_preset_metadata(no_ext_proj, "comp-plain")? is .None
+    let .Some(inferred) = resolve_composition_safe_zones(no_ext_proj, "comp-plain", 1080u32, 1350u32) else {
+        assert false
+        return
+    }
+    assert inferred.source == .InferredCanvasAspect
+    assert inferred.aspect_ratio == "4:5"
+    assert inferred.safe_zones == SafeZoneRects.standard_90_80()
+
+    let dims_cases: [(u32, u32, str); 5] = [
+        (1080u32, 1920u32, "9:16"),
+        (1080u32, 1350u32, "4:5"),
+        (1080u32, 1080u32, "1:1"),
+        (1920u32, 1080u32, "16:9"),
+        (320u32, 240u32, "4:3"),
+    ]
+    for item in dims_cases {
+        let (dw, dh, expected_aspect) = item
+        let .Some(inf) = infer_preset_from_dimensions(dw, dh) else { assert false; return }
+        assert inf.aspect_ratio == expected_aspect
+        assert inf.source == .InferredCanvasAspect
+        assert inf.safe_zones == SafeZoneRects.standard_90_80()
+    }
+    assert infer_preset_from_dimensions(0u32, 1080u32) is .None
+    assert infer_preset_from_dimensions(1080u32, 0u32) is .None
+}
+
+test "safe zone scaling math across P1 aspects, slot shapes, zooms, and State lifecycle" {
+    let p1_dims: [(str, u32, u32); 4] = [
+        ("9:16", 1080u32, 1920u32),
+        ("4:5", 1080u32, 1350u32),
+        ("1:1", 1080u32, 1080u32),
+        ("16:9", 1920u32, 1080u32),
+    ]
+    let slots: [[f32; 4]; 3] = [
+        [40.0f32, 20.0, 640.0, 400.0],
+        [10.0f32, 30.0, 320.0, 560.0],
+        [0.0f32, 0.0, 400.0, 400.0],
+    ]
+    let zooms: [f32; 4] = [0.5f32, 1.0, 1.5, 2.0]
+    let std_zones = SafeZoneRects.standard_90_80()
+
+    for dim in p1_dims {
+        let (_, cw, ch) = dim
+        let expected_aspect = cw.to_f64() / ch.to_f64()
+        for slot in slots {
+            let .Some(base_fit) = fit_canvas_rect_in_slot(slot, cw, ch) else { assert false; return }
+            let .Some(zoom1_fit) = fit_canvas_rect_in_slot_with_zoom(slot, cw, ch, 1.0) else { assert false; return }
+            assert base_fit == zoom1_fit
+
+            let slot_cx = slot[0].to_f64() + slot[2].to_f64() * 0.5
+            let slot_cy = slot[1].to_f64() + slot[3].to_f64() * 0.5
+
+            for zoom in zooms {
+                let .Some(scaled) = compute_scaled_safe_zones(slot, cw, ch, zoom, std_zones) else {
+                    assert false
+                    return
+                }
+                let rx = scaled.canvas_rect[0]
+                let ry = scaled.canvas_rect[1]
+                let rw = scaled.canvas_rect[2]
+                let rh = scaled.canvas_rect[3]
+
+                let actual_aspect = rw.to_f64() / rh.to_f64()
+                assert std.f64.abs(actual_aspect - expected_aspect) < 0.02
+
+                let expected_w = base_fit[2].to_f64() * zoom.to_f64()
+                assert std.f64.abs(rw.to_f64() - expected_w) <= 2.5
+
+                let rect_cx = rx.to_f64() + rw.to_f64() * 0.5
+                let rect_cy = ry.to_f64() + rh.to_f64() * 0.5
+                assert std.f64.abs(rect_cx - slot_cx) <= 1.0 && std.f64.abs(rect_cy - slot_cy) <= 1.0
+
+                let expected_action = [rx + 0.05 * rw, ry + 0.05 * rh, 0.90 * rw, 0.90 * rh]
+                let expected_title = [rx + 0.10 * rw, ry + 0.10 * rh, 0.80 * rw, 0.80 * rh]
+                for i in 0u64..4 {
+                    assert std.f32.abs(scaled.action_safe_px[i] - expected_action[i]) < 1.0e-3
+                    assert std.f32.abs(scaled.title_safe_px[i] - expected_title[i]) < 1.0e-3
+                }
+            }
+        }
+    }
+
+    // Verify State lifecycle methods matching Rust `shell.rs` (4823-4853)
+    let proj = sz_make_solid_project(
+        "comp-social",
+        1080u32,
+        1920u32,
+        .Some(sz_preset_ext_json(
+            "9:16",
+            "Vertical Video (9:16)",
+            "9:16",
+            1080u32,
+            1920u32,
+            ["TikTok", "Instagram Reels"],
+            [0.05, 0.05, 0.90, 0.90],
+            [0.10, 0.10, 0.80, 0.80],
+        )),
+    )?
+    let stage = sz_stage_from_project(proj, "/projects/ReelCut")?
+    assert !stage.app.panels.canvas.safe_zones_enabled
+    assert stage.app.panels.canvas.active_guide_overlay() is .None
+    assert stage.app.panels.canvas.active_safe_zone_preset() is .Some(p) && p.aspect_ratio == "9:16" && p.source == .AppliedPreset
+
+    stage.app.panels.canvas.toggle_safe_zones()
+    assert stage.app.panels.canvas.safe_zones_enabled
+    assert stage.app.panels.canvas.active_guide_overlay() is .Some(g) && g.enabled && g.rects.len() == 2
+
+    stage.app.panels.canvas.toggle_safe_zones()
+    assert !stage.app.panels.canvas.safe_zones_enabled
+    assert stage.app.panels.canvas.active_guide_overlay() is .None
+
+    stage.app.panels.canvas.refresh_active_safe_zone_preset(stage.app.desk)
+    assert stage.app.panels.canvas.active_safe_zone_preset() is .Some(p2) && p2.aspect_ratio == "9:16"
+}
+
+test "command palette includes localized toggle safe zones action in en and es" {
+    let catalog = zonda.i18n.bundled()?
+    let no_recent: Vec<zonda_ui.Recent> = []
+    let no_snaps: Vec<zonda_ui.panels.palette.TimeTravelSnapshot> = []
+    let no_extras: Vec<zonda_ui.panels.palette.PaletteItem> = []
+
+    let en_items = zonda_ui.panels.palette.build_palette_items_for_workspace(
+        catalog,
+        .None,
+        no_recent.view_of(),
+        .None,
+        no_snaps.view_of(),
+        false,
+        no_extras.view_of(),
+    )
+    let en_safe_opt: Option<zonda_ui.panels.palette.PaletteItem> = for item in en_items {
+        if item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID { break .Some(item.clone()) }
+    } else {
+        .None
+    }
+    let .Some(en_safe) = en_safe_opt else { assert false; return }
+    assert en_safe.action == .ToggleSafeZones
+    assert en_safe.enabled
+    assert !en_safe.title.is_empty() && !en_safe.title.starts_with("cmd-")
+    assert !en_safe.category.is_empty() && !en_safe.category.starts_with("cmd-")
+
+    let en_matches = zonda_ui.panels.palette.filter_palette_items(en_items.view_of(), "safe zone")
+    assert !en_matches.is_empty() && en_matches[0].item.action == .ToggleSafeZones
+
+    // Spanish localization & fuzzy search
+    catalog.set_locale("es")?
+    let es_items = zonda_ui.panels.palette.build_palette_items_for_workspace(
+        catalog,
+        .None,
+        no_recent.view_of(),
+        .None,
+        no_snaps.view_of(),
+        false,
+        no_extras.view_of(),
+    )
+    let es_safe_opt: Option<zonda_ui.panels.palette.PaletteItem> = for item in es_items {
+        if item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID { break .Some(item.clone()) }
+    } else {
+        .None
+    }
+    let .Some(es_safe) = es_safe_opt else { assert false; return }
+    assert es_safe.action == .ToggleSafeZones
+    assert en_safe.title != es_safe.title
+    assert en_safe.category != es_safe.category
+
+    let es_matches = zonda_ui.panels.palette.filter_palette_items(es_items.view_of(), "zona segura")
+    assert !es_matches.is_empty() && es_matches[0].item.action == .ToggleSafeZones
+
+    // Generic 3rd BCP-47 locale falls back cleanly to en without panicking
+    catalog.set_locale("pt-BR")?
+    let pt_items = zonda_ui.panels.palette.build_palette_items_for_workspace(
+        catalog,
+        .None,
+        no_recent.view_of(),
+        .None,
+        no_snaps.view_of(),
+        false,
+        no_extras.view_of(),
+    )
+    let pt_safe_opt: Option<zonda_ui.panels.palette.PaletteItem> = for item in pt_items {
+        if item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID { break .Some(item.clone()) }
+    } else {
+        .None
+    }
+    assert pt_safe_opt is .Some(p) && p.title == en_safe.title
+}
+
+test "fluent safe zone keys localized in en, es, and generic BCP-47 fallback" {
+    let catalog = zonda.i18n.bundled()?
+    let plain_keys = [
+        "cmd-category-view",
+        "cmd-view-toggle-safe-zones-title",
+        "viewport-safe-zones-toggle",
+        "viewport-safe-zones-toggle-tooltip",
+        "viewport-safe-zones-toggle-aria",
+        "viewport-safe-zones-action-label",
+        "viewport-safe-zones-title-label",
+    ]
+    let en_vals: Vec<str> = []
+    for key in plain_keys {
+        let val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert !val.is_empty() && val != key
+        assert !val.contains("\u{2068}") && !val.contains("\u{2069}")
+        en_vals.push(val)
+    }
+
+    let preset_args = zonda.i18n.Args.new()
+    preset_args.text("preset", "9:16")
+    let en_ind = catalog.format_key("viewport-safe-zones-indicator", preset_args)
+    assert en_ind.contains("9:16") && en_ind != "viewport-safe-zones-indicator"
+    assert !en_ind.contains("\u{2068}") && !en_ind.contains("\u{2069}")
+
+    catalog.set_locale("es")?
+    for i in 0..plain_keys.len() {
+        let key = plain_keys[i]
+        let es_val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert !es_val.is_empty() && es_val != key
+        assert !es_val.contains("\u{2068}") && !es_val.contains("\u{2069}")
+        assert es_val != en_vals[i]
+    }
+    let es_ind = catalog.format_key("viewport-safe-zones-indicator", preset_args)
+    assert es_ind.contains("9:16") && es_ind != en_ind
+    assert !es_ind.contains("\u{2068}") && !es_ind.contains("\u{2069}")
+
+    // Unsupported BCP-47 locale falls back cleanly to EN
+    catalog.set_locale("fr-FR")?
+    assert catalog.format_key("viewport-safe-zones-toggle", zonda.i18n.Args.new()) == en_vals[2]
+    assert catalog.format_key("viewport-safe-zones-action-label", zonda.i18n.Args.new()) == en_vals[5]
+}
+
+test "adversarial malformed preset ext and invalid zoom or slot rejected safely" {
+    // 1. Traversal / malformed composition_ids rejected strictly
+    for bad_comp_id in [
+        "",
+        "../escape",
+        "dir/comp",
+        "dir\\comp",
+        "bad comp",
+        ".leading",
+        "trailing.",
+        "comp\0nul",
+    ] {
+        let res = try preset_ext_key(bad_comp_id)
+        assert res is .Err(.InvalidCompositionId { .. })
+    }
+
+    // 2. Malformed/tampered Project.ext payloads rejected by strict parser, safely inferred by resolver
+    let bad_payloads: [str; 11] = [
+        "\"tampered\"",
+        "{\"preset_id\":\"9:16\"}",
+        sz_preset_ext_json("9:16", "Tampered", "9:16", 1080u32, 1920u32, ["TikTok"], [0.60, 0.05, 0.50, 0.90], [0.10, 0.10, 0.80, 0.80]),
+        sz_preset_ext_json("9:16", "Tampered", "9:16", 1080u32, 1920u32, ["TikTok"], [0.05, 0.05, 0.90, 0.90], [0.10, 0.90, 0.80, 0.20]),
+        sz_preset_ext_json("9:16", "Tampered", "9:16", 1080u32, 1920u32, ["TikTok"], [-0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80]),
+        sz_preset_ext_json("9:16", "Tampered", "9:16", 1080u32, 1920u32, ["TikTok"], [0.05, 0.05, 0.0, 0.90], [0.10, 0.10, 0.80, 0.80]),
+        sz_preset_ext_json("9:16", "Tampered", "9:16", 1080u32, 1920u32, ["TikTok"], [0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, -0.50]),
+        "{\"preset_id\":\"9:16\",\"plugin_id\":\"zonda.builtin.platform_presets\",\"name\":\"Tampered NaN\",\"aspect_ratio\":\"9:16\",\"width\":1080,\"height\":1920,\"platforms\":[\"TikTok\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":\"NaN\",\"y\":0.05,\"width\":0.90,\"height\":0.90},\"title_safe\":{\"x\":0.10,\"y\":0.10,\"width\":0.80,\"height\":0.80}}}",
+        sz_preset_ext_json("9:16\0evil", "Tampered Nul", "9:16", 1080u32, 1920u32, ["TikTok"], [0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80]),
+        sz_preset_ext_json("9:16", "Tampered Aspect", "9:16\0bad", 1080u32, 1920u32, ["TikTok"], [0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80]),
+        sz_preset_ext_json("9:16", "Tampered Zero", "9:16", 0u32, 1920u32, ["TikTok"], [0.05, 0.05, 0.90, 0.90], [0.10, 0.10, 0.80, 0.80]),
+    ]
+
+    for payload in bad_payloads {
+        let project = sz_make_solid_project("comp-adv", 1080u32, 1920u32, .Some(payload.clone()))?
+        assert (try parse_applied_preset_metadata(project, "comp-adv")) is .Err(_)
+
+        let .Some(fallback) = resolve_composition_safe_zones(project, "comp-adv", 1080u32, 1920u32) else {
+            assert false
+            return
+        }
+        assert fallback.source == .InferredCanvasAspect
+        assert fallback.aspect_ratio == "9:16"
+        assert fallback.safe_zones == SafeZoneRects.standard_90_80()
+    }
+
+    // 3. Direct non-finite / out-of-bounds NormalizedSafeRect validation
+    let bad_rects: [NormalizedSafeRect; 6] = [
+        NormalizedSafeRect { x: std.f32.NAN, y: 0.05, width: 0.9, height: 0.9 },
+        NormalizedSafeRect { x: 0.05, y: std.f32.INFINITY, width: 0.9, height: 0.9 },
+        NormalizedSafeRect { x: 0.05, y: 0.05, width: std.f32.NEG_INFINITY, height: 0.9 },
+        NormalizedSafeRect { x: -0.01, y: 0.05, width: 0.9, height: 0.9 },
+        NormalizedSafeRect { x: 0.05, y: 0.05, width: 0.0, height: 0.9 },
+        NormalizedSafeRect { x: 0.5, y: 0.05, width: 0.6, height: 0.9 },
+    ]
+    for br in bad_rects {
+        assert (try br.validate()) is .Err(.InvalidRect { .. })
+        let bad_preset = ResolvedSafeZonePreset.new(
+            "tampered",
+            .None,
+            "9:16",
+            1080u32,
+            1920u32,
+            SafeZoneRects {
+                action_safe: br,
+                title_safe: SafeZoneRects.standard_90_80().title_safe,
+            },
+            .AppliedPreset,
+        )
+        assert build_guide_overlay_config(true, .Some(bad_preset)) is .None
+    }
+
+    // 4. Invalid viewport zoom, degenerate slots, and fully clipped scissors
+    let valid_slot = [0.0f32, 0.0, 400.0, 400.0]
+    let std_zones = SafeZoneRects.standard_90_80()
+    for bad_zoom in [0.0f32, -0.5, -10.0, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        assert fit_canvas_rect_in_slot_with_zoom(valid_slot, 1080u32, 1920u32, bad_zoom) is .None
+        assert compute_scaled_safe_zones(valid_slot, 1080u32, 1920u32, bad_zoom, std_zones) is .None
+        assert build_viewport_draw_params_with_zoom_and_pan(
+            valid_slot,
+            [0.0, 0.0],
+            [400u32, 400u32],
+            [0u32, 0u32, 400u32, 400u32],
+            true,
+            1.0,
+            1080u32,
+            1920u32,
+            bad_zoom,
+            [0.0, 0.0],
+        ) is .None
+    }
+
+    for bad_slot in [
+        [0.0f32, 0.0, 0.0, 400.0],
+        [0.0f32, 0.0, -100.0, 400.0],
+        [std.f32.NAN, 0.0, 400.0, 400.0],
+        [0.0f32, std.f32.INFINITY, 400.0, 400.0],
+    ] {
+        assert compute_scaled_safe_zones(bad_slot, 1080u32, 1920u32, 1.0, std_zones) is .None
+    }
+    assert build_viewport_draw_params_with_zoom_and_pan(
+        valid_slot,
+        [0.0, 0.0],
+        [400u32, 400u32],
+        [500u32, 0u32, 100u32, 100u32],
+        true,
+        1.0,
+        1080u32,
+        1920u32,
+        1.0,
+        [0.0, 0.0],
+    ) is .None
+}
+
+test "headless stage safe-zone toolbar toggle, HUD indicator non-shifting layout, and ES locale" {
+    let project = sz_make_solid_project(
+        "comp-social",
+        1080u32,
+        1920u32,
+        .Some(sz_preset_ext_json(
+            "9:16",
+            "Vertical Video (9:16)",
+            "9:16",
+            1080u32,
+            1920u32,
+            ["TikTok", "Instagram Reels", "YouTube Shorts"],
+            [0.05, 0.05, 0.90, 0.90],
+            [0.10, 0.10, 0.80, 0.80],
+        )),
+    )?
+    let stage = sz_stage_from_project(project, "/projects/ReelCut", "en", .EditorFirst)?
+    let off_tree = stage.tree()
+    assert off_tree.warnings == []
+    assert off_tree.find("canvas-gpu-viewport") is .Some(_)
+    let off_vp_rect = stage.get("canvas-gpu-viewport")?.rect
+    assert !stage.get(SAFE_ZONE_TOGGLE_BTN_KEY)?.selected
+    assert off_tree.find(SAFE_ZONE_INDICATOR_KEY) is .None
+
+    // Toggle ON via toolbar button
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"$SAFE_ZONE_TOGGLE_BTN_KEY\", \"hold\": 0.02}]")?
+    let on_tree = stage.tree()
+    assert on_tree.warnings == []
+    assert stage.get(SAFE_ZONE_TOGGLE_BTN_KEY)?.selected
+    assert on_tree.find(SAFE_ZONE_INDICATOR_KEY) is .Some(_)
+    // Toggling safe-zone guides ON must not resize or shift the GPU canvas viewport
+    assert stage.get("canvas-gpu-viewport")?.rect == off_vp_rect
+
+    let on_texts = sz_collect_tree_texts(on_tree)
+    assert on_texts.contains("9:16 Safe Zones")
+    assert on_texts.contains("Action 90%")
+    assert on_texts.contains("Title 80%")
+
+    // Switch to Spanish -> verifies localized toggle, indicator, action, and title legend labels
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"locale-btn-es\", \"hold\": 0.02}]")?
+    let es_tree = stage.tree()
+    assert es_tree.warnings == []
+    assert stage.get(SAFE_ZONE_TOGGLE_BTN_KEY)?.selected
+    assert es_tree.find(SAFE_ZONE_INDICATOR_KEY) is .Some(_)
+    let es_texts = sz_collect_tree_texts(es_tree)
+    assert es_texts.contains("Zonas seguras 9:16")
+    assert es_texts.contains("Acción 90%")
+    assert es_texts.contains("Título 80%")
+
+    // Toggle OFF again -> indicator disappears cleanly
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"$SAFE_ZONE_TOGGLE_BTN_KEY\", \"hold\": 0.02}]")?
+    let back_off = stage.tree()
+    assert back_off.warnings == []
+    assert !stage.get(SAFE_ZONE_TOGGLE_BTN_KEY)?.selected
+    assert back_off.find(SAFE_ZONE_INDICATOR_KEY) is .None
+}

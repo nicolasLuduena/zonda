@@ -1,9 +1,545 @@
-// Command family stub for E1: compositions, pages, deliverables, title, and project ext.
+// Command execution for Wave 3 E1: compositions, pages, deliverables, project title, and project ext,
+// ported from `crates/zonda-engine/src/bus.rs`.
 namespace zonda.engine
 
+/// Finds the ordered `Page` list of an existing static `Composition`.
+pub fn find_static_pages(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> Vec<zonda.doc.Page> fails { EngineError } {
+    let .Some(comp) = project.compositions.lookup(composition_id) else {
+        fail .NotFound { kind: "composition", id: composition_id.clone() }
+    }
+    match comp.body {
+        .Static { pages } => pages,
+        .Timed { .. } => fail .Doc(.InvalidField {
+            field: "composition_id",
+            reason: "page commands require a static composition",
+        }),
+    }
+}
+
+/// Replaces the `Page` list inside an existing static `Composition` in `project`.
+pub fn replace_static_pages(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    move pages: Vec<zonda.doc.Page>,
+) fails { EngineError } {
+    let .Some(comp) = project.compositions.lookup(composition_id) else {
+        fail .NotFound { kind: "composition", id: composition_id.clone() }
+    }
+    let updated = zonda.doc.Composition {
+        id: comp.id,
+        name: comp.name,
+        body: zonda.doc.CompositionKind.Static { pages: move pages },
+    }
+    project.compositions.insert(composition_id.clone(), move updated)
+}
+
+/// Returns the 0-based index of `page_id` in `pages`, or `EngineError.NotFound`.
+pub fn find_page_index(pages: Vec<zonda.doc.Page>, page_id: str) -> u64 fails { EngineError } {
+    for i in 0..pages.len() {
+        if pages[i].id == page_id { return i }
+    }
+    fail .NotFound { kind: "page", id: page_id.clone() }
+}
+
+/// True when any `Deliverable` in `project.deliverables` references `composition_id`.
+pub fn has_deliverable_referencing_composition(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> bool {
+    for key in project.deliverables.keys_view() {
+        if project.deliverables.get_view(key) is .Some(deliv) {
+            if deliv.composition_id == composition_id { return true }
+        }
+    }
+    false
+}
+
+/// Removes all `LayerVariableBinding` entries targeting `(composition_id, page_id)`.
+pub fn prune_variable_bindings_for_page(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    page_id: str,
+) {
+    let kept: Vec<zonda.doc.LayerVariableBinding> = Vec.with_capacity(project.variable_bindings.len())
+    for binding in project.variable_bindings {
+        if !(binding.composition_id == composition_id && binding.page_id == page_id) {
+            kept.push(binding.clone())
+        }
+    }
+    project.variable_bindings = move kept
+}
+
+/// Removes all `LayerVariableBinding` entries targeting `composition_id`.
+pub fn prune_variable_bindings_for_composition(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+) {
+    let kept: Vec<zonda.doc.LayerVariableBinding> = Vec.with_capacity(project.variable_bindings.len())
+    for binding in project.variable_bindings {
+        if binding.composition_id != composition_id {
+            kept.push(binding.clone())
+        }
+    }
+    project.variable_bindings = move kept
+}
+
+/// Executes one E1 command (`CreateComposition`, `CreateDeliverable`, `RenameDeliverable`,
+/// `RenamePage`, `AddPage`, `ReorderPage`, `ResizeComposition`, `SetProjectExt`, `RemovePage`,
+/// `SetPageBackground`, `SetProjectTitle`, `UpdateDeliverable`, `RemoveDeliverable`,
+/// `RemoveComposition`), returning `(forward_op, inverse_op)`.
 pub fn apply_pages_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+
+    match cmd {
+        .CreateComposition { composition } => {
+            if project.compositions.contains(composition.id) {
+                fail .DuplicateId {
+                    kind: "composition",
+                    id: composition.id.clone(),
+                }
+            }
+            try {
+                composition.validate_with_transcripts(project.media, project.transcripts)?
+            } catch {
+                e => fail .Doc(e),
+            }
+            let composition_id = composition.id.clone()
+            project.compositions.insert(composition_id.clone(), composition.clone())
+            (
+                zonda.proto.DiffOp.CompositionCreated { composition: composition.clone() },
+                zonda.proto.DiffOp.CompositionRemoved { composition_id: move composition_id },
+            )
+        },
+
+        .CreateDeliverable { deliverable } => {
+            if project.deliverables.contains(deliverable.id) {
+                fail .DuplicateId {
+                    kind: "deliverable",
+                    id: deliverable.id.clone(),
+                }
+            }
+            if !deliverable.copy_docs.is_empty() {
+                fail .Doc(.InvalidField {
+                    field: "deliverable.copy_docs",
+                    reason: "create_deliverable cannot attach copy_docs without file content; use CreateCopyDoc",
+                })
+            }
+            try { deliverable.validate(project.compositions)? } catch { e => fail .Doc(e) }
+            let deliverable_id = deliverable.id.clone()
+            project.deliverables.insert(deliverable_id.clone(), deliverable.clone())
+            (
+                zonda.proto.DiffOp.DeliverableCreated { deliverable: deliverable.clone() },
+                zonda.proto.DiffOp.DeliverableRemoved { deliverable_id: move deliverable_id },
+            )
+        },
+
+        .RenameDeliverable { deliverable_id, name } => {
+            try { zonda.doc.validate_label(name, "deliverable.name")? } catch { e => fail .Doc(e) }
+            let .Some(existing) = project.deliverables.lookup(deliverable_id) else {
+                fail .NotFound { kind: "deliverable", id: deliverable_id.clone() }
+            }
+            let old_name = existing.name.clone()
+            let updated = zonda.doc.Deliverable {
+                id: existing.id,
+                name: name.clone(),
+                composition_id: existing.composition_id,
+                format: existing.format,
+                width: existing.width,
+                height: existing.height,
+                copy_docs: existing.copy_docs,
+            }
+            project.deliverables.insert(deliverable_id.clone(), move updated)
+            (
+                zonda.proto.DiffOp.DeliverableRenamed {
+                    deliverable_id: deliverable_id.clone(),
+                    old_name: old_name.clone(),
+                    new_name: name.clone(),
+                },
+                zonda.proto.DiffOp.DeliverableRenamed {
+                    deliverable_id: deliverable_id.clone(),
+                    old_name: name.clone(),
+                    new_name: move old_name,
+                },
+            )
+        },
+
+        .RenamePage { composition_id, page_id, name } => {
+            try { zonda.doc.validate_label(name, "page.name")? } catch { e => fail .Doc(e) }
+            let pages = find_static_pages(project, composition_id)?
+            let idx = find_page_index(pages, page_id)?
+            let old_name = pages[idx].name.clone()
+            pages[idx].name = name.clone()
+            replace_static_pages(mut project, composition_id, move pages)?
+            (
+                zonda.proto.DiffOp.PageRenamed {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    old_name: old_name.clone(),
+                    new_name: name.clone(),
+                },
+                zonda.proto.DiffOp.PageRenamed {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    old_name: name.clone(),
+                    new_name: move old_name,
+                },
+            )
+        },
+
+        .AddPage { composition_id, page, index } => {
+            try { page.validate(project.media)? } catch { e => fail .Doc(e) }
+            let pages = find_static_pages(project, composition_id)?
+            if pages.len() >= zonda.doc.MAX_STATIC_PAGES {
+                fail .Doc(.InvalidField {
+                    field: "composition.pages",
+                    reason: "static composition exceeds maximum allowed pages",
+                })
+            }
+            for existing in pages {
+                if existing.id == page.id {
+                    fail .DuplicateId { kind: "page", id: page.id.clone() }
+                }
+            }
+            let len = pages.len()
+            let insert_idx = match index {
+                .Some(idx) => {
+                    if idx > len {
+                        fail .IndexOutOfBounds { index: idx, len }
+                    }
+                    idx
+                },
+                .None => len,
+            }
+            let page_id = page.id.clone()
+            try {
+                pages.insert(insert_idx, page.clone())?
+            } catch {
+                std.NotFound { .. } => fail .IndexOutOfBounds { index: insert_idx, len },
+            }
+            replace_static_pages(mut project, composition_id, move pages)?
+            (
+                zonda.proto.DiffOp.PageAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    page: page.clone(),
+                },
+                zonda.proto.DiffOp.PageRemoved {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    page_id: move page_id,
+                },
+            )
+        },
+
+        .ReorderPage { composition_id, page_id, to_index } => {
+            let pages = find_static_pages(project, composition_id)?
+            let from_index = find_page_index(pages, page_id)?
+            let len = pages.len()
+            if to_index >= len {
+                fail .IndexOutOfBounds { index: to_index, len }
+            }
+            try {
+                let moved = pages.remove(from_index)?
+                pages.insert(to_index, move moved)?
+            } catch {
+                std.NotFound { .. } => fail .IndexOutOfBounds { index: to_index, len },
+            }
+            replace_static_pages(mut project, composition_id, move pages)?
+            (
+                zonda.proto.DiffOp.PageReordered {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    from_index,
+                    to_index,
+                },
+                zonda.proto.DiffOp.PageReordered {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    from_index: to_index,
+                    to_index: from_index,
+                },
+            )
+        },
+
+        .ResizeComposition { composition_id, width, height } => {
+            let .Some(comp) = project.compositions.lookup(composition_id) else {
+                fail .NotFound { kind: "composition", id: composition_id.clone() }
+            }
+            let (old_dimensions, new_dimensions, updated_body) = match move comp.body {
+                .Static { pages } => {
+                    let old_pages: Vec<zonda.proto.PageDimensions> = Vec.with_capacity(pages.len())
+                    let new_pages: Vec<zonda.proto.PageDimensions> = Vec.with_capacity(pages.len())
+                    for page in mut pages {
+                        old_pages.push(zonda.proto.PageDimensions {
+                            page_id: page.id.clone(),
+                            width: page.width,
+                            height: page.height,
+                        })
+                        new_pages.push(zonda.proto.PageDimensions {
+                            page_id: page.id.clone(),
+                            width,
+                            height,
+                        })
+                        page.width = width
+                        page.height = height
+                    }
+                    (
+                        zonda.proto.CompositionDimensions.Static { pages: move old_pages },
+                        zonda.proto.CompositionDimensions.Static { pages: move new_pages },
+                        zonda.doc.CompositionKind.Static { pages: move pages },
+                    )
+                },
+                .Timed { timeline } => {
+                    let old_dims = zonda.proto.CompositionDimensions.Timed {
+                        width: timeline.width,
+                        height: timeline.height,
+                    }
+                    timeline.width = width
+                    timeline.height = height
+                    let new_dims = zonda.proto.CompositionDimensions.Timed { width, height }
+                    (
+                        move old_dims,
+                        move new_dims,
+                        zonda.doc.CompositionKind.Timed { timeline: move timeline },
+                    )
+                },
+            }
+            let updated_comp = zonda.doc.Composition {
+                id: comp.id,
+                name: comp.name,
+                body: move updated_body,
+            }
+            project.compositions.insert(composition_id.clone(), move updated_comp)
+            (
+                zonda.proto.DiffOp.CompositionResized {
+                    composition_id: composition_id.clone(),
+                    old_dimensions: old_dimensions.clone(),
+                    new_dimensions: new_dimensions.clone(),
+                },
+                zonda.proto.DiffOp.CompositionResized {
+                    composition_id: composition_id.clone(),
+                    old_dimensions: move new_dimensions,
+                    new_dimensions: move old_dimensions,
+                },
+            )
+        },
+
+        .SetProjectExt { r#namespace: ns, value } => {
+            let old_value = project.ext.lookup(ns)
+            match value {
+                .Some(new_val) => project.ext.insert(ns.clone(), new_val.clone()),
+                .None => {
+                    let _ = project.ext.remove(ns)
+                },
+            }
+            (
+                zonda.proto.DiffOp.ProjectExtUpdated {
+                    r#namespace: ns.clone(),
+                    old_value: old_value.clone(),
+                    new_value: value.clone(),
+                },
+                zonda.proto.DiffOp.ProjectExtUpdated {
+                    r#namespace: ns.clone(),
+                    old_value: value.clone(),
+                    new_value: move old_value,
+                },
+            )
+        },
+
+        .RemovePage { composition_id, page_id } => {
+            let pages = find_static_pages(project, composition_id)?
+            let index = find_page_index(pages, page_id)?
+            if pages.len() <= 1 {
+                fail .Doc(.InvalidField {
+                    field: "composition.pages",
+                    reason: "cannot remove the last remaining page from a static composition",
+                })
+            }
+            let has_pruned_bindings = for binding in project.variable_bindings {
+                if binding.composition_id == composition_id && binding.page_id == page_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            let before: Option<zonda.doc.Project> = if has_pruned_bindings {
+                .Some(project.clone())
+            } else {
+                .None
+            }
+            let len = pages.len()
+            let removed_page = try {
+                pages.remove(index)?
+            } catch {
+                std.NotFound { .. } => fail .IndexOutOfBounds { index, len },
+            }
+            replace_static_pages(mut project, composition_id, move pages)?
+            let inverse = match move before {
+                .Some(before_proj) => {
+                    prune_variable_bindings_for_page(mut project, composition_id, page_id)
+                    let after_proj = project.clone()
+                    zonda.proto.DiffOp.DocumentReplaced {
+                        previous: move after_proj,
+                        next: move before_proj,
+                        previous_copy_docs: Map.new(),
+                        next_copy_docs: Map.new(),
+                    }
+                },
+                .None => zonda.proto.DiffOp.PageAdded {
+                    composition_id: composition_id.clone(),
+                    index,
+                    page: move removed_page,
+                },
+            }
+            (
+                zonda.proto.DiffOp.PageRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    page_id: page_id.clone(),
+                },
+                move inverse,
+            )
+        },
+
+        .SetPageBackground { composition_id, page_id, background } => {
+            try { background.validate()? } catch { e => fail .Doc(e) }
+            let pages = find_static_pages(project, composition_id)?
+            let idx = find_page_index(pages, page_id)?
+            let old_background = pages[idx].background
+            pages[idx].background = background
+            replace_static_pages(mut project, composition_id, move pages)?
+            (
+                zonda.proto.DiffOp.PageBackgroundUpdated {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    old_background,
+                    new_background: background,
+                },
+                zonda.proto.DiffOp.PageBackgroundUpdated {
+                    composition_id: composition_id.clone(),
+                    page_id: page_id.clone(),
+                    old_background: background,
+                    new_background: old_background,
+                },
+            )
+        },
+
+        .SetProjectTitle { title } => {
+            try { zonda.doc.validate_label(title, "project.title")? } catch { e => fail .Doc(e) }
+            let old_title = project.title.clone()
+            project.title = title.clone()
+            (
+                zonda.proto.DiffOp.ProjectTitleUpdated {
+                    old_title: old_title.clone(),
+                    new_title: title.clone(),
+                },
+                zonda.proto.DiffOp.ProjectTitleUpdated {
+                    old_title: title.clone(),
+                    new_title: move old_title,
+                },
+            )
+        },
+
+        .UpdateDeliverable { deliverable_id, name, composition_id, format, width, height } => {
+            let .Some(old_deliverable) = project.deliverables.lookup(deliverable_id) else {
+                fail .NotFound { kind: "deliverable", id: deliverable_id.clone() }
+            }
+            let new_deliverable = old_deliverable.clone()
+            if name is .Some(n) { new_deliverable.name = n.clone() }
+            if composition_id is .Some(cid) { new_deliverable.composition_id = cid.clone() }
+            if format is .Some(f) { new_deliverable.format = f }
+            if width is .Some(w) { new_deliverable.width = w }
+            if height is .Some(h) { new_deliverable.height = h }
+            try { new_deliverable.validate(project.compositions)? } catch { e => fail .Doc(e) }
+            project.deliverables.insert(deliverable_id.clone(), new_deliverable.clone())
+            (
+                zonda.proto.DiffOp.DeliverableUpdated {
+                    deliverable_id: deliverable_id.clone(),
+                    old_deliverable: old_deliverable.clone(),
+                    new_deliverable: new_deliverable.clone(),
+                },
+                zonda.proto.DiffOp.DeliverableUpdated {
+                    deliverable_id: deliverable_id.clone(),
+                    old_deliverable: move new_deliverable,
+                    new_deliverable: move old_deliverable,
+                },
+            )
+        },
+
+        .RemoveDeliverable { deliverable_id } => {
+            let .Some(old_deliverable) = project.deliverables.remove(deliverable_id) else {
+                fail .NotFound { kind: "deliverable", id: deliverable_id.clone() }
+            }
+            (
+                zonda.proto.DiffOp.DeliverableRemoved {
+                    deliverable_id: deliverable_id.clone(),
+                },
+                zonda.proto.DiffOp.DeliverableCreated {
+                    deliverable: move old_deliverable,
+                },
+            )
+        },
+
+        .RemoveComposition { composition_id } => {
+            if !project.compositions.contains(composition_id) {
+                fail .NotFound { kind: "composition", id: composition_id.clone() }
+            }
+            if has_deliverable_referencing_composition(project, composition_id) {
+                fail .Doc(.InvalidField {
+                    field: "composition_id",
+                    reason: "cannot remove composition still referenced by a Deliverable",
+                })
+            }
+            let has_pruned_bindings = for binding in project.variable_bindings {
+                if binding.composition_id == composition_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            let has_audio_tracks = project.audio_tracks.contains(composition_id)
+            let has_timed_shapes = project.timed_shapes.contains(composition_id)
+            let before: Option<zonda.doc.Project> = if has_pruned_bindings || has_audio_tracks || has_timed_shapes {
+                .Some(project.clone())
+            } else {
+                .None
+            }
+            let .Some(composition) = project.compositions.remove(composition_id) else {
+                fail .NotFound { kind: "composition", id: composition_id.clone() }
+            }
+            let _ = project.audio_tracks.remove(composition_id)
+            let _ = project.timed_shapes.remove(composition_id)
+            prune_variable_bindings_for_composition(mut project, composition_id)
+            let inverse = match move before {
+                .Some(before_proj) => {
+                    let after_proj = project.clone()
+                    zonda.proto.DiffOp.DocumentReplaced {
+                        previous: move after_proj,
+                        next: move before_proj,
+                        previous_copy_docs: Map.new(),
+                        next_copy_docs: Map.new(),
+                    }
+                },
+                .None => zonda.proto.DiffOp.CompositionCreated {
+                    composition: move composition,
+                },
+            }
+            (
+                zonda.proto.DiffOp.CompositionRemoved {
+                    composition_id: composition_id.clone(),
+                },
+                move inverse,
+            )
+        },
+
+        other => fail .Unsupported {
+            reason: "command `${other.tag_name()}` is not handled by pages command family",
+        },
+    }
 }

@@ -1,0 +1,166 @@
+/// Unit tests translated from `crates/zonda-media/src/audio.rs` plus boundary/overflow coverage.
+namespace mix
+
+test "exact_48khz_tick_sample_conversions_have_zero_drift" {
+    let ms_list: Vec<i64> = [0i64, 1, 10, 33, 250, 500, 1_000, 60_000]
+    for ms in ms_list {
+        let ticks = zonda.time.Ticks.from_millis(ms)?
+        let samples = ticks_to_sample_floor(ticks, TARGET_AUDIO_SAMPLE_RATE)?
+        assert samples == ms.to_u64() * 48u64
+        let ceil_samples = ticks_to_sample_ceil(ticks, TARGET_AUDIO_SAMPLE_RATE)?
+        assert ceil_samples == samples
+        let roundtrip = sample_to_ticks(samples, TARGET_AUDIO_SAMPLE_RATE)?
+        assert roundtrip == ticks
+    }
+}
+
+test "soft_clip_is_linear_below_knee_and_strictly_bounded_for_hot_or_nan_inputs" {
+    assert std.f32.abs(soft_clip_sample(0.5) - 0.5f32) < 1e-6f32
+    assert std.f32.abs(soft_clip_sample(-0.9) + 0.9f32) < 1e-6f32
+    assert soft_clip_sample(std.f64.NAN) == 0.0f32
+    assert soft_clip_sample(std.f64.INFINITY) == 0.0f32
+    assert soft_clip_sample(std.f64.NEG_INFINITY) == 0.0f32
+
+    let hot = soft_clip_sample(12.0)
+    assert std.f32.is_finite(hot) && hot > 0.95f32 && hot <= 1.0f32
+    let neg_hot = soft_clip_sample(-12.0)
+    assert std.f32.is_finite(neg_hot) && neg_hot >= -1.0f32 && neg_hot < -0.95f32
+}
+
+test "ticks_to_sample_floor_ceil_signed_and_sample_to_ticks_boundaries" {
+    // Non-divisible tick values distinguish floor vs ceil.
+    let one_tick = zonda.time.Ticks.new(1)
+    assert ticks_to_sample_floor(one_tick, TARGET_AUDIO_SAMPLE_RATE)? == 0u64
+    assert ticks_to_sample_ceil(one_tick, TARGET_AUDIO_SAMPLE_RATE)? == 1u64
+    assert ticks_to_sample_signed_floor(zonda.time.Ticks.new(-1), TARGET_AUDIO_SAMPLE_RATE)? == -1i64
+    assert ticks_to_sample_signed_floor(zonda.time.Ticks.new(-14_700), TARGET_AUDIO_SAMPLE_RATE)? == -1i64
+    assert ticks_to_sample_signed_floor(zonda.time.Ticks.new(-14_701), TARGET_AUDIO_SAMPLE_RATE)? == -2i64
+
+    // Zero sample rate fails with Time(ZeroDenominator).
+    let zf = try ticks_to_sample_floor(zonda.time.ZERO, 0u32)
+    assert zf is .Err(MixError.Time(zonda.time.TimeError.ZeroDenominator))
+    let zc = try ticks_to_sample_ceil(zonda.time.ZERO, 0u32)
+    assert zc is .Err(MixError.Time(zonda.time.TimeError.ZeroDenominator))
+    let zs = try sample_to_ticks(0u64, 0u32)
+    assert zs is .Err(MixError.Time(zonda.time.TimeError.ZeroDenominator))
+    let zsf = try ticks_to_sample_signed_floor(zonda.time.ZERO, 0u32)
+    assert zsf is .Err(MixError.Time(zonda.time.TimeError.ZeroDenominator))
+
+    // Negative ticks fail on unsigned floor/ceil.
+    let nf = try ticks_to_sample_floor(zonda.time.Ticks.new(-10), TARGET_AUDIO_SAMPLE_RATE)
+    assert nf is .Err(MixError.Time(zonda.time.TimeError.NegativeDuration { .. }))
+    let nc = try ticks_to_sample_ceil(zonda.time.Ticks.new(-10), TARGET_AUDIO_SAMPLE_RATE)
+    assert nc is .Err(MixError.Time(zonda.time.TimeError.NegativeDuration { .. }))
+
+    // Overflow on sample_to_ticks.
+    let ov = try sample_to_ticks(std.u64.MAX, TARGET_AUDIO_SAMPLE_RATE)
+    assert ov is .Err(MixError.Time(zonda.time.TimeError.Overflow))
+}
+
+test "stereo_pcm_buffer_silence_duration_rms_and_validation" {
+    let bad_sr = try StereoPcmBuffer.new_silence(0u32, 100u64)
+    assert bad_sr is .Err(MixError.EncodeFailed { .. })
+
+    let too_big = try StereoPcmBuffer.new_silence(TARGET_AUDIO_SAMPLE_RATE, MAX_AUDIO_MIX_SAMPLES + 1u64)
+    assert too_big is .Err(MixError.EncodeFailed { .. })
+
+    let sil = StereoPcmBuffer.new_silence(TARGET_AUDIO_SAMPLE_RATE, 48_000u64)?
+    assert sil.frame_count() == 48_000u64
+    assert sil.duration()? == zonda.time.Ticks.from_seconds(1)?
+    assert sil.peak_abs() == 0.0f32
+    assert sil.rms_in_range(zonda.time.ZERO, zonda.time.Ticks.from_seconds(1)?)? == 0.0
+
+    // Invalid ranges for rms_in_range.
+    let bad_neg = try sil.rms_in_range(zonda.time.Ticks.new(-1), zonda.time.ZERO)
+    assert bad_neg is .Err(MixError.Time(zonda.time.TimeError.InvalidRange { .. }))
+    let bad_rev = try sil.rms_in_range(zonda.time.Ticks.from_millis(200)?, zonda.time.Ticks.from_millis(100)?)
+    assert bad_rev is .Err(MixError.Time(zonda.time.TimeError.InvalidRange { .. }))
+}
+
+test "mix_pcm_clips_rejects_invalid_inputs_and_handles_fractional_speeds" {
+    let one_s = zonda.time.Ticks.from_seconds(1)?
+    let rate_one = zonda.time.Rational.new(1, 1)?
+    let rate_half = zonda.time.Rational.new(1, 2)?
+    let rate_1p5 = zonda.time.Rational.new(3, 2)?
+
+    // Non-positive duration fails.
+    let r_zero = try mix_pcm_clips(zonda.time.ZERO, [])
+    assert r_zero is .Err(MixError.EncodeFailed { .. })
+
+    // Wrong sample rate fails.
+    let wrong_sr = StereoPcmBuffer.new_silence(44_100u32, 100u64)?
+    let r_sr = try mix_pcm_clips(one_s, [PcmMixClip {
+        pcm: move wrong_sr,
+        timeline_in: zonda.time.ZERO,
+        duration: one_s,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_one,
+        gain: 1.0f32,
+    }])
+    assert r_sr is .Err(MixError.EncodeFailed { .. })
+
+    // Odd sample count fails.
+    let odd_buf = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: [0.0f32, 0.0f32, 0.0f32] }
+    let r_odd = try mix_pcm_clips(one_s, [PcmMixClip {
+        pcm: move odd_buf,
+        timeline_in: zonda.time.ZERO,
+        duration: one_s,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_one,
+        gain: 1.0f32,
+    }])
+    assert r_odd is .Err(MixError.EncodeFailed { .. })
+
+    // Linear ramp buffer tested at 0.5x and 1.5x fractional speeds.
+    let ramp: Vec<f32> = []
+    for f in 0..4800u64 {
+        let v = (f.to_f64() / 4800.0 * 0.8).to_f32()
+        ramp.push(v)
+        ramp.push(-v)
+    }
+    let ramp_buf = StereoPcmBuffer { sample_rate: TARGET_AUDIO_SAMPLE_RATE, samples: move ramp }
+    let hundred_ms = zonda.time.Ticks.from_millis(100)?
+
+    let half_mixed = mix_pcm_clips(hundred_ms, [PcmMixClip {
+        pcm: ramp_buf.dup(),
+        timeline_in: zonda.time.ZERO,
+        duration: hundred_ms,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_half,
+        gain: 1.0f32,
+    }])?
+    // Frame 1 at 0.5x interpolates halfway between src frame 0 and src frame 1.
+    let expected_l1 = (0.5f64 / 4800.0f64 * 0.8f64).to_f32()
+    assert std.f32.abs(half_mixed.samples[2] - expected_l1) < 1e-6f32
+    assert std.f32.abs(half_mixed.samples[3] + expected_l1) < 1e-6f32
+
+    let fast_mixed = mix_pcm_clips(hundred_ms, [PcmMixClip {
+        pcm: ramp_buf,
+        timeline_in: zonda.time.ZERO,
+        duration: hundred_ms,
+        source_in: zonda.time.ZERO,
+        playback_rate: rate_1p5,
+        gain: 0.5f32,
+    }])?
+    // Frame 1 at 1.5x reads src frame 1.5, scaled by 0.5.
+    let expected_fast_l1 = (1.5f64 / 4800.0f64 * 0.8f64 * 0.5f64).to_f32()
+    assert std.f32.abs(fast_mixed.samples[2] - expected_fast_l1) < 1e-6f32
+}
+
+test "decode_audio_pcm_range_validates_negative_and_zero_args" {
+    provide { MixFfi } {
+        let r1 = try decode_audio_pcm_range_48k_stereo(
+            "/nonexistent.wav",
+            zonda.time.Ticks.new(-1),
+            zonda.time.Ticks.from_millis(100)?,
+        )
+        assert r1 is .Err(MixError.Time(zonda.time.TimeError.NegativeDuration { .. }))
+
+        let r2 = try decode_audio_pcm_range_48k_stereo(
+            "/nonexistent.wav",
+            zonda.time.ZERO,
+            zonda.time.ZERO,
+        )
+        assert r2 is .Err(MixError.Time(zonda.time.TimeError.NegativeDuration { .. }))
+    }
+}

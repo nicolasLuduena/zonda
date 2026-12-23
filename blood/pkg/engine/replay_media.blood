@@ -1,11 +1,348 @@
-// Replay stub for smart media, audio track/clip, and timed shape diffs (Wave 3 E4).
+// Replay execution for SmartMedia, audio tracks/clips, and timed shape diffs (Phase 2 E4),
+// ported from `crates/zonda-engine/src/bus.rs:4267-4303,4555-4798,4830-4925`.
 namespace zonda.engine
 
 pub fn replay_media_op(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     op: zonda.proto.DiffOp,
 ) fails { EngineError } {
-    fail .Unsupported {
-        reason: "replay for media/sound/timed-shape diff operation `${op.op_tag()}` is not yet implemented",
+    try { op.validate()? } catch { e => fail .Proto(e) }
+    match op {
+        .SmartMediaAdded { media } => {
+            try { media.validate()? } catch { e => fail .Doc(e) }
+            if project.media.contains(media.id) {
+                fail .CorruptHistory {
+                    reason: "cannot replay SmartMediaAdded: smart media id already exists",
+                }
+            }
+            project.media.insert(media.id.clone(), media.clone())
+        },
+        .SmartMediaRemoved { media_id } => {
+            if project.media.remove(media_id) is .None {
+                fail .CorruptHistory {
+                    reason: "cannot replay SmartMediaRemoved: smart media record not found",
+                }
+            }
+        },
+        .SmartMediaUpdated { old_media, new_media } => {
+            let .Some(existing) = project.media.lookup(old_media.id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay SmartMediaUpdated: smart media record not found",
+                }
+            }
+            if existing != old_media {
+                fail .CorruptHistory {
+                    reason: "cannot replay SmartMediaUpdated: current smart media record diverged",
+                }
+            }
+            project.media.insert(old_media.id.clone(), new_media.clone())
+        },
+        .AudioTrackAdded { composition_id, index, track } => {
+            let duration = try {
+                e4_timeline_duration(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackAdded: timed composition not found",
+                },
+            }
+            e4_validate_audio_track_dynamic(project, track, duration)?
+            if e4_composition_has_track_id(project, composition_id, track.id) {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackAdded: track id already exists",
+                }
+            }
+            for clip in track.clips {
+                if e4_composition_has_clip_id(project, composition_id, clip.id) {
+                    fail .CorruptHistory {
+                        reason: "cannot replay AudioTrackAdded: clip id already exists",
+                    }
+                }
+            }
+            let existing = project.audio_tracks_for(composition_id)
+            if index > existing.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackAdded: insertion index out of bounds",
+                }
+            }
+            let updated = e4_insert_audio_track(existing, index, track.clone())
+            project.audio_tracks.insert(composition_id.clone(), move updated)
+        },
+        .AudioTrackUpdated { composition_id, track_id, old_track, new_track } => {
+            let duration = try {
+                e4_timeline_duration(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: timed composition not found",
+                },
+            }
+            e4_validate_audio_track_dynamic(project, new_track, duration)?
+            let .Some(tracks) = project.audio_tracks.lookup(composition_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: audio tracks not found",
+                }
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..tracks.len() {
+                if tracks[i].id == track_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: track not found",
+                }
+            }
+            if tracks[idx] != old_track {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackUpdated: current track state diverged",
+                }
+            }
+            tracks[idx] = new_track.clone()
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+        },
+        .AudioTrackRemoved { composition_id, index, track } => {
+            let .Some(tracks) = project.audio_tracks.lookup(composition_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackRemoved: audio tracks not found",
+                }
+            }
+            if index >= tracks.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackRemoved: index out of bounds",
+                }
+            }
+            if tracks[index] != track {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioTrackRemoved: track at index diverged",
+                }
+            }
+            let (_, remaining) = e4_remove_audio_track(tracks, index)
+            if remaining.is_empty() {
+                let _ = project.audio_tracks.remove(composition_id)
+            } else {
+                project.audio_tracks.insert(composition_id.clone(), move remaining)
+            }
+        },
+        .AudioClipAdded { composition_id, track_id, index, clip } => {
+            let duration = try {
+                e4_timeline_duration(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: timed composition not found",
+                },
+            }
+            if e4_composition_has_clip_id(project, composition_id, clip.id) {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: clip id already exists",
+                }
+            }
+            e4_validate_audio_clip_dynamic(project, clip, duration)?
+            let track_index = try {
+                e4_find_audio_track_index(project, composition_id, track_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: audio track not found",
+                },
+            }
+            let clip_range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: audio track not found",
+                }
+            }
+            let track = tracks[track_index].clone()
+            if index > track.clips.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipAdded: insertion index out of bounds",
+                }
+            }
+            for existing in track.clips {
+                let existing_range = try { existing.timeline_range()? } catch { e => fail .Doc(e) }
+                if existing_range.intersects(clip_range) {
+                    fail .CorruptHistory {
+                        reason: "cannot replay AudioClipAdded: clip overlaps existing clip",
+                    }
+                }
+            }
+            track.clips = e4_insert_audio_clip(track.clips, index, clip.clone())
+            tracks[track_index] = move track
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+        },
+        .AudioClipUpdated { composition_id, track_id, clip_id, old_clip, new_clip } => {
+            let duration = try {
+                e4_timeline_duration(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: timed composition not found",
+                },
+            }
+            e4_validate_audio_clip_dynamic(project, new_clip, duration)?
+            let track_index = try {
+                e4_find_audio_track_index(project, composition_id, track_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: audio track not found",
+                },
+            }
+            let new_range = try { new_clip.timeline_range()? } catch { e => fail .Doc(e) }
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: audio track not found",
+                }
+            }
+            let track = tracks[track_index].clone()
+            for existing in track.clips {
+                if existing.id == clip_id { continue }
+                let existing_range = try { existing.timeline_range()? } catch { e => fail .Doc(e) }
+                if existing_range.intersects(new_range) {
+                    fail .CorruptHistory {
+                        reason: "cannot replay AudioClipUpdated: clip overlaps existing clip",
+                    }
+                }
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..track.clips.len() {
+                if track.clips[i].id == clip_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(clip_idx) = found_idx else {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: clip not found",
+                }
+            }
+            if track.clips[clip_idx] != old_clip {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipUpdated: current clip state diverged",
+                }
+            }
+            track.clips[clip_idx] = new_clip.clone()
+            tracks[track_index] = move track
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+        },
+        .AudioClipRemoved { composition_id, track_id, index, clip } => {
+            let track_index = try {
+                e4_find_audio_track_index(project, composition_id, track_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: audio track not found",
+                },
+            }
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: audio track not found",
+                }
+            }
+            let track = tracks[track_index].clone()
+            if index >= track.clips.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: index out of bounds",
+                }
+            }
+            if track.clips[index] != clip {
+                fail .CorruptHistory {
+                    reason: "cannot replay AudioClipRemoved: clip at index diverged",
+                }
+            }
+            let (_, remaining_clips) = e4_remove_audio_clip(track.clips, index)
+            track.clips = move remaining_clips
+            tracks[track_index] = move track
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+        },
+        .TimedShapeAdded { composition_id, index, shape_layer } => {
+            let duration = try {
+                e4_timeline_duration(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: timed composition not found",
+                },
+            }
+            try { let _ = shape_layer.validate(duration, project.variables)? } catch { e => fail .Doc(e) }
+            let existing = project.timed_shapes_for(composition_id)
+            if existing.len() >= zonda.doc.MAX_TIMED_SHAPES_PER_COMPOSITION {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: exceeds maximum timed shapes",
+                }
+            }
+            for s in existing {
+                if s.id == shape_layer.id {
+                    fail .CorruptHistory {
+                        reason: "cannot replay TimedShapeAdded: shape id already exists",
+                    }
+                }
+            }
+            if index > existing.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeAdded: insertion index out of bounds",
+                }
+            }
+            let updated = e4_insert_timed_shape(existing, index, shape_layer.clone())
+            project.timed_shapes.insert(composition_id.clone(), move updated)
+        },
+        .TimedShapeUpdated { composition_id, shape_id, old_shape, new_shape } => {
+            let duration = try {
+                e4_timeline_duration(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: timed composition not found",
+                },
+            }
+            try { let _ = new_shape.validate(duration, project.variables)? } catch { e => fail .Doc(e) }
+            let .Some(shapes) = project.timed_shapes.lookup(composition_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: timed shapes not found",
+                }
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..shapes.len() {
+                if shapes[i].id == shape_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(idx) = found_idx else {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: timed shape not found",
+                }
+            }
+            if shapes[idx] != old_shape {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeUpdated: current shape state diverged",
+                }
+            }
+            shapes[idx] = new_shape.clone()
+            project.timed_shapes.insert(composition_id.clone(), move shapes)
+        },
+        .TimedShapeRemoved { composition_id, index, shape_layer } => {
+            let .Some(shapes) = project.timed_shapes.lookup(composition_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeRemoved: timed shapes not found",
+                }
+            }
+            if index >= shapes.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeRemoved: index out of bounds",
+                }
+            }
+            if shapes[index] != shape_layer {
+                fail .CorruptHistory {
+                    reason: "cannot replay TimedShapeRemoved: shape at index diverged",
+                }
+            }
+            let (_, remaining) = e4_remove_timed_shape(shapes, index)
+            if remaining.is_empty() {
+                let _ = project.timed_shapes.remove(composition_id)
+            } else {
+                project.timed_shapes.insert(composition_id.clone(), move remaining)
+            }
+        },
+        other => fail .Unsupported {
+            reason: "replay for media/sound/timed-shape diff operation `${other.op_tag()}` is not yet implemented",
+        },
     }
 }

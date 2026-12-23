@@ -1,0 +1,260 @@
+/// Export output path formatting, fail-closed reveal validation, and host OS file reveal,
+/// ported from `crates/zonda-ui/src/export.rs`.
+namespace zonda_ui.panels.export
+
+priv fn has_nul_or_backslash(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == '\\' { return true }
+    }
+    false
+}
+
+/// Splits a path into its POSIX components without dropping `.` or `..` (so callers can reject them).
+priv fn raw_components(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        out.push("${path[start..i]}")
+    }
+    out
+}
+
+/// Component-wise `Path::strip_prefix`, requiring both paths to share absolute vs relative kind
+/// and never collapsing `..`.
+priv fn strip_prefix_raw(path: str, base: str) -> Option<Vec<str>> {
+    if path.starts_with("/") != base.starts_with("/") { return .None }
+    let p_segs = raw_components(path)
+    let b_segs = raw_components(base)
+    if b_segs.len() > p_segs.len() { return .None }
+    for i in 0..b_segs.len() {
+        if p_segs[i] != b_segs[i] { return .None }
+    }
+    let rel: Vec<str> = []
+    for i in b_segs.len()..p_segs.len() {
+        rel.push(p_segs[i].clone())
+    }
+    .Some(move rel)
+}
+
+priv fn join_posix(base: str, child: str) -> str {
+    if base == "" { return child.clone() }
+    if base == "/" { return "/$child" }
+    let end = base.len()
+    while end > 1 && base.byte(end - 1) == '/' { end -= 1 }
+    "${base[..end]}/$child"
+}
+
+priv fn path_is_strictly_inside(path: str, root: str) -> bool {
+    let .Some(rel) = strip_prefix_raw(path, root) else { return false }
+    !rel.is_empty()
+}
+
+priv fn validate_normal_export_rel(rel: Vec<str>) -> Option<str> {
+    if rel.len() < 2 { return .None }
+    if rel[0] != zonda.doc.EXPORTS_DIR_NAME { return .None }
+    for seg in rel {
+        if seg.is_empty() || seg == "." || seg == ".." || has_nul_or_backslash(seg) {
+            return .None
+        }
+    }
+    .Some(std.text.join(rel, "/"))
+}
+
+/// Formats an export file path strictly inside `<project_dir>/exports/` as a deterministic
+/// POSIX relative display string (`exports/<rel>`), rejecting traversal or outside paths.
+///
+/// Checks the lexical prefix first (zero syscalls in the common case) and falls back to
+/// `std.sys.Fs.resolve` when `project_dir` and `output_path` differ by an alias prefix.
+pub fn display_export_path_fs(project_dir: str, output_path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(project_dir)).is_err() { return .None }
+    if (try zonda.doc.validate_no_traversal_str(output_path)).is_err() { return .None }
+
+    if strip_prefix_raw(output_path, project_dir) is .Some(rel) {
+        return validate_normal_export_rel(rel)
+    }
+
+    let canon_proj_res = try std.sys.Fs.resolve(project_dir)
+    let .Ok(canon_proj) = canon_proj_res else { return .None }
+    if strip_prefix_raw(output_path, canon_proj) is .Some(rel) {
+        return validate_normal_export_rel(rel)
+    }
+
+    let canon_out_res = try std.sys.Fs.resolve(output_path)
+    let .Ok(canon_out) = canon_out_res else { return .None }
+    let .Some(rel) = strip_prefix_raw(canon_out, canon_proj) else { return .None }
+    validate_normal_export_rel(rel)
+}
+
+/// Pure lexical export path formatter for UI rendering (zero syscalls, no `std.sys.Fs` needed).
+/// Accepts paths lexically anchored under `<project_dir>/exports/` with no traversal components.
+pub fn display_export_path(project_dir: str, output_path: str) -> Option<str> {
+    if (try zonda.doc.validate_no_traversal_str(project_dir)).is_err() { return .None }
+    if (try zonda.doc.validate_no_traversal_str(output_path)).is_err() { return .None }
+    let .Some(rel) = strip_prefix_raw(output_path, project_dir) else { return .None }
+    validate_normal_export_rel(rel)
+}
+
+/// Validates that `output_path` is an existing, non-symlink regular file strictly within the
+/// canonical `<project_dir>/exports/` directory, returning its canonical path on success.
+pub fn validate_reveal_export_path(project_dir: str, output_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    if (try zonda.doc.validate_no_traversal_str(project_dir)) is .Err(e) {
+        return .Err("$e")
+    }
+    if (try zonda.doc.validate_no_traversal_str(output_path)) is .Err(e) {
+        return .Err("$e")
+    }
+
+    let canon_proj_res = try std.sys.Fs.resolve(project_dir)
+    let canonical_project = match move canon_proj_res {
+        .Ok(p) => p,
+        .Err(e) => return .Err("failed to canonicalize project directory: ${e.kind}"),
+    }
+    let proj_stat_res = try std.sys.Fs.stat(canonical_project)
+    match proj_stat_res {
+        .Ok(st) => if !(st.kind is .Dir) { return .Err("project path is not a directory") },
+        .Err(e) => return .Err("failed to inspect project directory: ${e.kind}"),
+    }
+
+    // Reject `<project>/exports` itself when it is a symlink (blocks intra-project symlinks such
+    // as `exports -> .` or `exports -> assets` that would otherwise pass prefix checks).
+    let exports_entry = join_posix(canonical_project, zonda.doc.EXPORTS_DIR_NAME)
+    let exports_meta_res = try std.sys.Fs.stat(exports_entry)
+    match exports_meta_res {
+        .Ok(st) => if st.kind is .Symlink { return .Err("symlink exports/ directory rejected") },
+        .Err(e) => return .Err("project exports/ directory unavailable: ${e.kind}"),
+    }
+
+    let verified_res = try zonda.doc.verify_existing_child_within_root(canonical_project, zonda.doc.EXPORTS_DIR_NAME)
+    let canonical_exports = match move verified_res {
+        .Ok(.Some(p)) => p,
+        .Ok(.None) => return .Err("project exports/ directory does not exist"),
+        .Err(e) => return .Err("$e"),
+    }
+    let exp_stat_res = try std.sys.Fs.stat(canonical_exports)
+    match exp_stat_res {
+        .Ok(st) => if !(st.kind is .Dir) { return .Err("project exports/ path is not a directory") },
+        .Err(e) => return .Err("project exports/ directory unavailable: ${e.kind}"),
+    }
+
+    let meta_res = try std.sys.Fs.stat(output_path)
+    match meta_res {
+        .Ok(st) => {
+            if st.kind is .Symlink { return .Err("symlink export target rejected") }
+            if !(st.kind is .File) { return .Err("export target is not a regular file") }
+        },
+        .Err(e) => return .Err("export output file unavailable: ${e.kind}"),
+    }
+
+    let canon_out_res = try std.sys.Fs.resolve(output_path)
+    let canonical_out = match move canon_out_res {
+        .Ok(p) => p,
+        .Err(e) => return .Err("failed to canonicalize export output path: ${e.kind}"),
+    }
+    if !path_is_strictly_inside(canonical_out, canonical_exports) {
+        return .Err("export target escapes <project>/exports/")
+    }
+
+    // Fail closed unless `output_path` is lexically anchored under `<project>/exports/`, then
+    // verify no intermediate path segment under `<project>/exports/` is a symlink.
+    let raw_exports = join_posix(project_dir, zonda.doc.EXPORTS_DIR_NAME)
+    let rel_under_exports: Option<Vec<str>> = match strip_prefix_raw(output_path, canonical_exports) {
+        .Some(r) => .Some(move r),
+        .None => strip_prefix_raw(output_path, raw_exports),
+    }
+    let .Some(segments) = move rel_under_exports else {
+        return .Err("export target must be anchored under <project>/exports/")
+    }
+    if segments.is_empty() {
+        return .Err("export target escapes <project>/exports/")
+    }
+
+    let cursor = canonical_exports.clone()
+    for seg in segments {
+        if seg.is_empty() || seg == "." || seg == ".." || has_nul_or_backslash(seg) {
+            return .Err("export target contains forbidden path component")
+        }
+        cursor = join_posix(cursor, seg)
+        let seg_res = try std.sys.Fs.stat(cursor)
+        match seg_res {
+            .Ok(st) => if st.kind is .Symlink { return .Err("symlink segment inside exports/ rejected") },
+            .Err(e) => return .Err("failed to inspect export path segment: ${e.kind}"),
+        }
+    }
+
+    .Ok(move canonical_out)
+}
+
+/// Launches the host OS file browser pointing at a validated canonical export output path.
+/// Only called in interactive desktop windows (skipped in headless verification).
+pub fn reveal_export_path_in_os(canonical_path: str) -> Result<(), str> needs { std.sys.Process } {
+    let parent_res = try std.path.parent(canonical_path)
+    let target = match move parent_res {
+        .Ok(p) => p,
+        .Err(_) => canonical_path.clone(),
+    }
+    let cmd = std.sys.Command {
+        program: "xdg-open",
+        args: [target],
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawned = try std.sys.spawn_io(cmd, opts)
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => return .Err("failed to launch xdg-open: ${e.kind}"),
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => .Ok(()),
+        .Err(derr) => {
+            let std.sys.IoDetachError { child: failed_child, error: _ } = move derr
+            std.sys.IoChild.abort(move failed_child)
+            .Err("failed to detach xdg-open process")
+        },
+    }
+}
+
+/// Validates `raw_path` strictly under `<project_dir>/exports/`, launches the host OS file
+/// browser when `!headless`, and returns the relative display path (`exports/<rel>`) or an error.
+pub fn reveal_export_output(project_dir: str, raw_path: str, headless: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    match validate_reveal_export_path(project_dir, raw_path) {
+        .Ok(canonical_path) => {
+            if !headless {
+                if reveal_export_path_in_os(canonical_path) is .Err(reason) {
+                    return .Err(reason)
+                }
+            }
+            let shown = display_export_path_fs(project_dir, canonical_path) ?? "exports/"
+            .Ok(move shown)
+        }
+        .Err(reason) => .Err(reason),
+    }
+}
+
+/// Validates `raw_path` strictly under `<project_dir>/exports/` without spawning a host OS browser
+/// (used by callers without `std.sys.Process` capability).
+pub fn reveal_export_output_headless(project_dir: str, raw_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    match validate_reveal_export_path(project_dir, raw_path) {
+        .Ok(canonical_path) => {
+            let shown = display_export_path_fs(project_dir, canonical_path) ?? "exports/"
+            .Ok(move shown)
+        }
+        .Err(reason) => .Err(reason),
+    }
+}

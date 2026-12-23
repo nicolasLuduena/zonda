@@ -1,0 +1,297 @@
+/// Stateful controller for the Studio Export drawer: deliverable selection, per-deliverable format
+/// profile overrides (defaulting saved `"pdf"` deliverables to `Png` without mutating `zonda.json`),
+/// monotonic bounded tracked jobs, and reveal status.
+namespace zonda_ui.panels.export
+
+pub fn deliverable_target_kind(project: zonda.doc.Project, deliverable_id: str) -> Option<ExportTargetKind> {
+    let .Some(deliv) = project.deliverables.get_view(deliverable_id) else { return .None }
+    let .Some(comp) = project.compositions.get_view(deliv.composition_id) else { return .None }
+    .Some(ExportTargetKind.from_composition_kind(comp.body))
+}
+
+/// Resolves the initial UI profile for a deliverable.
+/// If the deliverable's saved `zonda.json` format is `"pdf"` (#212 dropped) or incompatible with
+/// its composition kind, falls back to `ExportProfile.default_for_kind(kind)` (`Png` for static,
+/// `Mp4H264Aac` for timed) while leaving the saved `Deliverable.format` untouched.
+pub fn default_profile_for_deliverable(project: zonda.doc.Project, deliverable_id: str) -> Option<ExportProfile> {
+    let .Some(deliv) = project.deliverables.get_view(deliverable_id) else { return .None }
+    let .Some(kind) = deliverable_target_kind(project, deliverable_id) else { return .None }
+    if ExportProfile.from_format(deliv.format) is .Some(candidate) && candidate.is_compatible_with(kind) {
+        .Some(candidate)
+    } else {
+        .Some(ExportProfile.default_for_kind(kind))
+    }
+}
+
+/// Sorted deliverable IDs matching Rust's `BTreeMap` iteration order.
+pub fn sorted_deliverable_ids(project: zonda.doc.Project) -> Vec<str> {
+    let ids = project.deliverables.keys()
+    ids.sort()
+    ids
+}
+
+/// Export drawer panel state. Every field has a default so `zonda_ui.Panels` constructs it cleanly.
+pub struct State {
+    pub open: bool = false
+    pub focused_deliverable_id: Option<str> = .None
+    pub selected_deliverables: Set<str> = Set.new()
+    pub selected_profiles: Map<str, ExportProfile> = Map.new()
+    pub jobs: Vec<ExportJobRecord> = []
+    pub reveal_status: Option<RevealStatus> = .None
+    /// True once the user has explicitly modified focus or selection for the current project.
+    pub user_interacted: bool = false
+    /// Project directory for which `/v1/exports/list` has already been requested in the current session.
+    pub listed_project_dir: Option<str> = .None
+}
+
+fn State.close_drawer(mut s: State) {
+    s.open = false
+    s.reveal_status = .None
+}
+
+pub fn State.clear_for_project_switch(mut s: State) {
+    s.focused_deliverable_id = .None
+    s.selected_deliverables.clear()
+    s.selected_profiles.clear()
+    s.jobs.clear()
+    s.reveal_status = .None
+    s.user_interacted = false
+    s.listed_project_dir = .None
+}
+
+pub fn State.sync_with_project(mut s: State, project: zonda.doc.Project, active_deliverable_id: Option<str>) {
+    // Drop deliverables that no longer exist in the active project mirror.
+    let kept_sel: Set<str> = Set.new()
+    for id in s.selected_deliverables.items_view() {
+        if project.deliverables.contains(id) {
+            let _ = kept_sel.insert(id.clone())
+        }
+    }
+    s.selected_deliverables = move kept_sel
+
+    let kept_prof: Map<str, ExportProfile> = Map.new()
+    for id in s.selected_profiles.keys() {
+        if project.deliverables.contains(id) && s.selected_profiles.get_cloned(id) is .Some(prof) {
+            kept_prof.insert(id.clone(), prof)
+        }
+    }
+    s.selected_profiles = move kept_prof
+
+    let sorted_ids = sorted_deliverable_ids(project)
+
+    // Ensure every deliverable has a compatible profile entry.
+    for deliv_id in sorted_ids {
+        if deliverable_target_kind(project, deliv_id) is .Some(kind) {
+            let keep_existing = s.selected_profiles.get_cloned(deliv_id) is .Some(p) && p.is_compatible_with(kind)
+            if !keep_existing && default_profile_for_deliverable(project, deliv_id) is .Some(default_prof) {
+                s.selected_profiles.insert(deliv_id.clone(), default_prof)
+            }
+        }
+    }
+
+    // Resolve focused deliverable.
+    let keep_focus = s.focused_deliverable_id is .Some(id) && project.deliverables.contains(id)
+    if !keep_focus {
+        let preferred: Option<str> = if active_deliverable_id is .Some(id) && project.deliverables.contains(id) {
+            .Some(id.clone())
+        } else if !sorted_ids.is_empty() {
+            .Some(sorted_ids[0].clone())
+        } else {
+            .None
+        }
+        s.focused_deliverable_id = move preferred
+    }
+
+    // Default-select the focused deliverable if nothing is currently selected.
+    if s.selected_deliverables.is_empty() && s.focused_deliverable_id is .Some(focused) {
+        let _ = s.selected_deliverables.insert(focused.clone())
+    }
+}
+
+/// Computes the effective focused deliverable ID without mutating state (handles the case where
+/// the user changed the active deliverable in the workspace before interacting with the drawer).
+pub fn State.effective_focused_id(s: State, project: zonda.doc.Project, active_deliverable_id: Option<str>) -> Option<str> {
+    if s.user_interacted && s.focused_deliverable_id is .Some(id) && project.deliverables.contains(id) {
+        return .Some(id.clone())
+    }
+    if !s.user_interacted && active_deliverable_id is .Some(id) && project.deliverables.contains(id) {
+        return .Some(id.clone())
+    }
+    if s.focused_deliverable_id is .Some(id) && project.deliverables.contains(id) {
+        return .Some(id.clone())
+    }
+    let ids = sorted_deliverable_ids(project)
+    if !ids.is_empty() { .Some(ids[0].clone()) } else { .None }
+}
+
+/// Whether `deliverable_id` is effectively selected for export in the current view.
+pub fn State.effective_is_selected(s: State, deliverable_id: str, project: zonda.doc.Project, active_deliverable_id: Option<str>) -> bool {
+    if !s.user_interacted {
+        return s.effective_focused_id(project, active_deliverable_id) == .Some(deliverable_id.clone())
+    }
+    s.is_deliverable_selected(deliverable_id)
+}
+
+/// Effective planned exports in sorted deliverable ID order.
+pub fn State.effective_planned_exports(s: State, project: zonda.doc.Project, active_deliverable_id: Option<str>) -> Vec<(str, ExportProfile)> {
+    if !s.user_interacted {
+        let out: Vec<(str, ExportProfile)> = []
+        if s.effective_focused_id(project, active_deliverable_id) is .Some(id) {
+            if s.profile_for_deliverable(id, project) is .Some(prof) {
+                out.push((id, prof))
+            }
+        }
+        return out
+    }
+    s.planned_exports(project)
+}
+
+/// Materializes effective defaults into mutable state before applying a user action.
+pub fn State.ensure_initialized(mut s: State, project: zonda.doc.Project, active_deliverable_id: Option<str>) {
+    if !s.user_interacted {
+        s.focused_deliverable_id = .None
+        s.selected_deliverables.clear()
+    }
+    s.sync_with_project(project, active_deliverable_id)
+}
+
+pub fn State.focus_deliverable(mut s: State, deliverable_id: str, project: zonda.doc.Project) {
+    if !project.deliverables.contains(deliverable_id) { return }
+    s.user_interacted = true
+    s.focused_deliverable_id = .Some(deliverable_id.clone())
+    if !s.selected_profiles.contains(deliverable_id) && default_profile_for_deliverable(project, deliverable_id) is .Some(prof) {
+        s.selected_profiles.insert(deliverable_id.clone(), prof)
+    }
+    if s.selected_deliverables.is_empty() {
+        let _ = s.selected_deliverables.insert(deliverable_id.clone())
+    }
+}
+
+pub fn State.is_deliverable_selected(s: State, deliverable_id: str) -> bool {
+    s.selected_deliverables.contains(deliverable_id)
+}
+
+pub fn State.selected_deliverable_ids(s: State) -> Vec<str> {
+    let ids: Vec<str> = [id.clone() for id in s.selected_deliverables.items_view()]
+    ids.sort()
+    ids
+}
+
+pub fn State.toggle_deliverable_selection(mut s: State, deliverable_id: str, project: zonda.doc.Project) {
+    if !project.deliverables.contains(deliverable_id) { return }
+    s.user_interacted = true
+    if !s.selected_deliverables.remove(deliverable_id) {
+        let _ = s.selected_deliverables.insert(deliverable_id.clone())
+        s.focused_deliverable_id = .Some(deliverable_id.clone())
+    }
+    if !s.selected_profiles.contains(deliverable_id) && default_profile_for_deliverable(project, deliverable_id) is .Some(prof) {
+        s.selected_profiles.insert(deliverable_id.clone(), prof)
+    }
+}
+
+pub fn State.select_all_deliverables(mut s: State, project: zonda.doc.Project) {
+    s.user_interacted = true
+    let sorted = sorted_deliverable_ids(project)
+    for deliv_id in sorted {
+        let _ = s.selected_deliverables.insert(deliv_id.clone())
+        if !s.selected_profiles.contains(deliv_id) && default_profile_for_deliverable(project, deliv_id) is .Some(prof) {
+            s.selected_profiles.insert(deliv_id.clone(), prof)
+        }
+    }
+    if s.focused_deliverable_id is .None && !sorted.is_empty() {
+        s.focused_deliverable_id = .Some(sorted[0].clone())
+    }
+}
+
+pub fn State.profile_for_deliverable(s: State, deliverable_id: str, project: zonda.doc.Project) -> Option<ExportProfile> {
+    let .Some(kind) = deliverable_target_kind(project, deliverable_id) else { return .None }
+    if s.selected_profiles.get_cloned(deliverable_id) is .Some(chosen) && chosen.is_compatible_with(kind) {
+        return .Some(chosen)
+    }
+    default_profile_for_deliverable(project, deliverable_id)
+}
+
+pub fn State.set_profile_for_deliverable(
+    mut s: State,
+    deliverable_id: str,
+    profile: ExportProfile,
+    project: zonda.doc.Project,
+) -> Result<(), str> {
+    let .Some(kind) = deliverable_target_kind(project, deliverable_id) else {
+        return .Err("deliverable `$deliverable_id` not found")
+    }
+    if !profile.is_compatible_with(kind) {
+        return .Err("profile $profile is not compatible with $kind composition")
+    }
+    s.selected_profiles.insert(deliverable_id.clone(), profile)
+    .Ok(())
+}
+
+pub fn State.planned_exports(s: State, project: zonda.doc.Project) -> Vec<(str, ExportProfile)> {
+    let out: Vec<(str, ExportProfile)> = []
+    for deliv_id in s.selected_deliverable_ids() {
+        if s.profile_for_deliverable(deliv_id, project) is .Some(profile) {
+            out.push((deliv_id.clone(), profile))
+        }
+    }
+    out
+}
+
+pub fn State.replace_jobs(mut s: State, move jobs: Vec<ExportJobRecord>) {
+    if jobs.len() > MAX_TRACKED_EXPORT_JOBS {
+        jobs.truncate(MAX_TRACKED_EXPORT_JOBS)
+    }
+    s.jobs = move jobs
+}
+
+pub fn State.upsert_job(mut s: State, move job: ExportJobRecord) {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].job_id == job.job_id {
+            // Terminal job state is strictly absorbing: ignore stale out-of-order Running/Queued events.
+            if s.jobs[i].progress.is_terminal() { return }
+            if !job.progress.is_terminal()
+                && s.jobs[i].progress.state == .Running
+                && job.progress.state == .Queued
+            {
+                return
+            }
+            if !job.progress.is_terminal()
+                && s.jobs[i].progress.state == job.progress.state
+                && job.progress.current_frame < s.jobs[i].progress.current_frame
+            {
+                return
+            }
+            s.jobs[i] = move job
+            return
+        }
+    }
+
+    let next: Vec<ExportJobRecord> = [move job]
+    for existing in move std.mem.replace(mut s.jobs, []) { next.push(move existing) }
+    s.jobs = move next
+    while s.jobs.len() > MAX_TRACKED_EXPORT_JOBS {
+        // Evict the oldest terminal job first, else the oldest job overall.
+        let evict_idx: Option<u64> = .None
+        let scan = s.jobs.len()
+        while scan > 0 {
+            scan -= 1
+            if s.jobs[scan].progress.is_terminal() {
+                evict_idx = .Some(scan)
+                break
+            }
+        }
+        if evict_idx is .Some(idx) {
+            let _ = s.jobs.try_remove(idx)
+        } else {
+            let _ = s.jobs.try_remove(s.jobs.len() - 1)
+        }
+    }
+}
+
+pub fn State.reveal_outcome(s: State) -> Option<RevealStatus> {
+    s.reveal_status.clone()
+}
+
+pub fn State.set_reveal_outcome(mut s: State, status: Option<RevealStatus>) {
+    s.reveal_status = status.clone()
+}
