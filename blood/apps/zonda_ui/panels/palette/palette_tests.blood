@@ -1,0 +1,410 @@
+/// Unit and integration tests for the Command Palette (U16), translating `crates/zonda-ui/src/palette.rs`
+/// unit tests and `crates/zonda-ui/tests/acceptance_command_palette.rs`.
+namespace zonda_ui.panels.palette
+
+priv fn build_palette_items(
+    catalog: zonda.i18n.Catalog,
+    registry: Option<CommandRegistryResponse>,
+    recent_projects: [zonda_ui.Recent],
+    active_project_dir: Option<str>,
+) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(catalog, registry, recent_projects, active_project_dir, [], false, [])
+}
+
+priv fn build_palette_items_with_snapshots(
+    catalog: zonda.i18n.Catalog,
+    registry: Option<CommandRegistryResponse>,
+    recent_projects: [zonda_ui.Recent],
+    active_project_dir: Option<str>,
+    snapshots: [TimeTravelSnapshot],
+) -> Vec<PaletteItem> {
+    build_palette_items_for_workspace(catalog, registry, recent_projects, active_project_dir, snapshots, false, [])
+}
+
+priv fn sample_daemon_registry() -> CommandRegistryResponse {
+    CommandRegistryResponse {
+        schema_version: 1u32
+        active_project: .Some("/tmp/projects/alpha")
+        commands: [
+            CommandDescriptor {
+                id: "project.create", title_key: "cmd-project-create-title", category_key: "cmd-category-project"
+                keywords: ["new", "create"], shortcut: .None, enabled: true, requires_project: false, args: []
+            }
+            CommandDescriptor {
+                id: "project.switch", title_key: "cmd-project-switch-title", category_key: "cmd-category-project"
+                keywords: ["switch", "open"], shortcut: .None, enabled: true, requires_project: false, args: []
+            }
+            CommandDescriptor {
+                id: "edit.undo", title_key: "cmd-edit-undo-title", category_key: "cmd-category-edit"
+                keywords: ["undo", "revert"], shortcut: .Some("Mod+Z"), enabled: true, requires_project: true, args: []
+            }
+            CommandDescriptor {
+                id: "edit.redo", title_key: "cmd-edit-redo-title", category_key: "cmd-category-edit"
+                keywords: ["redo", "reapply"], shortcut: .Some("Mod+Shift+Z"), enabled: false, requires_project: true, args: []
+            }
+        ]
+        projects: [
+            SearchableProject { path: "/tmp/projects/alpha", title: "Alpha Campaign", last_opened: "2026-12-15T00:00:00Z", is_active: true }
+            SearchableProject { path: "/tmp/projects/beta", title: "Beta Launch", last_opened: "2026-12-14T00:00:00Z", is_active: false }
+        ]
+    }
+}
+
+priv fn bundled_three_locale_catalog(fr_ftl: str) -> zonda.i18n.Catalog fails { zonda.i18n.Error } {
+    let sources: Vec<zonda.i18n.Source> = [
+        zonda.i18n.Source { locale: "en", file: zonda.i18n.EN_FILE.clone(), text: zonda.i18n.EN_FTL.clone() }
+        zonda.i18n.Source { locale: "es", file: zonda.i18n.ES_FILE.clone(), text: zonda.i18n.ES_FTL.clone() }
+        zonda.i18n.Source { locale: "fr", file: "fr/shell.ftl", text: fr_ftl.clone() }
+    ]
+    zonda.i18n.from_sources(move sources)?
+}
+
+test "fuzzy scorer handles unicode prefixes and subsequences" {
+    let .Some(exact) = fuzzy_match_score("deshacer", "Deshacer") else { assert false; return }
+    let .Some(prefix) = fuzzy_match_score("desh", "Deshacer") else { assert false; return }
+    let .Some(subseq) = fuzzy_match_score("dhcr", "Deshacer") else { assert false; return }
+    assert exact > prefix
+    assert prefix > subseq
+    assert fuzzy_match_score("espa", "Cambiar idioma: Español (es)") is .Some(_)
+    assert fuzzy_match_score("xyz", "Deshacer") is .None
+    // Boundary character after feasible match must not strand remaining query chars.
+    assert fuzzy_match_score("zb", "Xzb Zx") is .Some(_)
+}
+
+test "locale without display name uses tag instead of english fallback" {
+    let catalog = bundled_three_locale_catalog("app-brand-name = Zonda\n")?
+    let items = build_palette_items(catalog, .None, [], .None)
+    let found: Option<PaletteItem> = .None
+    for item in items {
+        if item.id == "locale.switch:fr" { found = .Some(item.clone()); break }
+    }
+    let .Some(fr_item) = found else { assert false; return }
+    assert !fr_item.title.contains("English")
+    assert fr_item.title.contains("FR")
+}
+
+test "set_items preserves selected item by id across refresh" {
+    let catalog = zonda.i18n.bundled()?
+    let initial_items = build_palette_items(catalog, .None, [], .None)
+    let state = PaletteState.new()
+    state.open(move initial_items)
+
+    // Pick `locale.switch:en` explicitly (enabled offline; External MCP is omitted per #210).
+    let en_idx: Option<u64> = .None
+    let filtered = state.filtered()
+    for i in 0..filtered.len() {
+        if filtered[i].item.id == "locale.switch:en" { en_idx = .Some(i); break }
+    }
+    let .Some(idx) = en_idx else { assert false; return }
+    for _ in 0..idx { state.move_down() }
+    assert state.selected_item() is .Some(it) && it.id == "locale.switch:en"
+
+    // When daemon commands arrive enabling `project.create`, `locale.switch:en` shifts index,
+    // yet selection must still track `locale.switch:en` by ID.
+    let refreshed = build_palette_items(catalog, .None, [], .None)
+    for i in 0..refreshed.len() {
+        if refreshed[i].id == "project.create" { refreshed[i].enabled = true }
+    }
+    state.set_items(move refreshed)
+    assert state.selected_item() is .Some(it) && it.id == "locale.switch:en"
+
+    // If the selected item disappears, selection resets explicitly to index 0.
+    let without_en: Vec<PaletteItem> = []
+    for item in move build_palette_items(catalog, .None, [], .None) {
+        if item.id != "locale.switch:en" { without_en.push(move item) }
+    }
+    state.set_items(move without_en)
+    assert state.selected_index() == 0
+}
+
+test "multi token query matches across title and keywords" {
+    let catalog = zonda.i18n.bundled()?
+    let items = build_palette_items(catalog, .None, [], .None)
+    let results = filter_palette_items(items.view_of(), "locale es")
+    assert !results.is_empty() && results[0].item.action == .SwitchLocale { tag: "es" }
+}
+
+test "confirm_index ignores out of bounds and disabled" {
+    let catalog = zonda.i18n.bundled()?
+    let items = build_palette_items(catalog, .None, [], .None)
+    let state = PaletteState.new()
+    state.open(move items)
+    assert state.confirm_index(999) is .None
+    assert state.is_open()
+}
+
+test "offline palette disables snapshot restore items even with active project" {
+    let catalog = zonda.i18n.bundled()?
+    let snaps: Vec<TimeTravelSnapshot> = [
+        TimeTravelSnapshot { snapshot_id: "snap-1", label: "Saved Cut", kind: .Named, created_at: "2026-12-15T12:00:00Z", revision: 1 }
+    ]
+    let items = build_palette_items_with_snapshots(catalog, .None, [], .Some("/tmp/project"), snaps.view_of())
+    let found: Option<PaletteItem> = .None
+    for item in items {
+        if item.action is .RestoreTimeTravelSnapshot { .. } { found = .Some(item.clone()); break }
+    }
+    let .Some(restore_item) = found else { assert false; return }
+    assert !restore_item.enabled
+}
+
+test "offline palette matches spanish snapshot keywords and caps snapshot expansion" {
+    let catalog = zonda.i18n.bundled()?
+    let _ = catalog.set_locale("es")?
+    let snaps: Vec<TimeTravelSnapshot> = []
+    for i in 0u64..200 {
+        snaps.push(TimeTravelSnapshot {
+            snapshot_id: "snap-$i", label: "Punto $i", kind: .Named, created_at: "2026-12-15T12:00:00Z", revision: i
+        })
+    }
+    let items = build_palette_items_with_snapshots(catalog, .None, [], .None, snaps.view_of())
+    let restore_count: u64 = 0
+    for item in items {
+        if item.action is .RestoreTimeTravelSnapshot { .. } { restore_count += 1 }
+    }
+    assert restore_count == MAX_PALETTE_SNAPSHOT_ITEMS
+
+    let by_instantanea = filter_palette_items(items.view_of(), "instantanea")
+    assert by_instantanea.any(|m| m.item.id == "snapshot.open" && m.item.action == .OpenTimeTravel)
+    assert by_instantanea.any(|m| m.item.id == "snapshot.create" && m.item.action == .CreateTimeTravelSnapshot)
+
+    let by_historial = filter_palette_items(items.view_of(), "historial")
+    assert by_historial.any(|m| m.item.id == "snapshot.open")
+}
+
+test "command_palette: merges daemon and local bcp47 actions with fluent i18n" {
+    let catalog = zonda.i18n.bundled()?
+    let reg = sample_daemon_registry()
+
+    // English catalog
+    let en_items = build_palette_items(catalog, .Some(reg.clone()), [], .Some("/tmp/projects/alpha"))
+    assert en_items.any(|i| i.action == .Undo && i.enabled)
+    assert en_items.any(|i| i.action == .Redo && !i.enabled)
+    assert en_items.any(|i| i.action is .CreateProject { .. })
+    assert en_items.any(|i| i.action is .SwitchProject { title: "Beta Launch", .. })
+    assert en_items.any(|i| i.action == .SwitchLocale { tag: "en" })
+    assert en_items.any(|i| i.action == .SwitchLocale { tag: "es" })
+
+    // Verify all palette titles/categories resolved through Fluent (no raw unresolved keys).
+    for item in en_items {
+        assert !item.title.starts_with("cmd-")
+        assert !item.category.starts_with("cmd-")
+    }
+
+    // Spanish catalog must localize Undo/Redo/Create/Locale/Palette chrome.
+    let _ = catalog.set_locale("es")?
+    let es_items = build_palette_items(catalog, .Some(reg.clone()), [], .Some("/tmp/projects/alpha"))
+    let en_undo_title = ""
+    for item in en_items { if item.action == .Undo { en_undo_title = item.title.clone(); break } }
+    let es_undo_title = ""
+    for item in es_items { if item.action == .Undo { es_undo_title = item.title.clone(); break } }
+    assert en_undo_title != "" && es_undo_title != "" && en_undo_title != es_undo_title
+
+    for key in ["palette-search-placeholder", "palette-no-results", "palette-footer-hints", "palette-hint-esc", "palette-disabled-badge"] {
+        let val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert val != key
+    }
+
+    // Generic BCP-47: adding a 3rd locale dynamically creates a 3rd SwitchLocale action.
+    let third = bundled_three_locale_catalog("locale-display-name = Français\n")?
+    let multi_items = build_palette_items(third, .Some(reg), [], .None)
+    assert multi_items.any(|i| i.action == .SwitchLocale { tag: "fr" })
+}
+
+test "command_palette: fuzzy filtering is deterministic and keyboard navigation works" {
+    let catalog = zonda.i18n.bundled()?
+    let reg = sample_daemon_registry()
+    reg.commands.push(CommandDescriptor {
+        id: "view.zoom_fit", title_key: "Zoom to Fit", category_key: "View"
+        keywords: ["zoom"], shortcut: .None, enabled: true, requires_project: false, args: []
+    })
+
+    let items = build_palette_items(catalog, .Some(reg.clone()), [], .None)
+
+    // Fuzzy subsequence scoring ranks exact/prefix higher than loose subsequence.
+    let .Some(exact) = fuzzy_match_score("undo", "Undo") else { assert false; return }
+    let .Some(loose) = fuzzy_match_score("undo", "Under Construction Doc") else { assert false; return }
+    assert exact > loose
+    assert fuzzy_match_score("zzz", "Undo") is .None
+
+    // Deterministic ordering across repeated runs.
+    let run1 = filter_palette_items(items.view_of(), "un")
+    let run2 = filter_palette_items(items.view_of(), "un")
+    assert run1 == run2
+    assert !run1.is_empty() && run1[0].item.action == .Undo
+
+    // Subsequence matching across words ("bela" -> "Beta Launch").
+    let beta_matches = filter_palette_items(items.view_of(), "bela")
+    assert beta_matches.any(|m| m.item.action is .SwitchProject { title: "Beta Launch", .. })
+
+    // Future-slice daemon command is preserved.
+    let zoom_matches = filter_palette_items(items.view_of(), "zoom")
+    assert zoom_matches.any(|m| m.item.action == .DaemonCommand { id: "view.zoom_fit" })
+
+    // Keyboard state machine: open, Up/Down wrap, query reset, disabled no-op, Escape close, Enter confirm.
+    let state = PaletteState.new()
+    assert !state.is_open()
+
+    state.open(move items)
+    assert state.is_open()
+    assert state.selected_index() == 0
+    let total = state.filtered().len()
+    assert total >= 5
+
+    state.move_down()
+    assert state.selected_index() == 1
+    state.move_up()
+    assert state.selected_index() == 0
+    state.move_up()
+    assert state.selected_index() == total - 1
+    state.move_down()
+    assert state.selected_index() == 0
+
+    // Disabled item (Redo) does not execute or close palette on confirm.
+    state.set_query("redo")
+    assert state.selected_index() == 0
+    assert state.selected_item() is .Some(it) && it.action == .Redo && !it.enabled
+    assert state.confirm_selected() is .None
+    assert state.is_open()
+
+    // Non-matching query empties results safely without panicking on Up/Down/Confirm.
+    state.set_query("qwertyuiop_nonexistent")
+    assert state.filtered().is_empty()
+    state.move_down()
+    state.move_up()
+    assert state.confirm_selected() is .None
+
+    // Escape closes without executing.
+    state.close()
+    assert !state.is_open()
+    assert state.query() == ""
+
+    // Reopen, filter to Undo (enabled), confirm executes and closes.
+    state.open(build_palette_items(catalog, .Some(reg), [], .None))
+    state.set_query("undo")
+    let executed = state.confirm_selected()
+    assert executed == .Some(.Undo)
+    assert !state.is_open()
+}
+
+test "dropped brand kit and external mcp palette entries are omitted" {
+    let catalog = zonda.i18n.bundled()?
+    let reg = sample_daemon_registry()
+    reg.commands.push(CommandDescriptor {
+        id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand"
+        keywords: ["brand", "kit"], enabled: true, requires_project: true
+        args: [CommandArgSpec { name: "brand_kit_id", default_value: .Some("studio-dark") }]
+    })
+    reg.commands.push(CommandDescriptor {
+        id: "settings.external_mcp", title_key: "cmd-settings-external-mcp-title", category_key: "cmd-category-settings"
+        keywords: ["mcp"], enabled: true, requires_project: false, args: []
+    })
+    let online = build_palette_items(catalog, .Some(reg), [], .Some("/tmp/projects/alpha"))
+    assert !online.any(|i| i.id.starts_with("brand_kit.apply"))
+    assert !online.any(|i| i.id == "settings.external_mcp")
+
+    let offline = build_palette_items(catalog, .None, [], .None)
+    assert !offline.any(|i| i.id.starts_with("brand_kit.apply"))
+    assert !offline.any(|i| i.id == "settings.external_mcp")
+}
+
+test "extension hook lets sibling panels contribute and remove palette entries" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut st, .SetExtraItems {
+        source: "demo-panel"
+        items: [
+            PaletteItem {
+                id: "ext.demo.action", title: "Demo Panel Action", category: "Demo"
+                keywords: ["demo", "custom"], enabled: true
+                action: .PanelShowTab { tab: .Inspector }
+            }
+            PaletteItem {
+                id: "extra.panel.ping", title: "Ping Extra Panel", category: "Extra"
+                keywords: ["ping"], enabled: true
+                action: .PanelCall { tag: "ping", route: "/v1/health", body: .None, project_scoped: false, edits: false }
+            }
+        ]
+    }, desk, mut out, mut cmds)
+    on(mut st, .SetImageGenTools(true), desk, mut out, mut cmds)
+
+    let items = build_items(st, desk)
+    assert items.any(|i| i.id == "ext.demo.action" && i.title == "Demo Panel Action")
+    assert items.any(|i| i.id == "extra.panel.ping")
+    assert items.any(|i| i.id == PALETTE_CMD_GENERATE_IMAGE_ID && i.subtitle == .Some(desk.say("image-gen-palette-subtitle-ready")))
+
+    on(mut st, .ClearExtraItems { source: "demo-panel" }, desk, mut out, mut cmds)
+    let after = build_items(st, desk)
+    assert !after.any(|i| i.id == "ext.demo.action")
+    assert !after.any(|i| i.id == "extra.panel.ping")
+}
+
+test "commands_route_for rejects traversal segments client-side" {
+    assert (try commands_route_for(.Some("../escape"), .Some("/tmp/cfg"))) is .Err(_)
+    assert (try commands_route_for(.Some("/tmp/proj"), .Some("/tmp/cfg/../etc"))) is .Err(_)
+    assert (try commands_route_for(.Some("/tmp/proj"), .Some("/tmp/cfg"))) is .Ok(_)
+}
+
+test "shortcut keycaps split Ctrl+Shift chords cleanly" {
+    assert format_shortcut_display("Mod+Shift+Z") == "Ctrl+Shift+Z"
+    assert shortcut_keycaps("Ctrl+Shift+Z") == ["Ctrl", "Shift", "Z"]
+    assert shortcut_keycaps("⌘⇧Z") == ["⌘", "⇧", "Z"]
+}
+
+priv fn find_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/debug/zondad", "../target/release/zondad", "../../target/debug/zondad", "../../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            let whole = try std.sys.Fs.resolve(near)
+            if whole is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+test "command_palette: daemon connection fetches command registry and rejects traversal" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live
+    } {
+        // Adversarial: traversal rejected client-side before sending (always checked).
+        assert (try commands_route_for(.Some("../escape"), .Some("/tmp/cfg"))) is .Err(_)
+
+        let .Some(zondad) = find_zondad_bin() else {
+            std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-palette-cmd-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        let rt_dir = std.path.join(root, "rt")
+        let cfg_dir = std.path.join(root, "cfg")
+        let proj_root = std.path.join(root, "projects")
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: rt_dir.clone(), config_dir: cfg_dir.clone(), projects_dir: proj_root.clone()
+            daemon_bin_override: .Some(zondad)
+        }
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        defer {
+            let _ = try client.shutdown()
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        let new_body = "{\"name\":\"Palette Demo\",\"config_dir\":${zonda_ui.json_text(cfg_dir)},\"projects_dir\":${zonda_ui.json_text(proj_root)}}"
+        let created_json = client.call("/v1/projects/new", .Some(new_body))?
+        let cur = std.json.Cursor.new(created_json)
+        let proj_dir = cur.field("project_dir")?.as_str()?
+
+        let route = commands_route_for(.Some(proj_dir.clone()), .Some(cfg_dir.clone()))?
+        let reg_json = client.call(route)?
+        let .Some(reg) = parse_command_registry(reg_json) else { assert false; return }
+        assert reg.schema_version == 1u32
+        assert reg.commands.any(|c| c.id == "edit.undo")
+        assert reg.commands.any(|c| c.id == "edit.redo")
+        assert reg.projects.any(|p| p.title == "Palette Demo" && p.is_active)
+
+        // Undo on empty history returns structured HTTP error (not panic).
+        let undo_res = try client.call("/v1/projects/undo", .Some("{\"project_dir\":${zonda_ui.json_text(proj_dir)}}"))
+        assert undo_res is .Err(_)
+    }
+}

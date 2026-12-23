@@ -1,0 +1,384 @@
+/// Localized Command Palette item builder merging `zondad`'s `/v1/commands` registry,
+/// searchable Projects, Time Travel Snapshots, dynamic BCP-47 locale actions, local studio
+/// drawer actions, and panel-contributed extension entries.
+///
+/// Omits dropped Brand Kit (`brand_kit.apply*` per #214) and External MCP (#210) entries.
+namespace zonda_ui.panels.palette
+
+/// Formats a platform-agnostic shortcut string (e.g. `"Mod+Z"`) for Linux display (`"Ctrl+Z"`).
+pub fn format_shortcut_display(raw: str) -> str {
+    raw.replace("Mod+", "Ctrl+")
+}
+
+/// Splits a formatted shortcut display string (for example `"Ctrl+Shift+Z"`) into keycaps.
+pub fn shortcut_keycaps(shortcut: str) -> Vec<str> {
+    if shortcut.contains("+") {
+        let out: Vec<str> = []
+        for part in shortcut.split("+") {
+            let trimmed = part.trim()
+            if trimmed != "" { out.push(move trimmed) }
+        }
+        return out
+    }
+    let keys: Vec<str> = []
+    let suffix = std.text.Builder.new()
+    for ch in shortcut.chars() {
+        // ⌘ (0x2318), ⇧ (0x21E7), ⌥ (0x2325), ⌃ (0x2303)
+        if ch == 0x2318u32 || ch == 0x21E7u32 || ch == 0x2325u32 || ch == 0x2303u32 {
+            if !suffix.is_empty() {
+                keys.push(suffix.to_str())
+                suffix.clear()
+            }
+            let sym = std.text.Builder.new()
+            let _ = sym.push_scalar(ch)
+            keys.push(sym.finish())
+        } else {
+            let _ = suffix.push_scalar(ch)
+        }
+    }
+    if !suffix.is_empty() { keys.push(suffix.finish()) }
+    if keys.is_empty() && shortcut != "" { keys.push(shortcut.clone()) }
+    keys
+}
+
+priv fn lookup(catalog: zonda.i18n.Catalog, key: str) -> str {
+    catalog.format_key(key, zonda.i18n.Args.new())
+}
+
+priv fn lookup_one(catalog: zonda.i18n.Catalog, key: str, name: str, value: str) -> str {
+    let args = zonda.i18n.Args.new()
+    args.text(name, value)
+    catalog.format_key(key, args)
+}
+
+priv fn arg_default(args: [CommandArgSpec], name: str) -> Option<str> {
+    for a in args {
+        if a.name == name { return a.default_value.clone() }
+    }
+    .None
+}
+
+priv fn has_item_id(items: [PaletteItem], id: str) -> bool {
+    for item in items {
+        if item.id == id { return true }
+    }
+    false
+}
+
+/// Full palette item builder supporting workspace context (`has_image_gen_tools`) and
+/// panel-contributed extension entries (`extras`).
+pub fn build_palette_items_for_workspace(
+    catalog: zonda.i18n.Catalog,
+    registry: Option<CommandRegistryResponse>,
+    recent_projects: [zonda_ui.Recent],
+    active_project_dir: Option<str>,
+    snapshots: [TimeTravelSnapshot],
+    has_image_gen_tools: bool,
+    extras: [PaletteItem],
+) -> Vec<PaletteItem> {
+    let items: Vec<PaletteItem> = []
+    let pack_items: Vec<PaletteItem> = []
+    let reg_has_active = if registry is .Some(r) { r.active_project is .Some(_) } else { false }
+    let has_active_project = active_project_dir is .Some(_) || reg_has_active
+
+    // 1. Daemon-advertised commands (falling back cleanly to offline-disabled defaults).
+    if registry is .Some(reg) {
+        for desc in reg.commands {
+            if desc.id == "project.switch"
+                || desc.id == "brand_kit.apply"
+                || desc.id == "platform_preset.apply"
+                || desc.id == "snapshot.restore" {
+                continue
+            }
+            // Dropped feature (#214): omit brand_kit.apply.* commands.
+            if desc.id.starts_with("brand_kit.apply.") { continue }
+            // Dropped feature (#210): omit External MCP settings if advertised.
+            if desc.id == "settings.external_mcp" { continue }
+
+            if desc.id.starts_with("platform_preset.apply.") {
+                if !has_active_project { continue }
+                let .Some(preset_id) = arg_default(desc.args.view_of(), "preset_id") else { continue }
+                let display_name = arg_default(desc.args.view_of(), "preset_name") ?? preset_id.clone()
+                let dims = arg_default(desc.args.view_of(), "dimensions")
+                let title = lookup_one(catalog, desc.title_key, "name", display_name)
+                let category = lookup(catalog, desc.category_key)
+                let shortcut: Option<str> = if desc.shortcut is .Some(sc) { .Some(format_shortcut_display(sc)) } else { .None }
+                let subtitle: Option<str> = if dims is .Some(d) { .Some(d) } else { .Some(preset_id.clone()) }
+                pack_items.push(PaletteItem {
+                    id: desc.id.clone(), title, category, subtitle, shortcut
+                    keywords: desc.keywords.clone(), enabled: desc.enabled
+                    action: .ApplyPlatformPreset { preset_id }
+                })
+                continue
+            }
+
+            if desc.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && !has_active_project { continue }
+
+            let action: PaletteAction = match desc.id {
+                "project.create" => .CreateProject { suggested_name: .None }
+                "edit.undo" => .Undo
+                "edit.redo" => .Redo
+                "snapshot.open" => .OpenTimeTravel
+                "snapshot.create" => .CreateTimeTravelSnapshot
+                "plugins.reload" => .ReloadPlugins
+                "view.toggle_safe_zones" => .ToggleSafeZones
+                "layer.remove_background" => .RemoveBackground
+                other => .DaemonCommand { id: other.clone() }
+            }
+
+            let title = lookup(catalog, desc.title_key)
+            let category = lookup(catalog, desc.category_key)
+            let shortcut: Option<str> = if desc.shortcut is .Some(sc) { .Some(format_shortcut_display(sc)) } else { .None }
+            let subtitle: Option<str> = if desc.id == PALETTE_CMD_REMOVE_BACKGROUND_ID && !desc.enabled {
+                .Some(lookup(catalog, "matte-segment-setup-hint"))
+            } else {
+                .None
+            }
+
+            items.push(PaletteItem {
+                id: desc.id.clone(), title, category, subtitle, shortcut
+                keywords: desc.keywords.clone(), enabled: desc.enabled, action
+            })
+        }
+    } else {
+        items.push(PaletteItem {
+            id: "project.create", title: lookup(catalog, "cmd-project-create-title")
+            category: lookup(catalog, "cmd-category-project")
+            keywords: ["new", "create", "project"], enabled: false
+            action: .CreateProject { suggested_name: .None }
+        })
+        items.push(PaletteItem {
+            id: "edit.undo", title: lookup(catalog, "cmd-edit-undo-title")
+            category: lookup(catalog, "cmd-category-edit")
+            shortcut: .Some(format_shortcut_display("Mod+Z"))
+            keywords: ["undo"], enabled: false, action: .Undo
+        })
+        items.push(PaletteItem {
+            id: "edit.redo", title: lookup(catalog, "cmd-edit-redo-title")
+            category: lookup(catalog, "cmd-category-edit")
+            shortcut: .Some(format_shortcut_display("Mod+Shift+Z"))
+            keywords: ["redo"], enabled: false, action: .Redo
+        })
+        items.push(PaletteItem {
+            id: "snapshot.open", title: lookup(catalog, "cmd-snapshot-open-title")
+            category: lookup(catalog, "cmd-category-history")
+            shortcut: .Some(format_shortcut_display("Mod+Shift+H"))
+            keywords: ["snapshot", "time", "travel", "history", "checkpoint", "restore", "jump",
+                "instantanea", "historial", "viaje", "tiempo", "restaurar"]
+            enabled: false, action: .OpenTimeTravel
+        })
+        items.push(PaletteItem {
+            id: "snapshot.create", title: lookup(catalog, "cmd-snapshot-create-title")
+            category: lookup(catalog, "cmd-category-history")
+            keywords: ["snapshot", "checkpoint", "save", "backup", "create", "time", "travel",
+                "instantanea", "crear", "punto", "guardar"]
+            enabled: false, action: .CreateTimeTravelSnapshot
+        })
+        items.push(PaletteItem {
+            id: PALETTE_CMD_RELOAD_PLUGINS_ID, title: lookup(catalog, "cmd-plugins-reload-title")
+            category: lookup(catalog, "cmd-category-plugins")
+            keywords: ["reload", "plugins", "skills", "recargar", "complementos", "habilidades"]
+            enabled: false, action: .ReloadPlugins
+        })
+        items.push(PaletteItem {
+            id: PALETTE_CMD_REMOVE_BACKGROUND_ID, title: lookup(catalog, "cmd-layer-remove-background-title")
+            category: lookup(catalog, "cmd-category-layer")
+            subtitle: .Some(lookup(catalog, "matte-segment-setup-hint"))
+            keywords: ["remove", "background", "cutout", "matte", "quitar", "fondo", "recorte"]
+            enabled: false, action: .RemoveBackground
+        })
+    }
+
+    // Core local UI viewport overlay action: Toggle Platform Preset Safe-Zone Guides.
+    let include_workspace_actions = if registry is .Some(_) { has_active_project } else { true }
+    if include_workspace_actions && !has_item_id(items.view_of(), PALETTE_CMD_TOGGLE_SAFE_ZONES_ID) {
+        items.push(PaletteItem {
+            id: PALETTE_CMD_TOGGLE_SAFE_ZONES_ID
+            title: lookup(catalog, "cmd-view-toggle-safe-zones-title")
+            category: lookup(catalog, "cmd-category-view")
+            keywords: ["safe", "zone", "zones", "guides", "overlay", "action", "title", "preset", "viewport",
+                "zona", "zonas", "segura", "seguras", "guias", "guías"]
+            enabled: true, action: .ToggleSafeZones
+        })
+    }
+
+    // Quick Shape insertion commands when an active Project is open.
+    if has_active_project {
+        let edit_category = lookup(catalog, "cmd-category-edit")
+        push_shape_item(mut items, catalog, edit_category, "shape.insert.rect", .Rect,
+            ["rect", "rectangle", "box", "square", "rectangulo", "rectángulo"])
+        push_shape_item(mut items, catalog, edit_category, "shape.insert.rounded_rect", .RoundedRect,
+            ["rounded", "card", "rect", "radius", "tarjeta", "redondeado"])
+        push_shape_item(mut items, catalog, edit_category, "shape.insert.ellipse", .Ellipse,
+            ["ellipse", "circle", "oval", "badge", "elipse", "circulo", "círculo"])
+        push_shape_item(mut items, catalog, edit_category, "shape.insert.line", .Line,
+            ["line", "divider", "rule", "stroke", "linea", "línea"])
+    }
+
+    // Dynamic per-pack Platform Preset actions follow core commands.
+    for p in move pack_items { items.push(move p) }
+
+    // 2. Searchable Projects advertised by `zondad` (or recent_projects fallback).
+    let searchable_projects: Vec<SearchableProject> = if registry is .Some(reg) {
+        reg.projects.clone()
+    } else {
+        let list: Vec<SearchableProject> = []
+        for entry in recent_projects {
+            let is_active = active_project_dir == .Some(entry.path.clone())
+            list.push(SearchableProject { path: entry.path.clone(), title: entry.title.clone(), is_active })
+        }
+        list
+    }
+
+    let project_category = lookup(catalog, "cmd-category-project")
+    let switch_keywords: Vec<str> = ["switch", "open", "project"]
+    if registry is .Some(reg) {
+        for c in reg.commands {
+            if c.id == "project.switch" { switch_keywords = c.keywords.clone(); break }
+        }
+    }
+
+    for proj in searchable_projects {
+        let title = lookup_one(catalog, "cmd-project-switch-item", "title", proj.title)
+        let keywords = switch_keywords.clone()
+        keywords.push(proj.title.clone())
+        if proj.is_active { keywords.push(lookup(catalog, "palette-active-project-badge")) }
+        items.push(PaletteItem {
+            id: "project.switch:${proj.path}", title, category: project_category.clone()
+            subtitle: .Some(proj.path.clone()), keywords, enabled: true
+            action: .SwitchProject { path: proj.path.clone(), title: proj.title.clone() }
+        })
+    }
+
+    // 3. Searchable Time Travel Snapshots (capped at MAX_PALETTE_SNAPSHOT_ITEMS).
+    if snapshots.len() > 0 {
+        let history_category = lookup(catalog, "cmd-category-history")
+        let restore_enabled = false
+        let restore_keywords: Vec<str> = ["snapshot", "restore", "revert", "checkpoint", "restaurar", "instantanea"]
+        if registry is .Some(reg) {
+            for c in reg.commands {
+                if c.id == "snapshot.restore" {
+                    restore_enabled = c.enabled
+                    restore_keywords = c.keywords.clone()
+                    break
+                }
+            }
+        }
+        let limit = std.num.min(snapshots.len(), MAX_PALETTE_SNAPSHOT_ITEMS)
+        for i in 0..limit {
+            let snap = snapshots[i]
+            let title = lookup_one(catalog, "cmd-snapshot-restore-item", "label", snap.label)
+            let kind_label = match snap.kind {
+                .Named => lookup(catalog, "time-travel-kind-named")
+                .Auto => lookup(catalog, "time-travel-kind-auto")
+            }
+            let rev_args = zonda.i18n.Args.new()
+            rev_args.number("rev", snap.revision.cast_signed())
+            let rev_label = catalog.format_key("shell-revision-badge", rev_args)
+
+            let keywords = restore_keywords.clone()
+            keywords.push(snap.label.clone())
+            keywords.push(snap.snapshot_id.clone())
+            keywords.push(kind_label.clone())
+
+            items.push(PaletteItem {
+                id: "snapshot.restore:${snap.snapshot_id}", title, category: history_category.clone()
+                subtitle: .Some("$rev_label · $kind_label"), keywords, enabled: restore_enabled
+                action: .RestoreTimeTravelSnapshot { snapshot_id: snap.snapshot_id.clone(), label: snap.label.clone() }
+            })
+        }
+    }
+
+    // 4. Local UI actions: dynamic BCP-47 locale switching for every loaded Fluent locale.
+    let locale_category = lookup(catalog, "cmd-category-locale")
+    for tag in catalog.available_locales() {
+        let display_name = catalog.lookup_exact_locale(tag, "locale-display-name") ?? std.text.upper(tag)
+        let args = zonda.i18n.Args.new()
+        args.text("name", display_name)
+        args.text("tag", tag)
+        let title = catalog.format_key("cmd-locale-switch-title", args)
+        let keywords: Vec<str> = [tag.clone(), display_name, "locale", "language", "idioma"]
+        items.push(PaletteItem {
+            id: "locale.switch:$tag", title, category: locale_category.clone()
+            subtitle: .Some(tag.clone()), keywords, enabled: true
+            action: .SwitchLocale { tag: tag.clone() }
+        })
+    }
+
+    // 5. Local studio drawer & AI tool actions (omits dropped External MCP per #210).
+    if include_workspace_actions {
+        let connected = registry is .Some(_)
+        items.push(PaletteItem {
+            id: PALETTE_CMD_OPEN_PROVIDERS_ID
+            title: lookup(catalog, "providers-open-button")
+            category: lookup(catalog, "cmd-category-plugins")
+            subtitle: .Some(lookup(catalog, "providers-drawer-title"))
+            shortcut: .Some(format_shortcut_display("Mod+Shift+K"))
+            keywords: ["providers", "keys", "api", "secret", "secrets", "byok", "media", "jobs",
+                "proveedores", "claves", "secretos", "trabajos"]
+            enabled: connected, action: .OpenProviders
+        })
+        let image_gen_sub_key = if has_image_gen_tools { "image-gen-palette-subtitle-ready" } else { "image-gen-palette-subtitle-setup" }
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_IMAGE_ID
+            title: lookup(catalog, "image-gen-open-button")
+            category: lookup(catalog, "cmd-category-plugins")
+            subtitle: .Some(lookup(catalog, image_gen_sub_key))
+            shortcut: .Some(format_shortcut_display("Mod+Shift+G"))
+            keywords: ["generate", "image", "ai", "image_gen", "picture", "media", "generar", "imagen", "ia"]
+            enabled: connected, action: .OpenImageGen
+        })
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VIDEO_ID
+            title: lookup(catalog, "cmd-media-generate-video-title")
+            category: lookup(catalog, "cmd-category-media")
+            shortcut: .Some(format_shortcut_display("Mod+Shift+V"))
+            keywords: ["generate", "video", "ai", "clip", "video_gen", "timeline", "generar", "ia"]
+            enabled: connected, action: .GenerateVideo
+        })
+        items.push(PaletteItem {
+            id: PALETTE_CMD_GENERATE_VOICEOVER_ID
+            title: lookup(catalog, "cmd-audio-synth-generate-title")
+            category: lookup(catalog, "cmd-category-media")
+            subtitle: .Some(lookup(catalog, "copy-doc-generate-voiceover-tooltip"))
+            keywords: ["voiceover", "tts", "audio", "synth", "speech", "narration", "generate",
+                "locución", "locucion", "voz", "generar"]
+            enabled: connected, action: .GenerateVoiceover
+        })
+        items.push(PaletteItem {
+            id: PALETTE_CMD_INPAINT_MASK_OVERLAY_ID
+            title: lookup(catalog, "palette-cmd-inpaint-mask-overlay")
+            category: lookup(catalog, "cmd-category-edit")
+            subtitle: .Some(lookup(catalog, "inpaint-mask-overlay-title"))
+            shortcut: .Some(format_shortcut_display("Mod+Shift+M"))
+            keywords: ["inpaint", "erase", "magic", "fill", "mask", "brush", "borrar", "rellenar", "mascara", "pincel"]
+            enabled: connected, action: .EnterInpaintMaskOverlay
+        })
+    }
+
+    // 6. Clean extension hook: append panel-contributed entries without duplicating IDs.
+    for extra in extras {
+        if !has_item_id(items.view_of(), extra.id) {
+            items.push(extra.clone())
+        }
+    }
+
+    items
+}
+
+priv fn push_shape_item(
+    mut items: Vec<PaletteItem>,
+    catalog: zonda.i18n.Catalog,
+    edit_category: str,
+    id: str,
+    preset: QuickShapePreset,
+    extra_keywords: [str],
+) {
+    if has_item_id(items.view_of(), id) { return }
+    let keywords: Vec<str> = ["shape", "insert", "add", "forma", "insertar"]
+    for kw in extra_keywords { keywords.push(kw.clone()) }
+    items.push(PaletteItem {
+        id: id.clone(), title: lookup(catalog, preset.title_key()), category: edit_category.clone()
+        keywords, enabled: true, action: .InsertShape { preset }
+    })
+}
