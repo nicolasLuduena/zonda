@@ -1,0 +1,375 @@
+// Comparison generator for `proto.layout_report` (Phase 2 Ticket D9).
+//
+// Exercises all 13 F7 reference projects (with recorded text & caption measurements), direct
+// scenes/frames across every layer kind and diagnostic variant (TextOverflow, OutOfBounds,
+// SafeZoneViolation, TextShapeCollision, FontFallback), sweep-and-prune (>256 boxes, X/Y sweep,
+// pair-check cap), caption fallback wrapping + decorations, and strict JSON decode/validation
+// covering every `ProtoError` kind reachable from `layout_diagnostics.rs` (`InvalidField`,
+// `MalformedJson`).
+namespace zonda.compare
+
+const PL_F7_CASES: [(str, str, str, u64, i64); 18] = [
+    ("f7_audio.json", "frame", "mix", 0, 500 * 705_600),
+    ("f7_shapes.json", "static_composition", "shapes", 0, 0),
+    ("f7_images.json", "static_composition", "images", 0, 0),
+    ("f7_transforms.json", "static_composition", "transforms", 0, 0),
+    ("f7_pages.json", "static_page", "pages", 0, 0),
+    ("f7_pages.json", "static_page", "pages", 1, 0),
+    ("f7_pages.json", "static_page", "pages", 2, 0),
+    ("f7_pages.json", "deliverable", "deliverable", 0, 0),
+    ("f7_guides.json", "static_composition", "guides", 0, 0),
+    ("f7_text-scripts.json", "static_composition", "text-scripts", 0, 0),
+    ("f7_text-wrap.json", "static_composition", "text-wrap", 0, 0),
+    ("f7_project-font.json", "static_composition", "project-font", 0, 0),
+    ("f7_effects-filters.json", "static_composition", "filters", 0, 0),
+    ("f7_captions.json", "frame", "karaoke", 0, 150 * 705_600),
+    ("f7_captions.json", "frame", "pop", 0, 750 * 705_600),
+    ("f7_captions.json", "frame", "word-highlight", 0, 150 * 705_600),
+    ("f7_effects-transitions.json", "frame", "crossfade", 0, 600 * 705_600),
+    ("f7_video.json", "frame", "quads", 0, 500 * 705_600),
+]
+
+priv fn proto_layout_ops() -> Vec<Op> {
+    [
+        Op { name: "proto.layout_report", ported: true, cases: 3000, least_ok: 45 },
+    ]
+}
+
+priv fn generate_proto_layout(op: str, mut r: std.rand.Rng, samples: Map<str, str>, index: u64) -> str {
+    if op != "proto.layout_report" {
+        return "{}"
+    }
+    // Deterministically cover every F7 project case (both with and without caption measurer + safe zones).
+    if index < 72 {
+        return pl_f7_case(samples, index, mut r)
+    }
+    // Deterministically cover sweep-and-prune patterns (>256 boxes, X/Y sweep, pair-check cap, truncation).
+    if index >= 72 && index < 88 {
+        return pl_grid_case(index - 72)
+    }
+    let roll = r.below(1000)
+    if roll < 160 {
+        pl_f7_case(samples, r.below(72), mut r)
+    } else if roll < 520 {
+        pl_valid_direct_case(mut r)
+    } else if roll < 600 {
+        pl_caption_direct_case(mut r)
+    } else if roll < 640 {
+        pl_grid_case(r.below(16))
+    } else if roll < 770 {
+        pl_invalid_direct_case(mut r)
+    } else if roll < 860 {
+        pl_valid_decode_case(mut r)
+    } else if roll < 930 {
+        pl_invalid_decode_field_case(mut r)
+    } else {
+        pl_malformed_decode_case(mut r)
+    }
+}
+
+priv fn pl_pick(mut r: std.rand.Rng, items: [str]) -> str {
+    items[r.below(items.len())].clone()
+}
+
+priv fn pl_f7_measurements(file_name: str, with_fallback: bool) -> str {
+    // Recorded realistic text/caption measurements for F7 reference projects, including overflow,
+    // visual bounds, and font_fallback metadata.
+    let fb = if with_fallback {
+        ",\"font_fallback\":{\"requested\":\"Zonda Fixture Block\",\"resolved\":\"Liberation Sans\"}"
+    } else {
+        ""
+    }
+    match file_name {
+        "f7_text-wrap.json" => "{\"formula\":\"proportional\",\"texts\":[{\"match\":\"The quick brown fox jumps over the lazy dog while Zonda wraps this paragraph exactly.\",\"size\":[160.0,118.5]},{\"match\":\"Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu.\",\"size\":[198.25,104.0]},{\"match\":\"Supercalifragilisticexpialidocious breaks past narrow boxes cleanly.\",\"size\":[245.5,72.0]}]}",
+        "f7_text-scripts.json" => "{\"formula\":\"proportional\",\"texts\":[{\"match\":\"Latin English headline with clean wrapping and punctuation.\",\"size\":[262.0,60.0]},{\"match\":\"0123456789 monospace-width=18px\",\"size\":[310.0,24.0]}]}",
+        "f7_project-font.json" => "{\"formula\":\"proportional\",\"texts\":[{\"match\":\"Fixture Block!\",\"size\":[196.0,32.0]$fb},{\"match\":\"Slab 123\",\"size\":[142.5,28.0]}]}",
+        "f7_guides.json" => "{\"formula\":\"proportional\",\"texts\":[{\"match\":\"Safe\",\"size\":[48.0,22.0]}]}",
+        "f7_captions.json" => "{\"formula\":\"proportional\",\"captions\":[{\"layer_id\":\"cap-1\",\"size\":[280.0,56.0],\"visual_bounds\":[-20.0,-10.0,300.0,68.0]$fb}]}",
+        _ => "{\"formula\":\"proportional\"}",
+    }
+}
+
+priv fn pl_f7_case(samples: Map<str, str>, slot: u64, mut r: std.rand.Rng) -> str {
+    let idx = slot % PL_F7_CASES.len()
+    let variant = slot / PL_F7_CASES.len()
+    let entry = PL_F7_CASES[idx]
+    let file_name = entry.0
+    let target = entry.1
+    let id = entry.2
+    let page = entry.3
+    let t = entry.4
+
+    let .Some(project) = samples.lookup(file_name) else {
+        // Fallback when called from unit test with empty `samples`.
+        return pl_valid_direct_case(mut r)
+    }
+
+    let with_captions = (variant % 2) == 1
+    let use_safe_zones = ((variant / 2) % 2) == 1
+    let with_fallback = with_captions && (r.below(2) == 0)
+    let measurements = pl_f7_measurements(file_name, with_fallback)
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", "project")
+    w.field_str("project", project)
+    w.field_str("target", target)
+    w.field_str("id", id)
+    if target == "static_page" {
+        w.field_u64("page", page)
+    }
+    if target == "frame" || target == "deliverable_at" {
+        w.field_i64("t", t)
+    }
+    w.field_bool("with_captions", with_captions)
+    w.end_object()
+    let base = w.finish()
+    let cfg = if use_safe_zones {
+        ",\"config\":{\"safe_zones\":\"standard_90_80\",\"text_safe_margin_ratio\":0.05,\"collision_overlap_ratio\":0.25,\"max_diagnostics\":64}"
+    } else {
+        ",\"config\":{\"safe_zones\":null,\"text_safe_margin_ratio\":0.05,\"collision_overlap_ratio\":0.25,\"max_diagnostics\":64}"
+    }
+    "${base[..(base.len() - 1)]}$cfg,\"measurements\":$measurements}"
+}
+
+priv fn pl_rand_transform(mut r: std.rand.Rng) -> str {
+    let coords = ["-60.0", "0.0", "25.0", "50.0", "101.0", "160.0", "500.0", "540.0", "930.0", "1000.0", "1060.0"]
+    let scales = ["-1.5", "-0.5", "0.5", "1.0", "1.5", "2.0"]
+    let rots = ["-90.0", "-45.0", "-33.25", "0.0", "15.0", "45.0", "90.0", "180.0", "270.0", "360.0"]
+    let x = pl_pick(mut r, coords)
+    let y = pl_pick(mut r, coords)
+    let sx = if r.below(3) == 0 { pl_pick(mut r, scales) } else { "1.0" }
+    let sy = if r.below(3) == 0 { pl_pick(mut r, scales) } else { "1.0" }
+    let rot = if r.below(2) == 0 { pl_pick(mut r, rots) } else { "0.0" }
+    "{\"x\":$x,\"y\":$y,\"scale_x\":$sx,\"scale_y\":$sy,\"rotation_deg\":$rot}"
+}
+
+priv fn pl_rand_config(mut r: std.rand.Rng) -> str {
+    let safe = match r.below(3) {
+        0 => "null",
+        1 => "\"standard_90_80\"",
+        _ => "{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}",
+    }
+    let margin = pl_pick(mut r, ["0.0", "0.05", "0.1", "0.2"])
+    let overlap = pl_pick(mut r, ["0.1", "0.25", "0.5", "0.75", "1.0"])
+    let max_d = pl_pick(mut r, ["1", "4", "16", "64"])
+    "{\"safe_zones\":$safe,\"text_safe_margin_ratio\":$margin,\"collision_overlap_ratio\":$overlap,\"max_diagnostics\":$max_d}"
+}
+
+priv fn pl_valid_direct_case(mut r: std.rand.Rng) -> str {
+    let kind = if r.below(2) == 0 { "scene" } else { "frame" }
+    let with_captions = r.below(2) == 0
+    let cw = pl_pick(mut r, ["400", "800", "1000", "1080"])
+    let ch = pl_pick(mut r, ["300", "600", "1000", "1920"])
+    let cfg = pl_rand_config(mut r)
+
+    // Occasionally include extreme 1e38 scale clamping to f32::MAX.
+    if r.below(20) == 0 {
+        return "{\"mode\":\"direct\",\"kind\":\"scene\",\"canvas_width\":1080,\"canvas_height\":1080,\"config\":{\"safe_zones\":\"standard_90_80\"},\"layers\":[{\"kind\":\"text\",\"id\":\"huge-a\",\"text\":\"EXTREME\",\"max_width\":100.0,\"transform\":{\"x\":540.0,\"y\":540.0,\"scale_x\":1e38,\"scale_y\":1e38,\"rotation_deg\":0.0}},{\"kind\":\"text\",\"id\":\"huge-b\",\"text\":\"EXTREME\",\"max_width\":100.0,\"transform\":{\"x\":540.0,\"y\":540.0,\"scale_x\":1e38,\"scale_y\":1e38,\"rotation_deg\":0.0}}],\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[250.0,80.0]}}"
+    }
+
+    let n_layers = 1 + r.below(6)
+    let layers = "["
+    for i in 0..n_layers {
+        if i > 0 { layers.push(",") }
+        let tr = pl_rand_transform(mut r)
+        let op = if r.below(8) == 0 { "0.0" } else { "1.0" }
+        match r.below(9) {
+            0 | 1 => {
+                let id = match r.below(4) {
+                    0 => "txt-$i",
+                    1 => "Hero Title $i",
+                    2 => ".dotted.$i.",
+                    _ => "layer-text-$i",
+                }
+                let txt = pl_pick(mut r, ["Hello", "OVERFLOWINGLONGWORD", "Title A", "Title B", "   ", ""])
+                let mw = if r.below(2) == 0 { ",\"max_width\":${pl_pick(mut r, ["80.0", "120.0", "200.0", "400.0"])}" } else { "" }
+                layers.push("{\"kind\":\"text\",\"id\":\"$id\",\"text\":\"$txt\",\"opacity\":$op,\"transform\":$tr$mw}")
+            },
+            2 => {
+                // Full-bleed background vs foreground image.
+                if r.below(3) == 0 {
+                    layers.push("{\"kind\":\"image\",\"id\":\"bg-$i\",\"width\":$cw,\"height\":$ch,\"transform\":{\"x\":500.0,\"y\":500.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"opacity\":$op}")
+                } else {
+                    let iw = pl_pick(mut r, ["100", "200", "400"])
+                    let ih = pl_pick(mut r, ["60", "100", "300"])
+                    layers.push("{\"kind\":\"image\",\"id\":\"img-$i\",\"width\":$iw,\"height\":$ih,\"transform\":$tr,\"opacity\":$op}")
+                }
+            },
+            3 => {
+                let vw = pl_pick(mut r, ["200", "400", "1080"])
+                let vh = pl_pick(mut r, ["150", "300", "1920"])
+                layers.push("{\"kind\":\"video\",\"id\":\"vid-$i\",\"width\":$vw,\"height\":$vh,\"transform\":$tr,\"opacity\":$op}")
+            },
+            4 | 5 => {
+                let prim = pl_pick(mut r, ["rect", "ellipse", "line"])
+                let geom = if prim == "line" {
+                    let x2 = pl_pick(mut r, ["-100.0", "0.0", "4.0", "100.0"])
+                    let y2 = if x2 == "0.0" { "-60.0" } else { pl_pick(mut r, ["0.0", "3.0", "60.0"]) }
+                    "\"primitive\":\"line\",\"x2\":$x2,\"y2\":$y2"
+                } else {
+                    "\"primitive\":\"$prim\",\"width\":100.0,\"height\":60.0"
+                }
+                let stroke = match r.below(3) {
+                    0 => "",
+                    1 => ",\"stroke_width\":12.0,\"stroke_alpha\":1.0",
+                    _ => ",\"stroke_width\":12.0,\"stroke_alpha\":0.0",
+                }
+                layers.push("{\"kind\":\"shape\",\"id\":\"shp-$i\",$geom$stroke,\"transform\":$tr,\"opacity\":$op}")
+            },
+            6 => {
+                layers.push("{\"kind\":\"audio\",\"id\":\"aud-$i\"}")
+            },
+            7 => {
+                let src = if r.below(2) == 0 {
+                    "{\"kind\":\"shape\",\"id\":\"fshp-$i\",\"primitive\":\"ellipse\",\"width\":100.0,\"height\":60.0,\"stroke_width\":16.0,\"transform\":$tr}"
+                } else {
+                    "{\"kind\":\"text\",\"id\":\"ftxt-$i\",\"text\":\"Filtered\",\"max_width\":120.0,\"transform\":$tr}"
+                }
+                layers.push("{\"kind\":\"filtered\",\"source\":$src}")
+            },
+            _ => {
+                // Transition layer: two overlapping text sources at same position (must NOT self-collide).
+                layers.push("{\"kind\":\"transition\",\"id\":\"tr-$i\",\"from\":{\"kind\":\"text\",\"id\":\"tr-from-$i\",\"text\":\"From\",\"max_width\":240.0,\"transform\":$tr},\"to\":{\"kind\":\"text\",\"id\":\"tr-to-$i\",\"text\":\"To\",\"max_width\":240.0,\"transform\":$tr}}")
+            },
+        }
+    }
+    layers.push("]")
+
+    let fb = if with_captions && r.below(3) == 0 {
+        ",\"default_fallback\":{\"requested\":\"Inter\",\"resolved\":\"Liberation Sans\"}"
+    } else {
+        ""
+    }
+    let meas = if r.below(2) == 0 {
+        "{\"formula\":\"proportional\"$fb}"
+    } else {
+        let fw = pl_pick(mut r, ["80.0", "180.0", "240.0", "320.0"])
+        let fh = pl_pick(mut r, ["24.0", "48.0", "96.0", "300.0"])
+        "{\"formula\":\"fixed\",\"fixed_size\":[$fw,$fh]$fb}"
+    }
+    let wc = if with_captions { "true" } else { "false" }
+    "{\"mode\":\"direct\",\"kind\":\"$kind\",\"canvas_width\":$cw,\"canvas_height\":$ch,\"with_captions\":$wc,\"config\":$cfg,\"layers\":$layers,\"measurements\":$meas}"
+}
+
+priv fn pl_caption_direct_case(mut r: std.rand.Rng) -> str {
+    let with_captions = r.below(2) == 0
+    let wc = if with_captions { "true" } else { "false" }
+    let cfg = pl_rand_config(mut r)
+    let tr = pl_rand_transform(mut r)
+    let pill = match r.below(4) {
+        0 => "",
+        1 => ",\"pill\":{\"scope\":\"phrase\",\"padding_x\":24.0,\"padding_y\":8.0,\"corner_radius\":4.0}",
+        2 => ",\"pill\":{\"scope\":\"active_word\",\"padding_x\":30.0,\"padding_y\":4.0,\"corner_radius\":0.0}",
+        _ => ",\"pill\":{\"scope\":\"none\",\"padding_x\":20.0,\"padding_y\":4.0,\"corner_radius\":0.0}",
+    }
+    let deco = match r.below(3) {
+        0 => "",
+        1 => ",\"outline\":{\"width_px\":4.0}",
+        _ => ",\"shadow\":{\"offset_x\":12.0,\"offset_y\":-8.0,\"blur_px\":6.0}",
+    }
+    let active_idx = if r.below(2) == 0 { ",\"active_word_index\":0" } else { "" }
+
+    match r.below(4) {
+        0 => {
+            // Trailing space wrap: "ALPHA BETA" with per-word scale override.
+            "{\"mode\":\"direct\",\"kind\":\"frame\",\"canvas_width\":1080,\"canvas_height\":1920,\"with_captions\":$wc,\"config\":$cfg,\"layers\":[{\"kind\":\"caption\",\"id\":\"clip-wrap\",\"full_text\":\"ALPHA BETA\",\"font_size\":40.0,\"max_width\":100.0,\"transform\":$tr$pill$deco$active_idx,\"words\":[{\"text\":\"ALPHA\",\"byte_start\":0,\"byte_end\":5,\"scale\":1.2,\"font_weight\":800},{\"text\":\"BETA\",\"byte_start\":6,\"byte_end\":10,\"scale\":1.0,\"font_weight\":700}]}],\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[60.0,40.0],\"texts\":[{\"match\":\"ALPHA\",\"size\":[95.0,48.0]},{\"match\":\" \",\"size\":[10.0,40.0]},{\"match\":\"BETA\",\"size\":[70.0,40.0]}]}}"
+        },
+        1 => {
+            // Non-word gap wrap: "ALPHA (BETA)".
+            "{\"mode\":\"direct\",\"kind\":\"frame\",\"canvas_width\":1080,\"canvas_height\":1920,\"with_captions\":$wc,\"config\":$cfg,\"layers\":[{\"kind\":\"caption\",\"id\":\"clip-paren\",\"full_text\":\"ALPHA (BETA)\",\"font_size\":40.0,\"max_width\":100.0,\"transform\":$tr$pill$deco$active_idx,\"words\":[{\"text\":\"ALPHA\",\"byte_start\":0,\"byte_end\":5,\"scale\":1.2,\"font_weight\":800},{\"text\":\"BETA\",\"byte_start\":7,\"byte_end\":11,\"scale\":1.0,\"font_weight\":700}]}],\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[60.0,40.0],\"texts\":[{\"match\":\"ALPHA\",\"size\":[90.0,48.0]},{\"match\":\" (\",\"size\":[15.0,40.0]},{\"match\":\"(\",\"size\":[8.0,40.0]},{\"match\":\"BETA\",\"size\":[60.0,40.0]},{\"match\":\")\",\"size\":[8.0,40.0]}]}}"
+        },
+        2 => {
+            // Consecutive blank line "\n\n" with per-word weight override.
+            "{\"mode\":\"direct\",\"kind\":\"frame\",\"canvas_width\":1080,\"canvas_height\":1920,\"with_captions\":$wc,\"config\":$cfg,\"layers\":[{\"kind\":\"caption\",\"id\":\"clip-blank\",\"full_text\":\"HELLO\\n\\nWORLD\",\"font_size\":40.0,\"max_width\":400.0,\"transform\":$tr$pill$deco$active_idx,\"words\":[{\"text\":\"HELLO\",\"byte_start\":0,\"byte_end\":5,\"scale\":1.2,\"font_weight\":800},{\"text\":\"WORLD\",\"byte_start\":7,\"byte_end\":12,\"scale\":1.0,\"font_weight\":700}]}],\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[120.0,44.0],\"texts\":[{\"match\":\"HELLO\",\"size\":[120.0,48.0]},{\"match\":\"WORLD\",\"size\":[120.0,44.0]}]}}"
+        },
+        _ => {
+            // Active-word scaled pop + custom visual_bounds + font_fallback on dedicated path.
+            "{\"mode\":\"direct\",\"kind\":\"frame\",\"canvas_width\":1080,\"canvas_height\":1920,\"with_captions\":$wc,\"config\":$cfg,\"layers\":[{\"kind\":\"caption\",\"active_clip_id\":null,\"track_id\":\"track-pop\",\"full_text\":\"Go BIG\",\"font_size\":40.0,\"max_width\":165.0,\"transform\":$tr$pill$deco$active_idx,\"words\":[{\"text\":\"Go\",\"byte_start\":0,\"byte_end\":2,\"scale\":1.0,\"font_weight\":400},{\"text\":\"BIG\",\"byte_start\":3,\"byte_end\":6,\"scale\":2.0,\"font_weight\":900}]}],\"measurements\":{\"formula\":\"proportional\",\"captions\":[{\"layer_id\":\"track-pop\",\"size\":[240.0,96.0],\"visual_bounds\":[-15.0,-10.0,255.0,110.0],\"font_fallback\":{\"requested\":\"CustomPop\",\"resolved\":\"Liberation Sans\"}}]}}"
+        },
+    }
+}
+
+priv fn pl_grid_case(which: u64) -> str {
+    match which % 4 {
+        0 => "{\"mode\":\"direct\",\"kind\":\"scene\",\"canvas_width\":1080,\"canvas_height\":1080,\"config\":{\"text_safe_margin_ratio\":0.0,\"max_diagnostics\":64},\"repeat_grid\":{\"pattern\":\"overlapping\",\"count\":300},\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[180.0,40.0]}}",
+        1 => "{\"mode\":\"direct\",\"kind\":\"scene\",\"canvas_width\":1080,\"canvas_height\":12000,\"config\":{\"text_safe_margin_ratio\":0.0,\"max_diagnostics\":64},\"repeat_grid\":{\"pattern\":\"stacked_rows\",\"count\":320,\"collide_at\":150},\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[800.0,6.0]}}",
+        2 => "{\"mode\":\"direct\",\"kind\":\"scene\",\"canvas_width\":12000,\"canvas_height\":1080,\"config\":{\"text_safe_margin_ratio\":0.0,\"max_diagnostics\":64},\"repeat_grid\":{\"pattern\":\"stacked_cols\",\"count\":320,\"collide_at\":150},\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[6.0,800.0]}}",
+        _ => "{\"mode\":\"direct\",\"kind\":\"scene\",\"canvas_width\":10000,\"canvas_height\":10000,\"config\":{\"text_safe_margin_ratio\":0.0,\"max_diagnostics\":64},\"repeat_grid\":{\"pattern\":\"lattice\",\"count\":380},\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[100.0,100.0],\"texts\":[{\"match\":\"T\",\"size\":[4.0,8000.0]},{\"match\":\"W\",\"size\":[8000.0,4.0]}]}}",
+    }
+}
+
+priv fn pl_invalid_direct_case(mut r: std.rand.Rng) -> str {
+    match r.below(20) {
+        0 => "{\"mode\":\"direct\",\"canvas_width\":0,\"canvas_height\":1080,\"layers\":[]}",
+        1 => "{\"mode\":\"direct\",\"canvas_width\":16385,\"canvas_height\":1080,\"layers\":[]}",
+        2 => "{\"mode\":\"direct\",\"config\":{\"text_safe_margin_ratio\":-0.1},\"layers\":[]}",
+        3 => "{\"mode\":\"direct\",\"config\":{\"text_safe_margin_ratio\":0.5},\"layers\":[]}",
+        4 => "{\"mode\":\"direct\",\"config\":{\"collision_overlap_ratio\":\"nan\"},\"layers\":[]}",
+        5 => "{\"mode\":\"direct\",\"config\":{\"max_diagnostics\":0},\"layers\":[]}",
+        6 => "{\"mode\":\"direct\",\"config\":{\"max_diagnostics\":65},\"layers\":[]}",
+        7 => "{\"mode\":\"direct\",\"config\":{\"safe_zones\":{\"action_safe\":{\"x\":0.5,\"y\":0.0,\"width\":0.8,\"height\":0.5},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}},\"layers\":[]}",
+        8 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"text\",\"id\":\"bad-tr\",\"text\":\"Hi\",\"transform\":{\"x\":\"nan\",\"y\":100.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}",
+        9 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"text\",\"id\":\"zero-sc\",\"text\":\"Hi\",\"transform\":{\"x\":100.0,\"y\":100.0,\"scale_x\":0.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}",
+        10 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"text\",\"id\":\"bad-op\",\"text\":\"Hi\",\"opacity\":1.5}]}",
+        11 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"text\",\"id\":\"../escape\",\"text\":\"Hi\"}]}",
+        12 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"text\",\"id\":\"t-bad-sz\",\"text\":\"Hi\"}],\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[0.0,20.0]}}",
+        13 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"text\",\"id\":\"t-nan-sz\",\"text\":\"Hi\"}],\"measurements\":{\"formula\":\"fixed\",\"fixed_size\":[\"nan\",20.0]}}",
+        14 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"image\",\"id\":\"img-zero\",\"width\":0,\"height\":100}]}",
+        15 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"shape\",\"id\":\"shp-bad\",\"primitive\":\"line\",\"x2\":0.0,\"y2\":0.0}]}",
+        16 => "{\"mode\":\"direct\",\"layers\":[{\"kind\":\"shape\",\"id\":\"shp-stroke\",\"primitive\":\"rect\",\"width\":100.0,\"height\":60.0,\"stroke_width\":0.0}]}",
+        17 => "{\"mode\":\"direct\",\"kind\":\"frame\",\"layers\":[{\"kind\":\"caption\",\"id\":\"cap-nl\",\"repeat_text\":{\"pattern\":\"a\\r\\n\",\"count\":2048},\"words\":[{\"text\":\"a\",\"byte_start\":0,\"byte_end\":1,\"scale\":1.2,\"font_weight\":800}]}]}",
+        18 => "{\"mode\":\"direct\",\"kind\":\"frame\",\"layers\":[{\"kind\":\"caption\",\"id\":\"cap-scale\",\"full_text\":\"hello world\",\"words\":[{\"text\":\"hello\",\"byte_start\":0,\"byte_end\":5,\"scale\":\"inf\",\"font_weight\":700}]}]}",
+        _ => "{\"mode\":\"direct\",\"kind\":\"frame\",\"layers\":[{\"kind\":\"caption\",\"id\":\"cap-range\",\"full_text\":\"hello world\",\"words\":[{\"text\":\"hello\",\"byte_start\":3,\"byte_end\":3,\"scale\":1.0,\"font_weight\":700}]}]}",
+    }
+}
+
+priv fn pl_wrap_decode(mode: str, raw: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("mode", mode)
+    w.field_str("text", raw)
+    w.end_object()
+    w.finish()
+}
+
+priv fn pl_valid_decode_case(mut r: std.rand.Rng) -> str {
+    match r.below(7) {
+        0 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"requested\":\"Inter\",\"resolved\":\"Liberation Sans\"}"),
+        1 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"text_overflow\",\"layer_id\":\"layer-title\",\"overflow_x_px\":42.5,\"overflow_y_px\":12.0}"),
+        2 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"out_of_bounds\",\"layer_id\":\"layer-logo\",\"edge\":\"${pl_pick(mut r, ["left", "right", "top", "bottom"])}\",\"overshoot_px\":18.0}"),
+        3 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"safe_zone_violation\",\"layer_id\":\"layer-cap\",\"zone_kind\":\"${pl_pick(mut r, ["action_safe", "title_safe"])}\",\"overlap_px\":24.0}"),
+        4 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"text_shape_collision\",\"layer_id\":\"layer-a\",\"other_layer_id\":\"layer-b\",\"overlap_area_px\":1200.0,\"overlap_ratio\":0.5}"),
+        5 => pl_wrap_decode("decode_safe_zones", "{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}"),
+        _ => pl_wrap_decode("decode_report", "{\"canvas_width\":1080,\"canvas_height\":1080,\"diagnostics\":[{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"requested\":\"Inter\",\"resolved\":\"Liberation Sans\"},{\"kind\":\"out_of_bounds\",\"layer_id\":\"layer-logo\",\"edge\":\"right\",\"overshoot_px\":18.0}],\"truncated\":false,\"total_count\":2}"),
+    }
+}
+
+priv fn pl_invalid_decode_field_case(mut r: std.rand.Rng) -> str {
+    match r.below(10) {
+        0 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"requested\":\"   \",\"resolved\":\"Liberation Sans\"}"),
+        1 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"requested\":\"${"F".repeat(257)}\",\"resolved\":\"Liberation Sans\"}"),
+        2 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"text_overflow\",\"layer_id\":\"layer-a\",\"overflow_x_px\":0.0,\"overflow_y_px\":0.0}"),
+        3 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"text_overflow\",\"layer_id\":\"../escape\",\"overflow_x_px\":10.0,\"overflow_y_px\":0.0}"),
+        4 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"out_of_bounds\",\"layer_id\":\"layer-a\",\"edge\":\"left\",\"overshoot_px\":0.0}"),
+        5 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"safe_zone_violation\",\"layer_id\":\"layer-a\",\"zone_kind\":\"action_safe\",\"overlap_px\":-1.0}"),
+        6 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"text_shape_collision\",\"layer_id\":\"layer-a\",\"other_layer_id\":\"layer-a\",\"overlap_area_px\":100.0,\"overlap_ratio\":0.5}"),
+        7 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"text_shape_collision\",\"layer_id\":\"layer-a\",\"other_layer_id\":\"layer-b\",\"overlap_area_px\":100.0,\"overlap_ratio\":1.5}"),
+        8 => pl_wrap_decode("decode_safe_zones", "{\"action_safe\":{\"x\":0.5,\"y\":0.1,\"width\":0.8,\"height\":0.5},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}"),
+        _ => pl_wrap_decode("decode_report", "{\"canvas_width\":1080,\"canvas_height\":1080,\"diagnostics\":[{\"kind\":\"out_of_bounds\",\"layer_id\":\"a\",\"edge\":\"top\",\"overshoot_px\":5.0}],\"truncated\":false,\"total_count\":5}"),
+    }
+}
+
+priv fn pl_malformed_decode_case(mut r: std.rand.Rng) -> str {
+    match r.below(9) {
+        0 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"a\""),
+        1 => pl_wrap_decode("decode_diagnostic", "{bad json"),
+        2 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"a\",\"requested\":\"Inter\",\"resolved\":\"Sans\",\"extra\":1}"),
+        3 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"a\",\"requested\":\"Inter\"}"),
+        4 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"font_fallback\",\"layer_id\":\"a\",\"requested\":\"Inter\",\"resolved\":\"Sans\",\"edge\":\"left\"}"),
+        5 => pl_wrap_decode("decode_diagnostic", "{\"kind\":\"unknown_kind\",\"layer_id\":\"a\"}"),
+        6 => pl_wrap_decode("decode_report", "{\"canvas_width\":1080,\"canvas_height\":1080,\"diagnostics\":[],\"truncated\":false,\"total_count\":0,\"extra\":true}"),
+        7 => pl_wrap_decode("decode_safe_zones", "{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9,\"extra\":0},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}"),
+        _ => pl_wrap_decode("decode_report", "{\"canvas_width\":1080,\"canvas_height\":1080,\"diagnostics\":[],\"truncated\":false,\"total_count\":0} trailing"),
+    }
+}

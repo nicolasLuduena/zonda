@@ -1,0 +1,199 @@
+// Frozen acceptance tests ported from `crates/zonda-proto/tests/acceptance_shape_diagnostic_bounds.rs`.
+namespace zonda.diagnostics
+
+priv const SB_CANVAS: u32 = 1000
+priv const SB_TOLERANCE: f32 = 0.05f32
+
+priv fn sb_rect() -> zonda.doc.ShapeGeometry {
+    .Rect { width: 100.0f32, height: 60.0f32, corner_radius: 0.0f32 }
+}
+
+priv fn sb_ellipse() -> zonda.doc.ShapeGeometry {
+    .Ellipse { width: 100.0f32, height: 60.0f32 }
+}
+
+priv fn sb_line(x2: f32, y2: f32) -> zonda.doc.ShapeGeometry {
+    .Line { x2, y2 }
+}
+
+priv fn sb_shape(
+    geometry: zonda.doc.ShapeGeometry,
+    stroke_width: Option<f32>,
+    transform: zonda.doc.Transform2D,
+) -> zonda.doc.EvaluatedShapeLayer {
+    let color = zonda.doc.ColorRgba.from_u8(255, 255, 255, 255)
+    let stroke: Option<zonda.doc.ShapeStroke> = match stroke_width {
+        .Some(width) => .Some(zonda.doc.ShapeStroke { color, width }),
+        .None => .None,
+    }
+    zonda.doc.EvaluatedShapeLayer {
+        layer_id: "badge",
+        shape: zonda.doc.ShapeLayer {
+            geometry,
+            fill: .Solid(color),
+            stroke,
+        },
+        transform,
+        opacity: 1.0f32,
+    }
+}
+
+priv fn sb_at(x: f32, y: f32) -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D { x, y, ..zonda.doc.Transform2D.identity() }
+}
+
+priv fn sb_diagnose(move layer: zonda.doc.EvaluatedLayer) -> LayoutDiagnosticReport fails { zonda.proto.ProtoError } {
+    let scene = zonda.doc.EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "comp",
+        page_id: "page",
+        canvas_width: SB_CANVAS,
+        canvas_height: SB_CANVAS,
+        output_width: SB_CANVAS,
+        output_height: SB_CANVAS,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [move layer],
+    }
+    let config = LayoutDiagnosticsConfig {
+        safe_zones: .Some(SafeZoneBounds.standard_90_80()),
+        ..LayoutDiagnosticsConfig.default()
+    }
+    evaluate_scene_layout_diagnostics(scene, config, { _t, _l, _s => [1.0f32, 1.0f32] })?
+}
+
+priv fn sb_overshoot(report: LayoutDiagnosticReport, edge: CanvasEdge) -> f32 {
+    let total = 0.0f32
+    for d in report.diagnostics {
+        if d is .OutOfBounds { edge: found, overshoot_px, .. } && found == edge {
+            total = total + overshoot_px
+        }
+    }
+    total
+}
+
+priv fn sb_safe_overlap(report: LayoutDiagnosticReport) -> f32 {
+    let total = 0.0f32
+    for d in report.diagnostics {
+        if d is .SafeZoneViolation { zone_kind: .ActionSafe, overlap_px, .. } {
+            total = total + overlap_px
+        }
+    }
+    total
+}
+
+priv fn sb_extents(
+    geometry: zonda.doc.ShapeGeometry,
+    stroke_width: Option<f32>,
+    placed: zonda.doc.Transform2D,
+) -> [f32; 4] fails { zonda.proto.ProtoError } {
+    let far = SB_CANVAS.to_f32()
+    let top_left = sb_diagnose(.Shape(sb_shape(geometry, stroke_width, zonda.doc.Transform2D { x: 0.0f32, y: 0.0f32, ..placed })))?
+    let bottom_right = sb_diagnose(.Shape(sb_shape(geometry, stroke_width, zonda.doc.Transform2D { x: far, y: far, ..placed })))?
+    [
+        sb_overshoot(top_left, .Left),
+        sb_overshoot(top_left, .Top),
+        sb_overshoot(bottom_right, .Right),
+        sb_overshoot(bottom_right, .Bottom),
+    ]
+}
+
+priv fn sb_assert_extents(actual: [f32; 4], half_width: f32, half_height: f32) {
+    let expected: [f32; 4] = [half_width, half_height, half_width, half_height]
+    for i in 0..4u64 {
+        assert std.f32.abs(actual[i] - expected[i]) <= SB_TOLERANCE
+    }
+}
+
+test "rect and ellipse bounds include half the stroke on every side" {
+    let still = zonda.doc.Transform2D.identity()
+    let geoms: [zonda.doc.ShapeGeometry; 2] = [sb_rect(), sb_ellipse()]
+    for geometry in geoms {
+        let plain = sb_extents(geometry, .None, still)?
+        sb_assert_extents(plain, 50.0f32, 30.0f32)
+        let stroked = sb_extents(geometry, .Some(16.0f32), still)?
+        sb_assert_extents(stroked, 58.0f32, 38.0f32)
+    }
+}
+
+test "line bounds cover both endpoints and the stroke" {
+    let still = zonda.doc.Transform2D.identity()
+    let cases: [(zonda.doc.ShapeGeometry, f32, f32); 5] = [
+        (sb_line(100.0f32, 60.0f32), 55.0f32, 35.0f32),
+        (sb_line(-100.0f32, 60.0f32), 55.0f32, 35.0f32),
+        (sb_line(100.0f32, 0.0f32), 55.0f32, 5.0f32),
+        (sb_line(0.0f32, -60.0f32), 5.0f32, 35.0f32),
+        (sb_line(4.0f32, 3.0f32), 7.0f32, 6.5f32),
+    ]
+    for c in cases {
+        sb_assert_extents(sb_extents(c.0, .Some(10.0f32), still)?, c.1, c.2)
+    }
+}
+
+test "a line without a stroke gets no invented one" {
+    let still = zonda.doc.Transform2D.identity()
+    let cases: [(zonda.doc.ShapeGeometry, f32, f32); 3] = [
+        (sb_line(100.0f32, 0.0f32), 50.0f32, 0.0f32),
+        (sb_line(0.0f32, 60.0f32), 0.0f32, 30.0f32),
+        (sb_line(100.0f32, 0.2f32), 50.0f32, 0.1f32),
+    ]
+    for c in cases {
+        let actual = sb_extents(c.0, .None, still)?
+        let limits: [f32; 4] = [c.1, c.2, c.1, c.2]
+        for i in 0..4u64 {
+            assert actual[i] <= limits[i] + SB_TOLERANCE
+        }
+    }
+}
+
+test "stroke bounds follow scale and rotation" {
+    let scaled = zonda.doc.Transform2D {
+        scale_x: 2.0f32,
+        scale_y: -0.5f32,
+        ..zonda.doc.Transform2D.identity()
+    }
+    let turned = zonda.doc.Transform2D {
+        rotation_deg: 90.0f32,
+        ..scaled
+    }
+    let geoms: [zonda.doc.ShapeGeometry; 3] = [sb_rect(), sb_ellipse(), sb_line(100.0f32, 60.0f32)]
+    for geometry in geoms {
+        sb_assert_extents(sb_extents(geometry, .Some(16.0f32), scaled)?, 116.0f32, 19.0f32)
+        sb_assert_extents(sb_extents(geometry, .Some(16.0f32), turned)?, 19.0f32, 116.0f32)
+    }
+}
+
+test "only the stroke outside the canvas or the safe zone is reported" {
+    let flush = sb_diagnose(.Shape(sb_shape(sb_rect(), .None, sb_at(50.0f32, 500.0f32))))?
+    assert sb_overshoot(flush, .Left) == 0.0f32
+    let stroked = sb_diagnose(.Shape(sb_shape(sb_rect(), .Some(12.0f32), sb_at(50.0f32, 500.0f32))))?
+    assert std.f32.abs(sb_overshoot(stroked, .Left) - 6.0f32) <= SB_TOLERANCE
+
+    let inside = sb_diagnose(.Shape(sb_shape(sb_rect(), .None, sb_at(101.0f32, 500.0f32))))?
+    assert inside.diagnostics.is_empty()
+    let stroked_safe = sb_diagnose(.Shape(sb_shape(sb_rect(), .Some(12.0f32), sb_at(101.0f32, 500.0f32))))?
+    assert sb_overshoot(stroked_safe, .Left) == 0.0f32
+    assert std.f32.abs(sb_safe_overlap(stroked_safe) - 5.0f32) <= SB_TOLERANCE
+}
+
+test "a filtered shape has the bounds of the plain one" {
+    let source = sb_shape(sb_ellipse(), .Some(16.0f32), sb_at(0.0f32, 0.0f32))
+    let filter = zonda.doc.EvaluatedShaderPass {
+        binding_id: "fx",
+        shader_id: "shader",
+        kind: .Filter,
+        source: .Inline { wgsl: "" },
+        expected_sha256: .None,
+        uniform_params: [
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        ],
+    }
+    let filtered = sb_diagnose(.Filtered(zonda.doc.EvaluatedFilteredLayer {
+        source: .Shape(move source),
+        filters: [move filter],
+    }))?
+    assert std.f32.abs(sb_overshoot(filtered, .Left) - 58.0f32) <= SB_TOLERANCE
+    assert std.f32.abs(sb_overshoot(filtered, .Top) - 38.0f32) <= SB_TOLERANCE
+}

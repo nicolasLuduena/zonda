@@ -1,0 +1,62 @@
+// Frozen acceptance tests ported from `crates/zonda-proto/tests/acceptance_font_fallback_diagnostic.rs`.
+namespace zonda.diagnostics
+
+priv fn ff_json(layer_id: str, requested: str, resolved: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("kind", "font_fallback")
+    w.field_str("layer_id", layer_id)
+    w.field_str("requested", requested)
+    w.field_str("resolved", resolved)
+    w.end_object()
+    w.finish()
+}
+
+test "font fallback diagnostic parses validates and round trips in a report" {
+    let wire = ff_json("layer-title", "Inter", "Liberation Sans")
+    let diag = LayoutDiagnostic.from_json_str(wire)?
+    assert diag.layer_id() == "layer-title"
+    diag.validate()?
+    assert diag.to_json_str() == wire
+
+    let report = LayoutDiagnosticReport {
+        canvas_width: 1080,
+        canvas_height: 1080,
+        diagnostics: [move diag],
+        truncated: false,
+        total_count: 1,
+    }
+    report.validate()?
+}
+
+test "adversarial font fallback rejects malformed and unbounded payloads" {
+    // Anchor: well-formed payload is accepted.
+    let anchor = LayoutDiagnostic.from_json_str(ff_json("layer-title", "Inter", "Liberation Sans"))?
+    anchor.validate()?
+
+    // Missing required fields must be rejected.
+    let missing_cases: [str; 3] = [
+        "{\"kind\":\"font_fallback\",\"requested\":\"Inter\",\"resolved\":\"Liberation Sans\"}",
+        "{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"resolved\":\"Liberation Sans\"}",
+        "{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"requested\":\"Inter\"}",
+    ]
+    for wire in missing_cases {
+        assert (try LayoutDiagnostic.from_json_str(wire)) is .Err(.MalformedJson { .. })
+    }
+
+    // Unknown field must be rejected.
+    let extra = "{\"kind\":\"font_fallback\",\"layer_id\":\"layer-title\",\"requested\":\"Inter\",\"resolved\":\"Liberation Sans\",\"font_path\":\"/usr/share/fonts/secret.ttf\"}"
+    assert (try LayoutDiagnostic.from_json_str(extra)) is .Err(.MalformedJson { .. })
+
+    let oversized = "F".repeat(zonda.doc.MAX_FONT_FAMILY_BYTES + 1)
+    let invalid_cases: Vec<str> = [
+        ff_json("", "Inter", "Liberation Sans"),
+        ff_json("layer-title", "", "Liberation Sans"),
+        ff_json("layer-title", "Inter", ""),
+        ff_json("layer-title", oversized, "Liberation Sans"),
+    ]
+    for wire in invalid_cases {
+        let parsed = LayoutDiagnostic.from_json_str(wire)?
+        assert (try parsed.validate()) is .Err(.InvalidField { .. })
+    }
+}
