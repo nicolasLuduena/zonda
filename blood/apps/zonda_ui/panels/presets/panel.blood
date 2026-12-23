@@ -20,6 +20,8 @@ pub struct State {
     pub active_project_dir: Option<str> = .None
     pub generation: u64 = 0
     pub min_valid_generation: u64 = 0
+    /// The newest request whose catalog is shown. What an older one brings is out of date.
+    last_applied_generation: u64 = 0
     pub reload_gen: Option<u64> = .None
     pub error_message: Option<str> = .None
     in_flight: Map<str, InFlight> = Map.new()
@@ -110,12 +112,10 @@ priv fn request_fetch(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) 
     let proj = desk.project_dir()
     let built = try build_list_plugins_route(proj, desk.launch.config_dir)
     let .Ok(route) = built else {
-        if built is .Err(err) {
-            let msg = desk.say_about("plugins-fetch-failed", "reason", err.message())
-            s.error_message = .Some(msg)
-        }
+        if built is .Err(err) { say_fetch_failed(mut s, err.message(), desk, mut out) }
         return
     }
+    s.generation = zonda.client.saturating_add_u64(s.generation, 1)
     let req_gen = s.generation
     let tag = next_tag(mut s, "fetch")
     s.in_flight.insert(tag.clone(), .Fetch { project_dir: proj, request_gen: req_gen })
@@ -183,11 +183,7 @@ pub fn trigger_reload_plugins(mut s: State, desk: zonda_ui.Desk, mut out: zonda_
     let built = try build_reload_plugins_body(proj, desk.launch.config_dir)
     let .Ok(body) = built else {
         s.reload_gen = .None
-        if built is .Err(err) {
-            let msg = desk.say_about("plugins-fetch-failed", "reason", err.message())
-            s.error_message = .Some(msg.clone())
-            out.ask(.Say(msg))
-        }
+        if built is .Err(err) { say_fetch_failed(mut s, err.message(), desk, mut out) }
         return
     }
     s.error_message = .None
@@ -197,26 +193,39 @@ pub fn trigger_reload_plugins(mut s: State, desk: zonda_ui.Desk, mut out: zonda_
     dispatch_read(mut out, desk, tag, "/v1/plugins/reload", .Some(body.clone()))
 }
 
+priv fn say_fetch_failed(mut s: State, reason: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let msg = desk.say_about("plugins-fetch-failed", "reason", reason)
+    s.error_message = .Some(msg.clone())
+    out.ask(.Say(msg))
+}
+
 priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(kind) = s.in_flight.remove(tag) else { return }
     match kind {
         .Fetch { project_dir, request_gen } => {
-            if project_dir != s.active_project_dir || request_gen < s.min_valid_generation {
+            if project_dir != s.active_project_dir
+                || request_gen < s.min_valid_generation
+                || request_gen < s.last_applied_generation
+            {
                 return
             }
+            // A reload sent after this request says itself how it went.
+            let is_superseded = s.reload_gen is .Some(reload) && request_gen < reload
             match result {
                 .Ok(raw) => match BrandPresetsCatalog.from_plugins_json(raw) {
                     .Ok(cat) => {
                         s.catalog = .Some(move cat)
-                        s.error_message = .None
+                        s.last_applied_generation = request_gen
+                        // The error of a later request stays, and so does what others have said.
+                        if request_gen == s.generation {
+                            let is_shown = s.error_message is .Some(shown) && desk.notice is .Some(n) && n.text == shown
+                            s.error_message = .None
+                            if is_shown { out.ask(.Say("")) }
+                        }
                     }
-                    .Err(err) => {
-                        s.error_message = .Some(desk.say_about("plugins-fetch-failed", "reason", err))
-                    }
+                    .Err(err) => if !is_superseded { say_fetch_failed(mut s, err, desk, mut out) }
                 }
-                .Err(reason) => {
-                    s.error_message = .Some(desk.say_about("plugins-fetch-failed", "reason", reason))
-                }
+                .Err(reason) => if !is_superseded { say_fetch_failed(mut s, reason, desk, mut out) }
             }
         }
         .Reload { project_dir, request_gen } => {
@@ -231,20 +240,13 @@ priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_
                 .Ok(raw) => match BrandPresetsCatalog.from_plugins_json(raw) {
                     .Ok(cat) => {
                         s.catalog = .Some(move cat)
+                        s.last_applied_generation = request_gen
                         s.error_message = .None
                         out.ask(.Say(""))
                     }
-                    .Err(err) => {
-                        let msg = desk.say_about("plugins-fetch-failed", "reason", err)
-                        s.error_message = .Some(msg.clone())
-                        out.ask(.Say(msg))
-                    }
+                    .Err(err) => say_fetch_failed(mut s, err, desk, mut out)
                 }
-                .Err(reason) => {
-                    let msg = desk.say_about("plugins-fetch-failed", "reason", reason)
-                    s.error_message = .Some(msg.clone())
-                    out.ask(.Say(msg))
-                }
+                .Err(reason) => say_fetch_failed(mut s, reason, desk, mut out)
             }
         }
         .Apply { project_dir, .. } => match result {

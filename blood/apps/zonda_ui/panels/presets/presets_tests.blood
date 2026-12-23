@@ -718,6 +718,89 @@ test "reload_double_click_guard_and_stale_project_response_rejection" {
     assert state.catalog is .None
 }
 
+/// The tags of the requests that were asked for, and the last thing said.
+priv fn taken(mut out: zonda_ui.Out) -> (Vec<str>, Option<str>) {
+    let tags: Vec<str> = []
+    let said: Option<str> = .None
+    for (_, ask) in zonda_ui.Out.take(mut out) {
+        match ask {
+            .Call { tag, .. } => tags.push(tag.clone())
+            .Say(text) => said = .Some(text.clone())
+            _ => {}
+        }
+    }
+    (move tags, move said)
+}
+
+test "a fetch that is answered after a later request never replaces its catalog" {
+    let desk = make_connected_desk(.Some("/projects/a"), .Some(make_static_hero_project_json()))?
+    let state = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    let old_json = "{\"plugins\":[]}"
+
+    // Fetch, reload; the reload is answered first.
+    hear(mut state, .Connected, desk, mut out)
+    let first = taken(mut out).0[0].clone()
+    on(mut state, .Reload, desk, mut out, mut cmds)
+    let reload = taken(mut out).0[0].clone()
+    hear(mut state, .Answer { tag: reload, result: .Ok(make_sample_plugins_json()) }, desk, mut out)
+    let presets = if state.catalog is .Some(cat) { cat.platform_presets.len() } else { 0u64 }
+    assert presets > 0u64
+    let _ = taken(mut out)
+    hear(mut state, .Answer { tag: first, result: .Ok(old_json.clone()) }, desk, mut out)
+    assert state.catalog is .Some(cat) && cat.platform_presets.len() == presets
+
+    // An old failure says nothing either. Of two fetches, the later one counts.
+    hear(mut state, .EventsMissed, desk, mut out)
+    hear(mut state, .EventsMissed, desk, mut out)
+    hear(mut state, .EventsMissed, desk, mut out)
+    let tags = taken(mut out).0
+    assert tags.len() == 3
+    hear(mut state, .Answer { tag: tags[2].clone(), result: .Ok(make_sample_plugins_json()) }, desk, mut out)
+    hear(mut state, .Answer { tag: tags[1].clone(), result: .Ok(old_json) }, desk, mut out)
+    hear(mut state, .Answer { tag: tags[0].clone(), result: .Err("late") }, desk, mut out)
+    assert state.catalog is .Some(cat) && cat.platform_presets.len() == presets
+    assert state.error_message is .None && taken(mut out).1 is .None
+
+    // While a reload is on its way, an older fetch may fill the panel but not complain.
+    hear(mut state, .EventsMissed, desk, mut out)
+    let before = taken(mut out).0[0].clone()
+    on(mut state, .Reload, desk, mut out, mut cmds)
+    let again = taken(mut out).0[0].clone()
+    hear(mut state, .Answer { tag: before, result: .Err("late") }, desk, mut out)
+    assert state.error_message is .None && state.is_reload_in_flight() && taken(mut out).1 is .None
+    hear(mut state, .Answer { tag: again, result: .Err("disk full") }, desk, mut out)
+    assert !state.is_reload_in_flight() && state.error_message is .Some(msg) && msg.contains("disk full")
+}
+
+test "a fetch that fails says so, and the next one that works takes only that back" {
+    let desk = make_connected_desk(.Some("/projects/a"), .Some(make_static_hero_project_json()))?
+    let state = State {}
+    let out = zonda_ui.Out.new()
+    hear(mut state, .Connected, desk, mut out)
+    let _ = taken(mut out)
+    for bad in [Result<str, str>.Err("disk full"), .Ok("what?")] {
+        hear(mut state, .EventsMissed, desk, mut out)
+        let failing = taken(mut out).0[0].clone()
+        hear(mut state, .Answer { tag: failing, result: bad.clone() }, desk, mut out)
+        let said = taken(mut out).1 ?? ""
+        assert said.contains("Could not load plugins") && state.error_message == .Some(said.clone())
+        assert said.contains("Could not load plugins") && state.error_message == .Some(said.clone())
+
+        for taken_back in [true, false] {
+            state.error_message = .Some(said.clone())
+            desk.notice = .Some(zonda_ui.Notice { text: if taken_back { said.clone() } else { "Something else" } })
+            hear(mut state, .EventsMissed, desk, mut out)
+            let working = taken(mut out).0[0].clone()
+            hear(mut state, .Answer { tag: working, result: .Ok(make_sample_plugins_json()) }, desk, mut out)
+            assert state.error_message is .None && state.catalog is .Some(_)
+            assert (taken(mut out).1 == .Some("")) == taken_back
+        }
+        desk.notice = .None
+    }
+}
+
 test "disconnected_and_no_project_guards_surface_localized_errors" {
     let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
     desk.status = .Disconnected { reason: "offline" }
