@@ -1,0 +1,270 @@
+namespace zonda.acp
+
+/// Client handshake and RPC timeout (10 seconds), matching Rust `HANDSHAKE_TIMEOUT`.
+pub const HANDSHAKE_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// How much of the agent's stderr is kept to explain a failed startup.
+pub const STDERR_TAIL_BYTES: u64 = 4096
+
+/// How long a failed startup waits for the agent's last stderr output to arrive (300 ms).
+pub const STDERR_DRAIN_GRACE_NS: u64 = 300_000_000
+
+/// Bounds on the stderr excerpt quoted in `AcpError.AgentExited`.
+pub const STARTUP_DETAIL_MAX_LINES: u64 = 3
+pub const STARTUP_DETAIL_MAX_CHARS: u64 = 400
+
+/// Zonda client version reported during ACP `initialize` handshake.
+pub const ACP_CLIENT_VERSION: str = "0.3.0"
+
+/// Appends `chunk` onto `tail` while keeping at most the trailing `STDERR_TAIL_BYTES` bytes.
+pub fn append_stderr_tail(mut tail: std.bytes.Bytes, chunk: [u8]) {
+    if chunk.len == 0 { return () }
+    if chunk.len >= STDERR_TAIL_BYTES {
+        tail.clear()
+        let start = chunk.len - STDERR_TAIL_BYTES
+        tail.push_bytes(chunk[start..])
+        return ()
+    }
+    tail.push_bytes(chunk)
+    if tail.len() > STDERR_TAIL_BYTES {
+        tail.consume(tail.len() - STDERR_TAIL_BYTES)
+    }
+}
+
+/// Reduces raw stderr bytes to a short single-line excerpt safe to show a person: the last
+/// few non-empty lines, with terminal escape sequences and control characters removed.
+/// Ported from `crates/zonda-acp/src/client.rs::summarize_stderr_tail`.
+pub fn summarize_stderr_tail(raw: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(raw)
+    let lines: Vec<str> = []
+    for raw_line in text.lines() {
+        let cleaned = strip_terminal_noise(raw_line)
+        if !cleaned.is_empty() {
+            lines.push(move cleaned)
+        }
+    }
+    let keep_from = if lines.len() > STARTUP_DETAIL_MAX_LINES {
+        lines.len() - STARTUP_DETAIL_MAX_LINES
+    } else {
+        0
+    }
+    let kept: Vec<str> = []
+    for i in keep_from..lines.len() {
+        kept.push(lines[i].clone())
+    }
+    let detail = std.text.join(kept, " · ")
+    let count: u64 = 0
+    let truncated = ""
+    let over = for ch in detail.chars() {
+        if count >= STARTUP_DETAIL_MAX_CHARS {
+            break true
+        }
+        std.text.push_scalar(mut truncated, ch)
+        count += 1
+    } else { false }
+    if over {
+        truncated.push("…")
+        truncated
+    } else {
+        detail
+    }
+}
+
+/// Drops ANSI CSI escape sequences and control characters from one line and trims it.
+pub fn strip_terminal_noise(line: str) -> str {
+    let out = ""
+    let saw_esc = false
+    let in_csi = false
+    for raw_ch in line.chars() {
+        let ch: u32 = raw_ch
+        if in_csi {
+            if ch >= 0x40u32 && ch <= 0x7Eu32 {
+                in_csi = false
+            }
+            continue
+        }
+        if saw_esc {
+            saw_esc = false
+            if ch == 0x5Bu32 {
+                in_csi = true
+                continue
+            }
+            // Non-CSI escape: ESC was dropped, process this char normally.
+        }
+        if ch == 0x1Bu32 {
+            saw_esc = true
+            continue
+        }
+        if ch == 0x09u32 {
+            out.push(" ")
+        } else if !is_rust_control(ch) {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out.trim()
+}
+
+/// Pure bounded newline-delimited frame reader over an in-memory byte slice, matching Rust's
+/// `read_bounded_line` semantics (rejecting lines `> max_bytes` before allocation, stripping
+/// trailing `\r`, returning `.None` at EOF).
+pub fn read_bounded_line_slice(
+    bytes: [u8],
+    mut offset: u64,
+    max_bytes: u64,
+) -> Option<Vec<u8>> fails { AcpError } {
+    if offset >= bytes.len {
+        return .None
+    }
+    let rest = bytes[offset..]
+    if std.bytes.find_byte_opt(rest, '\n') is .Some(nl_pos) {
+        offset = sat_add_u64(offset, sat_add_u64(nl_pos, 1))
+        if nl_pos > max_bytes {
+            fail AcpError.MessageTooLarge { actual: nl_pos, max: max_bytes }
+        }
+        let end = if nl_pos > 0 && rest[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
+        let out: Vec<u8> = Vec.with_capacity(end)
+        for i in 0..end {
+            out.push(rest[i])
+        }
+        return .Some(move out)
+    }
+    let rem = rest.len
+    offset = bytes.len
+    if rem > max_bytes {
+        fail AcpError.MessageTooLarge { actual: rem, max: max_bytes }
+    }
+    let end = if rem > 0 && rest[rem - 1] == '\r' { rem - 1 } else { rem }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    for i in 0..end {
+        out.push(rest[i])
+    }
+    .Some(move out)
+}
+
+/// Extracts `PromptCapabilities` from an ACP `initialize` response `result` object.
+pub fn parse_prompt_capabilities(init_result: std.json.Value) -> PromptCapabilities {
+    let .Some(agent_caps) = init_result.get_view("agentCapabilities") else {
+        return PromptCapabilities {}
+    }
+    let .Some(caps) = agent_caps.get_view("promptCapabilities") else {
+        return PromptCapabilities {}
+    }
+    let image = match caps.get_view("image") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let audio = match caps.get_view("audio") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    let embedded_context = match caps.get_view("embeddedContext") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => match caps.get_view("embedded_context") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        },
+    }
+    PromptCapabilities { image, audio, embedded_context }
+}
+
+/// Merges partial legacy `SessionConfigState` options into `existing` without wiping sibling
+/// options, matching Rust `merge_config_state`.
+pub fn merge_config_state(mut existing: SessionConfigState, move incoming: SessionConfigState) {
+    for option in move incoming.options {
+        let replaced_by_id = for i in 0..existing.options.len() {
+            if existing.options[i].id == option.id {
+                existing.options[i] = option.clone()
+                break true
+            }
+        } else { false }
+        if replaced_by_id { continue }
+
+        let is_synthetic_legacy = option.mechanism == .LegacyModel || option.mechanism == .LegacyMode
+        let replaced_by_cat = if is_synthetic_legacy {
+            for i in 0..existing.options.len() {
+                if existing.options[i].category == option.category {
+                    existing.options[i] = option.clone()
+                    break true
+                }
+            } else { false }
+        } else {
+            false
+        }
+        if replaced_by_cat { continue }
+
+        if existing.options.len() < MAX_CONFIG_OPTIONS {
+            existing.options.push(move option)
+        }
+    }
+}
+
+/// Updates `current_value` on the matching option in `state` when `value` is among its choices.
+pub fn apply_selected_value(mut state: SessionConfigState, config_id: str, value: str) {
+    for i in 0..state.options.len() {
+        if state.options[i].id == config_id {
+            let offered = for choice in state.options[i].options {
+                if choice.value == value { break true }
+            } else { false }
+            if offered {
+                state.options[i].current_value = value.clone()
+            }
+            return ()
+        }
+    }
+}
+
+/// Returns `true` when `v` is a JSON-RPC request `id` usable for `session/request_permission`
+/// (integer or string).
+pub fn is_usable_rpc_id(v: std.json.Value) -> bool {
+    v.is_str() || v.as_u64().is_some() || v.as_i64().is_some()
+}
+
+/// Parses a JSON-RPC `error` object into `AcpError.RpcError`.
+pub fn parse_rpc_error(err_val: std.json.Value) -> AcpError {
+    let code: i64 = match err_val.get_view("code") {
+        .Some(cv) => cv.as_i64() ?? -32000,
+        .None => -32000,
+    }
+    let message = match err_val.get_view("message") {
+        .Some(mv) => mv.as_str() ?? "unknown ACP error",
+        .None => "unknown ACP error",
+    }
+    AcpError.RpcError { code, message }
+}
+
+pub fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+        .Other { .. } => "Other",
+    }
+}
+
+pub fn io_error_to_acp(path: str, err: std.sys.IoError) -> AcpError {
+    let p = if path.is_empty() { err.path.clone() } else { path.clone() }
+    AcpError.Io {
+        path: p,
+        kind: io_kind_name(err.kind),
+        reason: err.kind.message(),
+    }
+}
+
+pub fn is_broken_pipe_io(kind: std.sys.IoKind) -> bool {
+    kind is .BrokenPipe | .UnexpectedEof
+}
+
+pub fn is_broken_pipe_acp(err: AcpError) -> bool {
+    match err {
+        .Io { kind, .. } => kind == "BrokenPipe" || kind == "ConnectionReset" || kind == "UnexpectedEof",
+        _ => false,
+    }
+}

@@ -1,0 +1,205 @@
+namespace zonda.acp
+
+// Unit tests translated from:
+// - `crates/zonda-acp/src/client.rs` (inline #[cfg(test)] + stderr helpers)
+// - `crates/zonda-acp/src/profile.rs` (profiles, validation, MCP server config)
+// - `crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs` (profile & argv validation)
+// - `crates/zonda-acp/tests/agent_startup_and_launch_commands.rs` (launch commands & locate_program)
+// - `crates/zonda-acp/tests/acp_edge_cases.rs` (MCP HTTP header schema)
+
+test "read_bounded_line_rejects_oversize_without_oom" {
+    let data: Vec<u8> = []
+    for _ in 0..100 {
+        data.push('a')
+    }
+    let offset: u64 = 0
+    let res = try read_bounded_line_slice(data.view_of(), mut offset, 32)
+    assert res is .Err(.MessageTooLarge { actual: 100, max: 32 })
+}
+
+test "read_bounded_line_handles_crlf_and_eof" {
+    let data = std.bytes.of_str("{\"a\":1}\r\n{\"b\":2}\n")
+    let offset: u64 = 0
+    let .Some(first) = read_bounded_line_slice(data.view_of(), mut offset, 64)? else {
+        assert false
+        return ()
+    }
+    assert first == std.bytes.of_str("{\"a\":1}")
+    let .Some(second) = read_bounded_line_slice(data.view_of(), mut offset, 64)? else {
+        assert false
+        return ()
+    }
+    assert second == std.bytes.of_str("{\"b\":2}")
+    assert read_bounded_line_slice(data.view_of(), mut offset, 64)?.is_none()
+}
+
+test "summarize_stderr_tail keeps last lines drops CSI escapes and truncates" {
+    let raw = std.bytes.of_str("one\ntwo\n\u{1b}[31mthree\u{1b}[0m\n\nfour\n")
+    assert summarize_stderr_tail(raw.view_of()) == "two · three · four"
+
+    let empty = std.bytes.of_str("\n\t  \n")
+    assert summarize_stderr_tail(empty.view_of()) == ""
+
+    let long_bytes = std.bytes.Bytes.new()
+    for _ in 0..600 {
+        long_bytes.push_byte('x')
+    }
+    let excerpt = summarize_stderr_tail(long_bytes.view_of())
+    let count: u64 = 0
+    for _ in excerpt.chars() { count += 1 }
+    assert count == 401
+    assert excerpt.ends_with("…")
+}
+
+test "agent_profiles_support_all_configured_kinds_and_validate_argv_safety" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let kinds: [AgentProfileKind; 5] = [.ClaudeCode, .GeminiCli, .Codex, .OpenCode, .Mock]
+        let names: [str; 5] = ["claude-code", "gemini-cli", "codex", "opencode", "mock"]
+
+        for i in 0..5 {
+            let kind = kinds[i]
+            let wire_name = names[i]
+            assert kind.as_str() == wire_name
+            assert AgentProfileKind.parse(wire_name)? == kind
+
+            let serialized = kind.encode_json()
+            assert serialized == "\"$wire_name\""
+            assert AgentProfileKind.decode_json(serialized)? == kind
+
+            let profile = if kind == .Mock {
+                AgentProfile.custom(kind, "/usr/bin/mock-acp", [])
+            } else {
+                AgentProfile.for_kind(kind)?
+            }
+            assert profile.kind == kind
+            assert (try profile.validate()).is_ok()
+        }
+
+        let unknown_res = try AgentProfileKind.parse("unknown")
+        assert unknown_res is .Err(.InvalidProfile { field: "kind", .. })
+        if unknown_res is .Err(e) {
+            assert e.message().contains("opencode")
+        }
+
+        // Reject empty program.
+        let empty_prog = AgentProfile.custom(.Mock, "", [])
+        assert (try empty_prog.validate()) is .Err(.InvalidProfile { field: "program", .. })
+
+        // Reject .. traversal in program path.
+        let traversal_prog = AgentProfile.custom(.Mock, "/usr/bin/../bin/claude", [])
+        assert (try traversal_prog.validate()) is .Err(.PathTraversal { .. })
+
+        // Reject NUL byte in argv.
+        let nul_arg = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", ["--flag\u{0}evil"])
+        assert (try nul_arg.validate()) is .Err(.InvalidProfile { field: "args", .. })
+
+        // Reject invalid env keys/values.
+        let bad_env = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+        bad_env.env.insert("BAD=KEY", "val")
+        assert (try bad_env.validate()) is .Err(.InvalidProfile { field: "env", .. })
+
+        let bad_env_val = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+        bad_env_val.env.insert("OK_KEY", "bad\u{0}val")
+        assert (try bad_env_val.validate()) is .Err(.InvalidProfile { field: "env", .. })
+
+        // Reject zero limits.
+        let zero_msg = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+        zero_msg.limits.max_message_bytes = 0
+        assert (try zero_msg.validate()) is .Err(.InvalidProfile { field: "limits.max_message_bytes", .. })
+    }
+}
+
+test "real_agents_launch_through_the_programs_that_speak_the_protocol" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let claude = AgentProfile.for_kind(.ClaudeCode)?
+        assert claude.program == "claude-agent-acp" || claude.program == "claude-code-acp"
+        assert claude.args.is_empty()
+
+        let gemini = AgentProfile.for_kind(.GeminiCli)?
+        assert gemini.program == "gemini"
+        assert gemini.args == ["--acp"]
+
+        let codex = AgentProfile.for_kind(.Codex)?
+        assert codex.program == "codex-acp"
+        assert codex.args.is_empty()
+
+        let opencode = AgentProfile.for_kind(.OpenCode)?
+        assert opencode.program == "opencode"
+        assert opencode.args == ["acp"]
+        assert (try opencode.validate()).is_ok()
+    }
+}
+
+test "locate_program_tells_installed_from_missing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let missing = AgentProfile.custom(.Codex, "zonda-no-such-agent-program", [])
+        assert missing.locate_program().is_none()
+        assert find_program_on_path("zonda-no-such-agent-program").is_none()
+
+        let missing_path = AgentProfile.custom(.Codex, "/zonda-no-such-dir/agent", [])
+        assert missing_path.locate_program().is_none()
+
+        let sh = AgentProfile.custom(.Codex, "sh", [])
+        let .Some(found) = sh.locate_program() else {
+            assert false
+            return ()
+        }
+        assert found.starts_with("/")
+    }
+}
+
+test "mcp_http_headers_use_acp_array_schema_and_validation_enforces_safety" {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer tok-123")
+    let http_cfg = McpServerConfig {
+        name: "zonda",
+        transport: .Http {
+            url: "http://127.0.0.1:43210/v1/mcp",
+            headers,
+        },
+    }
+    let encoded = http_cfg.encode_json()
+    assert encoded == "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer tok-123\"}]}"
+    assert McpServerConfig.decode_json(encoded)? == http_cfg
+    assert (try validate_mcp_server_config(http_cfg)).is_ok()
+
+    // Redaction hides header values.
+    let redacted = http_cfg.transport.format_redacted()
+    assert redacted.contains("[REDACTED]")
+    assert !redacted.contains("tok-123")
+
+    // Reject legacy map-shaped headers.
+    let map_shaped = "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":{\"Authorization\":\"Bearer tok-123\"}}"
+    assert (try McpServerConfig.decode_json(map_shaped)).is_err()
+
+    // Reject duplicate header names (case-insensitive).
+    let dup_headers = "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer a\"},{\"name\":\"authorization\",\"value\":\"Bearer b\"}]}"
+    assert (try McpServerConfig.decode_json(dup_headers)).is_err()
+
+    // Reject non-loopback http:// URL.
+    let bad_http = McpServerConfig {
+        name: "remote",
+        transport: .Http { url: "http://example.com:8080/mcp", headers: Map.new() },
+    }
+    assert (try validate_mcp_server_config(bad_http)) is .Err(.InvalidProfile { field: "mcp_server.url", .. })
+
+    // Allow https:// URL with valid host/IPv6.
+    let good_https = McpServerConfig {
+        name: "remote",
+        transport: .Http { url: "https://mcp.example.com:8443/v1", headers: Map.new() },
+    }
+    assert (try validate_mcp_server_config(good_https)).is_ok()
+
+    // Reject shell interpreters and wrappers in Stdio command.
+    let bad_shell = McpServerConfig {
+        name: "sh-mcp",
+        transport: .Stdio { command: "/bin/bash", args: [], env: Map.new() },
+    }
+    assert (try validate_mcp_server_config(bad_shell)) is .Err(.InvalidProfile { field: "mcp_server.command", .. })
+
+    let bad_wrapper = McpServerConfig {
+        name: "env-mcp",
+        transport: .Stdio { command: "env", args: ["sh"], env: Map.new() },
+    }
+    assert (try validate_mcp_server_config(bad_wrapper)) is .Err(.InvalidProfile { field: "mcp_server.command", .. })
+}

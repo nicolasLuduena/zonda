@@ -1,0 +1,1420 @@
+namespace zonda.acp
+
+/// Result of polling an active ACP prompt turn with a timeout for the next [`TurnItem`].
+@derive(Eq)
+pub enum TurnPoll {
+    Item(TurnItem)
+    Done
+    TimedOut
+}
+
+/// Result of polling an active ACP prompt turn with a timeout for the next [`AgentEvent`].
+@derive(Eq)
+pub enum EventPoll {
+    Event(AgentEvent)
+    Done
+    TimedOut
+}
+
+@derive(Copy)
+priv struct ActiveTurn {
+    request_id: u64
+}
+
+/// A permission request the agent is waiting on: the JSON-RPC `id` (encoded as JSON) to answer
+/// and the option IDs it offered, which are the only ones accepted back.
+priv struct PendingPermission {
+    rpc_id_json: str
+    option_ids: Vec<str>
+}
+
+priv enum QueuedTurnEntry {
+    Item(TurnItem)
+    Error(AcpError)
+    EndOfTurn
+}
+
+priv enum LineRead {
+    Line(Vec<u8>)
+    Eof
+    TimedOut
+}
+
+/// Live stdio JSON-RPC 2.0 session connected to an external ACP agent subprocess.
+///
+/// Structurally linear because it owns the child process handle (`std.sys.IoChild`, launched in
+/// its own process group with `own_group: true`): callers must consume it with [`AcpSession.close`],
+/// guaranteeing the child process tree is always terminated and reaped.
+///
+/// Ported from `crates/zonda-acp/src/client.rs`.
+pub linear struct AcpSession {
+    priv profile_kind: AgentProfileKind
+    priv initialize: InitializeResult
+    priv session_id: str
+    priv limits: AcpLimits
+    priv next_id: u64
+    priv closed: bool
+    priv shutdown_started: bool
+    priv initial_context_fingerprint: Option<str>
+    priv last_prompt_context_fingerprint: Option<str>
+    priv session_config: SessionConfigState
+    priv active_turn: Option<ActiveTurn>
+    priv pending_permissions: Map<str, PendingPermission>
+    priv next_permission: u64
+    priv queued_items: Vec<QueuedTurnEntry>
+    priv queue_head: u64
+    priv stdout_buf: std.bytes.Bytes
+    priv stderr_tail: std.bytes.Bytes
+    priv stderr_eof: bool
+    priv child_pid: u32
+    priv child: Option<std.sys.IoChild>
+}
+
+/// Spawns the configured ACP agent directly via OS argv (no shell interpolation), performs the
+/// ACP `initialize` and `session/new` handshake, and returns a live [`AcpSession`].
+pub fn AcpSession.spawn(
+    profile: AgentProfile,
+    cwd: str,
+    mcp_servers: Vec<McpServerConfig>,
+) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    AcpSession.spawn_with_context(profile, cwd, mcp_servers, .None)?
+}
+
+/// Spawns the configured ACP agent directly via OS argv (no shell interpolation), performs the
+/// ACP `initialize` and `session/new` handshake (attaching optional [`ClientSessionContext`]
+/// under `_meta.zondaContext`), and returns a live [`AcpSession`].
+pub fn AcpSession.spawn_with_context(
+    profile: AgentProfile,
+    cwd: str,
+    mcp_servers: Vec<McpServerConfig>,
+    initial_context: Option<ClientSessionContext>,
+) -> AcpSession needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { AcpError } {
+    profile.validate()?
+    for server in mcp_servers {
+        validate_mcp_server_config(server)?
+    }
+    validate_no_traversal(cwd)?
+
+    let cwd_res = try std.sys.Fs.resolve(cwd)
+    let canonical_cwd = match move cwd_res {
+        .Ok(r) => r,
+        .Err(io_err) => fail io_error_to_acp(cwd, io_err),
+    }
+    let stat_res = try std.sys.Fs.stat(canonical_cwd)
+    let cwd_stat = match move stat_res {
+        .Ok(st) => st,
+        .Err(io_err) => fail io_error_to_acp(cwd, io_err),
+    }
+    if cwd_stat.kind != .Dir {
+        fail AcpError.NotADirectory { path: canonical_cwd }
+    }
+
+    let cmd = std.sys.command(profile.program)
+    cmd.args = profile.args.clone()
+    cmd.cwd = canonical_cwd.clone()
+    if profile.env.len() > 0 {
+        cmd.env = .Some(build_merged_env(profile.env))
+    }
+
+    let spawn_res = try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    })
+    let spawned = match move spawn_res {
+        .Ok(c) => c,
+        .Err(io_err) => fail io_error_to_acp(profile.program, io_err),
+    }
+    let child_pid = spawned.pid()
+
+    let initial_fp: Option<str> = match initial_context {
+        .Some(ctx) => .Some(ctx.fingerprint.clone()),
+        .None => .None,
+    }
+
+    let session = AcpSession {
+        profile_kind: profile.kind,
+        initialize: InitializeResult {
+            protocol_version: ACP_PROTOCOL_VERSION,
+            agent_name: .None,
+            agent_version: .None,
+            supports_mcp_http: false,
+            prompt_capabilities: PromptCapabilities {},
+        },
+        session_id: "",
+        limits: profile.limits,
+        next_id: 1,
+        closed: false,
+        shutdown_started: false,
+        initial_context_fingerprint: initial_fp,
+        last_prompt_context_fingerprint: .None,
+        session_config: SessionConfigState { options: [] },
+        active_turn: .None,
+        pending_permissions: Map.new(),
+        next_permission: 0,
+        queued_items: [],
+        queue_head: 0,
+        stdout_buf: std.bytes.Bytes.new(),
+        stderr_tail: std.bytes.Bytes.new(),
+        stderr_eof: false,
+        child_pid,
+        child: .Some(move spawned),
+    }
+
+    // 1. ACP `initialize` handshake.
+    let init_params = "{\"protocolVersion\":$ACP_PROTOCOL_VERSION,\"clientInfo\":{\"name\":\"zonda\",\"version\":${std.json.encode(ACP_CLIENT_VERSION)}},\"clientCapabilities\":{}}"
+    let init_attempt = try session.send_rpc("initialize", init_params)
+    let init_result = match move init_attempt {
+        .Ok(val) => val,
+        .Err(err) => {
+            let explained = session.explain_startup_failure(move err, profile.program)
+            session.close()
+            fail explained
+        },
+    }
+
+    let protocol_version: u32 = match init_result.get_view("protocolVersion") {
+        .Some(pv) => match pv.as_u64() {
+            .Some(v) if v <= 4_294_967_295u64 => v.to_u32(),
+            _ => ACP_PROTOCOL_VERSION,
+        },
+        .None => ACP_PROTOCOL_VERSION,
+    }
+    let agent_name: Option<str> = match init_result.get_view("agentInfo") {
+        .Some(info) if info.is_object() => match info.get_view("name") {
+            .Some(nv) => nv.as_str(),
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let agent_version: Option<str> = match init_result.get_view("agentInfo") {
+        .Some(info) if info.is_object() => match info.get_view("version") {
+            .Some(vv) => vv.as_str(),
+            .None => .None,
+        },
+        _ => .None,
+    }
+    let supports_mcp_http = match init_result.get_view("agentCapabilities") {
+        .Some(caps) => match caps.get_view("mcpCapabilities") {
+            .Some(mcp) => match mcp.get_view("http") {
+                .Some(hv) => hv.as_bool() ?? false,
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+    let prompt_capabilities = parse_prompt_capabilities(init_result)
+
+    session.initialize = InitializeResult {
+        protocol_version,
+        agent_name,
+        agent_version,
+        supports_mcp_http,
+        prompt_capabilities,
+    }
+
+    // 2. ACP `session/new` handshake, omitting HTTP MCP servers unless the agent advertised
+    //    `agentCapabilities.mcpCapabilities.http: true`.
+    let new_params_buf = std.bytes.Bytes.new()
+    new_params_buf.push_str("{\"cwd\":")
+    new_params_buf.push_str(std.json.encode(canonical_cwd))
+    new_params_buf.push_str(",\"mcpServers\":[")
+    let first_srv = true
+    for srv in mcp_servers {
+        let include = match srv.transport {
+            .Http { .. } => session.initialize.supports_mcp_http,
+            .Stdio { .. } => true,
+        }
+        if !include { continue }
+        if !first_srv { new_params_buf.push_byte(',') }
+        first_srv = false
+        srv.push_json(mut new_params_buf)
+    }
+    new_params_buf.push_byte(']')
+    if initial_context is .Some(ctx) {
+        let meta_check = try std.json.Value.parse(ctx.meta_json)
+        match move meta_check {
+            .Ok(_) => {
+                new_params_buf.push_str(",\"_meta\":{\"zondaContext\":")
+                new_params_buf.push_str(ctx.meta_json)
+                new_params_buf.push_byte('}')
+            },
+            .Err(bad) => {
+                session.close()
+                fail AcpError.MalformedJson {
+                    class: classify_json_error(ctx.meta_json, bad),
+                    reason: bad.format(),
+                }
+            },
+        }
+    }
+    new_params_buf.push_byte('}')
+    let new_params = new_params_buf.into_str_lossy()
+
+    let new_attempt = try session.send_rpc("session/new", new_params)
+    let new_result = match move new_attempt {
+        .Ok(val) => val,
+        .Err(err) => {
+            let explained = session.explain_startup_failure(move err, profile.program)
+            session.close()
+            fail explained
+        },
+    }
+
+    let sid: Option<str> = match new_result.get_view("sessionId") {
+        .Some(sv) => match sv.as_str() {
+            .Some(s) if !s.is_empty() => .Some(s),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let .Some(session_id) = sid else {
+        session.close()
+        fail AcpError.Protocol {
+            reason: "ACP session/new response missing non-empty sessionId",
+        }
+    }
+    session.session_id = session_id
+    session.session_config = SessionConfigState.parse_from_session_new(new_result)
+    session
+}
+
+pub fn AcpSession.session_id(s: AcpSession) -> str { s.session_id.clone() }
+pub fn AcpSession.initialize_result(s: AcpSession) -> InitializeResult { s.initialize.clone() }
+pub fn AcpSession.profile_kind(s: AcpSession) -> AgentProfileKind { s.profile_kind }
+pub fn AcpSession.limits(s: AcpSession) -> AcpLimits { s.limits }
+pub fn AcpSession.child_pid(s: AcpSession) -> u32 { s.child_pid }
+pub fn AcpSession.is_closed(s: AcpSession) -> bool { s.closed }
+pub fn AcpSession.session_config(s: AcpSession) -> SessionConfigState { s.session_config.clone() }
+pub fn AcpSession.initial_context_fingerprint(s: AcpSession) -> Option<str> { s.initial_context_fingerprint.clone() }
+pub fn AcpSession.last_delivered_context_fingerprint(s: AcpSession) -> Option<str> { s.last_prompt_context_fingerprint.clone() }
+
+/// Sets a session configuration option (modern `configOptions` or legacy `models`/`modes`),
+/// validating the option and value against the agent's advertised choices first, and returns
+/// the refreshed session config snapshot.
+pub fn AcpSession.set_config_option(
+    mut s: AcpSession,
+    config_id: str,
+    value: str,
+) -> SessionConfigState needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    s.ensure_alive_idle()?
+    if config_id.is_empty() || config_id.len() > MAX_CONFIG_ID_BYTES {
+        fail AcpError.InvalidConfigOption {
+            reason: "config option ID is empty or exceeds maximum length",
+        }
+    }
+    if value.is_empty() || value.len() > MAX_CONFIG_ID_BYTES {
+        fail AcpError.InvalidConfigOption {
+            reason: "config option value is empty or exceeds maximum length",
+        }
+    }
+
+    let .Some(option) = s.session_config.find_option(config_id) else {
+        fail AcpError.InvalidConfigOption {
+            reason: "unknown config option `$config_id`",
+        }
+    }
+    let offered = for choice in option.options {
+        if choice.value == value { break true }
+    } else { false }
+    if option.options.is_empty() || !offered {
+        fail AcpError.InvalidConfigOption {
+            reason: "value `$value` is not offered for config option `$config_id`",
+        }
+    }
+
+    let (method, params) = match option.mechanism {
+        .ConfigOption => (
+            "session/set_config_option",
+            "{\"sessionId\":${std.json.encode(s.session_id)},\"configId\":${std.json.encode(config_id)},\"value\":${std.json.encode(value)}}",
+        ),
+        .LegacyModel => (
+            "session/set_model",
+            "{\"sessionId\":${std.json.encode(s.session_id)},\"modelId\":${std.json.encode(value)}}",
+        ),
+        .LegacyMode => (
+            "session/set_mode",
+            "{\"sessionId\":${std.json.encode(s.session_id)},\"modeId\":${std.json.encode(value)}}",
+        ),
+    }
+
+    let result = s.send_rpc(method, params)?
+    if result.get_view("configOptions") is .Some(cfg_opts) && !cfg_opts.is_array() {
+        fail AcpError.Protocol {
+            reason: "ACP session config response had non-array configOptions",
+        }
+    }
+
+    if result.get_view("configOptions") is .Some(cfg_opts) {
+        s.session_config = SessionConfigState {
+            options: SessionConfigState.parse_config_options_array(cfg_opts),
+        }
+    } else if result.get_view("models").is_some() || result.get_view("modes").is_some() {
+        let parsed = SessionConfigState.parse_from_session_new(result)
+        merge_config_state(mut s.session_config, move parsed)
+    }
+    apply_selected_value(mut s.session_config, config_id, value)
+    s.session_config.clone()
+}
+
+/// Starts a new ACP `session/prompt` turn. Consume its stream via [`AcpSession.next_item`],
+/// [`AcpSession.next_event`], or [`AcpSession.collect_events`].
+pub fn AcpSession.start_prompt(
+    mut s: AcpSession,
+    prompt: str,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    s.start_prompt_with_context(prompt, .None)?
+}
+
+/// Starts a new ACP `session/prompt` turn with optional [`ClientSessionContext`].
+pub fn AcpSession.start_prompt_with_context(
+    mut s: AcpSession,
+    prompt: str,
+    context: Option<ClientSessionContext>,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let blocks: Vec<PromptContentBlock> = [.Text { text: prompt.clone() }]
+    s.start_prompt_blocks_with_limit(blocks, context, s.limits.max_outbound_prompt_bytes)?
+}
+
+/// Starts a new ACP `session/prompt` turn with pre-built [`PromptContentBlock`]s and optional
+/// [`ClientSessionContext`]. Enforces `limits.max_outbound_prompt_bytes` (default 16 MiB).
+pub fn AcpSession.start_prompt_blocks_with_context(
+    mut s: AcpSession,
+    blocks: Vec<PromptContentBlock>,
+    context: Option<ClientSessionContext>,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    s.start_prompt_blocks_with_limit(blocks, context, s.limits.max_outbound_prompt_bytes)?
+}
+
+priv fn AcpSession.start_prompt_blocks_with_limit(
+    mut s: AcpSession,
+    blocks: Vec<PromptContentBlock>,
+    context: Option<ClientSessionContext>,
+    outbound_limit: u64,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if s.closed {
+        fail AcpError.SessionClosed
+    }
+    if s.active_turn.is_none() {
+        s.ensure_alive_idle()?
+    }
+
+    let attachment_count: u64 = 0
+    let payload_lower_bound: u64 = 0
+    for block in blocks {
+        if !block.is_text() {
+            attachment_count += 1
+        }
+        payload_lower_bound = sat_add_u64(payload_lower_bound, block.payload_lower_bound())
+    }
+    if attachment_count > MAX_ATTACHMENTS_PER_PROMPT {
+        fail AcpError.AttachmentRejected {
+            reason: "prompt has $attachment_count attachments, exceeding maximum of $MAX_ATTACHMENTS_PER_PROMPT",
+        }
+    }
+    if payload_lower_bound > outbound_limit {
+        fail AcpError.MessageTooLarge {
+            actual: payload_lower_bound,
+            max: outbound_limit,
+        }
+    }
+
+    let delivered_fingerprint: Option<str> = match context {
+        .Some(ctx) => {
+            let same = match s.last_prompt_context_fingerprint {
+                .Some(last) => last == ctx.fingerprint,
+                .None => false,
+            }
+            if same { .None } else { .Some(ctx.fingerprint.clone()) }
+        },
+        .None => .None,
+    }
+
+    if delivered_fingerprint.is_some() {
+        if context is .Some(ctx) {
+            let meta_check = try std.json.Value.parse(ctx.meta_json)
+            if meta_check is .Err(bad) {
+                fail AcpError.MalformedJson {
+                    class: classify_json_error(ctx.meta_json, bad),
+                    reason: bad.format(),
+                }
+            }
+        }
+    }
+
+    let request_id = s.next_id
+    s.next_id = sat_add_u64(s.next_id, 1)
+
+    let msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, context, delivered_fingerprint.is_some())
+    if msg_line.len() > outbound_limit && delivered_fingerprint.is_some() {
+        // Preserve the user prompt by omitting optional session context when the combined
+        // message exceeds wire limits; leave `delivered_fingerprint = .None` so context is
+        // retried on a subsequent turn once wire headroom allows.
+        msg_line = encode_prompt_request_line(request_id, s.session_id, blocks, .None, false)
+        delivered_fingerprint = .None
+    }
+    if msg_line.len() > outbound_limit {
+        fail AcpError.MessageTooLarge {
+            actual: msg_line.len(),
+            max: outbound_limit,
+        }
+    }
+
+    if s.closed {
+        fail AcpError.SessionClosed
+    }
+    if s.active_turn.is_some() {
+        fail AcpError.TurnInProgress
+    }
+
+    // Clear any stale end-of-turn marker from a previous turn before activating the new one.
+    s.queued_items.clear()
+    s.queue_head = 0
+    s.active_turn = .Some(ActiveTurn { request_id })
+
+    let write_attempt = try s.write_raw_line_within(msg_line, std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS)
+    if write_attempt is .Err(err) {
+        if s.active_turn is .Some(t) && t.request_id == request_id {
+            s.active_turn = .None
+        }
+        if s.closed || is_broken_pipe_acp(err) {
+            s.closed = true
+            fail AcpError.SessionClosed
+        }
+        fail err
+    }
+
+    if delivered_fingerprint is .Some(fp) {
+        s.last_prompt_context_fingerprint = .Some(fp)
+    }
+}
+
+/// Polls for the next streamed [`TurnItem`] (event or permission request) within `timeout_ns`.
+/// Returns `.Done` when the turn has completed, `.TimedOut` when the turn is still active but
+/// nothing arrived in time, or fails with `AcpError` on protocol/transport error.
+pub fn AcpSession.next_item_within(
+    mut s: AcpSession,
+    timeout_ns: u64,
+) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    s.next_item_until(.Some(deadline))?
+}
+
+/// Blocks until the next streamed [`TurnItem`] arrives or the active turn finishes (`.None`).
+pub fn AcpSession.next_item(
+    mut s: AcpSession,
+) -> Option<TurnItem> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    match s.next_item_until(.None)? {
+        .Item(item) => .Some(move item),
+        .Done | .TimedOut => .None,
+    }
+}
+
+/// Polls for the next streamed [`AgentEvent`] within `timeout_ns`. A caller that reads only
+/// events has nobody to ask, so any permission the agent requests meanwhile is declined as
+/// [`PermissionDecision.Cancelled`].
+pub fn AcpSession.next_event_within(
+    mut s: AcpSession,
+    timeout_ns: u64,
+) -> EventPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    loop {
+        match s.next_item_until(.Some(deadline))? {
+            .Item(.Event(ev)) => return .Event(move ev),
+            .Item(.Permission(req)) => {
+                // Best-effort decline when caller only reads events; mark closed on broken pipe.
+                let declined = try {
+                    s.answer_permission_internal(req.request_id, .Cancelled)?
+                    true
+                } catch {
+                    err => {
+                        if is_broken_pipe_acp(err) { s.closed = true }
+                        false
+                    },
+                }
+                let _ = declined
+            },
+            .Done => return .Done,
+            .TimedOut => return .TimedOut,
+        }
+    }
+}
+
+/// Blocks until the next streamed [`AgentEvent`] arrives or the active turn finishes (`.None`).
+/// Automatically declines any permission request as [`PermissionDecision.Cancelled`].
+pub fn AcpSession.next_event(
+    mut s: AcpSession,
+) -> Option<AgentEvent> needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    loop {
+        match s.next_item_until(.None)? {
+            .Item(.Event(ev)) => return .Some(move ev),
+            .Item(.Permission(req)) => {
+                // Best-effort decline when caller only reads events; mark closed on broken pipe.
+                let declined = try {
+                    s.answer_permission_internal(req.request_id, .Cancelled)?
+                    true
+                } catch {
+                    err => {
+                        if is_broken_pipe_acp(err) { s.closed = true }
+                        false
+                    },
+                }
+                let _ = declined
+            },
+            .Done | .TimedOut => return .None,
+        }
+    }
+}
+
+/// Consumes the full turn stream until [`AgentEvent.TurnCompleted`], returning all ordered
+/// events and the terminal [`StopReason`].
+pub fn AcpSession.collect_events(
+    mut s: AcpSession,
+) -> (Vec<AgentEvent>, StopReason) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let events: Vec<AgentEvent> = []
+    let stop_reason: Option<StopReason> = .None
+    while s.next_event()? is .Some(ev) {
+        if ev is .TurnCompleted { stop_reason: reason } {
+            stop_reason = .Some(reason)
+        }
+        events.push(move ev)
+    }
+    let .Some(reason) = stop_reason else {
+        fail AcpError.Protocol {
+            reason: "ACP turn stream ended before TurnCompleted",
+        }
+    }
+    (move events, reason)
+}
+
+/// Like [`AcpSession.collect_events`], failing with `AcpError.Protocol` if the turn does not
+/// complete within `timeout_ns`.
+pub fn AcpSession.collect_events_within(
+    mut s: AcpSession,
+    timeout_ns: u64,
+) -> (Vec<AgentEvent>, StopReason) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ns)
+    let events: Vec<AgentEvent> = []
+    let stop_reason: Option<StopReason> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        let rem = if now >= deadline { 0u64 } else { deadline - now }
+        match s.next_event_within(rem)? {
+            .Event(ev) => {
+                if ev is .TurnCompleted { stop_reason: reason } {
+                    stop_reason = .Some(reason)
+                }
+                events.push(move ev)
+            },
+            .Done => break,
+            .TimedOut => fail AcpError.Protocol {
+                reason: "timed out waiting for ACP turn completion",
+            },
+        }
+    }
+    let .Some(reason) = stop_reason else {
+        fail AcpError.Protocol {
+            reason: "ACP turn stream ended before TurnCompleted",
+        }
+    }
+    (move events, reason)
+}
+
+/// Answers a [`TurnItem.Permission`] the agent is waiting on. Only an option the request itself
+/// offered is accepted; a request that was already answered, or whose turn has ended, fails
+/// with [`AcpError.UnknownPermissionRequest`].
+pub fn AcpSession.respond_permission(
+    mut s: AcpSession,
+    request_id: str,
+    decision: PermissionDecision,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if s.closed {
+        fail AcpError.SessionClosed
+    }
+    let res = try s.answer_permission_internal(request_id, decision)
+    match move res {
+        .Ok(()) => (),
+        .Err(err) if is_broken_pipe_acp(err) => {
+            s.closed = true
+            fail AcpError.SessionClosed
+        },
+        .Err(err) => fail err,
+    }
+}
+
+/// Sends an ACP `session/cancel` notification for the active session and declines any pending
+/// permission requests as [`PermissionDecision.Cancelled`].
+pub fn AcpSession.cancel(
+    mut s: AcpSession,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if s.closed {
+        fail AcpError.SessionClosed
+    }
+    if s.active_turn.is_none() {
+        s.ensure_alive_idle()?
+    }
+    let msg = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(s.session_id)}}}"
+    let res = try s.write_raw_line_within(msg, std.sys.Clock.now() + HANDSHAKE_TIMEOUT_NS)
+    match move res {
+        .Ok(()) => {
+            s.decline_pending_permissions()
+        },
+        .Err(err) if s.closed || is_broken_pipe_acp(err) => {
+            s.closed = true
+            fail AcpError.SessionClosed
+        },
+        .Err(err) => fail err,
+    }
+}
+
+/// Cleanly cancels any active turn, closes child stdin, waits up to `shutdown_grace_ms` for
+/// graceful exit, terminates/reaps the entire child process group (`-pgid`), and fails any
+/// remaining active turn waiter with [`AcpError.SessionClosed`]. Idempotent.
+pub fn AcpSession.shutdown(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
+    s.closed = true
+    if s.shutdown_started {
+        return ()
+    }
+    s.shutdown_started = true
+
+    if s.active_turn.is_some() && !s.session_id.is_empty() {
+        let cancel_msg = "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${std.json.encode(s.session_id)}}}"
+        let cancel_sent = try {
+            s.write_raw_line_within(cancel_msg, sat_add_u64(std.sys.Clock.now(), 200_000_000u64))?
+            true
+        } catch {
+            err => {
+                if is_broken_pipe_acp(err) { s.closed = true }
+                false
+            },
+        }
+        let _ = cancel_sent
+    }
+
+    let child_opt = std.mem.replace(mut s.child, .None)
+    if move child_opt is .Some(c) {
+        c.close_stdin()
+        let grace_ns = s.limits.shutdown_grace_ms * 1_000_000u64
+        let exited = try {
+            c.wait_within(grace_ns)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = exited
+        // Always abort() to kill any surviving descendants in `-pgid` and consume the linear handle.
+        c.abort()
+    }
+
+    s.pending_permissions.clear()
+    if s.active_turn.is_some() {
+        s.active_turn = .None
+        s.queued_items.push(.Error(.SessionClosed))
+        s.queued_items.push(.EndOfTurn)
+    }
+}
+
+/// Consumes the linear session handle and performs a clean shutdown/reap of the ACP subprocess.
+pub fn AcpSession.close(move s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
+    s.shutdown()
+    let AcpSession { child, .. } = move s
+    if move child is .Some(c) {
+        c.abort()
+    }
+}
+
+// --- Internal transport and JSON-RPC dispatch ---
+
+priv fn AcpSession.pop_queued(mut s: AcpSession) -> Option<QueuedTurnEntry> {
+    if s.queue_head >= s.queued_items.len() {
+        if !s.queued_items.is_empty() {
+            s.queued_items.clear()
+            s.queue_head = 0
+        }
+        return .None
+    }
+    let idx = s.queue_head
+    s.queue_head += 1
+    let item = std.Vec.replace(mut s.queued_items, idx, .EndOfTurn) ?? .EndOfTurn
+    if s.queue_head >= s.queued_items.len() {
+        s.queued_items.clear()
+        s.queue_head = 0
+    }
+    .Some(move item)
+}
+
+priv fn AcpSession.next_item_until(
+    mut s: AcpSession,
+    deadline_opt: Option<u64>,
+) -> TurnPoll needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    loop {
+        if s.pop_queued() is .Some(entry) {
+            match move entry {
+                .Item(item) => return .Item(move item),
+                .Error(err) => fail err,
+                .EndOfTurn => return .Done,
+            }
+        }
+        if s.active_turn.is_none() {
+            return .Done
+        }
+        if s.closed {
+            s.active_turn = .None
+            s.pending_permissions.clear()
+            fail AcpError.SessionClosed
+        }
+
+        let line_read = try s.read_bounded_line_until(deadline_opt)
+        match move line_read {
+            .Ok(.TimedOut) => return .TimedOut,
+            .Ok(.Eof) => {
+                s.closed = true
+                s.active_turn = .None
+                s.pending_permissions.clear()
+                fail AcpError.SessionClosed
+            },
+            .Ok(.Line(line)) => {
+                if line.is_empty() { continue }
+                let value = s.parse_incoming_frame(line)?
+                let _ = s.handle_incoming_json(value, .None)
+            },
+            .Err(err) => {
+                s.closed = true
+                s.active_turn = .None
+                s.pending_permissions.clear()
+                match err {
+                    .MessageTooLarge { .. } => fail err,
+                    other => fail AcpError.Protocol { reason: other.message() },
+                }
+            },
+        }
+    }
+}
+
+priv fn AcpSession.send_rpc(
+    mut s: AcpSession,
+    method: str,
+    params_json: str,
+) -> std.json.Value needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let request_id = s.next_id
+    s.next_id = sat_add_u64(s.next_id, 1)
+
+    let msg = "{\"jsonrpc\":\"2.0\",\"id\":$request_id,\"method\":${std.json.encode(method)},\"params\":$params_json}"
+    if msg.len() > s.limits.max_message_bytes {
+        fail AcpError.MessageTooLarge {
+            actual: msg.len(),
+            max: s.limits.max_message_bytes,
+        }
+    }
+
+    let deadline = sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS)
+    let write_res = try s.write_raw_line_within(msg, deadline)
+    if write_res is .Err(err) {
+        if err is .Protocol { reason } && reason == "timed out writing ACP frame" {
+            fail AcpError.Protocol { reason: "timed out writing ACP `$method` request" }
+        }
+        fail err
+    }
+
+    loop {
+        let line_read = try s.read_bounded_line_until(.Some(deadline))
+        match move line_read {
+            .Ok(.TimedOut) => fail AcpError.Protocol {
+                reason: "timed out waiting for ACP `$method` response",
+            },
+            .Ok(.Eof) => {
+                s.closed = true
+                s.fail_active_turn(.SessionClosed)
+                fail AcpError.SessionClosed
+            },
+            .Ok(.Line(line)) => {
+                if line.is_empty() { continue }
+                let value = s.parse_incoming_frame(line)?
+                if s.handle_incoming_json(value, .Some(request_id)) is .Some(rpc_res) {
+                    return match move rpc_res {
+                        .Ok(val) => val,
+                        .Err(err) => fail err,
+                    }
+                }
+            },
+            .Err(err) => {
+                s.closed = true
+                match err {
+                    .MessageTooLarge { actual, max } => {
+                        s.fail_active_turn(.MessageTooLarge { actual, max })
+                        fail AcpError.MessageTooLarge { actual, max }
+                    },
+                    other => {
+                        let reason = other.message()
+                        s.fail_active_turn(.Protocol { reason: reason.clone() })
+                        fail AcpError.Protocol { reason }
+                    },
+                }
+            },
+        }
+    }
+}
+
+priv fn AcpSession.fail_active_turn(mut s: AcpSession, move err: AcpError) {
+    s.pending_permissions.clear()
+    if s.active_turn.is_some() {
+        s.active_turn = .None
+        s.queued_items.push(.Error(move err))
+        s.queued_items.push(.EndOfTurn)
+    }
+}
+
+priv fn AcpSession.parse_incoming_frame(
+    mut s: AcpSession,
+    line: Vec<u8>,
+) -> std.json.Value fails { AcpError } {
+    let bytes = line.view_of()
+    let depth_res = try validate_json_depth(bytes, s.limits.max_json_depth)
+    if depth_res is .Err(err) {
+        s.closed = true
+        s.fail_active_turn(err.clone())
+        fail err
+    }
+
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let valid_up_to = utf8_valid_up_to(bytes)
+            let err = AcpError.InvalidUtf8 {
+                valid_up_to,
+                reason: "invalid UTF-8 at byte $valid_up_to",
+            }
+            s.closed = true
+            s.fail_active_turn(err.clone())
+            fail err
+        },
+    }
+
+    let parsed = try std.json.Value.parse(text)
+    match move parsed {
+        .Ok(v) => v,
+        .Err(bad) => {
+            let err = AcpError.MalformedJson {
+                class: classify_json_error(text, bad),
+                reason: bad.format(),
+            }
+            s.closed = true
+            s.fail_active_turn(err.clone())
+            fail err
+        },
+    }
+}
+
+/// Dispatches one parsed JSON-RPC object from agent stdout. Returns `.Some(Result)` when the
+/// frame is the JSON-RPC response matching `await_rpc_id`.
+priv fn AcpSession.handle_incoming_json(
+    mut s: AcpSession,
+    value: std.json.Value,
+    await_rpc_id: Option<u64>,
+) -> Option<Result<std.json.Value, AcpError>> needs { std.sys.Process, std.sys.Clock } {
+    if !value.is_object() { return .None }
+
+    if value.get_view("method") is .Some(mv) && mv.as_str() is .Some(method) {
+        if method == "session/update" {
+            if value.get_view("params") is .Some(params) {
+                if params.get_view("update") is .Some(update) {
+                    if parse_session_update(update) is .Some(event) {
+                        match event {
+                            .ConfigOptionsUpdated { config } => {
+                                if SessionConfigState.update_replaces_config(update) {
+                                    s.session_config = config.clone()
+                                } else {
+                                    merge_config_state(mut s.session_config, config.clone())
+                                }
+                            },
+                            .CurrentModeUpdated { mode_id } => {
+                                let _ = s.session_config.apply_current_mode_update(mode_id)
+                            },
+                            _ => (),
+                        }
+                        if s.active_turn.is_some() {
+                            s.queued_items.push(.Item(.Event(move event)))
+                        }
+                    }
+                }
+            }
+            return .None
+        }
+
+        if method == "session/request_permission" {
+            if value.get_view("id") is .Some(req_id) {
+                s.handle_permission_request(req_id, value.get_view("params"))
+            }
+            return .None
+        }
+
+        // Any other client-bound JSON-RPC request (with an `id`): respond with -32601 Method
+        // Not Found so the agent never deadlocks waiting for a reply.
+        if value.get_view("id") is .Some(req_id) {
+            let id_json = req_id.encode()
+            let err_msg = std.json.encode("unsupported client method `$method`")
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":$err_msg}}"
+            let replied = try {
+                s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+                true
+            } catch {
+                err => {
+                    if is_broken_pipe_acp(err) { s.closed = true }
+                    false
+                },
+            }
+            let _ = replied
+        }
+        return .None
+    }
+
+    if value.get_view("id") is .Some(id_val) && id_val.as_u64() is .Some(resp_id) {
+        let rpc_err: Option<AcpError> = match value.get_view("error") {
+            .Some(ev) if !ev.is_null() => .Some(parse_rpc_error(ev)),
+            _ => .None,
+        }
+
+        if s.active_turn is .Some(turn) && turn.request_id == resp_id {
+            s.pending_permissions.clear()
+            s.active_turn = .None
+            match move rpc_err {
+                .Some(err) => {
+                    s.queued_items.push(.Error(move err))
+                    s.queued_items.push(.EndOfTurn)
+                },
+                .None => {
+                    let raw_stop: Option<str> = match value.get_view("result") {
+                        .Some(res) => match res.get_view("stopReason") {
+                            .Some(sv) => sv.as_str(),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                    let stop_reason = parse_stop_reason(raw_stop)
+                    s.queued_items.push(.Item(.Event(.TurnCompleted { stop_reason })))
+                    s.queued_items.push(.EndOfTurn)
+                },
+            }
+            return .None
+        }
+
+        if await_rpc_id is .Some(expected_id) && expected_id == resp_id {
+            return match move rpc_err {
+                .Some(err) => .Some(.Err(move err)),
+                .None => {
+                    let result = match value.get_view("result") {
+                        .Some(r) => r.to_owned(),
+                        .None => std.json.Value.Null,
+                    }
+                    .Some(.Ok(move result))
+                },
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn AcpSession.handle_permission_request(
+    mut s: AcpSession,
+    rpc_id: std.json.Value,
+    params_opt: Option<view std.json.Value>,
+) needs { std.sys.Process, std.sys.Clock } {
+    let rpc_id_json = rpc_id.encode()
+    let has_room = s.pending_permissions.len() < MAX_PENDING_PERMISSIONS
+    let usable_id = is_usable_rpc_id(rpc_id)
+
+    if s.active_turn.is_some() && has_room && usable_id {
+        if params_opt is .Some(params) {
+            s.next_permission = sat_add_u64(s.next_permission, 1)
+            let request_id = "perm-${s.next_permission}"
+            if parse_permission_request(params, request_id) is .Some(request) {
+                let option_ids: Vec<str> = []
+                for opt in request.options {
+                    option_ids.push(opt.option_id.clone())
+                }
+                s.pending_permissions.insert(request.request_id.clone(), PendingPermission {
+                    rpc_id_json,
+                    option_ids: move option_ids,
+                })
+                s.queued_items.push(.Item(.Permission(move request)))
+                return ()
+            }
+        }
+    }
+
+    let declined = try {
+        s.write_permission_result(rpc_id_json, .Cancelled)?
+        true
+    } catch {
+        err => {
+            if is_broken_pipe_acp(err) { s.closed = true }
+            false
+        },
+    }
+    let _ = declined
+}
+
+priv fn AcpSession.answer_permission_internal(
+    mut s: AcpSession,
+    request_id: str,
+    decision: PermissionDecision,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let .Some(pending) = s.pending_permissions.get_view(request_id) else {
+        fail AcpError.UnknownPermissionRequest { request_id: request_id.clone() }
+    }
+    if decision is .Selected { option_id } {
+        let offered = for opt in pending.option_ids {
+            if opt == option_id { break true }
+        } else { false }
+        if !offered {
+            fail AcpError.PermissionOptionNotOffered { option_id: option_id.clone() }
+        }
+    }
+    let removed = s.pending_permissions.remove(request_id)
+    let .Some(entry) = removed else { return () }
+    s.write_permission_result(entry.rpc_id_json, decision)?
+}
+
+priv fn AcpSession.write_permission_result(
+    mut s: AcpSession,
+    rpc_id_json: str,
+    decision: PermissionDecision,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let result_json = decision.to_rpc_result()
+    let reply = "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id_json,\"result\":$result_json}"
+    s.write_raw_line_within(reply, sat_add_u64(std.sys.Clock.now(), HANDSHAKE_TIMEOUT_NS))?
+}
+
+priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } {
+    let keys: Vec<str> = []
+    for k in s.pending_permissions.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if s.pending_permissions.remove(k) is .Some(waiting) {
+            let declined = try {
+                s.write_permission_result(waiting.rpc_id_json, .Cancelled)?
+                true
+            } catch {
+                err => {
+                    if is_broken_pipe_acp(err) { s.closed = true }
+                    false
+                },
+            }
+            let _ = declined
+        }
+    }
+}
+
+/// Checks whether the child exited or closed stdout while idle between turns, and processes
+/// any unsolicited notifications that arrived while idle.
+priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    if s.closed {
+        fail AcpError.SessionClosed
+    }
+    if s.child_has_exited() {
+        s.closed = true
+        fail AcpError.SessionClosed
+    }
+    // Non-blocking drain of any pending stdout lines (or EOF) that arrived while idle.
+    loop {
+        let read_res = try s.read_bounded_line_until(.Some(0u64))
+        match move read_res {
+            .Ok(.TimedOut) => break,
+            .Ok(.Eof) => {
+                s.closed = true
+                fail AcpError.SessionClosed
+            },
+            .Ok(.Line(line)) => {
+                if line.is_empty() { continue }
+                let value = s.parse_incoming_frame(line)?
+                let _ = s.handle_incoming_json(value, .None)
+            },
+            .Err(err) => {
+                s.closed = true
+                fail err
+            },
+        }
+    }
+}
+
+priv fn AcpSession.put_child(mut s: AcpSession, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let prev = std.mem.replace(mut s.child, .Some(move c))
+    if move prev is .Some(old) {
+        old.abort()
+    }
+}
+
+priv fn AcpSession.child_has_exited(mut s: AcpSession) -> bool needs { std.sys.Process } {
+    let child_opt = std.mem.replace(mut s.child, .None)
+    match move child_opt {
+        .Some(c) => {
+            let wait_res = try c.try_wait()
+            let exited = match wait_res {
+                .Ok(.Some(_)) => true,
+                .Ok(.None) => false,
+                .Err(_) => true,
+            }
+            s.put_child(move c)
+            exited
+        },
+        .None => true,
+    }
+}
+
+priv fn AcpSession.explain_startup_failure(
+    mut s: AcpSession,
+    move err: AcpError,
+    program: str,
+) -> AcpError needs { std.sys.Process, std.sys.Clock } {
+    if !(err is .SessionClosed || is_broken_pipe_acp(err)) {
+        return err
+    }
+    let deadline = sat_add_u64(std.sys.Clock.now(), STDERR_DRAIN_GRACE_NS)
+    let scratch = std.bytes.Bytes.new()
+    while !s.stderr_eof {
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let rem = deadline - now
+        scratch.clear()
+        let child_opt = std.mem.replace(mut s.child, .None)
+        let res: Result<u64, std.sys.IoError> = match move child_opt {
+            .Some(c) => {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(c.read_stderr_within(mut scratch, rem)?)
+                } catch {
+                    e => .Err(e),
+                }
+                s.put_child(move c)
+                r
+            },
+            .None => {
+                s.stderr_eof = true
+                break
+            },
+        }
+        match res {
+            .Ok(0) => { s.stderr_eof = true; break },
+            .Ok(_) => append_stderr_tail(mut s.stderr_tail, scratch.view_of()),
+            .Err(io_err) if io_err.kind == .TimedOut => break,
+            .Err(_) => { s.stderr_eof = true; break },
+        }
+    }
+    let detail = summarize_stderr_tail(s.stderr_tail.view_of())
+    let final_detail = if detail.is_empty() { "it wrote no error output" } else { detail }
+    AcpError.AgentExited {
+        program: program.clone(),
+        detail: final_detail,
+    }
+}
+
+priv fn AcpSession.drain_stderr_nonblocking(mut s: AcpSession) needs { std.sys.Process } {
+    if s.stderr_eof { return () }
+    let scratch = std.bytes.Bytes.new()
+    let child_opt = std.mem.replace(mut s.child, .None)
+    if move child_opt is .Some(c) {
+        loop {
+            scratch.clear()
+            let r: Result<u64, std.sys.IoError> = try {
+                .Ok(c.read_stderr_within(mut scratch, 0u64)?)
+            } catch {
+                e => .Err(e),
+            }
+            match r {
+                .Ok(0) => { s.stderr_eof = true; break },
+                .Ok(_) => append_stderr_tail(mut s.stderr_tail, scratch.view_of()),
+                .Err(_) => break,
+            }
+        }
+        s.put_child(move c)
+    }
+}
+
+priv fn AcpSession.write_raw_line_within(
+    mut s: AcpSession,
+    line: str,
+    deadline_ns: u64,
+) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let payload = std.bytes.Bytes.with_capacity(line.len() + 1)
+    payload.push_str(line)
+    payload.push_byte('\n')
+    let raw = payload.view_of()
+    let sent: u64 = 0
+    while sent < raw.len {
+        let child_opt = std.mem.replace(mut s.child, .None)
+        let write_res: Result<u64, std.sys.IoError> = match move child_opt {
+            .Some(c) => {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(c.write_some(raw[sent..])?)
+                } catch {
+                    e => .Err(e),
+                }
+                s.put_child(move c)
+                r
+            },
+            .None => fail AcpError.SessionClosed,
+        }
+        match write_res {
+            .Ok(n) => {
+                if n == 0 {
+                    fail AcpError.Io {
+                        path: "<acp-stdin>",
+                        kind: "BrokenPipe",
+                        reason: "broken pipe",
+                    }
+                }
+                sent += n
+            },
+            .Err(io_err) if io_err.kind == .WouldBlock => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail AcpError.Protocol { reason: "timed out writing ACP frame" }
+                }
+                s.drain_stderr_nonblocking()
+                std.sys.Clock.sleep(std.time.millis(1))
+            },
+            .Err(io_err) => fail io_error_to_acp("<acp-stdin>", io_err),
+        }
+    }
+}
+
+priv fn AcpSession.read_bounded_line_until(
+    mut s: AcpSession,
+    deadline_opt: Option<u64>,
+) -> LineRead needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let max_bytes = s.limits.max_message_bytes
+    loop {
+        let buf_view = s.stdout_buf.view_of()
+        if std.bytes.find_byte_opt(buf_view, '\n') is .Some(nl_pos) {
+            if nl_pos > max_bytes {
+                s.stdout_buf.consume(nl_pos + 1)
+                fail AcpError.MessageTooLarge { actual: nl_pos, max: max_bytes }
+            }
+            let end = if nl_pos > 0 && buf_view[nl_pos - 1] == '\r' { nl_pos - 1 } else { nl_pos }
+            let out: Vec<u8> = Vec.with_capacity(end)
+            for i in 0..end { out.push(buf_view[i]) }
+            s.stdout_buf.consume(nl_pos + 1)
+            return .Line(move out)
+        }
+        if buf_view.len > max_bytes {
+            let actual = buf_view.len
+            s.stdout_buf.clear()
+            fail AcpError.MessageTooLarge { actual, max: max_bytes }
+        }
+
+        let wait_ns: u64 = match deadline_opt {
+            .Some(0u64) => 0u64,
+            .Some(dl) => {
+                let now = std.sys.Clock.now()
+                if now >= dl { return .TimedOut }
+                dl - now
+            },
+            .None => 50_000_000u64,
+        }
+
+        let child_opt = std.mem.replace(mut s.child, .None)
+        let read_res: Result<u64, std.sys.IoError> = match move child_opt {
+            .Some(c) => {
+                let r: Result<u64, std.sys.IoError> = try {
+                    .Ok(c.read_stdout_within(mut s.stdout_buf, wait_ns)?)
+                } catch {
+                    e => .Err(e),
+                }
+                s.put_child(move c)
+                r
+            },
+            .None => return .Eof,
+        }
+        s.drain_stderr_nonblocking()
+
+        match read_res {
+            .Ok(0) => {
+                let rem = s.stdout_buf.view_of()
+                if rem.len == 0 {
+                    return .Eof
+                }
+                if rem.len > max_bytes {
+                    let actual = rem.len
+                    s.stdout_buf.clear()
+                    fail AcpError.MessageTooLarge { actual, max: max_bytes }
+                }
+                let end = if rem[rem.len - 1] == '\r' { rem.len - 1 } else { rem.len }
+                let out: Vec<u8> = Vec.with_capacity(end)
+                for i in 0..end { out.push(rem[i]) }
+                s.stdout_buf.clear()
+                return .Line(move out)
+            },
+            .Ok(_) => continue,
+            .Err(io_err) if io_err.kind == .TimedOut => {
+                if deadline_opt.is_some() { return .TimedOut }
+                continue
+            },
+            .Err(io_err) => fail io_error_to_acp("<acp-stdout>", io_err),
+        }
+    }
+}
+
+priv fn encode_prompt_request_line(
+    request_id: u64,
+    session_id: str,
+    blocks: Vec<PromptContentBlock>,
+    context: Option<ClientSessionContext>,
+    include_context: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(request_id)
+    out.push_str(",\"method\":\"session/prompt\",\"params\":{\"sessionId\":")
+    out.push_str(std.json.encode(session_id))
+    out.push_str(",\"prompt\":[")
+    let first = true
+    if include_context {
+        if context is .Some(ctx) {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(ctx.rendered_markdown))
+            out.push_str(",\"_meta\":{\"zondaRole\":")
+            out.push_str(std.json.encode(SESSION_CONTEXT_PROMPT_ROLE))
+            out.push_str(",\"fingerprint\":")
+            out.push_str(std.json.encode(ctx.fingerprint))
+            out.push_str("}}")
+            first = false
+        }
+    }
+    for block in blocks {
+        if !first { out.push_byte(',') }
+        first = false
+        block.push_acp_json(mut out)
+    }
+    out.push_byte(']')
+    if include_context {
+        if context is .Some(ctx) {
+            out.push_str(",\"_meta\":{\"zondaContext\":")
+            out.push_str(ctx.meta_json)
+            out.push_byte('}')
+        }
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn build_merged_env(overrides: Map<str, str>) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for raw in std.sys.Env.vars_bytes() {
+        let k_res = try std.text.from_utf8_slice(raw.key.view_of())
+        let v_res = try std.text.from_utf8_slice(raw.value.view_of())
+        if k_res is .Ok(k) && v_res is .Ok(v) {
+            if !overrides.contains(k) {
+                entries.push("$k=$v")
+            }
+        }
+    }
+    for k in overrides.keys_view() {
+        let v = overrides.lookup(k) ?? ""
+        entries.push("$k=$v")
+    }
+    entries
+}
