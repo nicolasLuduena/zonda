@@ -531,6 +531,67 @@ test "a file that could not be played is tried again by a seek, not by playing" 
     }
 }
 
+/// Pumps `f` at the real 120 Hz, as a window does, for `refreshes` or until it is somewhere after `until`.
+fn pump_live(mut f: Film, p: zonda.doc.Project, view: FilmView, mut sh: ui.Window, refreshes: u64, until: zonda.time.Ticks)
+    needs { Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    for _ in 0..refreshes {
+        std.sys.Clock.sleep(std.time.nanos(HZ120))
+        let now = ui.WindowHost.now_ns()
+        f.pump(p, view, mut sh, now + 2 * HZ120, HZ120)
+        if f.position() > until { return }
+    }
+}
+
+test "a picture that can't be read holds nothing up: the canvas is empty, the film plays, and it says why" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_fault")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Fault", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_media(mut p, dir, "picture", "a2_sample_quad.png", .Image, 64, 64)?
+        add_timed(mut p, "c", 128, 96, 2000, [
+            track("v", .Video, [clip("q", "quads", 0, 1000, 0, 1, 1)?])
+            track("i", .Overlay, [clip("i1", "picture", 0, 2000, 0, 1, 1)?])
+        ])?
+        let file = std.path.join(dir, "assets/a2_sample_quad.png")
+        let good = std.sys.Fs.read(file)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        for gone in [false, true] {
+            if gone { std.sys.Fs.remove_tree(file)? } else { std.sys.write_text(file, "not a picture")? }
+            // With the real clock, as in a window.
+            let f = Film.open(p, dir, "c", SLOT, .Off, false)?
+            pump_live(mut f, p, view, mut sh, 60, ms(0))
+            assert f.is_settled() && f.fault() is .Some(_) && f.position() == ms(0)
+            let shot = on_screen(mut f, sh)?
+            assert shot.pixels[0..3] == [20u8, 40, 60]
+            // Paused, nothing is tried over and over.
+            assert !f.is_busy()
+            let drawn = f.stats().drawn
+            pump_live(mut f, p, view, mut sh, 20, ms(0))
+            assert f.stats().drawn == drawn && !f.is_busy()
+
+            f.play()
+            pump_live(mut f, p, view, mut sh, 400, ms(300))
+            assert f.position() > ms(300) && f.fault() is .Some(_)
+            f.pause()
+
+            std.sys.Fs.write(file, good)?
+            f.seek(ms(0))
+            pump_live(mut f, p, view, mut sh, 60, ms(0))
+            assert f.is_settled() && f.fault() is .None && !f.is_busy()
+            let whole = on_screen(mut f, sh)?
+            assert whole.pixels != shot.pixels
+            f.close(mut sh)
+        }
+        sh.close()
+    }
+}
+
 /// What the process has used of the processor, in hundredths of a second.
 fn processor_time() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     let stat = std.sys.Fs.read_text("/proc/self/stat")?

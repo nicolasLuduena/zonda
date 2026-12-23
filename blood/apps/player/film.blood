@@ -127,7 +127,7 @@ pub struct Film {
     shown_ns: u64 = 0
     planes: render.Yuv420pPlaneData
     stats: FilmStats = FilmStats {}
-    /// Why the last frame could not be drawn.
+    /// Why the last frame could not be drawn as it is.
     fault: Option<str> = .None
 }
 
@@ -275,6 +275,7 @@ fn Film.send_sounds(f: Film) needs { Media } {
 /// From now on present a frame after every `pump`: the display reports its timing only then.
 pub fn Film.play(mut f: Film) needs { Media } {
     if !f.playing { f.grid.rested() }
+    if f.fault is .Some(_) { f.again = true }
     if f.ended { f.go(f.at) } // the end is the start of the next round
     f.playing = true
 }
@@ -334,7 +335,8 @@ pub fn Film.position(f: Film) -> zonda.time.Ticks {
 
 pub fn Film.duration(f: Film) -> zonda.time.Ticks { zonda.time.Ticks.new(f.duration) }
 pub fn Film.stats(f: Film) -> FilmStats { f.stats }
-/// Why the frame at `position` is not on the screen, when it can't be drawn.
+/// Why the frame at `position` can't be drawn. The texture shows the empty canvas then. Time goes on
+/// all the same, and the next frame, an edit, a seek or `play` tries again.
 pub fn Film.fault(f: Film) -> Option<str> { f.fault.clone() }
 /// Whether the frame at `position` is drawn, with everything on it.
 pub fn Film.is_settled(f: Film) -> bool { f.settled && f.wish is .None }
@@ -350,7 +352,10 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     let same_view = f.view.width == view.width && f.view.height == view.height && f.view.rect == view.rect && same_guides(f.view.guides, view.guides)
     let same_gpu = f.meet_gpu(project, sh)
     if !f.is_busy() && same_view && same_gpu { return false }
-    if f.again { f.look_again(project) }
+    if f.again {
+        if f.fault is .Some(_) { f.shown = .None }
+        f.look_again(project)
+    }
     let refresh = refresh_ns
     let told = if f.exact { 0 } else { Media.next_shown_ns(sh.host_handle(), mut refresh) }
     let shown = if f.exact { shown_ns } else if told > 0 { f.grid.report(told, refresh) } else { f.grid.guess(shown_ns, refresh) }
@@ -364,8 +369,9 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     let t = std.num.max(f.clock(if f.exact { shown } else { shown + refresh / 2 }), f.at)
     f.fill_lanes(t)
     let on = zonda.time.Ticks.new(if f.ended && f.started_ns is .None { f.duration } else { t % f.duration })
-    let evaluated = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)? } catch { e => { f.fault = .Some(e.message()); return false } }
-    let frame = f.take_pictures(evaluated.frame, t)
+    let why: Option<str> = .None
+    let seen = try { zonda.doc.eval_with_policy(project, f.composition, on, .Built_in)?.frame } catch { e => { why = .Some(e.message()); empty_frame(project, f.composition) } }
+    let frame = f.take_pictures(move seen, t)
     f.at = t
     if f.started_ns is .Some(_) {
         f.ended = false
@@ -383,7 +389,7 @@ pub fn Film.pump(mut f: Film, project: zonda.doc.Project, view: FilmView, mut sh
     f.base = frame.base
     f.shown_ns = shown
     let from = ui.WindowHost.now_ns()
-    let drew = f.draw(project, move frame.seen, view, mut sh)
+    let drew = f.draw(project, move frame.seen, move why, view, mut sh)
     // Before the first frame nothing may have been presented. And after a slow one, the display had to
     // wait and may have a new beat.
     if f.started_ns is .None && (f.stats.drawn == 1 || ui.WindowHost.now_ns() - from > refresh) { f.grid.rested() }
@@ -419,6 +425,22 @@ struct FilmFrame {
     /// the timeline.
     base: Option<(u64, i64)> = .None
     on: i64
+}
+
+/// The canvas of the composition with nothing on it.
+fn empty_frame(project: zonda.doc.Project, composition: str) -> zonda.doc.EvaluatedFrame {
+    let r = zonda.doc.EvaluatedFrame {
+        time: zonda.time.ZERO, composition_id: composition.clone(), page_id: .None, canvas_width: 1, canvas_height: 1, output_width: 1, output_height: 1
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), layers: []
+    }
+    if project.compositions.get_view(composition) is .Some(c) && c.body is .Timed { timeline } {
+        r.canvas_width = timeline.width
+        r.canvas_height = timeline.height
+        r.output_width = timeline.width
+        r.output_height = timeline.height
+        r.background = timeline.background
+    }
+    r
 }
 
 /// Finds the picture of every video layer at `t` and uploads those that are new.
@@ -603,36 +625,51 @@ fn Film.leave_gpu(mut f: Film) needs { render.Wgpu, render.Memory } {
     for lane in mut f.lanes { lane.uploaded = false }
 }
 
-/// Draws the frame into the slot's texture. False: it could not, and the texture is as it was.
-fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.EvaluatedFrame, view: FilmView, mut sh: ui.Window) -> bool
+/// Draws the frame into the slot's texture, or the empty canvas when it can't be drawn: then `fault` says
+/// why. It says `why` when the frame was not even known. False: the texture is as it was.
+fn Film.draw(mut f: Film, project: zonda.doc.Project, move seen: zonda.doc.EvaluatedFrame, move why: Option<str>, view: FilmView, mut sh: ui.Window) -> bool
+    needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    if f.gpu is .None || view.width == 0 || view.height == 0 { return false }
+    if f.edited { let _ = f.renderer.load_project_fonts(f.project_dir, project) }
+    f.fault = move why
+    let drew = f.paint(render.EvaluatedFrame.from_doc(seen), view, mut sh)
+    if !drew && f.gpu is .Some(_) && !seen.layers.is_empty() {
+        let first = f.fault.clone()
+        let bare = seen.clone()
+        bare.layers = []
+        drew = f.paint(render.EvaluatedFrame.from_doc(bare), view, mut sh)
+        f.fault = first
+    }
+    if f.gpu is .None { return false }
+    // Also after a failure: the same frame would only fail again.
+    f.edited = false
+    f.shown = .Some(move seen)
+    f.view = FilmView { width: view.width, height: view.height, rect: view.rect, guides: view.guides.clone() }
+    if drew { f.stats.drawn += 1 }
+    drew
+}
+
+/// False: it could not, `fault` says why, and the texture on the screen is still the last one.
+fn Film.paint(mut f: Film, frame: render.EvaluatedFrame, view: FilmView, mut sh: ui.Window) -> bool
     needs { ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
     let .Some(gpu) = f.gpu else { return false }
-    if view.width == 0 || view.height == 0 { return false }
-    if f.edited { let _ = f.renderer.load_project_fonts(f.project_dir, project) }
+    let fits = if f.target is .Some(t) { t.width == view.width && t.height == view.height } else { false }
+    let made: Option<render.RenderTarget> = .None
     let done = try {
-        let fits = if f.target is .Some(t) { t.width == view.width && t.height == view.height } else { false }
-        let made: Option<render.RenderTarget> = if fits { .None } else {
-            .Some(f.renderer.create_render_target(gpu.queue, view.width, view.height, render.FORMAT_BGRA8_UNORM)?)
-        }
+        if !fits { made = .Some(f.renderer.create_render_target(gpu.queue, view.width, view.height, render.FORMAT_BGRA8_UNORM)?) }
         let target = made ?? f.target ?? render.RenderTarget { texture: 0, view: 0, width: 0, height: 0, format: 0 }
         let params = render.ViewportDrawParams.full_target(view.width, view.height, render.FORMAT_BGRA8_UNORM, true)
         params.rect = view.rect
-        f.renderer.render_frame_to_target(gpu.queue, target, f.project_dir, render.EvaluatedFrame.from_doc(seen), params, view.guides)?
-        if made is .Some(new) {
-            if !sh.show_texture(f.slot, new.texture) { new.close(); fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" } }
-            if std.mem.replace(mut f.target, .Some(new)) is .Some(old) { old.close() }
-        }
+        f.renderer.render_frame_to_target(gpu.queue, target, f.project_dir, frame, params, view.guides)?
+        if made is .Some(new) && !sh.show_texture(f.slot, new.texture) { fail render.RenderError.InvalidField { field: "texture", reason: "the window doesn't show it" } }
     }
     if done is .Err(e) {
+        if made is .Some(new) { new.close() }
         if e is .DeviceLost { .. } { f.leave_gpu() }
         f.fault = .Some(e.message())
         return false
     }
-    f.fault = .None
-    f.edited = false
-    f.shown = .Some(move seen)
-    f.view = FilmView { width: view.width, height: view.height, rect: view.rect, guides: view.guides.clone() }
-    f.stats.drawn += 1
+    if made is .Some(new) && std.mem.replace(mut f.target, .Some(new)) is .Some(old) { old.close() }
     true
 }
 
