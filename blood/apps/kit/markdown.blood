@@ -2,10 +2,11 @@
 /// Matches `zonda_markdown_style` in `crates/zonda-ui/src/kit.rs`:
 /// H1 16pt / H2 14.5pt / H3 13pt / H4 12.5pt semibold, 12.5pt body, 11pt tabular mono code blocks
 /// on `bg_input` with square corners, 2pt `border_strong` blockquote bar with 12pt indent,
-/// `accent_amber` links, `border_subtle` horizontal rules and borderless GFM pipe tables.
+/// `accent_amber` links with `border_strong` underline, `border_subtle` horizontal rules and
+/// borderless GFM pipe tables. Rich-inline paragraphs wrap cleanly across lines via `v.measure_text`.
 namespace kit
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum InlineKind {
     Plain
     Strong
@@ -256,6 +257,187 @@ priv fn parse_markdown_blocks(source: str) -> Vec<MdBlock> {
     blocks
 }
 
+priv fn inline_font(kind: InlineKind, base_pt: f32, base_face: u8) -> ui.Font {
+    match kind {
+        InlineKind.Strong => sans(base_pt, ui.FACE_SEMIBOLD)
+        InlineKind.Em => sans(base_pt, ui.FACE_MEDIUM)
+        InlineKind.Code => mono_tabular(TYPE_MD_CODE_PT)
+        InlineKind.Plain | InlineKind.Link | InlineKind.Del => sans(base_pt, base_face)
+    }
+}
+
+/// Splits `spans` into atomic wrapping tokens (words, single spaces, hard `\n` breaks,
+/// and indivisible inline code chips).
+priv fn tokenize_spans(spans: [InlineSpan]) -> Vec<InlineSpan> {
+    let out: Vec<InlineSpan> = []
+    for sp in spans {
+        if sp.kind is .Code {
+            out.push(InlineSpan { kind: .Code, text: sp.text.clone() })
+            continue
+        }
+        let s = sp.text
+        let n = s.len()
+        let i: u64 = 0u64
+        while i < n {
+            let b = s.byte(i)
+            if b == 10u8 {
+                out.push(InlineSpan { kind: .Plain, text: "\n" })
+                i += 1u64
+            } else if b == 32u8 || b == 9u8 {
+                let start = i
+                while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) { i += 1u64 }
+                out.push(InlineSpan { kind: sp.kind, text: "${s[start..i]}" })
+            } else {
+                let start = i
+                while i < n && s.byte(i) != 32u8 && s.byte(i) != 9u8 && s.byte(i) != 10u8 { i += 1u64 }
+                out.push(InlineSpan { kind: sp.kind, text: "${s[start..i]}" })
+            }
+        }
+    }
+    out
+}
+
+priv fn is_ws_token(s: str) -> bool {
+    if s.len() == 0u64 { return true }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 { return false }
+    }
+    true
+}
+
+priv fn is_leading_punct(b: u8) -> bool {
+    b == 44u8 || b == 46u8 || b == 59u8 || b == 58u8 || b == 33u8 || b == 63u8 || b == 41u8 || b == 93u8
+}
+
+priv fn append_to_line(mut line: Vec<InlineSpan>, kind: InlineKind, text: str) {
+    let n = line.len()
+    if n > 0u64 && !(kind is .Code) && line[n - 1u64].kind == kind {
+        line[n - 1u64].text.push(text)
+    } else {
+        line.push(InlineSpan { kind, text: text.clone() })
+    }
+}
+
+priv fn trim_trailing_ws_line(mut line: Vec<InlineSpan>) {
+    while line.len() > 0u64 {
+        let last = line.len() - 1u64
+        if line[last].kind is .Code { break }
+        if is_ws_token(line[last].text) {
+            let popped = try { let _ = line.pop()?; true } catch { std.NotFound {} => false }
+            if !popped { break }
+        } else {
+            break
+        }
+    }
+}
+
+/// Packs inline spans into visual lines that fit within `max_width` using `v.measure_text`.
+priv fn wrap_inline_lines<Msg>(
+    mut v: ui.View<Msg>,
+    spans: [InlineSpan],
+    base_pt: f32,
+    base_face: u8,
+    max_width: f32,
+) -> Vec<Vec<InlineSpan>> {
+    let tokens = tokenize_spans(spans)
+    let limit = std.num.max<f32>(120.0, max_width)
+    let lines: Vec<Vec<InlineSpan>> = []
+    let cur: Vec<InlineSpan> = []
+    let cur_w: f32 = 0.0
+
+    for tok in tokens {
+        if tok.text == "\n" {
+            trim_trailing_ws_line(mut cur)
+            lines.push(move cur)
+            cur = []
+            cur_w = 0.0
+            continue
+        }
+        let ws = !(tok.kind is .Code) && is_ws_token(tok.text)
+        if ws && cur.len() == 0u64 {
+            continue
+        }
+        let font = inline_font(tok.kind, base_pt, base_face)
+        let extra = if tok.kind is .Code { 8.0 } else { 0.0 }
+        let tw = v.measure_text(tok.text, font) + extra
+        let lead_punct = !(tok.kind is .Code) && tok.text.len() > 0u64 && is_leading_punct(tok.text.byte(0u64))
+        if !ws && !lead_punct && cur.len() > 0u64 && cur_w + tw > limit {
+            trim_trailing_ws_line(mut cur)
+            lines.push(move cur)
+            cur = []
+            cur_w = 0.0
+        }
+        if ws && cur.len() == 0u64 { continue }
+        append_to_line(mut cur, tok.kind, tok.text)
+        cur_w += tw
+    }
+    trim_trailing_ws_line(mut cur)
+    if cur.len() > 0u64 {
+        lines.push(move cur)
+    }
+    lines
+}
+
+priv fn draw_styled_span<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    sp: InlineSpan,
+    base_pt: f32,
+    base_color: ui.Color,
+    base_face: u8,
+    t: Theme,
+) {
+    match sp.kind {
+        InlineKind.Plain => {
+            let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(base_color) })
+            v.text(key, sp.text, st)
+        }
+        InlineKind.Strong => {
+            let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_SEMIBOLD), color: .Some(base_color) })
+            v.text(key, sp.text, st)
+        }
+        InlineKind.Em => {
+            let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_MEDIUM), color: .Some(base_color) })
+            v.text(key, sp.text, st)
+        }
+        InlineKind.Link => {
+            v.col(key, ui.Box { w: .Hug, h: .Hug, gap: 0.0 }, |mut v| {
+                let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(t.accent_amber) })
+                v.text("txt", sp.text, st)
+                let ul_st = v.style(ui.Style { bg: .Some(t.border_strong) })
+                v.col("ul", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: ul_st }, |mut v| {
+                    v.decorative()
+                })
+            })
+        }
+        InlineKind.Del => {
+            v.stack(key, ui.Box { w: .Hug, h: .Hug }, |mut v| {
+                let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(t.text_muted) })
+                v.text("txt", sp.text, st)
+                v.col("strike-wrap", ui.Box { w: .Fill, h: .Fill, justify: .Center }, |mut v| {
+                    let strike_st = v.style(ui.Style { bg: .Some(t.text_muted) })
+                    v.col("strike", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: strike_st }, |mut v| {
+                        v.decorative()
+                    })
+                })
+            })
+        }
+        InlineKind.Code => {
+            let code_bg = v.style(ui.Style {
+                bg: .Some(t.bg_input)
+                radius: RADIUS_SQUARE
+                corners: .Sharp
+                pad: ui.Insets.xy(4.0, 1.0)
+            })
+            v.row(key, ui.Box { w: .Hug, h: .Hug, style: code_bg }, |mut v| {
+                let st = v.style(ui.Style { font: mono_tabular(TYPE_MD_CODE_PT), color: .Some(t.text_primary) })
+                v.text("code", sp.text, st)
+            })
+        }
+    }
+}
+
 priv fn draw_inline_runs<Msg>(
     mut v: ui.View<Msg>,
     key: str,
@@ -263,6 +445,7 @@ priv fn draw_inline_runs<Msg>(
     base_pt: f32,
     base_color: ui.Color,
     base_face: u8,
+    max_width: f32,
     t: Theme,
 ) {
     if spans.len() == 0u64 { return }
@@ -272,43 +455,15 @@ priv fn draw_inline_runs<Msg>(
         v.text_box(key, joined, .Fill, .Hug, st)
         return
     }
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
-        for i in 0u64..spans.len() {
-            let sp = spans[i]
-            match sp.kind {
-                InlineKind.Plain => {
-                    let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(base_color) })
-                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
+    let lines = wrap_inline_lines(mut v, spans, base_pt, base_face, max_width)
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+        for li in 0u64..lines.len() {
+            let line = lines[li]
+            v.row("l-$li", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }, |mut v| {
+                for si in 0u64..line.len() {
+                    draw_styled_span(mut v, "s-$si", line[si], base_pt, base_color, base_face, t)
                 }
-                InlineKind.Strong => {
-                    let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_SEMIBOLD), color: .Some(base_color) })
-                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
-                }
-                InlineKind.Em => {
-                    let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_LIGHT), color: .Some(t.text_secondary) })
-                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
-                }
-                InlineKind.Link => {
-                    let st = v.style(ui.Style { font: sans(base_pt, ui.FACE_SEMIBOLD), color: .Some(t.accent_amber) })
-                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
-                }
-                InlineKind.Del => {
-                    let st = v.style(ui.Style { font: sans(base_pt, base_face), color: .Some(t.text_muted) })
-                    v.text_box("s-$i", sp.text, .Hug, .Hug, st)
-                }
-                InlineKind.Code => {
-                    let code_bg = v.style(ui.Style {
-                        bg: .Some(t.bg_input)
-                        radius: RADIUS_SQUARE
-                        corners: .Sharp
-                        pad: ui.Insets.xy(4.0, 1.0)
-                    })
-                    v.row("c-$i", ui.Box { w: .Hug, h: .Hug, style: code_bg }, |mut v| {
-                        let st = v.style(ui.Style { font: mono_tabular(TYPE_MD_CODE_PT), color: .Some(t.text_primary) })
-                        v.text("code", sp.text, st)
-                    })
-                }
-            }
+            })
         }
     })
 }
@@ -347,40 +502,49 @@ priv fn draw_table<Msg>(mut v: ui.View<Msg>, key: str, headers: [str], rows: [Ve
     })
 }
 
-/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling.
+/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling,
+/// wrapping rich-inline paragraphs to fit inside `max_width` logical points.
 /// Self-names the outer container with `probe.name(mut v, key)`.
-pub fn markdown<Msg>(mut v: ui.View<Msg>, key: str, source: str, t: Theme) {
+pub fn markdown_in<Msg>(mut v: ui.View<Msg>, key: str, source: str, max_width: f32, t: Theme) {
     let blocks = parse_markdown_blocks(source)
+    let avail = if std.f32.is_finite(max_width) && max_width > 0.0 {
+        max_width
+    } else {
+        std.num.max<f32>(200.0, v.width() - 48.0)
+    }
     v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
         probe.name(mut v, key)
         for i in 0u64..blocks.len() {
             match blocks[i] {
                 MdBlock.Heading { level, spans } => {
-                    draw_inline_runs(mut v, "b-$i", spans, heading_pt(level), t.text_primary, ui.FACE_SEMIBOLD, t)
+                    draw_inline_runs(mut v, "b-$i", spans, heading_pt(level), t.text_primary, ui.FACE_SEMIBOLD, avail, t)
                 }
                 MdBlock.Para { spans } => {
-                    draw_inline_runs(mut v, "b-$i", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, t)
+                    draw_inline_runs(mut v, "b-$i", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, avail, t)
                 }
                 MdBlock.Quote { spans } => {
                     let q_st = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 2.0 } })
+                    let q_avail = std.num.max<f32>(120.0, avail - 14.0)
                     v.row("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 12.0, style: q_st }, |mut v| {
                         let bar_st = v.style(ui.Style { bg: .Some(t.border_strong) })
                         v.col("qbar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: bar_st }, |mut v| {
                             v.decorative()
                         })
                         v.col("qbody", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                            draw_inline_runs(mut v, "qtext", spans, TYPE_BODY_PT, t.text_secondary, ui.FACE_REGULAR, t)
+                            draw_inline_runs(mut v, "qtext", spans, TYPE_BODY_PT, t.text_secondary, ui.FACE_REGULAR, q_avail, t)
                         })
                     })
                 }
                 MdBlock.ListItem { marker, depth, spans } => {
                     let indent = (if depth > 1u64 { depth - 1u64 } else { 0u64 }).to_f32() * 14.0
                     let li_st = v.style(ui.Style { pad: ui.Insets { left: indent, top: 0.0, right: 0.0, bottom: 0.0 } })
+                    let marker_w = v.measure_text(marker, font_ui_medium()) + 6.0
+                    let li_avail = std.num.max<f32>(120.0, avail - indent - marker_w)
                     v.row("b-$i", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: li_st }, |mut v| {
                         let m_st = v.style(ui.Style { font: font_ui_medium(), color: .Some(t.accent_amber) })
                         v.text("marker", marker, m_st)
                         v.col("item", ui.Box { w: .Fill, h: .Hug }, |mut v| {
-                            draw_inline_runs(mut v, "ptext", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, t)
+                            draw_inline_runs(mut v, "ptext", spans, TYPE_BODY_PT, t.text_primary, ui.FACE_REGULAR, li_avail, t)
                         })
                     })
                 }
@@ -416,4 +580,11 @@ pub fn markdown<Msg>(mut v: ui.View<Msg>, key: str, source: str, t: Theme) {
             }
         }
     })
+}
+
+/// Renders Markdown (`source`) using `md.parse_events` in GFM mode with Direction C styling.
+/// Self-names the outer container with `probe.name(mut v, key)`.
+pub fn markdown<Msg>(mut v: ui.View<Msg>, key: str, source: str, t: Theme) {
+    let avail = std.num.max<f32>(200.0, v.width() - 48.0)
+    markdown_in(mut v, key, source, avail, t)
 }

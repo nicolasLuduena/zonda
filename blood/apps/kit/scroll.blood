@@ -1,8 +1,11 @@
 /// Direction C scroll bar indicator and scrollable container.
 /// Matches `zonda_scroll_bar_style` in `crates/zonda-ui/src/kit.rs`:
-/// thumb `border_strong`, thumb_hover `text_muted`, thumb_press `text_secondary`,
-/// width `6.0` normal and `10.0` hovered.
+/// transparent track (`track_fill: None`, no focus border), thumb `border_strong`,
+/// thumb_hover `text_muted`, thumb_press `text_secondary`, width `6.0` normal and `10.0` hovered.
 namespace kit
+
+/// Minimum thumb length in points (matching `rune-kit-core` `MIN_THUMB`).
+pub const SCROLLBAR_MIN_THUMB: f32 = 24.0
 
 /// Configuration for `kit.scroll_bar`.
 @derive(Copy)
@@ -11,17 +14,31 @@ pub struct ScrollBarSpec {
     pub position: f32 = 0.0
     /// Visible fraction of total content in `(0.0, 1.0]`.
     pub visible_ratio: f32 = 0.35
-    /// Track height in points; `<= 0.0` fills parent height (uses `track_h` fallback of `120.0` for thumb math).
-    pub track_h: f32 = 120.0
+    /// Track height in points; `<= 0.0` fills the parent height proportionally without any
+    /// hardcoded 120pt fallback mismatch.
+    pub track_h: f32 = 0.0
     pub pressed: bool = false
     pub state: VisualState = .Auto
 }
 
-/// Renders a vertical Direction C scroll bar rail and proportional thumb.
+/// Computes `(top_y, thumb_h)` in logical points for a vertical scrollbar track of height `track_h`.
+pub fn scroll_thumb_metrics(track_h: f32, visible_ratio: f32, position: f32) -> (f32, f32) {
+    let h = ui.nonneg_f32(track_h)
+    if !(h > 0.0) { return (0.0, 0.0) }
+    let ratio = ui.clamp01(if std.f32.is_finite(visible_ratio) && visible_ratio > 0.0 { visible_ratio } else { 0.25 })
+    let pos = ui.clamp01(position)
+    let min_t = std.num.min<f32>(SCROLLBAR_MIN_THUMB, h)
+    let thumb_h = std.num.max<f32>(min_t, std.num.min<f32>(h, h * ratio))
+    let travel = std.num.max<f32>(0.0, h - thumb_h)
+    (travel * pos, thumb_h)
+}
+
+/// Renders a vertical Direction C scroll bar with a transparent track (`track_fill: None`)
+/// and proportional thumb. When `spec.track_h <= 0.0`, partitions the `.Fill` track into
+/// proportional flex units so the thumb position and size track any parent height accurately.
 /// Self-names with `probe.name(mut v, key)` and sets `.Role` to `"scrollbar"`.
 pub fn scroll_bar<Msg>(mut v: ui.View<Msg>, key: str, spec: ScrollBarSpec, t: Theme) {
     let is_hover = spec.state is .Hover
-    let is_focus = spec.state is .Focus
     let is_disabled = spec.state is .Disabled
     let bar_w: f32 = if is_hover || spec.pressed { SCROLLBAR_HOVER_WIDTH } else { SCROLLBAR_WIDTH }
     let thumb_color = if is_disabled {
@@ -34,44 +51,61 @@ pub fn scroll_bar<Msg>(mut v: ui.View<Msg>, key: str, spec: ScrollBarSpec, t: Th
         t.border_strong
     }
 
-    let ratio = ui.clamp01(if spec.visible_ratio > 0.0 { spec.visible_ratio } else { 0.25 })
-    let pos = ui.clamp01(spec.position)
-    let track_h = if std.f32.is_finite(spec.track_h) && spec.track_h > 0.0 { spec.track_h } else { 120.0 }
-    let min_thumb: f32 = 20.0
-    let thumb_h = std.num.max<f32>(min_thumb, std.num.min<f32>(track_h, track_h * ratio))
-    let travel = std.num.max<f32>(0.0, track_h - thumb_h)
-    let top_h = travel * pos
-    let bot_h = std.num.max<f32>(0.0, travel - top_h)
-
+    // Transparent track matching Rust `ScrollBarStyle::from_kit` (`track_fill: None`, no focus border).
     let track_st = v.style(ui.Style {
-        bg: .Some(t.bg_input)
-        border_w: if is_focus { 1.0 } else { 0.0 }
-        border: if is_focus { .Some(t.accent_amber) } else { .None }
+        bg: .None
+        border_w: 0.0
+        border: .None
         radius: RADIUS_SQUARE
         corners: .Sharp
     })
-    let h_sizing: ui.Sizing = if std.f32.is_finite(spec.track_h) && spec.track_h > 0.0 {
-        .Fixed { pt: track_h }
-    } else {
-        .Fill
+    let thumb_st = v.style(ui.Style {
+        bg: .Some(thumb_color)
+        hover_bg: .Some(t.text_muted)
+        pressed_bg: .Some(t.text_secondary)
+        radius: RADIUS_SQUARE
+        corners: .Sharp
+    })
+    let has_fixed_h = std.f32.is_finite(spec.track_h) && spec.track_h > 0.0
+    if has_fixed_h {
+        let track_h = spec.track_h
+        let (top_h, thumb_h) = scroll_thumb_metrics(track_h, spec.visible_ratio, spec.position)
+        let bot_h = std.num.max<f32>(0.0, track_h - top_h - thumb_h)
+        v.col(key, ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: track_h }, style: track_st }, |mut v| {
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "scrollbar")
+            if is_disabled { v.describe(ui.DISABLED, "") }
+            if top_h > 0.0 {
+                v.spacer("lead", .Fill, .Fixed { pt: top_h })
+            }
+            v.rect("thumb", ui.Box { w: .Fill, h: .Fixed { pt: thumb_h }, style: thumb_st })
+            if bot_h > 0.0 {
+                v.spacer("trail", .Fill, .Fixed { pt: bot_h })
+            }
+        })
+        return
     }
-    v.col(key, ui.Box { w: .Fixed { pt: bar_w }, h: h_sizing, style: track_st }, |mut v| {
+
+    let ratio = ui.clamp01(if std.f32.is_finite(spec.visible_ratio) && spec.visible_ratio > 0.0 { spec.visible_ratio } else { 0.25 })
+    let pos = ui.clamp01(spec.position)
+    let total_units: u64 = 20u64
+    let raw_thumb = (ratio * total_units.to_f32()).round().to_u64()
+    let thumb_units = std.num.max<u64>(2u64, std.num.min<u64>(total_units, raw_thumb))
+    let travel_units = total_units - thumb_units
+    let top_units = (travel_units.to_f32() * pos).round().to_u64()
+    let bot_units = travel_units - top_units
+    v.col(key, ui.Box { w: .Fixed { pt: bar_w }, h: .Fill, gap: 0.0, style: track_st }, |mut v| {
         probe.name(mut v, key)
         probe.note(mut v, .Role, "scrollbar")
         if is_disabled { v.describe(ui.DISABLED, "") }
-        if top_h > 0.0 {
-            v.spacer("lead", .Fill, .Fixed { pt: top_h })
+        for i in 0u64..top_units {
+            v.spacer("l-$i", .Fill, .Fill)
         }
-        let thumb_st = v.style(ui.Style {
-            bg: .Some(thumb_color)
-            hover_bg: .Some(t.text_muted)
-            pressed_bg: .Some(t.text_secondary)
-            radius: RADIUS_SQUARE
-            corners: .Sharp
-        })
-        v.rect("thumb", ui.Box { w: .Fill, h: .Fixed { pt: thumb_h }, style: thumb_st })
-        if bot_h > 0.0 {
-            v.spacer("trail", .Fill, .Fixed { pt: bot_h })
+        for i in 0u64..thumb_units {
+            v.rect("t-$i", ui.Box { w: .Fill, h: .Fill, style: thumb_st })
+        }
+        for i in 0u64..bot_units {
+            v.spacer("b-$i", .Fill, .Fill)
         }
     })
 }
@@ -87,6 +121,17 @@ pub fn scroll_area<Msg>(
     t: Theme,
     body: |mut ui.View<Msg>| -> (),
 ) {
+    let eff_bar = if !(std.f32.is_finite(bar.track_h) && bar.track_h > 0.0) {
+        match box_spec.h {
+            ui.Sizing.Fixed { pt } => {
+                let inner_h = std.num.max<f32>(0.0, pt - 2.0)
+                ScrollBarSpec { track_h: inner_h, ..bar }
+            }
+            _ => bar
+        }
+    } else {
+        bar
+    }
     let outer_st = v.style(ui.Style {
         bg: .Some(t.bg_surface)
         border_w: 1.0
@@ -113,6 +158,6 @@ pub fn scroll_area<Msg>(
             probe.name(mut v, key)
             body(mut v)
         })
-        scroll_bar(mut v, "${key}-scrollbar", bar, t)
+        scroll_bar(mut v, "${key}-scrollbar", eff_bar, t)
     })
 }

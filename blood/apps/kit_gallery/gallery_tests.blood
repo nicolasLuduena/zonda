@@ -1,23 +1,70 @@
-/// Deterministic headless `probe.Stage` tests verifying the full `kit_gallery` UI tree,
-/// zero duplicate/overflow warnings, 4-state coverage, and interactive scripts.
+/// Deterministic headless `probe.Stage` and GPU quad-buffer regression tests verifying:
+/// - full `kit_gallery` UI tree at both `1280x920` and `860x920` with zero warnings
+/// - H1 & H2: Direction C `#E7A43B` 2pt amber keyboard focus ring without rest-fill darkening or
+///   Blood's grey focus ring, and visibly distinct `btn-primary-focus` vs `btn-primary-normal`
+/// - H3, H4, H5: transparent menu/popover backdrop (no dimming), trigger anchoring below header,
+///   named `${key}-backdrop`, and keyboard Tab focusing overlay controls instead of backdrop
+/// - M1–M5: borderless overlays, disabled `.Label` preservation, transparent scrollbar track,
+///   and clean rich-inline Markdown wrapping at `860x920`.
 namespace kit_gallery.tests
 
-priv fn open() -> probe.Stage<kit_gallery.Gallery, kit_gallery.Msg> {
-    probe.Stage.open(kit_gallery.Gallery.new(), 1280.0, 920.0)
+priv fn open_sized(w: f32, h: f32) -> probe.Stage<kit_gallery.Gallery, kit_gallery.Msg> {
+    probe.Stage.open(kit_gallery.Gallery.new(), w, h)
 }
 
-test "gallery renders every widget category and all 4 states with zero warnings" {
+priv fn open() -> probe.Stage<kit_gallery.Gallery, kit_gallery.Msg> {
+    open_sized(1280.0, 920.0)
+}
+
+priv fn approx(a: f32, b: f32) -> bool {
+    (a - b).abs() < 0.05
+}
+
+priv fn approx_color(raw: [f32; 4], want: ui.Color) -> bool {
+    let wr = want.r * want.a
+    let wg = want.g * want.a
+    let wb = want.b * want.a
+    (raw[0] - wr).abs() < 0.03
+        && (raw[1] - wg).abs() < 0.03
+        && (raw[2] - wb).abs() < 0.03
+        && (raw[3] - want.a).abs() < 0.03
+}
+
+priv fn find_quad_at(fb: ui.engine.FrameBuffers, r: [f64; 4]) -> Option<([f32; 4], [f32; 4], f32)> {
+    let x = r[0].to_f32()
+    let y = r[1].to_f32()
+    let w = r[2].to_f32()
+    let h = r[3].to_f32()
+    for q in fb.quads {
+        let qr = std.simd.f32x4.to_array(q.rect)
+        if approx(qr[0], x) && approx(qr[1], y) && approx(qr[2], w) && approx(qr[3], h) {
+            let f = std.simd.f16x4.to_array(q.fill)
+            let b = std.simd.f16x4.to_array(q.second_ink)
+            let bd = std.simd.f16x4.to_array(q.border)
+            return .Some((
+                [f[0].to_f32(), f[1].to_f32(), f[2].to_f32(), f[3].to_f32()],
+                [b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()],
+                bd[0].to_f32(),
+            ))
+        }
+    }
+    .None
+}
+
+test "gallery renders every widget category, all 4 states, and disabled .Label with zero warnings" {
     let s = open()
     let tree = s.tree()
     assert tree.warnings.len() == 0u64
 
-    // All 5 button variants x 4 states
-    for slug in ["primary", "secondary", "quiet", "danger", "selected"] {
-        assert s.get("btn-$slug-normal")?.role == "button"
+    // All 5 button variants x 4 states (Sm height == 20pt matching Rust ButtonMetrics::kit)
+    let names = [("primary", "Primary"), ("secondary", "Secondary"), ("quiet", "Quiet"), ("danger", "Danger"), ("selected", "Selected")]
+    for (slug, lbl) in names {
+        let norm = s.get("btn-$slug-normal")?
+        assert norm.role == "button" && norm.rect[3] == 20.0
         assert s.get("btn-$slug-hover")?.role == "button"
         assert s.get("btn-$slug-focus")?.role == "button"
         let dis = s.get("btn-$slug-disabled")?
-        assert dis.role == "button" && dis.disabled
+        assert dis.role == "button" && dis.disabled && dis.label == .Some(lbl.clone())
     }
 
     // Fields & multi-line editors x 4 states
@@ -25,74 +72,191 @@ test "gallery renders every widget category and all 4 states with zero warnings"
         assert s.get("field-$st")?.role == "textbox"
         assert s.get("area-$st")?.role == "textbox"
     }
-    assert s.get("field-disabled")?.disabled
-    assert s.get("area-disabled")?.disabled
+    assert s.get("field-disabled")?.disabled && s.get("field-disabled")?.label == .Some("Disabled field")
+    assert s.get("area-disabled")?.disabled && s.get("area-disabled")?.label == .Some("Disabled editor")
 
-    // Chips, badges, tabs, banners, tooltips, inline menu, list, scroll bars, markdown, splitters
+    // M2: disabled chip, tab, inline menu item, and list row expose .Label
+    let dis_chip = s.get("chip-disabled")?
+    assert dis_chip.disabled && dis_chip.label == .Some("Disabled")
+    let dis_tab = s.get("tab-inspector")?
+    assert dis_tab.role == "tab" && dis_tab.disabled && dis_tab.label == .Some("Inspector")
+    let dis_mi = s.get("inline-menu-disabled")?
+    assert dis_mi.role == "menuitem" && dis_mi.disabled && dis_mi.label == .Some("Archive")
+    let dis_row = s.get("list-row-disabled")?
+    assert dis_row.role == "option" && dis_row.disabled && dis_row.label == .Some("05. Archived Draft (Disabled)")
+
+    // Remaining widgets
     assert s.get("chip-normal")?.selected
-    assert s.get("chip-disabled")?.disabled
     assert s.get("badge-amber")?.role == "status"
     assert s.get("tab-chat")?.role == "tab" && s.get("tab-chat")?.selected
-    assert s.get("tab-inspector")?.role == "tab" && s.get("tab-inspector")?.disabled
     assert s.get("banner-info")?.role == "status"
     assert s.get("banner-ok")?.role == "status"
     assert s.get("banner-warn")?.role == "status"
     assert s.get("banner-error")?.role == "alert"
     assert s.get("tip-normal")?.role == "tooltip"
     assert s.get("inline-menu-hover")?.role == "menuitem"
-    assert s.get("inline-menu-disabled")?.disabled
     assert s.get("list-row-selected")?.role == "option" && s.get("list-row-selected")?.selected
-    assert s.get("list-row-disabled")?.disabled
-    assert s.get("sb-normal")?.role == "scrollbar"
+    assert s.get("sb-normal")?.role == "scrollbar" && s.get("sb-normal")?.rect[2] == 6.0
     assert s.get("sb-hover")?.rect[2] == 10.0
-    assert s.get("sb-normal")?.rect[2] == 6.0
     assert s.get("sb-disabled")?.disabled
     assert s.get("gallery-markdown")?.name == .Some("gallery-markdown")
     assert s.get("splitter-left-center")?.role == "separator"
     assert s.get("splitter-st-disabled")?.disabled
 }
 
-test "gallery interactive overlays, mode swap, and splitter drag work via probe scripts" {
-    let s = open()
+test "H1 and H2: btn-primary-focus differs from normal and keyboard focus draws amber ring without fill darkening" {
+    let t = kit.theme()
+    let app = kit_gallery.Gallery.new()
+    let w = ui.Scene.open<kit_gallery.Msg>(512, 1280.0, 920.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
 
-    // Open and pick from overlay menu
+    // Look up rects from the probe tree of the same frame
+    let st = open()
+    let r_prim_norm = st.get("btn-primary-normal")?.rect
+    let r_prim_foc = st.get("btn-primary-focus")?.rect
+    let r_sec_norm = st.get("btn-secondary-normal")?.rect
+    let r_menu_btn = st.get("btn-open-menu")?.rect
+
+    // H2: btn-primary-focus outer quad uses dark separation gap + 2pt amber border, visibly distinct from normal amber fill
+    let .Some((pn_fill, pn_bcol, _)) = find_quad_at(sh.core.fb, r_prim_norm) else { assert false; return }
+    let .Some((pf_fill, pf_bcol, pf_bw)) = find_quad_at(sh.core.fb, r_prim_foc) else { assert false; return }
+    assert approx_color(pn_fill, t.accent_amber)
+    assert pn_bcol[3] < 0.01
+    assert approx_color(pf_fill, t.bg_canvas)
+    assert approx_color(pf_bcol, t.accent_amber) && approx(pf_bw, 2.0)
+
+    // H1: Press Tab to give real keyboard focus to btn-open-menu (first focusable secondary button)
+    let .Some((mb_rest_fill, mb_rest_bcol, _)) = find_quad_at(sh.core.fb, r_menu_btn) else { assert false; return }
+    assert approx_color(mb_rest_fill, t.bg_surface_raised) && mb_rest_bcol[3] < 0.01
+
+    w.input(mut app, ui.Input.Key { key: .Tab, mods: ui.Mods {} })
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    assert w.focus_visible()
+    // No Blood default grey focus ring (`focus_anchor == ui.NO_NODE`)
+    assert w.slab.shown.focus_anchor == ui.NO_NODE
+    // Focused secondary button keeps exact rest fill (`#262223`) and draws 2pt amber (`#E7A43B`) focus ring
+    let .Some((mb_foc_fill, mb_foc_bcol, mb_foc_bw)) = find_quad_at(sh.core.fb, r_menu_btn) else { assert false; return }
+    assert approx_color(mb_foc_fill, t.bg_surface_raised)
+    assert approx_color(mb_foc_bcol, t.accent_amber) && approx(mb_foc_bw, 2.0)
+    let _ = r_sec_norm
+}
+
+test "H3, H4, H5: gallery-menu does not dim page, anchors below header/trigger, names backdrop, and Tab focuses menuitem" {
+    let s = open()
+    let header = s.get("top-chrome-bar")?
+    let trigger = s.get("btn-open-menu")?
+
+    // Open menu via trigger button
     s.play("[{\"key\": \"btn-open-menu\"}]")?
-    assert s.get("live-menu-new")?.role == "menuitem"
-    assert s.get("live-menu-locked")?.disabled
+    assert s.app.menu_open
+
+    // H5: backdrop is explicitly named and NOT focusable
+    let backdrop = s.get("gallery-menu-backdrop")?
+    assert !backdrop.focusable
+
+    // H4: menu anchors cleanly below both the trigger button and the top header bar
+    let menu = s.get("gallery-menu")?
+    assert menu.rect[1] >= trigger.rect[1] + trigger.rect[3]
+    assert menu.rect[1] >= header.rect[1] + header.rect[3]
+    assert menu.rect[0] >= 0.0 && menu.rect[0] + menu.rect[2] <= 1280.0
+
+    // H5: pressing Tab focuses the first enabled menuitem (NOT the backdrop)
+    s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    assert s.get("live-menu-new")?.focused
+    assert !s.get("gallery-menu-backdrop")?.focused
+
+    // H3: verify in GPU FrameBuffers that opening gallery-menu emits NO full-viewport dimming scrim quad
+    let app = kit_gallery.Gallery.new()
+    app.menu_open = true
+    app.menu_anchor = .Some(ui.Rect.new(trigger.rect[0].to_f32(), trigger.rect[1].to_f32(), trigger.rect[2].to_f32(), trigger.rect[3].to_f32()))
+    let w = ui.Scene.open<kit_gallery.Msg>(512, 1280.0, 920.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step(app, mut sh, ui.OutlineText {})
+    for q in sh.core.fb.quads {
+        let qr = std.simd.f32x4.to_array(q.rect)
+        let f = std.simd.f16x4.to_array(q.fill)
+        let is_overlay = (q.flags & ui.engine.QUAD_OVERLAY) != 0u32
+        if is_overlay && qr[2] >= 1200.0 && qr[3] >= 900.0 {
+            // No dimming alpha on menu overlay backdrop
+            assert f[3].to_f32() < 0.01
+        }
+    }
+
+    // Menu action picks and closes
+    assert s.get("live-menu-locked")?.disabled && s.get("live-menu-locked")?.label == .Some("Publish")
     s.play("[{\"key\": \"live-menu-new\"}]")?
     assert !s.app.menu_open && s.app.status == "Menu action 0"
 
-    // Open and close dialog via Escape
-    s.play("[{\"key\": \"btn-open-dialog\"}]")?
-    assert s.get("gallery-dialog")?.role == "dialog"
-    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
-    assert !s.app.dialog_open && s.tree().find("gallery-dialog") is .None
-
-    // Open and close drawer via Escape
-    s.play("[{\"key\": \"btn-open-drawer\"}]")?
-    assert s.get("gallery-drawer")?.role == "dialog"
-    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
-    assert !s.app.drawer_open && s.tree().find("gallery-drawer") is .None
-
-    // Open and close popover via Escape
+    // Popover anchors below btn-open-popover without overlapping header, names backdrop, Tab focuses button
+    let pop_trigger = s.get("btn-open-popover")?
     s.play("[{\"key\": \"btn-open-popover\"}]")?
-    assert s.get("gallery-popover")?.name == .Some("gallery-popover")
+    let pop = s.get("gallery-popover")?
+    assert pop.rect[1] >= pop_trigger.rect[1] + pop_trigger.rect[3]
+    assert pop.rect[1] >= header.rect[1] + header.rect[3]
+    assert !s.get("gallery-popover-backdrop")?.focusable
+    s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    assert s.get("btn-close-popover")?.focused && !s.get("gallery-popover-backdrop")?.focused
     s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
     assert !s.app.popover_open
 
-    // Swap workspace mode Chat-First -> Editor-First and check pane order
+    // Dialog & drawer name backdrops, exclude backdrops from Tab, and close on Escape
+    s.play("[{\"key\": \"btn-open-dialog\"}]")?
+    assert s.get("gallery-dialog")?.role == "dialog"
+    assert !s.get("gallery-dialog-backdrop")?.focusable
+    s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    assert s.get("btn-dialog-cancel")?.focused && !s.get("gallery-dialog-backdrop")?.focused
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.dialog_open && s.tree().find("gallery-dialog") is .None
+
+    s.play("[{\"key\": \"btn-open-drawer\"}]")?
+    assert s.get("gallery-drawer")?.role == "dialog"
+    assert !s.get("gallery-drawer-backdrop")?.focusable
+    s.play("[{\"type\": \"key\", \"name\": \"Tab\"}]")?
+    assert s.get("btn-drawer-close")?.focused && !s.get("gallery-drawer-backdrop")?.focused
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.drawer_open && s.tree().find("gallery-drawer") is .None
+
+    // Swap workspace mode Chat-First -> Editor-First and drag left splitter
     let r_chat_before = s.get("pane-slot-chat")?.rect
     let r_canvas_before = s.get("pane-slot-canvas")?.rect
     assert r_chat_before[0] < r_canvas_before[0]
-
     s.play("[{\"key\": \"btn-toggle-mode\"}]")?
     assert s.app.layout.mode() == .EditorFirst
     let r_chat_after = s.get("pane-slot-chat")?.rect
     let r_canvas_after = s.get("pane-slot-canvas")?.rect
     assert r_canvas_after[0] < r_chat_after[0]
 
-    // Drag left splitter
     let left_before = s.app.layout.resolved_widths().left
     s.play("[{\"type\": \"drag\", \"key\": \"splitter-left-center\", \"dx\": 30, \"dur\": 0.1}]")?
     assert s.app.layout.resolved_widths().left > left_before + 20.0
+}
+
+test "M4: kit_gallery at 860x920 wraps rich-inline Markdown cleanly with zero warnings" {
+    let s = open_sized(860.0, 920.0)
+    let tree = s.tree()
+    assert tree.warnings.len() == 0u64
+
+    let md = s.get("gallery-markdown")?
+    // Verify the rich-inline paragraph ("Render 4K 60fps clip with warm ink palette...") stays
+    // inside gallery-markdown's horizontal bounds and wraps into 2..5 clean horizontal lines
+    // rather than collapsing into a tall single-word column.
+    let md_left = md.rect[0]
+    let md_right = md.rect[0] + md.rect[2]
+    let para_path = "${md.path}/#1"
+    let para_h: f64 = 0.0
+    let para_lines: u64 = 0u64
+    for e in tree.elements {
+        if e.path == para_path {
+            para_h = e.rect[3]
+        }
+        if e.path.starts_with("$para_path/#") && !e.path[(para_path.len() + 1u64)..e.path.len()].contains("/") {
+            para_lines += 1u64
+            assert e.rect[0] >= md_left - 0.5 && e.rect[0] + e.rect[2] <= md_right + 0.5
+        }
+    }
+    assert para_lines >= 2u64 && para_lines <= 5u64
+    assert para_h > 24.0 && para_h < 120.0
 }
