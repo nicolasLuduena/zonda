@@ -274,6 +274,17 @@ def supervisor_main(args: list[str]) -> int:
             desk_env["ZONDA_DESK_SWAY_LIB"] = sway_lib
         desk_env["ZONDA_DESK_SWAY_BIN"] = str(sway_bin)
 
+        # 5. Persistent virtual keyboard & pointer daemon
+        input_bin = cfg.get("input_bin")
+        if input_bin:
+            lay, var = _parse_layout(cfg["layout"])
+            icmd = [str(input_bin), "--sock", str(rt / "input.sock"), "--layout", lay]
+            if var:
+                icmd.extend(["--variant", var])
+            p_inp = spawn("input", icmd, desk_env)
+            if not _wait_socket(rt / "input.sock", 5.0, p_inp):
+                raise RuntimeError("desk-input failed to create input.sock")
+
         # Wait briefly for PipeWire nodes to register with WirePlumber
         pw_deadline = time.monotonic() + 3.0
         while time.monotonic() < pw_deadline:
@@ -376,6 +387,15 @@ def start_desk(
 ) -> dict[str, Any]:
     """Start a fresh isolated private desk and return its metadata dict."""
     guard_bin = build.ensure_helper("desk-guard", [HERE / "guard.c"])
+    input_bin = build.ensure_helper(
+        "desk-input",
+        [HERE / "desk-input.c"],
+        pkg_libs=["wayland-client", "xkbcommon"],
+        protocols=[
+            HERE / "protocols" / "virtual-keyboard-unstable-v1.xml",
+            HERE / "protocols" / "wlr-virtual-pointer-unstable-v1.xml",
+        ],
+    )
     sway_bin, sway_lib = _find_sway()
 
     desk_id = name or f"d{os.getpid()}-{secrets.token_hex(3)}"
@@ -408,6 +428,7 @@ def start_desk(
         "layout": layout,
         "sway_bin": str(sway_bin),
         "sway_lib": sway_lib,
+        "input_bin": str(input_bin),
     }
     cfg_path = work / "config.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
