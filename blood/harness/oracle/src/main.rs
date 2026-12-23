@@ -60,8 +60,8 @@ fn main() -> io::Result<()> {
 }
 
 fn run(request: &Request) -> Answer {
-    match ops::OPS.iter().find(|(name, _)| *name == request.op) {
-        Some((_, op)) => op(&request.args),
+    match ops::find(&request.op) {
+        Some(op) => op(&request.args),
         None => Err(Fail::BadRequest(format!("unknown op {}", request.op))),
     }
 }
