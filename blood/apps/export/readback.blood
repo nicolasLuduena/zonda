@@ -1,0 +1,244 @@
+/// Reusable off-screen GPU render target + staging readback buffer for streaming timed video
+/// export. Allocates one `WGPUTexture`, one `WGPUBuffer`, and one straight-RGBA8 host buffer for
+/// the entire export (zero per-frame GPU texture/buffer churn and zero 8 MB/frame intermediate
+/// copies), calling `render.Wgpu` directly from Blood (ADR-0003) and converting premultiplied
+/// BGRA8 -> straight RGBA8 bit-for-bit identically to `crates/zonda-render/src/offscreen.rs`.
+namespace export
+
+pub extern service ExportFastFfi {
+    fn bgra8_unpremultiply_to_rgba8(
+        mapped_ptr: u64,
+        padded_row_bytes: u32,
+        width: u32,
+        height: u32,
+        mut rgba_out: [u8],
+    ) -> i32 = "export_bgra8_unpremultiply_to_rgba8"
+
+    fn vmrss_kb() -> i64 = "export_vmrss_kb"
+    fn vmhwm_kb() -> i64 = "export_vmhwm_kb"
+    fn monotonic_ns() -> u64 = "export_monotonic_ns"
+}
+
+priv fn align_up_u32(value: u32, alignment: u32) -> u32 {
+    if alignment == 0u32 { return value }
+    let rem = value % alignment
+    if rem == 0u32 { value } else { value + (alignment - rem) }
+}
+
+/// Reusable GPU target, readback staging buffer, and tightly packed straight RGBA8 pixel buffer
+/// for streaming timed MP4 export. Linear: must be released with `close`.
+pub linear struct ReusableOffscreenTarget {
+    device: u64
+    queue: u64
+    width: u32
+    height: u32
+    padded_row_bytes: u32
+    readback_size: u64
+    texture: u64
+    view: u64
+    readback_buf: u64
+    map_cell: u64
+    scratch: render.Scratch
+    rgba_out: Vec<u8>
+}
+
+pub fn ReusableOffscreenTarget.new(
+    mut gpu: render.OffscreenGpu,
+    width: u32,
+    height: u32,
+) -> ReusableOffscreenTarget needs { render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe } fails { ExportError } {
+    if gpu.is_lost() {
+        fail ExportError.Render(render.RenderError.DeviceLost { message: "offscreen GPU device is lost" })
+    }
+    let max_d = std.num.min(gpu.max_texture_dimension_2d(), zonda.doc.MAX_CANVAS_DIMENSION)
+    if width == 0u32 || height == 0u32 || width > max_d || height > max_d {
+        fail ExportError.Render(render.RenderError.InvalidDimensions { width, height })
+    }
+    let unpadded = width * 4u32
+    let padded = align_up_u32(unpadded, render.COPY_BYTES_PER_ROW_ALIGNMENT)
+    let readback_size = padded.to_u64() * height.to_u64()
+    let rgba_size = width.to_u64() * height.to_u64() * 4u64
+
+    let device = gpu.device()
+    let queue = gpu.queue()
+
+    let texture = render.Wgpu.texture(device, render.TextureDesc {
+        usage: render.TEX_RENDER_ATTACHMENT | render.TEX_COPY_SRC,
+        size: render.Extent3d { w: width, h: height },
+        format: render.FORMAT_BGRA8_UNORM,
+    })
+    if texture == 0u64 {
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+    let view = render.Wgpu.view(texture, 0u64)
+    if view == 0u64 {
+        render.Wgpu.drop_texture(texture)
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+    let readback_buf = render.Wgpu.buffer(device, render.BufferDesc {
+        usage: render.BUF_COPY_DST | render.BUF_MAP_READ,
+        size: readback_size,
+    })
+    if readback_buf == 0u64 {
+        render.Wgpu.drop_view(view)
+        render.Wgpu.drop_texture(texture)
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+    let map_cell = render.Memory.alloc(std.mem.size_of<render.MapResult>())
+    if map_cell == 0u64 {
+        render.Wgpu.drop_buffer(readback_buf)
+        render.Wgpu.drop_view(view)
+        render.Wgpu.drop_texture(texture)
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+
+    let scratch = render.Scratch.new()
+    let rgba_out: Vec<u8> = Vec.filled(rgba_size, 0u8)
+
+    ReusableOffscreenTarget {
+        device,
+        queue,
+        width,
+        height,
+        padded_row_bytes: padded,
+        readback_size,
+        texture,
+        view,
+        readback_buf,
+        map_cell,
+        scratch,
+        rgba_out: move rgba_out,
+    }
+}
+
+/// Renders `frame` into the reusable offscreen target, copies to the reusable staging buffer in
+/// the same command submission, maps, and writes straight RGBA8 into `target.rgba_out`.
+pub fn ReusableOffscreenTarget.render_frame(
+    mut target: ReusableOffscreenTarget,
+    mut gpu: render.OffscreenGpu,
+    mut renderer: render.SceneRenderer,
+    project_dir: str,
+    frame: render.EvaluatedFrame,
+    guides: Option<render.GuideOverlayConfig>,
+) needs {
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi, ExportFastFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Stdio
+} fails { ExportError } {
+    if gpu.is_lost() {
+        fail ExportError.Render(render.RenderError.DeviceLost { message: "offscreen GPU device is lost" })
+    }
+    if guides is .Some(cfg) {
+        let _ = try { cfg.validate_active()? } catch { e => fail ExportError.Render(e) }
+    }
+
+    let params = render.ViewportDrawParams.full_target(
+        target.width,
+        target.height,
+        render.FORMAT_BGRA8_UNORM,
+        true,
+    )
+
+    let _ = renderer.ensure_device(gpu.device_key(), target.device)
+    renderer.begin_frame()
+    try {
+        renderer.prepare_frame_images_from_project(target.queue, project_dir, frame)?
+    } catch { e => fail ExportError.Render(e) }
+
+    target.scratch.reset()
+    let color_att = target.scratch.put_color_attachment(render.ColorAttachment { view: target.view })
+    let encoder = render.Wgpu.encoder(target.device, 0u64)
+    let pass = render.Wgpu.begin_pass(encoder, render.RenderPassDesc { colors: color_att })
+    target.scratch.reset()
+
+    let draw_res = try renderer.render_frame_into_pass_with_guides(target.queue, pass, frame, params, guides)
+    render.Wgpu.end_pass(pass)
+    render.Wgpu.drop_pass(pass)
+    match draw_res {
+        .Ok(()) => {},
+        .Err(err) => {
+            render.Wgpu.drop_encoder(encoder)
+            fail ExportError.Render(err)
+        },
+    }
+
+    render.Wgpu.copy_out(
+        encoder,
+        render.TextureCopy { texture: target.texture },
+        render.BufferCopy {
+            bytes_per_row: target.padded_row_bytes,
+            rows: target.height,
+            buffer: target.readback_buf,
+        },
+        render.Extent3d { w: target.width, h: target.height },
+    )
+    let cmds: [u64; 1] = [render.Wgpu.finish(encoder, 0u64)]
+    render.Wgpu.submit(target.queue, 1u64, cmds)
+    render.Wgpu.drop_commands(cmds[0])
+    render.Wgpu.drop_encoder(encoder)
+
+    std.ffi.MutPtr.from_raw<render.MapResult>(target.map_cell).write(render.MapResult {})
+    let _ = render.Wgpu.map(
+        target.readback_buf,
+        1u64,
+        0u64,
+        target.readback_size,
+        move render.CallbackInfo {
+            callback: render.WgpuCallbacks.on_map().raw(),
+            user1: target.map_cell,
+        },
+    )
+    let _ = render.Wgpu.poll(target.device, 1u32, 0u64)
+    let mres = std.ffi.Ptr.from_raw<render.MapResult>(target.map_cell).read()
+    if mres.done == 0u32 || mres.status != 1u32 {
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+
+    let mapped_ptr = render.Wgpu.mapped(target.readback_buf, 0u64, target.readback_size)
+    if mapped_ptr == 0u64 {
+        render.Wgpu.unmap(target.readback_buf)
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+
+    let rgba_len = target.rgba_out.len()
+    let rc = ExportFastFfi.bgra8_unpremultiply_to_rgba8(
+        mapped_ptr,
+        target.padded_row_bytes,
+        target.width,
+        target.height,
+        mut target.rgba_out.items.slice_mut(0u64, rgba_len),
+    )
+    render.Wgpu.unmap(target.readback_buf)
+    if rc != 0i32 {
+        fail ExportError.Render(render.RenderError.BufferMapFailed)
+    }
+}
+
+/// Returns the tightly packed straight RGBA8 pixel view populated by the last `render_frame`.
+pub fn ReusableOffscreenTarget.pixels(target: ReusableOffscreenTarget) -> [u8] {
+    target.rgba_out.view_of()
+}
+
+/// Releases all owned GPU and scratch allocations.
+pub fn ReusableOffscreenTarget.close(move target: ReusableOffscreenTarget) needs { render.Wgpu, render.Memory } {
+    let ReusableOffscreenTarget {
+        device: _,
+        queue: _,
+        width: _,
+        height: _,
+        padded_row_bytes: _,
+        readback_size: _,
+        texture,
+        view,
+        readback_buf,
+        map_cell,
+        scratch,
+        rgba_out: _,
+    } = target
+    let s = scratch
+    s.close()
+    if map_cell != 0u64 { render.Memory.free(map_cell) }
+    if readback_buf != 0u64 { render.Wgpu.drop_buffer(readback_buf) }
+    if view != 0u64 { render.Wgpu.drop_view(view) }
+    if texture != 0u64 { render.Wgpu.drop_texture(texture) }
+}

@@ -1,0 +1,963 @@
+/// Core state machine and helpers for the Copy Doc editor (U11), ported from
+/// `crates/zonda-ui/src/copy_doc_editor.rs` (omitting social copy templates and the platform
+/// character-limit bar per #213 while keeping `CopyLimitStatusUi`, live grapheme counter,
+/// voiceover synthesis, and every draft-safety / recoverable-draft / external-sync guarantee).
+namespace zonda_ui.panels.copy_docs
+
+/// Root element key for the Markdown Copy Doc editor panel.
+pub const COPY_DOC_EDITOR_PANEL_KEY: str = "copy-doc-editor-panel"
+/// Element key for the multi-line Markdown text input control.
+pub const COPY_DOC_EDITOR_INPUT_KEY: str = "copy-doc-editor-input"
+/// Element key for the Save Copy Doc button.
+pub const COPY_DOC_SAVE_BTN_KEY: str = "copy-doc-save-btn"
+/// Element key for the Revert unsaved edits button.
+pub const COPY_DOC_REVERT_BTN_KEY: str = "copy-doc-revert-btn"
+/// Element key for the list of unsaved drafts that have no Copy Doc to open.
+pub const COPY_DOC_RECOVERABLE_PANEL_KEY: str = "copy-doc-recoverable-panel"
+/// Element key for the project Undo button in the Copy Doc toolbar.
+pub const COPY_DOC_UNDO_BTN_KEY: str = "copy-doc-undo-btn"
+/// Element key for the project Redo button in the Copy Doc toolbar.
+pub const COPY_DOC_REDO_BTN_KEY: str = "copy-doc-redo-btn"
+/// Element key for the create new Copy Doc button.
+pub const COPY_DOC_NEW_BTN_KEY: str = "copy-doc-new-btn"
+/// Element key for the live grapheme character counter text readout.
+pub const COPY_DOC_CHAR_COUNTER_KEY: str = "copy-doc-char-counter"
+/// Element key for the saved/unsaved status badge text.
+pub const COPY_DOC_DIRTY_BADGE_KEY: str = "copy-doc-dirty-badge"
+/// Element key for the external live-sync update notice banner.
+pub const COPY_DOC_SYNC_NOTICE_KEY: str = "copy-doc-sync-notice"
+/// Element key for the reload-from-disk button shown when an external update arrives while dirty.
+pub const COPY_DOC_RELOAD_EXTERNAL_BTN_KEY: str = "copy-doc-reload-external-btn"
+/// Element key for the localized Generate Voiceover (`audio_synth`) button in the Copy Doc editor.
+pub const COPY_DOC_GENERATE_VOICEOVER_BTN_KEY: str = "copy-doc-generate-voiceover-btn"
+/// Element key for the crash-recovery journal warning/backup status banner.
+pub const COPY_DOC_JOURNAL_BANNER_KEY: str = "copy-doc-journal-banner"
+
+/// One draft fits without scrolling, and the editor stays on screen in a small window.
+pub const RECOVERABLE_PANEL_MAX_H: f32 = 200.0
+pub const RECOVERABLE_TEXT_MAX_H: f32 = 58.0
+pub const MAX_SOURCE_NAME_CHARS: u64 = 60u64
+pub const MAX_COPY_DOC_PREVIEW_CHARS: u64 = 256u64
+pub const MAX_NEW_COPY_DOC_ATTEMPTS: u64 = 512u64
+
+/// Visual compliance status kept per U11 contract.
+@derive(Copy, Eq, Show)
+pub enum CopyLimitStatusUi {
+    Ok
+    Warning
+    Overflow
+}
+
+/// Counts Unicode extended grapheme clusters (UAX #29) accurately across arbitrary UTF-8 strings,
+/// combining marks (`e` + U+0301), Spanish characters (`áéíóúñ¿¡`), and ZWJ/flag emojis.
+pub fn count_graphemes(text: str) -> u64 {
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    let n = text.len()
+    while at < n {
+        let next = std.text.next_grapheme(text, at)
+        if next <= at { break }
+        at = next
+        count += 1u64
+    }
+    count
+}
+
+/// Collapses newlines to spaces and caps `raw` at `max_chars` Unicode scalar values.
+pub fn copy_doc_preview_snippet(raw: str, max_chars: u64) -> str {
+    let out = ""
+    let taken: u64 = 0u64
+    for cp in raw.chars() {
+        if taken >= max_chars { break }
+        if cp == 10u32 || cp == 13u32 {
+            out.push(" ")
+        } else {
+            out.push_char(std.text.Char(cp))
+        }
+        taken += 1u64
+    }
+    out
+}
+
+/// Resolves the active Deliverable ID in `project` deterministically, falling back to the
+/// first Deliverable in lexicographic order when `selected_deliverable_id` is unset or missing.
+pub fn resolve_active_deliverable_id(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+) -> Option<str> {
+    if selected_deliverable_id is .Some(selected) && project.deliverables.contains(selected) {
+        return .Some(selected.clone())
+    }
+    zonda_ui.first_key(project.deliverables)
+}
+
+/// Unsaved text the user cannot reach by opening its Copy Doc: the doc (or its Deliverable) was
+/// removed, its Project is not open, an Undo/Redo/restore replaced the text, or it was recovered
+/// from the crash-recovery journal on restart.
+@derive(Eq, Show)
+pub struct RecoverableDraft {
+    pub id: u64
+    pub project_title: str
+    pub copy_doc_title: str
+    pub copy_doc_path: str
+    pub text: str
+}
+
+/// An unsaved draft that is not on screen. The visible draft is never in this list.
+@derive(Eq, Show)
+pub struct KeptDraft {
+    pub id: u64
+    pub project_dir: str
+    pub project_title: str
+    pub deliverable_id: str
+    pub copy_doc_id: str
+    pub copy_doc_title: str
+    pub copy_doc_path: str
+    pub text: str
+    /// Committed content the user last saw under this draft.
+    pub seen_committed: str
+    pub external_update: bool
+    /// The Copy Doc was not in its Project at that Project's last sync.
+    pub copy_doc_missing: bool
+    /// A forced sync or crash recovery detached this text, so it stays in the recoverable panel
+    /// and never silently becomes its Copy Doc's active draft again.
+    pub replaced: bool
+    /// True when this entry was loaded from the on-disk crash-recovery journal (another window or
+    /// previous session), so flushing our own window's drafts preserves it from disk without duplicating it.
+    pub from_disk: bool = false
+    /// Session owner recorded in the journal entry when `from_disk` is true.
+    pub journal_session_id: str = ""
+}
+
+/// This draft as it is in the journal it came from.
+pub fn KeptDraft.journal_entry(d: KeptDraft) -> JournalDraft {
+    JournalDraft {
+        project_dir: d.project_dir.clone()
+        project_title: d.project_title.clone()
+        deliverable_id: d.deliverable_id.clone()
+        copy_doc_id: d.copy_doc_id.clone()
+        copy_doc_title: d.copy_doc_title.clone()
+        copy_doc_path: d.copy_doc_path.clone()
+        text: d.text.clone()
+        seen_committed: d.seen_committed.clone()
+        external_update: d.external_update
+        session_id: d.journal_session_id.clone()
+    }
+}
+
+/// Whether this is the draft that opening the given Copy Doc shows.
+/// The path counts because an agent can reuse the ID of a removed doc for a different file.
+pub fn KeptDraft.is_for(
+    d: KeptDraft,
+    open_project: Option<str>,
+    deliverable_id: str,
+    doc: zonda.doc.CopyDoc,
+) -> bool {
+    !d.replaced
+        && open_project == .Some(d.project_dir.clone())
+        && d.deliverable_id == deliverable_id
+        && d.copy_doc_id == doc.id
+        && d.copy_doc_path == doc.path
+}
+
+/// Whether opening its Copy Doc in `open_project` brings the draft back on screen.
+pub fn KeptDraft.is_reachable(d: KeptDraft, open_project: Option<str>) -> bool {
+    !d.replaced
+        && !d.copy_doc_missing
+        && open_project == .Some(d.project_dir.clone())
+}
+
+/// Pure, deterministic state machine for the tabbed Markdown Copy Doc editor.
+@derive(Eq, Show)
+pub struct CopyDocEditorState {
+    priv project_dir: Option<str> = .None
+    priv project_title: str = ""
+    priv active_deliverable_id: Option<str> = .None
+    priv active_copy_doc_id: Option<str> = .None
+    priv active_copy_doc_title: str = ""
+    priv active_copy_doc_path: Option<str> = .None
+    priv committed_content: str = ""
+    priv draft_content: str = ""
+    priv kept_drafts: Vec<KeptDraft> = []
+    /// Recovered drafts that were saved in the meantime but are still in the journal.
+    priv saved_disk_drafts: Vec<JournalDraft> = []
+    priv next_draft_id: u64 = 0u64
+    priv dirty: bool = false
+    priv external_update: bool = false
+    priv status_notice: Option<str> = .None
+    priv error_message: Option<str> = .None
+    priv preview_open: bool = false
+}
+
+pub fn CopyDocEditorState.new() -> CopyDocEditorState {
+    CopyDocEditorState {}
+}
+
+pub fn CopyDocEditorState.active_deliverable_id(s: CopyDocEditorState) -> Option<str> {
+    s.active_deliverable_id.clone()
+}
+
+pub fn CopyDocEditorState.active_copy_doc_id(s: CopyDocEditorState) -> Option<str> {
+    s.active_copy_doc_id.clone()
+}
+
+pub fn CopyDocEditorState.active_copy_doc_title(s: CopyDocEditorState) -> str {
+    s.active_copy_doc_title.clone()
+}
+
+pub fn CopyDocEditorState.active_copy_doc_path(s: CopyDocEditorState) -> Option<str> {
+    s.active_copy_doc_path.clone()
+}
+
+pub fn CopyDocEditorState.committed_content(s: CopyDocEditorState) -> str {
+    s.committed_content.clone()
+}
+
+pub fn CopyDocEditorState.draft_content(s: CopyDocEditorState) -> str {
+    s.draft_content.clone()
+}
+
+pub fn CopyDocEditorState.is_dirty(s: CopyDocEditorState) -> bool {
+    s.dirty
+}
+
+pub fn CopyDocEditorState.has_external_update(s: CopyDocEditorState) -> bool {
+    s.external_update
+}
+
+pub fn CopyDocEditorState.status_notice(s: CopyDocEditorState) -> Option<str> {
+    s.status_notice.clone()
+}
+
+pub fn CopyDocEditorState.error_message(s: CopyDocEditorState) -> Option<str> {
+    s.error_message.clone()
+}
+
+pub fn CopyDocEditorState.is_preview_open(s: CopyDocEditorState) -> bool {
+    s.preview_open
+}
+
+pub fn CopyDocEditorState.set_preview_open(mut s: CopyDocEditorState, open: bool) {
+    s.preview_open = open
+}
+
+pub fn CopyDocEditorState.toggle_preview(mut s: CopyDocEditorState) {
+    s.preview_open = !s.preview_open
+}
+
+pub fn CopyDocEditorState.set_status_notice(mut s: CopyDocEditorState, notice: Option<str>) {
+    s.status_notice = notice.clone()
+}
+
+pub fn CopyDocEditorState.set_error_message(mut s: CopyDocEditorState, error: Option<str>) {
+    if error is .Some(_) { s.status_notice = .None }
+    s.error_message = error.clone()
+}
+
+/// Returns whether unsaved text exists anywhere: on screen, on another Copy Doc, or as a
+/// recoverable draft. Quitting would lose all of it.
+fn CopyDocEditorState.has_any_dirty_draft(s: CopyDocEditorState) -> bool {
+    s.dirty || !s.kept_drafts.is_empty()
+}
+
+/// Returns whether a Copy Doc that exists in the open Project has an unsaved draft. Time
+/// Travel Restore and Turn Undo would change the content under it; recoverable drafts and
+/// other Projects' drafts are out of their reach.
+fn CopyDocEditorState.has_unsaved_draft_in_current_project(s: CopyDocEditorState) -> bool {
+    s.dirty || s.first_reachable_kept_draft() is .Some(_)
+}
+
+/// Whether text typed in the Project at `project_dir` is kept while another one is open.
+pub fn CopyDocEditorState.keeps_draft_of(s: CopyDocEditorState, project_dir: str) -> bool {
+    for draft in s.kept_drafts {
+        if draft.project_dir == project_dir { return true }
+    }
+    false
+}
+
+/// `(deliverable_id, copy_doc_id)` of an unsaved draft that is one click away but not on screen.
+pub fn CopyDocEditorState.first_reachable_kept_draft(s: CopyDocEditorState) -> Option<(str, str)> {
+    for draft in s.kept_drafts {
+        if draft.is_reachable(s.project_dir) {
+            return .Some((draft.deliverable_id.clone(), draft.copy_doc_id.clone()))
+        }
+    }
+    .None
+}
+
+pub fn CopyDocEditorState.recoverable_draft_text(s: CopyDocEditorState, id: u64) -> Option<str> {
+    for draft in s.kept_drafts {
+        if !draft.is_reachable(s.project_dir) && draft.id == id {
+            return .Some(draft.text.clone())
+        }
+    }
+    .None
+}
+
+/// Lists the unsaved text that opening a Copy Doc cannot bring back, oldest first.
+pub fn CopyDocEditorState.recoverable_drafts(s: CopyDocEditorState) -> Vec<RecoverableDraft> {
+    let out: Vec<RecoverableDraft> = []
+    for draft in s.kept_drafts {
+        if !draft.is_reachable(s.project_dir) {
+            out.push(RecoverableDraft {
+                id: draft.id
+                project_title: draft.project_title.clone()
+                copy_doc_title: draft.copy_doc_title.clone()
+                copy_doc_path: draft.copy_doc_path.clone()
+                text: draft.text.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Returns the on-disk `JournalDraft` metadata for recoverable draft `id` if it originated from the
+/// crash-recovery journal, so callers can record explicit discards before removing it.
+pub fn CopyDocEditorState.recoverable_disk_entry(s: CopyDocEditorState, id: u64) -> Option<JournalDraft> {
+    for draft in s.kept_drafts {
+        if !draft.is_reachable(s.project_dir) && draft.id == id && draft.from_disk {
+            return .Some(draft.journal_entry())
+        }
+    }
+    .None
+}
+
+/// Drops a recoverable draft for good. Returns `false` when `id` is not (or no longer) one.
+pub fn CopyDocEditorState.discard_recoverable_draft(mut s: CopyDocEditorState, id: u64) -> bool {
+    let found = for draft in s.kept_drafts {
+        if !draft.is_reachable(s.project_dir) && draft.id == id { break true }
+    } else {
+        false
+    }
+    if !found { return false }
+    let kept: Vec<KeptDraft> = []
+    for draft in move std.mem.replace(mut s.kept_drafts, []) {
+        if draft.id != id { kept.push(move draft) }
+    }
+    s.kept_drafts = move kept
+    true
+}
+
+/// Makes the draft of a Copy Doc whose content the user asked to replace, or of a removed doc
+/// whose ID and path a new one took over, a recoverable one. Returns the text to show when that
+/// doc is on screen.
+pub fn CopyDocEditorState.replace_draft_of(
+    mut s: CopyDocEditorState,
+    deliverable_id: str,
+    copy_doc_id: str,
+) -> Option<str> {
+    for i in 0u64..s.kept_drafts.len() {
+        if s.kept_drafts[i].is_reachable(s.project_dir)
+            && s.kept_drafts[i].deliverable_id == deliverable_id
+            && s.kept_drafts[i].copy_doc_id == copy_doc_id
+        {
+            s.kept_drafts[i].replaced = true
+        }
+    }
+    if !s.dirty || !s.is_open(deliverable_id, copy_doc_id) {
+        return .None
+    }
+    s.keep_active_draft(true)
+    .Some(s.revert_draft())
+}
+
+pub fn CopyDocEditorState.is_open(s: CopyDocEditorState, deliverable_id: str, copy_doc_id: str) -> bool {
+    s.active_deliverable_id == .Some(deliverable_id.clone())
+        && s.active_copy_doc_id == .Some(copy_doc_id.clone())
+}
+
+pub fn CopyDocEditorState.has_kept_draft_for(
+    s: CopyDocEditorState,
+    deliverable_id: str,
+    doc: zonda.doc.CopyDoc,
+) -> bool {
+    for draft in s.kept_drafts {
+        if draft.is_for(s.project_dir, deliverable_id, doc) { return true }
+    }
+    false
+}
+
+/// Whether a Copy Doc of this Deliverable has unsaved text that is not on screen.
+fn CopyDocEditorState.deliverable_has_kept_draft(
+    s: CopyDocEditorState,
+    deliverable_id: str,
+) -> bool {
+    for draft in s.kept_drafts {
+        if draft.is_reachable(s.project_dir) && draft.deliverable_id == deliverable_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Moves the visible draft, if it is unsaved, to the kept drafts.
+priv fn CopyDocEditorState.keep_active_draft(mut s: CopyDocEditorState, replaced: bool) {
+    if !s.dirty { return }
+    let .Some(project_dir) = s.project_dir.clone() else { return }
+    let .Some(deliverable_id) = s.active_deliverable_id.clone() else { return }
+    let .Some(copy_doc_id) = s.active_copy_doc_id.clone() else { return }
+    let .Some(copy_doc_path) = s.active_copy_doc_path.clone() else { return }
+    let id = s.next_draft_id
+    s.next_draft_id = if s.next_draft_id == std.u64.MAX { 0u64 } else { s.next_draft_id + 1u64 }
+    let text = std.mem.replace(mut s.draft_content, "")
+    s.kept_drafts.push(KeptDraft {
+        id
+        project_dir: move project_dir
+        project_title: s.project_title.clone()
+        deliverable_id: move deliverable_id
+        copy_doc_id: move copy_doc_id
+        copy_doc_title: s.active_copy_doc_title.clone()
+        copy_doc_path: move copy_doc_path
+        text: move text
+        seen_committed: s.committed_content.clone()
+        external_update: s.external_update
+        copy_doc_missing: false
+        replaced
+    })
+    s.dirty = false
+}
+
+/// Keeps the visible draft and leaves the editor without an active Copy Doc.
+priv fn CopyDocEditorState.close_active_copy_doc(mut s: CopyDocEditorState) {
+    s.keep_active_draft(false)
+    s.active_copy_doc_id = .None
+    s.active_copy_doc_path = .None
+    s.active_copy_doc_title = ""
+    s.committed_content = ""
+    s.draft_content = ""
+    s.dirty = false
+    s.external_update = false
+}
+
+/// Shows `doc`, with its kept draft when it has one, and returns the text now on screen.
+priv fn CopyDocEditorState.open_copy_doc(
+    mut s: CopyDocEditorState,
+    deliverable_id: str,
+    doc: zonda.doc.CopyDoc,
+    committed: str,
+) -> str {
+    s.close_active_copy_doc()
+    let found_idx: Option<u64> = .None
+    for i in 0u64..s.kept_drafts.len() {
+        if s.kept_drafts[i].is_for(s.project_dir, deliverable_id, doc) {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let kept: Option<KeptDraft> = if found_idx is .Some(idx) { s.kept_drafts.try_remove(idx) } else { .None }
+    if kept is .Some(draft) && draft.text != committed {
+        s.external_update = draft.external_update || draft.seen_committed != committed
+        s.draft_content = draft.text.clone()
+        s.dirty = true
+    } else {
+        s.draft_content = committed.clone()
+    }
+    s.active_deliverable_id = .Some(deliverable_id.clone())
+    s.active_copy_doc_id = .Some(doc.id.clone())
+    s.active_copy_doc_path = .Some(doc.path.clone())
+    s.active_copy_doc_title = doc.title.clone()
+    s.committed_content = committed.clone()
+    s.draft_content.clone()
+}
+
+/// Makes `mirror`'s Project the open one, putting another Project's visible draft away first.
+priv fn CopyDocEditorState.open_project(mut s: CopyDocEditorState, mirror: zonda_ui.Mirror) {
+    if s.project_dir != .Some(mirror.project_dir.clone()) {
+        s.clear_for_project_switch()
+        s.project_dir = .Some(mirror.project_dir.clone())
+    }
+    s.project_title = mirror.project.title.clone()
+}
+
+/// Notes which kept drafts of the open Project lost their Copy Doc, and drops those whose
+/// text is already committed (a save that landed after the user moved on). Those that came from
+/// the crash-recovery journal are remembered, so that they are taken out of it too.
+priv fn CopyDocEditorState.refresh_kept_drafts(mut s: CopyDocEditorState, mirror: zonda_ui.Mirror) {
+    let next: Vec<KeptDraft> = []
+    for draft in move std.mem.replace(mut s.kept_drafts, []) {
+        if draft.project_dir != mirror.project_dir {
+            next.push(move draft)
+            continue
+        }
+        let found_doc: Option<zonda.doc.CopyDoc> = .None
+        if mirror.project.deliverables.get_view(draft.deliverable_id) is .Some(deliv) {
+            for doc in deliv.copy_docs {
+                if doc.id == draft.copy_doc_id && doc.path == draft.copy_doc_path {
+                    found_doc = .Some(doc.clone())
+                    break
+                }
+            }
+        }
+        let missing = found_doc is .None
+        let already_committed = if found_doc is .Some(doc) {
+            mirror.copy_docs.get_view(doc.path) == .Some(draft.text.clone())
+        } else {
+            false
+        }
+        if already_committed {
+            if draft.from_disk { s.saved_disk_drafts.push(draft.journal_entry()) }
+        } else {
+            let updated = KeptDraft {
+                id: draft.id
+                project_dir: draft.project_dir.clone()
+                project_title: draft.project_title.clone()
+                deliverable_id: draft.deliverable_id.clone()
+                copy_doc_id: draft.copy_doc_id.clone()
+                copy_doc_title: draft.copy_doc_title.clone()
+                copy_doc_path: draft.copy_doc_path.clone()
+                text: draft.text.clone()
+                seen_committed: draft.seen_committed.clone()
+                external_update: draft.external_update
+                copy_doc_missing: missing
+                replaced: draft.replaced
+                from_disk: draft.from_disk
+                journal_session_id: draft.journal_session_id.clone()
+            }
+            next.push(move updated)
+        }
+    }
+    s.kept_drafts = move next
+}
+
+/// Hands over the recovered drafts that turned out to be saved already since the last call.
+pub fn CopyDocEditorState.take_saved_disk_drafts(mut s: CopyDocEditorState) -> Vec<JournalDraft> {
+    std.mem.replace(mut s.saved_disk_drafts, [])
+}
+
+/// Clears document-bound editor state when switching or closing a Project. Unsaved text stays
+/// with its Project: it comes back when that Project opens again, and is recoverable until then.
+pub fn CopyDocEditorState.clear_for_project_switch(mut s: CopyDocEditorState) {
+    s.close_active_copy_doc()
+    s.project_dir = .None
+    s.project_title = ""
+    s.active_deliverable_id = .None
+    s.status_notice = .None
+    s.error_message = .None
+    s.preview_open = false
+}
+
+/// Updates the in-memory draft buffer from user typing and refreshes `dirty`.
+pub fn CopyDocEditorState.set_draft_content(mut s: CopyDocEditorState, next: str) {
+    if s.draft_content == next { return }
+    s.draft_content = next.clone()
+    s.dirty = s.draft_content != s.committed_content
+    if !s.dirty { s.external_update = false }
+    s.status_notice = .None
+    s.error_message = .None
+}
+
+/// Discards unsaved draft edits and restores the latest committed Copy Doc content.
+pub fn CopyDocEditorState.revert_draft(mut s: CopyDocEditorState) -> str {
+    s.draft_content = s.committed_content.clone()
+    s.dirty = false
+    s.external_update = false
+    s.status_notice = .None
+    s.error_message = .None
+    s.draft_content.clone()
+}
+
+/// Accepts an external update received while dirty, replacing the draft with committed content.
+pub fn CopyDocEditorState.accept_external_update(mut s: CopyDocEditorState) -> str {
+    s.revert_draft()
+}
+
+/// Reconciles editor state against the latest `Mirror` snapshot or WS diff.
+///
+/// Returns `.Some(new_text)` whenever the visible text changed (on initial load, Copy Doc /
+/// Deliverable switch, clean external update, or a forced reload after Undo/Redo/restore).
+/// An update that arrives while `dirty == true` leaves the draft alone and sets
+/// `has_external_update() == true`, unless `force_replace_draft` is set: then the new content is
+/// shown and the replaced text is kept as a recoverable draft. No sync ever drops unsaved text.
+pub fn CopyDocEditorState.sync_with_mirror(
+    mut s: CopyDocEditorState,
+    mirror: zonda_ui.Mirror,
+    selected_deliverable_id: Option<str>,
+    force_replace_draft: bool,
+) -> Option<str> {
+    let had_target = s.active_copy_doc_id is .Some(_) || !s.draft_content.is_empty()
+    s.open_project(mirror)
+
+    let deliv_id = resolve_active_deliverable_id(mirror.project, selected_deliverable_id)
+    let deliv_opt: Option<zonda.doc.Deliverable> = if deliv_id is .Some(id) {
+        mirror.project.deliverables.lookup(id)
+    } else {
+        .None
+    }
+
+    let chosen_doc: Option<zonda.doc.CopyDoc> = if deliv_opt is .Some(deliverable) {
+        let docs = deliverable.copy_docs
+        let active: Option<zonda.doc.CopyDoc> = if s.active_copy_doc_id is .Some(aid) {
+            let matched: Option<zonda.doc.CopyDoc> = .None
+            for d in docs { if d.id == aid { matched = .Some(d.clone()); break } }
+            move matched
+        } else {
+            .None
+        }
+        let stays = s.active_deliverable_id == .Some(deliverable.id.clone())
+        if stays && active is .Some(doc) {
+            .Some(doc.clone())
+        } else {
+            let kept_match: Option<zonda.doc.CopyDoc> = .None
+            for d in docs {
+                if s.has_kept_draft_for(deliverable.id, d) {
+                    kept_match = .Some(d.clone())
+                    break
+                }
+            }
+            if kept_match is .Some(doc) {
+                .Some(doc.clone())
+            } else if active is .Some(doc) {
+                .Some(doc.clone())
+            } else if !docs.is_empty() {
+                .Some(docs[0u64].clone())
+            } else {
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+
+    let new_text: Option<str> = if deliv_opt is .Some(deliverable) && chosen_doc is .Some(doc) {
+        s.sync_with_copy_doc(mirror, deliverable.id, doc, force_replace_draft)
+    } else {
+        s.close_active_copy_doc()
+        s.active_deliverable_id = if deliv_opt is .Some(d) { .Some(d.id.clone()) } else { .None }
+        if had_target { .Some("") } else { .None }
+    }
+    s.refresh_kept_drafts(mirror)
+    new_text
+}
+
+priv fn CopyDocEditorState.sync_with_copy_doc(
+    mut s: CopyDocEditorState,
+    mirror: zonda_ui.Mirror,
+    deliverable_id: str,
+    doc: zonda.doc.CopyDoc,
+    force_replace_draft: bool,
+) -> Option<str> {
+    let next_committed = mirror.copy_docs.lookup(doc.path) ?? ""
+
+    let target_changed = s.active_deliverable_id != .Some(deliverable_id.clone())
+        || s.active_copy_doc_id != .Some(doc.id.clone())
+        || s.active_copy_doc_path != .Some(doc.path.clone())
+    if target_changed {
+        return .Some(s.open_copy_doc(deliverable_id, doc, next_committed))
+    }
+
+    s.active_copy_doc_title = doc.title.clone()
+    if s.committed_content == next_committed {
+        return .None
+    }
+    if s.draft_content == next_committed {
+        s.committed_content = next_committed.clone()
+        s.dirty = false
+        s.external_update = false
+        return .None
+    }
+    if s.dirty && !force_replace_draft {
+        s.committed_content = next_committed.clone()
+        s.external_update = true
+        return .None
+    }
+    s.keep_active_draft(true)
+    s.committed_content = next_committed.clone()
+    s.draft_content = next_committed.clone()
+    s.external_update = false
+    .Some(next_committed)
+}
+
+/// Switches the active attached Copy Doc tab on the active Deliverable, returning its
+/// content when switching to a different Copy Doc. Returns `.None` when `copy_doc_id` is
+/// already active on the active Deliverable so unsaved drafts are preserved.
+pub fn CopyDocEditorState.select_copy_doc(
+    mut s: CopyDocEditorState,
+    mirror: zonda_ui.Mirror,
+    selected_deliverable_id: Option<str>,
+    copy_doc_id: str,
+) -> Option<str> {
+    let .Some(deliverable_id) = resolve_active_deliverable_id(mirror.project, selected_deliverable_id) else {
+        return .None
+    }
+    let .Some(deliverable) = mirror.project.deliverables.get_view(deliverable_id) else {
+        return .None
+    }
+    let found: Option<zonda.doc.CopyDoc> = .None
+    for d in deliverable.copy_docs {
+        if d.id == copy_doc_id { found = .Some(d.clone()); break }
+    }
+    let .Some(doc) = found else { return .None }
+
+    if s.project_dir == .Some(mirror.project_dir.clone())
+        && s.active_deliverable_id == .Some(deliverable_id.clone())
+        && s.active_copy_doc_id == .Some(doc.id.clone())
+    {
+        return .None
+    }
+
+    let committed = mirror.copy_docs.lookup(doc.path) ?? ""
+    s.open_project(mirror)
+    let draft = s.open_copy_doc(deliverable_id, doc, committed)
+    s.refresh_kept_drafts(mirror)
+    s.status_notice = .None
+    s.error_message = .None
+    .Some(draft)
+}
+
+/// Validates the active Copy Doc target and draft body, building an atomic undoable
+/// `UpdateCopyDoc` transaction JSON payload for `POST /v1/projects/tx`.
+pub fn CopyDocEditorState.build_save_transaction_json(
+    s: CopyDocEditorState,
+    tx_label: str,
+) -> Result<str, str> {
+    let .Some(deliverable_id) = s.active_deliverable_id.clone() else {
+        return .Err("copy-doc-err-no-active-doc")
+    }
+    let .Some(copy_doc_id) = s.active_copy_doc_id.clone() else {
+        return .Err("copy-doc-err-no-active-doc")
+    }
+    if s.draft_content.len() > zonda.doc.MAX_COPY_DOC_BYTES {
+        return .Err("copy-doc-err-content-too-large")
+    }
+    if zonda.doc.contains_nul(s.draft_content) {
+        return .Err("copy-doc-err-content-nul")
+    }
+    let content_ok = try zonda.doc.validate_copy_doc_content(s.draft_content)
+    if content_ok.is_err() {
+        return .Err("copy-doc-err-invalid-content")
+    }
+    let id_ok = try {
+        zonda.doc.validate_identifier(deliverable_id, "deliverable_id")?
+        zonda.doc.validate_identifier(copy_doc_id, "copy_doc_id")?
+    }
+    if id_ok.is_err() {
+        return .Err("copy-doc-err-invalid-tx")
+    }
+    let label = if zonda.doc.is_blank(tx_label) { "Update Copy Doc" } else { tx_label.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("label", label)
+    w.key("commands")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "update_copy_doc")
+    w.field_str("deliverable_id", deliverable_id)
+    w.field_str("copy_doc_id", copy_doc_id)
+    w.field_str("content", s.draft_content)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Derives a collision-free `CopyDoc` ID and `docs/*.md` path on `deliverable_id` and
+/// builds a validated atomic `CreateCopyDoc` transaction JSON payload for `POST /v1/projects/tx`.
+pub fn build_create_copy_doc_transaction_json(
+    project: zonda.doc.Project,
+    existing_copy_docs: Map<str, str>,
+    deliverable_id: str,
+    default_title: str,
+    language: Option<str>,
+    tx_label: str,
+) -> Result<(zonda.doc.CopyDoc, str), str> {
+    let deliv_valid = try zonda.doc.validate_identifier(deliverable_id, "deliverable_id")
+    if deliv_valid.is_err() {
+        return .Err("copy-doc-err-invalid-deliverable")
+    }
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        return .Err("copy-doc-err-deliverable-not-found")
+    }
+
+    let sanitized_lang: Option<str> = match language {
+        .Some(raw) => {
+            let trimmed = "${raw.trim()}"
+            if trimmed.is_empty() {
+                .None
+            } else {
+                let lang_ok = try zonda.doc.validate_bcp47_language_tag(trimmed)
+                if lang_ok.is_err() {
+                    return .Err("copy-doc-err-invalid-language")
+                }
+                .Some(trimmed)
+            }
+        }
+        .None => .None
+    }
+
+    let occupied_paths: Set<str> = Set.new()
+    for path in existing_copy_docs.keys_view() {
+        let _ = occupied_paths.insert(path.clone())
+    }
+    for did in project.deliverables.keys_view() {
+        if project.deliverables.get_view(did) is .Some(deliv) {
+            for doc in deliv.copy_docs {
+                let _ = occupied_paths.insert(doc.path.clone())
+            }
+        }
+    }
+    let existing_ids: Set<str> = Set.new()
+    for doc in deliverable.copy_docs {
+        let _ = existing_ids.insert(doc.id.clone())
+    }
+
+    let chosen: Option<(str, str)> = .None
+    for idx in 1u64..(MAX_NEW_COPY_DOC_ATTEMPTS + 1u64) {
+        let candidate_id = "copy-doc-$idx"
+        let candidate_path = if idx == 1u64 { "docs/copy.md" } else { "docs/copy-$idx.md" }
+        if !existing_ids.contains(candidate_id) && !occupied_paths.contains(candidate_path) {
+            let validated = try zonda.doc.validate_copy_doc_path(candidate_path)
+            match validated {
+                .Ok(valid_path) => { chosen = .Some((candidate_id, valid_path)); break }
+                .Err(_) => return .Err("copy-doc-err-path-allocation-failed")
+            }
+        }
+    }
+    let .Some((id, path)) = chosen else {
+        return .Err("copy-doc-err-path-allocation-failed")
+    }
+
+    let title = if zonda.doc.is_blank(default_title) { "Copy Doc" } else { "${default_title.trim()}" }
+    let copy_doc = zonda.doc.CopyDoc {
+        id: id.clone()
+        title: title.clone()
+        path: path.clone()
+        language: sanitized_lang.clone()
+    }
+    let doc_ok = try copy_doc.validate()
+    if doc_ok.is_err() {
+        return .Err("copy-doc-err-invalid-tx")
+    }
+
+    let initial_body = "# $title\n\n"
+    let label = if zonda.doc.is_blank(tx_label) { "Create Copy Doc" } else { tx_label.clone() }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("label", label)
+    w.key("commands")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "create_copy_doc")
+    w.field_str("deliverable_id", deliverable_id)
+    w.key("copy_doc")
+    zonda.doc.write_copy_doc(copy_doc, mut w)
+    w.field_str("content", initial_body)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    .Ok((copy_doc, w.finish()))
+}
+
+/// Collects every currently unsaved draft (both kept drafts and the active dirty draft) in order,
+/// for durable atomic crash-recovery persistence.
+pub fn CopyDocEditorState.snapshot_unsaved_drafts(s: CopyDocEditorState) -> Vec<JournalDraft> {
+    let out: Vec<JournalDraft> = []
+    for draft in s.kept_drafts {
+        out.push(JournalDraft {
+            project_dir: draft.project_dir.clone()
+            project_title: draft.project_title.clone()
+            deliverable_id: draft.deliverable_id.clone()
+            copy_doc_id: draft.copy_doc_id.clone()
+            copy_doc_title: draft.copy_doc_title.clone()
+            copy_doc_path: draft.copy_doc_path.clone()
+            text: draft.text.clone()
+            seen_committed: draft.seen_committed.clone()
+            external_update: draft.external_update
+            session_id: draft.journal_session_id.clone()
+        })
+    }
+    if s.dirty {
+        if s.project_dir is .Some(pdir)
+            && s.active_deliverable_id is .Some(did)
+            && s.active_copy_doc_id is .Some(cid)
+            && s.active_copy_doc_path is .Some(cpath)
+        {
+            out.push(JournalDraft {
+                project_dir: pdir.clone()
+                project_title: s.project_title.clone()
+                deliverable_id: did.clone()
+                copy_doc_id: cid.clone()
+                copy_doc_title: s.active_copy_doc_title.clone()
+                copy_doc_path: cpath.clone()
+                text: s.draft_content.clone()
+                seen_committed: s.committed_content.clone()
+                external_update: s.external_update
+                session_id: ""
+            })
+        }
+    }
+    out
+}
+
+/// Collects only drafts authored by this window/session (excluding entries loaded from disk that
+/// belong to another window or previous session) for lock-and-merge persistence without duplication.
+pub fn CopyDocEditorState.snapshot_own_unsaved_drafts(s: CopyDocEditorState) -> Vec<JournalDraft> {
+    let out: Vec<JournalDraft> = []
+    for draft in s.kept_drafts {
+        if draft.from_disk { continue }
+        out.push(JournalDraft {
+            project_dir: draft.project_dir.clone()
+            project_title: draft.project_title.clone()
+            deliverable_id: draft.deliverable_id.clone()
+            copy_doc_id: draft.copy_doc_id.clone()
+            copy_doc_title: draft.copy_doc_title.clone()
+            copy_doc_path: draft.copy_doc_path.clone()
+            text: draft.text.clone()
+            seen_committed: draft.seen_committed.clone()
+            external_update: draft.external_update
+            session_id: ""
+        })
+    }
+    if s.dirty {
+        if s.project_dir is .Some(pdir)
+            && s.active_deliverable_id is .Some(did)
+            && s.active_copy_doc_id is .Some(cid)
+            && s.active_copy_doc_path is .Some(cpath)
+        {
+            out.push(JournalDraft {
+                project_dir: pdir.clone()
+                project_title: s.project_title.clone()
+                deliverable_id: did.clone()
+                copy_doc_id: cid.clone()
+                copy_doc_title: s.active_copy_doc_title.clone()
+                copy_doc_path: cpath.clone()
+                text: s.draft_content.clone()
+                seen_committed: s.committed_content.clone()
+                external_update: s.external_update
+                session_id: ""
+            })
+        }
+    }
+    out
+}
+
+/// Restores crash-recovered drafts from disk as recoverable entries (`replaced: true`), so they
+/// appear immediately in `COPY_DOC_RECOVERABLE_PANEL_KEY` on restart and never silently clobber
+/// committed files on disk.
+pub fn CopyDocEditorState.restore_recovered_drafts(
+    mut s: CopyDocEditorState,
+    drafts: [JournalDraft],
+) -> u64 {
+    let added: u64 = 0u64
+    for d in drafts {
+        let id = s.next_draft_id
+        s.next_draft_id = if s.next_draft_id == std.u64.MAX { 0u64 } else { s.next_draft_id + 1u64 }
+        s.kept_drafts.push(KeptDraft {
+            id
+            project_dir: d.project_dir.clone()
+            project_title: d.project_title.clone()
+            deliverable_id: d.deliverable_id.clone()
+            copy_doc_id: d.copy_doc_id.clone()
+            copy_doc_title: d.copy_doc_title.clone()
+            copy_doc_path: d.copy_doc_path.clone()
+            text: d.text.clone()
+            seen_committed: d.seen_committed.clone()
+            external_update: d.external_update
+            copy_doc_missing: false
+            replaced: true
+            from_disk: true
+            journal_session_id: d.session_id.clone()
+        })
+        added += 1u64
+    }
+    added
+}

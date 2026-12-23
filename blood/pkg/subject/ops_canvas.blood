@@ -1,0 +1,465 @@
+// `zonda.canvas_math` (U4): runs drag scripts through Blood's `zonda.canvas_math` state machine
+// and shell drag math, matching `blood/harness/oracle/src/ops/canvas.rs` byte-for-byte.
+namespace zonda.subject
+
+priv fn run_canvas(op: str, a: std.json.Value) -> str fails { Fail } {
+    match op {
+        "canvas.drag" => run_canvas_drag(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn c_f32_val(v: std.json.Value, label: str) -> f32 fails { Fail } {
+    let .Some(n) = v.as_f64() else { fail Fail.BadRequest("expected number for `$label`") }
+    n.to_f32()
+}
+
+priv fn c_vec2_field(obj: std.json.Value, key: str) -> [f32; 2] fails { Fail } {
+    let .Some(raw) = obj.get_view(key) else { fail Fail.BadRequest("missing array `$key`") }
+    let .List { items } = raw else { fail Fail.BadRequest("missing array `$key`") }
+    if items.len() != 2 { fail Fail.BadRequest("`$key` must have length 2") }
+    [c_f32_val(items[0], key)?, c_f32_val(items[1], key)?]
+}
+
+priv fn c_vec4_field(obj: std.json.Value, key: str) -> [f32; 4] fails { Fail } {
+    let .Some(raw) = obj.get_view(key) else { fail Fail.BadRequest("missing array `$key`") }
+    let .List { items } = raw else { fail Fail.BadRequest("missing array `$key`") }
+    if items.len() != 4 { fail Fail.BadRequest("`$key` must have length 4") }
+    [
+        c_f32_val(items[0], key)?,
+        c_f32_val(items[1], key)?,
+        c_f32_val(items[2], key)?,
+        c_f32_val(items[3], key)?,
+    ]
+}
+
+priv fn c_parse_handle(raw: str) -> zonda.canvas_math.ScaleHandle fails { Fail } {
+    match raw {
+        "top_left" => .TopLeft,
+        "top_right" => .TopRight,
+        "bottom_left" => .BottomLeft,
+        "bottom_right" => .BottomRight,
+        _ => fail Fail.BadRequest("unknown handle `$raw`"),
+    }
+}
+
+priv fn c_write_opt_vec2(v: Option<[f32; 2]>, mut w: std.json.Writer) {
+    match v {
+        .Some(p) => {
+            w.begin_array()
+            w.f32(p[0])
+            w.f32(p[1])
+            w.end_array()
+        }
+        .None => w.null(),
+    }
+}
+
+priv fn c_write_vec4(v: [f32; 4], mut w: std.json.Writer) {
+    w.begin_array()
+    w.f32(v[0])
+    w.f32(v[1])
+    w.f32(v[2])
+    w.f32(v[3])
+    w.end_array()
+}
+
+priv fn c_write_overlay(ov: Option<zonda.canvas_math.SelectedLayerOverlay>, mut w: std.json.Writer) {
+    match ov {
+        .None => w.null(),
+        .Some(o) => {
+            w.begin_object()
+            w.field_str("layer_id", o.layer_id)
+            w.field_str("layer_name", o.layer_name)
+            w.key("transform")
+            zonda.doc.write_transform2d(o.transform, mut w)
+            w.key("bounds_slot_local")
+            c_write_vec4(o.bounds_slot_local, mut w)
+            w.key("oriented_rect_slot_local")
+            c_write_vec4(o.oriented_rect_slot_local, mut w)
+            w.key("handles")
+            w.begin_array()
+            for i in 0u64..4 {
+                w.begin_array()
+                w.f32(o.handle_centers_slot_local[i].center[0])
+                w.f32(o.handle_centers_slot_local[i].center[1])
+                w.end_array()
+            }
+            w.end_array()
+            w.end_object()
+        }
+    }
+}
+
+priv fn c_write_scene_transforms(scene: zonda.doc.EvaluatedScene, mut w: std.json.Writer) {
+    w.begin_array()
+    for layer in scene.layers {
+        match layer {
+            .Image(img) => {
+                w.begin_array()
+                w.str(img.layer_id)
+                zonda.doc.write_transform2d(img.transform, mut w)
+                w.end_array()
+            }
+            .Text(txt) => {
+                w.begin_array()
+                w.str(txt.layer_id)
+                zonda.doc.write_transform2d(txt.transform, mut w)
+                w.end_array()
+            }
+            .Shape(sh) => {
+                w.begin_array()
+                w.str(sh.layer_id)
+                zonda.doc.write_transform2d(sh.transform, mut w)
+                w.end_array()
+            }
+            .Filtered(f) => match f.source {
+                .Image(img) => {
+                    w.begin_array()
+                    w.str(img.layer_id)
+                    zonda.doc.write_transform2d(img.transform, mut w)
+                    w.end_array()
+                }
+                .Text(txt) => {
+                    w.begin_array()
+                    w.str(txt.layer_id)
+                    zonda.doc.write_transform2d(txt.transform, mut w)
+                    w.end_array()
+                }
+                .Shape(sh) => {
+                    w.begin_array()
+                    w.str(sh.layer_id)
+                    zonda.doc.write_transform2d(sh.transform, mut w)
+                    w.end_array()
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    w.end_array()
+}
+
+priv fn run_canvas_drag(a: std.json.Value) -> str fails { Fail } {
+    let project_raw = text_arg(a, "project")?
+    let comp_id = text_arg(a, "composition_id")?
+    let page_index_i = int_arg(a, "page_index")?
+    if page_index_i < 0 { fail Fail.BadRequest("page_index must be non-negative") }
+    let page_index = page_index_i.to_u64()
+
+    let .Some(vp_json) = a.get_view("viewport") else { fail missing("viewport") }
+    let slot_rect = c_vec4_field(vp_json, "slot_rect")?
+    let .Some(zoom_v) = vp_json.get_view("zoom") else { fail Fail.BadRequest("missing `viewport.zoom`") }
+    let zoom = c_f32_val(zoom_v, "viewport.zoom")?
+    let pan = c_vec2_field(vp_json, "pan")?
+    let pass_origin = c_vec2_field(vp_json, "pass_origin")?
+    let .Some(scale_v) = vp_json.get_view("scale") else { fail Fail.BadRequest("missing `viewport.scale`") }
+    let scale = c_f32_val(scale_v, "viewport.scale")?
+
+    let .Some(actions_raw) = a.get_view("actions") else { fail missing("actions") }
+    let .List { items: actions } = actions_raw else { fail Fail.BadRequest("`actions` must be an array") }
+
+    let project = try { zonda.doc.Project.from_json_str(project_raw)? } catch { e => fail doc_fail(e) }
+    let .Some(comp) = project.compositions.get_view(comp_id) else {
+        fail Fail.BadRequest("missing composition `$comp_id`")
+    }
+    let .Static { pages } = comp.body else {
+        fail Fail.BadRequest("composition must be static")
+    }
+    if page_index >= pages.len() { fail Fail.BadRequest("page_index out of range") }
+    let page = pages[page_index].clone()
+
+    let vp_opt = zonda.canvas_math.CanvasViewportTransform.new(
+        slot_rect,
+        page.width,
+        page.height,
+        zoom,
+        pan,
+        pass_origin,
+        scale,
+    )
+    let .Some(vp) = vp_opt else {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_bool("viewport_valid", false)
+        w.field_null("fitted_rect")
+        w.key("results")
+        w.begin_array()
+        w.end_array()
+        w.end_object()
+        return w.finish()
+    }
+
+    let scenes = try { zonda.doc.eval_static_composition_pages(project, comp_id)? } catch { e => fail doc_fail(e) }
+    if page_index >= scenes.len() { fail Fail.BadRequest("evaluated scene missing") }
+    let base_scene = scenes[page_index].clone()
+
+    let manip = zonda.canvas_math.CanvasManipulationState.new()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("viewport_valid", true)
+    w.key("fitted_rect")
+    c_write_vec4(vp.fitted_rect, mut w)
+    w.key("results")
+    w.begin_array()
+
+    for i in 0..actions.len() {
+        let action = actions[i]
+        let .Some(kind_v) = action.get_view("kind") else { fail Fail.BadRequest("action missing `kind`") }
+        let .Some(kind) = kind_v.as_str() else { fail Fail.BadRequest("action missing `kind`") }
+        match kind {
+            "select_layer" => {
+                let .Some(lid_v) = action.get_view("layer_id") else { fail Fail.BadRequest("select_layer missing `layer_id`") }
+                let .Some(lid) = lid_v.as_str() else { fail Fail.BadRequest("select_layer missing `layer_id`") }
+                let selected = manip.select_layer(page, lid)
+                let ov: Option<zonda.canvas_math.SelectedLayerOverlay> = match manip.selected_layer_id() {
+                    .Some(id) => zonda.canvas_math.compute_selected_layer_overlay(project, page, id, .None, vp),
+                    .None => .None,
+                }
+                w.begin_object()
+                w.field_str("kind", kind)
+                w.key("selected_layer_id")
+                match manip.selected_layer_id {
+                    .Some(s) => w.str(s),
+                    .None => w.null(),
+                }
+                w.field_str("outcome", if selected { "selected" } else { "rejected" })
+                w.field_null("layer_id")
+                w.field_null("transform")
+                w.field_null("tx_json")
+                w.key("preview_transforms")
+                w.begin_array()
+                w.end_array()
+                w.key("overlay")
+                c_write_overlay(ov, mut w)
+                w.field_null("probe")
+                w.end_object()
+            }
+            "clear_selection" => {
+                manip.clear_selection()
+                w.begin_object()
+                w.field_str("kind", kind)
+                w.field_null("selected_layer_id")
+                w.field_str("outcome", "cleared")
+                w.field_null("layer_id")
+                w.field_null("transform")
+                w.field_null("tx_json")
+                w.key("preview_transforms")
+                w.begin_array()
+                w.end_array()
+                w.field_null("overlay")
+                w.field_null("probe")
+                w.end_object()
+            }
+            "probe_viewport" => {
+                let pt = c_vec2_field(action, "point")?
+                w.begin_object()
+                w.field_str("kind", kind)
+                w.key("selected_layer_id")
+                match manip.selected_layer_id {
+                    .Some(s) => w.str(s),
+                    .None => w.null(),
+                }
+                w.field_str("outcome", "probed")
+                w.field_null("layer_id")
+                w.field_null("transform")
+                w.field_null("tx_json")
+                w.key("preview_transforms")
+                w.begin_array()
+                w.end_array()
+                w.field_null("overlay")
+                w.key("probe")
+                w.begin_object()
+                w.key("viewport_to_canvas")
+                c_write_opt_vec2(vp.viewport_to_canvas(pt), mut w)
+                w.key("canvas_to_viewport")
+                c_write_opt_vec2(vp.canvas_to_viewport(pt), mut w)
+                w.key("slot_local_to_canvas")
+                c_write_opt_vec2(vp.slot_local_to_canvas(pt), mut w)
+                w.key("canvas_to_slot_local")
+                c_write_opt_vec2(vp.canvas_to_slot_local(pt), mut w)
+                w.key("pass_device_to_canvas")
+                c_write_opt_vec2(vp.pass_device_to_canvas(pt), mut w)
+                w.key("canvas_to_pass_device")
+                c_write_opt_vec2(vp.canvas_to_pass_device(pt), mut w)
+                w.key("viewport_delta_to_canvas")
+                c_write_opt_vec2(vp.viewport_delta_to_canvas(pt), mut w)
+                w.end_object()
+                w.end_object()
+            }
+            "viewport_drag" | "handle_drag" => {
+                let .Some(deltas_raw) = action.get_view("deltas") else { fail Fail.BadRequest("drag missing `deltas`") }
+                let .List { items: deltas_arr } = deltas_raw else { fail Fail.BadRequest("drag missing `deltas`") }
+                let cancel = match action.get_view("cancel") {
+                    .Some(v) => v.as_bool() ?? false,
+                    .None => false,
+                }
+                let tx_label = match action.get_view("tx_label") {
+                    .Some(v) => v.as_str() ?? "Move layer",
+                    .None => "Move layer",
+                }
+
+                if kind == "viewport_drag" {
+                    let start_local = c_vec2_field(action, "start_local")?
+                    if vp.slot_local_to_canvas(start_local) is .Some(canvas_pt) {
+                        let hit_handle: Option<(str, zonda.canvas_math.ScaleHandle)> = match manip.selected_layer_id() {
+                            .Some(sel_id) => {
+                                let found_layer: Option<zonda.doc.Layer> = for l in page.layers {
+                                    if l.id == sel_id { break .Some(l.clone()) }
+                                } else {
+                                    .None
+                                }
+                                match move found_layer {
+                                    .Some(layer) if layer.visible && !layer.locked => {
+                                        match zonda.canvas_math.layer_natural_size_for_page(project, .Some(comp_id.clone()), page.id, layer) {
+                                            .Some(nat) => match zonda.canvas_math.compute_layer_bounds(nat, layer.transform) {
+                                                .Some(bounds) => match zonda.canvas_math.hit_test_scale_handle(
+                                                    bounds,
+                                                    vp,
+                                                    start_local,
+                                                    zonda.canvas_math.DEFAULT_HANDLE_HIT_RADIUS,
+                                                ) {
+                                                    .Some(h) => .Some((sel_id, h)),
+                                                    .None => .None,
+                                                }
+                                                .None => .None,
+                                            }
+                                            .None => .None,
+                                        }
+                                    }
+                                    _ => .None,
+                                }
+                            }
+                            .None => .None,
+                        }
+                        match hit_handle {
+                            .Some((sel_id, handle)) => {
+                                let _ = manip.begin_scale_handle_drag(project, comp_id, page, sel_id, handle, canvas_pt)
+                            }
+                            .None => {
+                                let _ = manip.pointer_down(project, comp_id, page, canvas_pt)
+                            }
+                        }
+                    }
+                } else {
+                    let .Some(h_v) = action.get_view("handle") else { fail Fail.BadRequest("handle_drag missing `handle`") }
+                    let .Some(h_str) = h_v.as_str() else { fail Fail.BadRequest("handle_drag missing `handle`") }
+                    let handle = c_parse_handle(h_str)?
+                    if manip.selected_layer_id() is .Some(sel_id) {
+                        let layer_opt: Option<zonda.doc.Layer> = for l in page.layers {
+                            if l.id == sel_id { break .Some(l.clone()) }
+                        } else {
+                            .None
+                        }
+                        if move layer_opt is .Some(layer)
+                            && zonda.canvas_math.layer_natural_size_for_page(project, .Some(comp_id.clone()), page.id, layer) is .Some(nat)
+                            && zonda.canvas_math.compute_layer_bounds(nat, layer.transform) is .Some(bounds) {
+                            let corner_pt = bounds.corners[handle.corner_index()]
+                            let _ = manip.begin_scale_handle_drag(project, comp_id, page, sel_id, handle, corner_pt)
+                        }
+                    }
+                }
+
+                let preview_scene = base_scene.clone()
+                for di in 0..deltas_arr.len() {
+                    let .List { items: pair } = deltas_arr[di] else { fail Fail.BadRequest("delta must be [dx, dy]") }
+                    if pair.len() != 2 { fail Fail.BadRequest("delta must have length 2") }
+                    let delta_logical = [c_f32_val(pair[0], "dx")?, c_f32_val(pair[1], "dy")?]
+                    if vp.viewport_delta_to_canvas(delta_logical) is .Some(delta_canvas)
+                        && manip.active_drag() is .Some(drag) {
+                        let next_pt = [
+                            drag.start_canvas_point[0] + delta_canvas[0],
+                            drag.start_canvas_point[1] + delta_canvas[1],
+                        ]
+                        if manip.pointer_move(next_pt) is .Some(preview) {
+                            preview_scene = zonda.canvas_math.apply_preview_transform_to_scene(
+                                base_scene,
+                                drag.layer_id,
+                                preview,
+                            )
+                        }
+                    }
+                }
+
+                let outcome = if cancel {
+                    preview_scene = base_scene.clone()
+                    manip.cancel_drag()
+                } else {
+                    manip.pointer_up(tx_label)
+                }
+
+                let outcome_str = ""
+                let out_lid: Option<str> = .None
+                let out_tr: Option<zonda.doc.Transform2D> = .None
+                let out_tx: Option<str> = .None
+                let ov: Option<zonda.canvas_math.SelectedLayerOverlay> = .None
+
+                match move outcome {
+                    .Commit { layer_id, transform, transaction } => {
+                        let tx_str = try { transaction.to_json_pretty()? } catch { e => fail Fail.BadRequest(e.message()) }
+                        ov = zonda.canvas_math.compute_selected_layer_overlay(
+                            project,
+                            page,
+                            layer_id,
+                            .Some(transform),
+                            vp,
+                        )
+                        outcome_str = "commit"
+                        out_lid = .Some(move layer_id)
+                        out_tr = .Some(transform)
+                        out_tx = .Some(move tx_str)
+                    }
+                    .NoOp => {
+                        preview_scene = base_scene.clone()
+                        if manip.selected_layer_id() is .Some(id) {
+                            ov = zonda.canvas_math.compute_selected_layer_overlay(project, page, id, .None, vp)
+                        }
+                        outcome_str = "noop"
+                    }
+                    .Cancelled => {
+                        preview_scene = base_scene.clone()
+                        if manip.selected_layer_id() is .Some(id) {
+                            ov = zonda.canvas_math.compute_selected_layer_overlay(project, page, id, .None, vp)
+                        }
+                        outcome_str = "cancelled"
+                    }
+                }
+
+                w.begin_object()
+                w.field_str("kind", kind)
+                w.key("selected_layer_id")
+                match manip.selected_layer_id {
+                    .Some(s) => w.str(s),
+                    .None => w.null(),
+                }
+                w.field_str("outcome", outcome_str)
+                w.key("layer_id")
+                match out_lid {
+                    .Some(s) => w.str(s),
+                    .None => w.null(),
+                }
+                w.key("transform")
+                match out_tr {
+                    .Some(tr) => zonda.doc.write_transform2d(tr, mut w),
+                    .None => w.null(),
+                }
+                w.key("tx_json")
+                match out_tx {
+                    .Some(s) => w.str(s),
+                    .None => w.null(),
+                }
+                w.key("preview_transforms")
+                c_write_scene_transforms(preview_scene, mut w)
+                w.key("overlay")
+                c_write_overlay(ov, mut w)
+                w.field_null("probe")
+                w.end_object()
+            }
+            _ => fail Fail.BadRequest("unknown canvas action `$kind`"),
+        }
+    }
+
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

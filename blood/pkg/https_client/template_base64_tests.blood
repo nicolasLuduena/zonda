@@ -1,0 +1,387 @@
+// Pure unit tests for `zonda.https_client` body-template rendering, base64 codec, JSON path
+// extraction, header resolution/validation, and URL/job_id/voice_id safety validators.
+namespace zonda.https_client
+
+priv fn parse_json_val(raw: str) -> std.json.Value {
+    try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.Null,
+    }
+}
+
+priv fn empty_env(_name: str) -> Option<str> {
+    .None
+}
+
+priv fn test_env(name: str) -> Option<str> {
+    if name == "TEST_PROVIDER_KEY" {
+        .Some("env-secret-999")
+    } else {
+        .None
+    }
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count {
+        out.push(s)
+    }
+    out
+}
+
+// ── Base64 codec tests ──────────────────────────────────────────────────────
+
+test "decode_base64_bounded decodes standard vectors data-uri and whitespace" {
+    let b1 = decode_base64_bounded("Zg==", 16)?
+    assert b1 == [102u8]
+
+    let b2 = decode_base64_bounded("Zm8=", 16)?
+    assert b2 == [102u8, 111u8]
+
+    let b3 = decode_base64_bounded("Zm9vYmFy", 16)?
+    assert b3 == [102u8, 111u8, 111u8, 98u8, 97u8, 114u8]
+
+    // Data-URI prefix + embedded ASCII whitespace (space, tab, CR, LF, FF).
+    let b4 = decode_base64_bounded("data:image/png;base64, Zm9v\r\n\t\x0cYmFy ", 16)?
+    assert b4 == [102u8, 111u8, 111u8, 98u8, 97u8, 114u8]
+
+    // Full 0..=255 binary roundtrip with encode_base64_standard.
+    let all_bytes: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256 {
+        all_bytes.push(i.to_u8())
+    }
+    let encoded = encode_base64_standard(all_bytes.view_of())
+    let decoded = decode_base64_bounded(encoded, 256)?
+    assert decoded == all_bytes
+    assert encode_base64_standard([]) == ""
+}
+
+test "decode_base64_bounded enforces exact byte cap and rejects malformed inputs" {
+    // Exact boundary succeeds; 1 byte over fails with PayloadTooLarge.
+    let ok_exact = decode_base64_bounded("Zm9vYmFy", 6)?
+    assert ok_exact.len() == 6
+
+    let over_one = try decode_base64_bounded("Zm9vYmFy", 5)
+    assert over_one is .Err(.PayloadTooLarge { max: 5, .. })
+
+    // Upfront fast-reject on huge payload before decoding.
+    let huge_b64 = repeat_str("AAAA", 100)
+    let over_fast = try decode_base64_bounded(huge_b64, 16)
+    assert over_fast is .Err(.PayloadTooLarge { max: 16, .. })
+
+    // Invalid lengths, characters, and padding.
+    let bad_inputs: Vec<str> = [
+        "",
+        "   \r\n\t ",
+        "data:image/png;base64,",
+        "abc",
+        "ab=c",
+        "====",
+        "A===",
+        "Zg==Zg==",
+        "Zm9=Zg==",
+        "Zm9!",
+        "Zm-_",
+    ]
+    for bad in bad_inputs {
+        let res = try decode_base64_bounded(bad, 64)
+        assert res is .Err(.InvalidRequest { .. })
+    }
+}
+
+// ── Body template rendering tests ───────────────────────────────────────────
+
+test "render_body_template preserves typed standalone params and omits missing optional keys" {
+    let store = zonda.secrets.UserSecretStore.new()
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("prompt", parse_json_val("\"a sunset\""))
+    params.insert("steps", parse_json_val("28"))
+    params.insert("hd", parse_json_val("true"))
+    params.insert("tags", parse_json_val("[\"warm\",\"cinematic\"]"))
+
+    let tpl = parse_json_val(
+        "{\"prompt\":\"{prompt}\",\"steps\":\"{steps}\",\"hd\":\"{hd}\",\"tags\":\"{tags}\",\"optional\":\"{missing_opt}\",\"note\":\"n={steps} ok={hd} unk={missing_opt}\",\"unclosed\":\"hello {open\"}"
+    )
+    let redactions: Vec<str> = []
+    let rendered = render_body_template_with_budget(
+        tpl,
+        params,
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )?
+
+    assert extract_json_string(rendered, "prompt") == .Some("a sunset")
+    assert extract_json_string(rendered, "steps") == .Some("28")
+    assert extract_json_value(rendered, "hd") == .Some(std.json.Value.Bool { value: true })
+    assert extract_json_string(rendered, "tags.1") == .Some("cinematic")
+    assert extract_json_value(rendered, "optional") == .None
+    assert extract_json_string(rendered, "note") == .Some("n=28 ok=true unk=")
+    assert extract_json_string(rendered, "unclosed") == .Some("hello {open")
+}
+
+test "render_body_template single pass preserves braces in secrets and params" {
+    let store = zonda.secrets.UserSecretStore.new()
+    let _ = store.set_secret_at("BRACE_SECRET", "tok-{prompt}-end", "2026-01-01T00:00:00Z")?
+
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("prompt", parse_json_val("\"hello $${secret:BRACE_SECRET}\""))
+
+    let tpl = parse_json_val(
+        "{\"auth\":\"$${secret:BRACE_SECRET}\",\"combined\":\"p={prompt} s=$${secret:BRACE_SECRET} e=$${env:TEST_PROVIDER_KEY}\"}"
+    )
+    let redactions: Vec<str> = []
+    let rendered = render_body_template_with_budget(
+        tpl,
+        params,
+        store,
+        test_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )?
+
+    assert extract_json_string(rendered, "auth") == .Some("tok-{prompt}-end")
+    assert extract_json_string(rendered, "combined")
+        == .Some("p=hello $${secret:BRACE_SECRET} s=tok-{prompt}-end e=env-secret-999")
+    assert redactions.len() == 2
+    assert redactions[0] == "tok-{prompt}-end"
+    assert redactions[1] == "env-secret-999"
+
+    // Unclosed `${...` fails with InvalidSecretRequest.
+    let bad_tpl = parse_json_val("{\"bad\":\"$${secret:BRACE_SECRET\"}")
+    let bad_res = try render_body_template_with_budget(
+        bad_tpl,
+        params,
+        store,
+        test_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )
+    assert bad_res is .Err(.InvalidSecretRequest { .. })
+}
+
+test "render_body_template rejects oversized amplification and counts JSON-escaped control chars" {
+    let store = zonda.secrets.UserSecretStore.new()
+
+    // 1. Amplified repetition exceeds MAX_HTTP_BODY_BYTES.
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("p", std.json.Value.Str { value: repeat_str("A", 4096) })
+    let amp_tpl = parse_json_val("{\"payload\":\"${repeat_str("{p}", 500)}\"}")
+    let redactions: Vec<str> = []
+    let err1 = try render_body_template_with_budget(
+        amp_tpl,
+        params,
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )
+    assert err1 is .Err(.InvalidRequest { .. })
+
+    // 2. Standalone huge param exceeds budget before cloning.
+    let big_params: Map<str, std.json.Value> = Map.new()
+    big_params.insert("big", std.json.Value.Str { value: repeat_str("B", MAX_HTTP_BODY_BYTES + 16) })
+    let err2 = try render_body_template_with_budget(
+        parse_json_val("{\"data\":\"{big}\"}"),
+        big_params,
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )
+    assert err2 is .Err(.InvalidRequest { .. })
+
+    // 3. Control chars (`\x01` -> `\u0001`, 6 bytes in JSON) counted by escaped length.
+    let ctrl_count = (MAX_HTTP_BODY_BYTES / 6) + 128
+    let ctrl_str = repeat_str("\x01", ctrl_count)
+    assert ctrl_str.len() < MAX_HTTP_BODY_BYTES
+    let ctrl_params: Map<str, std.json.Value> = Map.new()
+    ctrl_params.insert("ctrl", std.json.Value.Str { value: ctrl_str })
+
+    let err_standalone = try render_body_template_with_budget(
+        parse_json_val("{\"data\":\"{ctrl}\"}"),
+        ctrl_params,
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )
+    assert err_standalone is .Err(.InvalidRequest { .. })
+
+    let err_interp = try render_body_template_with_budget(
+        parse_json_val("{\"data\":\"prefix-{ctrl}\"}"),
+        ctrl_params,
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )
+    assert err_interp is .Err(.InvalidRequest { .. })
+
+    // 4. Verify json_escaped_str_len matches JSON escaping rules byte-for-byte.
+    let sample = "a\"b\\c\n\r\t\x08\x0c\x01\x1f\u{00e9}"
+    let serialized = serialize_json_value(std.json.Value.Str { value: sample.clone() })
+    assert json_escaped_str_len(sample) + 2 == serialized.len()
+}
+
+test "render_body_template handles video refs reserved keys and nesting depth cap" {
+    let store = zonda.secrets.UserSecretStore.new()
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("prompt", std.json.Value.Str { value: "pan left" })
+    // Even if a caller somehow sneaks a reserved key into params, renderer refuses to read it.
+    params.insert("output_path", std.json.Value.Str { value: "/etc/passwd" })
+
+    let refs = ResolvedVideoRefPaths {
+        reference_image_path: .Some("/work/ref.png"),
+        end_frame_path: .None,
+        input_image_path: .Some("/work/input.png"),
+        mask_path: .Some("/work/mask.png"),
+    }
+    let tpl = parse_json_val(
+        "{\"ref\":\"{reference_image_path}\",\"end\":\"{end_frame_path}\",\"inp\":\"file://{input_image_path}\",\"mask\":\"m={mask_path}\",\"spoof\":\"x={output_path}\",\"paths\":[\"{input_image_path}\",\"{mask_path}\"]}"
+    )
+    let redactions: Vec<str> = []
+    let rendered = render_body_template_with_budget_and_video_refs(
+        tpl,
+        params,
+        refs,
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )?
+
+    assert extract_json_string(rendered, "ref") == .Some("/work/ref.png")
+    assert extract_json_value(rendered, "end") == .None
+    assert extract_json_string(rendered, "inp") == .Some("file:///work/input.png")
+    assert extract_json_string(rendered, "mask") == .Some("m=/work/mask.png")
+    assert extract_json_string(rendered, "spoof") == .Some("x=")
+    assert extract_json_string(rendered, "paths.0") == .Some("/work/input.png")
+    assert extract_json_string(rendered, "paths.1") == .Some("/work/mask.png")
+
+    // validate_caller_media_job_params rejects reserved keys case-insensitively.
+    let spoof_params: Map<str, std.json.Value> = Map.new()
+    spoof_params.insert("OUTPUT_PATH", std.json.Value.Str { value: "/tmp/x" })
+    let spoof_res = try validate_caller_media_job_params(spoof_params)
+    assert spoof_res is .Err(.InvalidRequest { .. })
+
+    // Nesting depth > 32 fails cleanly.
+    let deep: str = ""
+    for _ in 0..35 { deep.push("[") }
+    deep.push("1")
+    for _ in 0..35 { deep.push("]") }
+    let deep_val = parse_json_val(deep)
+    let deep_res = try render_body_template_with_budget(
+        deep_val,
+        Map.new(),
+        store,
+        empty_env,
+        mut redactions,
+        MAX_HTTP_BODY_BYTES,
+    )
+    assert deep_res is .Err(.InvalidRequest { .. })
+}
+
+test "http_submit_requires_inline_image detects placeholder across methods and nested values" {
+    let direct = parse_json_val("{\"image\":\"{input_image_base64}\"}")
+    let nested = parse_json_val("{\"inputs\":[{\"data\":\"data:image/png;base64,{input_image_base64}\"}]}")
+    let dollar_only = parse_json_val("{\"image\":\"$${secret:input_image_base64}\"}")
+    let plain = parse_json_val("{\"prompt\":\"{prompt}\"}")
+
+    assert http_submit_requires_inline_image(.Post, direct)
+    assert http_submit_requires_inline_image(.Put, nested)
+    assert !http_submit_requires_inline_image(.Get, direct)
+    assert !http_submit_requires_inline_image(.Post, dollar_only)
+    assert !http_submit_requires_inline_image(.Post, plain)
+}
+
+test "validate_remote_job_id voice_id and dot segments match Rust oracle" {
+    let bad_ids: Vec<str> = [
+        "",
+        "..",
+        "a..b",
+        "id?foo=bar",
+        "id#frag",
+        "evil@host",
+        "id%2fescape",
+        "id:8080",
+        "a/b",
+        "a\\b",
+        "has space",
+    ]
+    for bad in bad_ids {
+        let res = try validate_remote_job_id(bad)
+        assert res is .Err(.InvalidRequest { .. })
+    }
+    validate_remote_job_id("job_123.abc-456")?
+
+    let missing_v = try validate_url_path_voice_id(.None)
+    assert missing_v is .Err(.InvalidRequest { .. })
+    let empty_v = try validate_url_path_voice_id(.Some(""))
+    assert empty_v is .Err(.InvalidRequest { .. })
+
+    let bad_voices: Vec<str> = [
+        ".", "..", "a..b", "a/b", "a\\b", "v?foo=bar", "v#frag",
+        "v%2fescape", "evil@host", "$${secret:k}", "voice{x}", "has space",
+    ]
+    for bad in bad_voices {
+        let res = try validate_url_path_voice_id(.Some(bad.clone()))
+        assert res is .Err(.InvalidRequest { .. })
+    }
+    assert validate_url_path_voice_id(.Some("voice:en+1_a-b.c~"))? == "voice%3Aen%2B1_a-b.c~"
+
+    validate_no_dot_url_path_segments("https://api.example.com/v1/voices/abc")?
+    let dot1 = try validate_no_dot_url_path_segments("https://api.example.com/v1/./abc")
+    assert dot1 is .Err(.InvalidRequest { .. })
+    let dot2 = try validate_no_dot_url_path_segments("https://api.example.com/v1/../admin")
+    assert dot2 is .Err(.InvalidRequest { .. })
+}
+
+test "resolve_headers validate_request_headers and parse_bounded_json enforce security rules" {
+    let store = zonda.secrets.UserSecretStore.new()
+    let _ = store.set_secret_at("API_KEY", "sk-live-very-secret-token", "2026-01-01T00:00:00Z")?
+    let _ = store.set_secret_at("BAD_CRLF", "tok\r\nX-Injected: yes", "2026-01-01T00:00:00Z")?
+
+    let raw_hdrs: Map<str, str> = Map.new()
+    raw_hdrs.insert("Authorization", "Bearer $${secret:API_KEY}")
+    raw_hdrs.insert("X-Env", "$${env:TEST_PROVIDER_KEY}")
+    let redactions: Vec<str> = []
+    let resolved = resolve_headers(raw_hdrs, store, test_env, mut redactions)?
+    assert resolved.len() == 2
+    assert redactions.len() == 2
+    validate_request_headers(resolved)?
+
+    // Sensitive header Show masks its value.
+    let shown = "${resolved[0]}"
+    assert !shown.contains("sk-live-very-secret-token")
+    assert shown.contains("[REDACTED]")
+
+    // Header value with CR/LF rejected.
+    let bad_hdrs: Map<str, str> = Map.new()
+    bad_hdrs.insert("Authorization", "Bearer $${secret:BAD_CRLF}")
+    let crlf_res = try resolve_headers(bad_hdrs, store, empty_env, mut redactions)
+    assert crlf_res is .Err(.InvalidRequest { .. })
+
+    // Framing headers rejected case-insensitively.
+    for framing in ["Host", "host", "Content-Length", "Transfer-Encoding", "Connection"] {
+        let res = try validate_request_headers([HttpHeader { name: framing.clone(), value: "x" }])
+        assert res is .Err(.InvalidRequest { .. })
+    }
+
+    // parse_bounded_json rejects > 64 nesting depth and extracts progress f32.
+    let ok_json = parse_bounded_json(std.bytes.of_str("{\"status\":\"ok\",\"progress\":42.5}").view_of())?
+    let .Some(prog) = extract_json_f32(ok_json, "progress") else {
+        assert false
+        return ()
+    }
+    assert prog > 42.0f32 && prog < 43.0f32
+
+    let too_deep: str = ""
+    for _ in 0..70 { too_deep.push("[") }
+    too_deep.push("0")
+    for _ in 0..70 { too_deep.push("]") }
+    let deep_res = try parse_bounded_json(std.bytes.of_str(too_deep).view_of())
+    assert deep_res is .Err(.MalformedJson { .. })
+}

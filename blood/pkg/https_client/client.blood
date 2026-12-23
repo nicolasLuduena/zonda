@@ -1,0 +1,779 @@
+// Security-hardened HTTPS/TLS/SSRF client over `https_shim.c` (libcurl + OpenSSL).
+//
+// Enforces:
+//  1. URL validation via `zonda.tools.{parse_validated_http_endpoint_url, parse_validated_download_url}`.
+//  2. Single DNS lookup -> SSRF validation of EVERY resolved IP via `zonda.tools.is_forbidden_endpoint_ip`
+//     -> exact-IP socket pinning (zero second DNS lookup; socket-level sockaddr verification).
+//  3. Strict TLS certificate & hostname verification (system CA roots by default; isolated custom
+//     PEM CA bundle for tests).
+//  4. No redirects, no environment proxies, strict response body & header byte caps, monotonic
+//     wall-clock timeout, and immediate cancellation (via `HttpsCancelFlag` and `scope_cancelled()`).
+//  5. Secret-safe diagnostics: every error message and HTTP non-2xx excerpt is redacted against
+//     caller `redactions` AND all sensitive request header values.
+namespace zonda.https_client
+
+const HTTPS_OK: i32 = 0
+const HTTPS_ERR_INVALID_ARG: i32 = 1
+const HTTPS_ERR_DNS: i32 = 2
+const HTTPS_ERR_DNS_EMPTY: i32 = 3
+const HTTPS_ERR_SSRF_BLOCKED: i32 = 4
+const HTTPS_ERR_TLS: i32 = 5
+const HTTPS_ERR_TIMEOUT: i32 = 6
+const HTTPS_ERR_PAYLOAD_TOO_LARGE: i32 = 7
+const HTTPS_ERR_CANCELLED: i32 = 8
+const HTTPS_ERR_CONNECT: i32 = 9
+const HTTPS_ERR_TRANSPORT: i32 = 10
+const HTTPS_ERR_OOM: i32 = 11
+const HTTPS_ERR_HEADERS_TOO_LARGE: i32 = 12
+
+const HTTPS_METHOD_GET: u32 = 0u32
+const HTTPS_METHOD_POST: u32 = 1u32
+const HTTPS_METHOD_PUT: u32 = 2u32
+
+const DNS_BUF_CAP: u64 = 16 * 1024
+const ERR_BUF_CAP: u64 = 512
+const HEADER_NAME_BUF_CAP: u64 = 1024
+const HEADER_VAL_BUF_CAP: u64 = 8192
+const POLL_SLICE_MS: u32 = 20u32
+const HTTP_ERROR_EXCERPT_MAX_BYTES: u64 = 512
+
+/// Thread-safe C23 libcurl/TLS FFI service (`https_shim.c`).
+pub shareable extern service HttpsFfi {
+    fn resolve_host(
+        host: [u8],
+        port: u16,
+        mut out_ips: [u8],
+        mut out_ips_len: u64,
+        mut err_buf: [u8],
+    ) -> i32 = "zonda_https_resolve_host"
+
+    fn cancel_new() -> u64 = "zonda_https_cancel_new"
+    fn cancel_retain(handle: u64) -> u64 = "zonda_https_cancel_retain"
+    fn cancel_signal(handle: u64) = "zonda_https_cancel_signal"
+    fn cancel_is_set(handle: u64) -> i32 = "zonda_https_cancel_is_set"
+    fn cancel_release(handle: u64) = "zonda_https_cancel_release"
+
+    fn req_start(
+        is_https: u32,
+        host: [u8],
+        port: u16,
+        pinned_ip: [u8],
+        path_query: [u8],
+        method: u32,
+        headers_blob: [u8],
+        body: [u8],
+        has_body: u32,
+        timeout_ms: u64,
+        max_response_bytes: u64,
+        ca_pem: [u8],
+        cancel_handle: u64,
+        mut out_handle: u64,
+        mut err_buf: [u8],
+    ) -> i32 = "zonda_https_req_start"
+
+    fn req_poll(
+        handle: u64,
+        wait_ms: u32,
+        mut out_done: u32,
+        mut err_buf: [u8],
+    ) -> i32 = "zonda_https_req_poll"
+
+    fn req_status(handle: u64) -> u16 = "zonda_https_req_status"
+    fn req_body_len(handle: u64) -> u64 = "zonda_https_req_body_len"
+    fn req_copy_body(handle: u64, mut dst: [u8]) -> u64 = "zonda_https_req_copy_body"
+    fn req_header_count(handle: u64) -> u64 = "zonda_https_req_header_count"
+    fn req_copy_header(
+        handle: u64,
+        idx: u64,
+        mut name_buf: [u8],
+        mut val_buf: [u8],
+        mut out_name_len: u64,
+        mut out_val_len: u64,
+    ) -> i32 = "zonda_https_req_copy_header"
+    fn req_destroy(handle: u64) = "zonda_https_req_destroy"
+}
+
+/// Controls which URL validation rule applies to an outbound request, matching Rust `HttpUrlMode`.
+@derive(Copy, Eq, Show)
+pub enum HttpUrlMode {
+    /// Manifest-configured submit/poll endpoint (forbids raw credentials and `${...}` in URL).
+    ManifestEndpoint
+    /// Poll endpoint with provider `{job_id}` filled in (forbids userinfo & SSRF, permits job_id).
+    PollWithJobId
+    /// Ephemeral presigned artifact download URL (forbids userinfo & SSRF, permits presigned query).
+    PresignedDownload
+}
+
+/// A single HTTP header pair.
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+impl std.Show for HttpHeader {
+    fn show(h: HttpHeader, mut out: str) {
+        out.push("HttpHeader { name: \"")
+        out.push(h.name)
+        out.push("\", value: ")
+        if zonda.tools.is_sensitive_key_name(h.name) {
+            out.push("\"[REDACTED]\"")
+        } else {
+            out.push("\"")
+            out.push(h.value)
+            out.push("\"")
+        }
+        out.push(" }")
+    }
+}
+
+/// Complete HTTP response returned by `send_http_request_raw`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+/// Outcome of `send_bounded_http_request*` (matching Rust `HttpTransferOutcome`).
+@derive(Eq, Show)
+pub enum HttpTransferOutcome {
+    Body(Vec<u8>)
+    Cancelled
+}
+
+/// Outcome of `send_http_request_raw`.
+@derive(Eq, Show)
+pub enum HttpResponseOutcome {
+    Response(HttpResponse)
+    Cancelled
+}
+
+/// TLS verification configuration. Defaults to system CA roots with strict peer + hostname checks.
+@derive(Eq, Show)
+pub struct TlsConfig {
+    /// Optional PEM-encoded CA certificate bundle. When `.Some(pem)`, trust is isolated strictly
+    /// to this CA bundle (no system CA fallback). When `.None`, system CA roots are used.
+    pub custom_ca_pem: Option<str> = .None
+}
+
+pub fn TlsConfig.system() -> TlsConfig {
+    TlsConfig { custom_ca_pem: .None }
+}
+
+pub fn TlsConfig.with_custom_ca_pem(pem: str) -> TlsConfig {
+    TlsConfig { custom_ca_pem: .Some(pem.clone()) }
+}
+
+/// Non-owning, copyable cancellation token borrowed from an `HttpsCancelFlag`.
+/// Passed to `send_bounded_http_request*` / `send_http_request_raw` without transferring
+/// ownership of the linear `HttpsCancelFlag`.
+@derive(Copy, Eq)
+pub struct HttpsCancelToken {
+    priv handle: u64
+}
+
+/// Thread-safe, ref-counted cancellation handle shared between a caller and an in-flight HTTPS
+/// request. Linear: callers must end every handle (and every `share()`d clone) with `close()`.
+pub linear struct HttpsCancelFlag {
+    priv handle: u64
+}
+
+pub fn HttpsCancelFlag.new() -> HttpsCancelFlag needs { HttpsFfi } {
+    HttpsCancelFlag { handle: HttpsFfi.cancel_new() }
+}
+
+pub fn HttpsCancelFlag.share(f: HttpsCancelFlag) -> HttpsCancelFlag needs { HttpsFfi } {
+    HttpsCancelFlag { handle: HttpsFfi.cancel_retain(f.handle) }
+}
+
+pub fn HttpsCancelFlag.token(f: HttpsCancelFlag) -> HttpsCancelToken {
+    HttpsCancelToken { handle: f.handle }
+}
+
+pub fn HttpsCancelFlag.cancel(f: HttpsCancelFlag) needs { HttpsFfi } {
+    HttpsFfi.cancel_signal(f.handle)
+}
+
+pub fn HttpsCancelFlag.is_cancelled(f: HttpsCancelFlag) -> bool needs { HttpsFfi } {
+    HttpsFfi.cancel_is_set(f.handle) != 0
+}
+
+pub fn HttpsCancelFlag.close(move f: HttpsCancelFlag) needs { HttpsFfi } {
+    let HttpsCancelFlag { handle } = f
+    HttpsFfi.cancel_release(handle)
+}
+
+pub fn HttpsCancelToken.is_cancelled(t: HttpsCancelToken) -> bool needs { HttpsFfi } {
+    HttpsFfi.cancel_is_set(t.handle) != 0
+}
+
+/// Full request descriptor for `send_http_request_raw` and `send_bounded_http_request_with_tls`.
+pub struct HttpRequest {
+    pub url: str
+    pub url_mode: HttpUrlMode = .ManifestEndpoint
+    pub method: zonda.tools.HttpMethod = .Get
+    pub headers: Vec<HttpHeader> = []
+    pub body: Option<Vec<u8>> = .None
+    pub timeout_ms: u64
+    pub max_response_bytes: u64
+    pub policy: zonda.tools.HttpEndpointPolicy
+    pub tls: TlsConfig = TlsConfig.system()
+    /// Resolved secrets to scrub from any error message or non-2xx response excerpt.
+    pub redactions: Vec<str> = []
+}
+
+/// Resolves header templates (`${secret:...}` and `${env:...}`), rejects CR/LF/NUL characters,
+/// and appends every resolved secret to `redactions`, matching Rust `resolve_headers`.
+pub fn resolve_headers(
+    headers: Map<str, str>,
+    secret_store: zonda.secrets.UserSecretStore,
+    env_lookup: |str| -> Option<str>,
+    mut redactions: Vec<str>,
+) -> Vec<HttpHeader> fails { HttpsError } {
+    let out: Vec<HttpHeader> = Vec.with_capacity(headers.len())
+    for k in zonda.doc.sorted_keys(headers) {
+        let .Some(raw_v) = headers.get_view_str(k) else { continue }
+        let (resolved, secrets) = try {
+            secret_store.resolve_template_tracking(raw_v, env_lookup)?
+        } catch {
+            se => fail .Secret(se),
+        }
+        if contains_header_ctl(resolved) {
+            fail .InvalidRequest {
+                reason: "resolved HTTP header value contains forbidden CR/LF/NUL characters",
+            }
+        }
+        push_unique_redactions(mut redactions, secrets)
+        out.push(HttpHeader { name: k.clone(), value: move resolved })
+    }
+    out
+}
+
+/// Validates outbound request headers: rejects HTTP framing headers (`Host`, `Content-Length`,
+/// `Transfer-Encoding`, `Connection`), invalid header token names, and CR/LF/NUL bytes.
+pub fn validate_request_headers(headers: Vec<HttpHeader>) fails { HttpsError } {
+    for h in headers {
+        let lower = ascii_lower(h.name)
+        if lower == "host"
+            || lower == "content-length"
+            || lower == "transfer-encoding"
+            || lower == "connection"
+        {
+            fail .InvalidRequest {
+                reason: "HTTP framing headers (Host, Content-Length, Transfer-Encoding, Connection) cannot be supplied by manifests",
+            }
+        }
+        if !is_valid_header_name(h.name) {
+            fail .InvalidRequest { reason: "invalid HTTP header name" }
+        }
+        if !is_valid_header_value(h.value) {
+            fail .InvalidRequest { reason: "invalid HTTP header value" }
+        }
+    }
+}
+
+/// Resolves `host:port` ONCE via OS DNS, validates EVERY returned IP address against
+/// `zonda.tools.is_forbidden_endpoint_ip(ip, policy)`, and returns the first validated IP literal
+/// (for exact-IP socket pinning with zero second DNS lookup).
+pub fn resolve_validated_ip(
+    host: str,
+    port: u16,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> str needs { HttpsFfi } fails { HttpsError } {
+    let host_bytes = std.bytes.of_str(host)
+    let ips_buf = alloc_zero_bytes(DNS_BUF_CAP)
+    let ips_len: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_CAP)
+
+    let rc = HttpsFfi.resolve_host(
+        host_bytes.view_of(),
+        port,
+        mut ips_buf.items.slice_mut(0, DNS_BUF_CAP),
+        mut ips_len,
+        mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+    )
+    if rc != HTTPS_OK {
+        let msg = c_err_string(err_buf.view_of())
+        if rc == HTTPS_ERR_SSRF_BLOCKED {
+            fail .SsrfBlocked { reason: "resolved endpoint IP address is blocked by SSRF policy" }
+        }
+        if rc == HTTPS_ERR_DNS_EMPTY {
+            fail .Transport { reason: "DNS resolution returned zero addresses for `$host`" }
+        }
+        fail .Transport { reason: "DNS resolution failed for `$host`: $msg" }
+    }
+
+    let raw_ips = slice_to_utf8_lossy(ips_buf.view_of(), ips_len)
+    let validated: Vec<str> = []
+    for line in raw_ips.split("\n") {
+        if line.is_empty() { continue }
+        let .Some(parsed_ip) = zonda.tools.parse_ip_addr(line) else {
+            fail .SsrfBlocked {
+                reason: "resolved endpoint IP address is blocked by SSRF policy",
+            }
+        }
+        if zonda.tools.is_forbidden_endpoint_ip(parsed_ip, policy) {
+            fail .SsrfBlocked {
+                reason: "resolved endpoint IP address is blocked by SSRF policy",
+            }
+        }
+        validated.push(line.clone())
+    }
+
+    if validated.is_empty() {
+        fail .Transport { reason: "DNS resolution returned zero addresses for `$host`" }
+    }
+    validated[0].clone()
+}
+
+/// Executes an outbound HTTP/HTTPS request using system CA roots and returns `Body(bytes)` on 2xx,
+/// `Cancelled` on cancellation, or fails with `HttpStatus` on non-2xx, matching Rust
+/// `send_bounded_http_request`.
+pub fn send_bounded_http_request(
+    req: HttpRequest,
+    cancel: Option<HttpsCancelToken>,
+) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
+    let sys_req = HttpRequest {
+        url: req.url.clone(),
+        url_mode: req.url_mode,
+        method: req.method,
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+        timeout_ms: req.timeout_ms,
+        max_response_bytes: req.max_response_bytes,
+        policy: req.policy,
+        tls: TlsConfig.system(),
+        redactions: req.redactions.clone(),
+    }
+    send_bounded_http_request_with_tls(sys_req, cancel)?
+}
+
+/// Executes an outbound HTTP/HTTPS request with explicit `TlsConfig` (e.g. custom test CA bundle),
+/// returning `Body(bytes)` on 2xx, `Cancelled` on cancellation, or failing with `HttpStatus`
+/// (with a secret-redacted <=512-byte body excerpt) on non-2xx, matching Rust
+/// `send_bounded_http_request_with_tls`.
+pub fn send_bounded_http_request_with_tls(
+    req: HttpRequest,
+    cancel: Option<HttpsCancelToken>,
+) -> HttpTransferOutcome needs { HttpsFfi } fails { HttpsError } {
+    let all_redactions = collect_all_redactions(req.headers, req.redactions)
+    match send_http_request_raw(req, cancel)? {
+        .Cancelled => .Cancelled,
+        .Response(resp) => {
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                let excerpt_len = std.num.min(resp.body.len(), HTTP_ERROR_EXCERPT_MAX_BYTES)
+                let raw_excerpt = slice_to_utf8_lossy(resp.body.view_of(), excerpt_len)
+                let safe_excerpt = zonda.secrets.redact_secrets_in_text(raw_excerpt, all_redactions)
+                fail .HttpStatus { status: resp.status, message: safe_excerpt }
+            }
+            .Body(resp.body)
+        },
+    }
+}
+
+/// Executes an outbound HTTP/HTTPS request enforcing all URL, DNS, SSRF, IP-pinning, TLS,
+/// redirect, proxy, byte-cap, timeout, cancellation, and secret-redaction invariants, and returns
+/// the full `{ status, headers, body }` response (including non-2xx statuses).
+pub fn send_http_request_raw(
+    req: HttpRequest,
+    cancel: Option<HttpsCancelToken>,
+) -> HttpResponseOutcome needs { HttpsFfi } fails { HttpsError } {
+    let all_redactions = collect_all_redactions(req.headers, req.redactions)
+
+    if is_cancelled_now(cancel) {
+        return .Cancelled
+    }
+    if req.timeout_ms == 0 {
+        fail .InvalidRequest { reason: "HTTP request timeout_ms must be greater than zero" }
+    }
+
+    // 1. Validate URL syntax, scheme, credentials, and static SSRF rules via `zonda.tools`.
+    let parsed = match req.url_mode {
+        .ManifestEndpoint => try {
+            zonda.tools.parse_validated_http_endpoint_url(req.url, req.policy)?
+        } catch {
+            te => fail map_tool_url_error(move te, all_redactions),
+        },
+        .PollWithJobId | .PresignedDownload => try {
+            zonda.tools.parse_validated_download_url(req.url, req.policy)?
+        } catch {
+            te => fail map_tool_url_error(move te, all_redactions),
+        },
+    }
+
+    // 2. Validate request headers before touching the network.
+    validate_request_headers(req.headers)?
+
+    // 3. Single DNS lookup -> SSRF-validate EVERY resolved IP -> select exact pinned IP.
+    let pinned_ip = try {
+        resolve_validated_ip(parsed.host, parsed.port, req.policy)?
+    } catch {
+        err => fail redact_https_error(move err, all_redactions),
+    }
+
+    if is_cancelled_now(cancel) {
+        return .Cancelled
+    }
+
+    // 4. Encode validated request headers into NUL-separated lines for C.
+    let headers_blob = encode_headers_blob(req.method, req.headers, req.body.is_some())
+    let empty_body: Vec<u8> = []
+    let (has_body, body_bytes) = match req.body {
+        .Some(b) => (1u32, b.clone()),
+        .None => (0u32, empty_body),
+    }
+    let empty_ca: Vec<u8> = []
+    let ca_bytes: Vec<u8> = match req.tls.custom_ca_pem {
+        .Some(pem) => {
+            if zonda.doc.is_blank(pem) {
+                fail .TlsError { reason: "custom TLS CA bundle cannot be empty" }
+            }
+            std.bytes.of_str(pem)
+        },
+        .None => empty_ca,
+    }
+    let cancel_raw: u64 = match cancel {
+        .Some(f) => f.handle,
+        .None => 0u64,
+    }
+    let method_code: u32 = match req.method {
+        .Get => HTTPS_METHOD_GET,
+        .Post => HTTPS_METHOD_POST,
+        .Put => HTTPS_METHOD_PUT,
+    }
+
+    let host_bytes = std.bytes.of_str(parsed.host)
+    let pinned_bytes = std.bytes.of_str(pinned_ip)
+    let pq_bytes = std.bytes.of_str(parsed.path_and_query)
+
+    let req_handle: u64 = 0
+    let err_buf = alloc_zero_bytes(ERR_BUF_CAP)
+    let start_rc = HttpsFfi.req_start(
+        if parsed.is_https { 1u32 } else { 0u32 },
+        host_bytes.view_of(),
+        parsed.port,
+        pinned_bytes.view_of(),
+        pq_bytes.view_of(),
+        method_code,
+        headers_blob.view_of(),
+        body_bytes.view_of(),
+        has_body,
+        req.timeout_ms,
+        req.max_response_bytes,
+        ca_bytes.view_of(),
+        cancel_raw,
+        mut req_handle,
+        mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+    )
+    if start_rc != HTTPS_OK {
+        if start_rc == HTTPS_ERR_CANCELLED {
+            return .Cancelled
+        }
+        let msg = c_err_string(err_buf.view_of())
+        fail map_c_error(start_rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
+    }
+
+    // Ensure the C request handle is always freed on every exit path.
+    defer HttpsFfi.req_destroy(req_handle)
+
+    // 5. Step curl_multi until complete, cancelled, or failed.
+    let done: u32 = 0
+    while done == 0u32 {
+        if is_cancelled_now(cancel) {
+            return .Cancelled
+        }
+        let poll_rc = HttpsFfi.req_poll(
+            req_handle,
+            POLL_SLICE_MS,
+            mut done,
+            mut err_buf.items.slice_mut(0, ERR_BUF_CAP),
+        )
+        if poll_rc != HTTPS_OK {
+            if poll_rc == HTTPS_ERR_CANCELLED {
+                return .Cancelled
+            }
+            let msg = c_err_string(err_buf.view_of())
+            fail map_c_error(poll_rc, msg, req.timeout_ms, req.max_response_bytes, all_redactions)
+        }
+    }
+
+    // 6. Copy status, bounded headers, and bounded body back to Blood.
+    let status = HttpsFfi.req_status(req_handle)
+    let body_len = HttpsFfi.req_body_len(req_handle)
+    let resp_body: Vec<u8> = if body_len > 0 {
+        let dst = alloc_zero_bytes(body_len)
+        let copied = HttpsFfi.req_copy_body(req_handle, mut dst.items.slice_mut(0, body_len))
+        if copied < body_len {
+            let trimmed: Vec<u8> = Vec.with_capacity(copied)
+            for i in 0..copied { trimmed.push(dst[i]) }
+            trimmed
+        } else {
+            dst
+        }
+    } else {
+        []
+    }
+
+    let hdr_count = HttpsFfi.req_header_count(req_handle)
+    let resp_headers: Vec<HttpHeader> = Vec.with_capacity(hdr_count)
+    let name_buf = alloc_zero_bytes(HEADER_NAME_BUF_CAP)
+    let val_buf = alloc_zero_bytes(HEADER_VAL_BUF_CAP)
+    for i in 0..hdr_count {
+        let nlen: u64 = 0
+        let vlen: u64 = 0
+        let hrc = HttpsFfi.req_copy_header(
+            req_handle,
+            i,
+            mut name_buf.items.slice_mut(0, HEADER_NAME_BUF_CAP),
+            mut val_buf.items.slice_mut(0, HEADER_VAL_BUF_CAP),
+            mut nlen,
+            mut vlen,
+        )
+        if hrc == HTTPS_OK {
+            resp_headers.push(HttpHeader {
+                name: slice_to_utf8_lossy(name_buf.view_of(), nlen),
+                value: slice_to_utf8_lossy(val_buf.view_of(), vlen),
+            })
+        }
+    }
+
+    .Response(HttpResponse {
+        status,
+        headers: resp_headers,
+        body: resp_body,
+    })
+}
+
+// ---- Internal helpers ----
+
+priv fn is_cancelled_now(cancel: Option<HttpsCancelToken>) -> bool needs { HttpsFfi } {
+    if std.tasks.scope_cancelled() {
+        return true
+    }
+    match cancel {
+        .Some(f) => f.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn collect_all_redactions(headers: Vec<HttpHeader>, redactions: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    push_unique_redactions(mut out, redactions)
+    for h in headers {
+        if h.value.is_empty() { continue }
+        let sensitive = zonda.tools.is_sensitive_key_name(h.name)
+            || zonda.tools.looks_like_raw_credential_value(h.value)
+        if sensitive {
+            push_unique_redactions(mut out, [h.value.clone()])
+            // Also extract bare token after "Bearer " / "Basic " so partial echoes are scrubbed too.
+            let lower_v = ascii_lower(h.value)
+            if lower_v.starts_with("bearer ") && h.value.len() > 7 {
+                let tok = "${h.value[7..h.value.len()]}"
+                if !tok.is_empty() {
+                    push_unique_redactions(mut out, [tok])
+                }
+            } else if lower_v.starts_with("basic ") && h.value.len() > 6 {
+                let tok = "${h.value[6..h.value.len()]}"
+                if !tok.is_empty() {
+                    push_unique_redactions(mut out, [tok])
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_headers_blob(
+    method: zonda.tools.HttpMethod,
+    headers: Vec<HttpHeader>,
+    has_body: bool,
+) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    let has_content_type = false
+    for h in headers {
+        if ascii_lower(h.name) == "content-type" {
+            has_content_type = true
+        }
+        buf.push_str(h.name)
+        if h.value.is_empty() {
+            buf.push_byte(';')
+        } else {
+            buf.push_str(": ")
+            buf.push_str(h.value)
+        }
+        buf.push_byte(0u8)
+    }
+    if has_body && !has_content_type {
+        buf.push_str("Content-Type: application/json")
+        buf.push_byte(0u8)
+    } else if !has_body && !has_content_type && (method is .Post) {
+        // Suppress libcurl's default `Content-Type: application/x-www-form-urlencoded` on bodyless POST.
+        buf.push_str("Content-Type:")
+        buf.push_byte(0u8)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn map_tool_url_error(move te: zonda.tools.ToolError, redactions: Vec<str>) -> HttpsError {
+    if te is .InvalidField { reason, .. } {
+        let safe_reason = zonda.secrets.redact_secrets_in_text(reason, redactions)
+        if safe_reason.contains("SSRF") || safe_reason.contains("loopback") {
+            return .SsrfBlocked { reason: safe_reason }
+        }
+    }
+    .Tool(te)
+}
+
+priv fn redact_https_error(move err: HttpsError, redactions: Vec<str>) -> HttpsError {
+    match err {
+        .InvalidRequest { reason } => {
+            .InvalidRequest { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+        },
+        .InvalidSecretRequest { reason } => {
+            .InvalidSecretRequest { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+        },
+        .SsrfBlocked { reason } => {
+            .SsrfBlocked { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+        },
+        .TlsError { reason } => {
+            .TlsError { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+        },
+        .HttpStatus { status, message } => {
+            .HttpStatus { status, message: zonda.secrets.redact_secrets_in_text(message, redactions) }
+        },
+        .Transport { reason } => {
+            .Transport { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+        },
+        .MalformedJson { detail } => {
+            .MalformedJson { detail: zonda.secrets.redact_secrets_in_text(detail, redactions) }
+        },
+        .InvalidUtf8 { detail } => {
+            .InvalidUtf8 { detail: zonda.secrets.redact_secrets_in_text(detail, redactions) }
+        },
+        other => other,
+    }
+}
+
+priv fn map_c_error(
+    rc: i32,
+    raw_msg: str,
+    timeout_ms: u64,
+    max_response_bytes: u64,
+    redactions: Vec<str>,
+) -> HttpsError {
+    let safe = zonda.secrets.redact_secrets_in_text(raw_msg, redactions)
+    if rc == HTTPS_ERR_SSRF_BLOCKED {
+        return .SsrfBlocked { reason: safe }
+    }
+    if rc == HTTPS_ERR_TLS {
+        return .TlsError { reason: safe }
+    }
+    if rc == HTTPS_ERR_TIMEOUT {
+        return .Timeout { timeout_ms }
+    }
+    if rc == HTTPS_ERR_PAYLOAD_TOO_LARGE {
+        return .PayloadTooLarge {
+            actual: max_response_bytes.saturating_add(1),
+            max: max_response_bytes,
+        }
+    }
+    if rc == HTTPS_ERR_HEADERS_TOO_LARGE {
+        return .Transport { reason: safe }
+    }
+    if rc == HTTPS_ERR_INVALID_ARG {
+        return .InvalidRequest { reason: safe }
+    }
+    .Transport { reason: safe }
+}
+
+priv fn contains_header_ctl(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates RFC 7230 HTTP header token characters (matching `http::header::HeaderName`).
+priv fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = is_ascii_alnum(b)
+            || b == '!'
+            || b == '#'
+            || b == '$'
+            || b == '%'
+            || b == '&'
+            || b == '\''
+            || b == '*'
+            || b == '+'
+            || b == '-'
+            || b == '.'
+            || b == '^'
+            || b == '_'
+            || b == '`'
+            || b == '|'
+            || b == '~'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Validates visible ASCII + HTAB/SP header value bytes (matching `http::header::HeaderValue`).
+priv fn is_valid_header_value(val: str) -> bool {
+    for i in 0..val.len() {
+        let b = val.byte(i)
+        let ok = b == 0x09u8 || (b >= 0x20u8 && b != 0x7Fu8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0u8) }
+    v
+}
+
+priv fn c_err_string(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0u8 {
+        n += 1
+    }
+    slice_to_utf8_lossy(buf, n)
+}
+
+priv fn slice_to_utf8_lossy(buf: [u8], len: u64) -> str {
+    let n = std.num.min(len, buf.len())
+    let raw = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        raw.push_byte(buf[i])
+    }
+    let strict: Option<str> = try {
+        .Some(std.bytes.to_str(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match strict {
+        .Some(s) => s,
+        .None => {
+            // Lossy ASCII fallback preserving printable ASCII and replacing non-ASCII bytes.
+            let out = std.bytes.Bytes.with_capacity(n)
+            for i in 0..n {
+                let b = buf[i]
+                if b < 0x80u8 {
+                    out.push_byte(b)
+                } else {
+                    out.push_byte(0xEFu8)
+                    out.push_byte(0xBFu8)
+                    out.push_byte(0xBDu8)
+                }
+            }
+            try { out.to_str()? } catch { std.Malformed { .. } => "\u{FFFD}" }
+        },
+    }
+}

@@ -21,7 +21,9 @@ pub struct JobProgram {
 
 /// Runs `p` to its end and answers what it printed, or `None` when `stopped` said so first.
 /// `report` gets the progress it announces. However this ends, every process of the program's
-/// group is gone: one left behind could still change the artifact after we checked it.
+/// group is gone: one left behind could still change the artifact after we checked it. A process
+/// that calls `setsid` leaves the group and lives on, as it does with the Rust daemon, which is why
+/// [[check_imported]] looks at the copy too.
 pub fn run_job_program(p: JobProgram, stopped: || -> bool, report: |f32| -> ()) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Process } fails { JobError } {
     let timeout_ns = p.timeout_ms * 1_000_000
     let until = std.sys.Clock.now().saturating_add(timeout_ns)
@@ -101,7 +103,7 @@ pub struct JobStderr {
 }
 
 pub fn JobStderr.new(secrets: Vec<str>) -> JobStderr {
-    JobStderr { secrets: secrets.clone(), line: std.bytes.Bytes.new(), cut: false, kept: std.bytes.Bytes.new(), full: false }
+    JobStderr { secrets: secret_forms(secrets), line: std.bytes.Bytes.new(), cut: false, kept: std.bytes.Bytes.new(), full: false }
 }
 
 pub fn JobStderr.take(mut s: JobStderr, bytes: [u8], report: |f32| -> ()) {
@@ -126,6 +128,8 @@ fn JobStderr.end_line(mut s: JobStderr, report: |f32| -> ()) {
         if s.cut || s.line.len() > room { drop_partial_secret(mut s.kept, s.secrets) }
         if s.line.len() < room { s.kept.push_str("\n") }
         s.full = s.line.len() + 1 >= room
+        // A secret of several lines may go on in what is dropped from here on.
+        if s.full { drop_partial_secret(mut s.kept, s.secrets) }
     }
     s.line.clear()
     s.cut = false
@@ -134,7 +138,25 @@ fn JobStderr.end_line(mut s: JobStderr, report: |f32| -> ()) {
 /// What the program said, at most [[MAX_JOB_STDERR_CAPTURE_BYTES]] of it and without secrets.
 pub fn JobStderr.finish(mut s: JobStderr, report: |f32| -> ()) -> str {
     if s.line.len() > 0 { s.end_line(report) }
-    zonda.secrets.redact_secrets_in_text(std.text.from_utf8_lossy(s.kept.view_of()).trim(), s.secrets)
+    // Trimming first could take the end off a secret, which then no longer looks like one.
+    let shown = zonda.secrets.redact_secrets_in_text(std.text.from_utf8_lossy(s.kept.view_of()), s.secrets)
+    "${shown.trim()}"
+}
+
+/// A shorter line of a secret says little, and its text may well occur elsewhere.
+const MIN_SECRET_LINE_BYTES: u64 = 8
+
+/// Everything to look for so that `secrets` don't show: each one as it is, without the blanks
+/// around it, as programs often print it, and line by line, as when a limit cut one of its lines.
+pub fn secret_forms(secrets: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for secret in secrets {
+        if secret.trim().is_empty() { continue }
+        out.push(secret.clone())
+        out.push("${secret.trim()}")
+        for line in secret.trim().split("\n") { if line.trim().len() >= MIN_SECRET_LINE_BYTES { out.push("${line.trim()}") } }
+    }
+    zonda.redact.normalize_secret_list(out)
 }
 
 /// Takes the start of a secret off the end of `text`, which was cut off there. Redaction looks for

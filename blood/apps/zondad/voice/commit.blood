@@ -30,9 +30,20 @@ struct VoiceTxOutcome {
     diff_raw_json: str
 }
 
-struct VoiceTxFailure {
-    err: VoiceError
-    rollback: bool
+enum VoiceTxReply {
+    /// The transaction ran; `replaced` is the provenance record it took the place of.
+    Done { outcome: VoiceTxOutcome, replaced: Option<zonda.tools.MediaProvenanceExt> },
+    /// The Rust daemon definitively refused the transaction; the new asset file can be removed.
+    Refused(VoiceError),
+    /// The answer was lost or unreadable; reload the project to see whether it committed.
+    Lost { reason: str },
+}
+
+struct VoiceProvenanceBuild {
+    body: str
+    placement: Option<VoicePlacementMeta>
+    read: zonda.tools.MediaProvenanceExt
+    entry: zonda.tools.MediaProvenanceEntry
 }
 
 /// Probes the synthesized audio artifact's exact duration in `zonda.time.Ticks` before touching
@@ -115,21 +126,31 @@ pub fn import_and_commit_audio_synth_artifact(
             zonda.secrets.now_rfc3339(),
         )?
     }
-    let (tx_body, placement_meta) = match prepared {
-        .Ok(pair) => pair,
+    let built = match prepared {
+        .Ok(built) => built,
         .Err(err) => {
             discard_job_file(created)
             fail err
         }
     }
 
-    let committed = try send_voice_tx(tx_body, rust)
+    let committed = send_voice_tx(built.body, rust)
     let tx_out = match committed {
-        .Ok(out) => out,
-        .Err(VoiceTxFailure { err, rollback }) => {
-            if rollback { discard_job_file(created) }
+        .Done { outcome, replaced } => VoiceTxOutcome {
+            base_revision: outcome.base_revision,
+            revision: restore_provenance(
+                spec.project_dir,
+                provenance_changes(built.read, replaced ?? built.read),
+                outcome.revision,
+                rust,
+            ),
+            diff_raw_json: outcome.diff_raw_json,
+        },
+        .Refused(err) => {
+            discard_job_file(created)
             fail err
-        }
+        },
+        .Lost { reason } => recover_lost_voice_commit(spec, imported, built.entry, reason, rust)?,
     }
 
     let job_id = "${LOCAL_JOB_ID_PREFIX}${spec.number}"
@@ -139,10 +160,10 @@ pub fn import_and_commit_audio_synth_artifact(
         asset_id: imported.id.clone(),
         relative_path: imported.asset_path.clone(),
         duration_ticks,
-        deliverable_id: match placement_meta { .Some(p) => .Some(p.deliverable_id.clone()), .None => .None },
-        composition_id: match placement_meta { .Some(p) => .Some(p.composition_id.clone()), .None => .None },
-        track_id: match placement_meta { .Some(p) => .Some(p.track_id.clone()), .None => .None },
-        clip_id: match placement_meta { .Some(p) => .Some(p.clip_id.clone()), .None => .None },
+        deliverable_id: match built.placement { .Some(p) => .Some(p.deliverable_id.clone()), .None => .None },
+        composition_id: match built.placement { .Some(p) => .Some(p.composition_id.clone()), .None => .None },
+        track_id: match built.placement { .Some(p) => .Some(p.track_id.clone()), .None => .None },
+        clip_id: match built.placement { .Some(p) => .Some(p.clip_id.clone()), .None => .None },
     }
     try { result.validate()? } catch { pe => fail .Proto(pe) }
 
@@ -162,7 +183,8 @@ pub fn import_and_commit_audio_synth_artifact(
     }
 }
 
-/// Builds the `/v1/projects/tx` JSON payload and optional placement metadata for a voiceover job.
+/// Builds the `/v1/projects/tx` JSON payload, optional placement metadata, and the provenance
+/// record/entry used so a lost answer can still verify and repair the commit.
 fn build_voice_commit_payload(
     spec: MediaJobSpec,
     voice: VoiceSynthJobSpec,
@@ -171,7 +193,7 @@ fn build_voice_commit_payload(
     duration_ticks: zonda.time.Ticks,
     redactions: Vec<str>,
     now: str,
-) -> (str, Option<VoicePlacementMeta>) fails { VoiceError } {
+) -> VoiceProvenanceBuild fails { VoiceError } {
     let sanitized_params = build_audio_synth_provenance_params(
         voice.request,
         voice.source_copy_doc_path,
@@ -188,11 +210,12 @@ fn build_voice_commit_payload(
         sanitized_params,
         asset_sha256: imported.sha256.clone(),
     }
-    let prov_json = try {
-        let record = zonda.tools.read_media_provenance_ext(project)? ?? zonda.tools.MediaProvenanceExt.default()
-        record.entries.insert(imported.id.clone(), entry)
+    let (read, prov_json) = try {
+        let read = zonda.tools.read_media_provenance_ext(project)? ?? zonda.tools.MediaProvenanceExt.default()
+        let record = read.clone()
+        record.entries.insert(imported.id.clone(), entry.clone())
         record.validate()?
-        record.to_json_str()
+        (read, record.to_json_str())
     } catch { te => fail .Plugin { message: te.message(), status: 400 } }
 
     let commands: Vec<zonda.proto.Command> = [
@@ -312,21 +335,78 @@ fn build_voice_commit_payload(
         w.finish()
     } catch { pe => fail .Proto(pe) }
 
-    if body.len() > MAX_TX_BYTES {
+    if body.len() > MAX_ASSET_TX_BYTES {
         fail .InvalidMediaToolRequest {
             reason: "the project's record of generated media is too large to add to",
         }
     }
-    (body, placement_meta)
+    VoiceProvenanceBuild { body, placement: placement_meta, read, entry }
+}
+
+/// Recovers a voice commit whose answer was lost or malformed: if the project now holds the
+/// transaction's asset, the commit succeeded and only provenance may still need repair.
+fn recover_lost_voice_commit(
+    spec: MediaJobSpec,
+    imported: zonda.doc.SmartMedia,
+    entry: zonda.tools.MediaProvenanceEntry,
+    reason: str,
+    rust: RustDaemon,
+) -> VoiceTxOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { VoiceError } {
+    let loaded = try zonda.doc.load_project_dir(spec.project_dir)
+    let after = match loaded {
+        .Ok(project) => project,
+        .Err(_) => fail .Transport { reason: reason.clone() },
+    }
+    if !after.media.contains(imported.id) { fail .Transport { reason: reason.clone() } }
+    let history = try zonda.engine.load_history_file(spec.project_dir, zonda.doc.ParseLimits.default())
+    let revision: u64 = match history {
+        .Ok(h) => h.revision,
+        .Err(_) => 0u64,
+    }
+    let provenance = try zonda.tools.read_media_provenance_ext(after)
+    let current = match provenance {
+        .Ok(record) => record ?? zonda.tools.MediaProvenanceExt.default(),
+        .Err(_) => zonda.tools.MediaProvenanceExt.default(),
+    }
+    let final_revision: u64 = if current.entries.lookup(imported.id) == .Some(entry.clone()) {
+        revision
+    } else {
+        restore_provenance(
+            spec.project_dir,
+            [ProvenanceChange { asset_id: imported.id.clone(), entry: .Some(entry.clone()) }],
+            revision,
+            rust,
+        )
+    }
+    let base_revision = if final_revision > 0 { final_revision - 1 } else { 0 }
+    let label = "Synthesize voiceover `${imported.id}` via `${spec.tool.id}`"
+    VoiceTxOutcome {
+        base_revision,
+        revision: final_revision,
+        diff_raw_json: voice_lost_diff_json(label, final_revision),
+    }
+}
+
+fn voice_lost_diff_json(label: str, revision: u64) -> str {
+    let base = if revision > 0 { revision - 1 } else { 0 }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("base_revision", base)
+    w.field_u64("revision", revision)
+    w.field_str("kind", "commit")
+    w.field_str("label", label)
+    w.key("ops")
+    w.begin_array()
+    w.end_array()
+    w.end_object()
+    w.finish()
 }
 
 /// Dispatches the atomic voiceover transaction to the Rust daemon's `/v1/projects/tx`.
-/// Fails with `(err, should_rollback)` where `should_rollback` is `true` only when the transaction
-/// was definitively rejected (4xx) so we never delete an asset that may have been committed.
 fn send_voice_tx(
     body: str,
     rust: RustDaemon,
-) -> VoiceTxOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { VoiceTxFailure } {
+) -> VoiceTxReply needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let limits = zonda.client.ClientTimeouts { headers_ms: COMMIT_MS, read_ms: COMMIT_MS, total_ms: COMMIT_MS }
     let sent = try zonda.client.http_exchange(
         .Some(zonda.client.LoopbackEndpoint { host: .Ipv4, port: rust.port }),
@@ -343,18 +423,32 @@ fn send_voice_tx(
             if answer.status == 200 {
                 let parsed = try parse_tx_response(answer.body)
                 return match parsed {
-                    .Ok(out) => out,
-                    .Err(err) => fail VoiceTxFailure { err, rollback: false },
+                    .Ok(outcome) => {
+                        let c = std.json.Cursor.new(answer.body)
+                        let replaced: Option<zonda.tools.MediaProvenanceExt> = try replaced_provenance(c)
+                        .Done { outcome, replaced }
+                    }
+                    .Err(err) => .Lost { reason: voice_error_reason(err) },
                 }
             }
             let c = std.json.Cursor.new(answer.body)
             let reason = c.str_or("error", "") ?? "the project change was refused"
             if answer.status < 500 {
-                fail VoiceTxFailure { err: .Engine { message: reason }, rollback: true }
+                .Refused(.Engine { message: reason })
+            } else {
+                .Lost { reason }
             }
-            fail VoiceTxFailure { err: .Transport { reason }, rollback: false }
         }
-        .Err(e) => fail VoiceTxFailure { err: .Transport { reason: e.message() }, rollback: false },
+        .Err(e) => .Lost { reason: e.message() },
+    }
+}
+
+/// The bare reason of a voice error without its display prefix, for wrapping in a lost-commit
+/// transport failure later.
+fn voice_error_reason(err: VoiceError) -> str {
+    match err {
+        .Transport { reason } => reason.clone(),
+        other => other.message(),
     }
 }
 

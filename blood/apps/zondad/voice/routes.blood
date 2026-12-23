@@ -24,16 +24,6 @@ pub enum VoicePlan {
     Start(MediaJobSpec),
 }
 
-/// Returns the effective HTTP endpoint policy for loading tool manifests (`ZT_LOOPBACK=1` enables
-/// loopback HTTP endpoints exclusively for integration tests, matching Rust replay contract).
-pub fn effective_voice_http_policy() -> zonda.tools.HttpEndpointPolicy needs { std.sys.Env } {
-    if (std.sys.Env.var("ZT_LOOPBACK") ?? "") == "1" {
-        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
-    } else {
-        zonda.tools.HttpEndpointPolicy.strict()
-    }
-}
-
 /// Discovers all valid `MediaToolManifest`s in precedence order (built-in -> `config_dir/plugins`
 /// -> `project_dir/plugins`, where later overrides earlier by `tool.id`).
 pub fn discover_media_tools(
@@ -70,7 +60,7 @@ pub fn resolve_audio_synth_tool(
     match tool_id {
         .Some(tid) => {
             let .Some(found) = all.lookup(tid) else {
-                fail .Plugin { message: "media tool not found: ${tid}", status: 404 }
+                fail .Plugin { message: "media tool `${tid}` not found", status: 404 }
             }
             if !(found.kind is .AudioSynth) {
                 fail .InvalidMediaToolRequest {
@@ -169,8 +159,9 @@ pub fn plan_voice_call(
     body: [u8],
     folders: PluginFolders,
     default_config_dir: Option<str>,
-) -> VoicePlan needs { std.sys.Env, std.sys.Fs } {
-    let planned = try plan_voice_inner(body, folders, default_config_dir)
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> VoicePlan needs { std.sys.Fs } {
+    let planned = try plan_voice_inner(body, folders, default_config_dir, policy)
     match planned {
         .Ok(plan) => plan,
         .Err(err) => .Refuse(err.to_reply()),
@@ -181,7 +172,8 @@ fn plan_voice_inner(
     body: [u8],
     folders: PluginFolders,
     default_config_dir: Option<str>,
-) -> VoicePlan needs { std.sys.Env, std.sys.Fs } fails { VoiceError } {
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> VoicePlan needs { std.sys.Fs } fails { VoiceError } {
     let daemon_req = decode_audio_synth_daemon_request(body)?
     let request = daemon_req.request
     try { request.validate()? } catch { pe => fail .Proto(pe) }
@@ -221,7 +213,6 @@ fn plan_voice_inner(
         }
     }
 
-    let policy = effective_voice_http_policy()
     let resolved_tool = resolve_audio_synth_tool(request.tool_id, config_dir, canonical_dir, policy)?
 
     // Fail fast on invalid timeline placement before running any tool or handing off to Rust.
@@ -287,6 +278,7 @@ fn Front.ask_voice_synth(mut f: Front, i: u64, move request: Request) needs { st
         body,
         folders: f.media.folders.clone(),
         default_config_dir: f.default_config_dir.clone(),
+        policy: f.http_policy,
     })
     f.clients[i].request = .Some(move request)
 }
@@ -301,12 +293,14 @@ fn Front.voice_planned(mut f: Front, i: u64, plan: VoicePlan) needs { std.sys.Cl
         .Start(planned) => {
             let spec = planned.clone()
             if f.stopping { f.answer(i, Reply.error(503, "the daemon is stopping")); return }
+            if f.deleting(spec.project_dir) { f.answer(i, Reply.error(409, "project `${spec.project_dir}` is being deleted")); return }
             f.media.folders.remember(spec.project_dir, spec.config_dir)
             spec.caller = f.name(i)
             let added = try f.media.store.add(mut spec, zonda.secrets.now_rfc3339())
             match added {
                 .Ok(record) => {
                     f.clients[i].request = .None
+                    f.follow_job(record.project_dir)
                     f.media.queue.push(spec)
                     f.tell_job(record, 0)
                 }

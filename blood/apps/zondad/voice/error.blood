@@ -9,7 +9,7 @@ namespace zondad
 pub enum VoiceError {
     InvalidMediaToolRequest { reason: str }
     InvalidSecretRequest { reason: str }
-    MissingSecretReference { key: str }
+    MissingSecretReference { reference: str }
     MediaToolTimeout { tool_id: str, timeout_ms: u64 }
     MediaToolOutputTooLarge { tool_id: str, max_bytes: u64 }
     PayloadTooLarge { actual: u64, max: u64 }
@@ -49,10 +49,13 @@ pub fn sanitize_audio_synth_error(err: VoiceError, sanitized: str) -> VoiceError
 /// Redacts any known secret values from `err` and applies `sanitize_audio_synth_error` so neither
 /// `MediaJobState.Failed` nor the HTTP error response can ever leak a secret.
 pub fn redact_and_sanitize_audio_synth_error(err: VoiceError, redactions: Vec<str>) -> VoiceError {
+    if err is .Transport { reason } {
+        return .Transport { reason: zonda.secrets.redact_secrets_in_text(reason, redactions) }
+    }
+    if err is .Cancelled { return .Transport { reason: "audio_synth job was cancelled" } }
     let raw = err.message()
     let sanitized = zonda.secrets.redact_secrets_in_text(raw, redactions)
     let cleaned = sanitize_audio_synth_error(err, sanitized)
-    // Also scrub messages of retained structured variants in case a dynamic message carried a secret.
     match cleaned {
         .InvalidMediaToolRequest { reason } => .InvalidMediaToolRequest {
             reason: zonda.secrets.redact_secrets_in_text(reason, redactions),
@@ -82,7 +85,8 @@ pub fn VoiceError.status(e: VoiceError) -> u16 {
     match e {
         .PayloadTooLarge { .. } | .MediaToolOutputTooLarge { .. } => 413,
         .MediaToolTimeout { .. } => 504,
-        .TooManyActiveMediaJobs { .. } | .Cancelled => 409,
+        .TooManyActiveMediaJobs { .. } => 409,
+        .Cancelled => 500,
         .Doc(de) => match de {
             .FileTooLarge { .. } => 413,
             .Io { kind, .. } if kind == "NotFound" => 404,
@@ -108,10 +112,10 @@ pub fn VoiceError.status(e: VoiceError) -> u16 {
 pub fn VoiceError.message(e: VoiceError) -> str {
     match e {
         .InvalidMediaToolRequest { reason } => "invalid media tool request: ${reason}",
-        .InvalidSecretRequest { reason } => "invalid secret request: ${reason}",
-        .MissingSecretReference { key } => "missing required secret reference `${key}`",
-        .MediaToolTimeout { tool_id, timeout_ms } => "media tool `${tool_id}` timed out after ${timeout_ms}ms",
-        .MediaToolOutputTooLarge { tool_id, max_bytes } => "media tool `${tool_id}` output exceeded ${max_bytes} bytes",
+        .InvalidSecretRequest { reason } => "invalid secret store request: ${reason}",
+        .MissingSecretReference { reference } => "missing referenced secret `${reference}`",
+        .MediaToolTimeout { tool_id, timeout_ms } => "media tool `${tool_id}` timed out after ${timeout_ms} ms",
+        .MediaToolOutputTooLarge { tool_id, max_bytes } => "media tool `${tool_id}` output exceeded maximum limit of ${max_bytes} bytes",
         .PayloadTooLarge { actual, max } => "request payload exceeds maximum allowed size (${actual} bytes > ${max} bytes)",
         .TooManyActiveMediaJobs { limit } => "too many active media jobs (limit ${limit})",
         .Doc(de) => de.message(),
@@ -120,16 +124,16 @@ pub fn VoiceError.message(e: VoiceError) -> str {
         .Media { message, .. } => message.clone(),
         .Plugin { message, .. } => message.clone(),
         .MediaToolFailed { tool_id, exit_code, stderr } => {
-            let code_str = match exit_code { .Some(c) => "${c}", .None => "signal" }
+            let status_str = match exit_code { .Some(c) => "Some(${c})", .None => "None" }
             if stderr.is_empty() {
-                "media tool `${tool_id}` failed with exit ${code_str}"
+                "media tool `${tool_id}` exited with status ${status_str}: "
             } else {
-                "media tool `${tool_id}` failed with exit ${code_str}: ${stderr}"
+                "media tool `${tool_id}` exited with status ${status_str}: ${stderr}"
             }
         }
         .Io { path, detail, .. } => "I/O error at ${path}: ${detail}",
-        .Cancelled => "audio_synth job was cancelled",
-        .Transport { reason } => reason.clone(),
+        .Cancelled => "transport error: audio_synth job was cancelled",
+        .Transport { reason } => "transport error: ${reason}",
     }
 }
 
