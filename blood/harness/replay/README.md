@@ -75,12 +75,13 @@ When `--left-out` is set:
 1. Tests listed in [`skip.tsv`](./skip.tsv) (23 daemon tests) are skipped via
    `--skip <test_name>`.
 2. For daemon runs, [`replay-adapt.patch`](./replay-adapt.patch) is applied with `--fuzz=0` to
-   fresh scratch copies of `zonda-mock-acp` and the eight affected daemon test files (saving 23
+   fresh scratch copies of `zonda-mock-acp` and the nine affected daemon test files (saving 24
    tests from the skip list: allowing the 40 kept MCP tools, leaving the brand kit step out of two
    whole agent turns, rewriting the export jobs WS test without PDF, rewriting the built-in-effects
    half of the shader reload test, leaving the dropped brand kit and social copy tools out of the MCP
-   plugin test, and planting test secrets through `/v1/secrets/set` instead of
-   `/v1/external-mcp/upsert`). If any hunk no longer fits, `run` stops immediately with exit code 2.
+   plugin test, looking for a refused brand kit among all plugins, and planting test secrets through
+   `/v1/secrets/set` instead of `/v1/external-mcp/upsert`). If any hunk no longer fits, `run` stops
+   immediately with exit code 2.
 3. For CLI runs, [`cli-adapt.patch`](./cli-adapt.patch) is applied with `--fuzz=0` to fresh scratch
    copies of the two CLI test files affected by left-out features, rewriting the multi-page export
    test without PDF (#212) and the WGSL render-frame test with a built-in effect (#209). The
