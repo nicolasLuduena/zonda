@@ -1,0 +1,435 @@
+// Unit and security tests for `effect_gate.blood` (`EffectPolicy`, 6 exact built-in WGSL
+// digests + kinds, legacy 0.2.0/0.3.0 transitions, arbitrary shader IDs, forged sha256 rejection,
+// file-stored shader rejection, and custom shader skipping as if absent).
+namespace zonda.doc
+
+priv fn eg_media(id: str, kind: MediaKind, path: str) -> SmartMedia {
+    SmartMedia {
+        id: id.clone(),
+        kind,
+        storage: .CopiedAsset,
+        asset_path: path.clone(),
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        size_bytes: 256,
+        width: 128,
+        height: 96,
+        duration: if kind is .Video { .Some(zonda.time.Ticks.from_millis(3_000) ?? zonda.time.ZERO) } else { .None },
+    }
+}
+
+priv fn eg_wgsl_by_digest(digest: str, kind: str) -> str {
+    zonda.data.builtin_effect_wgsl_by_digest(digest, kind) ?? ""
+}
+
+test "effect_gate: all 6 zonda.data built-in effects classify by recomputed SHA-256 and kind" {
+    let entries = zonda.data.builtin_effects()
+    assert entries.len() == 6
+
+    let saw_color_grade = false
+    let saw_vignette = false
+    let saw_crossfade_cur = false
+    let saw_crossfade_leg = false
+    let saw_wipe_cur = false
+    let saw_wipe_leg = false
+
+    for entry in entries {
+        let kind: ShaderKind = if entry.kind == "filter" { .Filter } else { .Transition }
+        assert sha256_bytes(entry.wgsl) == entry.sha256
+
+        // Give it an arbitrary shader id and omit stored sha256: classification still succeeds.
+        let asset = ShaderAsset {
+            id: "arbitrary-id-${entry.id}-${entry.version}",
+            name: "Renamed Built-in",
+            kind,
+            source: .Inline { wgsl: entry.wgsl.clone() },
+            sha256: .None,
+            params: [],
+        }
+        let .Some(classified) = classify_builtin_shader(asset) else { assert false }
+        assert classified.name() == entry.id
+        assert classified.kind() == kind
+
+        // Wrong ShaderKind MUST fail classification even with exact built-in WGSL bytes!
+        let wrong_kind: ShaderKind = match kind {
+            .Filter => .Transition,
+            .Transition => .Filter,
+        }
+        let wrong_kind_asset = ShaderAsset {
+            id: entry.id.clone(),
+            name: "Wrong Kind",
+            kind: wrong_kind,
+            source: .Inline { wgsl: entry.wgsl.clone() },
+            sha256: .Some(entry.sha256.clone()),
+            params: [],
+        }
+        assert classify_builtin_shader(wrong_kind_asset).is_none()
+
+        // File-stored shader is NEVER built-in, even with matching id and stored sha256!
+        let file_asset = ShaderAsset {
+            id: entry.id.clone(),
+            name: "File Backed",
+            kind,
+            source: .AssetFile { path: "assets/shaders/${entry.id}.wgsl" },
+            sha256: .Some(entry.sha256.clone()),
+            params: [],
+        }
+        assert classify_builtin_shader(file_asset).is_none()
+
+        // Even 1 extra whitespace byte makes inline WGSL custom (rejected)!
+        let modified_asset = ShaderAsset {
+            id: entry.id.clone(),
+            name: "Tweaked",
+            kind,
+            source: .Inline { wgsl: "${entry.wgsl} " },
+            sha256: .Some(entry.sha256.clone()), // Forged stored sha256 must be ignored!
+            params: [],
+        }
+        assert classify_builtin_shader(modified_asset).is_none()
+
+        if entry.sha256 == BUILTIN_COLOR_GRADE_SHA256 { saw_color_grade = true }
+        if entry.sha256 == BUILTIN_VIGNETTE_SHA256 { saw_vignette = true }
+        if entry.sha256 == BUILTIN_CROSSFADE_SHA256 { saw_crossfade_cur = true }
+        if entry.sha256 == BUILTIN_CROSSFADE_LEGACY_020_SHA256 { saw_crossfade_leg = true }
+        if entry.sha256 == BUILTIN_WIPE_HORIZONTAL_SHA256 { saw_wipe_cur = true }
+        if entry.sha256 == BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256 { saw_wipe_leg = true }
+    }
+
+    assert saw_color_grade
+    assert saw_vignette
+    assert saw_crossfade_cur
+    assert saw_crossfade_leg
+    assert saw_wipe_cur
+    assert saw_wipe_leg
+}
+
+test "effect_gate: static layer filters under EffectPolicy.Built_in skip custom and file shaders" {
+    let project = Project.new("Static Gate", "2026-12-23T00:00:00Z")?
+    project.media.insert("img-1", eg_media("img-1", .Image, "assets/img-1.png"))
+    project.compositions.insert("c1", Composition {
+        id: "c1",
+        name: "Static",
+        body: .Static {
+            pages: [
+                Page {
+                    id: "p1",
+                    name: "P1",
+                    width: 128,
+                    height: 96,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    layers: [
+                        Layer {
+                            id: "l-mixed",
+                            name: "Mixed Filters",
+                            visible: true,
+                            locked: false,
+                            opacity: 1.0f32,
+                            transform: Transform2D.identity(),
+                            content: .Image { media_id: "img-1" },
+                        },
+                        Layer {
+                            id: "l-custom-only",
+                            name: "Custom Only",
+                            visible: true,
+                            locked: false,
+                            opacity: 1.0f32,
+                            transform: Transform2D.identity(),
+                            content: .Image { media_id: "img-1" },
+                        },
+                    ],
+                },
+            ],
+        },
+    })
+
+    let color_grade_wgsl = eg_wgsl_by_digest(BUILTIN_COLOR_GRADE_SHA256, "filter")
+    let custom_wgsl = "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+
+    let ext = AppliedShaderEffectsExt.default()
+    // Built-in shader stored under an arbitrary id without stored sha256.
+    ext.shaders.insert("my-grade-alias", ShaderAsset {
+        id: "my-grade-alias",
+        name: "Renamed Color Grade",
+        kind: .Filter,
+        source: .Inline { wgsl: color_grade_wgsl },
+        sha256: .None,
+        params: [
+            ShaderParamSpec {
+                name: "brightness",
+                slot: 1u8,
+                component: 0u8,
+                default: .Float(0.25f32),
+                min: .Some(-1.0f32),
+                max: .Some(1.0f32),
+            },
+        ],
+    })
+    // Custom inline shader pretending to have id "vignette".
+    ext.shaders.insert("vignette", ShaderAsset {
+        id: "vignette",
+        name: "Spoofed Vignette",
+        kind: .Filter,
+        source: .Inline { wgsl: custom_wgsl },
+        sha256: .None,
+        params: [],
+    })
+    // File-stored shader pretending to have built-in color-grade sha256.
+    ext.shaders.insert("file-grade", ShaderAsset {
+        id: "file-grade",
+        name: "File Grade",
+        kind: .Filter,
+        source: .AssetFile { path: "assets/shaders/grade.wgsl" },
+        sha256: .Some(BUILTIN_COLOR_GRADE_SHA256),
+        params: [],
+    })
+
+    let layer_map: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    layer_map.insert("l-mixed", [
+        ShaderFilterBinding { id: "b-spoof", shader_id: "vignette", enabled: true, params: Map.new() },
+        ShaderFilterBinding { id: "b-builtin", shader_id: "my-grade-alias", enabled: true, params: Map.new() },
+        ShaderFilterBinding { id: "b-file", shader_id: "file-grade", enabled: true, params: Map.new() },
+    ])
+    layer_map.insert("l-custom-only", [
+        ShaderFilterBinding { id: "b-custom-only", shader_id: "vignette", enabled: true, params: Map.new() },
+    ])
+    let page_map: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    page_map.insert("p1", move layer_map)
+    ext.layer_filters.insert("c1", move page_map)
+    write_shader_effects_ext(mut project, ext)?
+
+    // Policy .All keeps all 3 filters on l-mixed and 1 filter on l-custom-only.
+    let all_res = eval_static_composition_with_policy(project, "c1", .All)?
+    assert all_res.skipped_effects.is_empty()
+    match all_res.scene.layers[0] {
+        .Filtered(f) => assert f.filters.len() == 3,
+        _ => assert false,
+    }
+    match all_res.scene.layers[1] {
+        .Filtered(f) => assert f.filters.len() == 1,
+        _ => assert false,
+    }
+
+    // Policy .Built_in keeps ONLY b-builtin (with raw WGSL stripped!), unwraps l-custom-only as
+    // if absent, and reports all 3 skipped effects.
+    let bi_res = eval_static_composition_with_policy(project, "c1", .Built_in)?
+    assert bi_res.skipped_effects.len() == 3
+    assert bi_res.skipped_effects[0] == SkippedEffect {
+        role: .LayerFilter,
+        binding_id: "b-spoof",
+        shader_id: "vignette",
+        kind: .Filter,
+    }
+    assert bi_res.skipped_effects[1] == SkippedEffect {
+        role: .LayerFilter,
+        binding_id: "b-file",
+        shader_id: "file-grade",
+        kind: .Filter,
+    }
+    assert bi_res.skipped_effects[2] == SkippedEffect {
+        role: .LayerFilter,
+        binding_id: "b-custom-only",
+        shader_id: "vignette",
+        kind: .Filter,
+    }
+
+    match bi_res.scene.layers[0] {
+        .Filtered(f) => {
+            assert f.filters.len() == 1
+            let pass = f.filters[0]
+            assert pass.binding_id == "b-builtin"
+            assert pass.builtin_effect == .Some(.ColorGrade)
+            assert pass.builtin_effect_name() == .Some("color-grade")
+            // Raw WGSL text from the project is NEVER forwarded to the renderer!
+            assert pass.source == .Inline { wgsl: "" }
+            let .Some(resolved) = pass.to_builtin_pass() else { assert false }
+            assert resolved.effect == .ColorGrade
+            assert resolved.effect_name == "color-grade"
+            assert resolved.uniform_params[1][0] == 0.25f32
+        },
+        _ => assert false,
+    }
+    // Custom-only layer is unwrapped directly to .Image as if the filter binding was absent!
+    assert bi_res.scene.layers[1] is .Image(_)
+}
+
+test "effect_gate: timed transitions admit 0.2.0/0.3.0 legacy digests and skip custom transitions as absent" {
+    let project = Project.new("Timed Gate", "2026-12-23T00:00:00Z")?
+    project.media.insert("img-a", eg_media("img-a", .Image, "assets/a.png"))
+    project.media.insert("img-b", eg_media("img-b", .Image, "assets/b.png"))
+
+    let ms500 = zonda.time.Ticks.from_millis(500)?
+    let ms1500 = zonda.time.Ticks.from_millis(1_500)?
+    let ms2000 = zonda.time.Ticks.from_millis(2_000)?
+    let rate1 = zonda.time.Rational.new(1, 1)?
+
+    project.compositions.insert("ct", Composition {
+        id: "ct",
+        name: "Timed",
+        body: .Timed {
+            timeline: Timeline {
+                width: 128,
+                height: 96,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: ms2000,
+                tracks: [
+                    Track {
+                        id: "ta",
+                        name: "A",
+                        kind: .Overlay,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "ca",
+                                name: "A",
+                                media_id: "img-a",
+                                timeline_in: zonda.time.ZERO,
+                                duration: ms1500,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate1,
+                                opacity: 1.0f32,
+                                transform: Transform2D.identity(),
+                            },
+                        ],
+                    },
+                    Track {
+                        id: "tb",
+                        name: "B",
+                        kind: .Overlay,
+                        visible: true,
+                        clips: [
+                            Clip {
+                                id: "cb",
+                                name: "B",
+                                media_id: "img-b",
+                                timeline_in: ms500,
+                                duration: ms1500,
+                                source_in: zonda.time.ZERO,
+                                playback_rate: rate1,
+                                opacity: 1.0f32,
+                                transform: Transform2D.identity(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    })
+
+    // 1. Legacy 0.2.0/0.3.0 crossfade and wipe digests are admitted under .Built_in!
+    for legacy_pair in [
+        (BUILTIN_CROSSFADE_LEGACY_020_SHA256, "crossfade", BuiltinEffect.Crossfade),
+        (BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256, "wipe-horizontal", BuiltinEffect.WipeHorizontal),
+    ] {
+        let p = project.clone()
+        let ext = AppliedShaderEffectsExt.default()
+        ext.shaders.insert("legacy-tr", ShaderAsset {
+            id: "legacy-tr",
+            name: "Old Built-in",
+            kind: .Transition,
+            source: .Inline { wgsl: eg_wgsl_by_digest(legacy_pair.0, "transition") },
+            sha256: .None,
+            params: [],
+        })
+        ext.transitions.insert("ct", [
+            ClipTransitionBinding {
+                id: "tr-1",
+                from_track_id: "ta",
+                from_clip_id: "ca",
+                to_track_id: "tb",
+                to_clip_id: "cb",
+                shader_id: "legacy-tr",
+                enabled: true,
+                params: Map.new(),
+            },
+        ])
+        write_shader_effects_ext(mut p, ext)?
+
+        let res = eval_with_policy(p, "ct", zonda.time.Ticks.from_millis(1_000)?, .Built_in)?
+        assert res.skipped_effects.is_empty()
+        assert res.frame.layers.len() == 1
+        match res.frame.layers[0] {
+            .Transition(tr) => {
+                assert tr.shader.builtin_effect == .Some(legacy_pair.2)
+                assert tr.shader.builtin_effect_name() == .Some(legacy_pair.1.clone())
+                assert tr.shader.source == .Inline { wgsl: "" }
+                let .Some(bp) = tr.shader.to_builtin_pass() else { assert false }
+                assert bp.effect_name == legacy_pair.1
+            },
+            _ => assert false,
+        }
+    }
+
+    // 2. Custom transition + built-in clip filter on clip-a: under .Built_in, transition is
+    // skipped as if absent (so BOTH clip-a filtered and clip-b raw appear in painter's order!).
+    let p_custom = project.clone()
+    let ext_custom = AppliedShaderEffectsExt.default()
+    ext_custom.shaders.insert("my-vignette", ShaderAsset {
+        id: "my-vignette",
+        name: "Built-in Vignette",
+        kind: .Filter,
+        source: .Inline { wgsl: eg_wgsl_by_digest(BUILTIN_VIGNETTE_SHA256, "filter") },
+        sha256: .None,
+        params: [],
+    })
+    ext_custom.shaders.insert("crossfade", ShaderAsset {
+        id: "crossfade",
+        name: "Custom Spoofed Crossfade",
+        kind: .Transition,
+        source: .Inline { wgsl: "@fragment fn fs_transition() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }" },
+        sha256: .None,
+        params: [],
+    })
+    let clip_map: Map<str, Vec<ShaderFilterBinding>> = Map.new()
+    clip_map.insert("ca", [
+        ShaderFilterBinding { id: "fx-vig", shader_id: "my-vignette", enabled: true, params: Map.new() },
+    ])
+    let tr_map: Map<str, Map<str, Vec<ShaderFilterBinding>>> = Map.new()
+    tr_map.insert("ta", move clip_map)
+    ext_custom.clip_filters.insert("ct", move tr_map)
+    ext_custom.transitions.insert("ct", [
+        ClipTransitionBinding {
+            id: "tr-custom",
+            from_track_id: "ta",
+            from_clip_id: "ca",
+            to_track_id: "tb",
+            to_clip_id: "cb",
+            shader_id: "crossfade",
+            enabled: true,
+            params: Map.new(),
+        },
+    ])
+    write_shader_effects_ext(mut p_custom, ext_custom)?
+
+    // Under .All: single Transition layer.
+    let all_out = eval_with_policy(p_custom, "ct", zonda.time.Ticks.from_millis(1_000)?, .All)?
+    assert all_out.skipped_effects.is_empty()
+    assert all_out.frame.layers.len() == 1
+    assert all_out.frame.layers[0] is .Transition(_)
+
+    // Under .Built_in: transition skipped as absent, leaving [Filtered(ca, vignette), Image(cb)].
+    let bi_out = eval_with_policy(p_custom, "ct", zonda.time.Ticks.from_millis(1_000)?, .Built_in)?
+    assert bi_out.skipped_effects.len() == 1
+    assert bi_out.skipped_effects[0] == SkippedEffect {
+        role: .Transition,
+        binding_id: "tr-custom",
+        shader_id: "crossfade",
+        kind: .Transition,
+    }
+    assert bi_out.frame.layers.len() == 2
+    match bi_out.frame.layers[0] {
+        .Filtered(f) => {
+            assert f.filters.len() == 1
+            assert f.filters[0].builtin_effect == .Some(.Vignette)
+            assert f.filters[0].source == .Inline { wgsl: "" }
+            match f.source {
+                .Image(img) => assert img.layer_id == "ca",
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match bi_out.frame.layers[1] {
+        .Image(img) => assert img.layer_id == "cb",
+        _ => assert false,
+    }
+}
