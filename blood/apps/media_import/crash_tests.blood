@@ -1,0 +1,575 @@
+/// Relink and consolidate that fail or are stopped at every single step: the project and the media
+/// files stay whole.
+///
+/// `media_import.c` counts each operation that touches the disk (and each read of a source), and
+/// `FaultFs` counts the ones of the engine's commit with the same counter. A test repeats the same
+/// work with the fault at step 1, 2, 3, .. until a run gets by without reaching it.
+/// `harness/relink/run` does the same with a real SIGKILL.
+namespace media_import
+
+const FAULT_ONCE: i32 = 1
+const FAULT_CRASH: i32 = 2
+const FAULT_CORRUPT: i32 = 3
+
+const OP_MKDIR: i32 = 1
+const OP_CREATE: i32 = 2
+const OP_READ: i32 = 3
+const OP_WRITE: i32 = 4
+const OP_FSYNC: i32 = 5
+const OP_CLOSE: i32 = 6
+const OP_REFLINK: i32 = 7
+const OP_LINK: i32 = 8
+const OP_UNLINK: i32 = 9
+const OP_RENAME: i32 = 10
+const OP_SYNC_DIR: i32 = 11
+
+const EDIT_TIME: str = "2026-12-23T12:00:00Z"
+
+/// The fault counter of `media_import.c`, which belongs to the calling thread.
+priv shareable extern service FaultFfi {
+    fn set_fault(at: i64, mode: i32, err: i32) = "m2_test_set_fault"
+    fn fault_point(op: i32) -> i32 = "m2_test_fault_point"
+    fn fired_op() -> i32 = "m2_test_fault_fired_op"
+}
+
+/// Makes the file operations of the engine and of the rollback steps of the same fault counter.
+priv layer FaultFs: std.sys.Fs needs { std.sys.Fs, FaultFfi } {
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        fault_step(OP_MKDIR, path)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .CreateNew { fault_step(OP_CREATE, path.display_safe())? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let reached = FaultFfi.fired_op() != 0
+        let step = try fault_step(OP_WRITE, "")
+        if step is .Err(err) {
+            // The write that is stopped leaves half of its bytes.
+            if !reached { std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])? }
+            fail err
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        fault_step(OP_FSYNC, "")?
+        std.sys.Fs.sync(fd, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        fault_step(OP_CLOSE, "")?
+    }
+    fn rename(r#from: str, to: str) fails { std.sys.IoError } {
+        fault_step(OP_RENAME, to)?
+        std.sys.Fs.rename(r#from, to)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        fault_step(OP_UNLINK, path)?
+        std.sys.Fs.remove(path)?
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fault_step(OP_SYNC_DIR, dir.display_safe())?
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+priv fn fault_step(op: i32, path: str) needs { FaultFfi } fails { std.sys.IoError } {
+    let code = FaultFfi.fault_point(op)
+    if code != 0 { fail std.sys.io_of(code, path) }
+}
+
+/// A file as it was before a run: it must not change, or be exchanged for another.
+priv struct Kept {
+    path: str
+    sha256: str
+    stat: Vec<i64>
+}
+
+priv fn remember(path: str) -> Kept needs { MediaImportFfi } fails { MediaError } {
+    Kept { path: path.clone(), sha256: sha256_file(path)?, stat: stat_info(path) }
+}
+
+/// One project and the media around it.
+priv struct Scene {
+    project_dir: str
+    search_dir: str
+    /// The user's own files, and the assets that were in the project before.
+    kept: Vec<Kept>
+    /// The checksums that a file in `assets/` may have.
+    known: Vec<str>
+    project_json: str
+    history_json: str
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+}
+
+/// Saves `project` with one earlier edit, so that there is an undo history to lose.
+priv fn finish_scene(
+    root: str,
+    project_dir: str,
+    project: zonda.doc.Project,
+    kept: Vec<str>,
+) -> Scene needs { MediaImportFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let _ = zonda.doc.save_project_dir(project_dir, project)?
+    let store = zonda.engine.ProjectStore.open(project_dir)?
+    let key = zonda.doc.sorted_keys(project.media)[0].clone()
+    let same = project.media.get_cloned(key) ?? video_reference(key, "/none", "", 0)
+    let _ = commit_media_updates(mut store, "Earlier edit", [same], "2026-12-23T11:00:00Z")?
+    let remembered: Vec<Kept> = []
+    let known: Vec<str> = []
+    for path in kept {
+        let file = remember(path)?
+        known.push(file.sha256.clone())
+        remembered.push(file)
+    }
+    Scene {
+        project_dir: project_dir.clone(),
+        search_dir: "$root/found",
+        kept: remembered,
+        known,
+        project_json: read_or_empty("$project_dir/zonda.json")?,
+        history_json: read_or_empty("$project_dir/.zonda/undo_history.json")?,
+    }
+}
+
+/// Two outside files of the same name, one whose name an unrelated asset has, and one asset.
+priv fn consolidate_scene(root: str) -> Scene needs { MediaImportFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.Malformed,
+} {
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.make_dir_all("$root/a")?
+    std.sys.Fs.make_dir_all("$root/b")?
+    let project_dir = make_project_dir(root, "project")?
+    let project = zonda.doc.load_project_dir(project_dir)?
+    copy_fixture("v1_bt709_quads.mp4", "$root/a/clip.mp4")?
+    copy_fixture("v1_yuv444p_clip.mp4", "$root/b/clip.mp4")?
+    copy_fixture("media_rot90.mp4", "$root/b/taken.mp4")?
+    copy_fixture("media_quads.mp4", "$root/a/taken.mp4")?
+    let local = smart_media_import(project_dir, "$root/a/taken.mp4", "media-0-local", ImportOptions.default())?
+    project.media.insert("media-0-local", local)
+    add_reference(mut project, "media-1", "$root/a/clip.mp4")?
+    add_reference(mut project, "media-2", "$root/b/clip.mp4")?
+    add_reference(mut project, "media-3", "$root/b/taken.mp4")?
+    finish_scene(root, project_dir, project, [
+        "$root/a/clip.mp4",
+        "$root/b/clip.mp4",
+        "$root/b/taken.mp4",
+        "$project_dir/assets/taken.mp4",
+    ])?
+}
+
+/// A video that moved, and a font that is gone from `assets/` and has to be copied in again.
+priv fn relink_scene(root: str) -> Scene needs { MediaImportFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.Malformed,
+    std.NotFound,
+} {
+    std.sys.Fs.remove_tree(root)?
+    std.sys.Fs.make_dir_all("$root/found/deep")?
+    let project_dir = make_project_dir(root, "project")?
+    let project = zonda.doc.load_project_dir(project_dir)?
+    let font = smart_media_import(
+        project_dir,
+        fixture_path("fonts/zonda-fixture-block.ttf")?,
+        "media-1-font",
+        ImportOptions.default(),
+    )?
+    copy_file("$project_dir/${font.asset_path}", "$root/found/deep/renamed.ttf")?
+    std.sys.Fs.remove("$project_dir/${font.asset_path}")?
+    project.media.insert("media-1-font", font)
+    copy_fixture("v1_bt709_quads.mp4", "$root/found/clip.mp4")?
+    add_reference(mut project, "media-2-video", "$root/found/clip.mp4")?
+    let video = project.media.get("media-2-video")?
+    video.asset_path = "$root/old/clip.mp4"
+    project.media.insert("media-2-video", video)
+    copy_fixture("media_quads.mp4", "$project_dir/assets/unrelated.mp4")?
+    finish_scene(root, project_dir, project, [
+        "$root/found/clip.mp4",
+        "$root/found/deep/renamed.ttf",
+        "$project_dir/assets/unrelated.mp4",
+    ])?
+}
+
+/// A request that failed; `reason` is there to be read when a test fails.
+@derive(Show)
+priv enum Refused { Refused { reason: str } }
+
+/// The whole of a consolidate request. Fails with a text.
+priv fn consolidate_all(scene: Scene) needs { MediaImportFfi, std.sys.Fs } fails { Refused } {
+    let store = try { zonda.engine.ProjectStore.open(scene.project_dir)? } catch { e => fail .Refused { reason: e.message() } }
+    let report = try {
+        consolidate_project_media(scene.project_dir, store.project(), [])?
+    } catch {
+        e => fail .Refused { reason: "${e.kind()}: ${e.message()}" },
+    }
+    if report.consolidated.is_empty() { return }
+    let _ = try { commit_consolidate(mut store, report, EDIT_TIME)? } catch { e => fail .Refused { reason: e.message() } }
+}
+
+/// The whole of a relink request. Fails with a text.
+priv fn relink_all(scene: Scene) needs { MediaImportFfi, std.sys.Fs } fails { Refused } {
+    let store = try { zonda.engine.ProjectStore.open(scene.project_dir)? } catch { e => fail .Refused { reason: e.message() } }
+    let outcomes = try {
+        relink_missing_media_from_dir(scene.project_dir, store.project(), scene.search_dir, .None, STRICT)?
+    } catch {
+        e => fail .Refused { reason: "${e.kind()}: ${e.message()}" },
+    }
+    if outcomes.is_empty() { return }
+    let _ = try { commit_relink(mut store, outcomes, EDIT_TIME)? } catch { e => fail .Refused { reason: e.message() } }
+}
+
+priv fn is_temp(name: str) -> bool { name.starts_with(".") && name.contains(".tmp.") }
+
+priv fn list_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return names }
+    for entry in std.sys.Fs.list(dir)? { names.push(entry.name.clone()) }
+    names
+}
+
+/// What must hold after any failure or stop, whatever step it was: every file has the contents it
+/// had before or the complete new ones, and the project opens and finds all of its own assets.
+priv fn assert_whole(scene: Scene, was_missing: u64) needs { MediaImportFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.NotFound,
+} {
+    for file in scene.kept {
+        assert_untouched(file.path, file.sha256, file.stat)?
+        assert stat_info(file.path)[1] == file.stat[1] // the same file, not one in its place
+    }
+    let assets = "${scene.project_dir}/assets"
+    for name in list_names(assets)? {
+        // A stop can leave a temporary file, which nothing refers to.
+        if is_temp(name) { continue }
+        assert scene.known.contains(sha256_file("$assets/$name")?)
+    }
+    // Opening parses and validates `zonda.json` and `undo_history.json`.
+    let store = zonda.engine.ProjectStore.open(scene.project_dir)?
+    let project = store.project()
+    assert zonda.doc.inspect_missing_media(scene.project_dir, project)?.len() <= was_missing
+    for key in project.media.keys_view() {
+        let media = project.media.get(key)?
+        let resolved = try zonda.doc.resolve_smart_media_path(scene.project_dir, media)
+        let .Ok(path) = resolved else { continue }
+        assert sha256_file(path)? == media.sha256
+    }
+}
+
+priv fn assert_no_temp_files(scene: Scene) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = [scene.project_dir.clone(), "${scene.project_dir}/assets", "${scene.project_dir}/.zonda"]
+    for dir in dirs {
+        for name in list_names(dir)? { assert !is_temp(name) }
+    }
+}
+
+priv fn assert_as_before(scene: Scene, assets: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    assert std.sys.Fs.read_text("${scene.project_dir}/zonda.json")? == scene.project_json
+    assert read_or_empty("${scene.project_dir}/.zonda/undo_history.json")? == scene.history_json
+    assert list_names("${scene.project_dir}/assets")? == assets
+}
+
+/// Runs one request with a fault at step `at`. Answers whether it succeeded, and the operation that
+/// was hit, or 0 when the request needs fewer steps.
+priv fn run_with_fault(
+    scene: Scene,
+    relink: bool,
+    at: i64,
+    mode: i32,
+    code: i32,
+) -> (bool, i32) needs { MediaImportFfi, FaultFfi, std.sys.Fs } {
+    FaultFfi.set_fault(at, mode, code)
+    let res = if relink { try relink_all(scene) } else { try consolidate_all(scene) }
+    let hit = FaultFfi.fired_op()
+    FaultFfi.set_fault(0, 0, 0)
+    (res.is_ok(), hit)
+}
+
+/// What `zonda.json` and `undo_history.json` are after a request that nothing stops. The scenes are
+/// made alike and the edit has a fixed time, so that this is the same in every round.
+priv struct Finished {
+    project_json: str
+    history_json: str
+}
+
+priv fn finish(scene: Scene) -> Finished needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let done = Finished {
+        project_json: read_or_empty("${scene.project_dir}/zonda.json")?,
+        history_json: read_or_empty("${scene.project_dir}/.zonda/undo_history.json")?,
+    }
+    assert done.project_json != scene.project_json && done.history_json != scene.history_json
+    done
+}
+
+/// Each of the two files is the old one or the new one, byte for byte.
+priv fn assert_old_or_new(scene: Scene, done: Finished) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let project_json = read_or_empty("${scene.project_dir}/zonda.json")?
+    let history_json = read_or_empty("${scene.project_dir}/.zonda/undo_history.json")?
+    assert project_json == scene.project_json || project_json == done.project_json
+    assert history_json == scene.history_json || history_json == done.history_json
+}
+
+/// Every operation a request is made of has to be among the ones that were hit.
+priv fn assert_all_hit(hit: Set<i32>) {
+    let ops: Vec<i32> = [OP_CREATE, OP_READ, OP_WRITE, OP_FSYNC, OP_CLOSE, OP_LINK, OP_UNLINK, OP_RENAME, OP_SYNC_DIR]
+    for op in ops { assert hit.contains(op) }
+}
+
+priv fn new_scene(root: str, relink: bool) -> Scene needs { MediaImportFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.Malformed,
+    std.NotFound,
+} {
+    if relink { relink_scene(root)? } else { consolidate_scene(root)? }
+}
+
+/// Stops the request at every step, checks what is on disk, and then does it again.
+priv fn stop_at_every_step(root: str, relink: bool) needs { MediaImportFfi, FaultFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.Malformed,
+    std.NotFound,
+} {
+    let was_missing: u64 = if relink { 2 } else { 0 }
+    let whole = new_scene(root, relink)?
+    let (finished, _) = run_with_fault(whole, relink, 0, 0, 0)
+    assert finished
+    let done = finish(whole)?
+    let hit: Set<i32> = Set.new()
+    let at: i64 = 1
+    loop {
+        let scene = new_scene(root, relink)?
+        let (_, op) = run_with_fault(scene, relink, at, FAULT_CRASH, std.os.EIO)
+        if op == 0 { break }
+        let _ = hit.insert(op)
+        assert_whole(scene, was_missing)?
+        assert_old_or_new(scene, done)?
+
+        // The next start gets the work done, over whatever was left behind.
+        let again = if relink { try relink_all(scene) } else { try consolidate_all(scene) }
+        assert again.is_ok()
+        assert_whole(scene, 0)?
+        let project = zonda.doc.load_project_dir(scene.project_dir)?
+        for key in project.media.keys_view() {
+            let media = project.media.get(key)?
+            assert relink || !(media.storage is .PathReference)
+        }
+        at += 1
+    }
+    assert_all_hit(hit)
+}
+
+/// Lets every step fail once, as on a full disk, and checks that the request undid what it did.
+priv fn fail_at_every_step(root: str, relink: bool, code: i32) needs { MediaImportFfi, FaultFfi, std.sys.Fs } fails {
+    MediaError,
+    zonda.doc.DocError,
+    zonda.engine.EngineError,
+    std.sys.IoError,
+    std.Malformed,
+    std.NotFound,
+} {
+    let was_missing: u64 = if relink { 2 } else { 0 }
+    let whole = new_scene(root, relink)?
+    let (finished, _) = run_with_fault(whole, relink, 0, 0, 0)
+    assert finished
+    let done = finish(whole)?
+    let hit: Set<i32> = Set.new()
+    let failed_closes: u64 = 0
+    let at: i64 = 1
+    loop {
+        let scene = new_scene(root, relink)?
+        let assets = list_names("${scene.project_dir}/assets")?
+        let (succeeded, op) = run_with_fault(scene, relink, at, FAULT_ONCE, code)
+        if op == 0 { break }
+        let _ = hit.insert(op)
+        assert_whole(scene, was_missing)?
+        if succeeded {
+            // Only two failures don't matter: that of removing its own temporary file, and that of
+            // closing a file that was read.
+            assert op == OP_UNLINK || op == OP_CLOSE
+            assert read_or_empty("${scene.project_dir}/zonda.json")? == done.project_json
+            assert read_or_empty("${scene.project_dir}/.zonda/undo_history.json")? == done.history_json
+        } else {
+            if op == OP_CLOSE { failed_closes += 1 }
+            assert_as_before(scene, assets)?
+            assert_no_temp_files(scene)?
+        }
+        at += 1
+    }
+    assert_all_hit(hit)
+    // Every file that was written: the assets, `zonda.json` and `undo_history.json`.
+    assert failed_closes == (if relink { 3 } else { 5 })
+}
+
+test "consolidate_stopped_at_every_step_leaves_project_and_media_whole" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_stop_consolidate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        stop_at_every_step("${std.sys.Fs.resolve(td.path())?}/scene", false)?
+    }
+}
+
+test "relink_stopped_at_every_step_leaves_project_and_media_whole" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_stop_relink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        stop_at_every_step("${std.sys.Fs.resolve(td.path())?}/scene", true)?
+    }
+}
+
+test "consolidate_failing_at_every_step_rolls_back" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_fail_consolidate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fail_at_every_step("${std.sys.Fs.resolve(td.path())?}/scene", false, std.os.ENOSPC)?
+    }
+}
+
+test "relink_failing_at_every_step_rolls_back" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_fail_relink")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        fail_at_every_step("${std.sys.Fs.resolve(td.path())?}/scene", true, std.os.EIO)?
+    }
+}
+
+test "bytes_that_change_on_the_way_are_never_published" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_corrupt")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${std.sys.Fs.resolve(td.path())?}/scene"
+        let corrupted: u64 = 0
+        let flags: Vec<bool> = [false, true]
+        for relink in flags {
+            let at: i64 = 1
+            loop {
+                let scene = new_scene(root, relink)?
+                let assets = list_names("${scene.project_dir}/assets")?
+                FaultFfi.set_fault(at, FAULT_CORRUPT, 0)
+                let store = zonda.engine.ProjectStore.open(scene.project_dir)?
+                let refused: Option<MediaError> = if relink {
+                    let r = try relink_missing_media_from_dir(scene.project_dir, store.project(), scene.search_dir, .None, STRICT)
+                    r.err()
+                } else {
+                    let r = try consolidate_project_media(scene.project_dir, store.project(), [])
+                    r.err()
+                }
+                let op = FaultFfi.fired_op()
+                FaultFfi.set_fault(0, 0, 0)
+                if op == 0 { break }
+                if op == OP_WRITE {
+                    corrupted += 1
+                    assert refused is .Some(.ChecksumMismatch { .. })
+                    assert_as_before(scene, assets)?
+                } else {
+                    assert refused is .None
+                }
+                at += 1
+            }
+        }
+        // Three videos and a font.
+        assert corrupted == 4
+    }
+}
+
+test "filesystem_without_links_publishes_by_renaming_and_replaces_nothing" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("zonda_m5_no_links")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = "${std.sys.Fs.resolve(td.path())?}/scene"
+        let links: u64 = 0
+        let at: i64 = 1
+        loop {
+            let scene = consolidate_scene(root)?
+            let (succeeded, op) = run_with_fault(scene, false, at, FAULT_ONCE, std.os.ENOTSUP)
+            if op == 0 { break }
+            if op == OP_LINK {
+                links += 1
+                assert succeeded
+                assert_whole(scene, 0)?
+                assert_no_temp_files(scene)?
+                assert asset_count(scene.project_dir)? == 4
+            }
+            at += 1
+        }
+        assert links == 3
+    }
+}
+
+test "large_file_stopped_or_failing_while_it_is_cloned_leaves_no_trace" {
+    provide { MediaImportFfi, FaultFs, FaultFfi, std.sys.Host } {
+        // A folder of the checkout: on Btrfs it can clone, elsewhere the copy is tested.
+        std.sys.Fs.make_dir_all("out")?
+        let td = std.r#test.TempDir.new_in(std.sys.Fs.resolve("out")?, "zonda_m5_clone")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = make_project_dir(td.path(), "project")?
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let large = "${td.path()}/large.mp4"
+        write_large_valid_mp4(large, MAX_COPY_IMPORT_BYTES + 4096)?
+        add_reference(mut project, "media-large", large)?
+        let before = remember(large)?
+
+        // Steps of a run that nothing stops: those of a clone, or of a copy where it isn't possible.
+        let clone_step: i64 = 0
+        let modes: Vec<i32> = [FAULT_ONCE, FAULT_CRASH]
+        for mode in modes {
+            let at: i64 = 1
+            loop {
+                FaultFfi.set_fault(at, mode, std.os.EIO)
+                let res = try consolidate_project_media(project_dir, project, [])
+                let op = FaultFfi.fired_op()
+                FaultFfi.set_fault(0, 0, 0)
+                if op == OP_REFLINK { clone_step = at }
+                assert_untouched(before.path, before.sha256, before.stat)?
+                let names = list_names("$project_dir/assets")?
+                for name in names {
+                    assert is_temp(name) || sha256_file("$project_dir/assets/$name")? == before.sha256
+                }
+                if res is .Ok(report) { let _ = report.rollback_created_files(project_dir) }
+                else { assert op != 0 && (mode == FAULT_CRASH || names.is_empty()) }
+                for name in list_names("$project_dir/assets")? {
+                    // Left by the removal that was stopped, or by the stop.
+                    assert mode == FAULT_CRASH || op == OP_UNLINK
+                    std.sys.Fs.remove("$project_dir/assets/$name")?
+                }
+                if op == 0 { break }
+                at += 1
+            }
+        }
+        assert clone_step > 0
+
+        // Where cloning isn't supported, the file is copied.
+        FaultFfi.set_fault(clone_step, FAULT_ONCE, std.os.ENOTSUP)
+        let report = consolidate_project_media(project_dir, project, [])?
+        let op = FaultFfi.fired_op()
+        FaultFfi.set_fault(0, 0, 0)
+        assert op == OP_REFLINK
+        assert report.consolidated[0].storage is .CopiedAsset
+        assert_own_copy(project_dir, report.consolidated[0])?
+        assert asset_count(project_dir)? == 1
+    }
+}
