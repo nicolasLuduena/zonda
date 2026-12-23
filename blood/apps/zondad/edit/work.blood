@@ -48,7 +48,7 @@ fn work_edits(
     registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     rust: RustSide,
     waker: std.sys.Waker,
-) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
     loop {
         let job = jobs.recv() ?? return
         let EditJob { project, session, work } = move job
@@ -57,6 +57,8 @@ fn work_edits(
             .Answer { who, turn, request, facts, check, tool } => {
                 let answered = match tool {
                     .Some(call) => try desk.use_tool(call, check),
+                    // It keeps the project while the program that listens to the audio runs.
+                    .None if request.path == TRANSCRIBE_PATH => try transcribe_request(mut desk, request.body.view_of(), facts, check),
                     .None => try desk.answer(request, facts, check, registry_lock),
                 }
                 let news = desk.news
@@ -218,6 +220,7 @@ fn Desk.answer(
         "/v1/projects/media/relink" => d.handle_media_relink(body, check)?,
         "/v1/projects/media/consolidate" => d.handle_media_consolidate(body, check)?,
         "/v1/mcp" => d.answer_media_mcp_bridge(body, check)?,
+        "/v1/projects/transcript/cut" => transcript_cut(mut d, body, check)?,
         other => fail EditError.NotOurs { reason: "no answer for `${other}`" },
     }
 }
@@ -234,7 +237,8 @@ fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs {
     (reply, .Some(change))
 }
 
-/// Changes the open project on disk and in memory, or neither.
+/// Changes the open project on disk and in memory, or neither. Once the change is on disk it is
+/// made, even if the files can't be looked at afterwards: the next request then reads them again.
 fn Desk.apply(mut d: Desk, work: ChangeWork) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
     let before = s.seen.clone()
@@ -247,12 +251,9 @@ fn Desk.apply(mut d: Desk, work: ChangeWork) -> zonda.proto.DocumentDiff needs {
         }
     }
     let kept = try s.wrote()
-    // Without knowing what is on disk now, the next request reads it all again.
     d.news.wrote = kept is .Err(_) || s.seen != before
     if kept is .Ok(_) && (made is .Ok(_) || !d.news.wrote) { d.session = .Some(move s) }
-    let diff = made?
-    kept?
-    diff
+    made?
 }
 
 /// The snapshot taken before turn `turn` of chat `thread` (`handle_chat_undo_turn`).
