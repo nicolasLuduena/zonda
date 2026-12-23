@@ -106,15 +106,23 @@ pub fn commands_route(desk: zonda_ui.Desk) -> Option<str> {
     if move built is .Ok(route) { .Some(move route) } else { .None }
 }
 
+priv fn request_commands(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() { return }
+    let .Some(route) = commands_route(desk) else { return }
+    if desk.project_dir() is .Some(_) {
+        out.call_project(desk, "palette-commands", route)
+    } else {
+        out.call("palette-commands", route)
+    }
+}
+
 /// Called by `Shell` when the Command Palette overlay opens: resets query/selection, focuses the
 /// search input, and triggers non-blocking `/v1/commands` (and snapshots) refresh from `zondad`.
 pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     s.palette.open(build_items(s, desk))
     cmds.focus(input_id())
     if desk.is_connected() {
-        if commands_route(desk) is .Some(route) {
-            out.call("palette-commands", route)
-        }
+        request_commands(desk, mut out)
         if desk.project_dir() is .Some(dir) {
             let body = "{\"project_dir\":${zonda_ui.json_text(dir)}}"
             out.call_project(desk, "palette-snapshots", "/v1/projects/snapshots/list", .Some(body))
@@ -171,7 +179,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
 pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .Answer { tag: "palette-commands", result: .Ok(body) } => {
-            if parse_command_registry(body) is .Some(_) {
+            if parse_command_registry(body) is .Some(reg) && reg.active_project == desk.project_dir() {
                 s.fetched_commands_json = body.clone()
                 if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
             }
@@ -180,21 +188,33 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             out.ask(.Say(desk.say_about("palette-commands-failed", "reason", reason)))
         }
         .Answer { tag: "palette-snapshots", result: .Ok(body) } => {
-            if parse_snapshot_list(body) is .Some(snaps) {
-                s.snapshots = move snaps
+            if parse_snapshot_list(body) is .Some(resp) && desk.is_open(resp.project_dir) {
+                s.snapshots = move resp.snapshots
                 if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
             }
         }
         .Answer { tag: "palette-reload-plugins", result: .Ok(_) } => {
-            if desk.is_connected() && commands_route(desk) is .Some(route) {
-                out.call("palette-commands", route)
-            }
+            request_commands(desk, mut out)
         }
         .Answer { tag: "palette-reload-plugins", result: .Err(reason) } => {
             out.ask(.Say(desk.say_about("plugins-fetch-failed", "reason", reason)))
         }
+        .Answer { tag: "palette-restore-snapshot", result: .Ok(body) } => {
+            let parsed = try zonda.client.parse_tx_response(body)
+            if parsed is .Ok(tx) && desk.is_open(tx.project_dir) {
+                s.fetched_commands_json = ""
+                out.ask(.OpenProject { path: tx.project_dir })
+            }
+        }
         .Answer { tag: "palette-restore-snapshot", result: .Err(reason) } => {
             out.ask(.Say(desk.say_about("time-travel-restore-failed", "reason", reason)))
+        }
+        .Answer { tag: "palette-apply-preset", result: .Ok(body) } => {
+            let parsed = try zonda.client.parse_tx_response(body)
+            if parsed is .Ok(tx) && desk.is_open(tx.project_dir) {
+                s.fetched_commands_json = ""
+                out.ask(.OpenProject { path: tx.project_dir })
+            }
         }
         .Answer { tag: "palette-apply-preset", result: .Err(reason) } => {
             out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
@@ -204,7 +224,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             s.snapshots.clear()
             if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
         }
-        .Synced { .. } | .Connected => {
+        .Synced { .. } | .Connected | .EventsMissed => {
             s.fetched_commands_json = ""
             if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
         }
@@ -249,7 +269,11 @@ priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out:
             if desk.project_dir() is .Some(dir) { parts.push("\"project_dir\":${zonda_ui.json_text(dir)}") }
             if desk.launch.config_dir is .Some(cfg) { parts.push("\"config_dir\":${zonda_ui.json_text(cfg)}") }
             let body = "{${std.text.join(parts, ",")}}"
-            out.call("palette-reload-plugins", "/v1/plugins/reload", .Some(body))
+            if desk.project_dir() is .Some(_) {
+                out.call_project(desk, "palette-reload-plugins", "/v1/plugins/reload", .Some(body))
+            } else {
+                out.call("palette-reload-plugins", "/v1/plugins/reload", .Some(body))
+            }
         }
         .ToggleSafeZones => {}
         .InsertShape { preset: _ } => {}

@@ -292,7 +292,7 @@ test "dropped brand kit and external mcp palette entries are omitted" {
     reg.commands.push(CommandDescriptor {
         id: "brand_kit.apply.studio-dark", title_key: "cmd-brand-kit-apply-item", category_key: "cmd-category-brand"
         keywords: ["brand", "kit"], enabled: true, requires_project: true
-        args: [CommandArgSpec { name: "brand_kit_id", default_value: .Some("studio-dark") }]
+        args: [CommandArgSpec { name: "brand_kit_id", label_key: "arg-brand-kit", kind: .String, required: true, default_value: .Some("studio-dark") }]
     })
     reg.commands.push(CommandDescriptor {
         id: "settings.external_mcp", title_key: "cmd-settings-external-mcp-title", category_key: "cmd-category-settings"
@@ -350,6 +350,246 @@ test "shortcut keycaps split Ctrl+Shift chords cleanly" {
     assert format_shortcut_display("Mod+Shift+Z") == "Ctrl+Shift+Z"
     assert shortcut_keycaps("Ctrl+Shift+Z") == ["Ctrl", "Shift", "Z"]
     assert shortcut_keycaps("⌘⇧Z") == ["⌘", "⇧", "Z"]
+}
+
+test "fuzzy_match_score trims Unicode whitespace consistently with split_whitespace" {
+    // Non-ASCII whitespace (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000, EM SPACE U+2003, NEL U+0085)
+    assert fuzzy_match_score("\u{00A0}\u{3000}\u{2003}\u{0085}", "Deshacer") == .Some(0i64)
+    assert fuzzy_match_score("\u{3000}deshacer\u{00A0}", "Deshacer") == fuzzy_match_score("deshacer", "Deshacer")
+    assert fuzzy_match_score("\u{00A0}un\u{2003}", "Undo") == fuzzy_match_score("un", "Undo")
+}
+
+test "strict JSON decoding rejects missing required fields, unknown fields, and invalid enum discriminants" {
+    // Valid CommandRegistryResponse with all three CommandArgKind discriminants.
+    let valid_reg = """
+        {
+            "schema_version": 1,
+            "active_project": "/projects/a",
+            "commands": [
+                {
+                    "id": "project.create",
+                    "title_key": "cmd-project-create-title",
+                    "category_key": "cmd-category-project",
+                    "enabled": true,
+                    "requires_project": false,
+                    "args": [
+                        {"name": "name", "label_key": "arg-name", "kind": "string", "required": true},
+                        {"name": "path", "label_key": "arg-path", "kind": "path", "required": true, "default_value": "/p"},
+                        {"name": "locale", "label_key": "arg-locale", "kind": "bcp47_locale", "required": false}
+                    ]
+                }
+            ],
+            "projects": [
+                {"path": "/projects/a", "title": "A", "last_opened": "2026-12-15T00:00:00Z", "is_active": true}
+            ]
+        }
+        """
+    let .Some(parsed_reg) = parse_command_registry(valid_reg) else { assert false; return }
+    assert parsed_reg.schema_version == 1u32
+    assert parsed_reg.active_project == .Some("/projects/a")
+    assert parsed_reg.commands.len() == 1
+    assert parsed_reg.commands[0].args.len() == 3
+    assert parsed_reg.commands[0].args[0].kind == .String
+    assert parsed_reg.commands[0].args[1].kind == .Path
+    assert parsed_reg.commands[0].args[2].kind == .Bcp47Locale
+
+    // CommandRegistryResponse: reject empty object, missing required fields, and unknown fields.
+    assert parse_command_registry("{}") is .None
+    assert parse_command_registry("{\"active_project\":null,\"commands\":[],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[],\"extra\":1}") is .None
+
+    // CommandDescriptor: reject missing required fields (enabled / requires_project) and unknown fields.
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"requires_project\":false}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"bogus\":true}],\"projects\":[]}") is .None
+
+    // CommandArgSpec: reject missing required fields, unknown fields, and invalid kind.
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{}]}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{\"name\":\"x\",\"label_key\":\"l\",\"kind\":\"string\",\"required\":true,\"extra\":1}]}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{\"name\":\"x\",\"label_key\":\"l\",\"kind\":\"number\",\"required\":true}]}],\"projects\":[]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[{\"id\":\"a\",\"title_key\":\"t\",\"category_key\":\"c\",\"enabled\":true,\"requires_project\":false,\"args\":[{\"name\":\"x\",\"label_key\":\"l\",\"kind\":\"\",\"required\":true}]}],\"projects\":[]}") is .None
+
+    // SearchableProject: reject missing required fields (last_opened / is_active) and unknown fields.
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[{\"path\":\"/a\",\"title\":\"A\",\"is_active\":true}]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[{\"path\":\"/a\",\"title\":\"A\",\"last_opened\":\"2026-12-15T00:00:00Z\"}]}") is .None
+    assert parse_command_registry("{\"schema_version\":1,\"active_project\":null,\"commands\":[],\"projects\":[{\"path\":\"/a\",\"title\":\"A\",\"last_opened\":\"2026-12-15T00:00:00Z\",\"is_active\":true,\"extra\":true}]}") is .None
+
+    // Valid SnapshotListResponse with both "named" and "auto" kinds and all required zondad fields.
+    let valid_snaps = """
+        {
+            "project_dir": "/projects/a",
+            "snapshots": [
+                {
+                    "snapshot_id": "snap-1",
+                    "label": "Manual Save",
+                    "kind": "named",
+                    "created_at": "2026-12-15T12:00:00Z",
+                    "revision": 3,
+                    "uncompressed_bytes": 4096,
+                    "compressed_bytes": 1024,
+                    "payload_sha256": "deadbeef"
+                },
+                {
+                    "snapshot_id": "snap-2",
+                    "label": "Auto Turn",
+                    "kind": "auto",
+                    "created_at": "2026-12-15T12:05:00Z",
+                    "revision": 4,
+                    "uncompressed_bytes": 4200,
+                    "compressed_bytes": 1100,
+                    "payload_sha256": "cafebabe"
+                }
+            ]
+        }
+        """
+    let .Some(snap_resp) = parse_snapshot_list(valid_snaps) else { assert false; return }
+    assert snap_resp.project_dir == "/projects/a"
+    assert snap_resp.snapshots.len() == 2
+    assert snap_resp.snapshots[0].kind == .Named
+    assert snap_resp.snapshots[0].uncompressed_bytes == 4096
+    assert snap_resp.snapshots[0].compressed_bytes == 1024
+    assert snap_resp.snapshots[0].payload_sha256 == "deadbeef"
+    assert snap_resp.snapshots[1].kind == .Auto
+
+    // RawSnapshotList: reject empty object, missing required fields, and unknown fields.
+    assert parse_snapshot_list("{}") is .None
+    assert parse_snapshot_list("{\"snapshots\":[]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\"}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[],\"extra\":1}") is .None
+
+    // RawSnapshot: reject missing required fields (including uncompressed_bytes / compressed_bytes / payload_sha256).
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{}]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"named\",\"created_at\":\"t\",\"revision\":1}]}") is .None
+    // RawSnapshot: reject unknown fields.
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"named\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\",\"extra\":1}]}") is .None
+    // RawSnapshot: reject invalid kind instead of coercing to Named.
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"unknown\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\"}]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"auto_agent\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\"}]}") is .None
+    assert parse_snapshot_list("{\"project_dir\":\"/p\",\"snapshots\":[{\"snapshot_id\":\"s1\",\"label\":\"L\",\"kind\":\"\",\"created_at\":\"t\",\"revision\":1,\"uncompressed_bytes\":1,\"compressed_bytes\":1,\"payload_sha256\":\"aa\"}]}") is .None
+}
+
+priv const MINI_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Project","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "comp-1":{"id":"comp-1","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}}},
+     "deliverables":{
+       "d-1":{"id":"d-1","name":"Poster","composition_id":"comp-1","format":"png","width":1080,"height":1350}}}
+    """
+
+priv fn make_mirror(dir: str) -> zonda_ui.Mirror fails { zonda.doc.DocError } {
+    zonda_ui.Mirror {
+        project_dir: dir.clone(), revision: 1, can_undo: true
+        project: zonda.doc.Project.from_json_str(MINI_PROJECT_JSON)?, project_json: MINI_PROJECT_JSON
+    }
+}
+
+priv fn registry_json_for(active_project: Option<str>, undo_enabled: bool) -> str {
+    let active_json = if active_project is .Some(dir) { zonda_ui.json_text(dir) } else { "null" }
+    let undo_flag = if undo_enabled { "true" } else { "false" }
+    "{\"schema_version\":1,\"active_project\":$active_json,\"commands\":[{\"id\":\"edit.undo\",\"title_key\":\"cmd-edit-undo-title\",\"category_key\":\"cmd-category-edit\",\"keywords\":[\"undo\"],\"shortcut\":\"Mod+Z\",\"enabled\":$undo_flag,\"requires_project\":true,\"args\":[]}],\"projects\":[]}"
+}
+
+test "stale palette-commands and palette-snapshots replies for another project are ignored" {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    desk.status = .Connected { pid: 1u32, port: 2u16 }
+    desk.mirror = .Some(make_mirror("/projects/B")?)
+
+    let st = State {}
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on_open(mut st, desk, mut out, mut cmds)
+
+    // Stale reply for Project A arrives while Project B is open -> must be ignored.
+    let stale_a = registry_json_for(.Some("/projects/A"), true)
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(stale_a) }, desk, mut out)
+    assert st.fetched_commands_json == ""
+
+    // Stale no-project reply arrives while Project B is open -> must be ignored.
+    let stale_none = registry_json_for(.None, false)
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(stale_none.clone()) }, desk, mut out)
+    assert st.fetched_commands_json == ""
+
+    // Matching reply for Project B -> adopted!
+    let fresh_b = registry_json_for(.Some("/projects/B"), true)
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(fresh_b.clone()) }, desk, mut out)
+    assert st.fetched_commands_json == fresh_b
+
+    // Stale snapshot list for Project A arrives while Project B is open -> ignored.
+    let stale_snaps = "{\"project_dir\":\"/projects/A\",\"snapshots\":[{\"snapshot_id\":\"snap-a\",\"label\":\"A\",\"kind\":\"named\",\"created_at\":\"2026-12-15T12:00:00Z\",\"revision\":1,\"uncompressed_bytes\":10,\"compressed_bytes\":5,\"payload_sha256\":\"aa\"}]}"
+    hear(mut st, .Answer { tag: "palette-snapshots", result: .Ok(stale_snaps) }, desk, mut out)
+    assert st.snapshots.is_empty()
+
+    // Matching snapshot list for Project B -> adopted!
+    let fresh_snaps = "{\"project_dir\":\"/projects/B\",\"snapshots\":[{\"snapshot_id\":\"snap-b\",\"label\":\"B\",\"kind\":\"auto\",\"created_at\":\"2026-12-15T12:00:00Z\",\"revision\":2,\"uncompressed_bytes\":20,\"compressed_bytes\":10,\"payload_sha256\":\"bb\"}]}"
+    hear(mut st, .Answer { tag: "palette-snapshots", result: .Ok(fresh_snaps) }, desk, mut out)
+    assert st.snapshots.len() == 1 && st.snapshots[0].snapshot_id == "snap-b" && st.snapshots[0].kind == .Auto
+
+    // Closing the project clears state; a subsequent stale reply for Project B is ignored.
+    desk.mirror = .None
+    hear(mut st, .ProjectChanged, desk, mut out)
+    assert st.fetched_commands_json == "" && st.snapshots.is_empty()
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(fresh_b) }, desk, mut out)
+    assert st.fetched_commands_json == ""
+
+    // Matching no-project reply when no project is open -> adopted!
+    hear(mut st, .Answer { tag: "palette-commands", result: .Ok(stale_none.clone()) }, desk, mut out)
+    assert st.fetched_commands_json == stale_none
+}
+
+test "project-scoped palette-commands, reload-plugins, and mirror refresh on restore/preset apply" {
+    let sh = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?
+    sh.desk.status = .Connected { pid: 1u32, port: 2u16 }
+    sh.desk.mirror = .Some(make_mirror("/projects/A")?)
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move sh, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+
+    // Opening palette with a project open dispatches palette-commands with project_dir = Some("/projects/A").
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}]")?
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-commands", project_dir: .Some("/projects/A"), .. })
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-snapshots", project_dir: .Some("/projects/A"), .. })
+
+    // ReloadPlugins with a project open dispatches palette-reload-plugins with project_dir = Some("/projects/A").
+    let reg_with_reload = "{\"schema_version\":1,\"active_project\":\"/projects/A\",\"commands\":[{\"id\":\"plugins.reload\",\"title_key\":\"cmd-plugins-reload-title\",\"category_key\":\"cmd-category-plugins\",\"keywords\":[\"reload\"],\"enabled\":true,\"requires_project\":false,\"args\":[]}],\"projects\":[]}"
+    stage.app.desk.commands_json = reg_with_reload.clone()
+    stage.app.desk.overlay = .None
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}, {\"t\": 0.10, \"type\": \"type\", \"text\": \"reload\", \"every\": 0.015}, {\"t\": 0.25, \"type\": \"key\", \"name\": \"Enter\"}]")?
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-reload-plugins", project_dir: .Some("/projects/A"), .. })
+
+    // Without an open project, opening palette uses unscoped out.call (project_dir = None).
+    stage.app.desk.mirror = .None
+    stage.app.desk.overlay = .None
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"p\", \"cmd\": true, \"shift\": true}]")?
+    assert stage.app.errands.any(|e| e.ask is .Call { tag: "palette-commands", project_dir: .None, .. })
+
+    // RestoreTimeTravelSnapshot and ApplyPlatformPreset .Ok(_) trigger OpenProject refresh only for matching active project.
+    stage.app.desk.mirror = .Some(make_mirror("/projects/A")?)
+    let tx_a = "{\"project_dir\":\"/projects/A\",\"base_revision\":1,\"revision\":2,\"diff\":{\"base_revision\":1,\"revision\":2,\"ops\":[]}}"
+    let tx_b = "{\"project_dir\":\"/projects/B\",\"base_revision\":1,\"revision\":2,\"diff\":{\"base_revision\":1,\"revision\":2,\"ops\":[]}}"
+
+    let out = zonda_ui.Out.new()
+    stage.app.panels.palette.fetched_commands_json = reg_with_reload.clone()
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-restore-snapshot", result: .Ok(tx_b.clone()) }, stage.app.desk, mut out)
+    let stale_asks = out.take()
+    assert stale_asks.is_empty()
+    assert stage.app.panels.palette.fetched_commands_json == reg_with_reload
+
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-restore-snapshot", result: .Ok(tx_a.clone()) }, stage.app.desk, mut out)
+    let restore_asks = out.take()
+    assert restore_asks.any(|pair| pair.1 is .OpenProject { path: "/projects/A" })
+    assert stage.app.panels.palette.fetched_commands_json == ""
+
+    stage.app.panels.palette.fetched_commands_json = reg_with_reload.clone()
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-apply-preset", result: .Ok(tx_b) }, stage.app.desk, mut out)
+    assert out.take().is_empty()
+
+    hear(mut stage.app.panels.palette, .Answer { tag: "palette-apply-preset", result: .Ok(tx_a) }, stage.app.desk, mut out)
+    let preset_asks = out.take()
+    assert preset_asks.any(|pair| pair.1 is .OpenProject { path: "/projects/A" })
+    assert stage.app.panels.palette.fetched_commands_json == ""
 }
 
 priv fn find_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
