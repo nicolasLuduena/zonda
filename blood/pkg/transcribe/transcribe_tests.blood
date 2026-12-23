@@ -1,0 +1,545 @@
+// Translated tests from `crates/zonda-plugin/tests/whisper_edge_cases.rs`,
+// `crates/zonda-plugin/tests/acceptance_media_tool_whisper.rs`, and
+// `crates/zonda-plugin/src/media_tool.rs`, plus adversarial edge-case coverage.
+namespace zonda.transcribe
+
+priv fn manifest_with_args(args: Vec<str>, default_model: Option<str>) -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "test.whisper.edge",
+        name: "Edge Whisper",
+        version: "0.1.0",
+        description: .None,
+        kind: .Transcribe,
+        binary: "whisper-cli",
+        args_template: args.clone(),
+        timeout_ms: 5_000,
+        max_output_bytes: 65_536,
+        output_format: .WhisperJson,
+        default_model_path: default_model.clone(),
+        backend: .None,
+    }
+}
+
+priv fn sample_tool_manifest(id: str, binary: str) -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: id.clone(),
+        name: "Custom Whisper Tool",
+        version: "1.0.0",
+        description: .Some("External Whisper CLI transcription tool"),
+        kind: .Transcribe,
+        binary: binary.clone(),
+        args_template: ["--audio", "{audio_path}", "--language", "{language}"],
+        timeout_ms: 15_000,
+        max_output_bytes: 512 * 1024,
+        output_format: .WhisperJson,
+        default_model_path: .None,
+        backend: .None,
+    }
+}
+
+test "inline placeholders and default or override model paths render deterministically" {
+    let tool = manifest_with_args(
+        ["--model={model_path}", "--lang={language}", "--file={audio_path}"],
+        .Some("/models/ggml-base.bin"),
+    )
+
+    let argv_default = tool.render_argv("/tmp/a b.wav", "es-AR", .None)?
+    assert argv_default == [
+        "--model=/models/ggml-base.bin",
+        "--lang=es-AR",
+        "--file=/tmp/a b.wav",
+    ]
+
+    let argv_override = tool.render_argv("/tmp/a.wav", "ja-JP", .Some("/models/large.bin"))?
+    assert argv_override == [
+        "--model=/models/large.bin",
+        "--lang=ja-JP",
+        "--file=/tmp/a.wav",
+    ]
+
+    let no_default = manifest_with_args(["-m", "{model_path}", "-f", "{audio_path}"], .None)
+    let missing_res = try no_default.render_argv("/tmp/a.wav", "en", .None)
+    assert missing_res is .Err(.InvalidField { field: "model_path", .. })
+}
+
+test "rejects unmatched braces in args_template" {
+    let unclosed = manifest_with_args(["--audio", "{audio_path", "--x"], .None)
+    let r1 = try unclosed.validate()
+    assert r1 is .Err(.InvalidField { field: "media_tool.args_template", .. })
+
+    let stray_close = manifest_with_args(["--audio", "{audio_path}", "bad}arg"], .None)
+    let r2 = try stray_close.validate()
+    assert r2 is .Err(.InvalidField { field: "media_tool.args_template", .. })
+}
+
+test "parses direct ticks and whisper.cpp segment fallback and rejects bad word fields" {
+    let direct_ticks = "{\"language\":\"pt-BR\",\"words\":[{\"text\":\"Olá\",\"start_ticks\":0,\"end_ticks\":352800000,\"confidence_bps\":10000}]}"
+    let doc = parse_whisper_output_bytes(
+        direct_ticks,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en",
+        "tr-pt",
+        .None,
+    )?
+    assert doc.language == "pt-BR"
+    assert doc.words.len() == 1
+    assert doc.words[0].end == zonda.time.Ticks.new(352_800_000)
+    assert doc.words[0].confidence_bps == .Some(10_000u16)
+
+    // whisper.cpp segment fallback when `tokens` is omitted.
+    let seg_only = "{\"result\":{\"language\":\"de\"},\"transcription\":[{\"offsets\":{\"from\":100,\"to\":500},\"text\":\" Hallo \"},{\"offsets\":{\"from\":500,\"to\":600},\"text\":\"[BLANK_AUDIO]\"},{\"offsets\":{\"from\":600,\"to\":1000},\"text\":\" Welt \"}]}"
+    let seg_doc = parse_whisper_output_bytes(
+        seg_only,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en",
+        "tr-de",
+        .None,
+    )?
+    assert seg_doc.language == "de"
+    assert seg_doc.words.len() == 2
+    assert seg_doc.words[0].text == "Hallo"
+    assert seg_doc.words[1].text == "Welt"
+
+    // Rejects specifying both start_ms and start_ticks.
+    let ambiguous = "{\"language\":\"en\",\"words\":[{\"text\":\"Hi\",\"start_ms\":0,\"start_ticks\":0,\"end_ms\":100}]}"
+    let r_amb = try parse_whisper_output_bytes(ambiguous, 4096, "en", "tr-amb", .None)
+    assert r_amb is .Err(.InvalidField { field: "whisper.words.start", .. })
+
+    // Rejects confidence_bps > 10_000.
+    let bad_conf = "{\"language\":\"en\",\"words\":[{\"text\":\"Hi\",\"start_ms\":0,\"end_ms\":100,\"confidence_bps\":10001}]}"
+    let r_conf = try parse_whisper_output_bytes(bad_conf, 4096, "en", "tr-conf", .None)
+    assert r_conf is .Err(.Doc(.InvalidField { field: "transcript.words.confidence_bps", .. }))
+}
+
+test "rejects env wrapper binary" {
+    let env_tool = manifest_with_args(["sh", "-c", "echo {audio_path}"], .None)
+    env_tool.binary = "/usr/bin/env"
+    let r = try env_tool.validate()
+    assert r is .Err(.InvalidField { field: "media_tool.binary", .. })
+}
+
+test "builtin whisper manifest uses output_prefix and renders output placeholders" {
+    let builtin = builtin_whisper_media_tool_manifest()
+    assert builtin.id == BUILTIN_WHISPER_TOOL_ID
+    assert builtin.kind == .Transcribe
+    assert builtin.binary == "whisper-cli"
+    assert builtin.timeout_ms == DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+    assert builtin.max_output_bytes == DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+    assert builtin.uses_output_file()
+    assert builtin.args_template.contains("-of")
+    assert builtin.args_template.contains("{output_prefix}")
+    assert builtin.args_template.contains("{language_primary}")
+
+    let no_prefix = try builtin.render_argv("/tmp/a.wav", "en", .Some("/models/ggml-base.bin"))
+    assert no_prefix is .Err(.InvalidField { field: "output_prefix", .. })
+
+    let argv = builtin.render_argv_with_output(
+        "/tmp/a.wav",
+        "es-419",
+        .Some("/models/ggml-base.bin"),
+        .Some("/tmp/cache/out-123"),
+    )?
+    assert argv == [
+        "-m",
+        "/models/ggml-base.bin",
+        "-l",
+        "es",
+        "-f",
+        "/tmp/a.wav",
+        "-of",
+        "/tmp/cache/out-123",
+        "--output-json-full",
+        "--split-on-word",
+    ]
+
+    let lang_tool = manifest_with_args(
+        ["-f", "{audio_path}", "--primary={language_primary}", "--full={language}"],
+        .None,
+    )
+    let pairs: Vec<(str, str)> = [
+        ("es-419", "es"),
+        ("fr-CA", "fr"),
+        ("en-US", "en"),
+        ("zh-Hant-TW", "zh"),
+    ]
+    for pair in pairs {
+        let (full, primary) = pair
+        let rendered = lang_tool.render_argv("/tmp/a.wav", full, .None)?
+        assert rendered == [
+            "-f",
+            "/tmp/a.wav",
+            "--primary=$primary",
+            "--full=$full",
+        ]
+    }
+
+    let out_path_tool = manifest_with_args(
+        ["-f", "{audio_path}", "--out={output_path}", "{output_path}"],
+        .None,
+    )
+    assert out_path_tool.uses_output_file()
+    let out_argv = out_path_tool.render_argv_with_output(
+        "/tmp/a.wav",
+        "en",
+        .None,
+        .Some("/tmp/cache/out-99"),
+    )?
+    assert out_argv == [
+        "-f",
+        "/tmp/a.wav",
+        "--out=/tmp/cache/out-99.json",
+        "/tmp/cache/out-99.json",
+    ]
+    let missing_out = try out_path_tool.render_argv("/tmp/a.wav", "en", .None)
+    assert missing_out is .Err(.InvalidField { field: "output_path", .. })
+
+    let inline_prefix = manifest_with_args(
+        ["-f", "{audio_path}", "--prefix={output_prefix}"],
+        .None,
+    )
+    let in_argv = inline_prefix.render_argv_with_output(
+        "/tmp/a.wav",
+        "en",
+        .None,
+        .Some("/tmp/cache/stem"),
+    )?
+    assert in_argv == ["-f", "/tmp/a.wav", "--prefix=/tmp/cache/stem"]
+
+    let trav = try inline_prefix.render_argv_with_output(
+        "/tmp/a.wav",
+        "en",
+        .None,
+        .Some("../escape"),
+    )
+    assert trav is .Err(.PathTraversal { .. })
+
+    let both = manifest_with_args(
+        ["-f", "{audio_path}", "-of", "{output_prefix}", "--out", "{output_path}"],
+        .None,
+    )
+    let r_both = try both.validate()
+    assert r_both is .Err(.InvalidField { field: "media_tool.args_template", .. })
+}
+
+test "merges whisper.cpp BPE subwords folds zero-duration tokens and preserves BCP-47 tag" {
+    let ojf_json = "{\"result\":{\"language\":\"es\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":900},\"text\":\" Oh Zonda, y acción!\",\"tokens\":[{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0},\"p\":1.0},{\"text\":\" Oh\",\"offsets\":{\"from\":0,\"to\":0},\"p\":0.90},{\"text\":\" Z\",\"offsets\":{\"from\":0,\"to\":120},\"p\":0.98},{\"text\":\"onda\",\"offsets\":{\"from\":120,\"to\":300},\"p\":0.97},{\"text\":\",\",\"offsets\":{\"from\":300,\"to\":300},\"p\":0.95},{\"text\":\" y\",\"offsets\":{\"from\":300,\"to\":300},\"p\":0.88},{\"text\":\" acc\",\"offsets\":{\"from\":300,\"to\":500},\"p\":0.96},{\"text\":\"ión\",\"offsets\":{\"from\":500,\"to\":650},\"p\":0.99},{\"text\":\"!\",\"offsets\":{\"from\":650,\"to\":650},\"p\":0.94},{\"text\":\" ?\",\"offsets\":{\"from\":900,\"to\":900},\"p\":0.91},{\"text\":\"[_TT_45]\",\"offsets\":{\"from\":900,\"to\":900},\"p\":1.0}]},{\"offsets\":{\"from\":900,\"to\":1200},\"text\":\" fin\",\"tokens\":[{\"text\":\" fin\",\"offsets\":{\"from\":900,\"to\":900},\"p\":0.92}]}]}"
+
+    let doc = parse_whisper_output_bytes(
+        ojf_json,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "es-419",
+        "tr-es-419",
+        .Some("media-1"),
+    )?
+
+    assert doc.language == "es-419"
+    assert doc.words.len() == 3
+
+    assert doc.words[0].text == "Oh Zonda, y"
+    assert doc.words[0].start == zonda.time.ZERO
+    assert doc.words[0].end == zonda.time.Ticks.from_millis(300)?
+
+    assert doc.words[1].text == "acción!?"
+    assert doc.words[1].start == zonda.time.Ticks.from_millis(300)?
+    assert doc.words[1].end == zonda.time.Ticks.from_millis(650)?
+
+    assert doc.words[2].text == "fin"
+    assert doc.words[2].start == zonda.time.Ticks.from_millis(900)?
+    assert doc.words[2].end == zonda.time.Ticks.from_millis(1200)?
+    doc.validate()?
+
+    let auto_detected = "{\"result\":{\"language\":\"fr\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":500},\"text\":\" Bonjour\",\"tokens\":[{\"text\":\" Bon\",\"offsets\":{\"from\":0,\"to\":250},\"p\":0.99},{\"text\":\"jour\",\"offsets\":{\"from\":250,\"to\":500},\"p\":0.98}]}]}"
+    let fr_ca = parse_whisper_output_bytes(
+        auto_detected,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "fr-CA",
+        "tr-fr-ca",
+        .None,
+    )?
+    assert fr_ca.language == "fr-CA"
+    assert fr_ca.words.len() == 1
+    assert fr_ca.words[0].text == "Bonjour"
+
+    let diff_lang = parse_whisper_output_bytes(
+        auto_detected,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en-US",
+        "tr-auto-fr",
+        .None,
+    )?
+    assert diff_lang.language == "fr"
+}
+
+test "validates media tool manifests with bounds shell guards and path traversal rejection" {
+    // 1. Oversized manifest bytes rejected before deserialization.
+    let huge: Vec<u8> = Vec.with_capacity(DEFAULT_MAX_PLUGIN_MANIFEST_BYTES + 1)
+    for _ in 0..DEFAULT_MAX_PLUGIN_MANIFEST_BYTES + 1 { huge.push(' ') }
+    let r_huge = try MediaToolManifest.from_json_bytes(huge.view_of())
+    assert r_huge is .Err(.ManifestTooLarge { .. })
+
+    // 2. Deeply nested JSON rejected before deserialization.
+    let deep: str = ""
+    for _ in 0..DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH + 4 { deep.push("[") }
+    for _ in 0..DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH + 4 { deep.push("]") }
+    let r_deep = try MediaToolManifest.from_json_str(deep)
+    assert r_deep is .Err(.NestingTooDeep { .. })
+
+    // 3. Traversal in binary or default_model_path rejected.
+    let traversal_bin = sample_tool_manifest("bad.traversal", "../../bin/whisper-cli")
+    let r_tb = try traversal_bin.validate()
+    assert r_tb is .Err(.PathTraversal { .. })
+
+    let traversal_model = sample_tool_manifest("bad.model", "whisper-cli")
+    traversal_model.default_model_path = .Some("../models/ggml-base.bin")
+    let r_tm = try traversal_model.validate()
+    assert r_tm is .Err(.PathTraversal { .. })
+
+    // 4. Shell interpreters and shell metacharacters in binary name rejected.
+    let forbidden_bins: Vec<str> = [
+        "sh",
+        "/bin/sh",
+        "bash",
+        "/usr/bin/bash",
+        "zsh",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "whisper-cli; rm -rf /",
+        "whisper-cli && echo pwned",
+        "$$(echo whisper-cli)",
+        "",
+        "   ",
+    ]
+    for fb in forbidden_bins {
+        let bad = sample_tool_manifest("bad.shell", fb)
+        let r = try bad.validate()
+        assert r is .Err(_)
+    }
+
+    // 5. Bounds on timeout_ms and max_output_bytes.
+    let zero_timeout = sample_tool_manifest("bad.timeout0", "whisper-cli")
+    zero_timeout.timeout_ms = 0
+    assert (try zero_timeout.validate()) is .Err(_)
+
+    let huge_timeout = sample_tool_manifest("bad.timeout_big", "whisper-cli")
+    huge_timeout.timeout_ms = MAX_MEDIA_TOOL_TIMEOUT_MS + 1
+    assert (try huge_timeout.validate()) is .Err(_)
+
+    let zero_out = sample_tool_manifest("bad.out0", "whisper-cli")
+    zero_out.max_output_bytes = 0
+    assert (try zero_out.validate()) is .Err(_)
+
+    let huge_out = sample_tool_manifest("bad.out_big", "whisper-cli")
+    huge_out.max_output_bytes = MAX_MEDIA_TOOL_OUTPUT_BYTES + 1
+    assert (try huge_out.validate()) is .Err(_)
+
+    // 6. Missing `{audio_path}` or unknown placeholder rejected.
+    let no_audio = sample_tool_manifest("bad.no_audio", "whisper-cli")
+    no_audio.args_template = ["--language", "{language}"]
+    assert (try no_audio.validate()) is .Err(_)
+
+    let unknown_ph = sample_tool_manifest("bad.placeholder", "whisper-cli")
+    unknown_ph.args_template = ["--audio", "{audio_path}", "--extra", "{shell_cmd}"]
+    assert (try unknown_ph.validate()) is .Err(_)
+}
+
+test "render_argv supports generic BCP-47 tags and preserves literal filenames without shell" {
+    let manifest = sample_tool_manifest("zonda.test.whisper", "whisper-cli")
+    let tags: Vec<str> = ["en", "es", "es-AR", "es-419", "fr-CA", "ja-JP", "zh-Hant-TW"]
+    for tag in tags {
+        let audio = "/tmp/clip; touch pwned $$(id) 'quoted'.wav"
+        let argv = manifest.render_argv(audio, tag, .None)?
+        assert argv == [
+            "--audio",
+            "/tmp/clip; touch pwned $$(id) 'quoted'.wav",
+            "--language",
+            tag.clone(),
+        ]
+    }
+
+    let bad_tags: Vec<str> = [
+        "en; touch /tmp/pwned",
+        "$$(touch /tmp/pwned)",
+        "es`id`",
+        "en|cat /etc/passwd",
+        "",
+    ]
+    for bad_tag in bad_tags {
+        let r = try manifest.render_argv("/tmp/audio.wav", bad_tag, .None)
+        assert r is .Err(_)
+    }
+
+    assert (try manifest.render_argv("../escape.wav", "en", .None)) is .Err(.PathTraversal { .. })
+    assert (try manifest.render_argv("/tmp/audio.wav", "en", .Some("../model.bin"))) is .Err(.PathTraversal { .. })
+}
+
+test "parses whisper word timings to exact ticks and emits proto commands without mutating doc" {
+    let es_json = "{\"language\":\"es\",\"words\":[{\"text\":\"¡Hola\",\"start_ms\":0,\"end_ms\":200,\"confidence_bps\":9800},{\"text\":\"niño,\",\"start_ms\":200,\"end_ms\":400,\"confidence_bps\":9750},{\"text\":\"acción\",\"start_ms\":400,\"end_ms\":600,\"confidence_bps\":9600},{\"text\":\"rápida,\",\"start_ms\":600,\"end_ms\":750},{\"text\":\"días\",\"start_ms\":750,\"end_ms\":850},{\"text\":\"música\",\"start_ms\":850,\"end_ms\":920},{\"text\":\"¿qué?\",\"start_ms\":920,\"end_ms\":1000}]}"
+
+    let es_doc = parse_whisper_output_bytes(
+        es_json,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "es",
+        "tr-es",
+        .Some("media-v1"),
+    )?
+    assert es_doc.language == "es"
+    assert es_doc.words.len() == 7
+    assert es_doc.words[0].text == "¡Hola"
+    assert es_doc.words[0].start == zonda.time.ZERO
+    assert es_doc.words[0].end == zonda.time.Ticks.from_millis(200)?
+    assert es_doc.words[6].text == "¿qué?"
+    assert es_doc.words[6].end == zonda.time.Ticks.from_millis(1000)?
+
+    let combined: str = ""
+    for w in es_doc.words.view_of() { combined.push(w.text) }
+    for ch in ["á", "é", "í", "ó", "ú", "ñ", "¿", "¡"] {
+        assert combined.contains(ch)
+    }
+
+    // whisper-cli -ojf JSON with control tokens skipped.
+    let whisper_cpp_json = "{\"result\":{\"language\":\"en\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":900},\"text\":\" Hello world\",\"tokens\":[{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0},\"p\":1.0},{\"text\":\" Hello\",\"offsets\":{\"from\":0,\"to\":450},\"p\":0.99},{\"text\":\" world\",\"offsets\":{\"from\":450,\"to\":900},\"p\":0.95}]}]}"
+    let en_doc = parse_whisper_output_bytes(
+        whisper_cpp_json,
+        DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        "en",
+        "tr-en",
+        .None,
+    )?
+    assert en_doc.language == "en"
+    assert en_doc.words.len() == 2
+    assert en_doc.words[0].text == "Hello"
+    assert en_doc.words[0].start == zonda.time.ZERO
+    assert en_doc.words[0].end == zonda.time.Ticks.from_millis(450)?
+    assert en_doc.words[1].text == "world"
+    assert en_doc.words[1].start == zonda.time.Ticks.from_millis(450)?
+    assert en_doc.words[1].end == zonda.time.Ticks.from_millis(900)?
+
+    // Rejects oversized, malformed, and overlapping outputs.
+    assert (try parse_whisper_output_bytes(es_json, 32, "es", "tr-big", .None)) is .Err(.OutputTooLarge { .. })
+    assert (try parse_whisper_output_bytes("{not valid json", 4096, "en", "tr-bad", .None)) is .Err(.MalformedJson { .. })
+    let overlapping = "{\"language\":\"en\",\"words\":[{\"text\":\"A\",\"start_ms\":0,\"end_ms\":500},{\"text\":\"B\",\"start_ms\":400,\"end_ms\":800}]}"
+    assert (try parse_whisper_output_bytes(overlapping, 4096, "en", "tr-overlap", .None)) is .Err(.Doc(.InvalidField { .. }))
+
+    // Atomic transcript asset save under `assets/transcripts/` + pure proto::Command emission.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-tr-")?
+        defer tmp.close()?
+        let proj_dir = "${tmp.path()}/proj"
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let asset = zonda.doc.save_transcript_asset(proj_dir, es_doc, .None)?
+        assert asset.asset_path.starts_with("assets/${zonda.doc.TRANSCRIPTS_DIR_NAME}/")
+        let reloaded = zonda.doc.load_transcript_asset(proj_dir, asset.asset_path)?
+        assert reloaded == es_doc
+
+        let layout = CaptionLayoutOptions {
+            track_id: "track-captions-es",
+            track_name: "Captions (es)",
+            clip_id_prefix: "cap-es",
+            canvas_width: 1080,
+            canvas_height: 1920,
+            timeline_offset: zonda.time.ZERO,
+        }
+        let commands = build_transcript_caption_commands("comp-main", asset, es_doc, layout)?
+        assert commands.len() == 2
+        match commands[0] {
+            .RegisterTranscript { transcript } => assert transcript == asset,
+            _ => assert false,
+        }
+        match commands[1] {
+            .AddTrack { composition_id, track, index } => {
+                assert composition_id == "comp-main"
+                assert index == .None
+                assert track.kind == .Caption
+                assert track.clips.len() == 7
+                assert track.clips[0].name == "¡Hola"
+                assert track.clips[0].media_id == asset.id
+                assert track.clips[0].timeline_in == zonda.time.ZERO
+                assert track.clips[0].duration == zonda.time.Ticks.from_millis(200)?
+                assert track.clips[0].playback_rate == zonda.time.Rational.new(1, 1)?
+            },
+            _ => assert false,
+        }
+
+        let tx = build_transcript_caption_transaction("comp-main", asset, es_doc, layout)?
+        tx.validate()?
+    }
+}
+
+test "audio_synth rejects legacy flat manifest without explicit backend" {
+    let flat_audio_synth = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "user.tts.legacy-flat",
+        name: "Flat AudioSynth",
+        version: "1.0.0",
+        description: .None,
+        kind: .AudioSynth,
+        binary: "piper-tts",
+        args_template: ["{audio_path}", "{output_path}"],
+        timeout_ms: 10_000,
+        max_output_bytes: 1024 * 1024,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .None,
+    }
+    let r = try flat_audio_synth.validate()
+    assert r is .Err(.InvalidField { field: "media_tool.backend", .. })
+
+    let flat_transcribe = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "user.whisper.legacy-flat",
+        name: "Flat Whisper",
+        version: "1.0.0",
+        description: .None,
+        kind: .Transcribe,
+        binary: "whisper-cli",
+        args_template: ["-f", "{audio_path}"],
+        timeout_ms: 10_000,
+        max_output_bytes: 1024 * 1024,
+        output_format: .WhisperJson,
+        default_model_path: .None,
+        backend: .None,
+    }
+    flat_transcribe.validate()?
+}
+
+test "handles damaged hostile whisper JSON edge cases" {
+    // Non-UTF-8 bytes -> InvalidUtf8 with valid_up_to.
+    let bad_utf8: Vec<u8> = [0x7Bu8, 0xFFu8, 0x7Du8]
+    let r_u8 = try parse_whisper_output_bytes(bad_utf8.view_of(), 1024, "en", "tr-u8", .None)
+    assert r_u8 is .Err(.InvalidUtf8 { valid_up_to: 1, .. })
+
+    // Truncated JSON -> MalformedJson Eof.
+    let r_eof = try parse_whisper_output_bytes("{\"language\":\"en\",\"words\":[", 1024, "en", "tr-eof", .None)
+    assert r_eof is .Err(.MalformedJson { class: .Eof, .. })
+
+    // Huge float exponent overflowing f64 -> MalformedJson Syntax.
+    let r_inf = try parse_whisper_output_bytes(
+        "{\"transcription\":[{\"tokens\":[{\"text\":\"hi\",\"offsets\":{\"from\":0,\"to\":100},\"p\":1e400}]}]}",
+        4096,
+        "en",
+        "tr-inf",
+        .None,
+    )
+    assert r_inf is .Err(.MalformedJson { class: .Syntax, .. })
+
+    // Out-of-range probability p (-0.5, 1.5) -> ignored as None (valid transcript!).
+    let out_p = "{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":0,\"to\":100},\"p\":-0.5},{\"text\":\" b\",\"offsets\":{\"from\":100,\"to\":200},\"p\":1.5}]}]}"
+    let doc_p = parse_whisper_output_bytes(out_p, 4096, "en", "tr-p", .None)?
+    assert doc_p.words.len() == 2
+    assert doc_p.words[0].confidence_bps == .None
+    assert doc_p.words[1].confidence_bps == .None
+
+    // Negative token offsets -> InvalidField.
+    let neg_tok = "{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":-1,\"to\":100}}]}]}"
+    let r_neg = try parse_whisper_output_bytes(neg_tok, 4096, "en", "tr-neg", .None)
+    assert r_neg is .Err(.InvalidField { field: "whisper.tokens.offsets", .. })
+
+    // Overflowing start_ms -> InvalidField.
+    let huge_ms = "{\"words\":[{\"text\":\"a\",\"start_ms\":9223372036854775807,\"end_ms\":9223372036854775807}]}"
+    let r_ovf = try parse_whisper_output_bytes(huge_ms, 4096, "en", "tr-ovf", .None)
+    assert r_ovf is .Err(.InvalidField { field: "whisper.words.start_ms", .. })
+}
