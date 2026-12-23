@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -47,6 +48,7 @@ enum M2Status {
     M2_ERR_IO = 11,
     M2_ERR_FFMPEG_INIT = 12,
     M2_REFLINK_UNSUPPORTED = 13,
+    M2_ERR_HASH_IO = 14, // reading a file in `assets/`, which is an error of zonda-doc in Rust
 };
 
 // Video probe field indices in the int64_t[25] output buffer.
@@ -112,6 +114,118 @@ static _Thread_local int64_t g_test_written_bytes = 0;
 void m2_test_set_fail_after_bytes(int64_t limit) {
     g_test_fail_after_bytes = limit;
     g_test_written_bytes = 0;
+}
+
+// Fault injection for the crash tests of asset staging. Every operation that changes the disk
+// (plus reading the source) is one step. The tests of this package count the steps of the engine's
+// own file writes with the same counter through `m2_test_fault_point`.
+enum M2FaultOp {
+    M2_OP_MKDIR = 1,
+    M2_OP_CREATE = 2,
+    M2_OP_READ = 3,
+    M2_OP_WRITE = 4,
+    M2_OP_FSYNC = 5,
+    M2_OP_CLOSE = 6,
+    M2_OP_REFLINK = 7,
+    M2_OP_LINK = 8,
+    M2_OP_UNLINK = 9,
+    M2_OP_RENAME = 10,
+};
+
+enum M2FaultMode {
+    M2_FAULT_OFF = 0,     // count the steps only
+    M2_FAULT_ONCE = 1,    // step `at` fails with `err`; clean-up works
+    M2_FAULT_CRASH = 2,   // from step `at` on nothing reaches the disk, as after a SIGKILL
+    M2_FAULT_CORRUPT = 3, // if step `at` is a write, it stores a wrong byte and reports success
+};
+
+static _Thread_local struct {
+    int64_t at;
+    int32_t mode;
+    int32_t err;
+    int64_t count;
+    int32_t fired_op;
+} g_fault;
+
+void m2_test_set_fault(int64_t at, int32_t mode, int32_t err) {
+    g_fault.at = at;
+    g_fault.mode = mode;
+    g_fault.err = err;
+    g_fault.count = 0;
+    g_fault.fired_op = 0;
+}
+
+int32_t m2_test_fault_fired_op(void) {
+    return g_fault.fired_op;
+}
+
+// Counts one step and returns the errno it has to fail with, or 0.
+int32_t m2_test_fault_point(int32_t op) {
+    if (g_fault.at == 0) return 0;
+    g_fault.count++;
+    if (g_fault.count == g_fault.at) g_fault.fired_op = op;
+    if (g_fault.mode == M2_FAULT_ONCE && g_fault.count == g_fault.at) return g_fault.err;
+    if (g_fault.mode == M2_FAULT_CRASH && g_fault.count >= g_fault.at) return g_fault.err;
+    return 0;
+}
+
+static bool fault_stops(int32_t op) {
+    int32_t e = m2_test_fault_point(op);
+    if (e == 0) return false;
+    errno = e;
+    return true;
+}
+
+static int step_mkdir(const char *path) {
+    return fault_stops(M2_OP_MKDIR) ? -1 : mkdir(path, 0777);
+}
+
+static int step_create(const char *path) {
+    if (fault_stops(M2_OP_CREATE)) return -1;
+    return open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666);
+}
+
+static ssize_t step_read(int fd, void *buf, size_t len) {
+    return fault_stops(M2_OP_READ) ? -1 : read(fd, buf, len);
+}
+
+static int step_fsync(int fd) {
+    return fault_stops(M2_OP_FSYNC) ? -1 : fsync(fd);
+}
+
+static int step_close(int fd) {
+    bool stop = fault_stops(M2_OP_CLOSE);
+    int e = errno;
+    int rc = close(fd);
+    if (!stop) return rc;
+    errno = e;
+    return -1;
+}
+
+static int step_reflink(int dst_fd, int src_fd) {
+    return fault_stops(M2_OP_REFLINK) ? -1 : ioctl(dst_fd, M2_FICLONE, src_fd);
+}
+
+static int step_link(const char *from, const char *to) {
+    return fault_stops(M2_OP_LINK) ? -1 : link(from, to);
+}
+
+static void step_unlink(const char *path) {
+    if (!fault_stops(M2_OP_UNLINK)) (void)unlink(path);
+}
+
+// Renames without replacing. A filesystem that has no such rename gets a plain one, after a look at
+// the target, as in Rust.
+static int step_rename_new(const char *from, const char *to) {
+    if (fault_stops(M2_OP_RENAME)) return -1;
+    if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_NOREPLACE) == 0) return 0;
+    if (errno != EINVAL && errno != ENOSYS && errno != EOPNOTSUPP) return -1;
+    struct stat st;
+    if (lstat(to, &st) == 0) {
+        errno = EEXIST;
+        return -1;
+    }
+    return rename(from, to);
 }
 
 static int64_t sat_add_i64(int64_t a, int64_t b) {
@@ -507,8 +621,28 @@ static int sha256_regular_path(
     return M2_OK;
 }
 
+// The checksum of a file in `assets/`.
+static int sha256_asset(const char *path, char out_hex[65], char *err_buf, size_t err_cap, int32_t *out_errno) {
+    int rc = sha256_regular_path(path, out_hex, err_buf, err_cap, out_errno);
+    return rc == M2_ERR_IO ? M2_ERR_HASH_IO : rc;
+}
+
 static int write_all_fd(int fd, const uint8_t *data, size_t len, int32_t *out_errno) {
     size_t off = 0;
+    int32_t fault = m2_test_fault_point(M2_OP_WRITE);
+    bool hit = g_fault.at != 0 && g_fault.count == g_fault.at;
+    if (fault != 0 || (hit && g_fault.mode == M2_FAULT_CORRUPT)) {
+        // A stopped write leaves half of its bytes; a corrupted one changes the first byte.
+        uint8_t wrong = (uint8_t)(len > 0 ? data[0] ^ 0xFFU : 0U);
+        ssize_t n = 0;
+        if (fault != 0 && hit) n = write(fd, data, len / 2);
+        if (fault == 0 && len > 0) n = write(fd, &wrong, 1);
+        if (fault != 0 || n < 0) {
+            if (out_errno) *out_errno = fault != 0 ? fault : errno;
+            return -1;
+        }
+        off = (size_t)n;
+    }
     while (off < len) {
         size_t chunk = len - off;
         if (g_test_fail_after_bytes >= 0) {
@@ -628,9 +762,9 @@ int32_t m2_inspect_source(
                 if (errno == EINTR) continue;
                 int e = errno;
                 close(fd);
-                free(path);
                 if (out_errno) *out_errno = e;
-                set_err((char *)err_buf, err_cap, "failed reading source magic bytes");
+                set_err((char *)err_buf, err_cap, path);
+                free(path);
                 return M2_ERR_IO;
             }
             if (n == 0) break;
@@ -644,9 +778,9 @@ int32_t m2_inspect_source(
         char *canon = realpath(path, NULL);
         if (!canon) {
             int e = errno;
-            free(path);
             if (out_errno) *out_errno = e;
-            set_err((char *)err_buf, err_cap, "realpath failed");
+            set_err((char *)err_buf, err_cap, path);
+            free(path);
             return M2_ERR_IO;
         }
         size_t clen = strlen(canon);
@@ -722,9 +856,9 @@ int32_t m2_read_regular_bounded(
             if (errno == EINTR) continue;
             int e = errno;
             close(fd);
-            free(path);
             if (out_errno) *out_errno = e;
-            set_err((char *)err_buf, err_cap, "read failed");
+            set_err((char *)err_buf, err_cap, path);
+            free(path);
             return M2_ERR_IO;
         }
         if (n == 0) break;
@@ -815,6 +949,119 @@ int32_t m2_canonicalize_dir(
     memcpy(canon_buf, canon, clen);
     if (out_canon_len) *out_canon_len = (uint64_t)clen;
     free(canon);
+    free(path);
+    return M2_OK;
+}
+
+// What stands at a path that need not be UTF-8. out_info[0] = kind (0 other, 1 file, 2 directory,
+// 3 symlink), [1] = size, [2] = errno of a failed canonicalization, or 0. A symlink isn't
+// canonicalized. Returns M2_ERR_IO with *out_errno when the entry itself can't be read.
+int32_t m2_inspect_entry(
+    const uint8_t *path_ptr, size_t path_len,
+    int64_t *out_info, size_t info_len,
+    uint8_t *canon_buf, size_t canon_cap,
+    uint64_t *out_canon_len,
+    int32_t *out_errno
+) {
+    *out_errno = 0;
+    *out_canon_len = 0;
+    if (info_len < 3 || (path_len > 0 && memchr(path_ptr, 0, path_len))) {
+        *out_errno = EINVAL;
+        return M2_ERR_IO;
+    }
+    char *path = dup_slice(path_ptr, path_len);
+    if (!path) {
+        *out_errno = ENOMEM;
+        return M2_ERR_IO;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        *out_errno = errno;
+        free(path);
+        return M2_ERR_IO;
+    }
+    out_info[0] = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 0;
+    out_info[1] = (int64_t)st.st_size;
+    out_info[2] = 0;
+    if (!S_ISLNK(st.st_mode)) {
+        char *canon = realpath(path, NULL);
+        size_t len = canon ? strlen(canon) : 0;
+        if (!canon) {
+            out_info[2] = errno;
+        } else if (len > canon_cap) {
+            out_info[2] = ENAMETOOLONG;
+        } else {
+            memcpy(canon_buf, canon, len);
+            *out_canon_len = (uint64_t)len;
+        }
+        free(canon);
+    }
+    free(path);
+    return M2_OK;
+}
+
+static int compare_names(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+// Lists at most `max_names` names of a directory, in the order of the directory, and then sorts
+// them. Each is written with a NUL behind it. *out_read_errno is set when reading stopped early.
+int32_t m2_list_dir_bounded(
+    const uint8_t *path_ptr, size_t path_len,
+    uint64_t max_names,
+    uint8_t *out_names, size_t names_cap,
+    uint64_t *out_names_len,
+    int32_t *out_read_errno,
+    int32_t *out_errno
+) {
+    *out_errno = 0;
+    *out_read_errno = 0;
+    *out_names_len = 0;
+    char *path = dup_slice(path_ptr, path_len);
+    char **names = calloc(max_names > 0 ? max_names : 1, sizeof(*names));
+    if (!path || !names) {
+        free(path);
+        free(names);
+        *out_errno = ENOMEM;
+        return M2_ERR_IO;
+    }
+    DIR *dir = opendir(path);
+    if (!dir) {
+        *out_errno = errno;
+        free(path);
+        free(names);
+        return M2_ERR_IO;
+    }
+    size_t count = 0;
+    size_t bytes = 0;
+    while (count < max_names) {
+        errno = 0;
+        const struct dirent *entry = readdir(dir);
+        if (!entry) {
+            *out_read_errno = errno;
+            break;
+        }
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        size_t len = strlen(entry->d_name) + 1;
+        char *name = bytes + len <= names_cap ? strdup(entry->d_name) : NULL;
+        if (!name) {
+            *out_read_errno = ENOMEM;
+            break;
+        }
+        bytes += len;
+        names[count++] = name;
+    }
+    closedir(dir);
+    qsort(names, count, sizeof(*names), compare_names);
+    size_t at = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t len = strlen(names[i]) + 1;
+        memcpy(out_names + at, names[i], len);
+        at += len;
+        free(names[i]);
+    }
+    *out_names_len = (uint64_t)at;
+    free(names);
     free(path);
     return M2_OK;
 }
@@ -1942,7 +2189,7 @@ static int ensure_canonical_assets_dir(
         set_err(err_buf, err_cap, "out of memory");
         return M2_ERR_IO;
     }
-    if (mkdir(assets_dir, 0777) != 0 && errno != EEXIST) {
+    if (step_mkdir(assets_dir) != 0 && errno != EEXIST) {
         int e = errno;
         if (out_errno) *out_errno = e;
         set_err(err_buf, err_cap, assets_dir);
@@ -2031,7 +2278,7 @@ static int resolve_destination_name(
         return M2_ERR_INVALID_FIELD;
     }
     char existing_sha[65];
-    rc = sha256_regular_path(existing, existing_sha, err_buf, err_cap, out_errno);
+    rc = sha256_asset(existing, existing_sha, err_buf, err_cap, out_errno);
     free(existing);
     if (rc != M2_OK) return rc;
 
@@ -2075,7 +2322,7 @@ static int resolve_destination_name(
         bool ok = (stat(ex_dis, &dst) == 0 && S_ISREG(dst.st_mode));
         char dis_sha[65];
         if (ok) {
-            rc = sha256_regular_path(ex_dis, dis_sha, err_buf, err_cap, out_errno);
+            rc = sha256_asset(ex_dis, dis_sha, err_buf, err_cap, out_errno);
             if (rc != M2_OK) {
                 free(ex_dis);
                 free(disambig);
@@ -2122,13 +2369,13 @@ static int verify_staged_digest(
     int32_t *out_errno
 ) {
     char actual[65];
-    int rc = sha256_regular_path(tmp_path, actual, err_buf, err_cap, out_errno);
+    int rc = sha256_asset(tmp_path, actual, err_buf, err_cap, out_errno);
     if (rc != M2_OK) {
-        (void)unlink(tmp_path);
+        step_unlink(tmp_path);
         return rc;
     }
     if (strcmp(actual, expected_sha256) != 0) {
-        (void)unlink(tmp_path);
+        step_unlink(tmp_path);
         set_err(err_buf, err_cap, actual);
         return M2_ERR_CHECKSUM_MISMATCH;
     }
@@ -2143,11 +2390,13 @@ static int publish_staged_no_replace(
     bool explicit_name,
     const char *expected_sha256,
     char **out_final_name,
+    bool *out_created,
     char *err_buf,
     size_t err_cap,
     int32_t *out_errno
 ) {
     *out_final_name = NULL;
+    *out_created = false;
     char *candidates[6] = { 0 };
     size_t count = 0;
 
@@ -2193,8 +2442,9 @@ static int publish_staged_no_replace(
             rc = M2_ERR_IO;
             goto done;
         }
-        if (link(tmp_path, dst_path) == 0) {
-            (void)unlink(tmp_path);
+        if (step_link(tmp_path, dst_path) == 0) {
+            *out_created = true;
+            step_unlink(tmp_path);
             free(dst_path);
             *out_final_name = strdup(cand);
             rc = *out_final_name ? M2_OK : M2_ERR_IO;
@@ -2217,12 +2467,19 @@ static int publish_staged_no_replace(
             }
             if (existing) {
                 struct stat est;
-                char esha[65];
-                if (stat(existing, &est) == 0 && S_ISREG(est.st_mode)
-                    && sha256_regular_path(existing, esha, err_buf, err_cap, out_errno) == M2_OK
-                    && strcmp(esha, expected_sha256) == 0)
-                {
-                    (void)unlink(tmp_path);
+                char esha[65] = { 0 };
+                bool is_file = stat(existing, &est) == 0 && S_ISREG(est.st_mode);
+                if (is_file) {
+                    srx = sha256_asset(existing, esha, err_buf, err_cap, out_errno);
+                    if (srx != M2_OK) {
+                        free(existing);
+                        free(dst_path);
+                        rc = srx;
+                        goto done;
+                    }
+                }
+                if (is_file && strcmp(esha, expected_sha256) == 0) {
+                    step_unlink(tmp_path);
                     free(existing);
                     free(dst_path);
                     *out_final_name = strdup(cand);
@@ -2250,13 +2507,23 @@ static int publish_staged_no_replace(
                 }
                 continue;
             }
-            if (rename(tmp_path, dst_path) == 0) {
+            if (step_rename_new(tmp_path, dst_path) == 0) {
+                *out_created = true;
                 free(dst_path);
                 *out_final_name = strdup(cand);
                 rc = *out_final_name ? M2_OK : M2_ERR_IO;
                 goto done;
             }
             e = errno;
+            if (e == EEXIST) {
+                free(dst_path);
+                if (explicit_name) {
+                    set_err(err_buf, err_cap, "asset name already in use with different content");
+                    rc = M2_ERR_INVALID_FIELD;
+                    goto done;
+                }
+                continue;
+            }
         }
         if (out_errno) *out_errno = e;
         set_err(err_buf, err_cap, dst_path);
@@ -2267,7 +2534,7 @@ static int publish_staged_no_replace(
 
 done:
     if (rc != M2_OK) {
-        (void)unlink(tmp_path);
+        step_unlink(tmp_path);
     }
     for (size_t i = 0; i < count; i++) free(candidates[i]);
     return rc;
@@ -2290,12 +2557,14 @@ static int stage_asset_common(
     uint8_t *out_name,
     size_t out_name_cap,
     uint64_t *out_name_len,
+    uint32_t *out_created,
     uint8_t *err_buf,
     size_t err_cap,
     int32_t *out_errno
 ) {
     if (out_errno) *out_errno = 0;
     if (out_name_len) *out_name_len = 0;
+    if (out_created) *out_created = 0;
 
     if (has_forbidden_path_bytes_or_parent(proj_ptr, proj_len)
         || has_forbidden_path_bytes_or_parent(src_ptr, src_len))
@@ -2369,6 +2638,7 @@ static int stage_asset_common(
     }
 
     char *final_name = NULL;
+    bool created = false;
     if (already_present) {
         final_name = target_name;
         target_name = NULL;
@@ -2382,15 +2652,15 @@ static int stage_asset_common(
             struct stat sst;
             rc = open_regular_ro(src_path, &src_fd, &sst, (char *)err_buf, err_cap, out_errno);
             if (rc == M2_OK) {
-                int dst_fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                int dst_fd = step_create(tmp_path);
                 if (dst_fd < 0) {
                     if (out_errno) *out_errno = errno;
                     set_err((char *)err_buf, err_cap, tmp_path);
                     close(src_fd);
                     rc = M2_ERR_IO;
                 } else if (try_reflink) {
-                    if (ioctl(dst_fd, M2_FICLONE, src_fd) == 0) {
-                        if (fsync(dst_fd) != 0) {
+                    if (step_reflink(dst_fd, src_fd) == 0) {
+                        if (step_fsync(dst_fd) != 0) {
                             if (out_errno) *out_errno = errno;
                             set_err((char *)err_buf, err_cap, tmp_path);
                             rc = M2_ERR_IO;
@@ -2408,18 +2678,18 @@ static int stage_asset_common(
                         }
                     }
                     close(src_fd);
-                    if (close(dst_fd) != 0 && rc == M2_OK) {
+                    if (step_close(dst_fd) != 0 && rc == M2_OK) {
                         if (out_errno) *out_errno = errno;
                         set_err((char *)err_buf, err_cap, tmp_path);
                         rc = M2_ERR_IO;
                     }
                     if (rc != M2_OK) {
-                        (void)unlink(tmp_path);
+                        step_unlink(tmp_path);
                     }
                 } else {
                     uint8_t buf[65536];
                     for (;;) {
-                        ssize_t n = read(src_fd, buf, sizeof(buf));
+                        ssize_t n = step_read(src_fd, buf, sizeof(buf));
                         if (n < 0) {
                             if (errno == EINTR) continue;
                             if (out_errno) *out_errno = errno;
@@ -2435,18 +2705,18 @@ static int stage_asset_common(
                         }
                     }
                     close(src_fd);
-                    if (rc == M2_OK && fsync(dst_fd) != 0) {
+                    if (rc == M2_OK && step_fsync(dst_fd) != 0) {
                         if (out_errno) *out_errno = errno;
                         set_err((char *)err_buf, err_cap, tmp_path);
                         rc = M2_ERR_IO;
                     }
-                    if (close(dst_fd) != 0 && rc == M2_OK) {
+                    if (step_close(dst_fd) != 0 && rc == M2_OK) {
                         if (out_errno) *out_errno = errno;
                         set_err((char *)err_buf, err_cap, tmp_path);
                         rc = M2_ERR_IO;
                     }
                     if (rc != M2_OK) {
-                        (void)unlink(tmp_path);
+                        step_unlink(tmp_path);
                     }
                 }
             }
@@ -2457,7 +2727,7 @@ static int stage_asset_common(
             if (rc == M2_OK) {
                 rc = publish_staged_no_replace(
                     canonical_assets, tmp_path, req_name, target_name,
-                    explicit_name, sha256, &final_name, (char *)err_buf, err_cap, out_errno
+                    explicit_name, sha256, &final_name, &created, (char *)err_buf, err_cap, out_errno
                 );
             }
             free(tmp_path);
@@ -2473,6 +2743,7 @@ static int stage_asset_common(
         } else {
             memcpy(out_name, final_name, flen);
             if (out_name_len) *out_name_len = (uint64_t)flen;
+            if (out_created) *out_created = created ? 1U : 0U;
         }
     }
 
@@ -2493,13 +2764,14 @@ int32_t m2_copy_into_assets(
     const uint8_t *sha_ptr, size_t sha_len,
     uint8_t *out_name, size_t out_name_cap,
     uint64_t *out_name_len,
+    uint32_t *out_created,
     uint8_t *err_buf, size_t err_cap,
     int32_t *out_errno
 ) {
     return stage_asset_common(
         proj_ptr, proj_len, src_ptr, src_len, req_ptr, req_len,
         explicit_name != 0, sha_ptr, sha_len, false,
-        out_name, out_name_cap, out_name_len, err_buf, err_cap, out_errno
+        out_name, out_name_cap, out_name_len, out_created, err_buf, err_cap, out_errno
     );
 }
 
@@ -2511,12 +2783,45 @@ int32_t m2_reflink_into_assets(
     const uint8_t *sha_ptr, size_t sha_len,
     uint8_t *out_name, size_t out_name_cap,
     uint64_t *out_name_len,
+    uint32_t *out_created,
     uint8_t *err_buf, size_t err_cap,
     int32_t *out_errno
 ) {
     return stage_asset_common(
         proj_ptr, proj_len, src_ptr, src_len, req_ptr, req_len,
         explicit_name != 0, sha_ptr, sha_len, true,
-        out_name, out_name_cap, out_name_len, err_buf, err_cap, out_errno
+        out_name, out_name_cap, out_name_len, out_created, err_buf, err_cap, out_errno
     );
+}
+
+// Finds or makes `<canonical project>/assets/` and returns its canonical path.
+int32_t m2_ensure_assets_dir(
+    const uint8_t *proj_ptr, size_t proj_len,
+    uint8_t *out_assets, size_t assets_cap,
+    uint64_t *out_assets_len,
+    uint8_t *err_buf, size_t err_cap,
+    int32_t *out_errno
+) {
+    *out_errno = 0;
+    *out_assets_len = 0;
+    char *project = dup_slice(proj_ptr, proj_len);
+    if (!project) {
+        *out_errno = ENOMEM;
+        return M2_ERR_IO;
+    }
+    char *assets = NULL;
+    int rc = ensure_canonical_assets_dir(project, &assets, (char *)err_buf, err_cap, out_errno);
+    free(project);
+    if (rc != M2_OK) return rc;
+    size_t len = strlen(assets);
+    if (len > assets_cap) {
+        *out_errno = ENAMETOOLONG;
+        set_err((char *)err_buf, err_cap, assets);
+        rc = M2_ERR_IO;
+    } else {
+        memcpy(out_assets, assets, len);
+        *out_assets_len = (uint64_t)len;
+    }
+    free(assets);
+    return rc;
 }
