@@ -83,6 +83,14 @@ class StepFailure(Exception):
         self.reason = reason
 
 
+class ScriptParseError(ValueError):
+    def __init__(self, line_no: int, raw: str, reason: str) -> None:
+        super().__init__(reason)
+        self.line_no = line_no
+        self.raw = raw
+        self.reason = reason
+
+
 @dataclass
 class Step:
     line_no: int
@@ -122,16 +130,19 @@ def parse_script(path: pathlib.Path, variables: dict[str, str]) -> list[Step]:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        expanded = expand_vars(stripped, variables)
+        try:
+            expanded = expand_vars(stripped, variables)
+        except ValueError as exc:
+            raise ScriptParseError(idx, stripped, f"{path}:{idx}: {exc}") from exc
         try:
             tokens = shlex.split(expanded)
         except ValueError as exc:
-            raise ValueError(f"{path}:{idx}: syntax error: {exc}") from exc
+            raise ScriptParseError(idx, stripped, f"{path}:{idx}: syntax error: {exc}") from exc
         if not tokens:
             continue
         verb = tokens[0].lower()
         if verb not in KNOWN_VERBS:
-            raise ValueError(f"{path}:{idx}: unknown command '{tokens[0]}'")
+            raise ScriptParseError(idx, stripped, f"{path}:{idx}: unknown command '{tokens[0]}'")
         steps.append(Step(line_no=idx, raw=stripped, verb=verb, args=tokens[1:]))
     return steps
 
@@ -208,42 +219,20 @@ def run_script(
     if variables:
         vars_map.update(variables)
 
-    steps = parse_script(script_path, vars_map)
-
-    # Allow top-of-script `screen` / `layout` directives before starting the desk.
-    default_timeout = 10.0
-    for st in steps:
-        if st.verb == "screen":
-            pos, kv = _parse_kv(st.args)
-            if pos:
-                spec = pos[0]
-                if "@" in spec:
-                    size, hz_s = spec.split("@", 1)
-                    hz = int(hz_s.rstrip("Hzhz"))
-                else:
-                    size = spec
-            if "scale" in kv:
-                scale = kv["scale"]
-            if "hz" in kv:
-                hz = int(kv["hz"])
-        elif st.verb == "timeout" and st.args:
-            default_timeout = parse_duration(st.args[0])
-        elif st.verb == "start":
-            break
-
-    # Create a watchdog pipe so if this runner process is ever SIGKILL'd, desk-guard cleans up.
-    watch_r, watch_w = os.pipe()
-    os.set_inheritable(watch_r, True)
-
     t0 = time.monotonic()
     meta: dict[str, Any] | None = None
+    watch_r = -1
+    watch_w = -1
+    guard_exe: pathlib.Path | None = None
     app_proc: subprocess.Popen[Any] | None = None
-    daemons: list[subprocess.Popen[Any]] = []
+    app_watch_w = -1
+    daemons: list[tuple[subprocess.Popen[Any], int]] = []
     app_log_path = out_dir / "app.log"
     app_log_file = open(app_log_path, "wb")
     recorder: observe.ScreenRecorder | None = None
     audio_rec: observe.AudioRecorder | None = None
     sync_mon: sync_probe.SyncMonitor | None = None
+    current_step: Step | None = None
 
     shots: dict[str, str] = {}
     sync_result: dict[str, Any] | None = None
@@ -265,27 +254,100 @@ def run_script(
         observe.screenshot(m, ref_frame_path, target="window", window_match=active_window_match)
         has_ref_frame = True
 
-    def stop_app_proc() -> None:
-        nonlocal app_proc
-        if app_proc is not None and app_proc.poll() is None:
+    def spawn_guarded(
+        cmd: list[str], *, env: dict[str, str], stdout: Any
+    ) -> tuple[subprocess.Popen[Any], int]:
+        """Run a child subtree under desk-guard tied to this runner's lifetime via a watch pipe."""
+        nonlocal guard_exe
+        if guard_exe is None:
+            guard_exe = runtime.guard_bin()
+        pr, pw = os.pipe()
+        os.set_inheritable(pr, True)
+        try:
+            proc = subprocess.Popen(
+                [str(guard_exe), "--watch-fd", str(pr), "--", *cmd],
+                env=env,
+                stdout=stdout,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                pass_fds=(pr,),
+                close_fds=True,
+                start_new_session=True,
+            )
+        except Exception:
+            os.close(pr)
+            os.close(pw)
+            raise
+        os.close(pr)
+        return proc, pw
+
+    def stop_guarded(proc: subprocess.Popen[Any] | None, wfd: int) -> None:
+        if wfd >= 0:
             try:
-                os.killpg(os.getpgid(app_proc.pid), signal.SIGTERM)
+                os.close(wfd)
+            except OSError:
+                pass
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
             except Exception:
                 try:
-                    app_proc.terminate()
+                    proc.terminate()
                 except Exception:
                     pass
             try:
-                app_proc.wait(timeout=3.0)
+                proc.wait(timeout=3.0)
             except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(os.getpgid(app_proc.pid), signal.SIGKILL)
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                 except Exception:
-                    app_proc.kill()
-                app_proc.wait(timeout=1.0)
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+
+    def stop_app_proc() -> None:
+        nonlocal app_proc, app_watch_w
+        stop_guarded(app_proc, app_watch_w)
         app_proc = None
+        app_watch_w = -1
 
     try:
+        steps = parse_script(script_path, vars_map)
+
+        # Allow top-of-script `screen` / `layout` directives before starting the desk.
+        default_timeout = 10.0
+        for st in steps:
+            current_step = st
+            if st.verb == "screen":
+                pos, kv = _parse_kv(st.args)
+                if pos:
+                    spec = pos[0]
+                    if "@" in spec:
+                        size, hz_s = spec.split("@", 1)
+                        hz = int(hz_s.rstrip("Hzhz"))
+                    else:
+                        size = spec
+                if "scale" in kv:
+                    scale = kv["scale"]
+                if "hz" in kv:
+                    hz = int(kv["hz"])
+            elif st.verb == "timeout" and st.args:
+                default_timeout = parse_duration(st.args[0])
+            elif st.verb == "start":
+                break
+        current_step = None
+
+        # Create a watchdog pipe only when the desk should be torn down on exit/crash.
+        # Under --keep, omit --watch-fd so desk-guard keeps the desktop alive after runner exits.
+        if not keep_desk:
+            watch_r, watch_w = os.pipe()
+            os.set_inheritable(watch_r, True)
+
         meta = runtime.start_desk(
             size=size,
             scale=scale,
@@ -293,13 +355,15 @@ def run_script(
             layout=layout,
             portal=portal_enabled,
             work_dir=out_dir / ".desk-state",
-            watch_fd=watch_r,
+            watch_fd=watch_r if watch_r >= 0 else None,
         )
-        os.close(watch_r)
-        watch_r = -1
+        if watch_r >= 0:
+            os.close(watch_r)
+            watch_r = -1
         ic = desk_input.InputClient(meta)
 
         for idx, st in enumerate(steps):
+            current_step = st
             next_step = steps[idx + 1] if idx + 1 < len(steps) else None
             # Auto-snapshot before any input step if followed by `wait change`.
             if (
@@ -324,16 +388,11 @@ def run_script(
                 if not st.args:
                     raise StepFailure(st, "daemon requires a command")
                 d_log = open(out_dir / f"daemon-{len(daemons)}.log", "wb")
-                dp = subprocess.Popen(
-                    st.args,
-                    env=meta["env"],
-                    stdout=d_log,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                d_log.close()
-                daemons.append(dp)
+                try:
+                    dp, dw = spawn_guarded(st.args, env=meta["env"], stdout=d_log)
+                finally:
+                    d_log.close()
+                daemons.append((dp, dw))
             elif st.verb == "start":
                 if not st.args:
                     raise StepFailure(st, "start requires a command")
@@ -345,14 +404,7 @@ def run_script(
                     cmd_env[k] = v
                 if not cmd_args:
                     raise StepFailure(st, "start has no executable after env assignments")
-                app_proc = subprocess.Popen(
-                    cmd_args,
-                    env=cmd_env,
-                    stdout=app_log_file,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
+                app_proc, app_watch_w = spawn_guarded(cmd_args, env=cmd_env, stdout=app_log_file)
                 has_ref_frame = False
             elif st.verb == "stop-app":
                 stop_app_proc()
@@ -485,14 +537,9 @@ def run_script(
                 (out_dir / "sync.json").write_text(json.dumps(sync_result, indent=2) + "\n")
                 if "max" in kv:
                     limit_ms = parse_duration(kv["max"]) * 1000.0
-                    if sync_result["matched_count"] == 0 or sync_result["max_abs_ms"] is None:
-                        raise StepFailure(st, "no matched flash+beep pairs observed")
-                    if sync_result["max_abs_ms"] > limit_ms:
-                        raise StepFailure(
-                            st,
-                            f"A/V sync max |offset| {sync_result['max_abs_ms']:.2f} ms > {limit_ms:.2f} ms "
-                            f"(offsets: {sync_result['offsets_ms']})",
-                        )
+                    err = sync_probe.validate_sync(sync_result, max_ms=limit_ms)
+                    if err is not None:
+                        raise StepFailure(st, err)
             elif st.verb == "dialog-choose":
                 pos, kv = _parse_kv(st.args)
                 if not pos:
@@ -701,14 +748,9 @@ def run_script(
                     if sync_result is None:
                         raise StepFailure(st, "expect sync called without sync-start/sync-stop")
                     limit_ms = parse_duration(kv.get("max", "10ms")) * 1000.0
-                    if sync_result["matched_count"] == 0 or sync_result["max_abs_ms"] is None:
-                        raise StepFailure(st, "no matched flash+beep pairs in sync measurement")
-                    if sync_result["max_abs_ms"] > limit_ms:
-                        raise StepFailure(
-                            st,
-                            f"sync max |offset| {sync_result['max_abs_ms']:.2f} ms > {limit_ms:.2f} ms "
-                            f"(offsets: {sync_result['offsets_ms']})",
-                        )
+                    err = sync_probe.validate_sync(sync_result, max_ms=limit_ms)
+                    if err is not None:
+                        raise StepFailure(st, err)
                 elif kind == "window-closed":
                     t_out = parse_duration(kv.get("timeout", "3s"))
                     dl = time.monotonic() + t_out
@@ -740,6 +782,7 @@ def run_script(
         summary = {
             "status": "passed",
             "script": str(script_path),
+            "desk_id": meta["id"] if meta is not None else None,
             "steps": len(steps),
             "elapsed_s": round(time.monotonic() - t0, 2),
             "shots": shots,
@@ -750,7 +793,7 @@ def run_script(
         (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         return summary
 
-    except StepFailure as fail:
+    except Exception as exc:
         fail_shot = out_dir / "failure.png"
         shot_taken = False
         if meta is not None:
@@ -760,12 +803,29 @@ def run_script(
             except Exception:
                 pass
         tail_lines = read_app_log().splitlines()[-15:]
+        if isinstance(exc, StepFailure):
+            failed_line = exc.step.line_no
+            failed_step = exc.step.raw
+            reason = exc.reason
+        elif isinstance(exc, ScriptParseError):
+            failed_line = exc.line_no
+            failed_step = exc.raw
+            reason = exc.reason
+        elif current_step is not None:
+            failed_line = current_step.line_no
+            failed_step = current_step.raw
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            failed_line = 0
+            failed_step = ""
+            reason = f"{type(exc).__name__}: {exc}"
         summary = {
             "status": "failed",
             "script": str(script_path),
-            "failed_line": fail.step.line_no,
-            "failed_step": fail.step.raw,
-            "reason": fail.reason,
+            "desk_id": meta["id"] if meta is not None else None,
+            "failed_line": failed_line,
+            "failed_step": failed_step,
+            "reason": reason,
             "failure_screenshot": str(fail_shot) if shot_taken else None,
             "shots": shots,
             "sync": sync_result,
@@ -792,22 +852,15 @@ def run_script(
             except Exception:
                 pass
         stop_app_proc()
-        for dp in reversed(daemons):
-            if dp.poll() is None:
-                try:
-                    os.killpg(os.getpgid(dp.pid), signal.SIGTERM)
-                except Exception:
-                    dp.terminate()
-                try:
-                    dp.wait(timeout=2.0)
-                except Exception:
-                    dp.kill()
+        for dp, dw in reversed(daemons):
+            stop_guarded(dp, dw)
         app_log_file.close()
         if meta is not None and not keep_desk:
             runtime.stop_desk(meta["id"])
         if watch_r >= 0:
             os.close(watch_r)
-        os.close(watch_w)
+        if watch_w >= 0:
+            os.close(watch_w)
         if not keep_desk:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             shutil.rmtree(out_dir / ".desk-state", ignore_errors=True)
