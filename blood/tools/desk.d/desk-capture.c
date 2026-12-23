@@ -270,6 +270,24 @@ static void frame_stats(const uint8_t *rgb, const uint8_t *prev, uint32_t w, uin
     *out_changed = (prev && samples) ? ((double)changed / (double)samples) : 0.0;
 }
 
+static void shm_luma_fast(const struct FrameState *fs, double *out_luma) {
+    const uint8_t *src = fs->buf->data;
+    int is_bgr = (fs->fmt == WL_SHM_FORMAT_XRGB8888 || fs->fmt == WL_SHM_FORMAT_ARGB8888);
+    uint64_t luma_sum = 0;
+    uint64_t samples = 0;
+    for (uint32_t y = 0; y < fs->h; y += 4) {
+        const uint8_t *row = src + (size_t)y * fs->stride;
+        for (uint32_t x = 0; x < fs->w; x += 4) {
+            int r = is_bgr ? row[4 * x + 2] : row[4 * x + 0];
+            int g = row[4 * x + 1];
+            int b = is_bgr ? row[4 * x + 0] : row[4 * x + 2];
+            luma_sum += (uint64_t)(r * 299 + g * 587 + b * 114);
+            samples++;
+        }
+    }
+    *out_luma = samples ? ((double)luma_sum / (1000.0 * samples)) : 0.0;
+}
+
 static int parse_region(const char *s, struct Cap *c) {
     if (sscanf(s, "%d,%d,%d,%d", &c->rx, &c->ry, &c->rw, &c->rh) != 4) return -1;
     if (c->rw <= 0 || c->rh <= 0) return -1;
@@ -365,18 +383,22 @@ int main(int argc, char **argv) {
             uint64_t step_start = mono_ns();
             struct FrameState fs;
             if (grab_frame(&cap, use_damage && idx > 0, &fs) != 0) break;
-            size_t need = (size_t)fs.w * fs.h * 3;
-            if (need != rgb_cap) {
-                free(rgb); free(prev);
-                rgb = malloc(need);
-                prev = malloc(need);
-                rgb_cap = need;
-                prev_ns = 0;
-            }
-            convert_to_rgb24(&fs, rgb);
             double luma = 0.0, changed = 0.0;
-            frame_stats(rgb, idx > 0 ? prev : NULL, fs.w, fs.h, &luma, &changed);
-            memcpy(prev, rgb, need);
+            if (raw_stdout) {
+                size_t need = (size_t)fs.w * fs.h * 3;
+                if (need != rgb_cap) {
+                    free(rgb); free(prev);
+                    rgb = malloc(need);
+                    prev = malloc(need);
+                    rgb_cap = need;
+                    prev_ns = 0;
+                }
+                convert_to_rgb24(&fs, rgb);
+                frame_stats(rgb, idx > 0 ? prev : NULL, fs.w, fs.h, &luma, &changed);
+                memcpy(prev, rgb, need);
+            } else {
+                shm_luma_fast(&fs, &luma);
+            }
 
             double dt_ms = prev_ns ? (double)(fs.ready_ns - prev_ns) / 1e6 : 0.0;
             prev_ns = fs.ready_ns;
@@ -386,6 +408,7 @@ int main(int argc, char **argv) {
                 fflush(flog);
             }
             if (raw_stdout) {
+                size_t need = (size_t)fs.w * fs.h * 3;
                 size_t off = 0;
                 while (off < need) {
                     ssize_t w = write(STDOUT_FILENO, rgb + off, need - off);
