@@ -1078,7 +1078,8 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
     if (!s->no_key) ev_mask |= XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE;
     if (!s->ignores_mouse) {
-        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
+        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE
+                 | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW;
     }
     bool override_redirect = s->no_key || s->is_overlay;
     xcb_visualid_t argb = s->is_panel ? x11_argb_visual(scr) : XCB_NONE;
@@ -1158,9 +1159,10 @@ static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
 
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
-    xcb_generic_event_t *ev;
+    xcb_generic_event_t *ev = NULL, *peek = NULL;
     bool exposed = false;
-    while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
+    while ((ev = (peek ? peek : xcb_poll_for_event(s->xcb))) != NULL) {
+        peek = NULL;
         uint8_t type = ev->response_type & 0x7Fu;
         bool synthetic = (ev->response_type & 0x80u) != 0u;
         if (type == XCB_CLIENT_MESSAGE) {
@@ -1201,6 +1203,27 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             x11_repeat_record_release(
                 &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+            bool is_repeat_rel = false;
+            if (!s->no_key && !synthetic && kr->time != XCB_CURRENT_TIME) {
+                peek = xcb_poll_for_queued_event(s->xcb);
+                if (peek && (peek->response_type & 0x7Fu) == XCB_KEY_PRESS && (peek->response_type & 0x80u) == 0u) {
+                    const xcb_key_press_event_t *nkp = (const xcb_key_press_event_t *)peek;
+                    if (nkp->detail == kr->detail && nkp->time == kr->time) is_repeat_rel = true;
+                }
+            }
+            if (!s->no_key && !is_repeat_rel && s->xkb_st) {
+                uint32_t eff_group = x11_effective_group(kr->state, s->x11_has_xkb, s->x11_mod_mode_switch);
+                xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kr->state), 0, 0, 0, 0, eff_group);
+                key_up(s, kr->detail, (int32_t)kr->detail);
+            }
+        } else if (type == XCB_LEAVE_NOTIFY) {
+            if (!s->ignores_mouse) {
+                const xcb_leave_notify_event_t *ln = (const xcb_leave_notify_event_t *)ev;
+                uint16_t btns = XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3;
+                if (ln->mode == XCB_NOTIFY_MODE_NORMAL && (ln->state & btns) == 0u) {
+                    push_point(s, EV_MOVE, x11_pointer_mods(s, ln->state), -1.0, -1.0);
+                }
+            }
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
             compose_reset(s);

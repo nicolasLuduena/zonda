@@ -432,8 +432,9 @@ static void kbd_key(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t t, ui
             s->rep_key = kc;
             s->rep_next_ns = mono_ns() + (uint64_t)s->rep_delay_ms * 1000000uLL;
         }
-    } else if (s->rep_active && s->rep_key == kc) {
-        s->rep_active = false;
+    } else {
+        if (s->rep_active && s->rep_key == kc) s->rep_active = false;
+        key_up(s, kc, (int32_t)key);
     }
 }
 static void kbd_mods(void *d, struct wl_keyboard *k, uint32_t ser, uint32_t dep, uint32_t lat, uint32_t lock, uint32_t grp) {
@@ -496,6 +497,7 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
+    push_point(s, EV_MOVE, xkb_mods(s->xkb_st), s->ptr_x, s->ptr_y);
 }
 static void reset_axis_frame(LinuxShell *s) {
     s->axis_fine = false;
@@ -507,12 +509,21 @@ static void reset_axis_frame(LinuxShell *s) {
     s->axis_dx = 0.0;
     s->axis_dy = 0.0;
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
-    (void)p; (void)ser; (void)sf;
-    LinuxShell *s = d;
+// Nothing is under a pointer that has left: the scene sees it move outside the window. As on macOS,
+// not while a button is down, when the move would drag what it holds there.
+static void pointer_left(LinuxShell *s) {
+    bool dragging = s->ptr_buttons != 0u;
     s->ptr_inside = false;
+    s->ptr_buttons = 0u;
     s->axis_touch_active = false;
     reset_axis_frame(s);
+    if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
+}
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+    (void)p; (void)ser;
+    LinuxShell *s = d;
+    if (sf && sf != s->wl_surf) return;
+    pointer_left(s);
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
@@ -528,12 +539,15 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
     uint32_t btn_bits = 0u;
-    if (button == 0x110u) btn_bits = LINUX_BUTTON_LEFT;
-    else if (button == 0x111u) btn_bits = LINUX_BUTTON_RIGHT;
-    else if (button == 0x112u) btn_bits = LINUX_BUTTON_MIDDLE;
+    uint8_t btn_mask = 0u;
+    if (button == 0x110u) { btn_bits = LINUX_BUTTON_LEFT; btn_mask = 1u; }
+    else if (button == 0x111u) { btn_bits = LINUX_BUTTON_RIGHT; btn_mask = 2u; }
+    else if (button == 0x112u) { btn_bits = LINUX_BUTTON_MIDDLE; btn_mask = 4u; }
     else return;
-    uint32_t kind = state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP;
-    push_point(s, kind, xkb_mods(s->xkb_st) | btn_bits, s->ptr_x, s->ptr_y);
+    bool pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    if (pressed) s->ptr_buttons |= btn_mask;
+    else s->ptr_buttons &= (uint8_t)~btn_mask;
+    push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | btn_bits, s->ptr_x, s->ptr_y);
 }
 static void flush_axis_frame(LinuxShell *s) {
     bool has_delta = s->axis_has_v || s->axis_has_h;
@@ -618,9 +632,9 @@ static void release_wl_keyboard(LinuxShell *s) {
 }
 
 static void release_wl_pointer(LinuxShell *s) {
-    s->ptr_inside = false;
-    s->axis_touch_active = false;
-    reset_axis_frame(s);
+    // An unplugged mouse sends no leave.
+    if (s->ptr_inside) pointer_left(s);
+    else { s->ptr_buttons = 0u; s->axis_touch_active = false; reset_axis_frame(s); }
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
@@ -1181,7 +1195,7 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
     if (!ui_shell_core_is_visible(&s->core)) {
         wayland_drop_frame(s);
-        s->ptr_inside = false;
+        if (s->ptr_inside) pointer_left(s);
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }

@@ -544,6 +544,31 @@ static bool compose_key(LinuxShell *s, xkb_keysym_t sym, uint32_t mods, bool is_
     return s->compose_held;
 }
 
+// One released key as UI_EV_KEY_UP (matching macOS NSEventTypeKeyUp: named key or lowercase
+// unshifted scalar on the active layout, raw hardware keycode in b).
+UI_LINUX_INTERNAL void key_up(LinuxShell *s, uint32_t key, int32_t hw_kc) {
+    if (!s->xkb_st) return;
+    xkb_keysym_t sym = xkb_state_key_get_one_sym(s->xkb_st, key);
+    int32_t a = named_key_code(sym);
+    if (a == 0) {
+        xkb_keysym_t base_sym = sym;
+        if (s->xkb_map) {
+            xkb_layout_index_t layout = xkb_state_key_get_layout(s->xkb_st, key);
+            const xkb_keysym_t *syms = NULL;
+            if (xkb_keymap_key_get_syms_by_level(s->xkb_map, key, layout, 0u, &syms) == 1 && syms) {
+                base_sym = syms[0];
+            }
+        }
+        uint32_t ch = xkb_keysym_to_utf32(base_sym);
+        if (ch >= 'A' && ch <= 'Z') ch += 32u;
+        if (ch >= 32u && ch != 127u && (ch < 0xD800u || ch > 0xDFFFu) && (ch < 0xF700u || ch > 0xF8FFu) && ch <= 0x10FFFFu) {
+            a = (int32_t)ch;
+        }
+    }
+    if (a == 0) return;
+    push(s, (HostEvent){ .kind = UI_EV_KEY_UP, .mods = xkb_mods(s->xkb_st), .a = a, .b = hw_kc, .t_ns = mono_ns() });
+}
+
 static inline uint32_t linux_key_event_mods(uint32_t mods, bool is_repeat) {
     return is_repeat ? (mods | MOD_REPEAT) : mods;
 }

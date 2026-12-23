@@ -143,6 +143,7 @@ typedef struct LinuxShell {
     uint32_t              cur_kind;
     uint32_t              ptr_serial;
     bool                  ptr_inside;
+    uint8_t               ptr_buttons;
     struct wl_output     *wl_out[MAX_OUTPUTS];
     int32_t               out_x[MAX_OUTPUTS];
     int32_t               out_y[MAX_OUTPUTS];
@@ -310,6 +311,7 @@ UI_LINUX_INTERNAL void     shell_die(LinuxShell *s);
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st);
 UI_LINUX_INTERNAL void     compose_reset(LinuxShell *s);
 UI_LINUX_INTERNAL void     key_down(LinuxShell *s, uint32_t key);
+UI_LINUX_INTERNAL void     key_up(LinuxShell *s, uint32_t key, int32_t hw_kc);
 UI_LINUX_INTERNAL void     key_down_sym_repeat(LinuxShell *s, xkb_keysym_t sym, uint32_t text_ch, bool is_repeat);
 UI_LINUX_INTERNAL void     key_down_repeat(LinuxShell *s, uint32_t key, bool is_repeat);
 #if UI_LINUX_HAS_TEXT_INPUT
