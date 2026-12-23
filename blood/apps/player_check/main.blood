@@ -1,0 +1,303 @@
+/// Plays the clips that a file of spans lists (`spans.blood` has the format).
+///
+///   player_check cut.spans                         plays in a window (Space, F, Escape)
+///   player_check cut.spans --window-bench 1200     same window, prints frame timing after N frames
+///   player_check cut.spans --bench 600             offscreen at 120 Hz, prints frame timing
+///   player_check cut.spans --selftest              offscreen: pauses and plays on, checks both
+///   player_check cut.spans --frames T.txt          no window: the frame for each position in T.txt
+///   player_check cut.spans --pcm out.f32           no window: the samples of one round
+///   ... --shot out.png                             offscreen only: saves the last frame
+///   ... --sound | --mute | --no-sound              muted sound still sets the clock; offscreen runs mute
+///   ... --log                                      names each picture and when it is due on screen
+namespace player_check
+
+const W: f32 = 1280.0
+const H: f32 = 800.0
+const BAR: f32 = 56.0
+const REFRESH_NS: u64 = 8333333
+const WARMUP: u64 = 10
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+
+@derive(Eq, Show, Copy)
+enum Msg { TogglePlay, Fullscreen, Quit }
+
+/// What the interface shows. `want_play` carries a request out to the loop, which owns the player.
+@derive(Copy)
+struct App {
+    playing: bool = true
+    at: i64 = 0
+    length: i64
+    aspect: f32 = 1.7777778
+    fps: u64 = 0
+    sound: bool = false
+    want_play: Option<bool> = .None
+}
+
+fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `mm:ss.hh`
+fn clock_text(t: i64) -> str {
+    let hundredths = t / (zonda.time.TICKS_PER_SECOND / 100)
+    "${two(hundredths / 6000)}:${two(hundredths / 100 % 60)}.${two(hundredths % 100)}"
+}
+
+/// The largest `aspect` rectangle that fits `w` by `h`.
+fn fit(w: f32, h: f32, aspect: f32) -> ui.Size {
+    if w / h > aspect { ui.Size { w: h * aspect, h } } else { ui.Size { w, h: w / aspect } }
+}
+
+impl ui.App<Msg> for App {
+    fn draw(s: App, mut v: ui.View<Msg>) {
+        let t = ui.Theme.dark()
+        let view_w = v.width()
+        let view_h = v.height() - BAR
+        let black = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+        let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+        let mono = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MONO) })
+        let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MONO), color: .Some(t.muted) })
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
+            v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, .Fullscreen)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+            v.col("stage", ui.Box { w: .Fill, h: .Fixed(view_h), align: .Center, justify: .Center, style: black }) { mut v =>
+                v.image("video", fit(view_w, view_h, s.aspect), ui.ImageId.external(SLOT))
+            }
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), gap: 14.0, align: .Center, style: bar }) { mut v =>
+                v.col("toggle", ui.Box { w: .Fixed(66.0) }) { mut v =>
+                    let label = if s.playing { "Pause" } else { "Play" }
+                    ui.kit.button(mut v, "play", label, ui.kit.ButtonStyle { fill: true }, .Dark, .TogglePlay)
+                }
+                v.text("time", clock_text(s.at), mono)
+                v.text("length", clock_text(s.length), muted)
+                v.space()
+                if !s.sound { v.text("sound", "no sound", muted) }
+                v.text("fps", "${s.fps} fps", muted)
+            }
+        }
+    }
+    fn on(mut s: App, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .TogglePlay => { s.playing = !s.playing; s.want_play = .Some(s.playing) }
+            .Fullscreen => cmds.fullscreen()
+            .Quit => cmds.quit()
+        }
+    }
+}
+
+struct Options {
+    path: str = ""
+    bench: u64 = 0
+    offscreen: bool = false
+    selftest: bool = false
+    log: bool = false
+    shot: str = ""
+    frames: str = ""
+    pcm: str = ""
+    sound: Option<player.Sound> = .None
+}
+
+fn parse() -> Option<Options> needs { std.sys.Env } {
+    let o = Options {}
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i += 1
+        match arg {
+            "--bench" | "--window-bench" => {
+                o.offscreen = arg == "--bench"
+                o.bench = std.sys.Env.arg(i)?.parse_u64() ?? 0
+                i += 1
+            }
+            "--selftest" => { o.selftest = true; o.offscreen = true }
+            "--log" => o.log = true
+            "--sound" => o.sound = .Some(.On)
+            "--mute" => o.sound = .Some(.Muted)
+            "--no-sound" => o.sound = .Some(.Off)
+            "--shot" => { o.shot = std.sys.Env.arg(i)?; i += 1 }
+            "--frames" => { o.frames = std.sys.Env.arg(i)?; i += 1 }
+            "--pcm" => { o.pcm = std.sys.Env.arg(i)?; i += 1 }
+            _ => { if o.path != "" { return .None }; o.path = arg }
+        }
+    }
+    if o.path == "" { .None } else { .Some(o) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("player_check: cannot write: ${line}")
+    }
+}
+
+fn ms3(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.${pad}${frac}"
+}
+
+/// The value `percent` of the way through sorted `xs`.
+fn at(xs: [u64], percent: u64) -> u64 { xs[std.num.min(xs.len() * percent / 100, xs.len() - 1)] }
+
+fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
+    if xs.is_empty() { return }
+    xs.sort()
+    say("${name}: p50 ${ms3(at(xs, 50))}  p95 ${ms3(at(xs, 95))}  p99 ${ms3(at(xs, 99))}  max ${ms3(at(xs, 100))} ms")
+}
+
+/// Space at fixed refreshes after the clock starts, through the same event queue a window fills.
+@derive(Copy)
+struct SelfTest { tick: u64 = 0, waited: u64 = 0, held: i64 = 0, failed: u64 = 0 }
+
+fn SelfTest.expect(mut t: SelfTest, what: str, ok: bool, at: i64) needs { std.sys.Stdio } {
+    if !ok { t.failed += 1 }
+    say("${if ok { "ok  " } else { "FAIL" }} ${what} (at ${clock_text(at)})")
+}
+
+/// Returns false once the last check has run.
+fn SelfTest.step(mut t: SelfTest, sh: ui.Window, app: App) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let second = zonda.time.TICKS_PER_SECOND
+    // A speaker that slept takes a while to start.
+    if app.at == 0 && t.tick == 0 && t.waited < 360 { t.waited += 1; return true }
+    match t.tick {
+        60 => {
+            t.expect("plays", app.playing && app.at > second / 5 && app.at < second * 6 / 10, app.at)
+            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, 32, 0)
+        }
+        64 => t.held = app.at
+        120 => {
+            t.expect("Space holds the frame", !app.playing && app.at == t.held, app.at)
+            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, 32, 0)
+        }
+        180 => {
+            let moved = app.at - t.held
+            t.expect("Space plays on from there", app.playing && moved > second * 3 / 10 && moved < second * 55 / 100, app.at)
+            return false
+        }
+        _ => {}
+    }
+    t.tick += 1
+    true
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, player.Media, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live } { run() }
+}
+
+fn run() -> u8 needs { ui.WindowHost, player.Media, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let .Some(o) = parse() else {
+        std.sys.Stdio.eprintln("usage: player_check SPANS [--bench N | --window-bench N | --selftest | --frames FILE | --pcm FILE] [--shot out.png] [--sound | --mute | --no-sound] [--log]")
+        return 2
+    }
+    let made = try {
+        let timeline = Timeline.parse(std.sys.Fs.read_text(o.path)?)?
+        let count = timeline.spans.len()
+        let duration = timeline.duration
+        let offline = o.frames != "" || o.pcm != ""
+        let sound = if offline { player.Sound.Off } else { o.sound ?? (if o.offscreen { player.Sound.Muted } else { player.Sound.On }) }
+        let p = player.Player.open(move timeline.spans, duration, sound)?
+        if offline {
+            if o.frames != "" { print_frames(mut p, count, std.sys.Fs.read_text(o.frames)?)? }
+            if o.pcm != "" {
+                let samples = (duration.value + player.SAMPLE - 1) / player.SAMPLE
+                std.sys.Fs.write_atomic(o.pcm, sound_bytes(mut p, samples.to_u64()).view_of())?
+            }
+            p.close()
+            return 0
+        }
+        p
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("player_check: cannot read or write a file"); return 1 }
+        std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("player_check: ${o.path}: not a list of spans"); return 1 }
+        why => { std.sys.Stdio.eprintln("player_check: ${o.path}: ${why}"); return 1 }
+    }
+    show(o, mut made)
+}
+
+/// Opens the window and plays until it closes, or until the bench or the self-test is over.
+fn show(o: Options, mut p: player.Player) -> u8 needs { ui.WindowHost, player.Media, std.sys.Stdio, std.sys.Clock } {
+    let mode = if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} }
+    let sh = ui.Window.open(W, H, "player_check", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("player_check: no window")
+        p.close()
+        return 1
+    }
+    // Binds the slot in ui's render plan; from here the player replaces its texture directly.
+    if !sh.upload_external(SLOT, "\u{0}\u{0}\u{0}\u{1}", 1, 1, .Rgba8) {
+        std.sys.Stdio.eprintln("player_check: this display backend has no external textures")
+        sh.close()
+        p.close()
+        return 1
+    }
+    p.play()
+    let app = App { length: p.schedule.duration }
+    let w = ui.Scene.open<Msg>(64, W, H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+
+    let bench = Bench {}
+    let checks = SelfTest {}
+    let second_ns = ui.WindowHost.now_ns()
+    let second_frames: u64 = 0
+    let deadline = second_ns
+
+    // A posted event stops the host's own scripted input for offscreen runs.
+    if o.offscreen { let _ = sh.post_event(ui.engine.EV_FOCUS, 0u32, 1, 0) }
+    let open = true
+    while open {
+        if o.selftest && !checks.step(sh, app) { break }
+        // Asks for no wait: a window's pace comes from `present`, which waits for the display.
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        open = sh.poll_inputs(if app.playing || o.offscreen { 0 } else { 8 }, mut into, mut w, mut app, text)
+        if !open { break }
+        if app.want_play is .Some(on) {
+            if on { p.play() } else { p.pause() }
+            app.want_play = .None
+        }
+        if o.offscreen {
+            deadline += REFRESH_NS
+            std.sys.Clock.sleep(std.time.nanos(deadline - std.num.min(deadline, ui.WindowHost.now_ns())))
+        }
+        let t0 = ui.WindowHost.now_ns()
+        w.input(mut app, ui.Input.Tick { now_ns: t0 })
+        // Until a window's display reports its timing: a frame drawn now waits out two refreshes.
+        let guess = t0 + (if o.offscreen { 0 } else { REFRESH_NS * 2 })
+        let up = p.pump(sh, SLOT, guess, REFRESH_NS)
+        if up > 0 && o.log { log_picture(p) }
+        app.sound = p.has_sound()
+        app.at = p.position().value
+        if p.picture_size() is .Some(size) { app.aspect = size.0.to_f32() / size.1.to_f32() }
+        if up > 0 || app.playing { w.invalidate() }
+        let kind = w.step(app, mut sh, text)
+        if kind is ui.engine.FrameKind.Idle { continue }
+        let t1 = ui.WindowHost.now_ns()
+        let gpu_us = sh.present(mut w, kind, app.playing)
+        if gpu_us == 0 { continue }
+        let now = ui.WindowHost.now_ns()
+
+        if !app.playing { second_ns = now; second_frames = 0 }
+        second_frames += 1
+        if now - second_ns >= 1000000000 {
+            app.fps = second_frames * 1000000000 / (now - second_ns)
+            second_frames = 0
+            second_ns = now
+        }
+        if o.bench == 0 { continue }
+        // Presenting from a window includes the wait for the display, so its CPU share is what the
+        // renderer reports for itself.
+        bench.frame(if o.offscreen { t0 } else { now }, (t1 - t0) + gpu_us * 1000, up, p)
+        if bench.frames == WARMUP + o.bench { bench.report(p); break }
+    }
+    if o.shot != "" { say(if sh.screenshot(o.shot) { "saved ${o.shot}" } else { "screenshot failed" }) }
+    sh.close()
+    p.close()
+    if checks.failed > 0 { 1 } else { 0 }
+}
+
+/// `picture SHOWN_NS POSITION SPAN TIME`, or `picture SHOWN_NS POSITION gap`.
+fn log_picture(p: player.Player) needs { std.sys.Stdio } {
+    let what = match p.showing ?? .Black {
+        .Black => "gap",
+        .Frame { turn, at } => "${turn % p.schedule.spans.len()} ${at}",
+    }
+    std.sys.Stdio.eprintln("picture ${p.shown_ns} ${p.position().value} ${what}")
+}
