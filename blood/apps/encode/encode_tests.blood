@@ -1,0 +1,119 @@
+/// Unit tests translated from `crates/zonda-media/src/encode.rs` (:1472, :1487, :1500)
+/// and `AudioEncodeConfig::validate`.
+namespace encode
+
+fn run_ln_s(target: str, link_path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ln")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, target)
+    std.sys.arg(mut cmd, link_path)
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "export_job_progress_roundtrips_json_and_tracks_terminal_states" {
+    let queued = ExportJobProgress.queued(30)
+    assert !queued.is_terminal()
+    let q_json = queued.to_json()
+    assert !q_json.contains("\"error\"")
+    let q_back = ExportJobProgress.from_json(q_json)?
+    assert q_back == queued
+
+    let running = ExportJobProgress.running(15, 30)
+    assert !running.is_terminal()
+    assert ExportJobProgress.from_json(running.to_json())? == running
+
+    let completed = ExportJobProgress.completed(30)
+    assert completed.is_terminal()
+    assert ExportJobProgress.from_json(completed.to_json())? == completed
+
+    let failed = ExportJobProgress.failed(12, 30, "disk full")
+    assert failed.is_terminal()
+    assert failed.error == Option<str>.Some("disk full")
+    let f_back = ExportJobProgress.from_json(failed.to_json())?
+    assert f_back == failed
+
+    let cancelled = ExportJobProgress.cancelled(8, 30)
+    assert cancelled.is_terminal()
+    assert ExportJobProgress.from_json(cancelled.to_json())? == cancelled
+
+    // Unknown fields must be rejected (`deny_unknown_fields`).
+    let bad = try ExportJobProgress.from_json("{\"current_frame\":0,\"total_frames\":10,\"state\":\"queued\",\"extra\":1}")
+    assert bad.is_err()
+}
+
+test "mp4_encode_config_rejects_odd_zero_and_out_of_range_values" {
+    let ok_r = try Mp4EncodeConfig.new(128, 96, FPS_30, 30).validate()
+    assert ok_r.is_ok()
+
+    let odd_w = try Mp4EncodeConfig.new(127, 96, FPS_30, 30).validate()
+    assert odd_w.is_err()
+
+    let odd_h = try Mp4EncodeConfig.new(128, 95, FPS_30, 30).validate()
+    assert odd_h.is_err()
+
+    let zero_w = try Mp4EncodeConfig.new(0, 96, FPS_30, 30).validate()
+    assert zero_w.is_err()
+
+    let zero_f = try Mp4EncodeConfig.new(128, 96, FPS_30, 0).validate()
+    assert zero_f.is_err()
+
+    let huge_f = try Mp4EncodeConfig.new(128, 96, FPS_30, MAX_MP4_EXPORT_FRAMES + 1).validate()
+    assert huge_f.is_err()
+
+    let bad_crf = Mp4EncodeConfig { crf: 52, ..Mp4EncodeConfig.new(128, 96, FPS_30, 30) }
+    let crf_r = try bad_crf.validate()
+    assert crf_r.is_err()
+
+    let bad_fps = Mp4EncodeConfig.new(128, 96, FrameRate { num: 0, den: 1 }, 10)
+    let fps_r = try bad_fps.validate()
+    assert fps_r.is_err()
+}
+
+test "audio_encode_config_validation" {
+    let ok_a = try AudioEncodeConfig.stereo_48khz().validate()
+    assert ok_a.is_ok()
+
+    let bad_sr = try (AudioEncodeConfig { sample_rate: 44_100, channels: 2, bit_rate: 192_000 }).validate()
+    assert bad_sr.is_err()
+
+    let bad_ch = try (AudioEncodeConfig { sample_rate: 48_000, channels: 1, bit_rate: 192_000 }).validate()
+    assert bad_ch.is_err()
+
+    let bad_br_lo = try (AudioEncodeConfig { sample_rate: 48_000, channels: 2, bit_rate: 8_000 }).validate()
+    assert bad_br_lo.is_err()
+
+    let bad_br_hi = try (AudioEncodeConfig { sample_rate: 48_000, channels: 2, bit_rate: 600_000 }).validate()
+    assert bad_br_hi.is_err()
+}
+
+test "create_staged_temp_file_rejects_existing_and_dangling_symlinks_without_mutating_target" {
+    provide { EncodeFfi, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("zonda_encode_stage")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let victim = dir.join("victim.mp4")?
+        std.sys.write_text(victim, "precious source bytes")?
+
+        let link_to_victim = dir.join("staged-link.tmp.mp4")?
+        run_ln_s(victim, link_to_victim)?
+
+        let r1 = try create_staged_temp_file_at(link_to_victim)
+        match r1 {
+            .Err(EncodeError.Io { already_exists: true, .. }) => {}
+            _ => assert false,
+        }
+        assert std.sys.Fs.read_text(victim)? == "precious source bytes"
+
+        let dangling_target = dir.join("does-not-exist-yet.mp4")?
+        let dangling_link = dir.join("dangling.tmp.mp4")?
+        run_ln_s(dangling_target, dangling_link)?
+
+        let r2 = try create_staged_temp_file_at(dangling_link)
+        match r2 {
+            .Err(EncodeError.Io { already_exists: true, .. }) => {}
+            _ => assert false,
+        }
+        assert !std.sys.Fs.exists(dangling_target)?
+    }
+}

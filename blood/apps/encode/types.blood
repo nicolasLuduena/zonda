@@ -1,0 +1,341 @@
+/// Core configuration, progress, frame-rate, and error types for MP4 encoding.
+/// Ported from `crates/zonda-media/src/encode.rs` and `crates/zonda-media/src/error.rs`.
+namespace encode
+
+/// Maximum number of frames accepted for a single MP4 export job (~9.2 hours at 30 fps).
+pub const MAX_MP4_EXPORT_FRAMES: u64 = 1_000_000
+
+/// Maximum canvas width or height (matches `zonda_doc::MAX_CANVAS_DIMENSION`).
+pub const MAX_CANVAS_DIMENSION: u32 = 16_384
+
+/// Subdirectory inside a project where exports are written (`zonda_doc::EXPORTS_DIR_NAME`).
+pub const EXPORTS_DIR_NAME: str = "exports"
+
+/// Canonical target audio sample rate for AAC export (48 kHz).
+pub const TARGET_AUDIO_SAMPLE_RATE: u32 = 48_000
+
+/// Canonical target audio channel count for AAC export (stereo).
+pub const TARGET_AUDIO_CHANNELS: u16 = 2
+
+/// Default AAC bitrate (192 kbps).
+pub const DEFAULT_AUDIO_BIT_RATE: u32 = 192_000
+
+/// Default H.264 CRF value (0..=51, lower = higher quality).
+pub const DEFAULT_CRF: u8 = 18
+
+/// Exact rational frame rate (`num / den` fps). Stands in for `zonda.time.FrameRate` until ported.
+@derive(Copy, Eq, Show)
+pub struct FrameRate {
+    pub num: u32
+    pub den: u32
+}
+
+pub const FPS_24: FrameRate = FrameRate { num: 24, den: 1 }
+pub const FPS_30: FrameRate = FrameRate { num: 30, den: 1 }
+pub const FPS_60: FrameRate = FrameRate { num: 60, den: 1 }
+pub const FPS_120: FrameRate = FrameRate { num: 120, den: 1 }
+pub const FPS_23_976: FrameRate = FrameRate { num: 24_000, den: 1_001 }
+pub const FPS_29_97: FrameRate = FrameRate { num: 30_000, den: 1_001 }
+
+pub fn FrameRate.new(num: u32, den: u32) -> FrameRate fails { zonda.time.TimeError } {
+    let fps = FrameRate { num, den }
+    fps.validate()?
+    fps
+}
+
+pub fn FrameRate.validate(r: FrameRate) fails { zonda.time.TimeError } {
+    if r.num == 0 || r.den == 0 {
+        fail zonda.time.TimeError.NonPositiveFrameRate { num: r.num, den: r.den }
+    }
+}
+
+/// Exact ticks per single frame (`TICKS_PER_SECOND * den / num`), failing when not exact.
+pub fn FrameRate.ticks_per_frame(r: FrameRate) -> zonda.time.Ticks fails { zonda.time.TimeError } {
+    r.validate()?
+    let wide = zonda.time.TICKS_PER_SECOND.to_u64().mul_wide(r.den.to_u64())
+    let (q, rem) = try {
+        std.u64.div_rem_wide(wide, r.num.to_u64())?
+    } catch {
+        std.DivByZero { .. } => fail zonda.time.TimeError.NonPositiveFrameRate { num: r.num, den: r.den },
+        std.Overflow { .. } => fail zonda.time.TimeError.Overflow,
+    }
+    if rem != 0 {
+        fail zonda.time.TimeError.NonExactTicksPerFrame { num: r.num, den: r.den }
+    }
+    if q > std.i64.MAX.to_u64() {
+        fail zonda.time.TimeError.Overflow
+    }
+    zonda.time.Ticks.new(q.cast_signed())
+}
+
+/// Converts a frame index to exact ticks (`frame * ticks_per_frame`).
+pub fn FrameRate.frame_to_ticks(r: FrameRate, frame: i64) -> zonda.time.Ticks fails { zonda.time.TimeError } {
+    let tpf = r.ticks_per_frame()?
+    tpf.checked_mul(frame)?
+}
+
+/// Structured errors returned by the MP4 encoder.
+@derive(Eq, Show)
+pub enum EncodeError {
+    InvalidDimensions { width: u32, height: u32 }
+    Time { err: zonda.time.TimeError }
+    PathTraversal { path: str }
+    NotADirectory { path: str }
+    FfmpegInit { message: str }
+    EncodeFailed { message: str }
+    ExportCancelled
+    Io { path: str, errno: i32, already_exists: bool }
+}
+
+pub fn EncodeError.message(e: EncodeError) -> str {
+    match e {
+        .InvalidDimensions { width, height } => "invalid video dimensions ${width}x${height}",
+        .Time { err } => err.message(),
+        .PathTraversal { path } => "path traversal rejected: $path",
+        .NotADirectory { path } => "not a directory: $path",
+        .FfmpegInit { message } => "failed to initialize FFmpeg runtime: $message",
+        .EncodeFailed { message } => "video encode failed: $message",
+        .ExportCancelled => "video export was cancelled",
+        .Io { path, errno, .. } => "I/O error at $path (errno $errno)",
+    }
+}
+
+/// Lifecycle state of a tracked Zonda Export Job.
+@derive(Copy, Eq, Show)
+pub enum ExportJobState {
+    Queued
+    Running
+    Completed
+    Failed
+    Cancelled
+}
+
+pub fn ExportJobState.as_str(s: ExportJobState) -> str {
+    match s {
+        .Queued => "queued",
+        .Running => "running",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn ExportJobState.from_str(s: str) -> ExportJobState fails { std.json.Bad } {
+    if s == "queued" { return .Queued }
+    if s == "running" { return .Running }
+    if s == "completed" { return .Completed }
+    if s == "failed" { return .Failed }
+    if s == "cancelled" { return .Cancelled }
+    fail std.json.Bad { at: 0, field: .Some("state"), expected: "ExportJobState", found: .Str }
+}
+
+/// Wire JSON shape for `ExportJobProgress` matching Rust `#[serde(deny_unknown_fields)]`
+/// and `#[serde(rename_all = "snake_case")]`.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExportJobProgressWire {
+    current_frame: u64
+    total_frames: u64
+    state: str
+    error: Option<str> = .None
+}
+
+/// Structured progress snapshot for a tracked Zonda Export Job.
+@derive(Eq, Show)
+pub struct ExportJobProgress {
+    pub current_frame: u64
+    pub total_frames: u64
+    pub state: ExportJobState
+    pub error: Option<str>
+}
+
+pub fn ExportJobProgress.queued(total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame: 0, total_frames, state: .Queued, error: .None }
+}
+
+pub fn ExportJobProgress.running(current_frame: u64, total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame, total_frames, state: .Running, error: .None }
+}
+
+pub fn ExportJobProgress.completed(total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame: total_frames, total_frames, state: .Completed, error: .None }
+}
+
+pub fn ExportJobProgress.failed(current_frame: u64, total_frames: u64, error: str) -> ExportJobProgress {
+    ExportJobProgress { current_frame, total_frames, state: .Failed, error: .Some(error.clone()) }
+}
+
+pub fn ExportJobProgress.cancelled(current_frame: u64, total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame, total_frames, state: .Cancelled, error: .None }
+}
+
+pub fn ExportJobProgress.is_terminal(p: ExportJobProgress) -> bool {
+    match p.state {
+        .Completed | .Failed | .Cancelled => true,
+        .Queued | .Running => false,
+    }
+}
+
+pub fn ExportJobProgress.dup(p: ExportJobProgress) -> ExportJobProgress {
+    let err_copy = match p.error {
+        .Some(msg) => Option<str>.Some(msg.clone()),
+        .None => Option<str>.None,
+    }
+    ExportJobProgress {
+        current_frame: p.current_frame,
+        total_frames: p.total_frames,
+        state: p.state,
+        error: err_copy,
+    }
+}
+
+/// Serializes to JSON matching Rust serde (`skip_serializing_if = "Option::is_none"`).
+pub fn ExportJobProgress.to_json(p: ExportJobProgress) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"current_frame\":")
+    out.push_u64(p.current_frame)
+    out.push_str(",\"total_frames\":")
+    out.push_u64(p.total_frames)
+    out.push_str(",\"state\":\"")
+    out.push_str(p.state.as_str())
+    out.push_str("\"")
+    if p.error is .Some(msg) {
+        out.push_str(",\"error\":")
+        std.json.push_str_with(mut out, msg, std.json.PutStrOptions {})
+    }
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Deserializes from JSON with `deny_unknown_fields` matching Rust serde.
+pub fn ExportJobProgress.from_json(raw: str) -> ExportJobProgress fails { std.json.Bad } {
+    let wire = std.json.decode<ExportJobProgressWire>(raw)?
+    let st = ExportJobState.from_str(wire.state)?
+    ExportJobProgress {
+        current_frame: wire.current_frame,
+        total_frames: wire.total_frames,
+        state: st,
+        error: wire.error,
+    }
+}
+
+/// Optional AAC audio stream encoding configuration muxed alongside H.264 video.
+@derive(Copy, Eq, Show)
+pub struct AudioEncodeConfig {
+    pub sample_rate: u32
+    pub channels: u16
+    pub bit_rate: u32
+}
+
+pub fn AudioEncodeConfig.stereo_48khz() -> AudioEncodeConfig {
+    AudioEncodeConfig {
+        sample_rate: TARGET_AUDIO_SAMPLE_RATE,
+        channels: TARGET_AUDIO_CHANNELS,
+        bit_rate: DEFAULT_AUDIO_BIT_RATE,
+    }
+}
+
+pub fn AudioEncodeConfig.validate(cfg: AudioEncodeConfig) fails { EncodeError } {
+    if cfg.sample_rate != TARGET_AUDIO_SAMPLE_RATE {
+        fail EncodeError.EncodeFailed {
+            message: "AAC audio sample_rate ${cfg.sample_rate} must be ${TARGET_AUDIO_SAMPLE_RATE} Hz",
+        }
+    }
+    if cfg.channels != TARGET_AUDIO_CHANNELS {
+        fail EncodeError.EncodeFailed {
+            message: "AAC audio channels ${cfg.channels} must be ${TARGET_AUDIO_CHANNELS} (stereo)",
+        }
+    }
+    if cfg.bit_rate < 32_000 || cfg.bit_rate > 512_000 {
+        fail EncodeError.EncodeFailed {
+            message: "AAC bit_rate ${cfg.bit_rate} must be within 32_000..=512_000 bps",
+        }
+    }
+}
+
+/// H.264 MP4 encoding configuration with optional AAC audio stream.
+@derive(Copy, Eq, Show)
+pub struct Mp4EncodeConfig {
+    pub width: u32
+    pub height: u32
+    pub frame_rate: FrameRate
+    pub total_frames: u64
+    pub crf: u8
+    pub audio: Option<AudioEncodeConfig>
+}
+
+pub fn Mp4EncodeConfig.new(
+    width: u32,
+    height: u32,
+    frame_rate: FrameRate,
+    total_frames: u64,
+) -> Mp4EncodeConfig {
+    Mp4EncodeConfig {
+        width,
+        height,
+        frame_rate,
+        total_frames,
+        crf: DEFAULT_CRF,
+        audio: .None,
+    }
+}
+
+pub fn Mp4EncodeConfig.with_audio(cfg: Mp4EncodeConfig, audio: AudioEncodeConfig) -> Mp4EncodeConfig {
+    Mp4EncodeConfig { audio: .Some(audio), ..cfg }
+}
+
+pub fn Mp4EncodeConfig.validate(cfg: Mp4EncodeConfig) fails { EncodeError } {
+    if cfg.width < 2
+        || cfg.height < 2
+        || cfg.width > MAX_CANVAS_DIMENSION
+        || cfg.height > MAX_CANVAS_DIMENSION
+        || cfg.width % 2 != 0
+        || cfg.height % 2 != 0
+    {
+        fail EncodeError.InvalidDimensions { width: cfg.width, height: cfg.height }
+    }
+
+    let fr_res = try cfg.frame_rate.validate()
+    match fr_res {
+        .Ok(_) => {}
+        .Err(err) => fail EncodeError.Time { err },
+    }
+
+    let max_i32: u32 = 2_147_483_647
+    if cfg.frame_rate.num > max_i32 || cfg.frame_rate.den > max_i32 {
+        fail EncodeError.EncodeFailed {
+            message: "frame rate ${cfg.frame_rate.num}/${cfg.frame_rate.den} exceeds FFmpeg rational range",
+        }
+    }
+
+    if cfg.total_frames == 0 {
+        fail EncodeError.EncodeFailed { message: "total_frames must be greater than zero" }
+    }
+    if cfg.total_frames > MAX_MP4_EXPORT_FRAMES {
+        fail EncodeError.EncodeFailed {
+            message: "total_frames ${cfg.total_frames} exceeds maximum supported limit (${MAX_MP4_EXPORT_FRAMES})",
+        }
+    }
+    if cfg.crf > 51 {
+        fail EncodeError.EncodeFailed {
+            message: "H.264 CRF ${cfg.crf} must be within 0..=51",
+        }
+    }
+    if cfg.audio is .Some(acfg) {
+        acfg.validate()?
+    }
+}
+
+/// Summary returned after an H.264 (+ optional AAC) MP4 stream is flushed, muxed, and committed.
+@derive(Eq, Show)
+pub struct Mp4EncodeReport {
+    pub output_path: str
+    pub width: u32
+    pub height: u32
+    pub frame_rate: FrameRate
+    pub frames_encoded: u64
+    pub encoder_name: str
+    pub audio_encoder_name: Option<str>
+    pub audio_samples_encoded: u64
+    pub progress: ExportJobProgress
+}
