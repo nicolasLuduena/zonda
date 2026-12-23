@@ -7,7 +7,7 @@ const AGENT_STATUS_WORKERS: u64 = 3
 /// Runs the daemon until it is asked to stop. Answers `false` when it stops because the Rust
 /// daemon ended by itself: what that one held in memory is gone, so clients must start afresh, as
 /// they do when the Rust version ends.
-fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { Failure } {
+fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks, media_import.MediaImportFfi } fails { Failure } {
     let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
     defer { std.sys.Waker.release(move waker) }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut f.poller, fd.raw_fd(), token(KIND_SIGNAL, 0, 0), 0, READ) }
@@ -21,6 +21,13 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Channel.release(move secret_jobs) }
     let done = std.sync.Channel.new<Done>(0)
     defer { std.sync.Channel.release(move done) }
+    let media_queue = std.sync.Channel.new<MediaJobSpec>(0)
+    defer { std.sync.Channel.release(move media_queue) }
+    let commit_lock = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move commit_lock) }
+    let _ = commit_lock.send(())
+    let rust = RustDaemon { port: child.port, token: child.token.clone() }
+    let cancels = std.Vec.zeroed_atomic_u64(MAX_ACTIVE_MEDIA_JOBS)
     let install_lock = std.sync.Channel.new<()>(1)
     defer { std.sync.Channel.release(move install_lock) }
     let _ = install_lock.send(())
@@ -48,11 +55,15 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
             work(agent_install_jobs, done, install_lock, lk, waker)
         })
         workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
-        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, done)
+        for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
+            workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, rust, waker) })
+        }
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, media_queue, cancels, done)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
         std.sync.Channel.close(agent_install_jobs)
         std.sync.Channel.close(secret_jobs)
+        std.sync.Channel.close(media_queue)
         for w in move workers { std.tasks.Task.join_ok(move w) }
         clean
     }
@@ -87,6 +98,7 @@ fn work(
                 }
                 Done.Answered { who, reply, refreshes_secrets, eager_secrets }
             },
+            .Plan_media { who, path, body, folders, default_config_dir } => Done.Media_planned { who, plan: plan_media_call(path, body.view_of(), folders, default_config_dir) },
         }
         let _ = done.send(move result)
         waker.wake()
@@ -117,6 +129,8 @@ fn Front.turn(
     agent_status_jobs: std.sync.Channel<Job>,
     agent_install_jobs: std.sync.Channel<Job>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
+    media_queue: std.sync.Channel<MediaJobSpec>,
+    cancels: Vec<std.sync.Atomic<u64>>,
     done: std.sync.Channel<Done>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -144,6 +158,9 @@ fn Front.turn(
         for job in move given_install { let _ = agent_install_jobs.send(move job) }
         let given_secrets = std.mem.take(mut f.secret_jobs)
         for job in move given_secrets { let _ = secret_jobs.send(move job) }
+        let given_media = std.mem.take(mut f.media.queue)
+        for job in move given_media { let _ = media_queue.send(move job) }
+        cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
 
         if f.now.ms >= next_tick || f.stopping {
             next_tick = f.now.ms + TICK_MS
@@ -167,6 +184,8 @@ fn Front.turn(
         if last_call is .None {
             last_call = .Some(f.now.ms + CHILD_STOP_MS)
             f.say_goodbye()
+            f.stop_media_jobs()
+            cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
             if gone_at is .None { child.ask_to_stop() }
         }
         if gone_at is .Some(at) {

@@ -1,0 +1,161 @@
+/// Runs a job's program: no shell, a group of processes of its own, and a limit on everything it
+/// may send us.
+namespace zondad
+
+/// How long one look at an output lasts. A cancelled program is stopped within about twice that.
+const JOB_LOOK_NS: u64 = 5_000_000
+
+pub struct JobProgram {
+    pub tool_id: str,
+    pub binary: str,
+    pub args: Vec<str>,
+    /// `NAME=value` entries. The program gets these and no others.
+    pub env: Vec<str>,
+    pub timeout_ms: u64,
+    pub max_output_bytes: u64,
+    /// Whether what it prints is the artifact. Otherwise that is read and thrown away.
+    pub keep_stdout: bool,
+    /// What must not appear in an error.
+    pub secrets: Vec<str>,
+}
+
+/// Runs `p` to its end and answers what it printed, or `None` when `stopped` said so first.
+/// `report` gets the progress it announces. However this ends, every process of the program's
+/// group is gone: one left behind could still change the artifact after we checked it.
+pub fn run_job_program(p: JobProgram, stopped: || -> bool, report: |f32| -> ()) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Process } fails { JobError } {
+    let timeout_ns = p.timeout_ms * 1_000_000
+    let until = std.sys.Clock.now().saturating_add(timeout_ns)
+    let cmd = std.sys.command(p.binary)
+    cmd.args = p.args.clone()
+    cmd.env = .Some(p.env.clone())
+    cmd.timeout_ns = timeout_ns
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch { e => fail job_io_error(p.binary, e) }
+    let watched = try watch_job_program(p, mut child, until, stopped, report)
+    std.sys.IoChild.abort(move child)
+    watched?
+}
+
+fn watch_job_program(p: JobProgram, mut child: std.sys.IoChild, until: u64, stopped: || -> bool, report: |f32| -> ()) -> Option<Vec<u8>> needs { std.sys.Clock } fails { JobError } {
+    let printed = std.bytes.Bytes.new()
+    let said = JobStderr.new(p.secrets)
+    let chunk = std.bytes.Bytes.with_capacity(JOB_STDOUT_CHUNK_BYTES)
+    let stdout_open = true
+    let stderr_open = true
+    let exit: Option<std.sys.Exit> = .None
+    while stdout_open || stderr_open || exit is .None {
+        if stopped() { return .None }
+        if std.sys.Clock.now() >= until { fail job_tool_error(.Timeout { tool_id: p.tool_id.clone(), timeout_ms: p.timeout_ms }) }
+        if stdout_open {
+            chunk.clear()
+            let got = try child.read_stdout_within(mut chunk, JOB_LOOK_NS)
+            stdout_open = still_open(got, p.binary)?
+            if p.keep_stdout && chunk.len() > 0 {
+                if printed.len() + chunk.len() > p.max_output_bytes { fail too_large(p.tool_id, p.max_output_bytes) }
+                printed.push_bytes(chunk.view_of())
+            }
+        }
+        if stderr_open {
+            chunk.clear()
+            let got = try child.read_stderr_within(mut chunk, if stdout_open { 0 } else { JOB_LOOK_NS })
+            stderr_open = still_open(got, p.binary)?
+            said.take(chunk.view_of(), report)
+        }
+        if !stdout_open && !stderr_open {
+            exit = try { child.wait_within(JOB_LOOK_NS)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None,
+                e => fail job_io_error(p.binary, e),
+            }
+        }
+    }
+    let text = said.finish(report)
+    let code: Option<i32> = match exit {
+        .Some(.Code { code }) => { if code == 0 { return .Some(std.bytes.Bytes.into_vec(move printed)) }; .Some(code.to_i32()) }
+        _ => .None,
+    }
+    fail job_tool_error(.ToolFailed { tool_id: p.tool_id.clone(), exit_code: code, signal: .None, stderr: text })
+}
+
+/// Whether a pipe has more to come after a read. Nothing yet is not the end.
+fn still_open(got: Result<u64, std.sys.IoError>, program: str) -> bool fails { JobError } {
+    match got {
+        .Ok(n) => n > 0,
+        .Err(e) => match e.kind {
+            .TimedOut | .WouldBlock => true,
+            _ => fail job_io_error(program, e),
+        },
+    }
+}
+
+/// Reads a program's stderr line by line: progress goes to the loop, the start of the rest is kept
+/// to explain a failure.
+pub struct JobStderr {
+    priv secrets: Vec<str>,
+    priv line: std.bytes.Bytes,
+    /// Whether bytes of this line were dropped.
+    priv cut: bool,
+    priv kept: std.bytes.Bytes,
+    /// Whether `kept` reached its limit. Taking a partial secret off its end must not reopen it.
+    priv full: bool,
+}
+
+pub fn JobStderr.new(secrets: Vec<str>) -> JobStderr {
+    JobStderr { secrets: secrets.clone(), line: std.bytes.Bytes.new(), cut: false, kept: std.bytes.Bytes.new(), full: false }
+}
+
+pub fn JobStderr.take(mut s: JobStderr, bytes: [u8], report: |f32| -> ()) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        // What a line has beyond the limit is dropped, not carried into the next one.
+        let room = MAX_JOB_STDERR_LINE_BYTES - s.line.len()
+        s.line.push_bytes(bytes[at..std.num.min<u64>(end, at + room)])
+        if end - at > room { s.cut = true }
+        if end == bytes.len() { return }
+        s.end_line(report)
+        at = end + 1
+    }
+}
+
+fn JobStderr.end_line(mut s: JobStderr, report: |f32| -> ()) {
+    let text = std.text.from_utf8_lossy(s.line.view_of())
+    if announced_progress(text) is .Some(value) { report(value) } else if !s.full {
+        let room = MAX_JOB_STDERR_CAPTURE_BYTES - s.kept.len()
+        s.kept.push_bytes(s.line.view_range(0, std.num.min<u64>(room, s.line.len())))
+        if s.cut || s.line.len() > room { drop_partial_secret(mut s.kept, s.secrets) }
+        if s.line.len() < room { s.kept.push_str("\n") }
+        s.full = s.line.len() + 1 >= room
+    }
+    s.line.clear()
+    s.cut = false
+}
+
+/// What the program said, at most [[MAX_JOB_STDERR_CAPTURE_BYTES]] of it and without secrets.
+pub fn JobStderr.finish(mut s: JobStderr, report: |f32| -> ()) -> str {
+    if s.line.len() > 0 { s.end_line(report) }
+    zonda.secrets.redact_secrets_in_text(std.text.from_utf8_lossy(s.kept.view_of()).trim(), s.secrets)
+}
+
+/// Takes the start of a secret off the end of `text`, which was cut off there. Redaction looks for
+/// whole secrets and would leave it standing.
+fn drop_partial_secret(mut text: std.bytes.Bytes, secrets: Vec<str>) {
+    let longest: u64 = 0
+    for secret in secrets {
+        let bytes = std.bytes.of_str(secret)
+        let n = std.num.min<u64>(text.len(), bytes.len())
+        while n > longest {
+            if std.bytes.eq(text.view_range(text.len() - n, text.len()), bytes[0..n]) { longest = n }
+            n -= 1
+        }
+    }
+    text.truncate(text.len() - longest)
+}
+
+/// The number in a `ZONDA_PROGRESS:0.5` line.
+fn announced_progress(line: str) -> Option<f32> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("ZONDA_PROGRESS:") { return .None }
+    let value = std.num.parse_f32(trimmed[15..trimmed.len()].trim()) ?? return .None
+    if value > -std.f32.INFINITY && value < std.f32.INFINITY { .Some(value) } else { .None }
+}

@@ -1,0 +1,210 @@
+/// What the jobs need other threads for: planning a request on a general worker, and running a
+/// job on one of the [[MAX_ACTIVE_MEDIA_JOBS]] job workers.
+namespace zondad
+
+/// What a request about jobs comes down to once the disk was read.
+pub enum MediaPlan {
+    /// The Rust daemon answers: the tool is not one that runs here, or the request is wrong in a
+    /// way it words itself.
+    Pass_on,
+    Refuse(Reply),
+    Start(MediaJobSpec),
+    List { project: str },
+    Get { project: str, job_id: str },
+    Cancel { project: str, job_id: str },
+}
+
+pub const MEDIA_START_PATH: str = "/v1/media-jobs/start"
+pub const MEDIA_LIST_PATH: str = "/v1/media-jobs/list"
+pub const MEDIA_GET_PATH: str = "/v1/media-jobs/get"
+pub const MEDIA_CANCEL_PATH: str = "/v1/media-jobs/cancel"
+
+/// Works out what a `POST` to one of the four paths above asks for.
+pub fn plan_media_call(path: str, body: [u8], folders: PluginFolders, default_config_dir: Option<str>) -> MediaPlan needs { std.sys.Fs } {
+    if path == MEDIA_START_PATH {
+        let request = decode_job_start(body) ?? return .Pass_on
+        let planned = try plan_media_start(request, folders, default_config_dir)
+        return match planned {
+            .Ok(plan) => plan,
+            .Err(e) => .Refuse(Reply.error(e.status, e.message)),
+        }
+    }
+    let (dir, job_id) = decode_job_ref(body, path != MEDIA_LIST_PATH) ?? return .Pass_on
+    let project = real_project(dir) ?? return .Pass_on
+    if path == MEDIA_LIST_PATH { .List { project } } else if path == MEDIA_GET_PATH { .Get { project, job_id } } else { .Cancel { project, job_id } }
+}
+
+fn real_project(dir: str) -> str needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    zonda.doc.validate_no_traversal_str(dir)?
+    zonda.doc.canonicalize_existing(dir)?
+}
+
+/// Plans a start. It fails only for a tool that runs here: once a request is ours to refuse, the
+/// Rust daemon does not get to run it.
+fn plan_media_start(request: MediaJobStartRequest, folders: PluginFolders, default_config_dir: Option<str>) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    let project_dir = real_project(request.project_dir) ?? return .Pass_on
+    let config_dir = match request.config_dir {
+        .Some(dir) => dir.clone(),
+        .None => {
+            let remembered = folders.find(request.project_dir, project_dir)
+            if remembered is .Some(dir) { dir } else if default_config_dir is .Some(dir) { dir.clone() } else { return .Pass_on }
+        }
+    }
+    if (try zonda.doc.validate_no_traversal_str(config_dir)).is_err() { return .Pass_on }
+    let project = zonda.doc.load_project_dir(project_dir) ?? return .Pass_on
+    if (try zonda.doc.validate_identifier(request.tool_id, "tool_id")).is_err() { return .Pass_on }
+    let .Some(tool) = find_media_tool(request.tool_id, config_dir, project_dir) else { return .Pass_on }
+    // Tools behind HTTP run in the Rust daemon. Here is where one that moves over stops passing.
+    if !(tool.backend_kind() is .Subprocess) { return .Pass_on }
+    validate_generic_start(tool, request.params, zonda.tools.HttpEndpointPolicy.strict())?
+    if project.ext.get_view(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) is .Some(record) && record.len() > MAX_LOCAL_PROVENANCE_BYTES { return .Pass_on }
+
+    let media_path: Option<str> = match request.media_id {
+        .Some(id) => .Some(input_media_path(project_dir, project, id)?),
+        .None => .None,
+    }
+    .Start(MediaJobSpec { project_dir, config_dir, tool, params: request.params.clone(), media_id: request.media_id.clone(), media_path })
+}
+
+fn input_media_path(project_dir: str, project: zonda.doc.Project, id: str) -> str needs { std.sys.Fs } fails { JobError } {
+    try {
+        zonda.doc.validate_identifier(id, "media_id")?
+        let .Some(media) = project.media.lookup(id) else { fail zonda.doc.DocError.MissingReference { kind: "smart_media", id: id.clone() } }
+        zonda.doc.resolve_smart_media_path(project_dir, media)?
+    } catch { e => fail job_doc_error(e) }
+}
+
+/// How many progress reports may wait for the loop. A program that prints more loses the older.
+const MAX_WAITING_REPORTS: u64 = 256
+
+/// One job worker: runs jobs one after another until the daemon stops. `cancels` has one cell per
+/// slot, which holds the number of the job to stop.
+fn work_media_jobs(
+    jobs: std.sync.Channel<MediaJobSpec>,
+    done: std.sync.Channel<Done>,
+    commit_lock: std.sync.Channel<()>,
+    cancels: Vec<std.sync.Atomic<u64>>,
+    rust: RustDaemon,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
+    loop {
+        let spec = jobs.recv() ?? return
+        let outcome = run_media_job(spec, rust, commit_lock,
+            || job_is_cancelled(cancels, spec.slot, spec.number),
+            |value: f32| {
+                if done.len() < MAX_WAITING_REPORTS {
+                    let _ = done.send(Done.Job_progress { number: spec.number, value })
+                    waker.wake()
+                }
+            },
+        )
+        let _ = done.send(Done.Job_ended { number: spec.number, outcome })
+        waker.wake()
+    }
+}
+
+/// Tells the workers to stop the jobs in `stops`, which are pairs of slot and number.
+fn cancel_media_jobs(cancels: Vec<std.sync.Atomic<u64>>, stops: Vec<(u64, u64)>) {
+    let cells = cancels.view_of()
+    for (slot, number) in stops { cells[slot].store(number, .Release) }
+}
+
+fn job_is_cancelled(cancels: Vec<std.sync.Atomic<u64>>, slot: u64, number: u64) -> bool {
+    let cells = cancels.view_of()
+    cells[slot].load(.Acquire) == number
+}
+
+/// Runs one job from start to end. `stopped` says whether it was cancelled, `report` gets how far
+/// it is. No secret is in the outcome.
+fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
+    if stopped() { return .Cancelled }
+    let loaded = try zonda.secrets.UserSecretStore.load_from_config_dir(spec.config_dir)
+    let store = match loaded {
+        .Ok(store) => store,
+        .Err(e) => return .Failed { reason: e.message() },
+    }
+    let secrets = store.all_secret_values_for_redaction()
+    report(0.0f32)
+    let files = JobFiles {}
+    let result = try {
+        let ran = execute_local_job(spec, store, mut secrets, mut files, stopped, report)?
+        if !ran || stopped() { JobOutcome.Cancelled } else {
+            let max = job_artifact_limit(spec.tool)
+            // After this point the job finishes even when it is cancelled, like any edit under way.
+            let made = commit_artifact(spec, files.artifact, max, secrets, rust, commit_lock)?
+            JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision }
+        }
+    }
+    files.discard()
+    match result {
+        .Ok(outcome) => outcome,
+        .Err(e) => if stopped() { .Cancelled } else { .Failed { reason: zonda.secrets.redact_secrets_in_text(e.message, secrets) } },
+    }
+}
+
+/// The temporary files of a job, `""` for those it does not need.
+struct JobFiles { artifact: str = "", text: str = "", input: str = "" }
+
+fn JobFiles.discard(f: JobFiles) needs { std.sys.Fs } { discard_job_file(f.artifact); discard_job_file(f.text); discard_job_file(f.input) }
+
+fn job_artifact_limit(tool: zonda.tools.MediaToolManifest) -> u64 {
+    match tool.effective_backend() {
+        .Subprocess(cfg) => effective_max_artifact_bytes(tool.kind, cfg.max_output_bytes),
+        .HttpAsync(cfg) => effective_max_artifact_bytes(tool.kind, cfg.max_download_bytes),
+    }
+}
+
+/// Runs the job's program and leaves its artifact at `files.artifact`. Answers `false` when the
+/// job was cancelled. The secrets the program gets are added to `secrets`.
+fn execute_local_job(spec: MediaJobSpec, store: zonda.secrets.UserSecretStore, mut secrets: Vec<str>, mut files: JobFiles, stopped: || -> bool, report: |f32| -> ()) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { JobError } {
+    let .Subprocess(cfg) = spec.tool.effective_backend() else { fail invalid_job("this tool does not run on this computer") }
+    let extension = cfg.output_extension ?? match spec.tool.kind { .AudioSynth => "wav", .MatteSegment => "png", _ => "bin" }
+    files.artifact = allocate_job_file(spec.project_dir, extension)?
+    let writes_file = template_names(cfg.args_template, "{output_path}") || template_names(cfg.args_template, "{output_prefix}")
+
+    let paths = JobPaths { output: files.artifact.clone(), input: spec.media_path.clone() }
+    if template_names(cfg.args_template, "{text_file_path}") {
+        let text = match spec.params.lookup("text") {
+            .Some(.Str { value }) => value,
+            _ => fail invalid_job("tool args_template requires {text_file_path} but no text parameter was provided"),
+        }
+        if text.len() > MAX_JOB_TEXT_BYTES || zonda.doc.contains_nul(text) { fail invalid_job("text parameter for {text_file_path} exceeds bounds or contains NUL") }
+        files.text = allocate_job_file(spec.project_dir, "txt")?
+        write_new_job_file(files.text, std.bytes.of_str(text))?
+        paths.text = .Some(files.text.clone())
+    }
+    if spec.tool.kind is .MatteSegment && spec.media_path is .Some(source) {
+        files.input = allocate_job_file(spec.project_dir, file_extension(source) ?? "png")?
+        stage_job_input(source, files.input)?
+        paths.input = .Some(files.input.clone())
+    }
+    let args = render_job_argv(cfg.args_template, spec.params, paths)?
+
+    let own: Map<str, str> = Map.new()
+    for name in zonda.doc.sorted_keys(cfg.env) {
+        let .Some(template) = cfg.env.lookup(name) else { continue }
+        let (value, used) = try { store.resolve_template_tracking(template, |key: str| -> Option<str> { std.sys.Env.var(key) })? } catch { e => fail JobError { status: 400, message: e.message() } }
+        for secret in used { if !secrets.contains(secret) { secrets.push(secret.clone()) } }
+        own.insert(name.clone(), value)
+    }
+    let env = try { zonda.run_tool.build_sanitized_env(.InheritSanitized(zonda.run_tool.snapshot_host_env()), own)? } catch { e => fail job_tool_error(e) }
+
+    let max = job_artifact_limit(spec.tool)
+    let program = JobProgram {
+        tool_id: spec.tool.id.clone(), binary: cfg.binary.clone(), args, env, timeout_ms: cfg.timeout_ms, max_output_bytes: max,
+        keep_stdout: !writes_file, secrets: secrets.clone(),
+    }
+    let .Some(printed) = run_job_program(program, stopped, report)? else { return false }
+    if writes_file {
+        if verify_bounded_artifact_file(files.artifact, spec.tool.id, max)? == 0 { fail invalid_job("media tool produced an empty output artifact") }
+    } else {
+        if printed.is_empty() { fail invalid_job("media tool produced empty stdout artifact") }
+        write_new_job_file(files.artifact, printed.view_of())?
+    }
+    true
+}
+
+fn template_names(template: Vec<str>, placeholder: str) -> bool {
+    for entry in template { if entry.contains(placeholder) { return true } }
+    false
+}

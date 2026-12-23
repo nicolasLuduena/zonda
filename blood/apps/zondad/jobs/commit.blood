@@ -1,0 +1,220 @@
+/// Brings a finished artifact into its project: copies it into `assets/`, and has the Rust daemon
+/// record it together with where it came from. The Rust daemon still orders every change of a
+/// project, so the transaction goes there and clients get its `diff` event as from any other edit.
+namespace zondad
+
+/// How to reach the Rust daemon.
+pub struct RustDaemon { pub port: u16, pub token: str }
+
+/// The largest transaction the Rust daemon reads.
+const MAX_TX_BYTES: u64 = 1_048_576
+/// Beyond this much recorded provenance our transactions could come to exceed [[MAX_TX_BYTES]].
+/// The Rust daemon does not send its own through a request, so such a project's jobs run there.
+pub const MAX_LOCAL_PROVENANCE_BYTES: u64 = 786_432
+const COMMIT_MS: u64 = 30_000
+
+struct Committed { asset_id: str, relative_path: str, revision: u64 }
+
+/// Imports the file at `artifact` as a new asset of the job's project. `commit_lock` holds one
+/// token: a commit rewrites the whole record of provenance, so two at once would lose an entry.
+fn commit_artifact(spec: MediaJobSpec, artifact: str, max_bytes: u64, secrets: Vec<str>, rust: RustDaemon, commit_lock: std.sync.Channel<()>) -> Committed needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { JobError } {
+    let checked = check_artifact(spec.tool.kind, artifact, max_bytes)?
+    let before = load_job_project(spec.project_dir)?
+    let asset_id = new_asset_id(spec.tool.id, before.media)
+    let file_name = "${asset_id}.${checked.extension}"
+    let existed = std.sys.Fs.exists(std.path.join(spec.project_dir, "assets/${file_name}")) ?? true
+    let media = try {
+        media_import.smart_media_import(spec.project_dir, artifact, asset_id, media_import.ImportOptions { asset_file_name: .Some(file_name.clone()), is_ai_generated: true })?
+    } catch { e => fail JobError { status: 500, message: e.message() } }
+    // Only a file this import made may go again.
+    let created = if !existed && media.asset_path == "assets/${file_name}" { std.path.join(spec.project_dir, media.asset_path) } else { "" }
+
+    let accepted = try {
+        check_imported(spec, media, checked, max_bytes)?
+        let _ = commit_lock.recv() ?? fail JobError { status: 500, message: "the daemon is stopping" }
+        defer { let _ = commit_lock.send(()) }
+        send_commit(spec, media, secrets, rust)?
+    }
+    match accepted {
+        .Ok(.Yes { revision }) => Committed { asset_id, relative_path: media.asset_path, revision },
+        // The asset may be part of the project by now, so its file stays.
+        .Ok(.Unknown { reason }) => fail JobError { status: 502, message: reason },
+        .Err(e) => { discard_job_file(created); fail e }
+    }
+}
+
+struct CheckedArtifact { extension: str, sha256: str = "", width: u32 = 0, height: u32 = 0 }
+
+/// Looks at an artifact before it touches the project's assets: a video must play, a picture must
+/// decode, and a cutout must have transparency.
+fn check_artifact(kind: zonda.tools.MediaToolKind, path: str, max_bytes: u64) -> CheckedArtifact needs { std.sys.Fs, media_import.MediaImportFfi } fails { JobError } {
+    let extension = file_extension(path) ?? "bin"
+    match kind {
+        .VideoGen => {
+            if !zonda.tools.allowed_video_output_extensions().contains(extension) { fail invalid_job("video_gen artifact extension must be one of: mp4, mov, webm") }
+            let probe = try { media_import.probe_video(path)? } catch { e => fail JobError { status: 500, message: e.message() } }
+            if probe.duration <= zonda.time.ZERO && probe.frame_count == 0 { fail invalid_job("generated video reported non-positive duration") }
+            CheckedArtifact { extension }
+        }
+        .ImageGen => {
+            let limit = std.num.min<u64>(max_bytes, MAX_JOB_IMAGE_BYTES)
+            let .Some(bytes) = read_job_file(path, limit)? else { fail invalid_job("image_gen output exceeds maximum allowed byte size") }
+            if bytes.is_empty() { fail invalid_job("image_gen output file is empty") }
+            let (width, height, real) = zonda.picture.validate_raster_image_bytes(bytes) ?? fail invalid_job("image_gen output is not a valid decodable raster image (PNG, JPG, or WebP) within dimension and memory limits")
+            CheckedArtifact { extension: real, sha256: zonda.doc.sha256_bytes(bytes), width, height }
+        }
+        .MatteSegment => {
+            check_cutout(path, max_bytes)?
+            CheckedArtifact { extension: "png" }
+        }
+        .Transcribe | .AudioSynth | .InpaintEdit => CheckedArtifact { extension },
+    }
+}
+
+fn check_cutout(path: str, max_bytes: u64) needs { std.sys.Fs } fails { JobError } {
+    let _ = try { zonda.picture.validate_rgba_png_file(path, max_bytes)? } catch { e => fail JobError { status: 500, message: e.message() } }
+}
+
+/// Checks the copy as well: a program that got away from us may have changed the artifact between
+/// the first check and the import.
+fn check_imported(spec: MediaJobSpec, media: zonda.doc.SmartMedia, checked: CheckedArtifact, max_bytes: u64) needs { std.sys.Fs } fails { JobError } {
+    match spec.tool.kind {
+        .VideoGen => if !(media.kind is .Video) { fail invalid_job("video_gen artifact did not import as a Video Smart Media asset") },
+        .MatteSegment => check_cutout(std.path.join(spec.project_dir, media.asset_path), max_bytes)?,
+        .ImageGen => {
+            if !(media.kind is .Image) || !(media.storage is .CopiedAsset) { fail invalid_job("image_gen output must import as a copied image Smart Media asset") }
+            if media.sha256 != checked.sha256 || media.width != checked.width || media.height != checked.height {
+                fail invalid_job("image_gen output changed between validation and Smart Media import")
+            }
+        }
+        _ => (),
+    }
+}
+
+fn load_job_project(dir: str) -> zonda.doc.Project needs { std.sys.Fs } fails { JobError } {
+    try { zonda.doc.load_project_dir(dir)? } catch { e => fail job_doc_error(e) }
+}
+
+/// An id that no asset has: `gen-`, the tool's name, and chance.
+fn new_asset_id(tool_id: str, media: Map<str, zonda.doc.SmartMedia>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let slug = asset_slug(tool_id)
+    let attempt: u64 = 1
+    loop {
+        let id = "gen-${slug}-${attempt}-${random_hex8()}"
+        if !media.contains(id) { return id }
+        attempt += 1
+    }
+}
+
+fn asset_slug(tool_id: str) -> str {
+    let slug = ""
+    for c in tool_id.chars() {
+        if slug.len() >= 24 { break }
+        let good = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if good { slug.push_char(c) } else if !slug.ends_with("-") { slug.push("-") }
+    }
+    let start: u64 = 0
+    let end = slug.len()
+    while start < end && slug.byte(start) == '-' { start += 1 }
+    while end > start && slug.byte(end - 1) == '-' { end -= 1 }
+    if start == end { "tool" } else { std.text.ascii_lower_str("${slug[start..end]}") }
+}
+
+enum Accepted {
+    Yes { revision: u64 },
+    /// The answer got lost, and the project does not show the asset.
+    Unknown { reason: str },
+}
+
+/// Fails only when the project surely did not change.
+fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, secrets: Vec<str>, rust: RustDaemon) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
+    let body = commit_body(spec, media, load_job_project(spec.project_dir)?, secrets, zonda.secrets.now_rfc3339())?
+    if body.len() > MAX_TX_BYTES { fail invalid_job("the project's record of generated media is too large to add to") }
+    let limits = zonda.client.ClientTimeouts { headers_ms: COMMIT_MS, read_ms: COMMIT_MS, total_ms: COMMIT_MS }
+    let sent = try zonda.client.http_exchange(.Some(zonda.client.LoopbackEndpoint { host: .Ipv4, port: rust.port }), rust.port, rust.token, .Post, "/v1/projects/tx", .Some(body), limits, MAX_COMMIT_ANSWER)
+    let lost = match sent {
+        .Ok(answer) => {
+            let c = std.json.Cursor.new(answer.body)
+            if answer.status == 200 { return .Yes { revision: c.u64_or("revision", 0) ?? 0 } }
+            let reason = c.str_or("error", "") ?? "the project change was refused"
+            if answer.status < 500 { fail JobError { status: answer.status, message: reason } }
+            reason
+        }
+        .Err(e) => e.message(),
+    }
+    // It may have changed the project all the same. The project itself knows.
+    let after = load_job_project(spec.project_dir) ?? return .Unknown { reason: lost }
+    if after.media.contains(media.id) { .Yes { revision: 0 } } else { .Unknown { reason: lost } }
+}
+
+/// The answer repeats the change, which holds the whole record of provenance twice.
+const MAX_COMMIT_ANSWER: u64 = 33_554_432
+
+/// The transaction that adds `media` to `project` and records how it was made.
+fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, project: zonda.doc.Project, secrets: Vec<str>, now: str) -> str fails { JobError } {
+    let params = sanitize_job_params(spec.params, secrets)
+    if spec.media_id is .Some(id) { params.insert(zonda.tools.MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY.clone(), std.json.Value.Str { value: id.clone() }) }
+    let entry = zonda.tools.MediaProvenanceEntry {
+        asset_id: media.id.clone(), relative_path: media.asset_path.clone(), tool_id: spec.tool.id.clone(), tool_kind: spec.tool.kind,
+        backend_kind: spec.tool.backend_kind(), created_at: now.clone(), sanitized_params: params, asset_sha256: media.sha256.clone(),
+    }
+    let record = try {
+        let record = zonda.tools.read_media_provenance_ext(project)? ?? zonda.tools.MediaProvenanceExt.default()
+        record.entries.insert(media.id.clone(), entry)
+        record.validate()?
+        record.to_json_str()
+    } catch { e => fail JobError { status: 400, message: e.message() } }
+    let commands: Vec<zonda.proto.Command> = [
+        .AddSmartMedia { media: media.clone() },
+        .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(record) },
+    ]
+    try {
+        let tx = zonda.proto.Transaction.new("Generate Smart Media `${media.id}` via `${spec.tool.id}`", commands)?
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("project_dir", spec.project_dir)
+        w.key("transaction")
+        w.begin_object()
+        w.field_str("label", tx.label)
+        w.key("commands")
+        w.begin_array()
+        for c in tx.commands { zonda.proto.write_command(c, mut w)? }
+        w.end_array()
+        w.end_object()
+        w.end_object()
+        w.finish()
+    } catch { e => fail JobError { status: 400, message: e.message() } }
+}
+
+/// What of the caller's parameters is kept in the project: nothing that is or looks like a secret.
+pub fn sanitize_job_params(params: Map<str, std.json.Value>, secrets: Vec<str>) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    for key in params.keys_view() {
+        if zonda.tools.is_sensitive_key_name(key) { continue }
+        if params.lookup(key) is .Some(value) { out.insert(key.clone(), sanitize_job_value(value, secrets, 0)) }
+    }
+    out
+}
+
+fn sanitize_job_value(value: std.json.Value, secrets: Vec<str>, depth: u64) -> std.json.Value {
+    if depth > 16 { return .Str { value: "[TRUNCATED]" } }
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => value.clone(),
+        .Str { value: text } => {
+            if text.contains("$${secret:") || text.contains("$${env:") { return .Str { value: "[REDACTED]" } }
+            .Str { value: zonda.secrets.redact_secrets_in_text(text, secrets) }
+        }
+        .List { items } => {
+            let kept = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { std.buf.push(mut kept, sanitize_job_value(items[i], secrets, depth + 1)) }
+            .List { items: kept }
+        }
+        .Object { keys, values } => {
+            let kept = std.json.object()
+            for i in 0..keys.len() {
+                if !zonda.tools.is_sensitive_key_name(keys[i]) { kept.push(keys[i], sanitize_job_value(values[i], secrets, depth + 1)) }
+            }
+            kept.finish()
+        }
+    }
+}
