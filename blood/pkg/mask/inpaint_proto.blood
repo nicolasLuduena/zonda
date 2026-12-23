@@ -1,0 +1,1053 @@
+// Typed `inpaint_edit` protocol models, validation, and canonical JSON codecs,
+// ported from `crates/zonda-proto/src/inpaint.rs`.
+namespace zonda.mask
+
+/// Maximum UTF-8 byte length for an `inpaint_edit` prompt.
+pub const MAX_INPAINT_PROMPT_BYTES: u64 = 4_096
+
+/// Maximum number of normalized rectangles permitted in a single `InpaintMask.NormalizedRects`.
+pub const MAX_INPAINT_MASK_RECTS: u64 = 128
+
+/// Maximum number of brush strokes permitted in a single `InpaintMask.BrushStrokes`.
+pub const MAX_INPAINT_BRUSH_STROKES: u64 = 512
+
+/// Maximum number of control points permitted in a single `InpaintBrushStroke`.
+pub const MAX_INPAINT_STROKE_POINTS: u64 = 2_048
+
+/// Maximum total control points permitted across all strokes in `InpaintMask.BrushStrokes`.
+pub const MAX_INPAINT_TOTAL_BRUSH_POINTS: u64 = 8_192
+
+const MAX_INPAINT_CACHE_MASK_PATH_BYTES: u64 = 512
+const MAX_TOOL_ID_BYTES: u64 = 128
+
+/// Derived execution mode for an `inpaint_edit` operation.
+@derive(Copy, Eq, Show)
+pub enum InpaintMode {
+    /// Empty or omitted prompt: object removal / Magic Erase from surrounding context.
+    Erase
+    /// Non-empty prompt: Generative Fill / guided inpainting within the masked region.
+    Inpaint
+}
+
+pub fn InpaintMode.as_str(m: InpaintMode) -> str {
+    match m {
+        .Erase => "erase",
+        .Inpaint => "inpaint",
+    }
+}
+
+/// How the newly imported Smart Media result of an `inpaint_edit` job is applied to the Project.
+@derive(Copy, Eq, Show)
+pub enum InpaintApplyMode {
+    /// Only import the edited image as a new Smart Media asset without touching any Layer.
+    ImportOnly
+    /// Atomically update the target Image Layer's `media_id` to the new asset while preserving `Transform2D`.
+    ReplaceLayerAsset
+    /// Atomically insert a new Image Layer immediately above the target Layer with matching `Transform2D`.
+    AddLayerAbove
+}
+
+pub fn InpaintApplyMode.default() -> InpaintApplyMode { .ImportOnly }
+
+pub fn InpaintApplyMode.as_str(m: InpaintApplyMode) -> str {
+    match m {
+        .ImportOnly => "import_only",
+        .ReplaceLayerAsset => "replace_layer_asset",
+        .AddLayerAbove => "add_layer_above",
+    }
+}
+
+/// Axis-aligned rectangle in normalized `[0.0, 1.0]` source-image UV space.
+@derive(Copy, Show)
+pub struct NormalizedMaskRect {
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+impl std.Eq for NormalizedMaskRect {
+    fn eq(a: NormalizedMaskRect, b: NormalizedMaskRect) -> bool {
+        a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+    }
+}
+
+/// Validates finite `[0.0, 1.0]` coordinates with strictly positive area inside image bounds.
+pub fn NormalizedMaskRect.validate(rect: NormalizedMaskRect) fails { zonda.proto.ProtoError } {
+    if !is_finite_f32(rect.x) || !is_finite_f32(rect.y)
+        || !is_finite_f32(rect.width) || !is_finite_f32(rect.height)
+    {
+        fail .InvalidField {
+            field: "mask.rect",
+            reason: "normalized mask rect coordinates must be finite",
+        }
+    }
+    if rect.x < 0.0f32 || rect.x > 1.0f32 || rect.y < 0.0f32 || rect.y > 1.0f32 {
+        fail .InvalidField {
+            field: "mask.rect",
+            reason: "normalized mask rect origin must be within [0.0, 1.0]",
+        }
+    }
+    if rect.width <= 0.0f32 || rect.height <= 0.0f32 || rect.width > 1.0f32 || rect.height > 1.0f32 {
+        fail .InvalidField {
+            field: "mask.rect",
+            reason: "normalized mask rect width and height must be within (0.0, 1.0]",
+        }
+    }
+    if rect.x.to_f64() + rect.width.to_f64() > 1.0f64 + 1e-6f64
+        || rect.y.to_f64() + rect.height.to_f64() > 1.0f64 + 1e-6f64
+    {
+        fail .InvalidField {
+            field: "mask.rect",
+            reason: "normalized mask rect extends beyond [0.0, 1.0] bounds",
+        }
+    }
+}
+
+/// A single point in normalized `[0.0, 1.0]` source-image UV space.
+@derive(Copy, Show)
+pub struct NormalizedMaskPoint {
+    pub x: f32
+    pub y: f32
+}
+
+impl std.Eq for NormalizedMaskPoint {
+    fn eq(a: NormalizedMaskPoint, b: NormalizedMaskPoint) -> bool {
+        a.x == b.x && a.y == b.y
+    }
+}
+
+/// Validates finite `[0.0, 1.0]` coordinates.
+pub fn NormalizedMaskPoint.validate(pt: NormalizedMaskPoint) fails { zonda.proto.ProtoError } {
+    if !is_finite_f32(pt.x) || !is_finite_f32(pt.y) {
+        fail .InvalidField {
+            field: "mask.point",
+            reason: "normalized mask point coordinates must be finite",
+        }
+    }
+    if pt.x < 0.0f32 || pt.x > 1.0f32 || pt.y < 0.0f32 || pt.y > 1.0f32 {
+        fail .InvalidField {
+            field: "mask.point",
+            reason: "normalized mask point coordinates must be within [0.0, 1.0]",
+        }
+    }
+}
+
+/// Polyline brush stroke with a normalized radius `(0.0, 1.0]` relative to `min(width, height)`.
+@derive(Show)
+pub struct InpaintBrushStroke {
+    pub points: Vec<NormalizedMaskPoint>
+    pub radius: f32
+}
+
+impl std.Eq for InpaintBrushStroke {
+    fn eq(a: InpaintBrushStroke, b: InpaintBrushStroke) -> bool {
+        if a.radius != b.radius || a.points.len() != b.points.len() { return false }
+        for i in 0..a.points.len() {
+            if a.points[i] != b.points[i] { return false }
+        }
+        true
+    }
+}
+
+/// Validates non-empty bounded point list and finite radius within `(0.0, 1.0]`.
+pub fn InpaintBrushStroke.validate(stroke: InpaintBrushStroke) fails { zonda.proto.ProtoError } {
+    if stroke.points.is_empty() {
+        fail .InvalidField {
+            field: "mask.stroke.points",
+            reason: "brush stroke must contain at least one point",
+        }
+    }
+    if stroke.points.len() > MAX_INPAINT_STROKE_POINTS {
+        fail .InvalidField {
+            field: "mask.stroke.points",
+            reason: "brush stroke exceeds MAX_INPAINT_STROKE_POINTS",
+        }
+    }
+    if !is_finite_f32(stroke.radius) || stroke.radius <= 0.0f32 || stroke.radius > 1.0f32 {
+        fail .InvalidField {
+            field: "mask.stroke.radius",
+            reason: "brush stroke radius must be finite and within (0.0, 1.0]",
+        }
+    }
+    for pt in stroke.points {
+        pt.validate()?
+    }
+}
+
+/// Mask input describing the edit region (white = edit, black = preserve) for `inpaint_edit`.
+@derive(Show)
+pub enum InpaintMask {
+    /// One or more normalized `[0.0, 1.0]` rectangles rasterized deterministically by `zondad`.
+    NormalizedRects { rects: Vec<NormalizedMaskRect> }
+    /// One or more normalized `[0.0, 1.0]` brush strokes rasterized deterministically by `zondad`.
+    BrushStrokes { strokes: Vec<InpaintBrushStroke> }
+    /// Pre-rendered grayscale/alpha mask PNG strictly under `<project>/.zonda/cache/`.
+    CacheMaskPath { path: str }
+}
+
+impl std.Eq for InpaintMask {
+    fn eq(a: InpaintMask, b: InpaintMask) -> bool {
+        match (a, b) {
+            (.NormalizedRects { rects: r1 }, .NormalizedRects { rects: r2 }) => {
+                if r1.len() != r2.len() { return false }
+                for i in 0..r1.len() {
+                    if r1[i] != r2[i] { return false }
+                }
+                true
+            },
+            (.BrushStrokes { strokes: s1 }, .BrushStrokes { strokes: s2 }) => {
+                if s1.len() != s2.len() { return false }
+                for i in 0..s1.len() {
+                    if s1[i] != s2[i] { return false }
+                }
+                true
+            },
+            (.CacheMaskPath { path: p1 }, .CacheMaskPath { path: p2 }) => p1 == p2,
+            _ => false,
+        }
+    }
+}
+
+/// Validates mask structure, coordinate bounds, and cache-path safety.
+pub fn InpaintMask.validate(mask: InpaintMask) fails { zonda.proto.ProtoError } {
+    match mask {
+        .NormalizedRects { rects } => {
+            if rects.is_empty() {
+                fail .InvalidField {
+                    field: "mask.rects",
+                    reason: "normalized_rects mask must contain at least one rectangle",
+                }
+            }
+            if rects.len() > MAX_INPAINT_MASK_RECTS {
+                fail .InvalidField {
+                    field: "mask.rects",
+                    reason: "normalized_rects mask exceeds MAX_INPAINT_MASK_RECTS",
+                }
+            }
+            for rect in rects {
+                rect.validate()?
+            }
+        },
+        .BrushStrokes { strokes } => {
+            if strokes.is_empty() {
+                fail .InvalidField {
+                    field: "mask.strokes",
+                    reason: "brush_strokes mask must contain at least one stroke",
+                }
+            }
+            if strokes.len() > MAX_INPAINT_BRUSH_STROKES {
+                fail .InvalidField {
+                    field: "mask.strokes",
+                    reason: "brush_strokes mask exceeds MAX_INPAINT_BRUSH_STROKES",
+                }
+            }
+            let total_points: u64 = 0
+            for stroke in strokes {
+                stroke.validate()?
+                total_points = total_points.saturating_add(stroke.points.len())
+                if total_points > MAX_INPAINT_TOTAL_BRUSH_POINTS {
+                    fail .InvalidField {
+                        field: "mask.strokes",
+                        reason: "brush_strokes total points exceed MAX_INPAINT_TOTAL_BRUSH_POINTS",
+                    }
+                }
+            }
+        },
+        .CacheMaskPath { path } => validate_cache_mask_path(path)?,
+    }
+}
+
+/// Coarse kind tag suitable for sanitized provenance metadata.
+pub fn InpaintMask.kind_str(mask: InpaintMask) -> str {
+    match mask {
+        .NormalizedRects { .. } => "normalized_rects",
+        .BrushStrokes { .. } => "brush_strokes",
+        .CacheMaskPath { .. } => "cache_mask_path",
+    }
+}
+
+/// Trims leading and trailing Unicode `White_Space` scalars, matching Rust's `str::trim()`.
+pub fn trim_unicode(s: str) -> str {
+    let start: u64 = 0
+    let n = s.len()
+    while start < n {
+        let dec = std.text.decode_char(s, start)
+        if !zonda.doc.is_unicode_whitespace(dec.c) { break }
+        start += dec.len
+    }
+    if start >= n { return "" }
+    let end = start
+    let pos = start
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !zonda.doc.is_unicode_whitespace(dec.c) {
+            end = pos
+        }
+    }
+    "${s[start..end]}"
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn strip_prefix_opt(s: str, prefix: str) -> Option<str> {
+    if !s.starts_with(prefix) { return .None }
+    .Some("${s[prefix.len()..]}")
+}
+
+priv fn validate_cache_mask_path(raw: str) fails { zonda.proto.ProtoError } {
+    let trimmed = trim_unicode(raw)
+    if trimmed.is_empty() || raw.len() > MAX_INPAINT_CACHE_MASK_PATH_BYTES {
+        fail .InvalidField {
+            field: "mask.path",
+            reason: "cache mask path cannot be empty or exceed maximum byte length",
+        }
+    }
+    if raw != trimmed || zonda.doc.contains_nul(raw) || raw.contains("\\") || raw.starts_with("/") {
+        fail .InvalidField {
+            field: "mask.path",
+            reason: "cache mask path must be a safe project-relative path under .zonda/cache/",
+        }
+    }
+    if zonda.doc.contains_control(raw) {
+        fail .InvalidField {
+            field: "mask.path",
+            reason: "cache mask path cannot contain control characters",
+        }
+    }
+    let expected_prefix = "${zonda.doc.INTERNALS_DIR_NAME}/cache/"
+    let .Some(rest) = strip_prefix_opt(raw, expected_prefix) else {
+        fail .InvalidField {
+            field: "mask.path",
+            reason: "cache mask path must reside strictly under .zonda/cache/",
+        }
+    }
+    if rest.is_empty() {
+        fail .InvalidField {
+            field: "mask.path",
+            reason: "cache mask path must name a PNG file inside .zonda/cache/",
+        }
+    }
+    try { zonda.doc.validate_no_traversal_str(raw)? } catch { e => fail .Doc(e) }
+
+    let last_segment: str = ""
+    for segment in rest.split("/") {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.starts_with(".")
+            || segment.contains(":")
+        {
+            fail .InvalidField {
+                field: "mask.path",
+                reason: "cache mask path contains a forbidden path segment",
+            }
+        }
+        last_segment = segment.clone()
+    }
+
+    let lower = ascii_lowercase(last_segment)
+    if !lower.ends_with(".png") || last_segment.len() <= 4 {
+        fail .InvalidField {
+            field: "mask.path",
+            reason: "cache mask path must point to a non-hidden .png file under .zonda/cache/",
+        }
+    }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn validate_inpaint_tool_id(id: str) fails { zonda.proto.ProtoError } {
+    if id.is_empty() || id.len() > MAX_TOOL_ID_BYTES {
+        fail .InvalidField {
+            field: "tool_id",
+            reason: "tool_id must be 1..=128 ASCII characters",
+        }
+    }
+    if id.starts_with(".") || id.ends_with(".") || id.contains("..") {
+        fail .InvalidField {
+            field: "tool_id",
+            reason: "tool_id cannot start/end with '.' or contain '..'",
+        }
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(is_ascii_alnum(b) || b == '.' || b == '_' || b == '-') {
+            fail .InvalidField {
+                field: "tool_id",
+                reason: "tool_id may only contain ASCII letters, digits, '.', '_', or '-'",
+            }
+        }
+    }
+}
+
+/// Typed request payload for executing an `inpaint_edit` (Magic Erase or Generative Fill) operation.
+@derive(Show)
+pub struct InpaintEditRequest {
+    pub asset_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub page_id: Option<str> = .None
+    pub layer_id: Option<str> = .None
+    pub tool_id: Option<str> = .None
+    pub mask: InpaintMask
+    pub prompt: Option<str> = .None
+    pub seed: Option<u64> = .None
+    pub apply_mode: InpaintApplyMode = .ImportOnly
+}
+
+impl std.Eq for InpaintEditRequest {
+    fn eq(a: InpaintEditRequest, b: InpaintEditRequest) -> bool {
+        a.asset_id == b.asset_id
+            && a.composition_id == b.composition_id
+            && a.page_id == b.page_id
+            && a.layer_id == b.layer_id
+            && a.tool_id == b.tool_id
+            && a.mask == b.mask
+            && a.prompt == b.prompt
+            && a.seed == b.seed
+            && a.apply_mode == b.apply_mode
+    }
+}
+
+/// Returns the trimmed prompt when non-empty, or `None` when omitted or whitespace-only.
+pub fn InpaintEditRequest.normalized_prompt(req: InpaintEditRequest) -> Option<str> {
+    let .Some(raw) = req.prompt else { return .None }
+    let trimmed = trim_unicode(raw)
+    if trimmed.is_empty() { .None } else { .Some(move trimmed) }
+}
+
+/// Derives `InpaintMode.Erase` for empty/omitted prompts and `InpaintMode.Inpaint` otherwise.
+pub fn InpaintEditRequest.effective_mode(req: InpaintEditRequest) -> InpaintMode {
+    if req.normalized_prompt() is .Some(_) { .Inpaint } else { .Erase }
+}
+
+/// Validates target references, tool identifier, mask bounds, prompt bounds, and apply mode.
+pub fn InpaintEditRequest.validate(req: InpaintEditRequest) fails { zonda.proto.ProtoError } {
+    if req.asset_id is .None && req.layer_id is .None {
+        fail .InvalidField {
+            field: "asset_id",
+            reason: "inpaint_edit requires either asset_id or layer_id",
+        }
+    }
+    match req.apply_mode {
+        .ImportOnly => {},
+        .ReplaceLayerAsset | .AddLayerAbove => {
+            if req.layer_id is .None {
+                fail .InvalidField {
+                    field: "layer_id",
+                    reason: "replace_layer_asset and add_layer_above require layer_id",
+                }
+            }
+        },
+    }
+
+    if req.asset_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "asset_id")? } catch { e => fail .Doc(e) }
+    }
+    if req.composition_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "composition_id")? } catch { e => fail .Doc(e) }
+    }
+    if req.page_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "page_id")? } catch { e => fail .Doc(e) }
+    }
+    if req.layer_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "layer_id")? } catch { e => fail .Doc(e) }
+    }
+    if req.tool_id is .Some(id) {
+        validate_inpaint_tool_id(id)?
+    }
+
+    req.mask.validate()?
+
+    if req.prompt is .Some(raw_prompt) {
+        if raw_prompt.len() > MAX_INPAINT_PROMPT_BYTES {
+            fail .InvalidField {
+                field: "prompt",
+                reason: "prompt exceeds MAX_INPAINT_PROMPT_BYTES",
+            }
+        }
+        if zonda.doc.contains_nul(raw_prompt) {
+            fail .InvalidField {
+                field: "prompt",
+                reason: "prompt cannot contain NUL bytes",
+            }
+        }
+    }
+}
+
+/// Structured summary of a submitted or completed `inpaint_edit` operation.
+@derive(Eq, Show)
+pub struct InpaintEditResult {
+    pub job_id: str
+    pub tool_id: str
+    pub mode: InpaintMode
+    pub source_asset_id: str
+    pub apply_mode: InpaintApplyMode
+    pub output_asset_id: Option<str> = .None
+    pub output_relative_path: Option<str> = .None
+    pub applied_layer_id: Option<str> = .None
+}
+
+// ============================================================================
+// Canonical JSON codecs (strict `deny_unknown_fields`, matching `serde_json`)
+// ============================================================================
+
+priv fn is_finite_f32(x: f32) -> bool {
+    (x.to_bits() & std.f32.INF) != std.f32.INF
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    (x.to_bits() & std.f64.INF) != std.f64.INF
+}
+
+priv fn read_proto_str(mut r: zonda.doc.JsonReader) -> str fails { zonda.proto.ProtoError } {
+    try { r.read_str()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_proto_opt_str(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.proto.ProtoError } {
+    if r.peek() is .Some('n') {
+        let _ = try { r.read_raw_value()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+        return .None
+    }
+    .Some(read_proto_str(mut r)?)
+}
+
+priv fn read_proto_u32(mut r: zonda.doc.JsonReader) -> u32 fails { zonda.proto.ProtoError } {
+    try { r.read_u32()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_proto_u64(mut r: zonda.doc.JsonReader) -> u64 fails { zonda.proto.ProtoError } {
+    try { r.read_u64()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_proto_opt_u64(mut r: zonda.doc.JsonReader) -> Option<u64> fails { zonda.proto.ProtoError } {
+    if r.peek() is .Some('n') {
+        let _ = try { r.read_raw_value()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+        return .None
+    }
+    .Some(read_proto_u64(mut r)?)
+}
+
+priv fn read_proto_f32(mut r: zonda.doc.JsonReader) -> f32 fails { zonda.proto.ProtoError } {
+    try { r.read_f32()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn read_proto_enum_variant(mut r: zonda.doc.JsonReader) -> str fails { zonda.proto.ProtoError } {
+    try { r.read_enum_variant()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn proto_begin_object(mut r: zonda.doc.JsonReader) fails { zonda.proto.ProtoError } {
+    try { r.begin_object()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn proto_next_key(mut r: zonda.doc.JsonReader, first: bool) -> Option<str> fails { zonda.proto.ProtoError } {
+    try { r.next_key(first)? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn proto_begin_array(mut r: zonda.doc.JsonReader) fails { zonda.proto.ProtoError } {
+    try { r.begin_array()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn proto_next_elem(mut r: zonda.doc.JsonReader, first: bool) -> bool fails { zonda.proto.ProtoError } {
+    try { r.next_elem(first)? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+priv fn proto_expect_eof(mut r: zonda.doc.JsonReader) fails { zonda.proto.ProtoError } {
+    try { r.expect_eof()? } catch { e => fail zonda.proto.map_reader_doc_err(e) }
+}
+
+pub fn decode_inpaint_mode(mut r: zonda.doc.JsonReader) -> InpaintMode fails { zonda.proto.ProtoError } {
+    match read_proto_enum_variant(mut r)? {
+        "erase" => .Erase,
+        "inpaint" => .Inpaint,
+        other => fail zonda.proto.proto_malformed(.Data, "unknown InpaintMode variant `$other`"),
+    }
+}
+
+pub fn decode_inpaint_apply_mode(mut r: zonda.doc.JsonReader) -> InpaintApplyMode fails { zonda.proto.ProtoError } {
+    match read_proto_enum_variant(mut r)? {
+        "import_only" => .ImportOnly,
+        "replace_layer_asset" => .ReplaceLayerAsset,
+        "add_layer_above" => .AddLayerAbove,
+        other => fail zonda.proto.proto_malformed(.Data, "unknown InpaintApplyMode variant `$other`"),
+    }
+}
+
+pub fn decode_normalized_mask_rect(mut r: zonda.doc.JsonReader) -> NormalizedMaskRect fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "x" => {
+                if x is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `x`") }
+                x = .Some(read_proto_f32(mut r)?)
+            },
+            "y" => {
+                if y is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `y`") }
+                y = .Some(read_proto_f32(mut r)?)
+            },
+            "width" => {
+                if width is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `width`") }
+                width = .Some(read_proto_f32(mut r)?)
+            },
+            "height" => {
+                if height is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `height`") }
+                height = .Some(read_proto_f32(mut r)?)
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(xv) = x else { fail zonda.proto.proto_malformed(.Data, "missing field `x`") }
+    let .Some(yv) = y else { fail zonda.proto.proto_malformed(.Data, "missing field `y`") }
+    let .Some(wv) = width else { fail zonda.proto.proto_malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail zonda.proto.proto_malformed(.Data, "missing field `height`") }
+    NormalizedMaskRect { x: xv, y: yv, width: wv, height: hv }
+}
+
+pub fn write_normalized_mask_rect(rect: NormalizedMaskRect, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f32("x", rect.x)
+    w.field_f32("y", rect.y)
+    w.field_f32("width", rect.width)
+    w.field_f32("height", rect.height)
+    w.end_object()
+}
+
+pub fn decode_normalized_mask_point(mut r: zonda.doc.JsonReader) -> NormalizedMaskPoint fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "x" => {
+                if x is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `x`") }
+                x = .Some(read_proto_f32(mut r)?)
+            },
+            "y" => {
+                if y is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `y`") }
+                y = .Some(read_proto_f32(mut r)?)
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(xv) = x else { fail zonda.proto.proto_malformed(.Data, "missing field `x`") }
+    let .Some(yv) = y else { fail zonda.proto.proto_malformed(.Data, "missing field `y`") }
+    NormalizedMaskPoint { x: xv, y: yv }
+}
+
+pub fn write_normalized_mask_point(pt: NormalizedMaskPoint, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f32("x", pt.x)
+    w.field_f32("y", pt.y)
+    w.end_object()
+}
+
+pub fn decode_inpaint_brush_stroke(mut r: zonda.doc.JsonReader) -> InpaintBrushStroke fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let points: Option<Vec<NormalizedMaskPoint>> = .None
+    let radius: Option<f32> = .None
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "points" => {
+                if points is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `points`") }
+                proto_begin_array(mut r)?
+                let list: Vec<NormalizedMaskPoint> = []
+                let elem_first = true
+                while proto_next_elem(mut r, elem_first)? {
+                    elem_first = false
+                    list.push(decode_normalized_mask_point(mut r)?)
+                }
+                points = .Some(move list)
+            },
+            "radius" => {
+                if radius is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `radius`") }
+                radius = .Some(read_proto_f32(mut r)?)
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(pts) = move points else { fail zonda.proto.proto_malformed(.Data, "missing field `points`") }
+    let .Some(rad) = radius else { fail zonda.proto.proto_malformed(.Data, "missing field `radius`") }
+    InpaintBrushStroke { points: move pts, radius: rad }
+}
+
+pub fn write_inpaint_brush_stroke(stroke: InpaintBrushStroke, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("points")
+    w.begin_array()
+    for pt in stroke.points {
+        write_normalized_mask_point(pt, mut w)
+    }
+    w.end_array()
+    w.field_f32("radius", stroke.radius)
+    w.end_object()
+}
+
+pub fn decode_inpaint_mask(mut r: zonda.doc.JsonReader) -> InpaintMask fails { zonda.proto.ProtoError } {
+    let fields = zonda.proto.read_tagged_object_fields(mut r)?
+    let kind: Option<str> = .None
+    for entry in fields {
+        if entry.0 == "kind" {
+            let k = zonda.proto.parse_raw_str(entry.1)?
+            if kind is .None {
+                kind = .Some(move k)
+            }
+        }
+    }
+    let .Some(tag) = kind else {
+        fail zonda.proto.proto_malformed(.Data, "missing tag `kind`")
+    }
+    match tag {
+        "normalized_rects" => {
+            let rects: Option<Vec<NormalizedMaskRect>> = .None
+            let seen_kind = false
+            for entry in fields {
+                if entry.0 == "kind" {
+                    if seen_kind { fail zonda.proto.proto_malformed(.Data, "duplicate field `kind`") }
+                    seen_kind = true
+                } else if entry.0 == "rects" {
+                    if rects is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `rects`") }
+                    let sub = zonda.doc.JsonReader.new(entry.1)
+                    proto_begin_array(mut sub)?
+                    let list: Vec<NormalizedMaskRect> = []
+                    let elem_first = true
+                    while proto_next_elem(mut sub, elem_first)? {
+                        elem_first = false
+                        list.push(decode_normalized_mask_rect(mut sub)?)
+                    }
+                    proto_expect_eof(mut sub)?
+                    rects = .Some(move list)
+                } else {
+                    fail zonda.proto.proto_malformed(.Data, "unknown field `${entry.0}`")
+                }
+            }
+            let .Some(list) = move rects else {
+                fail zonda.proto.proto_malformed(.Data, "missing field `rects`")
+            }
+            .NormalizedRects { rects: move list }
+        },
+        "brush_strokes" => {
+            let strokes: Option<Vec<InpaintBrushStroke>> = .None
+            let seen_kind = false
+            for entry in fields {
+                if entry.0 == "kind" {
+                    if seen_kind { fail zonda.proto.proto_malformed(.Data, "duplicate field `kind`") }
+                    seen_kind = true
+                } else if entry.0 == "strokes" {
+                    if strokes is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `strokes`") }
+                    let sub = zonda.doc.JsonReader.new(entry.1)
+                    proto_begin_array(mut sub)?
+                    let list: Vec<InpaintBrushStroke> = []
+                    let elem_first = true
+                    while proto_next_elem(mut sub, elem_first)? {
+                        elem_first = false
+                        list.push(decode_inpaint_brush_stroke(mut sub)?)
+                    }
+                    proto_expect_eof(mut sub)?
+                    strokes = .Some(move list)
+                } else {
+                    fail zonda.proto.proto_malformed(.Data, "unknown field `${entry.0}`")
+                }
+            }
+            let .Some(list) = move strokes else {
+                fail zonda.proto.proto_malformed(.Data, "missing field `strokes`")
+            }
+            .BrushStrokes { strokes: move list }
+        },
+        "cache_mask_path" => {
+            let path: Option<str> = .None
+            let seen_kind = false
+            for entry in fields {
+                if entry.0 == "kind" {
+                    if seen_kind { fail zonda.proto.proto_malformed(.Data, "duplicate field `kind`") }
+                    seen_kind = true
+                } else if entry.0 == "path" {
+                    if path is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `path`") }
+                    path = .Some(zonda.proto.parse_raw_str(entry.1)?)
+                } else {
+                    fail zonda.proto.proto_malformed(.Data, "unknown field `${entry.0}`")
+                }
+            }
+            let .Some(p) = move path else {
+                fail zonda.proto.proto_malformed(.Data, "missing field `path`")
+            }
+            .CacheMaskPath { path: move p }
+        },
+        other => fail zonda.proto.proto_malformed(.Data, "unknown InpaintMask variant `$other`"),
+    }
+}
+
+pub fn write_inpaint_mask(mask: InpaintMask, mut w: std.json.Writer) {
+    w.begin_object()
+    match mask {
+        .NormalizedRects { rects } => {
+            w.field_str("kind", "normalized_rects")
+            w.key("rects")
+            w.begin_array()
+            for rect in rects {
+                write_normalized_mask_rect(rect, mut w)
+            }
+            w.end_array()
+        },
+        .BrushStrokes { strokes } => {
+            w.field_str("kind", "brush_strokes")
+            w.key("strokes")
+            w.begin_array()
+            for stroke in strokes {
+                write_inpaint_brush_stroke(stroke, mut w)
+            }
+            w.end_array()
+        },
+        .CacheMaskPath { path } => {
+            w.field_str("kind", "cache_mask_path")
+            w.field_str("path", path)
+        },
+    }
+    w.end_object()
+}
+
+pub fn InpaintMask.from_json_str(raw: str) -> InpaintMask fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let mask = decode_inpaint_mask(mut r)?
+    proto_expect_eof(mut r)?
+    mask
+}
+
+pub fn InpaintMask.to_json_str(mask: InpaintMask) -> str {
+    let w = std.json.Writer.new()
+    write_inpaint_mask(mask, mut w)
+    w.finish()
+}
+
+pub fn decode_inpaint_edit_request(mut r: zonda.doc.JsonReader) -> InpaintEditRequest fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let asset_id: Option<str> = .None
+    let seen_asset_id = false
+    let composition_id: Option<str> = .None
+    let seen_composition_id = false
+    let page_id: Option<str> = .None
+    let seen_page_id = false
+    let layer_id: Option<str> = .None
+    let seen_layer_id = false
+    let tool_id: Option<str> = .None
+    let seen_tool_id = false
+    let mask: Option<InpaintMask> = .None
+    let prompt: Option<str> = .None
+    let seen_prompt = false
+    let seed: Option<u64> = .None
+    let seen_seed = false
+    let apply_mode: InpaintApplyMode = .ImportOnly
+    let seen_apply_mode = false
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "asset_id" => {
+                if seen_asset_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `asset_id`") }
+                seen_asset_id = true
+                asset_id = read_proto_opt_str(mut r)?
+            },
+            "composition_id" => {
+                if seen_composition_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `composition_id`") }
+                seen_composition_id = true
+                composition_id = read_proto_opt_str(mut r)?
+            },
+            "page_id" => {
+                if seen_page_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `page_id`") }
+                seen_page_id = true
+                page_id = read_proto_opt_str(mut r)?
+            },
+            "layer_id" => {
+                if seen_layer_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `layer_id`") }
+                seen_layer_id = true
+                layer_id = read_proto_opt_str(mut r)?
+            },
+            "tool_id" => {
+                if seen_tool_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `tool_id`") }
+                seen_tool_id = true
+                tool_id = read_proto_opt_str(mut r)?
+            },
+            "mask" => {
+                if mask is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `mask`") }
+                mask = .Some(decode_inpaint_mask(mut r)?)
+            },
+            "prompt" => {
+                if seen_prompt { fail zonda.proto.proto_malformed(.Data, "duplicate field `prompt`") }
+                seen_prompt = true
+                prompt = read_proto_opt_str(mut r)?
+            },
+            "seed" => {
+                if seen_seed { fail zonda.proto.proto_malformed(.Data, "duplicate field `seed`") }
+                seen_seed = true
+                seed = read_proto_opt_u64(mut r)?
+            },
+            "apply_mode" => {
+                if seen_apply_mode { fail zonda.proto.proto_malformed(.Data, "duplicate field `apply_mode`") }
+                seen_apply_mode = true
+                apply_mode = decode_inpaint_apply_mode(mut r)?
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(m) = move mask else { fail zonda.proto.proto_malformed(.Data, "missing field `mask`") }
+    InpaintEditRequest {
+        asset_id: move asset_id,
+        composition_id: move composition_id,
+        page_id: move page_id,
+        layer_id: move layer_id,
+        tool_id: move tool_id,
+        mask: move m,
+        prompt: move prompt,
+        seed,
+        apply_mode,
+    }
+}
+
+pub fn InpaintEditRequest.from_json_str(raw: str) -> InpaintEditRequest fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let req = decode_inpaint_edit_request(mut r)?
+    proto_expect_eof(mut r)?
+    req
+}
+
+pub fn write_inpaint_edit_request(req: InpaintEditRequest, mut w: std.json.Writer) {
+    w.begin_object()
+    if req.asset_id is .Some(v) { w.field_str("asset_id", v) }
+    if req.composition_id is .Some(v) { w.field_str("composition_id", v) }
+    if req.page_id is .Some(v) { w.field_str("page_id", v) }
+    if req.layer_id is .Some(v) { w.field_str("layer_id", v) }
+    if req.tool_id is .Some(v) { w.field_str("tool_id", v) }
+    w.key("mask")
+    write_inpaint_mask(req.mask, mut w)
+    if req.prompt is .Some(v) { w.field_str("prompt", v) }
+    if req.seed is .Some(v) { w.field_u64("seed", v) }
+    w.field_str("apply_mode", req.apply_mode.as_str())
+    w.end_object()
+}
+
+pub fn InpaintEditRequest.to_json_str(req: InpaintEditRequest) -> str {
+    let w = std.json.Writer.new()
+    write_inpaint_edit_request(req, mut w)
+    w.finish()
+}
+
+pub fn decode_inpaint_edit_result(mut r: zonda.doc.JsonReader) -> InpaintEditResult fails { zonda.proto.ProtoError } {
+    proto_begin_object(mut r)?
+    let job_id: Option<str> = .None
+    let tool_id: Option<str> = .None
+    let mode: Option<InpaintMode> = .None
+    let source_asset_id: Option<str> = .None
+    let apply_mode: Option<InpaintApplyMode> = .None
+    let output_asset_id: Option<str> = .None
+    let seen_output_asset_id = false
+    let output_relative_path: Option<str> = .None
+    let seen_output_relative_path = false
+    let applied_layer_id: Option<str> = .None
+    let seen_applied_layer_id = false
+    let first = true
+    while proto_next_key(mut r, first)? is .Some(key) {
+        first = false
+        match key {
+            "job_id" => {
+                if job_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `job_id`") }
+                job_id = .Some(read_proto_str(mut r)?)
+            },
+            "tool_id" => {
+                if tool_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `tool_id`") }
+                tool_id = .Some(read_proto_str(mut r)?)
+            },
+            "mode" => {
+                if mode is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `mode`") }
+                mode = .Some(decode_inpaint_mode(mut r)?)
+            },
+            "source_asset_id" => {
+                if source_asset_id is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `source_asset_id`") }
+                source_asset_id = .Some(read_proto_str(mut r)?)
+            },
+            "apply_mode" => {
+                if apply_mode is .Some(_) { fail zonda.proto.proto_malformed(.Data, "duplicate field `apply_mode`") }
+                apply_mode = .Some(decode_inpaint_apply_mode(mut r)?)
+            },
+            "output_asset_id" => {
+                if seen_output_asset_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `output_asset_id`") }
+                seen_output_asset_id = true
+                output_asset_id = read_proto_opt_str(mut r)?
+            },
+            "output_relative_path" => {
+                if seen_output_relative_path { fail zonda.proto.proto_malformed(.Data, "duplicate field `output_relative_path`") }
+                seen_output_relative_path = true
+                output_relative_path = read_proto_opt_str(mut r)?
+            },
+            "applied_layer_id" => {
+                if seen_applied_layer_id { fail zonda.proto.proto_malformed(.Data, "duplicate field `applied_layer_id`") }
+                seen_applied_layer_id = true
+                applied_layer_id = read_proto_opt_str(mut r)?
+            },
+            other => fail zonda.proto.proto_malformed(.Data, "unknown field `$other`"),
+        }
+    }
+    let .Some(jid) = move job_id else { fail zonda.proto.proto_malformed(.Data, "missing field `job_id`") }
+    let .Some(tid) = move tool_id else { fail zonda.proto.proto_malformed(.Data, "missing field `tool_id`") }
+    let .Some(md) = mode else { fail zonda.proto.proto_malformed(.Data, "missing field `mode`") }
+    let .Some(src) = move source_asset_id else { fail zonda.proto.proto_malformed(.Data, "missing field `source_asset_id`") }
+    let .Some(am) = apply_mode else { fail zonda.proto.proto_malformed(.Data, "missing field `apply_mode`") }
+    InpaintEditResult {
+        job_id: move jid,
+        tool_id: move tid,
+        mode: md,
+        source_asset_id: move src,
+        apply_mode: am,
+        output_asset_id: move output_asset_id,
+        output_relative_path: move output_relative_path,
+        applied_layer_id: move applied_layer_id,
+    }
+}
+
+pub fn InpaintEditResult.from_json_str(raw: str) -> InpaintEditResult fails { zonda.proto.ProtoError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    let res = decode_inpaint_edit_result(mut r)?
+    proto_expect_eof(mut r)?
+    res
+}
+
+pub fn write_inpaint_edit_result(res: InpaintEditResult, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("job_id", res.job_id)
+    w.field_str("tool_id", res.tool_id)
+    w.field_str("mode", res.mode.as_str())
+    w.field_str("source_asset_id", res.source_asset_id)
+    w.field_str("apply_mode", res.apply_mode.as_str())
+    if res.output_asset_id is .Some(v) { w.field_str("output_asset_id", v) }
+    if res.output_relative_path is .Some(v) { w.field_str("output_relative_path", v) }
+    if res.applied_layer_id is .Some(v) { w.field_str("applied_layer_id", v) }
+    w.end_object()
+}
+
+pub fn InpaintEditResult.to_json_str(res: InpaintEditResult) -> str {
+    let w = std.json.Writer.new()
+    write_inpaint_edit_result(res, mut w)
+    w.finish()
+}

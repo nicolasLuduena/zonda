@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 use zonda_doc::{
-    CopyDoc, Project, Variable, VariableId, VariableValue, save_project_dir, sha256_bytes,
+    CopyDoc, Project, TranscriptDocument, Variable, VariableId, VariableValue, save_project_dir,
+    sha256_bytes,
 };
 use zonda_engine::{CommandBus, EngineError, HistoryEntry, ProjectEngine};
 use zonda_proto::{DocumentDiff, Transaction};
@@ -24,7 +25,7 @@ pub const OPS: Table = &[
 /// Longer texts are answered as their hash, so that a case at a size limit stays small.
 const LONGEST_TEXT: usize = 32 * 1024;
 
-fn brief(text: &str) -> String {
+pub(super) fn brief(text: &str) -> String {
     if text.len() <= LONGEST_TEXT {
         json!(text).to_string()
     } else {
@@ -122,7 +123,7 @@ fn fill(
     Ok(())
 }
 
-fn list<'a>(a: &'a Args, key: &str) -> Result<&'a [Value], Fail> {
+pub(super) fn list<'a>(a: &'a Args, key: &str) -> Result<&'a [Value], Fail> {
     match a.get(key) {
         None => Ok(&[]),
         Some(value) => Ok(value.as_array().ok_or_else(|| missing(key))?),
@@ -136,7 +137,7 @@ fn text_map(a: &Args, key: &str) -> Result<BTreeMap<String, String>, Fail> {
     }
 }
 
-fn history(a: &Args, key: &str) -> Result<Vec<HistoryEntry>, Fail> {
+pub(super) fn history(a: &Args, key: &str) -> Result<Vec<HistoryEntry>, Fail> {
     list(a, key)?
         .iter()
         .map(|item| {
@@ -147,7 +148,7 @@ fn history(a: &Args, key: &str) -> Result<Vec<HistoryEntry>, Fail> {
 }
 
 /// The Transaction of a `{"commit":..,"at":..}` step. `big` is how many letters stand for `@BIG@`.
-fn parse_tx(step: &Value) -> Result<Result<(Transaction, &str), EngineError>, Fail> {
+pub(super) fn parse_tx(step: &Value) -> Result<Result<(Transaction, &str), EngineError>, Fail> {
     let commit = step["commit"].as_str().ok_or_else(|| missing("commit"))?;
     let at = step["at"].as_str().ok_or_else(|| missing("at"))?;
     let big = usize::try_from(step["big"].as_u64().unwrap_or(0)).map_err(|_| missing("big"))?;
@@ -157,7 +158,7 @@ fn parse_tx(step: &Value) -> Result<Result<(Transaction, &str), EngineError>, Fa
         .map_err(EngineError::Proto))
 }
 
-fn step_json(result: Result<DocumentDiff, EngineError>) -> Answer {
+pub(super) fn step_json(result: Result<DocumentDiff, EngineError>) -> Answer {
     let rendered = result.and_then(|diff| diff.to_json_pretty().map_err(EngineError::Proto));
     match domain(rendered) {
         Ok(text) => Ok(format!("{{\"ok\":{}}}", brief(&text))),
@@ -198,7 +199,7 @@ fn io<T>(result: std::io::Result<T>) -> Result<T, Fail> {
 
 /// The same on a project folder, with other programs' edits, planted links and folders that refuse
 /// writes in between. Every step also answers with a list of all files and their hashes.
-fn store_variables_copy(a: &Args) -> Answer {
+pub(super) fn store_variables_copy(a: &Args) -> Answer {
     let project = domain(Project::from_json_str(text(a, "project")?).map_err(EngineError::Doc))?;
     let id = NEXT_ROOT.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!("zonda-e6-rust-{}-{id}", std::process::id()));
@@ -290,9 +291,10 @@ fn text_of<'a>(step: &'a Value, key: &str) -> Result<&'a str, Fail> {
 
 fn state(engine: &ProjectEngine) -> Answer {
     let whole = format!(
-        "{}{}",
+        "{}{}{}",
         domain(engine.project().to_json_pretty())?,
-        ok(engine.copy_docs())?
+        ok(engine.copy_docs())?,
+        transcripts_text(engine.transcript_docs())?
     );
     Ok(json!(format!(
         "{} {} {} {}",
@@ -302,6 +304,16 @@ fn state(engine: &ProjectEngine) -> Answer {
         sha256_bytes(whole.as_bytes())
     ))
     .to_string())
+}
+
+/// Every loaded transcript, by id.
+pub(super) fn transcripts_text(docs: &BTreeMap<String, TranscriptDocument>) -> Answer {
+    let mut out = String::new();
+    for (id, doc) in docs {
+        out += id;
+        out += &domain(doc.to_json_pretty())?;
+    }
+    Ok(out)
 }
 
 fn put(path: &Path, content: &str) -> Result<(), Fail> {
@@ -330,7 +342,10 @@ fn tree(dir: &Path, rel: &str, into: &mut Vec<String>) -> Result<(), Fail> {
             tree(dir, &child, into)?;
         } else if kind.is_file() {
             let bytes = io(fs::read(dir.join(&child)))?;
-            into.push(without_temp_number(&format!("{child} {}", sha256_bytes(&bytes))));
+            into.push(without_temp_number(&format!(
+                "{child} {}",
+                sha256_bytes(&bytes)
+            )));
         } else {
             into.push(format!("{child} link"));
         }

@@ -1,0 +1,246 @@
+// `zonda-engine` and `zonda-proto`: cutting a video by deleting words, and the deltas that undo it. The
+// same operations as `blood/harness/oracle/src/ops/transcript_cut.rs`.
+namespace zonda.subject
+
+priv fn run_transcript_cut(op: str, a: std.json.Value) -> str fails { Fail } {
+    match op {
+        "bus.transcript_cut" => run_bus_transcript_cut(a)?,
+        "transcript.delta" => run_transcript_delta(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn run_bus_transcript_cut(a: std.json.Value) -> str fails { Fail } {
+    let project_text = text_arg(a, "project")?
+    let project = try { zonda.doc.Project.from_json_str(project_text)? } catch { e => fail bv_doc_fail(e) }
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    let texts = bv_text_map(a, "transcripts")?
+    for id in texts.keys_view() { docs.insert(id.clone(), tc_doc(texts.lookup(id) ?? "")?) }
+    let undo = decode_history_args(bv_texts(a, "undo")?)?
+    let redo = decode_history_args(bv_texts(a, "redo")?)?
+    let bus = try {
+        zonda.engine.CommandBus.from_parts_with_assets(
+            move project,
+            Map.new(),
+            move docs,
+            bv_count(a, "revision"),
+            move undo,
+            move redo,
+        )?
+    } catch {
+        e => fail engine_fail(e),
+    }
+    let steps: Vec<str> = []
+    let states: Vec<str> = []
+    for step in bv_list(a, "steps")? {
+        let result: Result<zonda.proto.DocumentDiff, zonda.engine.EngineError> = match step.as_str() {
+            .Some("undo") => try bus.undo(),
+            .Some("redo") => try bus.redo(),
+            .Some(other) => fail .BadRequest("unknown step $other"),
+            .None => {
+                let at = text_arg(step, "at")?
+                let parsed = try zonda.proto.Transaction.from_json_str(bv_commit_text(step)?)
+                match parsed {
+                    .Ok(tx) => try bus.commit(tx, at),
+                    .Err(e) => .Err(zonda.engine.EngineError.Proto(e)),
+                }
+            },
+        }
+        steps.push(bv_step_json(result))
+        let whole = "${bv_project_text(bus.project())?}${bv_transcripts_text(bus.transcript_docs())?}"
+        states.push(std.json.encode("${bus.revision()} ${bv_hash(whole)}"))
+    }
+    let end_text = bv_brief(bv_project_text(bus.project())?)
+    let docs_text = bv_brief(bv_transcripts_text(bus.transcript_docs())?)
+    "{\"steps\":[${std.text.join(steps, ",")}],\"states\":[${std.text.join(states, ",")}],\"project\":$end_text,\"transcripts\":$docs_text,\"undo\":${bv_stack(bus.undo_stack())?},\"redo\":${bv_stack(bus.redo_stack())?}}"
+}
+
+priv fn tc_doc(text: str) -> zonda.doc.TranscriptDocument fails { Fail } {
+    try { zonda.doc.decode_transcript_document_from_str(text)? } catch { e => fail .BadRequest(e.message()) }
+}
+
+priv fn tc_maybe_doc(a: std.json.Value, key: str) -> Option<zonda.doc.TranscriptDocument> fails { Fail } {
+    let .Some(value) = a.get_view(key) else { return .None }
+    let .Some(text) = value.as_str() else { return .None }
+    .Some(tc_doc(text)?)
+}
+
+/// `[[start, end], ..]`. Not checked, so a range may be backwards.
+priv fn tc_ranges(a: std.json.Value, key: str) -> Vec<zonda.time.TimeRange> fails { Fail } {
+    let out: Vec<zonda.time.TimeRange> = []
+    for pair in bv_list(a, key)? {
+        let .List { items } = pair else { fail missing(key) }
+        if items.len() != 2 { fail missing(key) }
+        let (.Some(start), .Some(end)) = (items[0].as_i64(), items[1].as_i64()) else { fail missing(key) }
+        out.push(zonda.time.TimeRange { start: zonda.time.Ticks.new(start), end: zonda.time.Ticks.new(end) })
+    }
+    out
+}
+
+priv fn tc_words(a: std.json.Value, key: str) -> Vec<zonda.doc.TranscriptWord> fails { Fail } {
+    let out: Vec<zonda.doc.TranscriptWord> = []
+    for text in bv_texts(a, key)? {
+        let r = zonda.doc.JsonReader.new(text)
+        out.push(try { zonda.doc.decode_transcript_word(mut r)? } catch { e => fail .BadRequest(e.message()) })
+    }
+    out
+}
+
+priv fn tc_delta(a: std.json.Value) -> zonda.proto.TranscriptDocDelta fails { Fail } {
+    let r = zonda.doc.JsonReader.new(text_arg(a, "delta")?)
+    try { zonda.proto.decode_transcript_doc_delta(mut r)? } catch { e => fail .BadRequest(e.message()) }
+}
+
+priv fn tc_delta_json(delta: zonda.proto.TranscriptDocDelta) -> str {
+    let w = std.json.Writer.new()
+    zonda.proto.write_transcript_doc_delta(delta, mut w)
+    w.finish()
+}
+
+priv fn tc_doc_json(doc: zonda.doc.TranscriptDocument) -> str {
+    let w = std.json.Writer.new()
+    zonda.doc.write_transcript_document(doc, mut w)
+    w.finish()
+}
+
+priv fn tc_ranges_json(ranges: Vec<zonda.time.TimeRange>) -> str {
+    let rows: Vec<str> = []
+    for range in ranges { rows.push("{\"start\":${range.start.as_i64()},\"end\":${range.end.as_i64()}}") }
+    "[${std.text.join(rows, ",")}]"
+}
+
+/// One function of `transcript_delta.blood`, or `compile_transcript_cut_plan`, chosen by `fn`.
+priv fn run_transcript_delta(a: std.json.Value) -> str fails { Fail } {
+    let reverted = a.get_view("reverted") is .Some(value) && value.as_bool() == .Some(true)
+    match text_arg(a, "fn")? {
+        "collapse" | "expand" => {
+            let collapse = text_arg(a, "fn")? == "collapse"
+            let tick = zonda.time.Ticks.new(int_arg(a, "tick")?)
+            let ranges = tc_ranges(a, "ranges")?
+            let moved = try {
+                if collapse {
+                    zonda.proto.collapse_tick_across_removed_ranges(tick, ranges)?
+                } else {
+                    zonda.proto.expand_tick_across_removed_ranges(tick, ranges)?
+                }
+            } catch {
+                e => fail proto_fail(e),
+            }
+            "${moved.as_i64()}"
+        },
+        "words" => {
+            let doc = tc_doc(text_arg(a, "doc")?)?
+            let ranges = tc_ranges(a, "ranges")?
+            let removed = tc_words(a, "removed_words")?
+            try {
+                tc_doc_json(zonda.proto.apply_transcript_words_delta(doc, ranges, removed, reverted)?)
+            } catch {
+                e => fail proto_fail(e),
+            }
+        },
+        "clips" => tc_clips(a, reverted)?,
+        "audio_clips" => tc_audio_clips(a, reverted)?,
+        "from_docs" => {
+            let old = tc_maybe_doc(a, "old")?
+            let new = tc_maybe_doc(a, "new")?
+            try {
+                let delta = zonda.proto.TranscriptDocDelta.from_docs(old, new)?
+                let inverse = delta.invert()?
+                let there = delta.apply(old)?
+                let back = inverse.apply(there)?
+                "{\"delta\":${tc_delta_json(delta)},\"inverse\":${tc_delta_json(inverse)},\"there\":${there == new},\"back\":${back == old}}"
+            } catch {
+                e => fail proto_fail(e),
+            }
+        },
+        "apply" => {
+            let delta = tc_delta(a)?
+            let doc = tc_maybe_doc(a, "doc")?
+            let applied = try { delta.apply(doc)? } catch { e => fail proto_fail(e) }
+            if applied is .Some(next) { tc_doc_json(next) } else { "null" }
+        },
+        "invert" => {
+            let delta = tc_delta(a)?
+            try { tc_delta_json(delta.invert()?) } catch { e => fail proto_fail(e) }
+        },
+        "validate" => {
+            let delta = tc_delta(a)?
+            try { delta.validate("tr-1")? } catch { e => fail proto_fail(e) }
+            "null"
+        },
+        "plan" => tc_plan(a)?,
+        other => fail .BadRequest("unknown function $other"),
+    }
+}
+
+priv fn tc_clips(a: std.json.Value, reverted: bool) -> str fails { Fail } {
+    let clips: Vec<zonda.doc.Clip> = []
+    for text in bv_texts(a, "clips")? {
+        let r = zonda.doc.JsonReader.new(text)
+        clips.push(try { zonda.doc.decode_clip(mut r)? } catch { e => fail .BadRequest(e.message()) })
+    }
+    let kind: zonda.doc.TrackKind = match text_arg(a, "kind")? {
+        "video" => .Video,
+        "overlay" => .Overlay,
+        _ => .Caption,
+    }
+    let ranges = tc_ranges(a, "ranges")?
+    let transcript_ranges = tc_ranges(a, "transcript_ranges")?
+    let r = zonda.doc.JsonReader.new(text_arg(a, "delta")?)
+    let delta = try { zonda.proto.decode_track_clips_delta(mut r)? } catch { e => fail .BadRequest(e.message()) }
+    let next = try {
+        zonda.proto.apply_track_clips_delta(clips, kind, "tr-1", ranges, transcript_ranges, delta, reverted)?
+    } catch {
+        e => fail proto_fail(e),
+    }
+    let rows: Vec<str> = []
+    for clip in next {
+        let w = std.json.Writer.new()
+        zonda.doc.write_clip(clip, mut w)
+        rows.push(w.finish())
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn tc_audio_clips(a: std.json.Value, reverted: bool) -> str fails { Fail } {
+    let clips: Vec<zonda.doc.AudioClip> = []
+    for text in bv_texts(a, "clips")? {
+        let r = zonda.doc.JsonReader.new(text)
+        clips.push(try { zonda.doc.decode_audio_clip(mut r)? } catch { e => fail .BadRequest(e.message()) })
+    }
+    let ranges = tc_ranges(a, "ranges")?
+    let r = zonda.doc.JsonReader.new(text_arg(a, "delta")?)
+    let delta = try { zonda.proto.decode_audio_track_clips_delta(mut r)? } catch { e => fail .BadRequest(e.message()) }
+    let next = try {
+        zonda.proto.apply_audio_track_clips_delta(clips, ranges, delta, reverted)?
+    } catch {
+        e => fail proto_fail(e),
+    }
+    let rows: Vec<str> = []
+    for clip in next {
+        let w = std.json.Writer.new()
+        zonda.doc.write_audio_clip(clip, mut w)
+        rows.push(w.finish())
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+priv fn tc_plan(a: std.json.Value) -> str fails { Fail } {
+    let doc = tc_doc(text_arg(a, "doc")?)?
+    let mode: zonda.proto.TranscriptCutMode = match text_arg(a, "mode")? {
+        "keep_spans" => .KeepSpans,
+        _ => .DeleteSpans,
+    }
+    let spans: Vec<zonda.proto.TranscriptCutSpan> = []
+    for text in bv_texts(a, "spans")? {
+        spans.push(try { zonda.proto.parse_raw_cut_span_c(text)? } catch { e => fail .BadRequest(e.message()) })
+    }
+    let offset = zonda.time.Ticks.new(int_arg(a, "offset")?)
+    let duration = zonda.time.Ticks.new(int_arg(a, "duration")?)
+    let plan = try {
+        zonda.engine.compile_transcript_cut_plan(doc, mode, spans, offset, duration)?
+    } catch {
+        e => fail engine_fail(e),
+    }
+    "{\"timeline\":${tc_ranges_json(plan.timeline_removed_ranges)},\"transcript\":${tc_ranges_json(plan.transcript_removed_ranges)},\"total\":${plan.total_removed_ticks.as_i64()}}"
+}
