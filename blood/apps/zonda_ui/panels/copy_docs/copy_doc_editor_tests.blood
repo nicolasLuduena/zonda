@@ -449,19 +449,19 @@ test "H3 mid-text editing (Home/Up/Home/type/Delete, selection, Ctrl+A replace, 
     let desk = stage.app.desk
     let out = zonda_ui.Out.new()
     let cmds = ui.Cmds.new<zonda_ui.Msg>()
-    on(mut stage.app.panels.copy_docs, .EditorSetSelection { anchor: 9u64, caret: 14u64 }, desk, mut out, mut cmds)
-    on(mut stage.app.panels.copy_docs, .EditorReplaceSelected("entire"), desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .Editor { act: .SetSelection { anchor: 9u64, caret: 14u64 }, seen: .None }, desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .Editor { act: .Insert("entire"), seen: .None }, desk, mut out, mut cmds)
     assert stage.app.panels.copy_docs.editor.draft_content() == "Replaced entire doc!"
 
     // Ctrl+A + Paste replaces entire text (recovery copy+Ctrl+A+Ctrl+V workflow!).
-    on(mut stage.app.panels.copy_docs, .EditorSelectAll, desk, mut out, mut cmds)
-    on(mut stage.app.panels.copy_docs, .PasteRequest, desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .Editor { act: .SelectAll, seen: .None }, desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .Editor { act: .Paste, seen: .None }, desk, mut out, mut cmds)
     let .Some(pp) = stage.app.panels.copy_docs.pending_paste.clone() else { assert false; return }
     hear(mut stage.app.panels.copy_docs, .Clipboard { tag: "copy-doc-paste-editor-${pp.seq}", text: "Recovered paste" }, desk, mut out)
     assert stage.app.panels.copy_docs.editor.draft_content() == "Recovered paste"
 
     // L3: Switching docs before clipboard reply arrives MUST drop stale paste and never corrupt new doc!
-    on(mut stage.app.panels.copy_docs, .PasteRequest, desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .Editor { act: .Paste, seen: .None }, desk, mut out, mut cmds)
     let .Some(stale_pp) = stage.app.panels.copy_docs.pending_paste.clone() else { assert false; return }
     on(mut stage.app.panels.copy_docs, .SelectDoc("copy-caption"), desk, mut out, mut cmds)
     assert stage.app.panels.copy_docs.editor.active_copy_doc_id() == .Some("copy-caption")
@@ -501,8 +501,8 @@ test "stage UI: Copy Doc tab typing, live counter, preview toggle, external sync
     assert t0.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("${count_graphemes(TEST_INITIAL_CAPTION_EN)} chars")
     assert t0.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Saved")
 
-    // Tap editor and type " #zonda" -> live counter updates and dirty badge turns Unsaved.
-    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"$COPY_DOC_EDITOR_INPUT_KEY\", \"hold\": 0.02}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"$TEST_TYPED_SUFFIX_EN\", \"every\": 0.01}]")?
+    // Tap editor, go to the end and type " #zonda" -> live counter updates and dirty badge turns Unsaved.
+    stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"$COPY_DOC_EDITOR_INPUT_KEY\", \"hold\": 0.02}, {\"t\": 0.06, \"type\": \"key\", \"name\": \"End\", \"ctrl\": true}, {\"t\": 0.08, \"type\": \"type\", \"text\": \"$TEST_TYPED_SUFFIX_EN\", \"every\": 0.01}]")?
     let t1 = stage.tree()
     assert t1.warnings == []
     let expected_cnt = count_graphemes("$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN")
@@ -676,4 +676,190 @@ test "live daemon headless: EN edit, save to disk, tab switch, undo/redo, new do
         assert es_tree.warnings == []
         assert es_tree.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("24 caracteres")
     }
+}
+
+// --- Where the text is on screen: without a window every character is 7.5 pt wide. ---
+
+priv const STAGE_CHAR_W: f32 = 7.5
+priv const EDITED_DIR: str = "/zonda-tests/text-on-screen"
+
+/// The Copy Doc tab with `text` in the editor.
+priv fn editor_stage(text: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails {
+    zonda.doc.DocError, zonda.i18n.Error, probe.Refused
+} {
+    let m = sample_mirror(EDITED_DIR, 1u64, false, [("copy-caption", "Launch Caption", "docs/caption.md", .Some("en"), text.clone())])?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(
+        zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?,
+        zonda_ui.WINDOW_W,
+        zonda_ui.WINDOW_H,
+    )
+    stage.app.take_in(.Connected {
+        pid: 1u32
+        port: 9999u16
+        picture: zonda_ui.Picture { recent: [], mirror: .Some(m), ws_live: true, commands_json: "", enabled_commands: [] }
+    })
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage.play("[{\"type\": \"tap\", \"key\": \"chat-tab-copy\", \"hold\": 0.02}]")?
+    stage
+}
+
+/// Left and top edge of the text's first character, and how many characters fit in a row.
+@derive(Copy)
+priv struct TextBox { x: f32, y: f32, cols: u64 }
+
+priv fn text_box(mut stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> TextBox fails { probe.Refused } {
+    let rect = stage.get(COPY_DOC_EDITOR_INPUT_KEY)?.rect
+    TextBox {
+        x: rect[0].to_f32() + kit.EDITOR_PAD
+        y: rect[1].to_f32() + kit.EDITOR_PAD
+        cols: std.f32.floor((rect[2].to_f32() - 2.0 * kit.EDITOR_PAD) / STAGE_CHAR_W).to_u64()
+    }
+}
+
+/// A tap in the middle of `row` on screen, just before character `col` of it.
+priv fn TextBox.tap(b: TextBox, row: u64, col: u64) -> str {
+    "{\"type\": \"tap\", \"x\": ${b.x + col.to_f32() * STAGE_CHAR_W + 1.0}, \"y\": ${b.y + (row.to_f32() + 0.5) * kit.TEXT_ROW_H}, \"hold\": 0.02}"
+}
+
+priv fn key_event(t: str, name: str, mods: str = "") -> str { "{\"t\": $t, \"type\": \"key\", \"name\": \"$name\"$mods}" }
+
+priv fn mark_event(t: str) -> str { "{\"t\": $t, \"type\": \"type\", \"text\": \"@@\", \"every\": 0.01}" }
+
+/// One paragraph that wraps, of words that are all four letters long, and a second line.
+priv fn wrapping_text() -> str { "${"word ".repeat(40u64)}\nsecond line" }
+
+priv fn thirty_lines() -> str {
+    let out = "line 01"
+    for i in 2u64..31u64 { out.push(if i < 10u64 { "\nline 0$i" } else { "\nline $i" }) }
+    out
+}
+
+test "R2 H1: a click on the second row of a wrapped paragraph types into that row" {
+    let stage = editor_stage(wrapping_text())?
+    let text_at = text_box(mut stage)?
+    // Rows end after the last space that fits; the space itself may hang over.
+    let row_len = (text_at.cols + 1u64) / 5u64 * 5u64
+    stage.play("[${text_at.tap(1u64, 7u64)}, ${mark_event("0.1")}]")?
+    let text = stage.app.panels.copy_docs.editor.draft_content()
+    assert text.find("@@")? == row_len + 7u64
+}
+
+test "R2 H1: Home, End, Up and Down go by the rows on screen" {
+    let start = editor_stage(wrapping_text())?
+    let text_at = text_box(mut start)?
+    let row_len = (text_at.cols + 1u64) / 5u64 * 5u64
+    let cases: Vec<(str, u64)> = [
+        (key_event("0.1", "Down"), row_len + 7u64)
+        (key_event("0.1", "End"), row_len)
+        ("${key_event("0.1", "Down")}, ${key_event("0.15", "Home")}", row_len)
+        ("${key_event("0.1", "Down")}, ${key_event("0.15", "End")}", 2u64 * row_len)
+        ("${key_event("0.1", "Down")}, ${key_event("0.15", "Up")}", 7u64)
+        (key_event("0.1", "Up"), 0u64)
+        (key_event("0.1", "End", ", \"ctrl\": true"), wrapping_text().len())
+        (key_event("0.1", "Down", ", \"ctrl\": true"), 201u64)
+    ]
+    for (keys, want) in cases {
+        let stage = editor_stage(wrapping_text())?
+        stage.play("[${text_at.tap(0u64, 7u64)}, $keys, ${mark_event("0.3")}]")?
+        assert stage.app.panels.copy_docs.editor.draft_content().find("@@")? == want
+    }
+}
+
+test "R2 H1: a caret at the end of a wrapped row is drawn there, and at the next row's start after Home" {
+    let stage = editor_stage(wrapping_text())?
+    let text_at = text_box(mut stage)?
+    stage.play("[${text_at.tap(0u64, 7u64)}, ${key_event("0.1", "End")}]")?
+    let buf = stage.app.panels.copy_docs.buf
+    assert buf.upstream && stage.app.panels.copy_docs.editor_focused
+    let at = buf.selection.caret
+    stage.play("[${key_event("0.05", "Right")}, ${key_event("0.1", "Home")}]")?
+    let moved = stage.app.panels.copy_docs.buf
+    assert !moved.upstream && moved.selection.caret == at
+}
+
+test "R2 H1: Ctrl+End scrolls to the last lines, and a click there lands on the line that is seen" {
+    let stage = editor_stage(thirty_lines())?
+    let text_at = text_box(mut stage)?
+    stage.play("[${text_at.tap(1u64, 2u64)}, ${key_event("0.1", "End", ", \"ctrl\": true")}]")?
+    stage.play("[{\"type\": \"tap\", \"x\": ${text_at.x + 200.0}, \"y\": ${text_at.y + 40.0}, \"hold\": 0.02}, ${mark_event("0.1")}]")?
+    let text = stage.app.panels.copy_docs.editor.draft_content()
+    assert text.contains("\nline 28@@\n")
+    assert stage.app.panels.copy_docs.buf.scroll > 400.0
+}
+
+test "R2 H1: the wheel scrolls the text under the caret, and typing brings the caret back in view" {
+    let stage = editor_stage(thirty_lines())?
+    let text_at = text_box(mut stage)?
+    stage.play("[${text_at.tap(0u64, 7u64)}, {\"t\": 0.1, \"type\": \"wheel\", \"key\": \"copy-doc-editor-input\", \"dy\": -175}]")?
+    assert stage.app.panels.copy_docs.buf.scroll == 175.0 && stage.app.panels.copy_docs.buf.selection.caret == 7u64
+    stage.play("[${mark_event("0.05")}]")?
+    assert stage.app.panels.copy_docs.editor.draft_content().starts_with("line 01@@\n")
+    // Now that the caret is seen again, the first row is line 01.
+    stage.play("[{\"type\": \"tap\", \"x\": ${text_at.x + 200.0}, \"y\": ${text_at.y + 26.0}, \"hold\": 0.02}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"!\"}]")?
+    assert stage.app.panels.copy_docs.editor.draft_content().contains("\nline 02!\n")
+    // Page Down goes three rows on.
+    stage.play("[${key_event("0.05", "PageDown")}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"?\"}]")?
+    assert stage.app.panels.copy_docs.editor.draft_content().contains("\nline 05?\n")
+}
+
+test "R2 H1: text that was dragged over is replaced by typing, also across rows and after a double click" {
+    let stage = editor_stage("hello wonderful world\nand more")?
+    let text_at = text_box(mut stage)?
+    let from = "\"x\": ${text_at.x + 2.0 * STAGE_CHAR_W}, \"y\": ${text_at.y + 8.0}"
+    stage.play("[{\"type\": \"drag\", $from, \"dx\": 60, \"dy\": 0, \"dur\": 0.1}]")?
+    // 60 pt are eight characters.
+    assert stage.app.panels.copy_docs.buf.selected_text() == "llo wond"
+    stage.play("[${mark_event("0.05")}]")?
+    assert stage.app.panels.copy_docs.editor.draft_content() == "he@@erful world\nand more"
+
+    let rows = editor_stage("hello wonderful world\nand more")?
+    rows.play("[{\"type\": \"drag\", $from, \"dx\": 0, \"dy\": 17.5, \"dur\": 0.1}, ${mark_event("0.3")}]")?
+    assert rows.app.panels.copy_docs.editor.draft_content() == "he@@d more"
+
+    let word = editor_stage("hello wonderful world")?
+    let once = "{\"type\": \"tap\", $from, \"hold\": 0.02"
+    word.play("[$once}, $once, \"t\": 0.1}, ${mark_event("0.3")}]")?
+    assert word.app.panels.copy_docs.editor.draft_content() == "@@ wonderful world"
+}
+
+/// The amber marks on screen: the caret, or what is selected.
+priv fn amber_marks(stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> Vec<ui.PaintRect> {
+    let amber = kit.theme().accent_amber
+    [p.mark for p in stage.scene.slab.v.decl.paints if p.mark.fill.r == amber.r && p.mark.fill.g == amber.g]
+}
+
+test "R2 H1: the caret and the selection are drawn where the text is" {
+    let stage = editor_stage("first line\nsecond line")?
+    let text_at = text_box(mut stage)?
+    // Without the focus there is no caret.
+    assert amber_marks(stage).is_empty()
+    stage.play("[${text_at.tap(1u64, 3u64)}]")?
+    let caret = amber_marks(stage)
+    assert caret.len() == 1u64 && caret[0u64].fill.a == 1.0
+    assert caret[0u64].at.x == std.f32.round(kit.EDITOR_PAD + 3.0 * STAGE_CHAR_W) && caret[0u64].at.y > kit.TEXT_ROW_H
+
+    stage.play("[${key_event("0.05", "a", ", \"ctrl\": true")}]")?
+    let marks = amber_marks(stage)
+    assert marks.len() == 2u64
+    assert marks[0u64].fill.a < 0.5 && marks[0u64].at.x == kit.EDITOR_PAD && marks[0u64].at.y == 0.0
+    assert marks[0u64].at.w > 10.0 * STAGE_CHAR_W && marks[1u64].at.y == kit.TEXT_ROW_H
+    assert std.f32.abs(marks[1u64].at.w - 11.0 * STAGE_CHAR_W) < 0.01
+}
+
+test "saving keeps the caret and the scroll position where they were" {
+    let stage = editor_stage(thirty_lines())?
+    let desk = stage.app.desk
+    let s = stage.app.panels.copy_docs
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s, .Editor { act: .SetSelection { anchor: 47u64, caret: 47u64 }, seen: .Some(35.0) }, desk, mut out, mut cmds)
+    on(mut s, .Editor { act: .Insert("!"), seen: .None }, desk, mut out, mut cmds)
+    on(mut s, .Save, desk, mut out, mut cmds)
+    hear(mut s, .Answer { tag: REQUEST, result: .Ok("{}") }, desk, mut out)
+    assert s.buf.selection.caret == 48u64 && s.buf.scroll == 35.0
+    // Another text starts from its top.
+    on(mut s, .DraftChanged("other"), desk, mut out, mut cmds)
+    assert s.buf.scroll == 0.0
 }

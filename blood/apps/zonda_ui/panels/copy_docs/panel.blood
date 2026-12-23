@@ -16,6 +16,18 @@ priv const TAG_AUDIO_SYNTH_PREFIX: str = "copy-doc-audio-synth-"
 priv const DISCARD_REPEAT_GUARD_NS: u64 = 300_000_000u64
 /// Retry backoff (500 ms) after a failed journal write while `journal_dirty` stays true (M2).
 priv const JOURNAL_RETRY_BACKOFF_NS: u64 = 500_000_000u64
+/// Retry backoff (5 s) when the drafts are too many or too long, which time alone doesn't change.
+priv const JOURNAL_LIMIT_BACKOFF_NS: u64 = 5_000_000_000u64
+/// How long another window may hold the journal's lock before the user is told (3 s).
+priv const JOURNAL_BUSY_WARN_NS: u64 = 3_000_000_000u64
+/// How often a window with unsaved text looks whether its drafts are still in the journal (2 s).
+priv const JOURNAL_WATCH_NS: u64 = 2_000_000_000u64
+/// How often and how many times a closing window tries for a journal that another one holds (1 s).
+priv const JOURNAL_CLOSE_WAIT_MS: i64 = 50i64
+priv const JOURNAL_CLOSE_TRIES: u64 = 20u64
+
+/// Characters and pairs of characters measured between two frames.
+priv const MAX_MEASURED_AT_ONCE: u64 = 2000u64
 
 /// Target document identity tagged onto an in-flight clipboard paste request (L3).
 @derive(Eq, Show)
@@ -31,6 +43,12 @@ pub struct State {
     pub editor: CopyDocEditorState = CopyDocEditorState.new()
     /// Multi-line `ui.SharedDocument` text editor controller with full caret & selection support.
     pub buf: MultiLineEdit = MultiLineEdit.new("")
+    /// Deliverable and doc whose text is in `buf`.
+    pub buf_doc: Option<(str, str)> = .None
+    /// Whether the editor has the keyboard's focus, so that its caret is drawn.
+    pub editor_focused: bool = false
+    /// How wide the characters of the texts shown so far are.
+    pub widths: kit.GlyphWidths = kit.GlyphWidths.new()
     /// Monotonic document-load generation (incremented on doc switch/revert/reload) to guard paste.
     pub doc_version: u64 = 1u64
     pub catalog: SocialCopyCatalog = SocialCopyCatalog.new()
@@ -68,30 +86,44 @@ pub struct State {
     pub journal_error: Option<str> = .None
     pub journal_backup_path: Option<str> = .None
     pub journal_warning: Option<str> = .None
+    /// Since when another window has been holding the lock.
+    pub journal_busy_since_ns: Option<u64> = .None
+    /// The journal as this window last saw it with all of its drafts in it.
+    pub journal_seen: Option<JournalStamp> = .None
+    pub journal_watch_after_ns: u64 = 0u64
+    /// The window has closed and left its drafts to the next one.
+    pub journal_left: bool = false
+}
+
+/// Something done to the text in the editor.
+pub enum EditorAct {
+    Insert(str)
+    Backspace { word: bool }
+    Delete { word: bool }
+    MoveHorizontal { dir: HorizontalMove, mode: SelectMode }
+    MoveParagraph { down: bool, mode: SelectMode }
+    /// The caret goes to a place that the view found; `column` as in `MultiLineEdit.place`.
+    Place { at: kit.TextPos, column: Option<f32>, mode: SelectMode }
+    Press { at: kit.TextPos, clicks: u32, shift: bool }
+    Drag(kit.TextPos)
+    Release
+    Scroll(f32)
+    Focus(bool)
+    SetSelection { anchor: u64, caret: u64 }
+    SelectAll
+    CollapseSelection
+    Copy
+    Cut
+    Paste
+    Undo
+    Redo
 }
 
 pub enum Msg {
     SelectDoc(str)
     DraftChanged(str)
-    AppendText(str)
-    Backspace
-    InsertNewline
-    PasteRequest
-    EditorClick { x: f32, y: f32, clicks: u32, shift: bool }
-    EditorInsert(str)
-    EditorBackspace { word: bool }
-    EditorDelete { word: bool }
-    EditorMoveHorizontal { dir: HorizontalMove, mode: SelectMode }
-    EditorMoveVertical { dir: VerticalDir, lines: u64, mode: SelectMode }
-    EditorMoveLineEdge { edge: EdgeTarget, mode: SelectMode }
-    EditorSelectAll
-    EditorCollapseSelection
-    EditorSetSelection { anchor: u64, caret: u64 }
-    EditorReplaceSelected(str)
-    EditorCopy
-    EditorCut
-    EditorLocalUndo
-    EditorLocalRedo
+    /// `seen` is how far the text was scrolled on screen when this was done.
+    Editor { act: EditorAct, seen: Option<f32> }
     Save
     Revert
     Undo
@@ -119,9 +151,7 @@ pub fn State.tick_clock(mut s: State, now_ns: u64) {
 }
 
 priv fn ensure_session_id(mut s: State) needs { std.sys.Fs } {
-    if !s.session_id.is_empty() { return }
-    let (pid, seed) = std.sys.Fs.temp_seed("copy-doc-session")
-    s.session_id = "s-$pid-$seed-${s.now_ns}"
+    if s.session_id.is_empty() { s.session_id = new_session_id() }
 }
 
 priv fn mark_journal_dirty(mut s: State) {
@@ -129,8 +159,16 @@ priv fn mark_journal_dirty(mut s: State) {
     s.journal_retry_after_ns = 0u64
 }
 
+/// Shows the active Copy Doc's draft. When that is the text that is already there, as after
+/// saving it, the caret, the selection and the scroll position stay.
 priv fn bump_doc_buffer(mut s: State) {
-    s.buf.set_text(s.editor.draft_content())
+    let next = s.editor.draft_content()
+    let doc: Option<(str, str)> = match (s.editor.active_deliverable_id(), s.editor.active_copy_doc_id()) {
+        (.Some(deliverable_id), .Some(copy_doc_id)) => .Some((deliverable_id, copy_doc_id))
+        _ => .None
+    }
+    if doc is .None || doc != s.buf_doc || s.buf.text() != next { s.buf.set_text(next) }
+    s.buf_doc = doc
     s.pending_paste = .None
     s.doc_version = if s.doc_version == std.u64.MAX { 1u64 } else { s.doc_version + 1u64 }
 }
@@ -165,7 +203,12 @@ pub fn State.load_journal_if_needed(mut s: State, desk: zonda_ui.Desk) -> bool n
     match move loaded {
         .Ok(res) => {
             s.journal_has_file = res.had_file
-            let added = if !res.drafts.is_empty() { s.editor.restore_recovered_drafts(res.drafts) } else { 0u64 }
+            // What another window that still runs has in there isn't lost, and isn't ours to discard.
+            let lost: Vec<JournalDraft> = []
+            for d in res.drafts {
+                if !session_is_live(d.session_id) { lost.push(d.clone()) }
+            }
+            let added = if !lost.is_empty() { s.editor.restore_recovered_drafts(lost) } else { 0u64 }
             if res.skipped_entries > 0u64 {
                 let reason = "${res.skipped_entries} unreadable entries"
                 s.journal_error = .Some(reason.clone())
@@ -186,11 +229,48 @@ pub fn State.load_journal_if_needed(mut s: State, desk: zonda_ui.Desk) -> bool n
     }
 }
 
+/// Notices when this window's drafts are gone from the journal, whoever took them out, so that they
+/// are written again. Costs one look at the file's date every now and then.
+priv fn watch_own_drafts(mut s: State, config_dir: str) needs { std.sys.Fs } {
+    if s.now_ns < s.journal_watch_after_ns { return }
+    s.journal_watch_after_ns = if s.now_ns > 0u64 { std.u64.saturating_add(s.now_ns, JOURNAL_WATCH_NS) } else { 0u64 }
+    let own = s.editor.snapshot_own_unsaved_drafts()
+    if own.is_empty() { return }
+    let now = journal_stamp(config_dir)
+    if now is .Some(_) && now == s.journal_seen { return }
+    if journal_has_all(config_dir, own, s.session_id) { s.journal_seen = now } else { mark_journal_dirty(mut s) }
+}
+
 /// Atomically flushes the crash-recovery journal via lock-and-merge whenever unsaved drafts changed
-/// since the last successful flush. Keeps `journal_dirty = true` on write failure so subsequent
-/// pumps retry automatically (M2). Pass `force = true` on clean shutdown (L2).
+/// since the last successful flush. Never waits: while another process holds the journal, or when
+/// the write fails, `journal_dirty` stays true so that subsequent pumps retry (M2).
+/// Pass `force = true` to try now, without the pause between retries (L2).
 /// Returns `true` if the visible journal warning state changed.
 pub fn State.flush_journal_if_dirty(mut s: State, desk: zonda_ui.Desk, force: bool = false) -> bool needs { std.sys.Fs } {
+    s.flush_journal(desk, force, false)
+}
+
+/// Leaves this window's drafts in the journal for the next window, which is offered them. Waits up
+/// to a second for another process that holds the journal. Nothing is written after this.
+pub fn State.close_journal(mut s: State, desk: zonda_ui.Desk) needs { std.sys.Fs, std.sys.Clock } {
+    if s.journal_left || !s.journal_loaded { return }
+    if !s.editor.snapshot_own_unsaved_drafts().is_empty() { s.journal_dirty = true }
+    for _ in 0u64..JOURNAL_CLOSE_TRIES {
+        let _ = s.flush_journal(desk, true, true)
+        if !s.journal_dirty || s.journal_busy_since_ns is .None { break }
+        std.sys.Clock.sleep(std.time.millis(JOURNAL_CLOSE_WAIT_MS))
+    }
+    s.journal_left = true
+}
+
+priv fn State.flush_journal(mut s: State, desk: zonda_ui.Desk, force: bool, leaving: bool) -> bool needs { std.sys.Fs } {
+    if s.journal_left { return false }
+    let saved_since = s.editor.take_saved_disk_drafts()
+    if !saved_since.is_empty() {
+        for d in saved_since { s.discarded_disk_drafts.push(d.clone()) }
+        mark_journal_dirty(mut s)
+    }
+    if !s.journal_dirty && s.journal_loaded && desk.config_dir is .Some(cfg) && !cfg.is_empty() { watch_own_drafts(mut s, cfg) }
     if !s.journal_dirty { return false }
     if !force && s.now_ns > 0u64 && s.journal_retry_after_ns > 0u64 && s.now_ns < s.journal_retry_after_ns {
         return false
@@ -219,37 +299,49 @@ pub fn State.flush_journal_if_dirty(mut s: State, desk: zonda_ui.Desk, force: bo
         s.session_id,
         s.discarded_disk_drafts,
         s.now_ns,
+        leaving,
     )
     match move saved {
         .Ok(res) => {
             // Clear dirty flag ONLY after the durable write + parent dir fsync succeeded (M2, M4).
             s.journal_dirty = false
             s.journal_retry_after_ns = 0u64
+            s.journal_busy_since_ns = .None
             s.discarded_disk_drafts.clear()
             s.journal_has_file = true
             s.journal_error = .None
-            if res.backup_path is .Some(bpath) {
-                s.journal_backup_path = .Some(bpath.clone())
-                s.journal_warning = .Some(desk.say_about("copy-doc-journal-backed-up-banner", "path", bpath))
-            } else if s.journal_backup_path is .Some(bpath) {
-                s.journal_warning = .Some(desk.say_about("copy-doc-journal-backed-up-banner", "path", bpath))
-            } else {
-                s.journal_warning = .None
-            }
+            s.journal_seen = journal_stamp(cfg)
+            if res.backup_path is .Some(bpath) { s.journal_backup_path = .Some(bpath.clone()) }
+            s.journal_warning = backup_notice(s, desk)
         }
         .Err(err) => {
             // Keep journal_dirty = true so a transient failure retries automatically (M2).
-            s.journal_retry_after_ns = if s.now_ns > 0u64 {
-                std.u64.saturating_add(s.now_ns, JOURNAL_RETRY_BACKOFF_NS)
+            let pause = if err.is_limit() { JOURNAL_LIMIT_BACKOFF_NS } else { JOURNAL_RETRY_BACKOFF_NS }
+            s.journal_retry_after_ns = if s.now_ns > 0u64 { std.u64.saturating_add(s.now_ns, pause) } else { 0u64 }
+            if err is .NotDurable { path: _, detail: _, backup_path: .Some(bpath) } { s.journal_backup_path = .Some(bpath.clone()) }
+            if err is .Busy {
+                // Another window is writing: that's over in a moment, so it's no news yet.
+                let since = s.journal_busy_since_ns ?? s.now_ns
+                s.journal_busy_since_ns = .Some(since)
+                if s.now_ns >= since && s.now_ns - since < JOURNAL_BUSY_WARN_NS { return false }
+                s.journal_error = .Some("$err")
+                s.journal_warning = .Some(desk.say("copy-doc-journal-busy-banner"))
             } else {
-                0u64
+                s.journal_busy_since_ns = .None
+                let reason = "$err"
+                s.journal_error = .Some(reason.clone())
+                let failed = desk.say_about("copy-doc-journal-write-failed-banner", "reason", reason)
+                s.journal_warning = .Some(if backup_notice(s, desk) is .Some(kept) { "$failed $kept" } else { failed })
             }
-            let reason = "$err"
-            s.journal_error = .Some(reason.clone())
-            s.journal_warning = .Some(desk.say_about("copy-doc-journal-write-failed-banner", "reason", reason))
         }
     }
     prev_warn != s.journal_warning
+}
+
+/// Where the unreadable journal that was replaced is now.
+priv fn backup_notice(s: State, desk: zonda_ui.Desk) -> Option<str> {
+    let bpath = s.journal_backup_path.clone()?
+    .Some(desk.say_about("copy-doc-journal-backed-up-banner", "path", bpath))
 }
 
 priv fn sync_open_pair(mut s: State) {
@@ -430,6 +522,57 @@ priv fn trigger_generate_voiceover(mut s: State, desk: zonda_ui.Desk, mut out: z
     }
 }
 
+priv fn edit(mut s: State, act: EditorAct, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let changed = match act {
+        .Insert(chunk) => s.buf.replace_selected_text(chunk)
+        .Backspace { word } => s.buf.backspace(word)
+        .Delete { word } => s.buf.delete_forward(word)
+        .Undo => s.buf.undo()
+        .Redo => s.buf.redo()
+        .Copy | .Cut => {
+            let sel = s.buf.selected_text()
+            if !sel.is_empty() { out.ask(.WriteClipboard { tag: TAG_COPY_EDITOR, text: move sel }) }
+            act is .Cut && s.buf.has_selection() && s.buf.replace_selected_text("")
+        }
+        .Paste => { ask_for_paste(mut s, desk, mut out); false }
+        .MoveHorizontal { dir, mode } => { s.buf.move_horizontal(dir, mode); false }
+        .MoveParagraph { down, mode } => { s.buf.move_paragraph(down, mode); false }
+        .Place { at, column, mode } => { s.buf.place(at, column, mode); false }
+        .Press { at, clicks, shift } => { s.buf.press(at, clicks, shift); false }
+        .Drag(at) => { s.buf.drag(at); false }
+        .Release => { s.buf.release(); false }
+        .Scroll(y) => { s.buf.scroll_to(y); false }
+        .SetSelection { anchor, caret } => { s.buf.set_text_selection(anchor, caret); false }
+        .SelectAll => { s.buf.select_all(); false }
+        .CollapseSelection => { let _ = s.buf.collapse_selection(); false }
+        .Focus(_) => false
+    }
+    if changed { apply_buf_to_editor(mut s) }
+}
+
+priv fn ask_for_paste(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let seq = s.next_paste_id
+    s.next_paste_id = if s.next_paste_id == std.u64.MAX { 1u64 } else { s.next_paste_id + 1u64 }
+    s.pending_paste = .Some(PendingPaste {
+        seq
+        project_dir: desk.project_dir()
+        deliverable_id: s.editor.active_deliverable_id()
+        copy_doc_id: s.editor.active_copy_doc_id()
+        doc_version: s.doc_version
+    })
+    out.ask(.ReadClipboard { tag: "$TAG_PASTE_EDITOR_PREFIX$seq" })
+}
+
+/// Measures the characters of the open text that haven't been seen before, with the fonts of the
+/// real window, and forgets the focus of an editor that is no longer on screen. Says whether the
+/// window has to be drawn anew.
+pub fn State.look_after_editor(mut s: State, desk: zonda_ui.Desk, sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if desk.layout.selection.active_chat_tab != .CopyDoc || s.editor.is_preview_open() { s.editor_focused = false }
+    if !s.buf.is_unmeasured() { return false }
+    if !(sh.measure_text("x", kit.TYPE_BODY_PT, ui.FACE_REGULAR, "") > 0.0) { return false }
+    s.buf.learn_widths(mut s.widths, MAX_MEASURED_AT_ONCE, |part| sh.measure_text(part, kit.TYPE_BODY_PT, ui.FACE_REGULAR, ""))
+}
+
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .SelectDoc(doc_id) => {
@@ -454,105 +597,11 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 mark_journal_dirty(mut s)
             }
         }
-        .AppendText(chunk) | .EditorInsert(chunk) | .EditorReplaceSelected(chunk) => {
+        .Editor { act, seen } => {
+            if act is .Focus(on) { s.editor_focused = on; return }
             if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.replace_selected_text(chunk) {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .Backspace => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.backspace(false) {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .EditorBackspace { word } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.backspace(word) {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .EditorDelete { word } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.delete_forward(word) {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .InsertNewline => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.replace_selected_text("\n") {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .EditorClick { x, y, clicks, shift } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            s.buf.click(x, y, clicks, shift)
-        }
-        .EditorMoveHorizontal { dir, mode } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            s.buf.move_horizontal(dir, mode)
-        }
-        .EditorMoveVertical { dir, lines, mode } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            s.buf.move_vertical(dir, lines, mode)
-        }
-        .EditorMoveLineEdge { edge, mode } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            s.buf.move_line_edge(edge, mode)
-        }
-        .EditorSelectAll => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            s.buf.select_all()
-        }
-        .EditorCollapseSelection => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            let _ = s.buf.collapse_selection()
-        }
-        .EditorSetSelection { anchor, caret } => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            s.buf.set_text_selection(anchor, caret)
-        }
-        .EditorCopy => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            let sel = s.buf.selected_text()
-            if !sel.is_empty() {
-                out.ask(.WriteClipboard { tag: TAG_COPY_EDITOR, text: move sel })
-            }
-        }
-        .EditorCut => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            let sel = s.buf.selected_text()
-            if !sel.is_empty() {
-                out.ask(.WriteClipboard { tag: TAG_COPY_EDITOR, text: move sel })
-                if s.buf.replace_selected_text("") {
-                    apply_buf_to_editor(mut s)
-                }
-            }
-        }
-        .EditorLocalUndo => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.undo() {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .EditorLocalRedo => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            if s.buf.redo() {
-                apply_buf_to_editor(mut s)
-            }
-        }
-        .PasteRequest => {
-            if s.editor.active_copy_doc_id() is .None { return }
-            let seq = s.next_paste_id
-            s.next_paste_id = if s.next_paste_id == std.u64.MAX { 1u64 } else { s.next_paste_id + 1u64 }
-            s.pending_paste = .Some(PendingPaste {
-                seq
-                project_dir: desk.project_dir()
-                deliverable_id: s.editor.active_deliverable_id()
-                copy_doc_id: s.editor.active_copy_doc_id()
-                doc_version: s.doc_version
-            })
-            out.ask(.ReadClipboard { tag: "$TAG_PASTE_EDITOR_PREFIX$seq" })
+            if seen is .Some(y) { s.buf.scroll = y }
+            edit(mut s, act, desk, mut out)
         }
         .Save => trigger_save(mut s, desk, mut out)
         .Revert => {

@@ -129,6 +129,22 @@ pub struct KeptDraft {
     pub journal_session_id: str = ""
 }
 
+/// This draft as it is in the journal it came from.
+pub fn KeptDraft.journal_entry(d: KeptDraft) -> JournalDraft {
+    JournalDraft {
+        project_dir: d.project_dir.clone()
+        project_title: d.project_title.clone()
+        deliverable_id: d.deliverable_id.clone()
+        copy_doc_id: d.copy_doc_id.clone()
+        copy_doc_title: d.copy_doc_title.clone()
+        copy_doc_path: d.copy_doc_path.clone()
+        text: d.text.clone()
+        seen_committed: d.seen_committed.clone()
+        external_update: d.external_update
+        session_id: d.journal_session_id.clone()
+    }
+}
+
 /// Whether this is the draft that opening the given Copy Doc shows.
 /// The path counts because an agent can reuse the ID of a removed doc for a different file.
 pub fn KeptDraft.is_for(
@@ -163,6 +179,8 @@ pub struct CopyDocEditorState {
     priv committed_content: str = ""
     priv draft_content: str = ""
     priv kept_drafts: Vec<KeptDraft> = []
+    /// Recovered drafts that were saved in the meantime but are still in the journal.
+    priv saved_disk_drafts: Vec<JournalDraft> = []
     priv next_draft_id: u64 = 0u64
     priv dirty: bool = false
     priv external_update: bool = false
@@ -298,18 +316,7 @@ pub fn CopyDocEditorState.recoverable_drafts(s: CopyDocEditorState) -> Vec<Recov
 pub fn CopyDocEditorState.recoverable_disk_entry(s: CopyDocEditorState, id: u64) -> Option<JournalDraft> {
     for draft in s.kept_drafts {
         if !draft.is_reachable(s.project_dir) && draft.id == id && draft.from_disk {
-            return .Some(JournalDraft {
-                project_dir: draft.project_dir.clone()
-                project_title: draft.project_title.clone()
-                deliverable_id: draft.deliverable_id.clone()
-                copy_doc_id: draft.copy_doc_id.clone()
-                copy_doc_title: draft.copy_doc_title.clone()
-                copy_doc_path: draft.copy_doc_path.clone()
-                text: draft.text.clone()
-                seen_committed: draft.seen_committed.clone()
-                external_update: draft.external_update
-                session_id: draft.journal_session_id.clone()
-            })
+            return .Some(draft.journal_entry())
         }
     }
     .None
@@ -463,9 +470,9 @@ priv fn CopyDocEditorState.open_project(mut s: CopyDocEditorState, mirror: zonda
 }
 
 /// Notes which kept drafts of the open Project lost their Copy Doc, and drops those whose
-/// text is already committed (a save that landed after the user moved on).
-priv fn CopyDocEditorState.refresh_kept_drafts(mut s: CopyDocEditorState, mirror: zonda_ui.Mirror) -> bool {
-    let dropped_any = false
+/// text is already committed (a save that landed after the user moved on). Those that came from
+/// the crash-recovery journal are remembered, so that they are taken out of it too.
+priv fn CopyDocEditorState.refresh_kept_drafts(mut s: CopyDocEditorState, mirror: zonda_ui.Mirror) {
     let next: Vec<KeptDraft> = []
     for draft in move std.mem.replace(mut s.kept_drafts, []) {
         if draft.project_dir != mirror.project_dir {
@@ -488,7 +495,7 @@ priv fn CopyDocEditorState.refresh_kept_drafts(mut s: CopyDocEditorState, mirror
             false
         }
         if already_committed {
-            dropped_any = true
+            if draft.from_disk { s.saved_disk_drafts.push(draft.journal_entry()) }
         } else {
             let updated = KeptDraft {
                 id: draft.id
@@ -510,7 +517,11 @@ priv fn CopyDocEditorState.refresh_kept_drafts(mut s: CopyDocEditorState, mirror
         }
     }
     s.kept_drafts = move next
-    dropped_any
+}
+
+/// Hands over the recovered drafts that turned out to be saved already since the last call.
+pub fn CopyDocEditorState.take_saved_disk_drafts(mut s: CopyDocEditorState) -> Vec<JournalDraft> {
+    std.mem.replace(mut s.saved_disk_drafts, [])
 }
 
 /// Clears document-bound editor state when switching or closing a Project. Unsaved text stays
@@ -614,7 +625,7 @@ pub fn CopyDocEditorState.sync_with_mirror(
         s.active_deliverable_id = if deliv_opt is .Some(d) { .Some(d.id.clone()) } else { .None }
         if had_target { .Some("") } else { .None }
     }
-    let _ = s.refresh_kept_drafts(mirror)
+    s.refresh_kept_drafts(mirror)
     new_text
 }
 
@@ -687,7 +698,7 @@ pub fn CopyDocEditorState.select_copy_doc(
     let committed = mirror.copy_docs.lookup(doc.path) ?? ""
     s.open_project(mirror)
     let draft = s.open_copy_doc(deliverable_id, doc, committed)
-    let _ = s.refresh_kept_drafts(mirror)
+    s.refresh_kept_drafts(mirror)
     s.status_notice = .None
     s.error_message = .None
     .Some(draft)

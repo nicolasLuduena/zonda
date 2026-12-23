@@ -840,7 +840,7 @@ test "H1: corrupt, v2, oversized, and partial journals survive subsequent keystr
 
             // 2. User types a subsequent keystroke and flushes -> old file moved to 0o600 .corrupt-* backup!
             hear(mut s, .Connected, desk, mut out)
-            on(mut s, .EditorInsert(" new keystroke"), desk, mut out, mut cmds)
+            on(mut s, .Editor { act: .Insert(" new keystroke"), seen: .None }, desk, mut out, mut cmds)
             assert s.journal_dirty
             let _ = s.flush_journal_if_dirty(desk, true)
             assert !s.journal_dirty
@@ -879,7 +879,7 @@ test "H1: corrupt, v2, oversized, and partial journals survive subsequent keystr
         assert big_s.load_journal_if_needed(big_desk)
         assert big_s.journal_warning is .Some(_)
         hear(mut big_s, .Connected, big_desk, mut big_out)
-        on(mut big_s, .EditorInsert(" after oversized"), big_desk, mut big_out, mut big_cmds)
+        on(mut big_s, .Editor { act: .Insert(" after oversized"), seen: .None }, big_desk, mut big_out, mut big_cmds)
         let _ = big_s.flush_journal_if_dirty(big_desk, true)
         let .Some(big_backup) = big_s.journal_backup_path.clone() else { assert false; return }
         assert std.sys.Fs.lstat(big_backup)?.len == 17u64 * 1024u64 * 1024u64
@@ -1023,6 +1023,275 @@ test "M1 & M2: visible warning when protection is off and automatic retry after 
         assert s.journal_warning is .None
         let saved = load_draft_journal(cfg)?
         assert saved.drafts.len() == 1u64 && saved.drafts[0u64].text == "Needs retry"
+    }
+}
+
+// --- Round 2: a journal that fails, is shared, is held, or is out of date ---
+
+/// A window on `cfg` with Studio A open and its journal loaded.
+priv fn r2_window(cfg: str, session_id: str = "") -> (State, zonda_ui.Desk) needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.i18n.Error } {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { config_dir: .Some(cfg.clone()), locale: .Some("en") }, true)?
+    desk.mirror = .Some(project_a()?)
+    let s = State { session_id: session_id.clone() }
+    let out = zonda_ui.Out.new()
+    let _ = s.load_journal_if_needed(desk)
+    hear(mut s, .Connected, desk, mut out)
+    (s, desk)
+}
+
+priv fn r2_type(mut s: State, desk: zonda_ui.Desk, text: str) {
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut s, .DraftChanged(text.clone()), desk, mut out, mut cmds)
+}
+
+priv fn r2_discard_first(mut s: State, desk: zonda_ui.Desk) {
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    s.last_discard_ns = .None
+    on(mut s, .DiscardRecoverable(s.editor.recoverable_drafts()[0u64].id), desk, mut out, mut cmds)
+}
+
+priv fn r2_entry(id: u64, text: str) -> JournalDraft {
+    JournalDraft {
+        project_dir: "/zonda-tests/lost", project_title: "Lost", deliverable_id: "d", copy_doc_id: "c-$id"
+        copy_doc_title: "Lost $id", copy_doc_path: "docs/c.md", text: text.clone(), seen_committed: "", external_update: false
+    }
+}
+
+priv fn r2_texts(cfg: str) -> Vec<str> needs { std.sys.Fs } fails { JournalError } {
+    let texts: Vec<str> = [d.text.clone() for d in load_draft_journal(cfg)?.drafts]
+    texts.sort()
+    texts
+}
+
+priv fn r2_leftovers(cfg: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(cfg)? if e.name.contains(".corrupt-") || e.name.contains(".tmp.")]
+    names
+}
+
+test "R2 H2: a journal with 1,025 drafts stays whole however often a keystroke can't be saved into it" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-many-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        let many: Vec<JournalDraft> = []
+        for i in 0u64..(MAX_JOURNAL_DRAFTS + 1u64) { many.push(r2_entry(i, "recovered $i")) }
+        let raw = encode_journal_json(many)
+        let path = std.path.join(cfg, DRAFT_JOURNAL_FILE_NAME)
+        std.sys.write_text(path, raw)?
+
+        let (s, desk) = r2_window(cfg)?
+        assert s.editor.recoverable_drafts().len() == MAX_JOURNAL_DRAFTS
+        for i in 1u64..4u64 {
+            r2_type(mut s, desk, "keystroke $i")
+            s.tick_clock(i * 10_000_000_000u64)
+            let _ = s.flush_journal_if_dirty(desk)
+            // Nothing was replaced, so nothing had to be put aside.
+            assert s.journal_dirty && s.journal_error is .Some(e) && e.contains("TooManyDrafts")
+            assert std.sys.Fs.read_text(path)? == raw && r2_leftovers(cfg)? == []
+            assert s.editor.recoverable_drafts().len() == MAX_JOURNAL_DRAFTS
+        }
+
+        // With one of them discarded there is room: the rest and the new text are kept, and the
+        // one draft that never fit is in the backup.
+        r2_discard_first(mut s, desk)
+        let _ = s.flush_journal_if_dirty(desk, true)
+        assert !s.journal_dirty
+        let texts = r2_texts(cfg)?
+        assert texts.len() == MAX_JOURNAL_DRAFTS && texts.contains("keystroke 3") && !texts.contains("recovered 0")
+        assert texts.contains("recovered 1") && texts.contains("recovered ${MAX_JOURNAL_DRAFTS - 1u64}")
+        let .Some(backup) = s.journal_backup_path.clone() else { assert false; return }
+        assert std.sys.Fs.read_text(backup)? == raw && s.journal_warning is .Some(w) && w.contains(backup)
+    }
+}
+
+test "R2 H2: recovered drafts of a damaged journal survive a draft that is too long, and the backup is named even when a later save fails" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-partial-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        let good = encode_journal_json([r2_entry(1u64, "survivor")])
+        let raw = good.replace("\"drafts\":[", "\"drafts\":[{\"broken\":true},")
+        assert raw != good
+        let path = std.path.join(cfg, DRAFT_JOURNAL_FILE_NAME)
+        std.sys.write_text(path, raw)?
+
+        let (s, desk) = r2_window(cfg)?
+        assert s.editor.recoverable_drafts().len() == 1u64
+        r2_type(mut s, desk, "X".repeat(MAX_JOURNAL_BYTES + 1u64))
+        for _ in 0u64..2u64 {
+            let _ = s.flush_journal_if_dirty(desk, true)
+            assert s.journal_dirty && s.journal_error is .Some(e) && e.contains("TooLarge")
+            assert std.sys.Fs.read_text(path)? == raw && r2_leftovers(cfg)? == []
+        }
+        assert load_draft_journal(cfg)?.drafts[0u64].text == "survivor"
+
+        r2_type(mut s, desk, "short again")
+        let _ = s.flush_journal_if_dirty(desk, true)
+        assert !s.journal_dirty && r2_texts(cfg)? == ["short again", "survivor"]
+        let .Some(backup) = s.journal_backup_path.clone() else { assert false; return }
+        assert std.sys.Fs.read_text(backup)? == raw && (std.sys.Fs.lstat(backup)?.mode & 0o777u16) == 0o600u16
+
+        r2_type(mut s, desk, "Y".repeat(MAX_JOURNAL_BYTES + 1u64))
+        let _ = s.flush_journal_if_dirty(desk, true)
+        assert s.journal_dirty && s.journal_backup_path == .Some(backup.clone())
+        assert s.journal_warning is .Some(w) && w.contains(backup) && w.contains("TooLarge")
+        assert r2_texts(cfg)? == ["short again", "survivor"]
+    }
+}
+
+test "R2 M1: a window neither offers nor removes the drafts of another window that still runs" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-live-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        assert !session_is_live("") && !session_is_live("window-a") && !session_is_live("w-1-0-5")
+        let _ = save_draft_journal(cfg, [r2_entry(1u64, "from a crash")], "w-1-0-5")?
+
+        let (a, desk_a) = r2_window(cfg)?
+        assert session_is_live(a.session_id)
+        r2_type(mut a, desk_a, "A is typing")
+        let _ = a.flush_journal_if_dirty(desk_a)
+
+        // B is only offered what nobody works on.
+        let (b, desk_b) = r2_window(cfg)?
+        assert [d.text.clone() for d in b.editor.recoverable_drafts()] == ["from a crash"]
+        r2_discard_first(mut b, desk_b)
+        let _ = b.flush_journal_if_dirty(desk_b)
+        assert r2_texts(cfg)? == ["A is typing"]
+
+        // Even an explicit discard of it, as from a window of an older version, is not followed.
+        let of_a = load_draft_journal(cfg)?.drafts[0u64].clone()
+        let _ = save_draft_journal(cfg, [], b.session_id, [of_a])?
+        assert r2_texts(cfg)? == ["A is typing"]
+    }
+}
+
+test "R2 M1: a window whose drafts were taken out of the journal puts them back by itself" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-watch-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        // Names that don't tell whether their windows run, as from another machine or container.
+        let (a, desk_a) = r2_window(cfg, "window-a")?
+        a.tick_clock(1_000_000_000u64)
+        r2_type(mut a, desk_a, "A is typing")
+        let _ = a.flush_journal_if_dirty(desk_a)
+        let (b, desk_b) = r2_window(cfg, "window-b")?
+        r2_discard_first(mut b, desk_b)
+        let _ = b.flush_journal_if_dirty(desk_b)
+        assert r2_texts(cfg)? == []
+
+        a.tick_clock(4_000_000_000u64)
+        let _ = a.flush_journal_if_dirty(desk_a)
+        assert r2_texts(cfg)? == ["A is typing"] && !a.journal_dirty
+
+        // Once it's there, looking again changes nothing.
+        let before = journal_stamp(cfg)
+        a.tick_clock(8_000_000_000u64)
+        let _ = a.flush_journal_if_dirty(desk_a)
+        assert journal_stamp(cfg) == before
+
+        // So also when the whole file is gone.
+        std.sys.Fs.remove(std.path.join(cfg, DRAFT_JOURNAL_FILE_NAME))?
+        a.tick_clock(12_000_000_000u64)
+        let _ = a.flush_journal_if_dirty(desk_a)
+        assert r2_texts(cfg)? == ["A is typing"]
+    }
+}
+
+/// Has `s` work on while another process holds the lock of the journal in `cfg`. Says what was wrong.
+priv fn r2_while_locked(mut s: State, desk: zonda_ui.Desk, cfg: str) -> str needs { std.sys.Fs, std.sys.Clock } fails {
+    JournalError, zonda.doc.DocError, zonda.i18n.Error
+} {
+    r2_type(mut s, desk, "typed while held")
+    for i in 1u64..5u64 {
+        s.tick_clock(1_000_000_000u64 + i * 600_000_000u64)
+        let t0 = std.sys.Clock.now()
+        let _ = s.load_journal_if_needed(desk)
+        let _ = s.flush_journal_if_dirty(desk)
+        let took = std.sys.Clock.now() - t0
+        if took >= 50_000_000u64 { return "a tick took $took ns" }
+        // A short wait is no news.
+        if !s.journal_dirty || s.journal_warning is .Some(_) { return "tick $i: dirty ${s.journal_dirty}, warning ${s.journal_warning}" }
+    }
+    s.tick_clock(9_000_000_000u64)
+    if !s.flush_journal_if_dirty(desk) || s.journal_warning is .None { return "a long wait is not told" }
+    if r2_texts(cfg)? != ["first"] { return "the journal was written without the lock" }
+    // A window opened meanwhile isn't held up either.
+    let t0 = std.sys.Clock.now()
+    let _ = r2_window(cfg)?
+    let took = std.sys.Clock.now() - t0
+    if took < 500_000_000u64 { "" } else { "opening a window took $took ns" }
+}
+
+test "R2 M2: the window goes on while another process holds the journal's lock, and saves once it is free" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-lock-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        let (s, desk) = r2_window(cfg)?
+        s.tick_clock(1_000_000_000u64)
+        r2_type(mut s, desk, "first")
+        let _ = s.flush_journal_if_dirty(desk)
+        assert r2_texts(cfg)? == ["first"]
+
+        // Another process takes the lock, says so, and lets go when its input ends.
+        let argv: Vec<str> = ["flock", std.path.join(cfg, ".copy_doc_drafts.lock"), "sh", "-c", "echo held; cat"]
+        let holder = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+        let said = std.bytes.Bytes.new()
+        let held = (try holder.read_stdout_within(mut said, 5_000_000_000u64)) is .Ok(n) && n > 0u64
+        let meanwhile: Option<str> = try r2_while_locked(mut s, desk, cfg)
+        holder.close_stdin()
+        let _ = std.sys.IoChild.wait(move holder)?
+        assert held && meanwhile == .Some("")
+
+        s.tick_clock(10_000_000_000u64)
+        let _ = s.flush_journal_if_dirty(desk)
+        assert !s.journal_dirty && s.journal_warning is .None && r2_texts(cfg)? == ["typed while held"]
+    }
+}
+
+test "R2 L1: a recovered draft that is saved by now leaves the journal, and other windows' drafts stay" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-saved-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        let saved = JournalDraft {
+            project_dir: DS_DIR_A, project_title: DS_TITLE_A, deliverable_id: "deliv-1", copy_doc_id: "copy-caption"
+            copy_doc_title: "Hero Caption", copy_doc_path: "docs/caption.md", text: DS_CAPTION, seen_committed: "older", external_update: false
+        }
+        let unsaved = JournalDraft { copy_doc_id: "copy-script", copy_doc_path: "docs/script.md", text: "not saved", ..saved.clone() }
+        // The same text, but of a window that still runs.
+        let running = new_session_id()
+        let _ = save_draft_journal(cfg, [saved.clone(), unsaved], "w-1-0-5")?
+        let _ = save_draft_journal(cfg, [saved.clone()], running)?
+        assert load_draft_journal(cfg)?.drafts.len() == 3u64
+
+        let (s, desk) = r2_window(cfg)?
+        assert [d.text.clone() for d in s.editor.recoverable_drafts()] == ["not saved"]
+        let _ = s.flush_journal_if_dirty(desk)
+        assert !s.journal_dirty
+        let left = load_draft_journal(cfg)?.drafts
+        assert left.len() == 2u64
+        for d in left { assert d.session_id == running && d.text == DS_CAPTION || d.text == "not saved" }
+    }
+}
+
+test "R2: a window that closes leaves its drafts to the next one" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let cfg = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-r2-close-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(cfg) }
+        let (s, desk) = r2_window(cfg)?
+        r2_type(mut s, desk, "last words")
+        s.close_journal(desk)
+        s.close_journal(desk)
+        let _ = s.flush_journal_if_dirty(desk, true)
+        assert load_draft_journal(cfg)?.drafts.len() == 1u64
+        let (next, _) = r2_window(cfg)?
+        assert [d.text.clone() for d in next.editor.recoverable_drafts()] == ["last words"]
     }
 }
 
