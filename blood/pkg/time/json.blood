@@ -1,0 +1,625 @@
+// The JSON forms of the time types, matching the serde implementations in `crates/zonda-time`.
+// Decoding is a streaming reader in serde_json's order: a value is checked as soon as its token
+// arrives, so an early unknown or duplicate field or wrong type is reported before later broken
+// syntax or a truncated input. It also keeps serde_json's error classes apart: number syntax and
+// UTF-16 escapes are syntax errors, unclosed tokens are end-of-input, and a valid token of the
+// wrong JSON type or a failed invariant is a data error.
+namespace zonda.time
+
+impl std.Json for Rational {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"num\":")
+        std.Json.to_json(x.num(), mut out, mut at)
+        std.json.put(mut out, mut at, ",\"den\":")
+        std.Json.to_json(x.den(), mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Rational fails { std.json.Bad } {
+        std.Json.from_json_at<Rational>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Rational fails { std.json.Bad } {
+        let _ = depth
+        let token = begin_value(bytes, at, "an object or array of two integers")?
+        at = token
+        let c = bytes[token]
+        let (num, den) = if c == '{' {
+            parse_i64_object(bytes, mut at, token, "num", "den")?
+        } else if c == '[' {
+            parse_i64_array(bytes, mut at, token, "num", "den")?
+        } else {
+            let bad = wrong_root(bytes, mut at, token, "an object or array of two integers")?
+            fail bad
+        }
+        try {
+            Rational.new(num, den)?
+        } catch {
+            e => fail field_bad(token, "value", e.message(), .Number),
+        }
+    }
+    fn absent() -> Rational fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("value"), expected: "Rational", found: .Missing }
+    }
+}
+
+
+impl std.Json for FrameRate {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"num\":")
+        std.Json.to_json(x.num, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"den\":")
+        std.Json.to_json(x.den, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> FrameRate fails { std.json.Bad } {
+        std.Json.from_json_at<FrameRate>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> FrameRate fails { std.json.Bad } {
+        let _ = depth
+        let token = begin_value(bytes, at, "an object or array of two integers")?
+        at = token
+        let c = bytes[token]
+        let (num, den) = if c == '{' {
+            parse_u32_object(bytes, mut at, token, "num", "den")?
+        } else if c == '[' {
+            parse_u32_array(bytes, mut at, token, "num", "den")?
+        } else {
+            let bad = wrong_root(bytes, mut at, token, "an object or array of two integers")?
+            fail bad
+        }
+        try {
+            FrameRate.new(num, den)?
+        } catch {
+            e => fail field_bad(token, "value", e.message(), .Number),
+        }
+    }
+    fn absent() -> FrameRate fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("value"), expected: "FrameRate", found: .Missing }
+    }
+}
+
+
+impl std.Json for Ticks {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.value, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Ticks fails { std.json.Bad } {
+        std.Json.from_json_at<Ticks>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Ticks fails { std.json.Bad } {
+        let _ = depth
+        Ticks.new(parse_i64_value(bytes, mut at, .None)?)
+    }
+    fn absent() -> Ticks fails { std.json.Bad } {
+        Ticks.new(std.Json.absent<i64>()?)
+    }
+}
+
+impl std.Json for TimeRange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"start\":")
+        std.Json.to_json(x.start, mut out, mut at)
+        std.json.put(mut out, mut at, ",\"end\":")
+        std.Json.to_json(x.end, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> TimeRange fails { std.json.Bad } {
+        std.Json.from_json_at<TimeRange>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> TimeRange fails { std.json.Bad } {
+        let _ = depth
+        let token = begin_value(bytes, at, "an object or array of two integers")?
+        at = token
+        let c = bytes[token]
+        let (start, end) = if c == '{' {
+            parse_i64_object(bytes, mut at, token, "start", "end")?
+        } else if c == '[' {
+            parse_i64_array(bytes, mut at, token, "start", "end")?
+        } else {
+            let bad = wrong_root(bytes, mut at, token, "an object or array of two integers")?
+            fail bad
+        }
+        try {
+            TimeRange.new(Ticks.new(start), Ticks.new(end))?
+        } catch {
+            e => fail field_bad(token, "value", e.message(), .Number),
+        }
+    }
+    fn absent() -> TimeRange fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("value"), expected: "TimeRange", found: .Missing }
+    }
+}
+
+@derive(Copy)
+priv enum ParsedNumber {
+    Positive(u64)
+    Negative(u64)
+    Float
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Where the value begins, or an end-of-input error when only whitespace is left.
+priv fn begin_value(bytes: [u8], at: u64, expected: str) -> u64 fails { std.json.Bad } {
+    let p = std.json.skip_ws(bytes, at)
+    if p >= bytes.len {
+        fail eof_bad(p, expected)
+    }
+    p
+}
+
+priv fn eof_bad(at: u64, expected: str) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found: .End }
+}
+
+priv fn syntax_bad(at: u64, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: expected.clone(), found }
+}
+
+priv fn data_bad(at: u64, field: Option<str>, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: field.clone(), expected: expected.clone(), found }
+}
+
+priv fn field_bad(at: u64, field: str, expected: str, found: std.json.Token) -> std.json.Bad {
+    data_bad(at, .Some(field.clone()), expected, found)
+}
+
+priv fn token_at(bytes: [u8], at: u64) -> std.json.Token {
+    if at >= bytes.len { return .End }
+    let c = bytes[at]
+    if c == '{' { return .Open }
+    if c == '}' { return .Close }
+    if c == '[' { return .OpenList }
+    if c == ']' { return .CloseList }
+    if c == ',' { return .Comma }
+    if c == ':' { return .Colon }
+    if c == '"' { return .Str }
+    if is_digit(c) || c == '-' { return .Number }
+    .Other
+}
+
+priv fn number_is_finite(bytes: [u8], start: u64, end: u64) -> bool {
+    let token = bytes[start..end]
+    match try { std.num.parse_f64_bytes(token)? } {
+        .Ok(value) => std.f64.is_finite(value),
+        .Err(_) => false,
+    }
+}
+
+priv fn out_of_range_bad(at: u64) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: "number out of range", found: .Number }
+}
+
+/// Parses one RFC 8259 number token starting at `at`, advancing past it. Integers that fit `u64`
+/// keep their magnitude; floats, -0 and larger integer literals are reported as `Float` because
+/// serde_json sends them through its floating-point path.
+priv fn parse_number(bytes: [u8], mut at: u64) -> ParsedNumber fails { std.json.Bad } {
+    let neg = bytes[at] == '-'
+    if neg { at += 1 }
+    if at >= bytes.len { fail eof_bad(at, "a number") }
+    let c = bytes[at]
+    let mag: u64 = 0
+    let overflow: bool = false
+    if c == '0' {
+        at += 1
+        if at < bytes.len && is_digit(bytes[at]) {
+            fail syntax_bad(at, "a number", .Number)
+        }
+    } else if c >= '1' && c <= '9' {
+        while at < bytes.len && is_digit(bytes[at]) {
+            let d = (bytes[at] - '0').to_u64()
+            if !overflow {
+                if mag > (std.u64.MAX - d) / 10u64 {
+                    overflow = true
+                } else {
+                    mag = mag * 10u64 + d
+                }
+            }
+            at += 1
+        }
+    } else {
+        fail syntax_bad(at, "a number", .Other)
+    }
+    let is_float = overflow
+    if at < bytes.len && bytes[at] == '.' {
+        is_float = true
+        at += 1
+        if at >= bytes.len { fail eof_bad(at, "a number") }
+        if !is_digit(bytes[at]) { fail syntax_bad(at, "a number", .Other) }
+        while at < bytes.len && is_digit(bytes[at]) { at += 1 }
+    }
+    if at < bytes.len && (bytes[at] == 'e' || bytes[at] == 'E') {
+        is_float = true
+        at += 1
+        if at < bytes.len && (bytes[at] == '+' || bytes[at] == '-') { at += 1 }
+        if at >= bytes.len { fail eof_bad(at, "a number") }
+        if !is_digit(bytes[at]) { fail syntax_bad(at, "a number", .Other) }
+        while at < bytes.len && is_digit(bytes[at]) { at += 1 }
+    }
+    if is_float { return .Float }
+    if neg {
+        if mag == 0 { return .Float }
+        return .Negative(mag)
+    }
+    .Positive(mag)
+}
+
+/// Consumes the literal tail after `t`, `f` or `n`, reporting serde_json's EOF and syntax cases.
+priv fn match_ident(bytes: [u8], mut at: u64, rest: str) -> () fails { std.json.Bad } {
+    for i in 0..rest.len() {
+        if at >= bytes.len { fail eof_bad(at, "a literal") }
+        if bytes[at] != rest.byte(i) { fail syntax_bad(at, "a literal", .Other) }
+        at += 1
+    }
+}
+
+/// Scans one JSON string at `at` (which must be its opening quote), advancing past the closing
+/// quote. It rejects controls, malformed escapes and unpaired UTF-16 surrogates, and validates
+/// UTF-8 before returning the decoded string.
+priv fn scan_string(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    let start = at
+    let n = bytes.len
+    if start >= n || bytes[start] != '"' {
+        fail syntax_bad(start, "str", .Other)
+    }
+    at = start + 1
+    let body_start = at
+    loop {
+        if at >= n { fail eof_bad(n, "str") }
+        let c = bytes[at]
+        if c == '"' {
+            let body_end = at
+            at += 1
+            let raw = bytes[body_start..body_end]
+            match try { std.json.key_str(raw)? } {
+                .Ok(decoded) => return decoded,
+                .Err(_) => fail syntax_bad(start, "str", .Other),
+            }
+        } else if c == '\\' {
+            at += 1
+            if at >= n { fail eof_bad(n, "str") }
+            let e = bytes[at]
+            if e == 'u' {
+                if n - at < 5 { fail eof_bad(n, "str") }
+                let hi = match std.json.decode_hex4(bytes, at + 1) {
+                    .Some(v) => v,
+                    .None => fail syntax_bad(at, "a hex escape", .Other),
+                }
+                at += 5
+                if hi >= 0xd800u32 && hi <= 0xdbffu32 {
+                    if at >= n { fail eof_bad(n, "str") }
+                    if bytes[at] != '\\' { fail syntax_bad(at, "a low surrogate", .Other) }
+                    if at + 1 >= n { fail eof_bad(n, "str") }
+                    if bytes[at + 1] != 'u' { fail syntax_bad(at, "a low surrogate", .Other) }
+                    if n - (at + 2) < 4 { fail eof_bad(n, "str") }
+                    let lo = match std.json.decode_hex4(bytes, at + 2) {
+                        .Some(v) => v,
+                        .None => fail syntax_bad(at, "a hex escape", .Other),
+                    }
+                    if lo < 0xdc00u32 || lo > 0xdfffu32 {
+                        fail syntax_bad(at, "a low surrogate", .Other)
+                    }
+                    at += 6
+                } else if hi >= 0xdc00u32 && hi <= 0xdfffu32 {
+                    fail syntax_bad(at, "a lone surrogate", .Other)
+                }
+            } else if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                at += 1
+            } else {
+                fail syntax_bad(at, "a valid escape", .Other)
+            }
+        } else if c < ' ' {
+            fail syntax_bad(at, "str", .Other)
+        } else {
+            at += 1
+        }
+    }
+}
+
+priv fn parse_i64_value(bytes: [u8], mut at: u64, field: Option<str>) -> i64 fails { std.json.Bad } {
+    let start = begin_value(bytes, at, "i64")?
+    at = start
+    let c = bytes[start]
+    if c == '-' || is_digit(c) {
+        let number = parse_number(bytes, mut at)?
+        match number {
+            .Positive(mag) => {
+                if mag <= std.i64.MAX.to_u64() { return mag.cast_signed() }
+                fail data_bad(start, field, "i64", .Number)
+            }
+            .Negative(mag) => {
+                if mag <= std.i64.MIN.unsigned_abs() {
+                    return 0u64.wrapping_sub(mag).cast_signed()
+                }
+                fail data_bad(start, field, "i64", .Number)
+            }
+            .Float => {
+                if !number_is_finite(bytes, start, at) { fail out_of_range_bad(at) }
+                fail data_bad(start, field, "i64", .Number)
+            }
+        }
+    }
+    if c == '"' {
+        let _ = scan_string(bytes, mut at)?
+        fail data_bad(start, field, "i64", .Str)
+    }
+    if c == 't' {
+        at = start + 1
+        match_ident(bytes, mut at, "rue")?
+        fail data_bad(start, field, "i64", .True)
+    }
+    if c == 'f' {
+        at = start + 1
+        match_ident(bytes, mut at, "alse")?
+        fail data_bad(start, field, "i64", .False)
+    }
+    if c == 'n' {
+        at = start + 1
+        match_ident(bytes, mut at, "ull")?
+        fail data_bad(start, field, "i64", .Null)
+    }
+    if c == '[' { fail data_bad(start, field, "i64", .OpenList) }
+    if c == '{' { fail data_bad(start, field, "i64", .Open) }
+    fail syntax_bad(start, "a JSON value", token_at(bytes, start))
+}
+
+priv fn parse_u32_value(bytes: [u8], mut at: u64, field: Option<str>) -> u32 fails { std.json.Bad } {
+    let start = begin_value(bytes, at, "u32")?
+    at = start
+    let c = bytes[start]
+    if c == '-' || is_digit(c) {
+        let number = parse_number(bytes, mut at)?
+        match number {
+            .Positive(mag) => {
+                if mag <= 4_294_967_295u64 { return mag.to_u32() }
+                fail data_bad(start, field, "u32", .Number)
+            }
+            .Negative(_) => fail data_bad(start, field, "u32", .Number),
+            .Float => {
+                if !number_is_finite(bytes, start, at) { fail out_of_range_bad(at) }
+                fail data_bad(start, field, "u32", .Number)
+            }
+        }
+    }
+    if c == '"' {
+        let _ = scan_string(bytes, mut at)?
+        fail data_bad(start, field, "u32", .Str)
+    }
+    if c == 't' {
+        at = start + 1
+        match_ident(bytes, mut at, "rue")?
+        fail data_bad(start, field, "u32", .True)
+    }
+    if c == 'f' {
+        at = start + 1
+        match_ident(bytes, mut at, "alse")?
+        fail data_bad(start, field, "u32", .False)
+    }
+    if c == 'n' {
+        at = start + 1
+        match_ident(bytes, mut at, "ull")?
+        fail data_bad(start, field, "u32", .Null)
+    }
+    if c == '[' { fail data_bad(start, field, "u32", .OpenList) }
+    if c == '{' { fail data_bad(start, field, "u32", .Open) }
+    fail syntax_bad(start, "a JSON value", token_at(bytes, start))
+}
+
+/// Forms the data error for a valid JSON value that is not a struct's object or array.
+priv fn wrong_root(bytes: [u8], mut at: u64, token: u64, expected: str) -> std.json.Bad fails { std.json.Bad } {
+    let c = bytes[token]
+    at = token
+    let found: std.json.Token = if c == '-' || is_digit(c) {
+        let number = parse_number(bytes, mut at)?
+        match number {
+            .Float => {
+                if !number_is_finite(bytes, token, at) { fail out_of_range_bad(at) }
+            }
+            _ => ()
+        }
+        .Number
+    } else if c == '"' {
+        let _ = scan_string(bytes, mut at)?
+        .Str
+    } else if c == 't' {
+        at = token + 1
+        match_ident(bytes, mut at, "rue")?
+        .True
+    } else if c == 'f' {
+        at = token + 1
+        match_ident(bytes, mut at, "alse")?
+        .False
+    } else if c == 'n' {
+        at = token + 1
+        match_ident(bytes, mut at, "ull")?
+        .Null
+    } else {
+        fail syntax_bad(token, "a JSON value", token_at(bytes, token))
+    }
+    std.json.Bad { at: token, field: .Some("value"), expected: expected.clone(), found }
+}
+
+priv fn parse_i64_object(bytes: [u8], mut at: u64, token: u64, first: str, second: str) -> (i64, i64) fails { std.json.Bad } {
+    at = token + 1
+    let a: i64 = 0
+    let b: i64 = 0
+    let seen_a = false
+    let seen_b = false
+    let first_member = true
+    loop {
+        let p = std.json.skip_ws(bytes, at)
+        if first_member {
+            if p >= bytes.len { fail eof_bad(p, "an object") }
+            if bytes[p] == '}' {
+                if !seen_a { fail field_bad(p, first, "field", .Missing) }
+                if !seen_b { fail field_bad(p, second, "field", .Missing) }
+                at = p + 1
+                return (a, b)
+            }
+            if bytes[p] != '"' { fail syntax_bad(p, "a field name", token_at(bytes, p)) }
+            first_member = false
+            at = p
+        } else {
+            if p >= bytes.len { fail eof_bad(p, "an object") }
+            let c = bytes[p]
+            if c == '}' {
+                if !seen_a { fail field_bad(p, first, "field", .Missing) }
+                if !seen_b { fail field_bad(p, second, "field", .Missing) }
+                at = p + 1
+                return (a, b)
+            } else if c == ',' {
+                let q = std.json.skip_ws(bytes, p + 1)
+                if q >= bytes.len { fail eof_bad(q, "an object") }
+                if bytes[q] == '}' { fail syntax_bad(q, "a field name", .Close) }
+                if bytes[q] != '"' { fail syntax_bad(q, "a field name", token_at(bytes, q)) }
+                at = q
+            } else {
+                fail syntax_bad(p, "`,` or `}`", token_at(bytes, p))
+            }
+        }
+        let key_start = at
+        let key = scan_string(bytes, mut at)?
+        let is_a = key == first
+        let is_b = key == second
+        if !is_a && !is_b { fail field_bad(key_start, key, "a known field", .Str) }
+        if is_a {
+            if seen_a { fail field_bad(key_start, first, "each field once", .Str) }
+            seen_a = true
+        } else {
+            if seen_b { fail field_bad(key_start, second, "each field once", .Str) }
+            seen_b = true
+        }
+        let cp = std.json.skip_ws(bytes, at)
+        if cp >= bytes.len { fail eof_bad(cp, "an object") }
+        if bytes[cp] != ':' { fail syntax_bad(cp, "`:`", token_at(bytes, cp)) }
+        at = cp + 1
+        if is_a {
+            a = parse_i64_value(bytes, mut at, .Some(first.clone()))?
+        } else {
+            b = parse_i64_value(bytes, mut at, .Some(second.clone()))?
+        }
+    }
+}
+
+priv fn parse_i64_array(bytes: [u8], mut at: u64, token: u64, first: str, second: str) -> (i64, i64) fails { std.json.Bad } {
+    at = token + 1
+    let p1 = std.json.skip_ws(bytes, at)
+    if p1 >= bytes.len { fail eof_bad(p1, "a list") }
+    if bytes[p1] == ']' { fail field_bad(p1, first, "field", .Missing) }
+    at = p1
+    let a = parse_i64_value(bytes, mut at, .Some(first.clone()))?
+    let p2 = std.json.skip_ws(bytes, at)
+    if p2 >= bytes.len { fail eof_bad(p2, "a list") }
+    if bytes[p2] == ']' { fail field_bad(p2, second, "field", .Missing) }
+    if bytes[p2] != ',' { fail syntax_bad(p2, "`,` or `]`", token_at(bytes, p2)) }
+    let q = std.json.skip_ws(bytes, p2 + 1)
+    if q >= bytes.len { fail eof_bad(q, "a JSON value") }
+    if bytes[q] == ']' { fail syntax_bad(q, "a JSON value", .CloseList) }
+    at = q
+    let b = parse_i64_value(bytes, mut at, .Some(second.clone()))?
+    let e = std.json.skip_ws(bytes, at)
+    if e >= bytes.len { fail eof_bad(e, "a list") }
+    if bytes[e] == ']' {
+        at = e + 1
+        return (a, b)
+    }
+    if bytes[e] == ',' {
+        let q2 = std.json.skip_ws(bytes, e + 1)
+        if q2 < bytes.len && bytes[q2] == ']' { fail syntax_bad(q2, "a JSON value", .CloseList) }
+        fail syntax_bad(q2, "`,` or `]`", .Other)
+    }
+    fail syntax_bad(e, "`,` or `]`", token_at(bytes, e))
+}
+
+priv fn parse_u32_object(bytes: [u8], mut at: u64, token: u64, first: str, second: str) -> (u32, u32) fails { std.json.Bad } {
+    at = token + 1
+    let a: u32 = 0
+    let b: u32 = 0
+    let seen_a = false
+    let seen_b = false
+    let first_member = true
+    loop {
+        let p = std.json.skip_ws(bytes, at)
+        if first_member {
+            if p >= bytes.len { fail eof_bad(p, "an object") }
+            if bytes[p] == '}' {
+                if !seen_a { fail field_bad(p, first, "field", .Missing) }
+                if !seen_b { fail field_bad(p, second, "field", .Missing) }
+                at = p + 1
+                return (a, b)
+            }
+            if bytes[p] != '"' { fail syntax_bad(p, "a field name", token_at(bytes, p)) }
+            first_member = false
+            at = p
+        } else {
+            if p >= bytes.len { fail eof_bad(p, "an object") }
+            let c = bytes[p]
+            if c == '}' {
+                if !seen_a { fail field_bad(p, first, "field", .Missing) }
+                if !seen_b { fail field_bad(p, second, "field", .Missing) }
+                at = p + 1
+                return (a, b)
+            } else if c == ',' {
+                let q = std.json.skip_ws(bytes, p + 1)
+                if q >= bytes.len { fail eof_bad(q, "an object") }
+                if bytes[q] == '}' { fail syntax_bad(q, "a field name", .Close) }
+                if bytes[q] != '"' { fail syntax_bad(q, "a field name", token_at(bytes, q)) }
+                at = q
+            } else {
+                fail syntax_bad(p, "`,` or `}`", token_at(bytes, p))
+            }
+        }
+        let key_start = at
+        let key = scan_string(bytes, mut at)?
+        let is_a = key == first
+        let is_b = key == second
+        if !is_a && !is_b { fail field_bad(key_start, key, "a known field", .Str) }
+        if is_a {
+            if seen_a { fail field_bad(key_start, first, "each field once", .Str) }
+            seen_a = true
+        } else {
+            if seen_b { fail field_bad(key_start, second, "each field once", .Str) }
+            seen_b = true
+        }
+        let cp = std.json.skip_ws(bytes, at)
+        if cp >= bytes.len { fail eof_bad(cp, "an object") }
+        if bytes[cp] != ':' { fail syntax_bad(cp, "`:`", token_at(bytes, cp)) }
+        at = cp + 1
+        if is_a {
+            a = parse_u32_value(bytes, mut at, .Some(first.clone()))?
+        } else {
+            b = parse_u32_value(bytes, mut at, .Some(second.clone()))?
+        }
+    }
+}
+
+priv fn parse_u32_array(bytes: [u8], mut at: u64, token: u64, first: str, second: str) -> (u32, u32) fails { std.json.Bad } {
+    at = token + 1
+    let p1 = std.json.skip_ws(bytes, at)
+    if p1 >= bytes.len { fail eof_bad(p1, "a list") }
+    if bytes[p1] == ']' { fail field_bad(p1, first, "field", .Missing) }
+    at = p1
+    let a = parse_u32_value(bytes, mut at, .Some(first.clone()))?
+    let p2 = std.json.skip_ws(bytes, at)
+    if p2 >= bytes.len { fail eof_bad(p2, "a list") }
+    if bytes[p2] == ']' { fail field_bad(p2, second, "field", .Missing) }
+    if bytes[p2] != ',' { fail syntax_bad(p2, "`,` or `]`", token_at(bytes, p2)) }
+    let q = std.json.skip_ws(bytes, p2 + 1)
+    if q >= bytes.len { fail eof_bad(q, "a JSON value") }
+    if bytes[q] == ']' { fail syntax_bad(q, "a JSON value", .CloseList) }
+    at = q
+    let b = parse_u32_value(bytes, mut at, .Some(second.clone()))?
+    let e = std.json.skip_ws(bytes, at)
+    if e >= bytes.len { fail eof_bad(e, "a list") }
+    if bytes[e] == ']' {
+        at = e + 1
+        return (a, b)
+    }
+    if bytes[e] == ',' {
+        let q2 = std.json.skip_ws(bytes, e + 1)
+        if q2 < bytes.len && bytes[q2] == ']' { fail syntax_bad(q2, "a JSON value", .CloseList) }
+        fail syntax_bad(q2, "`,` or `]`", .Other)
+    }
+    fail syntax_bad(e, "`,` or `]`", token_at(bytes, e))
+}

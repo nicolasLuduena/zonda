@@ -1,0 +1,109 @@
+// Behaviour of `TimeRange` and its JSON form that the frozen tests do not pin down. The
+// comparison harness checks the same ground against the Rust version; these keep the reasons
+// readable.
+namespace zonda.time
+
+test "time ranges are ordered and half open" {
+    let r = TimeRange.new(Ticks.new(100), Ticks.new(500))?
+    assert r.start == Ticks.new(100) && r.end == Ticks.new(500)
+    assert r.contains(Ticks.new(100))
+    assert r.contains(Ticks.new(499))
+    assert !r.contains(Ticks.new(500))
+    assert !r.contains(Ticks.new(99))
+    let empty = TimeRange.new(Ticks.new(5), Ticks.new(5))?
+    assert !empty.contains(Ticks.new(5))
+    assert !empty.contains(Ticks.new(4))
+    assert !empty.contains(Ticks.new(6))
+
+    let bad = try TimeRange.new(Ticks.new(10), Ticks.new(5))
+    assert bad == .Err(TimeError.InvalidRange { start: Ticks.new(10), end: Ticks.new(5) })
+    let min = TimeRange.new(Ticks.new(std.i64.MIN), Ticks.new(std.i64.MIN))?
+    let max = TimeRange.new(Ticks.new(std.i64.MAX), Ticks.new(std.i64.MAX))?
+    let whole = TimeRange.new(Ticks.new(std.i64.MIN), Ticks.new(std.i64.MAX))?
+    assert min.contains(Ticks.new(std.i64.MIN)) == false
+    assert max.contains(Ticks.new(std.i64.MAX)) == false
+    assert whole.contains(Ticks.new(std.i64.MIN))
+    assert whole.contains(Ticks.new(std.i64.MAX)) == false
+}
+
+test "a range from a duration checks the negative duration before overflow" {
+    let r = TimeRange.from_start_duration(Ticks.new(100), Ticks.new(400))?
+    assert r.start == Ticks.new(100) && r.end == Ticks.new(500)
+    let zero = TimeRange.from_start_duration(Ticks.new(std.i64.MAX), Ticks.new(0))?
+    assert zero.start == Ticks.new(std.i64.MAX) && zero.end == Ticks.new(std.i64.MAX)
+    let min_and_max = TimeRange.from_start_duration(Ticks.new(std.i64.MIN), Ticks.new(std.i64.MAX))?
+    assert min_and_max.end == Ticks.new(-1)
+
+    let negative = try TimeRange.from_start_duration(Ticks.new(std.i64.MIN), Ticks.new(-1))
+    assert negative == .Err(TimeError.NegativeDuration { duration: Ticks.new(-1) })
+    let overflow = try TimeRange.from_start_duration(Ticks.new(std.i64.MAX), Ticks.new(1))
+    assert overflow == .Err(TimeError.Overflow)
+    let overflow2 = try TimeRange.from_start_duration(Ticks.new(1), Ticks.new(std.i64.MAX))
+    assert overflow2 == .Err(TimeError.Overflow)
+}
+
+test "intersecting ranges share a tick and empties never intersect" {
+    let a = TimeRange.new(Ticks.new(100), Ticks.new(500))?
+    let b = TimeRange.new(Ticks.new(500), Ticks.new(900))?
+    let c = TimeRange.new(Ticks.new(300), Ticks.new(700))?
+    let empty = TimeRange.new(Ticks.new(200), Ticks.new(200))?
+    let point = TimeRange.new(Ticks.new(300), Ticks.new(301))?
+    assert !a.intersects(b)
+    assert !b.intersects(a)
+    assert a.intersects(c) && c.intersects(a)
+    assert !a.intersects(empty) && !empty.intersects(a)
+    assert !empty.intersects(empty)
+    assert a.intersects(point) && point.intersects(a)
+    assert !point.intersects(TimeRange.new(Ticks.new(301), Ticks.new(400))?)
+
+    let whole = TimeRange.new(Ticks.new(std.i64.MIN), Ticks.new(std.i64.MAX))?
+    let low = TimeRange.new(Ticks.new(std.i64.MIN), Ticks.new(std.i64.MIN + 1))?
+    let high = TimeRange.new(Ticks.new(std.i64.MAX - 1), Ticks.new(std.i64.MAX))?
+    assert whole.intersects(low) && low.intersects(whole)
+    assert whole.intersects(high) && high.intersects(whole)
+    assert !low.intersects(high)
+}
+
+test "time range JSON keeps the fields in order and validates them" {
+    let r = TimeRange.new(Ticks.new(100), Ticks.new(500))?
+    assert std.json.encode(r) == "{\"start\":100,\"end\":500}"
+    let parsed = std.json.decode<TimeRange>(" {\"end\":500,\"start\":100} ")?
+    assert parsed == r
+    let list = std.json.decode<TimeRange>("[100,500]")?
+    assert list == r
+
+    let bads = [
+        "{\"start\":10,\"end\":5}",
+        "{\"start\":10}",
+        "{\"end\":5}",
+        "{}",
+        "{\"start\":1,\"end\":2,\"extra\":3}",
+        "{\"start\":1,\"start\":2,\"end\":3}",
+        "{\"start\":\"1\",\"end\":2}",
+        "{\"start\":1,\"end\":null}",
+        "{\"start\":9223372036854775808,\"end\":5}",
+        "{\"start\":1,\"end\":-9223372036854775809}",
+        "[1]",
+        "[1,2,3]",
+        "1",
+        "\"1..2\"",
+        "",
+        "{\"start\":1,\"end\":2} x",
+    ]
+    for text in bads {
+        let r = try { std.json.decode<TimeRange>(text)? }
+        assert r is .Err(_)
+    }
+}
+
+test "ticks serialize as a plain number in JSON" {
+    assert std.json.encode(Ticks.new(0)) == "0"
+    assert std.json.encode(Ticks.new(std.i64.MIN)) == "-9223372036854775808"
+    assert std.json.encode(Ticks.new(std.i64.MAX)) == "9223372036854775807"
+    assert std.json.decode<Ticks>(" 705600000 ")? == Ticks.new(705600000)
+    let bads = ["\"705600000\"", "true", "null", "[1]", "{\"value\":1}", "9223372036854775808", "-9223372036854775809", "1.0", ""]
+    for text in bads {
+        let r = try { std.json.decode<Ticks>(text)? }
+        assert r is .Err(_)
+    }
+}

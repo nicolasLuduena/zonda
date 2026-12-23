@@ -1,20 +1,18 @@
 // `crates/zonda-time/tests/acceptance_exact_time.rs`, NOT COMPLETE. A test here takes the name of the
-// frozen one only once it holds all of its assertions; until then its name says `Ticks only`.
+// frozen one only once it holds all of its assertions; until then its name says which types it covers.
 //
-// Still missing, because the types aren't ported:
+// Still missing, because the Rust API isn't ported:
 //
-// - supported_frame_rates_have_exact_integer_ticks_with_zero_drift: `FPS_24` to `FPS_120`,
-//   `ticks_per_frame`, `frame_to_ticks`, `ticks_to_frame_exact` and `ticks_to_frame_floor` for each of
-//   the 100,000 frames, and both directions for the 24 hours.
-// - sub_frame_ticks_floor_and_exact_conversions_behave_deterministically: all of it (`FrameRate`).
-// - rational_and_time_base_arithmetic_is_exact_and_normalized: `Rational.new(2, 4)` and `(3, -6)` in
-//   lowest terms, their sum, `checked_mul_rational` by 2/1 and 1/2, and frame 15 from
-//   `frame_to_ticks`.
-// - time_range_half_open_operations_and_serialization_are_exact: all of it (`TimeRange`, and `Ticks`
-//   as a bare number in JSON).
+// - supported_frame_rates_have_exact_integer_ticks_with_zero_drift: `ticks_to_frame_exact` asserts
+//   every accumulated frame; `FrameRate::FPS_24` to `FPS_120` are built with `FrameRate.new`.
+// - sub_frame_ticks_floor_and_exact_conversions_behave_deterministically: `ticks_to_frame_exact`
+//   reports `None` for half frames and `Some(-1)` for a negative exact frame.
+// - rational_and_time_base_arithmetic_is_exact_and_normalized: `half.checked_add(neg)` and
+//   `Rational::ZERO`.
+// - time_range_half_open_operations_and_serialization_are_exact: `duration`, `is_empty`,
+//   `intersection`, `shift` and `clamp`.
 // - adversarial_invalid_denominators_ranges_and_overflows_return_errors_without_panicking:
-//   `Rational.new(1, 0)`, `ONE / ZERO`, `FrameRate.new(0, 1)` and `(30, 0)`, `TimeRange.new(10, 5)`, a
-//   negative duration, and `FPS_60.frame_to_ticks(i64.MAX)`.
+//   `Rational::ONE.checked_div(Rational::ZERO)`.
 namespace zonda.time
 
 priv fn error_of(r: Result<Ticks, TimeError>) -> Option<TimeError> {
@@ -24,39 +22,119 @@ priv fn error_of(r: Result<Ticks, TimeError>) -> Option<TimeError> {
     }
 }
 
-test "Ticks only: whole frames of the supported rates add up with zero drift" {
+test "FrameRate only: whole frames of the supported rates convert exactly" {
     assert TICKS_PER_SECOND == 705_600_000
-    for fps in [24i64, 30, 60, 120] {
-        assert TICKS_PER_SECOND % fps == 0
-        let per_frame = Ticks.new(TICKS_PER_SECOND / fps)
+    for fps in [24u32, 30, 60, 120] {
+        let fps64 = fps.to_i64()
+        let rate = FrameRate.new(fps, 1)?
+        let tpf = rate.ticks_per_frame()?
+        assert tpf == Ticks.new(TICKS_PER_SECOND / fps64)
+        assert TICKS_PER_SECOND % fps64 == 0
+
         let accumulated = ZERO
         for frame in 0i64..100_000 {
-            assert per_frame.checked_mul(frame)? == accumulated
-            accumulated = accumulated.checked_add(per_frame)?
+            assert rate.frame_to_ticks(frame)? == accumulated
+            assert rate.ticks_to_frame_floor(accumulated)? == frame
+            accumulated = accumulated.checked_add(tpf)?
         }
-        assert per_frame.checked_mul(86_400 * fps)? == Ticks.from_seconds(86_400)?
+
+        let frames_24h = 86_400 * fps64
+        let ticks_24h = rate.frame_to_ticks(frames_24h)?
+        assert ticks_24h == Ticks.from_seconds(86_400)?
+        assert rate.ticks_to_frame_floor(ticks_24h)? == frames_24h
     }
 }
 
-test "Ticks only: time base arithmetic is exact" {
-    assert Ticks.from_seconds(1)?.checked_mul(2)? == Ticks.from_seconds(2)?
-    assert Ticks.from_seconds(1)?.checked_div(2)? == Ticks.from_millis(500)?
+test "FrameRate only: sub-frame ticks floor toward negative infinity" {
+    let fps = FrameRate.new(30, 1)?
+    let tpf = fps.ticks_per_frame()?
+    let mid_frame = Ticks.new(tpf.as_i64() + tpf.as_i64() / 2)
 
-    // Exact FFmpeg 90 kHz and 15360 Hz MP4 time base roundtrips of frame 15 at 30 fps.
-    let frame_15 = Ticks.new(TICKS_PER_SECOND / 30 * 15)
-    assert frame_15.to_time_base(1, 90_000)? == 45_000
-    assert Ticks.from_time_base(45_000, 1, 90_000)? == frame_15
-    assert frame_15.to_time_base(1, 15_360)? == 7_680
-    assert Ticks.from_time_base(7_680, 1, 15_360)? == frame_15
+    assert fps.ticks_to_frame_floor(mid_frame)? == 1
+
+    // Negative ticks floor toward -infinity (Euclidean floor).
+    let neg_half = Ticks.new(-1)
+    assert fps.ticks_to_frame_floor(neg_half)? == -1
+
+    let neg_one_frame = Ticks.new(-tpf.as_i64())
+    assert fps.ticks_to_frame_floor(neg_one_frame)? == -1
 }
 
-test "Ticks only: a zero denominator and overflows return errors" {
+test "Rational, FrameRate and time base only: arithmetic is exact and normalized" {
+    let half = Rational.new(2, 4)?
+    assert half.num() == 1
+    assert half.den() == 2
+
+    let neg = Rational.new(3, -6)?
+    assert neg.num() == -1
+    assert neg.den() == 2
+
+    // 1 second at 2x playback rate = 2 seconds; at 1/2x = 0.5 seconds.
+    let one_sec = Ticks.from_seconds(1)?
+    let double = one_sec.checked_mul_rational(Rational.new(2, 1)?)?
+    assert double == Ticks.from_seconds(2)?
+    let half_sec = one_sec.checked_mul_rational(half)?
+    assert half_sec == Ticks.from_millis(500)?
+
+    // Exact FFmpeg 90 kHz / 15360 Hz MP4 time_base roundtrip.
+    let frame_15 = FrameRate.new(30, 1)?.frame_to_ticks(15)?
+    let pts_90k = frame_15.to_time_base(1, 90_000)?
+    assert pts_90k == 45_000
+    let back = Ticks.from_time_base(pts_90k, 1, 90_000)?
+    assert back == frame_15
+
+    let pts_15360 = frame_15.to_time_base(1, 15_360)?
+    assert pts_15360 == 7_680
+    assert Ticks.from_time_base(pts_15360, 1, 15_360)? == frame_15
+}
+
+test "TimeRange only: half-open operations and JSON are exact" {
+    let r1 = TimeRange.from_start_duration(
+        Ticks.from_millis(100)?,
+        Ticks.from_millis(400)?,
+    )?
+    assert r1.start == Ticks.from_millis(100)?
+    assert r1.end == Ticks.from_millis(500)?
+
+    // Half-open [start, end): start is inside, end is outside.
+    assert r1.contains(r1.start)
+    assert !r1.contains(r1.end)
+
+    // Adjacent ranges [100, 500) and [500, 900) do NOT intersect.
+    let r2 = TimeRange.new(r1.end, Ticks.from_millis(900)?)?
+    assert !r1.intersects(r2)
+
+    // Overlapping ranges [100, 500) and [300, 700) intersect.
+    let r3 = TimeRange.new(
+        Ticks.from_millis(300)?,
+        Ticks.from_millis(700)?,
+    )?
+    assert r1.intersects(r3)
+
+    // JSON roundtrip preserves exact integer values.
+    let json = std.json.encode(r1)
+    assert json == "{\"start\":70560000,\"end\":352800000}"
+    let decoded = std.json.decode<TimeRange>(json)?
+    assert decoded == r1
+}
+
+test "all but Rational division: adversarial invalid denominators and ranges return errors" {
+    assert (try Rational.new(1, 0)) == .Err(TimeError.ZeroDenominator)
+    assert (try FrameRate.new(0, 1)) == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 1 })
+    assert (try FrameRate.new(30, 0)) == .Err(TimeError.NonPositiveFrameRate { num: 30, den: 0 })
+    let bad_range = try TimeRange.new(Ticks.new(10), Ticks.new(5))
+    assert bad_range == .Err(TimeError.InvalidRange { start: Ticks.new(10), end: Ticks.new(5) })
+    let bad_duration = try TimeRange.from_start_duration(ZERO, Ticks.new(-1))
+    assert bad_duration == .Err(TimeError.NegativeDuration { duration: Ticks.new(-1) })
+
     let max = Ticks.new(std.i64.MAX)
     let min = Ticks.new(std.i64.MIN)
     let one = Ticks.new(1)
     assert error_of(try max.checked_add(one)) == .Some(TimeError.Overflow)
     assert error_of(try min.checked_sub(one)) == .Some(TimeError.Overflow)
     assert error_of(try Ticks.from_seconds(std.i64.MAX)) == .Some(TimeError.Overflow)
+    let fps60 = FrameRate.new(60, 1)?
+    assert (try fps60.frame_to_ticks(std.i64.MAX)) == .Err(TimeError.Overflow)
     assert error_of(try Ticks.from_time_base(1, 1, 0)) == .Some(TimeError.ZeroDenominator)
 }
 
