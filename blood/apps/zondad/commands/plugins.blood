@@ -1,0 +1,429 @@
+/// Bounded, symlink-safe plugin discovery for `GET /v1/commands`: loads built-in Platform Presets
+/// from `zonda.data`, scans global (`<config_dir>/plugins/`) and project-local
+/// (`<project_dir>/plugins/`) `plugin.json` / `*.json` manifests for Platform Presets, and detects
+/// valid `matte_segment` `tool.json` manifests for `layer.remove_background` gating.
+///
+/// Mirrors the Platform Preset and Media Tool discovery portions of `crates/zonda-plugin/src/registry.rs`
+/// while omitting dropped Brand Kit packs (#214).
+namespace zondad
+
+const PLUGINS_DIR_NAME: str = "plugins"
+const SKILLS_DIR_NAME: str = "skills"
+const PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
+const MEDIA_TOOL_MANIFEST_FILE_NAME: str = "tool.json"
+const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024
+const MAX_PLUGIN_MANIFEST_DEPTH: u64 = 64
+const MAX_PLUGIN_FILES: u64 = 64
+const MAX_PRESETS_PER_MANIFEST: u64 = 64
+const MAX_PLATFORMS_PER_PRESET: u64 = 32
+
+const TIER_BUILTIN: u8 = 0
+const TIER_GLOBAL: u8 = 1
+const TIER_PROJECT: u8 = 2
+
+struct LoadedPresetPlugin {
+    id: str,
+    tier: u8,
+    presets: Vec<PlatformPresetSummary>,
+}
+
+/// Discovers Platform Presets and `matte_segment` Media Tool presence across built-in, global,
+/// and optional project-local plugin tiers. Untrusted/malformed/oversized manifests degrade
+/// gracefully without failing `GET /v1/commands`.
+pub fn discover_command_plugins(
+    cfg_dir: str,
+    project_dir: Option<str>,
+) -> PluginCommandSnapshot needs { std.sys.Fs } {
+    let plugins_by_id: Map<str, LoadedPresetPlugin> = Map.new()
+    let has_matte = false
+
+    // 1. Built-in Platform Presets from `zonda.data` (lowest precedence).
+    if zonda.data.builtin("platform_presets") is .Some(raw_builtin) {
+        if parse_preset_plugin_manifest(raw_builtin, TIER_BUILTIN) is .Some(loaded) {
+            let key = loaded.id.clone()
+            plugins_by_id.insert(move key, move loaded)
+        }
+    }
+
+    // 2. Global plugins (`<cfg_dir>/plugins/`).
+    if scan_plugins_parent(cfg_dir, TIER_GLOBAL, mut plugins_by_id) {
+        has_matte = true
+    }
+
+    // 3. Project-local plugins (`<project_dir>/plugins/`, highest precedence).
+    if project_dir is .Some(proj_dir) {
+        if scan_plugins_parent(proj_dir, TIER_PROJECT, mut plugins_by_id) {
+            has_matte = true
+        }
+    }
+
+    // Rebuild resolved presets in ascending tier order so replacing a plugin never drops
+    // lower-tier presets it had shadowed.
+    let resolved: Map<str, PlatformPresetSummary> = Map.new()
+    for tier in [TIER_BUILTIN, TIER_GLOBAL, TIER_PROJECT] {
+        let plugin_ids: Vec<str> = []
+        for k in plugins_by_id.keys_view() {
+            plugin_ids.push(k.clone())
+        }
+        plugin_ids.sort_by { a, b => compare_str_lex(a, b) }
+        for pid in plugin_ids {
+            if plugins_by_id.lookup(pid) is .Some(loaded) && loaded.tier == tier {
+                for preset in loaded.presets {
+                    let key = preset.id.clone()
+                    resolved.insert(move key, preset.clone())
+                }
+            }
+        }
+    }
+
+    let presets: Vec<PlatformPresetSummary> = []
+    for k in resolved.keys_view() {
+        if resolved.lookup(k) is .Some(preset) {
+            presets.push(move preset)
+        }
+    }
+    PluginCommandSnapshot {
+        platform_presets: move presets,
+        has_matte_segment_tool: has_matte,
+    }
+}
+
+/// Scans `<parent>/plugins/` for Platform Preset manifests and valid `matte_segment` tools.
+/// Returns `true` if at least one valid `matte_segment` tool manifest is found.
+priv fn scan_plugins_parent(
+    parent_dir: str,
+    tier: u8,
+    mut plugins_by_id: Map<str, LoadedPresetPlugin>,
+) -> bool needs { std.sys.Fs } {
+    let found_matte = false
+    let canonical_res = try zonda.doc.canonicalize_existing(parent_dir)
+    let .Ok(canonical_parent) = canonical_res else {
+        return false
+    }
+    if !plugin_path_is_dir(canonical_parent) {
+        return false
+    }
+    let plugins_res = try zonda.doc.verify_existing_child_within_root(canonical_parent, PLUGINS_DIR_NAME)
+    let .Ok(.Some(plugins_root)) = plugins_res else {
+        return false
+    }
+    if !plugin_path_is_dir(plugins_root) {
+        return false
+    }
+
+    let raw_entries = try {
+        std.sys.Fs.list(plugins_root)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let read_cap = MAX_PLUGIN_FILES * 4
+    let names: Vec<str> = []
+    for entry in raw_entries {
+        if names.len() >= read_cap {
+            break
+        }
+        names.push(entry.name.clone())
+    }
+    names.sort_by { a, b => compare_str_lex(a, b) }
+
+    let scanned: u64 = 0
+    for entry_name in names {
+        if scanned >= MAX_PLUGIN_FILES {
+            break
+        }
+        scanned += 1
+
+        let entry_path = std.path.join(plugins_root, entry_name)
+        let entry_res = try zonda.doc.canonicalize_existing(entry_path)
+        let .Ok(canonical_entry) = entry_res else {
+            continue
+        }
+        if !path_within_root(canonical_entry, plugins_root) {
+            continue
+        }
+
+        if plugin_path_is_file(canonical_entry) {
+            if ends_with_json_ignore_ascii_case(canonical_entry) {
+                load_preset_manifest_file(canonical_entry, tier, mut plugins_by_id)
+            }
+        } else if plugin_path_is_dir(canonical_entry) {
+            if tier == TIER_PROJECT && entry_name == SKILLS_DIR_NAME {
+                continue
+            }
+            let plugin_json_res = try zonda.doc.verify_existing_child_within_root(canonical_entry, PLUGIN_MANIFEST_FILE_NAME)
+            if plugin_json_res is .Ok(.Some(manifest_path))
+                && path_within_root(manifest_path, plugins_root)
+                && plugin_path_is_file(manifest_path)
+            {
+                load_preset_manifest_file(manifest_path, tier, mut plugins_by_id)
+            }
+
+            let tool_json_res = try zonda.doc.verify_existing_child_within_root(canonical_entry, MEDIA_TOOL_MANIFEST_FILE_NAME)
+            if tool_json_res is .Ok(.Some(tool_path))
+                && path_within_root(tool_path, plugins_root)
+                && plugin_path_is_file(tool_path)
+            {
+                if is_valid_matte_segment_tool_file(tool_path) {
+                    found_matte = true
+                }
+            }
+        }
+    }
+    found_matte
+}
+
+priv fn load_preset_manifest_file(
+    path: str,
+    tier: u8,
+    mut plugins_by_id: Map<str, LoadedPresetPlugin>,
+) needs { std.sys.Fs } {
+    let .Some(text) = read_bounded_plugin_json_text(path) else {
+        return
+    }
+    if parse_preset_plugin_manifest(text, tier) is .Some(loaded) {
+        let key = loaded.id.clone()
+        plugins_by_id.insert(move key, move loaded)
+    }
+}
+
+priv fn read_bounded_plugin_json_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let limits = zonda.doc.ParseLimits {
+        max_bytes: MAX_PLUGIN_MANIFEST_BYTES,
+        max_depth: MAX_PLUGIN_MANIFEST_DEPTH,
+    }
+    let bytes_res = try zonda.doc.read_bounded_file(path, limits)
+    let .Ok(bytes) = bytes_res else {
+        return .None
+    }
+    if (try zonda.doc.validate_json_depth(bytes, limits.max_depth)).is_err() {
+        return .None
+    }
+    let text_res = try std.text.from_utf8_slice(bytes)
+    let .Ok(text) = text_res else {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Parses and validates a `PluginManifest` JSON document, returning its ID and validated
+/// `platform_presets` if valid.
+priv fn parse_preset_plugin_manifest(text: str, tier: u8) -> Option<LoadedPresetPlugin> {
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(root) = parsed else { return .None }
+    let .Object { keys, .. } = root else { return .None }
+
+    // PluginManifest uses deny_unknown_fields in Rust.
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "schema_version" | "id" | "name" | "version" | "description" | "platform_presets" => (),
+            _ => return .None,
+        }
+    }
+
+    let .Some(sv) = value_u64_field(root, "schema_version") else { return .None }
+    if sv != PLUGIN_MANIFEST_SCHEMA_VERSION.to_u64() { return .None }
+
+    let .Some(id) = value_str_field(root, "id") else { return .None }
+    if !is_valid_plugin_identifier(id) { return .None }
+
+    let .Some(name) = value_str_field(root, "name") else { return .None }
+    if zonda.doc.is_blank(name) || zonda.doc.contains_nul(name) { return .None }
+
+    let .Some(version) = value_str_field(root, "version") else { return .None }
+    if zonda.doc.is_blank(version) || zonda.doc.contains_nul(version) { return .None }
+
+    if value_get(root, "description") is .Some(desc_val) {
+        match desc_val {
+            .Null => (),
+            .Str { value } => if zonda.doc.contains_nul(value) { return .None },
+            _ => return .None,
+        }
+    }
+
+    let presets: Vec<PlatformPresetSummary> = []
+    if value_get(root, "platform_presets") is .Some(presets_val) {
+        let .List { items } = presets_val else { return .None }
+        if items.len() > MAX_PRESETS_PER_MANIFEST { return .None }
+        let seen_ids: Set<str> = Set.new()
+        for i in 0..items.len() {
+            let .Some(preset) = parse_platform_preset_value(items.get(i)) else { return .None }
+            if !seen_ids.insert(preset.id.clone()) { return .None }
+            presets.push(move preset)
+        }
+    }
+
+    .Some(LoadedPresetPlugin { id, tier, presets: move presets })
+}
+
+priv fn parse_platform_preset_value(val: std.json.Value) -> Option<PlatformPresetSummary> {
+    let .Object { keys, .. } = val else { return .None }
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "id" | "name" | "aspect_ratio" | "width" | "height" | "platforms" | "export_defaults" | "safe_zones" => (),
+            _ => return .None,
+        }
+    }
+
+    let .Some(id) = value_str_field(val, "id") else { return .None }
+    if !is_valid_plugin_identifier(id) { return .None }
+
+    let .Some(name) = value_str_field(val, "name") else { return .None }
+    if zonda.doc.is_blank(name) || zonda.doc.contains_nul(name) { return .None }
+
+    let .Some(aspect_ratio) = value_str_field(val, "aspect_ratio") else { return .None }
+    if zonda.doc.is_blank(aspect_ratio) || zonda.doc.contains_nul(aspect_ratio) { return .None }
+
+    let .Some(w64) = value_u64_field(val, "width") else { return .None }
+    let .Some(h64) = value_u64_field(val, "height") else { return .None }
+    if w64 == 0 || h64 == 0 || w64 > zonda.doc.MAX_CANVAS_DIMENSION.to_u64() || h64 > zonda.doc.MAX_CANVAS_DIMENSION.to_u64() {
+        return .None
+    }
+
+    let .Some(platforms_val) = value_get(val, "platforms") else { return .None }
+    let .List { items: platform_items } = platforms_val else { return .None }
+    if platform_items.len() == 0 || platform_items.len() > MAX_PLATFORMS_PER_PRESET {
+        return .None
+    }
+    let platforms: Vec<str> = []
+    for i in 0..platform_items.len() {
+        let .Some(p) = platform_items.get(i).as_str() else { return .None }
+        if zonda.doc.is_blank(p) || zonda.doc.contains_nul(p) { return .None }
+        platforms.push(p)
+    }
+
+    // Require presence of export_defaults and safe_zones objects as in Rust's PlatformPreset.
+    let .Some(exp_val) = value_get(val, "export_defaults") else { return .None }
+    if !(exp_val is .Object { .. }) { return .None }
+    let .Some(sz_val) = value_get(val, "safe_zones") else { return .None }
+    if !(sz_val is .Object { .. }) { return .None }
+
+    .Some(PlatformPresetSummary {
+        id,
+        name,
+        aspect_ratio,
+        width: w64.to_u32(),
+        height: h64.to_u32(),
+        platforms: move platforms,
+    })
+}
+
+/// Checks whether `path` contains a structurally valid `matte_segment` `MediaToolManifest`.
+priv fn is_valid_matte_segment_tool_file(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(text) = read_bounded_plugin_json_text(path) else {
+        return false
+    }
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(root) = parsed else { return false }
+    let .Object { keys, .. } = root else { return false }
+
+    for i in 0..keys.len() {
+        match keys.get(i) {
+            "schema_version"
+            | "id"
+            | "name"
+            | "version"
+            | "description"
+            | "kind"
+            | "binary"
+            | "args_template"
+            | "timeout_ms"
+            | "max_output_bytes"
+            | "output_format"
+            | "default_model_path"
+            | "backend" => (),
+            _ => return false,
+        }
+    }
+
+    let .Some(sv) = value_u64_field(root, "schema_version") else { return false }
+    if sv != PLUGIN_MANIFEST_SCHEMA_VERSION.to_u64() { return false }
+
+    let .Some(id) = value_str_field(root, "id") else { return false }
+    if !is_valid_plugin_identifier(id) { return false }
+
+    let .Some(name) = value_str_field(root, "name") else { return false }
+    if zonda.doc.is_blank(name) || zonda.doc.contains_nul(name) { return false }
+
+    let .Some(version) = value_str_field(root, "version") else { return false }
+    if zonda.doc.is_blank(version) || zonda.doc.contains_nul(version) { return false }
+
+    let .Some(kind) = value_str_field(root, "kind") else { return false }
+    if kind != "matte_segment" { return false }
+
+    let .Some(output_format) = value_str_field(root, "output_format") else { return false }
+    if output_format != "binary_artifact" { return false }
+
+    // Must have either a valid backend object or a non-empty legacy binary.
+    if value_get(root, "backend") is .Some(backend_val) && !(backend_val is .Null) {
+        return backend_val is .Object { .. }
+    }
+    if value_str_field(root, "binary") is .Some(bin) {
+        return !zonda.doc.is_blank(bin) && !zonda.doc.contains_nul(bin)
+    }
+    false
+}
+
+priv fn is_valid_plugin_identifier(id: str) -> bool {
+    if zonda.doc.is_blank(id) || zonda.doc.contains_nul(id) || zonda.doc.contains_control(id) {
+        return false
+    }
+    if id.contains("/") || id.contains("\\") || id == "." || id == ".." {
+        return false
+    }
+    true
+}
+
+priv fn value_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    let res = try obj.get(key)
+    match move res {
+        .Ok(v) => .Some(move v),
+        .Err(_) => .None,
+    }
+}
+
+priv fn value_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = value_get(obj, key) else { return .None }
+    v.as_str()
+}
+
+priv fn value_u64_field(obj: std.json.Value, key: str) -> Option<u64> {
+    let .Some(v) = value_get(obj, key) else { return .None }
+    match v {
+        .Number { .. } => {
+            let parsed: Option<u64> = try std.num.parse_u64(v.encode())
+            parsed
+        },
+        _ => .None,
+    }
+}
+
+priv fn ends_with_json_ignore_ascii_case(path: str) -> bool {
+    if path.len() < 5 { return false }
+    let tail = "${path[path.len() - 5..path.len()]}"
+    tail.eq_ignore_ascii_case(".json")
+}
+
+priv fn path_within_root(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let norm = "${root[0..end]}"
+    if norm == "/" {
+        path.starts_with("/")
+    } else if path == norm {
+        true
+    } else {
+        path.starts_with("${norm}/")
+    }
+}
+
+priv fn plugin_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+priv fn plugin_path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .File
+}
