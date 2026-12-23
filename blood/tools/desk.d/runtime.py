@@ -285,6 +285,54 @@ def supervisor_main(args: list[str]) -> int:
             if not _wait_socket(rt / "input.sock", 5.0, p_inp):
                 raise RuntimeError("desk-input failed to create input.sock")
 
+        # 6. Real desktop portal (xdg-desktop-portal + xdg-desktop-portal-gtk) on private D-Bus
+        portal_ready = False
+        if cfg.get("portal", True):
+            xdp_gtk = pathlib.Path("/usr/lib/xdg-desktop-portal-gtk")
+            xdp = pathlib.Path("/usr/lib/xdg-desktop-portal")
+            if xdp_gtk.is_file() and xdp.is_file():
+                spawn("portal-gtk", [str(xdp_gtk)], desk_env)
+                p_deadline = time.monotonic() + 3.0
+                while time.monotonic() < p_deadline:
+                    r = subprocess.run(
+                        [
+                            "dbus-send",
+                            "--session",
+                            "--print-reply",
+                            "--dest=org.freedesktop.DBus",
+                            "/org/freedesktop/DBus",
+                            "org.freedesktop.DBus.NameHasOwner",
+                            "string:org.freedesktop.impl.portal.desktop.gtk",
+                        ],
+                        env=desk_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if "boolean true" in r.stdout:
+                        break
+                    time.sleep(0.03)
+                spawn("portal", [str(xdp)], desk_env)
+                p_deadline = time.monotonic() + 3.0
+                while time.monotonic() < p_deadline:
+                    r = subprocess.run(
+                        [
+                            "dbus-send",
+                            "--session",
+                            "--print-reply",
+                            "--dest=org.freedesktop.DBus",
+                            "/org/freedesktop/DBus",
+                            "org.freedesktop.DBus.NameHasOwner",
+                            "string:org.freedesktop.portal.Desktop",
+                        ],
+                        env=desk_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    if "boolean true" in r.stdout:
+                        portal_ready = True
+                        break
+                    time.sleep(0.03)
+
         # Wait briefly for PipeWire nodes to register with WirePlumber
         pw_deadline = time.monotonic() + 3.0
         while time.monotonic() < pw_deadline:
@@ -314,6 +362,7 @@ def supervisor_main(args: list[str]) -> int:
             "sway_lib": sway_lib,
             "wayland_display": wl_sock.name,
             "swaysock": str(sway_sock),
+            "portal": portal_ready,
             "env": desk_env,
             "ready_at": time.time(),
         }
@@ -382,6 +431,7 @@ def start_desk(
     scale: str = "1",
     hz: int = 120,
     layout: str = "us",
+    portal: bool = True,
     work_dir: pathlib.Path | None = None,
     watch_fd: int | None = None,
 ) -> dict[str, Any]:
@@ -426,6 +476,7 @@ def start_desk(
         "scale": str(scale),
         "hz": int(hz),
         "layout": layout,
+        "portal": portal,
         "sway_bin": str(sway_bin),
         "sway_lib": sway_lib,
         "input_bin": str(input_bin),
