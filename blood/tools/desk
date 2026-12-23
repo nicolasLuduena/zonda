@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""desk: a private desktop for automated GUI, input, audio, sync, and portal tests."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import shlex
+import sys
+sys.dont_write_bytecode = True
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "desk.d"))
+
+import compare
+import runtime
+import input as desk_input
+import observe
+import portal
+import runner
+import sync_probe
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    t0 = time.monotonic()
+    meta = runtime.start_desk(
+        name=args.name,
+        size=args.size,
+        scale=args.scale,
+        hz=args.hz,
+        layout=args.layout,
+        portal=not args.no_portal,
+        work_dir=pathlib.Path(args.dir) if args.dir else None,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if args.json:
+        meta["start_ms"] = round(elapsed_ms, 1)
+        print(json.dumps(meta, indent=2))
+    else:
+        print(meta["id"])
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    ok = runtime.stop_desk(args.id, keep_logs=args.keep_logs)
+    if not ok:
+        print(f"desk: unknown desk '{args.id}'", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_env(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    for k, v in sorted(meta["env"].items()):
+        print(f"export {k}={shlex.quote(v)}")
+    return 0
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    cmd = args.cmd
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("desk exec: missing command", file=sys.stderr)
+        return 2
+    return runtime.exec_in_desk(meta, cmd)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    desks = runtime.list_desks()
+    if args.id:
+        desks = [d for d in desks if d["id"] == args.id]
+    if args.json:
+        print(json.dumps(desks, indent=2))
+        return 0
+    if not desks:
+        print("no desks")
+        return 0
+    for d in desks:
+        state = "running" if d["alive"] else "stopped"
+        rss_mb = d.get("rss_kb", 0) / 1024.0
+        print(
+            f"{d['id']}  {state}  {d['size']}@{d['hz']}Hz scale={d['scale']} "
+            f"layout={d['layout']}  guard={d['guard_pid']}  rss={rss_mb:.1f}MB"
+        )
+    return 0
+
+
+def cmd_input(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    ic = desk_input.InputClient(meta)
+    act = args.action
+    rest = args.rest
+    if act == "layout":
+        ic.layout(rest[0])
+    elif act == "press":
+        ic.press(rest[0])
+    elif act == "key-down":
+        ic.key_down(rest[0])
+    elif act == "key-up":
+        ic.key_up(rest[0])
+    elif act == "hold":
+        dur = float(rest[1].rstrip("ms")) / 1000.0 if rest[1].endswith("ms") else float(rest[1].rstrip("s"))
+        ic.hold(rest[0], dur)
+    elif act == "type":
+        ic.type_text(" ".join(rest))
+    elif act == "move":
+        x, y = (float(v) for v in rest[0].split(","))
+        ic.move(x, y)
+    elif act == "click":
+        btn = "left"
+        mods: list[str] = []
+        coord = rest[-1]
+        for tok in rest[:-1]:
+            if "+" in tok:
+                parts = tok.split("+")
+                mods.extend(parts[:-1])
+                btn = parts[-1]
+            elif tok.lower() in desk_input.MOD_ALIASES:
+                mods.append(tok)
+            else:
+                btn = tok
+        x, y = (float(v) for v in coord.split(","))
+        ic.click(x, y, button=btn, mods=mods)
+    elif act == "drag":
+        # drag [button] x1,y1 [to] x2,y2
+        toks = [t for t in rest if t != "to"]
+        btn = "left"
+        if len(toks) == 3:
+            btn = toks[0]
+            p1, p2 = toks[1], toks[2]
+        else:
+            p1, p2 = toks[0], toks[1]
+        x1, y1 = (float(v) for v in p1.split(","))
+        x2, y2 = (float(v) for v in p2.split(","))
+        ic.drag(x1, y1, x2, y2, button=btn)
+    elif act == "scroll":
+        # scroll up|down|left|right amount [smooth] [mods]
+        direction = rest[0]
+        amount = float(rest[1])
+        smooth = "smooth" in rest[2:]
+        mods = [t for t in rest[2:] if t != "smooth"]
+        ic.scroll(direction, amount, smooth=smooth, mods=mods)
+    else:
+        raise ValueError(f"unknown input action: {act}")
+    return 0
+
+
+def cmd_shot(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    out = observe.screenshot(
+        meta,
+        pathlib.Path(args.out),
+        target="screen" if args.screen else "window",
+        window_match=args.window,
+        cursor=args.cursor,
+    )
+    print(out)
+    return 0
+
+
+def cmd_diff(args: argparse.Namespace) -> int:
+    res = observe.compare_images(
+        pathlib.Path(args.a),
+        pathlib.Path(args.b),
+        diff_png=pathlib.Path(args.diff) if args.diff else None,
+        channel=args.channel,
+        tolerance=args.tolerance,
+    )
+    print(json.dumps(res, indent=2))
+    return 0 if res["match"] else 1
+
+
+def cmd_windows(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    print(json.dumps(observe.list_windows(meta), indent=2))
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    out = pathlib.Path(args.out)
+    frames = pathlib.Path(args.frames) if args.frames else out.with_suffix(".frames.jsonl")
+    wav = pathlib.Path(args.audio) if args.audio else out.with_suffix(".wav")
+    rec = observe.ScreenRecorder(
+        meta,
+        out,
+        frames,
+        out_wav=None if args.no_audio else wav,
+        fps=args.fps,
+        target="screen" if args.screen else "window",
+        damage_only=args.damage,
+    )
+    rec.start()
+    try:
+        time.sleep(args.seconds)
+    finally:
+        info = rec.stop()
+    print(json.dumps(info, indent=2))
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    out_json = pathlib.Path(args.out) if args.out else None
+    frames_path = (
+        out_json.with_suffix(".frames.jsonl")
+        if out_json
+        else pathlib.Path(meta["work"]) / "sync.frames.jsonl"
+    )
+    mon = sync_probe.SyncMonitor(
+        meta,
+        frames_path,
+        target="screen" if args.screen else "window",
+        window_match=args.window,
+    )
+    mon.start()
+    try:
+        time.sleep(args.seconds)
+    finally:
+        res = mon.stop()
+    if out_json:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(res, indent=2) + "\n")
+    print(json.dumps(res, indent=2))
+    if args.max_error is not None:
+        err = sync_probe.validate_sync(res, max_ms=args.max_error)
+        if err is not None:
+            print(f"desk sync: FAIL — {err}", file=sys.stderr)
+            return 1
+    return 0
+
+
+def cmd_dialog(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    if args.action == "choose":
+        if not args.path:
+            print("desk dialog choose: missing PATH", file=sys.stderr)
+            return 2
+        res = portal.choose_file(meta, args.path, timeout=args.timeout)
+    elif args.action == "cancel":
+        res = portal.cancel_dialog(meta, timeout=args.timeout)
+    else:
+        print(f"desk dialog: unknown action {args.action}", file=sys.stderr)
+        return 2
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+def _parse_vars(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"--var expects KEY=VALUE (got '{item}')")
+        k, v = item.split("=", 1)
+        out[k] = v
+    return out
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    vars_map = _parse_vars(args.var)
+    if args.app:
+        vars_map["APP"] = args.app
+    out_dir = pathlib.Path(args.out) if args.out else pathlib.Path(f"/tmp/desk-run-{int(time.time())}")
+    res = runner.run_script(
+        pathlib.Path(args.script),
+        out_dir=out_dir,
+        project_dir=pathlib.Path(args.project) if args.project else None,
+        variables=vars_map,
+        size=args.size,
+        scale=args.scale,
+        hz=args.hz,
+        layout=args.layout,
+        portal_enabled=not args.no_portal,
+        keep_desk=args.keep,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    elif res["status"] == "passed":
+        print(
+            f"PASS {args.script} ({res['steps']} steps in {res['elapsed_s']}s; "
+            f"{len(res['shots'])} shots in {out_dir})"
+        )
+    else:
+        print(
+            f"FAIL {args.script}:{res['failed_line']}: {res['failed_step']}\n"
+            f"  reason: {res['reason']}\n"
+            f"  last screenshot: {res.get('failure_screenshot') or '(unavailable)'}\n"
+            f"  app log: {res['app_log']}",
+            file=sys.stderr,
+        )
+        if res.get("app_log_tail"):
+            print("  app log tail:", file=sys.stderr)
+            for ln in res["app_log_tail"][-6:]:
+                print(f"    {ln}", file=sys.stderr)
+    return 0 if res["status"] == "passed" else 1
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    vars_map = _parse_vars(args.var)
+    res = compare.run_compare(
+        pathlib.Path(args.script),
+        app_a=args.app_a,
+        app_b=args.app_b,
+        out_dir=pathlib.Path(args.out),
+        project_dir=pathlib.Path(args.project) if args.project else None,
+        variables=vars_map,
+        size=args.size,
+        scale=args.scale,
+        hz=args.hz,
+        layout=args.layout,
+        portal_enabled=not args.no_portal,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        a = res["app_a"]
+        b = res["app_b"]
+        print(f"COMPARE {args.script}: {a['name']}={a['result']['status']}  {b['name']}={b['result']['status']}")
+        for c in res["comparisons"]:
+            print(f"  {c['shot']}: {c['side_by_side']}")
+        print(f"  report: {pathlib.Path(args.out).resolve() / 'report.md'}")
+    return 0 if res["status"] == "passed" else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="desk", description="Private desktop test runner for Zonda.")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    p_start = sub.add_parser("start", help="Start a private desktop.")
+    p_start.add_argument("--name", help="Desk identifier (auto-generated if omitted).")
+    p_start.add_argument("--size", default="1280x800", help="Virtual screen WxH (default 1280x800).")
+    p_start.add_argument("--scale", default="1", help="Output scale factor (default 1).")
+    p_start.add_argument("--hz", type=int, default=120, help="Refresh rate in Hz: 60, 120, 165 (default 120).")
+    p_start.add_argument("--layout", default="us", help="Initial XKB layout, e.g. us, es, latam, us(intl).")
+    p_start.add_argument("--no-portal", action="store_true", help="Do not start xdg-desktop-portal inside this desk.")
+    p_start.add_argument("--dir", help="State/log directory for this desk.")
+    p_start.add_argument("--json", action="store_true", help="Print desk metadata as JSON.")
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Stop a running private desktop and clean up all processes.")
+    p_stop.add_argument("id", help="Desk identifier.")
+    p_stop.add_argument("--keep-logs", action="store_true", help="Keep state/log directory after stopping.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_env = sub.add_parser("env", help="Print shell exports for a running desk.")
+    p_env.add_argument("id", help="Desk identifier.")
+    p_env.set_defaults(func=cmd_env)
+
+    p_exec = sub.add_parser("exec", help="Run a command inside a running desk.")
+    p_exec.add_argument("id", help="Desk identifier.")
+    p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute.")
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_status = sub.add_parser("status", help="Show active desks, PIDs, and memory usage.")
+    p_status.add_argument("id", nargs="?", help="Optional desk identifier.")
+    p_status.add_argument("--json", action="store_true", help="Print JSON.")
+    p_status.set_defaults(func=cmd_status)
+
+    p_in = sub.add_parser("input", help="Send real compositor keyboard/pointer input to a desk.")
+    p_in.add_argument("id", help="Desk identifier.")
+    p_in.add_argument("action", help="layout|press|key-down|key-up|hold|type|move|click|drag|scroll")
+    p_in.add_argument("rest", nargs=argparse.REMAINDER, help="Action arguments.")
+    p_in.set_defaults(func=cmd_input)
+
+    p_shot = sub.add_parser("shot", help="Take a screenshot of the focused window or full screen.")
+    p_shot.add_argument("id", help="Desk identifier.")
+    p_shot.add_argument("out", help="Output PNG path.")
+    p_shot.add_argument("--screen", action="store_true", help="Capture entire output instead of focused window.")
+    p_shot.add_argument("--window", help="Match window by title/app_id substring.")
+    p_shot.add_argument("--cursor", action="store_true", help="Overlay cursor.")
+    p_shot.set_defaults(func=cmd_shot)
+
+    p_diff = sub.add_parser("diff", help="Compare two PNG screenshots and write a visual diff.")
+    p_diff.add_argument("a", help="Reference PNG.")
+    p_diff.add_argument("b", help="Actual PNG.")
+    p_diff.add_argument("diff", nargs="?", help="Optional visual diff PNG output path.")
+    p_diff.add_argument("--channel", type=int, default=4, help="Per-channel noise tolerance 0..255 (default 4).")
+    p_diff.add_argument("--tolerance", type=float, default=0.005, help="Max changed pixel fraction (default 0.005).")
+    p_diff.set_defaults(func=cmd_diff)
+
+    p_win = sub.add_parser("windows", help="List open windows and their rectangles in a desk.")
+    p_win.add_argument("id", help="Desk identifier.")
+    p_win.set_defaults(func=cmd_windows)
+
+    p_rec = sub.add_parser("record", help="Record video, frame timestamps, and speaker audio.")
+    p_rec.add_argument("id", help="Desk identifier.")
+    p_rec.add_argument("out", help="Output MP4 path.")
+    p_rec.add_argument("--seconds", type=float, default=2.0, help="Recording duration in seconds.")
+    p_rec.add_argument("--fps", type=int, default=30, help="Capture FPS.")
+    p_rec.add_argument("--frames", help="Output frames JSONL path.")
+    p_rec.add_argument("--audio", help="Output WAV path.")
+    p_rec.add_argument("--no-audio", action="store_true", help="Skip speaker audio capture.")
+    p_rec.add_argument("--screen", action="store_true", help="Record full output.")
+    p_rec.add_argument("--damage", action="store_true", help="Wait for compositor damage per frame.")
+    p_rec.set_defaults(func=cmd_record)
+
+    p_sync = sub.add_parser("sync", help="Measure flash-vs-beep A/V sync at display timestamps.")
+    p_sync.add_argument("id", help="Desk identifier.")
+    p_sync.add_argument("--seconds", type=float, default=4.0, help="Observation duration in seconds.")
+    p_sync.add_argument("--max-error", type=float, help="Fail if any |offset_ms| exceeds this limit.")
+    p_sync.add_argument("--out", help="Write JSON report to this path.")
+    p_sync.add_argument("--screen", action="store_true", help="Watch full screen instead of focused window.")
+    p_sync.add_argument("--window", help="Match window by title/app_id substring.")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_dlg = sub.add_parser("dialog", help="Drive the real GTK FileChooser portal dialog.")
+    p_dlg.add_argument("id", help="Desk identifier.")
+    p_dlg.add_argument("action", choices=["choose", "cancel"], help="Choose a file or cancel the dialog.")
+    p_dlg.add_argument("path", nargs="?", help="File path to choose (for action=choose).")
+    p_dlg.add_argument("--timeout", type=float, default=8.0, help="Wait timeout in seconds.")
+    p_dlg.set_defaults(func=cmd_dialog)
+
+    p_run = sub.add_parser("run", help="Run a .desk test script in a fresh isolated private desktop.")
+    p_run.add_argument("script", help="Path to .desk script.")
+    p_run.add_argument("--out", required=True, help="Output directory for screenshots, logs, and summary.")
+    p_run.add_argument("--project", help="Project folder exposed as ${PROJECT}.")
+    p_run.add_argument("--app", help="App command exposed as ${APP}.")
+    p_run.add_argument("--var", action="append", help="Extra template variable KEY=VALUE (repeatable).")
+    p_run.add_argument("--size", default="1280x800", help="Virtual screen WxH.")
+    p_run.add_argument("--scale", default="1", help="Output scale factor.")
+    p_run.add_argument("--hz", type=int, default=120, help="Refresh rate (60, 120, 165).")
+    p_run.add_argument("--layout", default="us", help="Initial XKB keyboard layout.")
+    p_run.add_argument("--no-portal", action="store_true", help="Disable desktop portal startup.")
+    p_run.add_argument("--keep", action="store_true", help="Keep desk running after script finishes.")
+    p_run.add_argument("--json", action="store_true", help="Print JSON summary.")
+    p_run.set_defaults(func=cmd_run)
+
+    p_cmp = sub.add_parser("compare", help="Run the same .desk script on two apps and build side-by-side images.")
+    p_cmp.add_argument("script", help="Path to .desk script.")
+    p_cmp.add_argument("--app-a", required=True, help="First app as NAME=COMMAND.")
+    p_cmp.add_argument("--app-b", required=True, help="Second app as NAME=COMMAND.")
+    p_cmp.add_argument("--out", required=True, help="Output directory for both runs and side-by-side images.")
+    p_cmp.add_argument("--project", help="Project folder copied cleanly for each app as ${PROJECT}.")
+    p_cmp.add_argument("--var", action="append", help="Extra template variable KEY=VALUE (repeatable).")
+    p_cmp.add_argument("--size", default="1280x800", help="Virtual screen WxH.")
+    p_cmp.add_argument("--scale", default="1", help="Output scale factor.")
+    p_cmp.add_argument("--hz", type=int, default=120, help="Refresh rate.")
+    p_cmp.add_argument("--layout", default="us", help="Initial XKB keyboard layout.")
+    p_cmp.add_argument("--no-portal", action="store_true", help="Disable desktop portal startup.")
+    p_cmp.add_argument("--json", action="store_true", help="Print JSON summary.")
+    p_cmp.set_defaults(func=cmd_compare)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"desk: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
