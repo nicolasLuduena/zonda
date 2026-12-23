@@ -1,0 +1,267 @@
+// Pure IPv4/IPv6 parsing and SSRF IP-range classification matching Rust `std::net::{IpAddr,
+// Ipv4Addr, Ipv6Addr}` and `is_forbidden_endpoint_ip` in
+// `crates/zonda-plugin/src/media_tool_general.rs`.
+namespace zonda.tools
+
+/// Four octets of an IPv4 address.
+@derive(Copy, Eq, Show)
+pub struct Ipv4 {
+    pub a: u8
+    pub b: u8
+    pub c: u8
+    pub d: u8
+}
+
+/// Eight 16-bit segments of an IPv6 address.
+@derive(Copy, Eq, Show)
+pub struct Ipv6 {
+    pub s0: u16
+    pub s1: u16
+    pub s2: u16
+    pub s3: u16
+    pub s4: u16
+    pub s5: u16
+    pub s6: u16
+    pub s7: u16
+}
+
+/// Parsed IPv4 or IPv6 literal.
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4(Ipv4)
+    V6(Ipv6)
+}
+
+pub fn Ipv4.is_loopback(ip: Ipv4) -> bool {
+    ip.a == 127u8
+}
+
+pub fn Ipv4.is_private(ip: Ipv4) -> bool {
+    ip.a == 10u8
+        || (ip.a == 172u8 && ip.b >= 16u8 && ip.b <= 31u8)
+        || (ip.a == 192u8 && ip.b == 168u8)
+}
+
+pub fn Ipv4.is_link_local(ip: Ipv4) -> bool {
+    ip.a == 169u8 && ip.b == 254u8
+}
+
+pub fn Ipv4.is_unspecified(ip: Ipv4) -> bool {
+    ip.a == 0u8 && ip.b == 0u8 && ip.c == 0u8 && ip.d == 0u8
+}
+
+pub fn Ipv4.is_broadcast(ip: Ipv4) -> bool {
+    ip.a == 255u8 && ip.b == 255u8 && ip.c == 255u8 && ip.d == 255u8
+}
+
+pub fn Ipv4.is_multicast(ip: Ipv4) -> bool {
+    ip.a >= 224u8 && ip.a <= 239u8
+}
+
+pub fn Ipv4.is_documentation(ip: Ipv4) -> bool {
+    (ip.a == 192u8 && ip.b == 0u8 && ip.c == 2u8)
+        || (ip.a == 198u8 && ip.b == 51u8 && ip.c == 100u8)
+        || (ip.a == 203u8 && ip.b == 0u8 && ip.c == 113u8)
+}
+
+pub fn Ipv6.is_loopback(ip: Ipv6) -> bool {
+    ip.s0 == 0u16
+        && ip.s1 == 0u16
+        && ip.s2 == 0u16
+        && ip.s3 == 0u16
+        && ip.s4 == 0u16
+        && ip.s5 == 0u16
+        && ip.s6 == 0u16
+        && ip.s7 == 1u16
+}
+
+/// Parses an IPv4 or IPv6 literal using Rust `std::net::IpAddr::from_str` rules.
+pub fn parse_ip_addr(raw: str) -> Option<IpAddr> {
+    if parse_ipv4(raw) is .Some(v4) {
+        return .Some(IpAddr.V4(v4))
+    }
+    if parse_ipv6(raw) is .Some(v6) {
+        return .Some(IpAddr.V6(v6))
+    }
+    .None
+}
+
+/// Exact Rust `Ipv4Addr::from_str`: four decimal octets `0..=255` separated by `.`,
+/// no leading zeros on multi-digit octets, no signs, no whitespace.
+pub fn parse_ipv4(raw: str) -> Option<Ipv4> {
+    let octets: Vec<u8> = []
+    let n = raw.len()
+    if n == 0 { return .None }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || raw.byte(i) == '.' {
+            let len = i - start
+            if len == 0 || len > 3 { return .None }
+            if len > 1 && raw.byte(start) == '0' { return .None }
+            let val: u32 = 0
+            for j in start..i {
+                let b = raw.byte(j)
+                if b < '0' || b > '9' { return .None }
+                val = val * 10u32 + (b - '0').to_u32()
+            }
+            if val > 255u32 { return .None }
+            octets.push(val.to_u8())
+            if octets.len() > 4 { return .None }
+            start = i + 1
+        }
+        i += 1
+    }
+    if octets.len() != 4 { return .None }
+    .Some(Ipv4 { a: octets[0], b: octets[1], c: octets[2], d: octets[3] })
+}
+
+/// Exact Rust `Ipv6Addr::from_str`: 8 hex groups (1..=4 ASCII hex digits) or 6 + IPv4,
+/// with optional single `::` zero-compression covering at least 1 group.
+pub fn parse_ipv6(raw: str) -> Option<Ipv6> {
+    let n = raw.len()
+    if n < 2 { return .None }
+    if raw.contains(":::") { return .None }
+    if raw.starts_with(":") && !raw.starts_with("::") { return .None }
+    if raw.ends_with(":") && !raw.ends_with("::") { return .None }
+
+    let double_at: Option<u64> = try { .Some(raw.find("::")?) } catch { std.NotFound => .None }
+    let segs: Vec<u16> = Vec.with_capacity(8)
+
+    if double_at is .Some(at) {
+        let second_double: Option<u64> = try {
+            .Some(raw.find_from("::", at + 1)?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if second_double.is_some() { return .None }
+
+        let left_str = "${raw[0..at]}"
+        let right_str = "${raw[at + 2..n]}"
+        let .Some(left) = parse_ipv6_side(left_str, false) else { return .None }
+        let .Some(right) = parse_ipv6_side(right_str, true) else { return .None }
+        if left.len() + right.len() >= 8 { return .None }
+        let zeros = 8 - left.len() - right.len()
+        for v in left { segs.push(v) }
+        for _ in 0..zeros { segs.push(0u16) }
+        for v in right { segs.push(v) }
+    } else {
+        let .Some(all) = parse_ipv6_side(raw, true) else { return .None }
+        if all.len() != 8 { return .None }
+        for v in all { segs.push(v) }
+    }
+
+    if segs.len() != 8 { return .None }
+    .Some(Ipv6 {
+        s0: segs[0],
+        s1: segs[1],
+        s2: segs[2],
+        s3: segs[3],
+        s4: segs[4],
+        s5: segs[5],
+        s6: segs[6],
+        s7: segs[7],
+    })
+}
+
+priv fn parse_ipv6_side(side: str, allow_ipv4: bool) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if side.is_empty() { return .Some(out) }
+    let parts = side.split(":")
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.is_empty() { return .None }
+        let is_last = i + 1 == parts.len()
+        if part.contains(".") {
+            if !allow_ipv4 || !is_last { return .None }
+            let .Some(v4) = parse_ipv4(part) else { return .None }
+            let hi: u16 = (v4.a.to_u16() << 8u16) | v4.b.to_u16()
+            let lo: u16 = (v4.c.to_u16() << 8u16) | v4.d.to_u16()
+            out.push(hi)
+            out.push(lo)
+        } else {
+            if part.len() > 4 { return .None }
+            let val: u16 = 0
+            for j in 0..part.len() {
+                let .Some(d) = hex_digit(part.byte(j)) else { return .None }
+                val = (val << 4u16) | d.to_u16()
+            }
+            out.push(val)
+        }
+    }
+    .Some(out)
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+/// Checks whether a resolved IP address is forbidden under `policy` (used both statically and at
+/// runtime after DNS resolution to block DNS rebinding / SSRF).
+pub fn is_forbidden_endpoint_ip(ip: IpAddr, policy: HttpEndpointPolicy) -> bool {
+    match ip {
+        .V4(v4) => is_forbidden_ipv4(v4, policy),
+        .V6(v6) => is_forbidden_ipv6(v6, policy),
+    }
+}
+
+priv fn is_forbidden_ipv4(ip: Ipv4, policy: HttpEndpointPolicy) -> bool {
+    if ip.is_loopback() {
+        return !policy.allows_loopback_for_tests()
+    }
+    let a = ip.a
+    let b = ip.b
+    let is_cgnat = a == 100u8 && b >= 64u8 && b <= 127u8
+    let is_benchmark = a == 198u8 && (b == 18u8 || b == 19u8)
+    let is_reserved_high = a >= 240u8
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || ip.is_documentation()
+        || a == 0u8
+        || is_cgnat
+        || is_benchmark
+        || is_reserved_high
+}
+
+priv fn is_forbidden_ipv6(ip: Ipv6, policy: HttpEndpointPolicy) -> bool {
+    if ip.is_loopback() {
+        return !policy.allows_loopback_for_tests()
+    }
+    let s0 = ip.s0
+    let s1 = ip.s1
+    let s2 = ip.s2
+    let s4 = ip.s4
+    let s5 = ip.s5
+    // Strictly allowlist Global Unicast (`2000::/3`) only; everything outside `2000::/3`
+    // (unspecified, loopback, IPv4-mapped, IPv4-compatible, SIIT, NAT64 `64:ff9b::/96` &
+    // `64:ff9b:1::/48`, Discard `100::/64`, ULA, link-local, site-local, multicast, and
+    // unassigned space) is rejected unconditionally.
+    if (s0 & 0xE000u16) != 0x2000u16 {
+        return true
+    }
+    let is_teredo = s0 == 0x2001u16 && s1 == 0x0000u16
+    let is_benchmarking = s0 == 0x2001u16 && s1 == 0x0002u16 && s2 == 0x0000u16
+    let is_orchid = s0 == 0x2001u16 && (s1 & 0xFFF0u16) == 0x0010u16
+    let is_orchid_v2 = s0 == 0x2001u16 && (s1 & 0xFFF0u16) == 0x0020u16
+    let is_doc_rfc3849 = s0 == 0x2001u16 && s1 == 0x0DB8u16
+    let is_doc_rfc9637 = s0 == 0x3FFFu16 && (s1 & 0xF000u16) == 0x0000u16
+    let is_6to4 = s0 == 0x2002u16
+    // Reject all ISATAP interface identifiers unconditionally (`0000:5efe:...`, `0200:5efe:...`,
+    // etc.) to prevent embedded IPv4 SSRF over global IPv6 prefixes.
+    let is_isatap = (s4 & 0xFCFFu16) == 0u16 && s5 == 0x5EFEu16
+
+    is_teredo
+        || is_benchmarking
+        || is_orchid
+        || is_orchid_v2
+        || is_doc_rfc3849
+        || is_doc_rfc9637
+        || is_6to4
+        || is_isatap
+}

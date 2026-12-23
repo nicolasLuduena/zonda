@@ -2,20 +2,31 @@
 // ported from `crates/zonda-engine/src/bus.rs`.
 namespace zonda.engine
 
-/// In-memory typed Command Bus owning a `Project`, monotonic `revision: u64`,
+/// In-memory typed Command Bus owning a `Project`, its Copy Doc contents by path, monotonic `revision: u64`,
 /// and deterministic Undo/Redo stacks.
 pub struct CommandBus {
     project: zonda.doc.Project
+    copy_docs: Map<str, str>
     revision: u64
     undo_stack: Vec<HistoryEntry>
     redo_stack: Vec<HistoryEntry>
 }
 
-/// Creates a new `CommandBus` at `revision = 0` with empty Undo/Redo stacks.
+/// Creates a new `CommandBus` at `revision = 0` with no Copy Docs and empty Undo/Redo stacks.
 pub fn CommandBus.new(move project: zonda.doc.Project) -> CommandBus fails { EngineError } {
+    CommandBus.new_with_copy_docs(move project, Map.new())?
+}
+
+/// Creates a new `CommandBus` at `revision = 0` with validated Copy Doc contents.
+pub fn CommandBus.new_with_copy_docs(
+    move project: zonda.doc.Project,
+    move copy_docs: Map<str, str>,
+) -> CommandBus fails { EngineError } {
     try { project.validate()? } catch { e => fail .Doc(e) }
+    validate_copy_docs_consistency(project, copy_docs)?
     CommandBus {
         project: move project,
+        copy_docs: move copy_docs,
         revision: 0,
         undo_stack: [],
         redo_stack: [],
@@ -23,14 +34,26 @@ pub fn CommandBus.new(move project: zonda.doc.Project) -> CommandBus fails { Eng
 }
 
 /// Reconstructs a `CommandBus` from validated state and persisted Undo/Redo stacks
-/// (used by Ticket 6's `ProjectEngine` store loader and D3 unmodelled-history tests).
+/// (used by D3 unmodelled-history tests).
 pub fn CommandBus.from_parts(
     move project: zonda.doc.Project,
     revision: u64,
     move undo_stack: Vec<HistoryEntry>,
     move redo_stack: Vec<HistoryEntry>,
 ) -> CommandBus fails { EngineError } {
+    CommandBus.from_parts_with_copy_docs(move project, Map.new(), revision, move undo_stack, move redo_stack)?
+}
+
+/// `from_parts` with the Copy Doc contents, as the project store loads them.
+pub fn CommandBus.from_parts_with_copy_docs(
+    move project: zonda.doc.Project,
+    move copy_docs: Map<str, str>,
+    revision: u64,
+    move undo_stack: Vec<HistoryEntry>,
+    move redo_stack: Vec<HistoryEntry>,
+) -> CommandBus fails { EngineError } {
     try { project.validate()? } catch { e => fail .Doc(e) }
+    validate_copy_docs_consistency(project, copy_docs)?
     if (!undo_stack.is_empty() || !redo_stack.is_empty()) && revision == 0 {
         fail .CorruptHistory { reason: "non-empty undo/redo history cannot have revision 0" }
     }
@@ -50,6 +73,7 @@ pub fn CommandBus.from_parts(
     }
     CommandBus {
         project: move project,
+        copy_docs: move copy_docs,
         revision,
         undo_stack: move undo_stack,
         redo_stack: move redo_stack,
@@ -57,6 +81,11 @@ pub fn CommandBus.from_parts(
 }
 
 pub fn CommandBus.project(bus: CommandBus) -> zonda.doc.Project { bus.project.clone() }
+
+/// Every Copy Doc's content by its `docs/...md` path.
+pub fn CommandBus.copy_docs(bus: CommandBus) -> Map<str, str> { bus.copy_docs.clone() }
+
+pub fn CommandBus.copy_doc_content(bus: CommandBus, path: str) -> Option<str> { bus.copy_docs.lookup(path) }
 
 pub fn CommandBus.revision(bus: CommandBus) -> u64 { bus.revision }
 
@@ -85,7 +114,7 @@ pub fn CommandBus.drop_oldest_undo_entries(mut bus: CommandBus, count: u64) -> u
 ///
 /// On success, increments `revision` by 1, pushes one undoable step, clears the redo stack,
 /// and returns the resulting `DocumentDiff`.
-/// On any validation or execution error, leaves `project`, `revision`, and both stacks unchanged.
+/// On any validation or execution error, leaves `project`, Copy Docs, `revision`, and both stacks unchanged.
 pub fn CommandBus.commit(
     mut bus: CommandBus,
     tx: zonda.proto.Transaction,
@@ -106,11 +135,12 @@ pub fn CommandBus.commit(
 
     let previous_updated_at = bus.project.updated_at.clone()
     let candidate = bus.project.clone()
+    let candidate_copy_docs = bus.copy_docs.clone()
     let forward_ops: Vec<zonda.proto.DiffOp> = Vec.with_capacity(tx.commands.len())
     let rev_inverses: Vec<zonda.proto.DiffOp> = Vec.with_capacity(tx.commands.len())
 
     for cmd in tx.commands {
-        let (fwd, inv) = apply_command(mut candidate, cmd)?
+        let (fwd, inv) = apply_command(mut candidate, mut candidate_copy_docs, cmd)?
         forward_ops.push(move fwd)
         rev_inverses.push(move inv)
     }
@@ -124,6 +154,7 @@ pub fn CommandBus.commit(
 
     candidate.updated_at = timestamp.clone()
     try { candidate.validate()? } catch { e => fail .Doc(e) }
+    validate_copy_docs_consistency(candidate, candidate_copy_docs)?
 
     let diff = zonda.proto.DocumentDiff {
         base_revision: bus.revision,
@@ -149,6 +180,7 @@ pub fn CommandBus.commit(
     entry.validate()?
 
     bus.project = move candidate
+    bus.copy_docs = move candidate_copy_docs
     bus.revision = next_revision
     bus.undo_stack.push(move entry)
     bus.redo_stack.clear()
@@ -178,11 +210,13 @@ pub fn CommandBus.undo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { 
 
     let inverse_ops = entry.resolved_inverse_ops()?
     let candidate = bus.project.clone()
+    let candidate_copy_docs = bus.copy_docs.clone()
     for op in inverse_ops {
-        apply_diff_op(mut candidate, op)?
+        apply_diff_op(mut candidate, mut candidate_copy_docs, op)?
     }
     candidate.updated_at = entry.previous_updated_at.clone()
     try { candidate.validate()? } catch { e => fail .Doc(e) }
+    validate_copy_docs_consistency(candidate, candidate_copy_docs)?
 
     let diff = zonda.proto.DocumentDiff {
         base_revision: bus.revision,
@@ -196,6 +230,7 @@ pub fn CommandBus.undo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { 
     let popped = try { bus.undo_stack.pop()? } catch { _ => fail .NothingToUndo }
     bus.redo_stack.push(move popped)
     bus.project = move candidate
+    bus.copy_docs = move candidate_copy_docs
     bus.revision = next_revision
     diff
 }
@@ -218,11 +253,13 @@ pub fn CommandBus.redo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { 
     }
 
     let candidate = bus.project.clone()
+    let candidate_copy_docs = bus.copy_docs.clone()
     for op in entry.forward_ops {
-        apply_diff_op(mut candidate, op)?
+        apply_diff_op(mut candidate, mut candidate_copy_docs, op)?
     }
     candidate.updated_at = entry.next_updated_at.clone()
     try { candidate.validate()? } catch { e => fail .Doc(e) }
+    validate_copy_docs_consistency(candidate, candidate_copy_docs)?
 
     let diff = zonda.proto.DocumentDiff {
         base_revision: bus.revision,
@@ -236,6 +273,7 @@ pub fn CommandBus.redo(mut bus: CommandBus) -> zonda.proto.DocumentDiff fails { 
     let popped = try { bus.redo_stack.pop()? } catch { _ => fail .NothingToRedo }
     bus.undo_stack.push(move popped)
     bus.project = move candidate
+    bus.copy_docs = move candidate_copy_docs
     bus.revision = next_revision
     diff
 }
