@@ -1,0 +1,653 @@
+// Translated acceptance & edge-case tests for `zonda.engine`:
+// - `crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs` (:179, split cases of :371)
+// - `crates/zonda-engine/tests/timeline_edit_edge_cases.rs` (split parts of :49)
+// - D3 refusal rules (shader transitions, caption tracks, unmodelled undo/redo history entries)
+// - History entry inverse omission, timestamp restoration, RevisionOverflow, CorruptHistory, and eviction.
+namespace zonda.engine
+
+priv fn default_transform() -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D {
+        x: 64.0f32,
+        y: 48.0f32,
+        scale_x: 1.0f32,
+        scale_y: 1.0f32,
+        rotation_deg: 0.0f32,
+    }
+}
+
+priv fn make_video_media(id: str, duration: Option<zonda.time.Ticks>) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.mp4",
+        sha256: "a".repeat(64),
+        size_bytes: 8_192,
+        width: 128,
+        height: 96,
+        duration,
+    }
+}
+
+priv fn make_image_media(id: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/$id.png",
+        sha256: "b".repeat(64),
+        size_bytes: 512,
+        width: 32,
+        height: 32,
+        duration: .None,
+    }
+}
+
+priv fn seed_timed_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new("V2 Timeline Edits", "2026-12-15T12:00:00Z")?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+    let three_secs = zonda.time.Ticks.from_seconds(3)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let rat_one = zonda.time.Rational.new(1, 1)?
+
+    project.media.insert("media-v1", make_video_media("media-v1", .Some(two_secs)))
+    project.media.insert("media-v2", make_video_media("media-v2", .Some(one_sec)))
+    project.media.insert("media-badge", make_image_media("media-badge"))
+
+    project.compositions.insert(
+        "comp-timed",
+        zonda.doc.Composition {
+            id: "comp-timed",
+            name: "Main Cut",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(10, 12, 16, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: three_secs,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-v1",
+                            name: "Video 1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-a",
+                                    name: "Clip A",
+                                    media_id: "media-v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: one_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: default_transform(),
+                                },
+                                zonda.doc.Clip {
+                                    id: "clip-b",
+                                    name: "Clip B",
+                                    media_id: "media-v2",
+                                    timeline_in: one_sec,
+                                    duration: one_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: default_transform(),
+                                },
+                            ],
+                        },
+                        zonda.doc.Track {
+                            id: "track-v2",
+                            name: "Video 2",
+                            kind: .Video,
+                            visible: true,
+                            clips: [],
+                        },
+                        zonda.doc.Track {
+                            id: "track-ov1",
+                            name: "Overlay 1",
+                            kind: .Overlay,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "clip-ov",
+                                    name: "Badge",
+                                    media_id: "media-badge",
+                                    timeline_in: half_sec,
+                                    duration: half_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: rat_one,
+                                    opacity: 1.0f32,
+                                    transform: default_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    project.compositions.insert(
+        "comp-static",
+        zonda.doc.Composition {
+            id: "comp-static",
+            name: "Poster",
+            body: .Static {
+                raw_pages: "[{\"id\":\"page-1\",\"name\":\"Page 1\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[]}]",
+            },
+        },
+    )
+    project
+}
+
+/// Evaluates the active video clip and exact source_time at tick `t` (matching `zonda-doc::eval`).
+priv fn video_eval_at(
+    project: zonda.doc.Project,
+    comp_id: str,
+    t: zonda.time.Ticks,
+) -> Option<(str, zonda.time.Ticks)> fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let .Some(comp) = project.compositions.lookup(comp_id) else { return .None }
+    let .Timed { timeline } = comp.body else { return .None }
+    for track in timeline.tracks {
+        if !(track.kind is .Video) || !track.visible { continue }
+        for clip in track.clips {
+            let range = clip.timeline_range()?
+            if range.contains(t) {
+                let offset = t.checked_sub(clip.timeline_in)?
+                let scaled = offset.checked_mul_rational(clip.playback_rate)?
+                let source_time = clip.source_in.checked_add(scaled)?
+                return .Some((clip.id.clone(), source_time))
+            }
+        }
+    }
+    .None
+}
+
+test "acceptance: split_clip preserves exact source continuity with zero dropped or duplicated ticks" {
+    let project = seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+
+    let split_tick = zonda.time.Ticks.new(352_800_000) // exact frame 15 @ 30fps (500ms)
+    let sample_ticks = [
+        zonda.time.ZERO,
+        zonda.time.Ticks.new(23_520_000),
+        zonda.time.Ticks.new(352_799_999),
+        split_tick,
+        zonda.time.Ticks.new(352_800_001),
+        zonda.time.Ticks.new(588_000_000),
+        zonda.time.Ticks.new(705_599_999),
+    ]
+    let before_sources: Vec<zonda.time.Ticks> = []
+    for t in sample_ticks {
+        let .Some((_, src)) = video_eval_at(bus.project(), "comp-timed", t)? else {
+            assert false
+            return ()
+        }
+        before_sources.push(src)
+    }
+
+    let tx = zonda.proto.Transaction.single(
+        "Split clip-a at 500ms",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            split_at: split_tick,
+            new_clip_id: "clip-a-right",
+            new_clip_name: .Some("Clip A Right"),
+        },
+    )?
+    let diff = bus.commit(tx, "2026-12-15T12:01:00Z")?
+    assert diff.revision == 1
+    assert diff.kind == .Commit
+    let after_split_json = bus.project().to_json_pretty()?
+    assert after_split_json != initial_json
+
+    // Every single tick resolves to the exact same source_time as before the split.
+    for idx in 0..sample_ticks.len() {
+        let t = sample_ticks[idx]
+        let .Some((clip_after, src_after)) = video_eval_at(bus.project(), "comp-timed", t)? else {
+            assert false
+            return ()
+        }
+        assert src_after == before_sources[idx]
+        if t < split_tick {
+            assert clip_after == "clip-a"
+        } else {
+            assert clip_after == "clip-a-right"
+        }
+    }
+
+    // Stored inverse_ops must be omitted for ClipSplit (derived deterministically).
+    let stack = bus.undo_stack()
+    assert stack.len() == 1
+    assert stack[0].inverse_ops.is_empty()
+    let stack_json = history_stack_to_json_pretty(stack)?
+    assert !stack_json.contains("\"inverse_ops\"")
+
+    // Undo restores byte-identical project and updated_at, and advances revision.
+    let undo_diff = bus.undo()?
+    assert undo_diff.kind == .Undo
+    assert undo_diff.base_revision == 1
+    assert undo_diff.revision == 2
+    assert bus.project().to_json_pretty()? == initial_json
+    assert bus.project().updated_at == "2026-12-15T12:00:00Z"
+
+    // Redo restores byte-identical post-split project and timestamp.
+    let redo_diff = bus.redo()?
+    assert redo_diff.kind == .Redo
+    assert redo_diff.base_revision == 2
+    assert redo_diff.revision == 3
+    assert bus.project().to_json_pretty()? == after_split_json
+    assert bus.project().updated_at == "2026-12-15T12:01:00Z"
+}
+
+test "acceptance: invalid split_clip edits reject atomically with zero partial mutation" {
+    let project = seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let two_secs = zonda.time.Ticks.from_seconds(2)?
+
+    // 1. Compound tx where command 1 is valid SplitClip and command 2 has duplicate new_clip_id -> full rollback.
+    let tx_rollback = zonda.proto.Transaction.new(
+        "Atomic rollback on duplicate id",
+        [
+            zonda.proto.Command.SplitClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                split_at: half_sec,
+                new_clip_id: "clip-a-2",
+                new_clip_name: .None,
+            },
+            zonda.proto.Command.SplitClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-b",
+                split_at: zonda.time.Ticks.from_millis(1500)?,
+                new_clip_id: "clip-a-2",
+                new_clip_name: .None,
+            },
+        ],
+    )?
+    let err1 = try bus.commit(tx_rollback, "2026-12-15T12:05:00Z")
+    assert err1 is .Err(.DuplicateId { kind: "clip", id: "clip-a-2" })
+    assert bus.revision() == 0
+    assert bus.undo_len() == 0
+    assert bus.project().to_json_pretty()? == initial_json
+
+    // 2. Out-of-range split points (at clip start, at clip end, past clip end).
+    for bad_split in [zonda.time.ZERO, one_sec, two_secs] {
+        let tx = zonda.proto.Transaction.single(
+            "Bad split point",
+            zonda.proto.Command.SplitClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                split_at: bad_split,
+                new_clip_id: "clip-x",
+                new_clip_name: .None,
+            },
+        )?
+        let err = try bus.commit(tx, "2026-12-15T12:05:01Z")
+        assert err is .Err(.InvalidTimelineEdit { .. })
+    }
+
+    // 3. Split targeting static composition must fail with InvalidTimelineEdit.
+    let tx_static = zonda.proto.Transaction.single(
+        "Split static comp",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-static",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            split_at: half_sec,
+            new_clip_id: "clip-s",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus.commit(tx_static, "2026-12-15T12:05:02Z")) is .Err(.InvalidTimelineEdit { .. })
+
+    // 4. Missing composition, track, clip -> NotFound.
+    let tx_no_comp = zonda.proto.Transaction.single(
+        "Missing comp",
+        zonda.proto.Command.SplitClip {
+            composition_id: "no-comp",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            split_at: half_sec,
+            new_clip_id: "clip-x",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus.commit(tx_no_comp, "2026-12-15T12:05:03Z")) is .Err(.NotFound { kind: "composition", .. })
+
+    let tx_no_track = zonda.proto.Transaction.single(
+        "Missing track",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "no-track",
+            clip_id: "clip-a",
+            split_at: half_sec,
+            new_clip_id: "clip-x",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus.commit(tx_no_track, "2026-12-15T12:05:04Z")) is .Err(.NotFound { kind: "track", .. })
+
+    let tx_no_clip = zonda.proto.Transaction.single(
+        "Missing clip",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "no-clip",
+            split_at: half_sec,
+            new_clip_id: "clip-x",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus.commit(tx_no_clip, "2026-12-15T12:05:05Z")) is .Err(.NotFound { kind: "clip", .. })
+
+    // Zero partial mutation after all failed commits.
+    assert bus.revision() == 0
+    assert bus.undo_len() == 0
+    assert bus.project().to_json_pretty()? == initial_json
+}
+
+test "edge case: rational playback_rate enforces exact split alignment and source bounds" {
+    let project = zonda.doc.Project.new("Rational Edge", "2026-12-15T12:00:00Z")?
+    let media_dur = zonda.time.Ticks.new(100)
+    let timeline_dur = zonda.time.Ticks.new(1_000)
+    project.media.insert("v1", make_video_media("v1", .Some(media_dur)))
+
+    let clip = zonda.doc.Clip {
+        id: "c1",
+        name: "Slow Mo",
+        media_id: "v1",
+        timeline_in: zonda.time.ZERO,
+        duration: zonda.time.Ticks.new(300), // 300 * (1/3) = 100 == media_dur
+        source_in: zonda.time.ZERO,
+        playback_rate: zonda.time.Rational.new(1, 3)?,
+        opacity: 1.0f32,
+        transform: default_transform(),
+    }
+    assert clip.source_out()? == zonda.time.Ticks.new(100)
+
+    project.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Slow Mo",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: timeline_dur,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t1",
+                            name: "V1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [move clip],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+
+    let bus = CommandBus.new(move project)?
+
+    // Split at non-multiple of 3 (100 * 1/3 is fractional) -> rejected for exact tick continuity.
+    let tx_bad_split = zonda.proto.Transaction.single(
+        "Fractional split",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp",
+            track_id: "t1",
+            clip_id: "c1",
+            split_at: zonda.time.Ticks.new(100),
+            new_clip_id: "c2",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus.commit(tx_bad_split, "2026-12-15T12:01:02Z")) is .Err(.InvalidTimelineEdit { .. })
+
+    // Split at exact multiple of 3 (150 * 1/3 = 50) -> succeeds with exact continuity!
+    let tx_good_split = zonda.proto.Transaction.single(
+        "Exact rational split",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp",
+            track_id: "t1",
+            clip_id: "c1",
+            split_at: zonda.time.Ticks.new(150),
+            new_clip_id: "c2",
+            new_clip_name: .None,
+        },
+    )?
+    let _ = bus.commit(tx_good_split, "2026-12-15T12:01:03Z")?
+
+    for tick in [149i64, 150, 151, 152, 153] {
+        let .Some((_, src)) = video_eval_at(bus.project(), "comp", zonda.time.Ticks.new(tick))? else {
+            assert false
+            return ()
+        }
+        assert src == zonda.time.Ticks.new(tick / 3)
+    }
+
+    // Now test SourceBoundsOutOfRange when right half spans zero source ticks:
+    // clip with duration=5 and rate=1/3 split at 3 -> left=3 (1 source tick), right=2 (floor(2/3)=0!).
+    let p2 = zonda.doc.Project.new("Tiny Tail", "2026-12-15T12:00:00Z")?
+    p2.media.insert("v1", make_video_media("v1", .Some(zonda.time.Ticks.new(100))))
+    p2.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Tiny",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 64,
+                    height: 64,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: zonda.time.Ticks.new(100),
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "t1",
+                            name: "V1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "c1",
+                                    name: "Slow",
+                                    media_id: "v1",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: zonda.time.Ticks.new(5),
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: zonda.time.Rational.new(1, 3)?,
+                                    opacity: 1.0f32,
+                                    transform: default_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    let bus2 = CommandBus.new(move p2)?
+    let tx_zero_tail = zonda.proto.Transaction.single(
+        "Zero source right half",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp",
+            track_id: "t1",
+            clip_id: "c1",
+            split_at: zonda.time.Ticks.new(3),
+            new_clip_id: "c2",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus2.commit(tx_zero_tail, "2026-12-15T12:01:04Z")) is .Err(.SourceBoundsOutOfRange { clip_id: "c2", .. })
+}
+
+test "D3 refusals: shader transitions, caption tracks, and unmodelled undo/redo entries fail with Unsupported unchanged" {
+    // 1. Composition with shader transitions refused with Unsupported.
+    let proj_shader = seed_timed_project()?
+    proj_shader.ext.insert(
+        zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(),
+        "{\"schema_version\":1,\"transitions\":{\"comp-timed\":[{\"id\":\"tr-1\"}]}}",
+    )
+    let shader_before = proj_shader.to_json_pretty()?
+    let bus_shader = CommandBus.new(move proj_shader)?
+    let tx_shader = zonda.proto.Transaction.single(
+        "Split under shader transition",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            split_at: zonda.time.Ticks.from_millis(500)?,
+            new_clip_id: "clip-a-r",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus_shader.commit(tx_shader, "2026-12-15T12:01:00Z")) is .Err(.Unsupported { .. })
+    assert bus_shader.revision() == 0
+    assert bus_shader.project().to_json_pretty()? == shader_before
+
+    // 2. Split on a caption track refused with Unsupported.
+    let proj_cap = seed_timed_project()?
+    proj_cap.transcripts.insert("tr-1", "{\"id\":\"tr-1\"}")
+    let tl_cap = find_timeline(proj_cap, "comp-timed")?
+    tl_cap.tracks.push(zonda.doc.Track {
+        id: "track-cap1",
+        name: "Captions",
+        kind: .Caption,
+        visible: true,
+        clips: [
+            zonda.doc.Clip {
+                id: "clip-cap",
+                name: "Subs",
+                media_id: "tr-1",
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.from_seconds(1)?,
+                source_in: zonda.time.ZERO,
+                playback_rate: zonda.time.Rational.new(1, 1)?,
+                opacity: 1.0f32,
+                transform: default_transform(),
+            },
+        ],
+    })
+    replace_timeline(mut proj_cap, "comp-timed", move tl_cap)?
+    let cap_before = proj_cap.to_json_pretty()?
+    let bus_cap = CommandBus.new(move proj_cap)?
+    let tx_cap = zonda.proto.Transaction.single(
+        "Split caption clip",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "track-cap1",
+            clip_id: "clip-cap",
+            split_at: zonda.time.Ticks.from_millis(500)?,
+            new_clip_id: "clip-cap-r",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus_cap.commit(tx_cap, "2026-12-15T12:01:00Z")) is .Err(.Unsupported { .. })
+    assert bus_cap.revision() == 0
+    assert bus_cap.project().to_json_pretty()? == cap_before
+
+    // 3. Undoing (or redoing) an entry with unmodelled DiffOp fails with Unsupported naming the entry label,
+    //    leaves everything unchanged, AND survives Blood commits above it byte for byte.
+    let proj_raw = seed_timed_project()?
+    let raw_before = proj_raw.to_json_pretty()?
+    let raw_op_json = "{\"op\":\"page_renamed\",\"composition_id\":\"comp-static\",\"page_id\":\"page-1\",\"old_name\":\"Page 1\",\"new_name\":\"Cover\"}"
+    let raw_entry = HistoryEntry {
+        label: "Rename cover page",
+        forward_ops: [zonda.proto.DiffOp.Raw { op: "page_renamed", raw_json: raw_op_json }],
+        inverse_ops: [],
+        previous_updated_at: "2026-12-15T11:59:00Z",
+        next_updated_at: "2026-12-15T12:00:00Z",
+    }
+    let bus_raw = CommandBus.from_parts(move proj_raw, 1, [raw_entry.clone()], [raw_entry.clone()])?
+    let undo_err = try bus_raw.undo()
+    match undo_err {
+        .Err(.Unsupported { reason }) => assert reason.contains("Rename cover page"),
+        _ => assert false,
+    }
+    assert bus_raw.revision() == 1
+    assert bus_raw.undo_len() == 1
+    assert bus_raw.redo_len() == 1
+    assert bus_raw.project().to_json_pretty()? == raw_before
+
+    let redo_err = try bus_raw.redo()
+    match redo_err {
+        .Err(.Unsupported { reason }) => assert reason.contains("Rename cover page"),
+        _ => assert false,
+    }
+    assert bus_raw.revision() == 1
+    assert bus_raw.undo_len() == 1
+    assert bus_raw.redo_len() == 1
+
+    // Committing a Blood split above the unmodelled entry succeeds, preserves the raw entry, and can be undone!
+    let tx_ok = zonda.proto.Transaction.single(
+        "Blood split on top",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            split_at: zonda.time.Ticks.from_millis(500)?,
+            new_clip_id: "clip-a-r",
+            new_clip_name: .None,
+        },
+    )?
+    let _ = bus_raw.commit(tx_ok, "2026-12-15T12:01:00Z")?
+    assert bus_raw.undo_len() == 2
+    assert bus_raw.undo_stack()[0] == raw_entry
+    assert bus_raw.redo_len() == 0
+    // Undoing the Blood split works, then undoing the underlying raw entry fails cleanly with Unsupported.
+    let _ = bus_raw.undo()?
+    assert bus_raw.project().to_json_pretty()? == raw_before
+    assert (try bus_raw.undo()) is .Err(.Unsupported { .. })
+}
+
+test "NothingToUndo, NothingToRedo, RevisionOverflow, and CorruptHistory invariants" {
+    let proj = seed_timed_project()?
+    let bus = CommandBus.new(move proj)?
+    assert (try bus.undo()) is .Err(.NothingToUndo)
+    assert (try bus.redo()) is .Err(.NothingToRedo)
+
+    // Revision overflow at u64::MAX.
+    let proj_max = seed_timed_project()?
+    let bus_max = CommandBus.from_parts(move proj_max, std.u64.MAX, [], [])?
+    let tx = zonda.proto.Transaction.single(
+        "Overflow rev",
+        zonda.proto.Command.SplitClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            split_at: zonda.time.Ticks.from_millis(500)?,
+            new_clip_id: "clip-a-r",
+            new_clip_name: .None,
+        },
+    )?
+    assert (try bus_max.commit(tx, "2026-12-15T12:01:00Z")) is .Err(.RevisionOverflow)
+    assert bus_max.revision() == std.u64.MAX
+
+    // Non-empty stacks at revision 0 -> CorruptHistory.
+    let proj_corrupt = seed_timed_project()?
+    let dummy_entry = HistoryEntry {
+        label: "Bad",
+        forward_ops: [zonda.proto.DiffOp.Raw { op: "x", raw_json: "{\"op\":\"x\"}" }],
+        inverse_ops: [],
+        previous_updated_at: "2026-12-15T11:59:00Z",
+        next_updated_at: "2026-12-15T12:00:00Z",
+    }
+    assert (try CommandBus.from_parts(move proj_corrupt, 0, [move dummy_entry], [])) is .Err(.CorruptHistory { .. })
+}
