@@ -1,0 +1,118 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_chat_late_events.rs` (`3b04b1d`):
+/// events that arrive after their turn has ended change neither that turn nor the one that runs now.
+namespace zonda_ui.panels.chat
+
+priv const LATE_THREAD: str = "thread-late"
+
+priv fn late_say(text: str) -> zonda.acp.AgentEvent {
+    .MessageChunk { text: text.clone() }
+}
+
+priv fn late_end(stop_reason: zonda.acp.StopReason) -> zonda.acp.AgentEvent {
+    .TurnCompleted { stop_reason }
+}
+
+priv fn late_call(id: str) -> zonda.acp.AgentEvent {
+    .ToolCall(zonda.acp.ToolCallStep {
+        tool_call_id: id.clone(),
+        title: "Step $id",
+        kind: .None,
+        status: .InProgress,
+        raw_input: .None,
+    })
+}
+
+priv fn late_events() -> Vec<zonda.acp.AgentEvent> {
+    let parsed = try std.json.Value.parse("\"late\"")
+    let raw_out: Option<std.json.Value> = match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    [
+        late_say(" Late."),
+        .ThoughtChunk { text: "Late thought." },
+        late_call("late"),
+        .ToolCallUpdate(zonda.acp.ToolCallUpdate {
+            tool_call_id: "a",
+            title: .Some("Renamed late"),
+            status: .Some(.Failed),
+            raw_output: raw_out,
+        }),
+        late_end(.EndTurn),
+        late_end(.Cancelled),
+        .TurnFailed { error: "late failure" },
+    ]
+}
+
+priv fn late_saved_thread(statuses: [(str, str)]) -> zonda.chats.ChatThread fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"id\":\"${LATE_THREAD}\",\"project_dir\":\"/projects/late\",\"profile\":\"mock\",\"created_at\":\"2026-12-22T10:00:00Z\",\"updated_at\":\"2026-12-22T10:00:00Z\",\"turns\":[")
+    for idx in 0..statuses.len {
+        if idx > 0 { out.push_byte(',') }
+        let (st, sr) = statuses[idx]
+        let n = idx + 1u64
+        out.push_str("{\"turn_id\":\"turn-${n}\",\"turn_index\":${n},\"prompt\":\"Go\",\"assistant_text\":\"One. Two.\",\"thought_text\":\"Hm.\",\"steps\":[{\"tool_call_id\":\"a\",\"title\":\"Step a\",\"status\":\"completed\",\"text_offset\":4}],\"status\":\"${st}\",\"stop_reason\":\"${sr}\",\"started_at\":\"2026-12-22T10:00:00Z\",\"completed_at\":\"2026-12-22T10:00:09Z\"}")
+    }
+    out.push_str("]}")
+    std.json.decode<zonda.chats.ChatThread>(out.into_str_lossy())?
+}
+
+test "chat_late_events: late events do not change a turn loaded as finished" {
+    let statuses: Vec<(str, str)> = [
+        ("completed", "end_turn"),
+        ("cancelled", "cancelled"),
+        ("failed", "error"),
+    ]
+    let thread = late_saved_thread(statuses.view_of())?
+    let pane = new_chat_pane(.Mock)
+    pane.select_loaded_thread(thread.clone())
+    for turn in thread.turns {
+        let evs = late_events()
+        for idx in 0..evs.len() {
+            let _ = pane.apply_agent_event(LATE_THREAD, turn.turn_id, idx + 10u64, evs[idx].clone())
+            assert pane.active_thread() == .Some(thread.clone())
+        }
+    }
+    assert pane_chat_error(pane) == .None
+    assert !pane_is_turn_running(pane)
+}
+
+test "chat_late_events: late events do not change a turn that ended on screen" {
+    let pane = new_chat_pane(.Mock)
+    pane.select_loaded_thread(late_saved_thread([])?)
+    pane.begin_optimistic_turn(LATE_THREAD, "turn-1", 1u64, "Go", "")
+    let initial: Vec<zonda.acp.AgentEvent> = [late_say("One."), late_call("a"), late_end(.EndTurn)]
+    for idx in 0..initial.len() {
+        assert pane.apply_agent_event(LATE_THREAD, "turn-1", idx + 1u64, initial[idx].clone())
+    }
+    let .Some(ended) = pane.active_thread() else { assert false; return }
+    assert ended.turns[0].status == .Completed
+    let evs = late_events()
+    for idx in 0..evs.len() {
+        let _ = pane.apply_agent_event(LATE_THREAD, "turn-1", idx + 4u64, evs[idx].clone())
+        assert pane.active_thread() == .Some(ended.clone())
+    }
+    assert pane_chat_error(pane) == .None
+}
+
+test "chat_late_events: late events of an old turn leave the running one alone" {
+    let statuses: Vec<(str, str)> = [("completed", "end_turn")]
+    let pane = new_chat_pane(.Mock)
+    pane.select_loaded_thread(late_saved_thread(statuses.view_of())?)
+    pane.begin_optimistic_turn(LATE_THREAD, "turn-2", 2u64, "Next", "")
+    assert pane.apply_agent_event(LATE_THREAD, "turn-2", 1u64, late_say("New."))
+    pane.set_cancel_requested(true)
+    let .Some(before) = pane.active_thread() else { assert false; return }
+
+    let evs = late_events()
+    for idx in 0..evs.len() {
+        let _ = pane.apply_agent_event(LATE_THREAD, "turn-1", idx + 10u64, evs[idx].clone())
+        assert pane.active_thread() == .Some(before.clone())
+        assert pane_cancel_requested(pane)
+    }
+    assert pane_is_turn_running(pane)
+    assert pane_chat_error(pane) == .None
+    assert pane.apply_agent_event(LATE_THREAD, "turn-2", 2u64, late_end(.Cancelled))
+    assert !pane_is_turn_running(pane)
+    assert !pane_cancel_requested(pane)
+}

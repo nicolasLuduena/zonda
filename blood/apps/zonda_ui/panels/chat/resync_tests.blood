@@ -1,0 +1,342 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_chat_live_snapshot_pane.rs`,
+/// `crates/zonda-ui/tests/chat_unreadable_count.rs`, and the state/resync contract of
+/// `crates/zonda-ui/tests/acceptance_chat_resync_headless.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+priv const LIVE_A: str = "thread-a"
+priv const LIVE_B: str = "thread-b"
+priv const LIVE_TURN: str = "turn-1"
+
+priv fn live_say(text: str) -> zonda.acp.AgentEvent {
+    .MessageChunk { text: text.clone() }
+}
+
+priv fn live_call(id: str) -> zonda.acp.AgentEvent {
+    let parsed = try std.json.Value.parse("{\"id\":${std.json.encode(id)}}")
+    let raw: Option<std.json.Value> = match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    .ToolCall(zonda.acp.ToolCallStep {
+        tool_call_id: id.clone(),
+        title: "Step $id",
+        kind: .None,
+        status: .InProgress,
+        raw_input: raw,
+    })
+}
+
+priv fn live_update(id: str) -> zonda.acp.AgentEvent {
+    let parsed = try std.json.Value.parse("{\"ok\":true}")
+    let raw: Option<std.json.Value> = match parsed {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+    .ToolCallUpdate(zonda.acp.ToolCallUpdate {
+        tool_call_id: id.clone(),
+        title: .None,
+        status: .Some(.Completed),
+        raw_output: raw,
+    })
+}
+
+priv fn live_stream() -> Vec<zonda.acp.AgentEvent> {
+    [
+        live_say("Primero «reviso» "),
+        .ThoughtChunk { text: "Hm." },
+        live_say("todo ✓."),
+        live_call("a"),
+        live_call("b"),
+        live_update("a"),
+        live_say(" Then"),
+        live_say(" this."),
+        live_call("c"),
+        live_update("b"),
+        live_say(" Done."),
+        live_update("c"),
+    ]
+}
+
+priv fn live_empty_thread(id: str) -> zonda.chats.ChatThread fails { std.json.Bad } {
+    std.json.decode<zonda.chats.ChatThread>(
+        "{\"schema_version\":1,\"id\":\"${id}\",\"project_dir\":\"/projects/live\",\"profile\":\"mock\",\"created_at\":\"2026-12-22T10:00:00Z\",\"updated_at\":\"2026-12-22T10:00:00Z\",\"turns\":[]}"
+    )?
+}
+
+priv fn live_feed(mut pane: ChatPaneState, from_seq: u64, upto_seq: u64) {
+    let events = live_stream()
+    let seq = from_seq
+    while seq <= upto_seq {
+        let _ = pane.apply_agent_event(LIVE_A, LIVE_TURN, seq, events[seq - 1u64].clone())
+        seq += 1u64
+    }
+}
+
+priv fn live_watching(upto: u64) -> ChatPaneState fails { std.json.Bad } {
+    let pane = new_chat_pane(.Mock)
+    pane.select_loaded_thread(live_empty_thread(LIVE_A)?)
+    pane.begin_optimistic_turn(LIVE_A, LIVE_TURN, 1u64, "Go", "")
+    if upto >= 1u64 {
+        live_feed(mut pane, 1u64, upto)
+    }
+    pane
+}
+
+priv fn live_daemon_copy(upto: u64) -> zonda.chats.ChatThread fails { std.json.Bad } {
+    let pane = live_watching(upto)?
+    let .Some(t) = pane.active_thread() else {
+        assert false
+        return live_empty_thread(LIVE_A)?
+    }
+    t
+}
+
+priv fn live_turn(pane: ChatPaneState) -> zonda.chats.ChatTurn {
+    let .Some(thread) = pane.active_thread() else {
+        assert false
+        return zonda.chats.ChatTurn {
+            turn_id: "",
+            turn_index: 0u64,
+            prompt: "",
+            assistant_text: "",
+            status: .Failed,
+            started_at: "",
+        }
+    }
+    assert thread.id == LIVE_A
+    assert thread.turns.len() == 1
+    thread.turns[0].clone()
+}
+
+priv fn resync_desk(project_dir: str) -> zonda_ui.Desk fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    let proj = zonda.doc.Project.new("Resync", "2026-12-22T00:00:00Z")?
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: project_dir.clone(),
+        revision: 1u64,
+        project: move proj,
+    })
+    desk
+}
+
+test "chat_resync: a running turn is taken over at any point of its stream" {
+    let all = live_stream().len()
+    let whole = live_daemon_copy(all)?
+    for at in 0u64..all + 1u64 {
+        let start = if at > 3u64 { at - 3u64 } else { 1u64 }
+        for first in start..at + 2u64 {
+            let pane = new_chat_pane(.Mock)
+            pane.select_loaded_thread(live_empty_thread(LIVE_B)?)
+            let snap = live_daemon_copy(at)?
+            pane.apply_thread_snapshot(snap.clone(), .Some(at))
+            assert live_turn(pane) == snap.turns[0]
+            assert pane_is_turn_running(pane)
+            live_feed(mut pane, first, all)
+            assert live_turn(pane) == whole.turns[0]
+        }
+    }
+}
+
+test "chat_resync: going to another chat and back keeps the whole turn" {
+    let all = live_stream().len()
+    let pairs: Vec<(u64, u64)> = [
+        (0u64, 0u64),
+        (0u64, 5u64),
+        (4u64, 4u64),
+        (4u64, 9u64),
+        (3u64, all),
+    ]
+    for (left, back) in pairs {
+        let pane = live_watching(left)?
+        let thread_b = live_empty_thread(LIVE_B)?
+        pane.apply_thread_snapshot(thread_b.clone(), .None)
+        assert !pane_is_turn_running(pane)
+        if left + 1u64 <= back {
+            live_feed(mut pane, left + 1u64, back)
+        }
+        assert pane.active_thread() == .Some(thread_b)
+        pane.apply_thread_snapshot(live_daemon_copy(back)?, .Some(back))
+        if back + 1u64 <= all {
+            live_feed(mut pane, back + 1u64, all)
+        }
+        assert live_turn(pane) == live_daemon_copy(all)?.turns[0]
+    }
+}
+
+test "chat_resync: a snapshot older than the screen takes nothing back" {
+    let all = live_stream().len()
+    for at in 0u64..9u64 {
+        let pane = live_watching(8u64)?
+        pane.apply_thread_snapshot(live_daemon_copy(at)?, .Some(at))
+        assert live_turn(pane) == live_daemon_copy(8u64)?.turns[0]
+        live_feed(mut pane, 9u64, all)
+        assert live_turn(pane) == live_daemon_copy(all)?.turns[0]
+    }
+
+    let pane = live_watching(all)?
+    assert pane.apply_agent_event(LIVE_A, LIVE_TURN, all + 1u64, .TurnCompleted { stop_reason: .EndTurn })
+    let ended = live_turn(pane)
+    pane.apply_thread_snapshot(live_daemon_copy(6u64)?, .Some(6u64))
+    assert live_turn(pane) == ended
+    assert !pane_is_turn_running(pane)
+}
+
+test "chat_resync: a newer snapshot fills in events the pane missed" {
+    let all = live_stream().len()
+    let pane = live_watching(3u64)?
+    pane.set_cancel_requested(true)
+    pane.apply_thread_snapshot(live_daemon_copy(7u64)?, .Some(7u64))
+    assert live_turn(pane) == live_daemon_copy(7u64)?.turns[0]
+    assert pane_cancel_requested(pane)
+    live_feed(mut pane, 5u64, all)
+    assert live_turn(pane) == live_daemon_copy(all)?.turns[0]
+}
+
+test "chat_resync: a finished turn replaces the one on screen and frees the chat" {
+    let all = live_stream().len()
+    let finished = live_daemon_copy(all)?
+    finished.turns[0].status = .Failed
+    finished.turns[0].stop_reason = .Some(.Error)
+    finished.turns[0].error = .Some("interrupted")
+    finished.turns[0].completed_at = .Some("2026-12-22T10:00:09Z")
+
+    let pane = live_watching(5u64)?
+    pane.set_cancel_requested(true)
+    pane.apply_thread_snapshot(finished.clone(), .None)
+    assert live_turn(pane) == finished.turns[0]
+    assert !pane_is_turn_running(pane)
+    assert !pane_cancel_requested(pane)
+    live_feed(mut pane, 6u64, all)
+    assert live_turn(pane) == finished.turns[0]
+
+    // The next turn counts its events from one again.
+    pane.begin_optimistic_turn(LIVE_A, "turn-2", 2u64, "Next", "")
+    assert pane.apply_agent_event(LIVE_A, "turn-2", 1u64, live_say("New."))
+    let .Some(thread) = pane.active_thread() else { assert false; return }
+    assert thread.turns[0] == finished.turns[0]
+    assert thread.turns[1].assistant_text == "New."
+}
+
+test "chat_resync: panel hear resyncs on missed events, sequence gaps, cancel ack, and failed list refresh" {
+    let dir = "/projects/live"
+    let desk = resync_desk(dir)?
+    let out = zonda_ui.Out.new()
+    let s = State {}
+    s.pane.select_loaded_thread(live_empty_thread(LIVE_A)?)
+    s.pane.begin_optimistic_turn(LIVE_A, LIVE_TURN, 1u64, "Go", "")
+
+    // 1. Sequence 1 arrives normally via WS Live event -> no refresh requested.
+    let ev1 = zonda.acp.AgentEvent.MessageChunk { text: "One." }
+    hear(mut s, .Live {
+        event: .AgentEvent {
+            project_dir: dir.clone(),
+            thread_id: LIVE_A,
+            turn_id: LIVE_TURN,
+            sequence: 1u64,
+            event_json: ev1.encode_json(),
+        },
+    }, desk, mut out)
+    assert s.refresh_pending is .None
+
+    // 2. Sequence 3 arrives (gap: seq 2 missed) -> triggers deduplicated refresh request!
+    let ev3 = zonda.acp.AgentEvent.MessageChunk { text: "Three." }
+    hear(mut s, .Live {
+        event: .AgentEvent {
+            project_dir: dir.clone(),
+            thread_id: LIVE_A,
+            turn_id: LIVE_TURN,
+            sequence: 3u64,
+            event_json: ev3.encode_json(),
+        },
+    }, desk, mut out)
+    assert s.refresh_pending == .Some(LIVE_A)
+
+    // A second EventsMissed while refresh is already pending does not double-send.
+    hear(mut s, .EventsMissed, desk, mut out)
+    assert s.refresh_pending == .Some(LIVE_A)
+
+    // 3. Refresh answer arrives with complete daemon copy -> replaces missed content & clears pending.
+    let daemon_whole = live_daemon_copy(live_stream().len())?
+    daemon_whole.turns[0].status = .Completed
+    daemon_whole.turns[0].stop_reason = .Some(.EndTurn)
+    let refresh_body = "{\"project_dir\":${std.json.encode(dir)},\"thread\":${std.json.encode(daemon_whole)}}"
+    hear(mut s, .Answer { tag: TAG_REFRESH, result: .Ok(refresh_body) }, desk, mut out)
+    assert s.refresh_pending is .None
+    assert !pane_is_turn_running(s.pane)
+    assert live_turn(s.pane) == daemon_whole.turns[0]
+
+    // 4. Cancel ack with cancelled=false clears cancel_requested and triggers refresh.
+    s.pane.set_cancel_requested(true)
+    let cancel_body = "{\"project_dir\":${std.json.encode(dir)},\"thread_id\":\"${LIVE_A}\",\"cancelled\":false}"
+    hear(mut s, .Answer { tag: TAG_CANCEL, result: .Ok(cancel_body) }, desk, mut out)
+    assert !pane_cancel_requested(s.pane)
+    assert s.refresh_pending == .Some(LIVE_A)
+
+    // 5. List answer populates threads; a subsequent failed list refresh keeps existing threads on screen.
+    let list_ok = "{\"project_dir\":${std.json.encode(dir)},\"threads\":[{\"id\":\"thread-a\",\"profile\":\"mock\",\"title\":\"A\",\"turn_count\":1,\"created_at\":\"2026-12-22T10:00:00Z\",\"updated_at\":\"2026-12-22T10:00:00Z\"},{\"id\":\"thread-b\",\"profile\":\"mock\",\"title\":\"B\",\"turn_count\":1,\"created_at\":\"2026-12-22T10:00:00Z\",\"updated_at\":\"2026-12-22T10:00:00Z\"}],\"unreadable\":[],\"more_unreadable\":0}"
+    hear(mut s, .Answer { tag: TAG_LIST, result: .Ok(list_ok) }, desk, mut out)
+    assert pane_threads(s.pane).len == 2
+    hear(mut s, .Answer { tag: TAG_LIST, result: .Err("refused by the test") }, desk, mut out)
+    assert pane_threads(s.pane).len == 2
+
+    // 6. PermissionRequest via WS sets waits_for_answer; Disconnected clears it and ends running turn.
+    assert !waits_for_answer(s)
+    hear(mut s, .Live {
+        event: .PermissionRequest {
+            project_dir: dir.clone(),
+            thread_id: LIVE_A,
+            turn_id: "turn-2",
+            request_json: "{\"request_id\":\"perm-9\",\"tool_call_id\":\"tc-9\",\"options\":[{\"option_id\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}",
+        },
+    }, desk, mut out)
+    assert waits_for_answer(s)
+    desk.status = .Disconnected { reason: "lost" }
+    hear(mut s, .Disconnected, desk, mut out)
+    assert !waits_for_answer(s)
+    assert s.refresh_pending is .None
+
+    // 7. TurnReceiptUpdated via WS attaches snapshot_link and diff_summary.
+    let link_json = "{\"pre_snapshot_id\":\"s0\",\"post_snapshot_id\":\"s1\",\"pre_revision\":1,\"post_revision\":2}"
+    let diff_json = "{\"layers\":{\"added\":[\"l1\"]}}"
+    hear(mut s, .Live {
+        event: .TurnReceiptUpdated {
+            project_dir: dir,
+            thread_id: LIVE_A,
+            turn_id: LIVE_TURN,
+            snapshot_link_json: link_json,
+            diff_summary_json: diff_json,
+        },
+    }, desk, mut out)
+    assert live_turn(s.pane).snapshot_link is .Some(sl) && sl.post_snapshot_id == "s1"
+}
+
+test "chat_unreadable_count: every unreadable chat is counted even past the listing cap" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u9_unreadable")?
+        defer { let _ = try tmp.close() }
+        let proj_dir = std.path.join(tmp.path(), "Flood")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        let chats_dir = std.path.join(proj_dir, ".zonda/chats")
+        std.sys.Fs.make_dir_all(chats_dir)?
+        for n in 0u64..130u64 {
+            let file = std.path.join(chats_dir, "bad-${n}.json")
+            std.sys.write_text(file, "{")?
+        }
+
+        let store = zonda.chats.ChatStore.new(proj_dir)?
+        let scan = store.scan_threads()?
+        assert scan.unreadable.len() + scan.more_unreadable == 130u64
+        assert scan.more_unreadable > 0u64
+
+        // Wire round-trip into ChatPaneState via decode_chat_listing_response + set_listing.
+        let wire = "{\"project_dir\":${std.json.encode(proj_dir)},\"threads\":${std.json.encode(scan.threads)},\"unreadable\":${std.json.encode(scan.unreadable)},\"more_unreadable\":${scan.more_unreadable}}"
+        let listing = decode_chat_listing_response(wire)?
+        assert listing.unreadable.len() + listing.more_unreadable == 130u64
+        assert listing.more_unreadable > 0u64
+
+        let pane = new_chat_pane(.Mock)
+        pane.set_listing(move listing)
+        assert pane_unreadable_chat_count(pane) == 130u64
+        assert pane_unreadable_chats(pane).len == 100u64
+    }
+}

@@ -1,12 +1,59 @@
 /// The agent chat: what happened (U9), the composer (U9b), turns, previews and permissions (U10).
-/// Not built yet (U9). README.md, "Panels", says how to fill this in.
+/// U9 provides the full state machine, preview validation/cache, and event reducer; views remain
+/// stubs until U9b and U10.
 namespace zonda_ui.panels.chat
 
-@derive(Copy)
-pub struct State {}
+pub const TAG_LIST: str = "chat-list"
+pub const TAG_GET: str = "chat-get"
+pub const TAG_REFRESH: str = "chat-refresh"
+pub const TAG_CANCEL: str = "chat-cancel"
+pub const TAG_PERMISSION: str = "chat-permission"
 
-@derive(Copy)
-pub enum Msg { Nothing }
+pub struct State {
+    pub pane: ChatPaneState = ChatPaneState {}
+    pub preview_cache: BoundedPreviewCache<Vec<u8>> = BoundedPreviewCache.new(64u64, 128u64)
+    /// Thread currently being re-read from the daemon, so at most one refresh runs at a time.
+    pub refresh_pending: Option<str> = .None
+}
+
+pub enum Msg {
+    Nothing
+    SelectProfile(zonda.chats.AgentProfileKind)
+    SelectThread(str)
+    NewThread
+    RefreshList
+    ToggleStep(str)
+    CancelTurn
+    CheckAgent { profile: zonda.chats.AgentProfileKind, force: bool }
+    InstallAgent(zonda.chats.AgentProfileKind)
+    AgentStatusChecked {
+        profile: zonda.chats.AgentProfileKind
+        status: ChatAgentStatus
+        session_config: Option<zonda.acp.SessionConfigState>
+        prompt_capabilities: Option<zonda.acp.PromptCapabilities>
+    }
+    SetActiveSkills(Vec<ActiveSkillBadge>)
+    SelectConfigChoice { option_id: str, value: str }
+    SetFallbackPolicy(zonda.acp.FallbackPermissionPolicy)
+    StageLocalFiles(Vec<str>)
+    StageProjectAsset(ProjectAttachableAsset)
+    RemoveAttachment(u64)
+    ClearAttachments
+    RestorePendingAttachments(Vec<StagedChatAttachment>)
+    SetDropHovered(bool)
+    AnswerPermission { thread_id: str, request_id: str, option_id: Option<str> }
+    BeginOptimisticTurn {
+        thread_id: str
+        turn_id: str
+        turn_index: u64
+        prompt: str
+        started_at: str
+        attachments: Vec<zonda.chats.ChatAttachmentRecord>
+    }
+    SyncThreadProfile(zonda.chats.AgentProfileKind)
+    SubmitPrompt(str)
+    PreviewResult(ChatPreviewResult)
+}
 
 pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
     v.col("slot-chat-acp-body", ui.Box { w: .Fill, h: .Hug }) { mut v =>
@@ -26,8 +73,272 @@ pub fn view_composer(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
 pub fn view_banner(mut _v: ui.View<Msg>, _s: State, _desk: zonda_ui.Desk) {}
 
 /// While true, the frame marks the Chat tab in amber when another tab is open. U10.
-pub fn waits_for_answer(_s: State) -> bool { false }
+pub fn waits_for_answer(s: State) -> bool { s.pane.has_pending_permissions() }
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+/// Asks the daemon for the project's chat listing (read-only POST).
+priv fn request_list(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    out.call_project(desk, TAG_LIST, "/v1/chats/list", .Some("{\"project_dir\":${zonda_ui.json_text(dir)}}"))
+}
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+/// Asks the daemon for one thread snapshot (read-only POST).
+priv fn request_thread(desk: zonda_ui.Desk, mut out: zonda_ui.Out, thread_id: str) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}}"
+    out.call_project(desk, TAG_GET, "/v1/chats/get", .Some(move body))
+}
+
+/// Reads the thread on screen from the daemon again, deduplicating in-flight refreshes.
+priv fn request_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let .Some(active) = s.pane.active_thread() else { return }
+    if s.refresh_pending == .Some(active.id.clone()) { return }
+    let thread_id = active.id.clone()
+    s.refresh_pending = .Some(thread_id.clone())
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}}"
+    out.call_project(desk, TAG_REFRESH, "/v1/chats/get", .Some(move body))
+}
+
+/// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
+priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let .Some(active) = s.pane.active_thread() else { return }
+    s.pane.set_cancel_requested(true)
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(active.id)}}"
+    out.call_project_edit(desk, TAG_CANCEL, "/v1/chats/cancel", .Some(move body))
+}
+
+priv fn mark_pending_previews(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let jobs = s.pane.collect_preview_jobs(dir)
+    let max_pixels = s.preview_cache.max_pixels()
+    let start = if jobs.len() > max_pixels { jobs.len() - max_pixels } else { 0u64 }
+    for i in start..jobs.len() {
+        let key = jobs[i].key.clone()
+        if !s.preview_cache.is_tracked(key) {
+            s.preview_cache.mark_in_flight(move key)
+        }
+    }
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Nothing => {}
+        .SelectProfile(profile) => s.pane.set_selected_profile(profile)
+        .SelectThread(thread_id) => request_thread(desk, mut out, thread_id)
+        .NewThread => {
+            s.pane.clear_active_thread()
+            s.pane.set_preferred_thread_id(.None)
+            let _ = s.pane.ensure_preferred_thread_id()
+        }
+        .RefreshList => request_list(desk, mut out)
+        .ToggleStep(tool_call_id) => { let _ = s.pane.toggle_step_expanded(tool_call_id) }
+        .CancelTurn => request_cancel(mut s, desk, mut out)
+        .CheckAgent { profile, force } => { let _ = s.pane.begin_agent_check(profile, force) }
+        .InstallAgent(profile) => { let _ = s.pane.begin_agent_install(profile) }
+        .AgentStatusChecked { profile, status, session_config, prompt_capabilities } => {
+            if profile != .Mock {
+                s.pane.set_agent_status(profile, status.clone())
+            }
+            s.pane.apply_agent_status_config(profile, session_config, prompt_capabilities)
+        }
+        .SetActiveSkills(skills) => s.pane.set_active_skills(skills.clone())
+        .SelectConfigChoice { option_id, value } => { let _ = s.pane.apply_config_choice(option_id, value) }
+        .SetFallbackPolicy(policy) => s.pane.set_fallback_permission_policy(policy)
+        .StageLocalFiles(paths) => s.pane.stage_local_files(paths.view_of())
+        .StageProjectAsset(asset) => s.pane.stage_project_asset(asset)
+        .RemoveAttachment(idx) => { let _ = s.pane.remove_staged_attachment(idx) }
+        .ClearAttachments => s.pane.clear_staged_attachments()
+        .RestorePendingAttachments(pending) => s.pane.restore_pending_attachments(pending.clone())
+        .SetDropHovered(hovered) => s.pane.set_drop_hovered(hovered)
+        .AnswerPermission { thread_id, request_id, option_id } => {
+            if s.pane.take_permission(thread_id, request_id) is .Some(_) {
+                if desk.project_dir() is .Some(dir) {
+                    let opt_json = match option_id {
+                        .Some(id) => zonda_ui.json_text(id),
+                        .None => "null",
+                    }
+                    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)},\"request_id\":${zonda_ui.json_text(request_id)},\"option_id\":${opt_json}}"
+                    out.call_project_edit(desk, TAG_PERMISSION, "/v1/chats/permission", .Some(move body))
+                }
+            }
+        }
+        .BeginOptimisticTurn { thread_id, turn_id, turn_index, prompt, started_at, attachments } => {
+            s.pane.begin_optimistic_turn(thread_id, turn_id, turn_index, prompt, started_at)
+            if !attachments.is_empty() {
+                let _ = s.pane.fill_optimistic_turn_attachments(turn_id, attachments.clone())
+            }
+        }
+        .SyncThreadProfile(profile) => s.pane.sync_active_thread_profile(profile)
+        .SubmitPrompt(text) => {
+            if !s.pane.can_submit_prompt(text) { return }
+            let _ = s.pane.ensure_preferred_thread_id()
+        }
+        .PreviewResult(res) => {
+            if res.failed {
+                s.preview_cache.insert_failed(res.key.clone())
+            } else {
+                s.preview_cache.insert_pixel(res.key.clone(), res.rgba.clone())
+            }
+        }
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.pane.reset_for_project()
+            s.preview_cache.clear_all()
+            s.refresh_pending = .None
+        }
+        .Disconnected => {
+            let reason: Option<str> = match desk.status {
+                .Disconnected { reason } => .Some(reason.clone()),
+                _ => .None,
+            }
+            s.pane.mark_disconnected(reason)
+            s.preview_cache.clear_in_flight()
+            s.refresh_pending = .None
+        }
+        .EventsMissed => {
+            request_refresh(mut s, desk, mut out)
+        }
+        .Live { event: ws_ev } => {
+            handle_ws_event(mut s, ws_ev, desk, mut out)
+        }
+        .Answer { tag, result } => {
+            handle_answer(mut s, tag, result, desk, mut out)
+        }
+        .Refused { tag, .. } => {
+            if tag == TAG_REFRESH { s.refresh_pending = .None }
+        }
+        _ => {}
+    }
+}
+
+priv fn handle_ws_event(
+    mut s: State,
+    ws_ev: zonda.client.WsEvent,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    match ws_ev {
+        .AgentEvent { project_dir, thread_id, turn_id, sequence, event_json } => {
+            if !desk.is_open(project_dir) { return }
+            let parsed = try zonda.acp.AgentEvent.decode_json(event_json)
+            if parsed is .Ok(ev) {
+                if s.pane.apply_agent_event(thread_id, turn_id, sequence, ev) {
+                    mark_pending_previews(mut s, desk)
+                }
+            }
+            if s.pane.take_refresh_request() {
+                request_refresh(mut s, desk, mut out)
+            }
+        }
+        .PermissionRequest { project_dir, thread_id, turn_id, request_json } => {
+            if !desk.is_open(project_dir) { return }
+            let parsed = try decode_permission_request(request_json)
+            if parsed is .Ok(req) {
+                let _ = s.pane.push_permission_request(thread_id, turn_id, req)
+            }
+        }
+        .ChatSessionConfigUpdated {
+            project_dir,
+            thread_id,
+            session_config_json,
+            preferences_json,
+            prompt_capabilities_json,
+        } => {
+            if !desk.is_open(project_dir) { return }
+            let matches_thread = match s.pane.active_thread() {
+                .Some(active) => active.id == thread_id,
+                .None => s.pane.preferred_thread_id() == .Some(thread_id.clone()),
+            }
+            if !matches_thread || !s.pane.accepts_ws_session_config_update() { return }
+            let cfg_res = try decode_session_config(session_config_json)
+            let prefs_res = try std.json.decode<zonda.chats.ChatThreadPreferences>(preferences_json)
+            let caps_res = try std.json.decode<zonda.acp.PromptCapabilities>(prompt_capabilities_json)
+            if cfg_res is .Ok(cfg) && prefs_res is .Ok(prefs) && caps_res is .Ok(caps) {
+                let selected_key = profile_as_str(s.pane.selected_profile())
+                s.pane.apply_session_config_update(cfg)
+                s.pane.prompt_capabilities.insert(selected_key, caps)
+                s.pane.set_fallback_permission_policy(prefs.fallback_permission_policy)
+            }
+        }
+        .TurnReceiptUpdated { project_dir, thread_id, turn_id, snapshot_link_json, diff_summary_json } => {
+            if !desk.is_open(project_dir) { return }
+            let link_res = try std.json.decode<zonda.chats.TurnSnapshotLink>(snapshot_link_json)
+            let diff_res = try std.json.decode<zonda.chats.TurnDiffSummary>(diff_summary_json)
+            if link_res is .Ok(link) && diff_res is .Ok(diff) {
+                let _ = s.pane.apply_turn_receipt(thread_id, turn_id, link, diff)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn handle_answer(
+    mut s: State,
+    tag: str,
+    result: Result<str, str>,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    if tag == TAG_LIST {
+        if result is .Ok(body) {
+            let decoded = try decode_chat_listing_response(body)
+            if move decoded is .Ok(listing) {
+                s.pane.set_listing(move listing)
+            }
+        }
+        // On error, keep the existing list on screen (never wipe on transient refresh failure).
+        return
+    }
+    if tag == TAG_GET {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_chat_thread_response(body)
+                if move decoded is .Ok(snap) {
+                    s.pane.list_thread(snap.thread)
+                    s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence)
+                    mark_pending_previews(mut s, desk)
+                }
+            }
+            .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason))),
+        }
+        return
+    }
+    if tag == TAG_REFRESH {
+        let pending = std.mem.replace(mut s.refresh_pending, .None)
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_chat_thread_response(body)
+                if move decoded is .Ok(snap) {
+                    if s.pane.refresh_active_thread(move snap) {
+                        mark_pending_previews(mut s, desk)
+                    }
+                }
+            }
+            .Err(reason) => {
+                let is_open = s.pane.active_thread() is .Some(a) && pending == .Some(a.id.clone())
+                if is_open {
+                    s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                }
+            }
+        }
+        return
+    }
+    if tag == TAG_CANCEL {
+        if result is .Ok(body) {
+            let decoded = try decode_chat_cancel_response(body)
+            if decoded is .Ok(resp) {
+                if !resp.cancelled && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
+                    // Nothing was running, whatever the pane shows.
+                    s.pane.set_cancel_requested(false)
+                    request_refresh(mut s, desk, mut out)
+                }
+            }
+        }
+        return
+    }
+}

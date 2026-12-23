@@ -1,0 +1,728 @@
+/// Types, constants, wire decoders, ordering, key sanitization, and bounded payload formatting
+/// for the ACP Chat Pane, ported from `crates/zonda-ui/src/chat.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+pub const CACHE_DIR_NAME: str = "cache"
+pub const MAX_PREVIEWS_PER_STEP: u64 = 8
+pub const MAX_PREVIEW_PNG_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_PREVIEW_DIMENSION: u32 = 8_192
+pub const MAX_PREVIEW_PIXELS: u64 = 33_554_432
+pub const MAX_THUMB_WIDTH: u32 = 360
+pub const MAX_THUMB_HEIGHT: u32 = 240
+pub const MAX_FORMATTED_PAYLOAD_BYTES: u64 = 4_096
+pub const MAX_STEPS_PER_TURN: u64 = 512
+pub const MAX_KEY_PART_BYTES: u64 = 64
+/// Most permission questions kept waiting at once, across all threads.
+pub const MAX_PENDING_PERMISSIONS: u64 = 64
+/// Maximum number of attachments that can be staged on one outbound prompt.
+pub const MAX_ATTACHMENTS: u64 = 12
+
+pub const PNG_SIGNATURE: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+pub const PNG_IHDR_TAG: [u8; 4] = [73u8, 72u8, 68u8, 82u8]
+pub const PNG_MIN_HEADER_BYTES: u64 = 24
+
+pub const ALL_PROFILES: [zonda.chats.AgentProfileKind; 5] = [
+    .ClaudeCode,
+    .GeminiCli,
+    .Codex,
+    .OpenCode,
+    .Mock,
+]
+
+/// Wire/key string for a chat agent profile.
+priv fn profile_as_str(profile: zonda.chats.AgentProfileKind) -> str {
+    match profile {
+        .ClaudeCode => "claude-code",
+        .GeminiCli => "gemini-cli",
+        .Codex => "codex",
+        .OpenCode => "opencode",
+        .Mock => "mock",
+    }
+}
+
+/// Parses a CLI `--chat-profile` value into an `AgentProfileKind`.
+priv fn profile_from_cli_arg(raw: str) -> Option<zonda.chats.AgentProfileKind> {
+    match raw.trim() {
+        "claude-code" => .Some(.ClaudeCode),
+        "gemini-cli" => .Some(.GeminiCli),
+        "codex" => .Some(.Codex),
+        "opencode" => .Some(.OpenCode),
+        "mock" => .Some(.Mock),
+        _ => .None,
+    }
+}
+
+/// Fluent localization key for a chat agent profile.
+priv fn profile_label_key(profile: zonda.chats.AgentProfileKind) -> str {
+    match profile {
+        .ClaudeCode => "chat-agent-claude-code",
+        .GeminiCli => "chat-agent-gemini-cli",
+        .Codex => "chat-agent-codex",
+        .OpenCode => "chat-agent-opencode",
+        .Mock => "chat-agent-mock",
+    }
+}
+
+/// Stable wire/value identifier for a fallback permission policy.
+priv fn fallback_policy_as_str(policy: zonda.acp.FallbackPermissionPolicy) -> str {
+    match policy {
+        .Ask => "ask",
+        .AutoApprove => "auto_approve",
+    }
+}
+
+/// Allocates a path-safe `chat-<16 hex>` thread identifier via SplitMix64 mixing, matching
+/// Rust's `allocate_thread_id`.
+@overflow(wrap)
+priv fn allocate_thread_id(counter: u64, entropy: u64 = 0, pid: u64 = 0) -> str {
+    let rot_pid = (pid << 17u64) | (pid >> 47u64)
+    let value: u64 = entropy ^ (counter * 0x9E37_79B9_7F4A_7C15u64) ^ rot_pid
+    value = value + 0x9E37_79B9_7F4A_7C15u64
+    value = (value ^ (value >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    value = (value ^ (value >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    value = value ^ (value >> 31u64)
+    let bytes = std.bytes.Bytes.with_capacity(8)
+    bytes.push_u64_be(value)
+    "chat-${std.enc.hex_str(bytes.view_of())}"
+}
+
+/// Overlays persisted thread preferences onto matching advertised config choices, when offered.
+priv fn overlay_thread_preferences_on_config(
+    mut config: zonda.acp.SessionConfigState,
+    preferences: zonda.chats.ChatThreadPreferences,
+) {
+    apply_preferred_category(mut config, .Model, preferences.model_id)
+    apply_preferred_category(mut config, .ThoughtLevel, preferences.effort_id)
+    apply_preferred_category(mut config, .Mode, preferences.mode_id)
+}
+
+priv fn apply_preferred_category(
+    mut config: zonda.acp.SessionConfigState,
+    category: zonda.acp.SessionConfigCategory,
+    preferred: Option<str>,
+) {
+    let .Some(pref) = preferred else { return }
+    if pref.is_empty() { return }
+    for i in 0..config.options.len() {
+        if config.options[i].category == category {
+            let offered = for choice in config.options[i].options {
+                if choice.value == pref { break true }
+            } else { false }
+            if offered {
+                config.options[i].current_value = pref.clone()
+            }
+            return
+        }
+    }
+}
+
+/// An attachment staged in the chat composer, before the prompt is sent.
+@derive(Eq, Show)
+pub enum StagedChatAttachment {
+    LocalFile { path: str, name: str }
+    ProjectSmartMedia { asset_id: str, name: str, kind_label: str }
+    ProjectCopyDoc { doc_id: str, title: str, path: str }
+}
+
+/// Human-readable name shown on the composer attachment chip.
+priv fn staged_attachment_display_name(a: StagedChatAttachment) -> str {
+    match a {
+        .LocalFile { name, .. } => name.clone(),
+        .ProjectSmartMedia { name, .. } => name.clone(),
+        .ProjectCopyDoc { title, path, .. } => if zonda.doc.is_blank(title) { path.clone() } else { title.clone() },
+    }
+}
+
+/// Stable non-localized kind tag for grouping and element keys.
+priv fn staged_attachment_kind_tag(a: StagedChatAttachment) -> str {
+    match a {
+        .LocalFile { .. } => "file",
+        .ProjectSmartMedia { kind_label, .. } => if zonda.doc.is_blank(kind_label) { "smart-media" } else { kind_label.clone() },
+        .ProjectCopyDoc { .. } => "copy-doc",
+    }
+}
+
+/// A project-owned asset offered in the composer's attach picker.
+@derive(Eq, Show)
+pub enum ProjectAttachableAsset {
+    SmartMedia { asset_id: str, name: str, kind_label: str }
+    CopyDoc { doc_id: str, title: str, path: str }
+}
+
+/// Converts this project asset into a staged composer attachment.
+pub fn ProjectAttachableAsset.into_staged(a: ProjectAttachableAsset) -> StagedChatAttachment {
+    match a {
+        .SmartMedia { asset_id, name, kind_label } => StagedChatAttachment.ProjectSmartMedia {
+            asset_id: asset_id.clone(),
+            name: name.clone(),
+            kind_label: kind_label.clone(),
+        },
+        .CopyDoc { doc_id, title, path } => StagedChatAttachment.ProjectCopyDoc {
+            doc_id: doc_id.clone(),
+            title: title.clone(),
+            path: path.clone(),
+        },
+    }
+}
+
+priv fn same_staged_attachment(a: StagedChatAttachment, b: StagedChatAttachment) -> bool {
+    match a {
+        .LocalFile { path: left, .. } => if b is .LocalFile { path: right, .. } { left == right } else { false },
+        .ProjectSmartMedia { asset_id: left, .. } => if b is .ProjectSmartMedia { asset_id: right, .. } { left == right } else { false },
+        .ProjectCopyDoc { doc_id: left, .. } => if b is .ProjectCopyDoc { doc_id: right, .. } { left == right } else { false },
+    }
+}
+
+/// Whether an agent can be reached, as last found by launching it and completing the same
+/// handshake a prompt would.
+@derive(Eq, Show)
+pub enum ChatAgentStatus {
+    /// A check is in flight.
+    Checking
+    /// The agent launched and answered.
+    Ready
+    /// The program Zonda launches for this agent was not found. `package` is the npm release
+    /// Zonda can install to provide it, when it knows one.
+    NotInstalled { program: str, package: Option<str> }
+    /// The agent is installed but did not start; `reason` is what it reported.
+    Failed { reason: str }
+    /// Zonda is downloading the agent into its own folder.
+    Installing
+    /// Installing needs npm, which is not on this machine.
+    NpmMissing
+    /// The install was attempted and did not succeed; `reason` is why.
+    InstallFailed { reason: str }
+}
+
+/// Fluent key of the one-word status shown beside the agent choice.
+priv fn agent_status_label_key(s: ChatAgentStatus) -> str {
+    match s {
+        .Checking => "chat-agent-status-checking",
+        .Ready => "chat-agent-status-ready",
+        .NotInstalled { .. } => "chat-agent-status-not-installed",
+        .Failed { .. } => "chat-agent-status-failed",
+        .Installing => "chat-agent-status-installing",
+        .NpmMissing => "chat-agent-status-npm-missing",
+        .InstallFailed { .. } => "chat-agent-status-install-failed",
+    }
+}
+
+/// Stable element-key fragment for this state.
+priv fn agent_status_as_key_str(s: ChatAgentStatus) -> str {
+    match s {
+        .Checking => "checking",
+        .Ready => "ready",
+        .NotInstalled { .. } => "not-installed",
+        .Failed { .. } => "failed",
+        .Installing => "installing",
+        .NpmMissing => "npm-missing",
+        .InstallFailed { .. } => "install-failed",
+    }
+}
+
+/// Whether Zonda can offer to install the agent from this state.
+pub fn ChatAgentStatus.offers_install(s: ChatAgentStatus) -> bool {
+    match s {
+        .NotInstalled { package, .. } => package.is_some(),
+        .NpmMissing | .InstallFailed { .. } => true,
+        .Checking | .Ready | .Failed { .. } | .Installing => false,
+    }
+}
+
+/// Fluent key of the button label for this kind of permission answer.
+priv fn permission_option_label_key(kind: zonda.acp.PermissionOptionKind) -> str {
+    match kind {
+        .AllowOnce => "chat-permission-allow-once",
+        .AllowAlways => "chat-permission-allow-always",
+        .RejectOnce => "chat-permission-reject-once",
+        .RejectAlways => "chat-permission-reject-always",
+    }
+}
+
+priv fn permission_option_is_allow(kind: zonda.acp.PermissionOptionKind) -> bool {
+    kind is .AllowOnce | .AllowAlways
+}
+
+/// Whether the answer also covers later requests.
+priv fn permission_option_is_standing(kind: zonda.acp.PermissionOptionKind) -> bool {
+    kind is .AllowAlways | .RejectAlways
+}
+
+/// Fluent key of the sentence saying what this kind of permission answer does.
+priv fn permission_option_tooltip_key(kind: zonda.acp.PermissionOptionKind) -> str {
+    match kind {
+        .AllowOnce => "chat-permission-allow-once-tooltip",
+        .AllowAlways => "chat-permission-allow-always-tooltip",
+        .RejectOnce => "chat-permission-reject-once-tooltip",
+        .RejectAlways => "chat-permission-reject-always-tooltip",
+    }
+}
+
+/// The option to draw as the primary action: the first "allow once", unless the agent
+/// listed a refusal before any approval.
+priv fn permission_primary_option_index(req: zonda.acp.PermissionRequest) -> Option<u64> {
+    if req.options.is_empty() || !permission_option_is_allow(req.options[0].kind) {
+        return .None
+    }
+    for i in 0..req.options.len() {
+        if req.options[i].kind == .AllowOnce {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `option` is labelled with the agent's wording instead of Zonda's: only when
+/// another option of the same kind would otherwise carry the same label.
+priv fn permission_uses_agent_wording(
+    req: zonda.acp.PermissionRequest,
+    option: zonda.acp.PermissionOption,
+) -> bool {
+    if option.name.is_empty() { return false }
+    let count: u64 = 0
+    for other in req.options {
+        if other.kind == option.kind { count += 1 }
+    }
+    count > 1
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PermissionRequestWire {
+    request_id: str
+    tool_call_id: str
+    title: Option<str> = .None
+    kind: Option<str> = .None
+    options: Vec<zonda.acp.PermissionOption>
+}
+
+/// Decodes a `PermissionRequest` JSON payload streamed by the daemon.
+fn decode_permission_request(text: str) -> zonda.acp.PermissionRequest fails { std.json.Bad } {
+    let w: PermissionRequestWire = std.json.decode<PermissionRequestWire>(text)?
+    zonda.acp.PermissionRequest {
+        request_id: w.request_id.clone(),
+        tool_call_id: w.tool_call_id.clone(),
+        title: w.title.clone(),
+        kind: w.kind.clone(),
+        options: w.options.clone(),
+    }
+}
+
+/// Decodes a `SessionConfigState` JSON payload streamed or returned by the daemon.
+fn decode_session_config(text: str) -> zonda.acp.SessionConfigState fails { zonda.acp.AcpError } {
+    let v = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail zonda.acp.AcpError.MalformedJson {
+            class: "json Syntax",
+            reason: "invalid SessionConfigState JSON",
+        },
+    }
+    zonda.acp.SessionConfigState.from_json_value(v)?
+}
+
+/// A permission question waiting for the person, and the turn it belongs to.
+@derive(Eq, Show)
+pub struct ChatPermissionPrompt {
+    pub thread_id: str
+    pub turn_id: str
+    pub request: zonda.acp.PermissionRequest
+}
+
+priv fn tool_call_status_label_key(status: zonda.acp.ToolCallStatus) -> str {
+    match status {
+        .Pending => "chat-step-status-pending",
+        .InProgress => "chat-step-status-in-progress",
+        .Completed => "chat-step-status-completed",
+        .Failed => "chat-step-status-failed",
+        .Cancelled => "chat-step-status-cancelled",
+    }
+}
+
+priv fn turn_status_as_key_str(status: zonda.acp.TurnStatus) -> str {
+    match status {
+        .Running => "running",
+        .Completed => "completed",
+        .Cancelled => "cancelled",
+        .Failed => "failed",
+    }
+}
+
+priv fn turn_status_label_key(status: zonda.acp.TurnStatus) -> str {
+    match status {
+        .Running => "chat-turn-status-running",
+        .Completed => "chat-turn-status-completed",
+        .Cancelled => "chat-turn-status-cancelled",
+        .Failed => "chat-turn-status-failed",
+    }
+}
+
+/// One entry of a `ChatTurn` as it reads from top to bottom.
+@derive(Eq, Show)
+pub enum ChatTurnItem {
+    /// Assistant text written between two steps, or before the first or after the last one.
+    Text(str)
+    /// Index into `ChatTurn.steps`.
+    Step(u64)
+}
+
+/// The turn's steps with the assistant text that came between them, in order. Blank text is
+/// left out. A turn without recorded offsets lists its steps first, then all of its text.
+///
+/// Offsets come from a file anyone can edit, so one that runs backwards, past the end or
+/// into the middle of a character is moved to the nearest place that makes sense.
+priv fn ordered_items(turn: zonda.chats.ChatTurn) -> Vec<ChatTurnItem> {
+    let text = turn.assistant_text
+    let items: Vec<ChatTurnItem> = Vec.with_capacity(turn.steps.len() + 1)
+    let from: u64 = 0
+    for step_idx in 0..turn.steps.len() {
+        let raw_offset: u64 = turn.steps[step_idx].text_offset ?? 0
+        let clamped = std.num.min(raw_offset, text.len())
+        let boundary = text.floor_char_boundary(clamped)
+        let at = std.num.max(boundary, from)
+        if at > from {
+            let seg = "${text[from..at]}"
+            if !zonda.doc.is_blank(seg) {
+                items.push(.Text(move seg))
+            }
+        }
+        items.push(.Step(step_idx))
+        from = at
+    }
+    if text.len() > from {
+        let seg = "${text[from..text.len()]}"
+        if !zonda.doc.is_blank(seg) {
+            items.push(.Text(move seg))
+        }
+    }
+    items
+}
+
+/// The chats of a project as the daemon lists them.
+@derive(Eq, Show)
+pub struct ChatListing {
+    pub threads: Vec<zonda.chats.ChatThreadSummary> = []
+    pub unreadable: Vec<zonda.chats.UnreadableChat> = []
+    /// How many unreadable chats there are besides those in `unreadable`.
+    pub more_unreadable: u64 = 0
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatThreadListWireResponse {
+    project_dir: str
+    threads: Vec<zonda.chats.ChatThreadSummary>
+    unreadable: Vec<zonda.chats.UnreadableChat> = []
+    more_unreadable: u64 = 0
+}
+
+/// Decodes a `POST /v1/chats/list` wire response into a `ChatListing`.
+fn decode_chat_listing_response(text: str) -> ChatListing fails { std.json.Bad } {
+    let w: ChatThreadListWireResponse = std.json.decode<ChatThreadListWireResponse>(text)?
+    ChatListing {
+        threads: w.threads.clone(),
+        unreadable: w.unreadable.clone(),
+        more_unreadable: w.more_unreadable,
+    }
+}
+
+/// A thread as the daemon has it. While a turn runs, `live_sequence` is the sequence of the last
+/// stream event that `thread` already contains.
+@derive(Eq)
+pub struct ChatThreadSnapshot {
+    pub thread: zonda.chats.ChatThread
+    pub live_sequence: Option<u64> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatThreadWireResponse {
+    project_dir: str
+    thread: zonda.chats.ChatThread
+    live_sequence: Option<u64> = .None
+}
+
+/// Decodes a `POST /v1/chats/get` or `/v1/chats/start` wire response into a `ChatThreadSnapshot`.
+fn decode_chat_thread_response(text: str) -> ChatThreadSnapshot fails { std.json.Bad } {
+    let w: ChatThreadWireResponse = std.json.decode<ChatThreadWireResponse>(text)?
+    ChatThreadSnapshot {
+        thread: w.thread.clone(),
+        live_sequence: w.live_sequence,
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatCancelResponse {
+    pub project_dir: str
+    pub thread_id: str
+    pub cancelled: bool
+}
+
+/// Decodes a `POST /v1/chats/cancel` wire response.
+fn decode_chat_cancel_response(text: str) -> ChatCancelResponse fails { std.json.Bad } {
+    std.json.decode<ChatCancelResponse>(text)?
+}
+
+/// Active localized Skill badge rendered in the ACP Chat Pane header strip.
+@derive(Eq, Show, std.Json)
+pub struct ActiveSkillBadge {
+    pub id: str
+    pub name: str
+    pub source: str
+}
+
+/// Unique, deterministic element-key segment and expand-state key for a single rendered step.
+@derive(Eq, Show)
+pub struct StepRenderKeys {
+    pub element_key: str
+    pub expand_key: str
+}
+
+/// Sanitizes arbitrary IDs (such as `tool_call_id`, `thread_id`, or `skill_id`) into deterministic,
+/// bounded ASCII element-key segments (`[A-Za-z0-9_-]`).
+priv fn sanitize_element_key_part(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), MAX_KEY_PART_BYTES))
+    for ch in raw.chars() {
+        if out.len() >= MAX_KEY_PART_BYTES { break }
+        if is_ascii_key_char(ch) {
+            out.push_byte(ch.to_u8())
+        } else {
+            out.push_byte('-')
+        }
+    }
+    if out.is_empty() {
+        "item"
+    } else {
+        out.into_str_lossy()
+    }
+}
+
+priv fn is_ascii_key_char(ch: u32) -> bool {
+    (ch >= 'a' && ch <= 'z')
+        || (ch >= 'A' && ch <= 'Z')
+        || (ch >= '0' && ch <= '9')
+        || ch == '-'
+        || ch == '_'
+}
+
+/// Computes unique element-key segments and expand-state keys for every `(turn_idx, step_idx)` in
+/// a thread's turns. Preserves the exact `sanitize_element_key_part(tool_call_id)` and raw
+/// `tool_call_id` for the first occurrence, disambiguating reused or sanitizer-colliding IDs.
+priv fn compute_unique_step_keys(turns: [zonda.chats.ChatTurn]) -> Vec<Vec<StepRenderKeys>> {
+    let used_element_keys: Set<str> = Set.new()
+    let used_expand_keys: Set<str> = Set.new()
+    let out: Vec<Vec<StepRenderKeys>> = Vec.with_capacity(turns.len)
+
+    for turn_idx in 0..turns.len {
+        let turn = turns[turn_idx]
+        let turn_keys: Vec<StepRenderKeys> = Vec.with_capacity(turn.steps.len())
+        for step_idx in 0..turn.steps.len() {
+            let step = turn.steps[step_idx]
+            let base_el = sanitize_element_key_part(step.tool_call_id)
+            let element_key = if used_element_keys.insert(base_el.clone()) {
+                base_el
+            } else {
+                let candidate = "${base_el}-${turn_idx}-${step_idx}"
+                let counter: u64 = 2
+                while !used_element_keys.insert(candidate.clone()) {
+                    candidate = "${base_el}-${turn_idx}-${step_idx}-${counter}"
+                    counter += 1
+                }
+                candidate
+            }
+
+            let expand_key = if used_expand_keys.insert(step.tool_call_id.clone()) {
+                step.tool_call_id.clone()
+            } else {
+                let candidate = "${step.tool_call_id}@${turn_idx}:${step_idx}"
+                let counter: u64 = 2
+                while !used_expand_keys.insert(candidate.clone()) {
+                    candidate = "${step.tool_call_id}@${turn_idx}:${step_idx}:${counter}"
+                    counter += 1
+                }
+                candidate
+            }
+
+            turn_keys.push(StepRenderKeys { element_key, expand_key })
+        }
+        out.push(move turn_keys)
+    }
+    out
+}
+
+/// Disambiguates a sanitized element key segment against `used`, preserving the exact base key
+/// on first occurrence and appending `-{idx}` (or `-{idx}-{n}`) on collision.
+priv fn disambiguate_element_key(mut used: Set<str>, raw_id: str, idx: u64) -> str {
+    let base = sanitize_element_key_part(raw_id)
+    if used.insert(base.clone()) {
+        return base
+    }
+    let candidate = "${base}-${idx}"
+    let counter: u64 = 2
+    while !used.insert(candidate.clone()) {
+        candidate = "${base}-${idx}-${counter}"
+        counter += 1
+    }
+    candidate
+}
+
+/// Formats a tool-call JSON input/output payload into a bounded, UTF-8 safe pretty string.
+priv fn format_step_payload(value: std.json.Value) -> str {
+    format_step_payload_sanitized(value, .None, false)
+}
+
+/// Formats a tool-call JSON payload with optional headless `project_dir` path sanitization so
+/// headless snapshots stay pixel-deterministic across ephemeral temporary directories.
+///
+/// Streams JSON pretty-printing into a bounded buffer so oversized payloads terminate early
+/// instead of allocating and pretty-printing megabytes on the UI thread.
+priv fn format_step_payload_sanitized(
+    value: std.json.Value,
+    project_dir: Option<str>,
+    headless: bool,
+) -> str {
+    let sanitize_dir: Option<str> = if headless {
+        match project_dir {
+            .Some(d) if !d.is_empty() => .Some(d.clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let write_limit: u64 = if sanitize_dir.is_some() {
+        MAX_FORMATTED_PAYLOAD_BYTES + 1024
+    } else {
+        MAX_FORMATTED_PAYLOAD_BYTES + 4
+    }
+    let writer = BoundedPayloadWriter.new(write_limit)
+    write_pretty_json(mut writer, value, 0)
+    let truncated = writer.truncated
+    let pretty = writer.into_utf8_prefix()
+    let cleaned = match sanitize_dir {
+        .Some(dir_str) => pretty.replace(dir_str, "<project>"),
+        .None => pretty,
+    }
+    if !truncated && cleaned.len() <= MAX_FORMATTED_PAYLOAD_BYTES {
+        return cleaned
+    }
+    let suffix = "\n…"
+    let max_prefix = if MAX_FORMATTED_PAYLOAD_BYTES >= suffix.len() {
+        MAX_FORMATTED_PAYLOAD_BYTES - suffix.len()
+    } else {
+        0u64
+    }
+    let cutoff = cleaned.floor_char_boundary(std.num.min(max_prefix, cleaned.len()))
+    "${cleaned[..cutoff]}${suffix}"
+}
+
+priv struct BoundedPayloadWriter {
+    buf: std.bytes.Bytes
+    limit: u64
+    truncated: bool = false
+}
+
+priv fn BoundedPayloadWriter.new(limit: u64) -> BoundedPayloadWriter {
+    BoundedPayloadWriter {
+        buf: std.bytes.Bytes.with_capacity(std.num.min(limit, 4_096)),
+        limit,
+        truncated: false,
+    }
+}
+
+priv fn BoundedPayloadWriter.write_str(mut w: BoundedPayloadWriter, s: str) -> bool {
+    if w.truncated { return false }
+    let data: [u8] = s
+    let remaining = if w.limit >= w.buf.len() { w.limit - w.buf.len() } else { 0u64 }
+    if data.len <= remaining {
+        w.buf.push_bytes(data)
+        true
+    } else {
+        if remaining > 0 {
+            w.buf.push_bytes(data[..remaining])
+        }
+        w.truncated = true
+        false
+    }
+}
+
+priv fn BoundedPayloadWriter.write_indent(mut w: BoundedPayloadWriter, level: u64) -> bool {
+    let i: u64 = 0
+    while i < level {
+        if !w.write_str("  ") { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn BoundedPayloadWriter.into_utf8_prefix(w: BoundedPayloadWriter) -> str {
+    let bytes = w.buf.view_of()
+    let valid_len = zonda.acp.utf8_valid_up_to(bytes)
+    std.text.from_utf8_lossy(bytes[..valid_len])
+}
+
+priv fn write_pretty_json(mut w: BoundedPayloadWriter, v: std.json.Value, indent: u64) {
+    if w.truncated { return }
+    match v {
+        .Null => { let _ = w.write_str("null") }
+        .Bool { value } => { let _ = w.write_str(if value { "true" } else { "false" }) }
+        .Number { .. } => { let _ = w.write_str(zonda.acp.encode_json_value_canonical(v)) }
+        .Str { value } => { let _ = w.write_str(std.json.encode(value)) }
+        .List { items } => {
+            if items.len() == 0 {
+                let _ = w.write_str("[]")
+                return
+            }
+            if !w.write_str("[\n") { return }
+            let n = items.len()
+            for i in 0..n {
+                if i > 0 && !w.write_str(",\n") { return }
+                if !w.write_indent(indent + 1) { return }
+                write_pretty_json(mut w, items.get(i), indent + 1)
+                if w.truncated { return }
+            }
+            if !w.write_str("\n") { return }
+            if !w.write_indent(indent) { return }
+            let _ = w.write_str("]")
+        }
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            if n == 0 {
+                let _ = w.write_str("{}")
+                return
+            }
+            let last_idx: Map<str, u64> = Map.new()
+            for i in 0..n {
+                last_idx.insert(keys.get(i).clone(), i)
+            }
+            let sorted_keys: Vec<str> = []
+            for k in last_idx.keys_view() {
+                sorted_keys.push(k.clone())
+            }
+            sorted_keys.sort()
+            if !w.write_str("{\n") { return }
+            for i in 0..sorted_keys.len() {
+                if i > 0 && !w.write_str(",\n") { return }
+                if !w.write_indent(indent + 1) { return }
+                let key = sorted_keys[i]
+                let idx = last_idx.lookup(key) ?? 0
+                if !w.write_str(std.json.encode(key)) { return }
+                if !w.write_str(": ") { return }
+                write_pretty_json(mut w, values.get(idx), indent + 1)
+                if w.truncated { return }
+            }
+            if !w.write_str("\n") { return }
+            if !w.write_indent(indent) { return }
+            let _ = w.write_str("}")
+        }
+    }
+}
+
+/// Canonicalizes a `std.json.Value` to match Rust `serde_json::Value` (`BTreeMap` sorted keys
+/// and normalized numbers).
+fn canonicalize_json_value(v: std.json.Value) -> std.json.Value {
+    let encoded = zonda.acp.encode_json_value_canonical(v)
+    let res = try std.json.Value.parse(encoded)
+    match res {
+        .Ok(parsed) => parsed,
+        .Err(_) => v.clone(),
+    }
+}
