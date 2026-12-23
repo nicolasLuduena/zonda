@@ -27,6 +27,14 @@ uint64_t blood_linux_upload_external_yuv420(
 #define LANES 3
 #define QUEUE 6
 #define WINDOWS 16
+#define MAX_DIM 8192
+#define MAX_INVALID 64
+
+typedef struct Lane Lane;
+static bool cancelled(const Lane *l, uint64_t job);
+
+static pthread_once_t quiet_log_once = PTHREAD_ONCE_INIT;
+static void quiet_av_log(void) { av_log_set_level(AV_LOG_QUIET); }
 
 // ---- Files
 
@@ -42,13 +50,12 @@ typedef struct {
 
 // Rounds to the nearest tick, a half away from zero. False: it does not fit.
 static bool to_ticks(int64_t pts, AVRational tb, int64_t *out) {
+    if (tb.num <= 0 || tb.den <= 0) return false;
     __int128 n = (__int128)pts * tb.num * TICKS, half = tb.den / 2;
     n = (n < 0 ? n - half : n + half) / tb.den;
     *out = (int64_t)n;
     return n >= INT64_MIN && n <= INT64_MAX;
 }
-
-static int64_t floor_div(__int128 a, int64_t b) { return (int64_t)(a / b - (a % b < 0)); }
 
 static void source_close(Source *s) {
     av_packet_free(&s->packet);
@@ -70,14 +77,14 @@ static bool find_start(Source *s, enum AVMediaType type) {
     int64_t own = s->fmt->streams[s->stream]->start_time, file = s->fmt->start_time;
     int64_t least = type == AVMEDIA_TYPE_AUDIO ? 1 : INT64_MIN + 1; // Rust ignores sound that starts early
     s->start = 0;
-    if (own >= least) return to_ticks(own, s->tb, &s->start);
+    if (own >= least && s->tb.num > 0 && s->tb.den > 0) return to_ticks(own, s->tb, &s->start);
     return file < least || to_ticks(file, AV_TIME_BASE_Q, &s->start);
 }
 
 // False: there is nothing to play, and `*s` is empty.
 static bool source_open(Source *s, const char *path, enum AVMediaType type) {
     *s = (Source){ .packet = av_packet_alloc() };
-    av_log_set_level(AV_LOG_QUIET); // like Rust; what matters is printed below
+    pthread_once(&quiet_log_once, quiet_av_log); // like Rust; what matters is printed below
     int r = avformat_open_input(&s->fmt, path, NULL, NULL);
     if (r >= 0) r = avformat_find_stream_info(s->fmt, NULL);
     if (r >= 0 && (s->stream = pick_stream(s->fmt, type)) >= 0) {
@@ -88,6 +95,8 @@ static bool source_open(Source *s, const char *path, enum AVMediaType type) {
         r = s->dec ? avcodec_parameters_to_context(s->dec, st->codecpar) : AVERROR(ENOMEM);
         if (r >= 0 && type == AVMEDIA_TYPE_VIDEO) s->dec->thread_count = 0; // as many as fit the machine
         if (r >= 0) r = avcodec_open2(s->dec, codec, NULL);
+        if (r >= 0 && type == AVMEDIA_TYPE_AUDIO && (s->dec->sample_rate <= 0 || s->dec->ch_layout.nb_channels <= 0)) r = AVERROR(EINVAL);
+        if (r >= 0 && type == AVMEDIA_TYPE_VIDEO && (s->dec->width > MAX_DIM || s->dec->height > MAX_DIM)) r = AVERROR(EINVAL);
         if (r >= 0 && s->packet && find_start(s, type)) return true;
         if (r >= 0) r = AVERROR(ERANGE);
     }
@@ -98,44 +107,69 @@ static bool source_open(Source *s, const char *path, enum AVMediaType type) {
 
 // Goes to the last keyframe at or before `at`, in ticks from the stream's start.
 static bool source_seek(Source *s, int64_t at) {
-    int64_t us = floor_div(((__int128)s->start + at) * 1000000, TICKS);
-    if (avformat_seek_file(s->fmt, -1, INT64_MIN, us, us, 0) < 0) return false;
+    __int128 num = ((__int128)s->start + at) * 1000000;
+    __int128 us = num / TICKS - (num % TICKS < 0);
+    if (us < INT64_MIN || us > INT64_MAX) return false;
+    if (avformat_seek_file(s->fmt, -1, INT64_MIN, (int64_t)us, (int64_t)us, 0) < 0) return false;
     avcodec_flush_buffers(s->dec);
     s->drained = false;
     return true;
 }
 
-// Decodes the next frame of the stream. False: there are no more.
-static bool source_next(Source *s, AVFrame *f) {
+// Decodes the next frame of the stream. False: there are no more, or cancelled.
+static bool source_next(Source *s, AVFrame *f, const Lane *l, uint64_t job) {
+    int bad_read = 0, bad_send = 0;
     for (;;) {
+        if (cancelled(l, job)) return false;
         int r = avcodec_receive_frame(s->dec, f);
         if (r >= 0) return true;
-        if (s->drained) return false;
-        do r = av_read_frame(s->fmt, s->packet); while (r == AVERROR_INVALIDDATA);
+        if (r == AVERROR_EOF || s->drained) return false;
+        r = av_read_frame(s->fmt, s->packet);
+        if (r == AVERROR_INVALIDDATA) {
+            if (++bad_read >= MAX_INVALID) return false;
+            continue;
+        }
+        bad_read = 0;
         s->drained = r < 0;
-        if (r < 0 || s->packet->stream_index == s->stream) avcodec_send_packet(s->dec, r < 0 ? NULL : s->packet);
+        if (r < 0 || s->packet->stream_index == s->stream) {
+            int sr = avcodec_send_packet(s->dec, r < 0 ? NULL : s->packet);
+            if (sr == AVERROR_INVALIDDATA) {
+                if (++bad_send >= MAX_INVALID) { av_packet_unref(s->packet); return false; }
+            } else if (sr >= 0) {
+                bad_send = 0;
+            }
+        }
         av_packet_unref(s->packet);
     }
 }
 
 // The frame's time in ticks from the stream's start. One without a time stamp follows the last by `step`.
-static int64_t frame_time(const Source *s, const AVFrame *f, bool any, int64_t last, int64_t step) {
+static bool frame_time(const Source *s, const AVFrame *f, bool any, int64_t last, int64_t step, int64_t *out) {
     int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts, at;
-    if (pts != AV_NOPTS_VALUE && to_ticks(pts, s->tb, &at)) return at - s->start;
-    return any ? last + step : 0;
+    if (pts != AV_NOPTS_VALUE && to_ticks(pts, s->tb, &at)) {
+        __int128 rel = (__int128)at - s->start;
+        if (rel < INT64_MIN || rel > INT64_MAX) return false;
+        *out = (int64_t)rel;
+        return true;
+    }
+    if (!any) { *out = 0; return true; }
+    __int128 next = (__int128)last + step;
+    if (next < INT64_MIN || next > INT64_MAX) return false;
+    *out = (int64_t)next;
+    return true;
 }
 
 // ---- Pictures
 
 typedef struct { AVFrame *f; int64_t at; uint64_t hash; } Picture;
 
-typedef struct {
+struct Lane {
     pthread_t thread;
-    bool started;
+    bool init, started;
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    // Under mu:
-    uint64_t job;               // raised for each clip; a thread working for an older one gives up
+    // Under mu (job is atomic so source_next can check cancellation without locking):
+    _Atomic uint64_t job;       // raised for each clip; a thread working for an older one gives up
     bool quit, done;
     char path[PATH_MAX];
     int64_t from, until;
@@ -145,10 +179,10 @@ typedef struct {
     int trashed;
     // The UI thread's own:
     Picture shown;
-} Lane;
+};
 
 static Lane lanes[LANES];
-static bool hashing;
+static _Atomic bool hashing;
 
 static void drop(Picture *p) { av_frame_free(&p->f); }
 
@@ -159,6 +193,16 @@ static void discard(Lane *l, Picture *p) {
 
 static void empty(Lane *l) {
     while (l->count) { discard(l, &l->q[l->head]); l->head = (l->head + 1) % QUEUE; l->count--; }
+}
+
+static bool valid_dims(const AVFrame *f) {
+    return f->width > 0 && f->height > 0 && f->width <= MAX_DIM && f->height <= MAX_DIM;
+}
+
+static bool valid_yuv420_planes(const AVFrame *f) {
+    int cw = (f->width + 1) / 2;
+    return f->data[0] && f->data[1] && f->data[2] &&
+        f->linesize[0] >= f->width && f->linesize[1] >= cw && f->linesize[2] >= cw;
 }
 
 // The same sum as `hash` in harness/media: rows in 8-byte words, zero-padded.
@@ -179,15 +223,16 @@ static uint64_t picture_hash(const AVFrame *f) {
 // Everything the shader does not take as is (other pixel formats, matrices or ranges) becomes
 // 4:2:0 BT.709 limited range here. Takes ownership of `in`.
 static AVFrame *to_yuv420(struct SwsContext **sws, AVFrame *in) {
+    if (!valid_dims(in)) { av_frame_free(&in); return NULL; }
     bool m709 = in->colorspace == AVCOL_SPC_BT709 || (in->colorspace == AVCOL_SPC_UNSPECIFIED && in->height >= 720);
-    if (in->format == AV_PIX_FMT_YUV420P && m709 && in->color_range != AVCOL_RANGE_JPEG) return in;
+    if (in->format == AV_PIX_FMT_YUV420P && m709 && in->color_range != AVCOL_RANGE_JPEG && valid_yuv420_planes(in)) return in;
     AVFrame *out = av_frame_alloc();
     if (out) {
         out->format = AV_PIX_FMT_YUV420P; out->width = in->width; out->height = in->height;
         out->colorspace = AVCOL_SPC_BT709; out->color_range = AVCOL_RANGE_MPEG;
         out->color_primaries = in->color_primaries; out->color_trc = in->color_trc;
         if (!*sws) *sws = sws_alloc_context();
-        if (!*sws || av_frame_get_buffer(out, 0) < 0 || sws_scale_frame(*sws, out, in) < 0) av_frame_free(&out);
+        if (!*sws || av_frame_get_buffer(out, 0) < 0 || sws_scale_frame(*sws, out, in) < 0 || !valid_yuv420_planes(out)) av_frame_free(&out);
     }
     av_frame_free(&in);
     return out;
@@ -195,23 +240,24 @@ static AVFrame *to_yuv420(struct SwsContext **sws, AVFrame *in) {
 
 // Waits for room in the queue. False: the lane has other work now. Takes ownership of the picture.
 static bool offer(Lane *l, uint64_t job, struct SwsContext **sws, Picture p) {
-    if (hashing) p.hash = p.f->format == AV_PIX_FMT_YUV420P || p.f->format == AV_PIX_FMT_YUVJ420P ? picture_hash(p.f) : 0;
+    if (!valid_dims(p.f)) { drop(&p); return true; }
+    if (atomic_load_explicit(&hashing, memory_order_acquire)) {
+        bool ok420 = (p.f->format == AV_PIX_FMT_YUV420P || p.f->format == AV_PIX_FMT_YUVJ420P) && valid_yuv420_planes(p.f);
+        p.hash = ok420 ? picture_hash(p.f) : 0;
+    }
     p.f = to_yuv420(sws, p.f);
     if (!p.f) return true;
     pthread_mutex_lock(&l->mu);
-    while (l->count == QUEUE && l->job == job) pthread_cond_wait(&l->cv, &l->mu);
-    bool ok = l->job == job;
+    while (l->count == QUEUE && atomic_load_explicit(&l->job, memory_order_relaxed) == job) pthread_cond_wait(&l->cv, &l->mu);
+    bool ok = atomic_load_explicit(&l->job, memory_order_relaxed) == job;
     if (ok) l->q[(l->head + l->count++) % QUEUE] = p;
     pthread_mutex_unlock(&l->mu);
     if (!ok) drop(&p);
     return ok;
 }
 
-static bool current(Lane *l, uint64_t job) {
-    pthread_mutex_lock(&l->mu);
-    bool yes = l->job == job;
-    pthread_mutex_unlock(&l->mu);
-    return yes;
+static bool current(const Lane *l, uint64_t job) {
+    return atomic_load_explicit(&l->job, memory_order_acquire) == job;
 }
 
 // Queues the picture due at `from` and all after it that start before `until`. Those before `from`
@@ -221,14 +267,17 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
     if (!source_open(&s, path, AVMEDIA_TYPE_VIDEO)) return;
     AVRational rate = s.fmt->streams[s.stream]->avg_frame_rate;
     int64_t step = rate.num > 0 && rate.den > 0 ? av_rescale(TICKS, rate.den, rate.num) : TICKS / 30;
+    if (step <= 0) step = TICKS / 30;
     bool seeked = from > 0 && source_seek(&s, from), any = false;
     Picture due = { 0 }; // the best one so far for `from`
     int64_t last = 0;
     bool ok = true;
     while (ok && current(l, job)) {
         AVFrame *f = av_frame_alloc();
-        if (!f || !source_next(&s, f)) { av_frame_free(&f); break; }
-        Picture p = { .f = f, .at = frame_time(&s, f, any, last, step) };
+        if (!f || !source_next(&s, f, l, job)) { av_frame_free(&f); break; }
+        int64_t at = 0;
+        if (!frame_time(&s, f, any, last, step, &at)) { av_frame_free(&f); break; }
+        Picture p = { .f = f, .at = at };
         if (seeked && !any && p.at > from) { // the keyframe came too late
             drop(&p);
             source_close(&s);
@@ -252,8 +301,9 @@ static void *lane_main(void *arg) {
     uint64_t job = 0;
     pthread_mutex_lock(&l->mu);
     while (!l->quit) {
-        if (l->job == job) { pthread_cond_wait(&l->cv, &l->mu); continue; }
-        job = l->job;
+        uint64_t cur = atomic_load_explicit(&l->job, memory_order_relaxed);
+        if (cur == job) { pthread_cond_wait(&l->cv, &l->mu); continue; }
+        job = cur;
         char path[PATH_MAX];
         memcpy(path, l->path, sizeof(path));
         int64_t from = l->from, until = l->until;
@@ -263,9 +313,9 @@ static void *lane_main(void *arg) {
         l->trashed = 0;
         pthread_mutex_unlock(&l->mu);
         for (int i = 0; i < trashed; i++) drop(&trash[i]);
-        decode_clip(l, job, path, from, until, &sws);
+        if (path[0]) decode_clip(l, job, path, from, until, &sws);
         pthread_mutex_lock(&l->mu);
-        if (l->job == job) l->done = true;
+        if (atomic_load_explicit(&l->job, memory_order_relaxed) == job) l->done = true;
     }
     pthread_mutex_unlock(&l->mu);
     sws_free_context(&sws);
@@ -277,18 +327,28 @@ uint64_t player_lanes(void) { return LANES; }
 // Starts lane `i` on a clip: its pictures for the source times `from` to `until`. Whatever the lane
 // held is dropped, and the file opens in the background.
 void player_lane_start(uint64_t i, const uint8_t *path, uint64_t len, int64_t from, int64_t until) {
+    if (i >= LANES) return;
     Lane *l = &lanes[i];
-    if (!l->started) {
+    if (!l->init) {
         pthread_mutex_init(&l->mu, NULL);
         pthread_cond_init(&l->cv, NULL);
+        l->init = true;
+    }
+    if (!l->started) {
         l->started = pthread_create(&l->thread, NULL, lane_main, l) == 0;
     }
     pthread_mutex_lock(&l->mu);
     discard(l, &l->shown);
     empty(l);
-    l->job++;
-    l->done = !l->started || len >= sizeof(l->path);
-    if (!l->done) { memcpy(l->path, path, len); l->path[len] = 0; }
+    atomic_store_explicit(&l->job, atomic_load_explicit(&l->job, memory_order_relaxed) + 1, memory_order_release);
+    bool bad = !l->started || !path || len == 0 || len >= sizeof(l->path);
+    l->done = bad;
+    if (bad) {
+        l->path[0] = 0;
+    } else {
+        memcpy(l->path, path, len);
+        l->path[len] = 0;
+    }
     l->from = from;
     l->until = until;
     pthread_cond_signal(&l->cv);
@@ -297,35 +357,47 @@ void player_lane_start(uint64_t i, const uint8_t *path, uint64_t len, int64_t fr
 
 // The lane's next picture: 0 not decoded yet, 1 ready and it starts at `*at`, 2 there are no more.
 uint64_t player_lane_next(uint64_t i, int64_t *at) {
+    if (i >= LANES) return 2;
     Lane *l = &lanes[i];
+    if (!l->init) return 2;
     pthread_mutex_lock(&l->mu);
     uint64_t state = l->count ? 1 : l->done ? 2 : 0;
-    if (l->count) *at = l->q[l->head].at;
+    if (l->count && at) *at = l->q[l->head].at;
     pthread_mutex_unlock(&l->mu);
     return state;
 }
 
 // Makes the next picture, which must be ready, the one that `player_lane_show` shows.
 void player_lane_take(uint64_t i) {
+    if (i >= LANES) return;
     Lane *l = &lanes[i];
+    if (!l->init) return;
     drop(&l->shown);
     pthread_mutex_lock(&l->mu);
-    l->shown = l->q[l->head];
-    l->head = (l->head + 1) % QUEUE;
-    l->count--;
-    pthread_cond_signal(&l->cv);
+    if (l->count > 0) {
+        l->shown = l->q[l->head];
+        l->head = (l->head + 1) % QUEUE;
+        l->count--;
+        pthread_cond_signal(&l->cv);
+    }
     pthread_mutex_unlock(&l->mu);
 }
 
 // Size and, after player_hash_pictures(), contents of the picture taken last.
 void player_lane_facts(uint64_t i, uint64_t *width, uint64_t *height, uint64_t *hash) {
+    if (i >= LANES) {
+        if (width) *width = 0;
+        if (height) *height = 0;
+        if (hash) *hash = 0;
+        return;
+    }
     const Picture *p = &lanes[i].shown;
-    *width = p->f ? (uint64_t)p->f->width : 0;
-    *height = p->f ? (uint64_t)p->f->height : 0;
-    *hash = p->hash;
+    if (width) *width = p->f ? (uint64_t)p->f->width : 0;
+    if (height) *height = p->f ? (uint64_t)p->f->height : 0;
+    if (hash) *hash = p->hash;
 }
 
-void player_hash_pictures(void) { hashing = true; }
+void player_hash_pictures(void) { atomic_store_explicit(&hashing, true, memory_order_release); }
 
 static uint64_t upload(uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {
     uint64_t t0 = mono_ns();
@@ -336,8 +408,9 @@ static uint64_t upload(uint64_t host, uint64_t slot, const uint8_t *const planes
 
 // Uploads the picture taken last. Returns the time that took in ns, 0 when the window refused it.
 uint64_t player_lane_show(uint64_t i, uint64_t host, uint64_t slot) {
+    if (i >= LANES) return 0;
     const AVFrame *f = lanes[i].shown.f;
-    if (!f) return 0;
+    if (!f || !valid_dims(f) || !valid_yuv420_planes(f)) return 0;
     const uint8_t *const planes[3] = { f->data[0], f->data[1], f->data[2] };
     const uint32_t strides[3] = { (uint32_t)f->linesize[0], (uint32_t)f->linesize[1], (uint32_t)f->linesize[2] };
     return upload(host, slot, planes, strides, (uint32_t)f->width, (uint32_t)f->height);
@@ -361,6 +434,10 @@ static struct {
     Window q[WINDOWS];
     int head, count;
 } W = { .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+
+static bool cancelled(const Lane *l, uint64_t job) {
+    return l ? !current(l, job) : atomic_load(&W.quit);
+}
 
 // Writes to the ring as it drains. NULL: silence. False: the player is closing.
 static bool feed(const float *stereo, int64_t frames) {
@@ -396,15 +473,19 @@ typedef struct {
 // Resamples `f` (NULL: what the resampler still holds) and feeds the part inside the window.
 static bool resample(Decoding *d, const AVFrame *f) {
     for (;;) {
-        int most = swr_get_out_samples(d->swr, f ? f->nb_samples : 0) + 64;
+        int est = swr_get_out_samples(d->swr, f ? f->nb_samples : 0);
+        if (est < 0 || est > INT_MAX - 64) return false;
+        int most = est + 64;
         av_fast_malloc(&d->buf, &d->cap, (size_t)most * 2 * sizeof(float));
         if (!d->buf) return false;
         int n = swr_convert(d->swr, (uint8_t *[]){ (uint8_t *)d->buf }, most, f ? (const uint8_t *const *)f->extended_data : NULL, f ? f->nb_samples : 0);
-        if (n <= 0) return true;
+        if (n < 0) return false;
+        if (n == 0) return true;
         int64_t first = d->at > d->from ? d->at : d->from, end = d->at + n < d->until ? d->at + n : d->until;
-        float *out = d->buf + (first - d->at) * 2;
+        int64_t at = d->at;
         d->at += n;
         if (first < end) {
+            float *out = d->buf + (first - at) * 2;
             for (int64_t i = 0; i < (end - first) * 2; i++) out[i] = limit(out[i]);
             if (!feed(out, end - first)) return false;
         }
@@ -413,44 +494,54 @@ static bool resample(Decoding *d, const AVFrame *f) {
 }
 
 static bool fit_resampler(Decoding *d, AVFrame *f) {
+    if (f->ch_layout.nb_channels <= 0) {
+        if (av_channel_layout_copy(&f->ch_layout, &d->src.dec->ch_layout) < 0) return false;
+    }
     if (f->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) av_channel_layout_default(&f->ch_layout, f->ch_layout.nb_channels);
-    if (f->sample_rate == 0) f->sample_rate = d->src.dec->sample_rate;
+    if (f->sample_rate <= 0) f->sample_rate = d->src.dec->sample_rate;
     if (d->swr && d->format == f->format && d->rate == f->sample_rate && !av_channel_layout_compare(&d->layout, &f->ch_layout)) return true;
     if (d->swr && !resample(d, NULL)) return false;
     d->format = f->format;
     d->rate = f->sample_rate;
     const AVChannelLayout stereo = AV_CHANNEL_LAYOUT_STEREO;
-    return av_channel_layout_copy(&d->layout, &f->ch_layout) >= 0 &&
-        swr_alloc_set_opts2(&d->swr, &stereo, AV_SAMPLE_FMT_FLT, SOUND_RATE, &f->ch_layout, f->format, f->sample_rate, 0, NULL) >= 0 &&
-        swr_init(d->swr) >= 0;
+    if (av_channel_layout_copy(&d->layout, &f->ch_layout) < 0 ||
+        swr_alloc_set_opts2(&d->swr, &stereo, AV_SAMPLE_FMT_FLT, SOUND_RATE, &f->ch_layout, f->format, f->sample_rate, 0, NULL) < 0 ||
+        swr_init(d->swr) < 0) {
+        swr_free(&d->swr);
+        return false;
+    }
+    return true;
 }
 
 // Feeds the window's samples. False: nothing was fed, because the seek went past the window's start.
 static bool decode_window(Decoding *d, bool seeked) {
     AVFrame *f = av_frame_alloc();
-    bool any = false, missed = false;
-    while (f && d->at < d->until && !atomic_load(&W.quit) && source_next(&d->src, f)) {
+    bool any = false, missed = false, failed = false;
+    while (f && d->at < d->until && !atomic_load(&W.quit) && source_next(&d->src, f, NULL, 0)) {
         if (f->nb_samples == 0) continue;
         if (!any && seeked) {
             int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts, t = 0;
             missed = pts == AV_NOPTS_VALUE || !to_ticks(pts, d->src.tb, &t);
-            d->at = floor_div((__int128)t - d->src.start, SAMPLE_TICKS);
-            if (missed || d->at > d->from) { missed = true; break; }
+            __int128 diff = (__int128)t - d->src.start;
+            __int128 q = diff / SAMPLE_TICKS - (diff % SAMPLE_TICKS < 0);
+            if (missed || q < INT64_MIN || q > INT64_MAX || (int64_t)q > d->from) { missed = true; break; }
+            d->at = (int64_t)q;
         }
         any = true;
-        if (!fit_resampler(d, f) || !resample(d, f)) break;
+        if (!fit_resampler(d, f) || !resample(d, f)) { failed = true; break; }
     }
-    if (any && !missed && d->at < d->until && d->swr) resample(d, NULL);
+    if (any && !missed && !failed && !atomic_load(&W.quit) && d->at < d->until && d->swr) resample(d, NULL);
     av_frame_free(&f);
     return !missed && (any || !seeked);
 }
 
 static void play_window(const Window *w) {
+    if (w->count <= 0) return;
     Decoding d = { .from = w->from, .until = w->from + w->count };
-    if (w->path[0] && source_open(&d.src, w->path, AVMEDIA_TYPE_AUDIO)) {
+    if (!atomic_load(&W.quit) && w->path[0] && source_open(&d.src, w->path, AVMEDIA_TYPE_AUDIO)) {
         int64_t target = w->from * SAMPLE_TICKS - TICKS / 10; // a decoder needs some sound before the cut
         bool seeked = target > 0 && source_seek(&d.src, target);
-        if (!decode_window(&d, seeked)) {
+        if (!decode_window(&d, seeked) && !atomic_load(&W.quit)) {
             d.at = 0;
             swr_free(&d.swr);
             if (source_seek(&d.src, 0)) decode_window(&d, false);
@@ -473,10 +564,11 @@ static void *sound_main(void *arg) {
     static Window w;
     for (;;) {
         pthread_mutex_lock(&W.mu);
-        while (!W.count && !W.quit) pthread_cond_wait(&W.cv, &W.mu);
-        if (W.count) { w = W.q[W.head]; W.head = (W.head + 1) % WINDOWS; W.count--; }
+        while (!W.count && !atomic_load(&W.quit)) pthread_cond_wait(&W.cv, &W.mu);
+        bool quit = atomic_load(&W.quit);
+        if (!quit && W.count) { w = W.q[W.head]; W.head = (W.head + 1) % WINDOWS; W.count--; }
         pthread_mutex_unlock(&W.mu);
-        if (W.quit) return NULL;
+        if (quit) return NULL;
         play_window(&w);
     }
 }
@@ -486,11 +578,13 @@ static void *sound_main(void *arg) {
 uint64_t player_sound_add(const uint8_t *path, uint64_t len, int64_t from, int64_t count) {
     pthread_mutex_lock(&W.mu);
     if (!W.started) W.started = pthread_create(&W.thread, NULL, sound_main, NULL) == 0;
+    if (!W.started) { pthread_mutex_unlock(&W.mu); return 0; }
     bool room = W.count < WINDOWS;
     if (room) {
         Window *w = &W.q[(W.head + W.count++) % WINDOWS];
-        if (len >= sizeof(w->path)) len = 0;
-        memcpy(w->path, path, len); w->path[len] = 0;
+        if (!path || len >= sizeof(w->path)) len = 0;
+        if (len > 0) memcpy(w->path, path, len);
+        w->path[len] = 0;
         w->from = from;
         w->count = count;
         pthread_cond_signal(&W.cv);
@@ -502,18 +596,19 @@ uint64_t player_sound_add(const uint8_t *path, uint64_t len, int64_t from, int64
 // Stops every thread. The player can be used again afterwards.
 void player_decode_close(void) {
     pthread_mutex_lock(&W.mu);
-    W.quit = true;
+    atomic_store(&W.quit, true);
     pthread_cond_signal(&W.cv);
     pthread_mutex_unlock(&W.mu);
     if (W.started) pthread_join(W.thread, NULL);
-    W.started = W.quit = false;
+    W.started = false;
+    atomic_store(&W.quit, false);
     W.head = W.count = 0;
     for (int i = 0; i < LANES; i++) {
         Lane *l = &lanes[i];
         if (!l->started) continue;
         pthread_mutex_lock(&l->mu);
         l->quit = true;
-        l->job++;
+        atomic_store_explicit(&l->job, atomic_load_explicit(&l->job, memory_order_relaxed) + 1, memory_order_release);
         pthread_cond_signal(&l->cv);
         pthread_mutex_unlock(&l->mu);
     }
@@ -523,6 +618,10 @@ void player_decode_close(void) {
         empty(l);
         drop(&l->shown);
         for (int j = 0; j < l->trashed; j++) drop(&l->trash[j]);
+        if (l->init) {
+            pthread_cond_destroy(&l->cv);
+            pthread_mutex_destroy(&l->mu);
+        }
         *l = (Lane){ 0 };
     }
 }

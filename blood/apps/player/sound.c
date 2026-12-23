@@ -22,8 +22,8 @@ static struct {
     _Atomic uint64_t written, read; // sample numbers on the timeline
 
     // The gate says whether to play and, on the monotonic clock, from when. Its number changes every
-    // time, so a clock reading is only trusted under the gate it was made for.
-    _Atomic uint64_t gate, open_ns;
+    // time, so a clock reading is only trusted under the gate it was made for. Published under gate_seq.
+    _Atomic uint64_t gate_seq, gate, open_ns;
     _Atomic bool playing;
 
     // The clock, published by the callback under a sequence lock.
@@ -34,6 +34,18 @@ static struct {
     uint32_t gain; // 0..FADE
     uint64_t started_gate;
 } S;
+
+static void read_gate(uint64_t *gate, bool *open, uint64_t *from) {
+    uint64_t q0, q1;
+    do {
+        q0 = atomic_load_explicit(&S.gate_seq, memory_order_acquire);
+        *gate = atomic_load_explicit(&S.gate, memory_order_relaxed);
+        *open = atomic_load_explicit(&S.playing, memory_order_relaxed);
+        *from = atomic_load_explicit(&S.open_ns, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        q1 = atomic_load_explicit(&S.gate_seq, memory_order_relaxed);
+    } while (q0 != q1 || (q0 & 1));
+}
 
 static void publish(uint64_t gate, uint64_t sample, uint64_t ns) {
     uint64_t q = atomic_load_explicit(&S.seq, memory_order_relaxed);
@@ -50,8 +62,9 @@ static uint64_t next_sample_ns(void) {
     struct pw_time t;
     uint64_t now = mono_ns();
     if (pw_stream_get_time_n(S.stream, &t, sizeof(t)) < 0 || t.rate.denom == 0 || t.now == 0) return now;
-    int64_t ns = t.now + t.delay * 1000000000LL * t.rate.num / t.rate.denom;
-    return (uint64_t)(ns + (int64_t)((t.queued + t.buffered) * 1000000000uLL / SOUND_RATE));
+    __int128 ns = (__int128)t.now + ((__int128)t.delay * 1000000000LL * t.rate.num) / t.rate.denom +
+        ((__int128)(t.queued + t.buffered) * 1000000000LL) / SOUND_RATE;
+    return ns > 0 ? (uint64_t)ns : 0;
 }
 
 static void on_process(void *arg) {
@@ -67,9 +80,9 @@ static void on_process(void *arg) {
     memset(out, 0, (size_t)n * 2 * sizeof(float));
     const uint32_t total = n;
 
-    uint64_t gate = atomic_load_explicit(&S.gate, memory_order_acquire);
-    bool open = atomic_load_explicit(&S.playing, memory_order_relaxed);
-    uint64_t from = atomic_load_explicit(&S.open_ns, memory_order_relaxed);
+    uint64_t gate, from;
+    bool open;
+    read_gate(&gate, &open, &from);
     if (open && S.gain == 0 && from > due) { // not before the picture it belongs to
         uint64_t lead = (from - due) * SOUND_RATE / 1000000000uLL;
         if (lead >= n) open = false;
@@ -140,9 +153,13 @@ uint64_t player_sound_open(uint64_t mute) {
 }
 
 void player_sound_gate(uint64_t gate, uint64_t playing, uint64_t open_ns) {
+    uint64_t q = atomic_load_explicit(&S.gate_seq, memory_order_relaxed);
+    atomic_store_explicit(&S.gate_seq, q + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&S.gate, gate, memory_order_relaxed);
     atomic_store_explicit(&S.playing, playing != 0, memory_order_relaxed);
     atomic_store_explicit(&S.open_ns, open_ns, memory_order_relaxed);
-    atomic_store_explicit(&S.gate, gate, memory_order_release);
+    atomic_store_explicit(&S.gate_seq, q + 2, memory_order_release);
 }
 
 // Which sample of the timeline was or will be heard at `*ns`. 0 until something played under `gate`.

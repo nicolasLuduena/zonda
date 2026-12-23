@@ -59,10 +59,11 @@ class Clip:
     def read(self, path):
         self.path = path
         out = run("ffprobe", "-v", "error", "-select_streams", "V:0", "-show_entries",
-                  "stream=time_base,start_pts:frame=best_effort_timestamp,pict_type,key_frame", "-of", "json",
+                  "stream=time_base,start_pts,pix_fmt:frame=best_effort_timestamp,pict_type,key_frame", "-of", "json",
                   path, stdout=subprocess.PIPE).stdout
         facts = json.loads(out)
         stream = facts["streams"][0]
+        self.pix_fmt = stream.get("pix_fmt", "")
         base, start = fractions.Fraction(stream["time_base"]), stream["start_pts"]
         frames = [f for f in facts["frames"] if "best_effort_timestamp" in f]
         self.at = [ticks(f["best_effort_timestamp"], base) - ticks(start, base) for f in frames]
@@ -232,9 +233,15 @@ def compare_sound(want, got, whole):
     return sum(d > TOLERANCE for d in apart), max(apart, default=0.0)
 
 
-def same_frame(rust, mine):
-    """Equal lines. A sum of 0 means that the player's source is not 4:2:0, so only the times compare."""
-    return rust == mine or mine.endswith(" " + "0" * 16) and rust.split()[:4] == mine.split()[:4]
+def same_frame(case, rust, mine):
+    """Equal lines. A sum of 0 is allowed only when ffprobe reports a non-4:2:0 pix_fmt for that span."""
+    if rust == mine:
+        return True
+    r_parts, m_parts = rust.split(), mine.split()
+    if len(m_parts) == 5 and m_parts[4] == "0" * 16 and r_parts[:4] == m_parts[:4]:
+        span = int(m_parts[1])
+        return 0 <= span < len(case.spans) and case.spans[span][3].pix_fmt not in ("yuv420p", "yuvj420p")
+    return False
 
 
 def main():
@@ -274,7 +281,7 @@ def main():
         else:
             mine = run(player, spans, "--frames", at, "--pcm", pcm_player, stdout=subprocess.PIPE).stdout.splitlines()
             assert len(mine) == len(rust) == len(positions)
-            wrong = [(r, m) for r, m in zip(rust, mine) if not same_frame(r, m)]
+            wrong = [(r, m) for r, m in zip(rust, mine) if not same_frame(case, r, m)]
             whole, sound = case.length // SAMPLE, samples(pcm_player)
             over, most = compare_sound(samples(pcm_rust), sound, whole)
             row += [len(wrong), whole, over, f"{most:.7f}", "-"]
