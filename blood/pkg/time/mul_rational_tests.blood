@@ -39,3 +39,62 @@ test "scaling ticks reaches both ends of i64 and overflows past them" {
     let big = 1i64 << 40
     assert Ticks.new(big).checked_mul_rational(Rational.new(big, big)?)? == Ticks.new(big)
 }
+
+test "scaling over 64 bits keeps a coprime fraction exact" {
+    // ticks * num is 2^80, past u64, while num / den does not reduce to 1/1.
+    let ticks = 1i64 << 40
+    let num = 1i64 << 40
+    let den = (1i64 << 50) + 1
+    let rate = Rational.new(num, den)?
+    assert rate.num() == num && rate.den() == den
+    assert Ticks.new(ticks).checked_mul_rational(rate)? == Ticks.new((1i64 << 30) - 1)
+    assert Ticks.new(-ticks).checked_mul_rational(rate)? == Ticks.new(-(1i64 << 30))
+}
+
+test "floor past i64::MIN overflows even when truncation would fit" {
+    // floor(2^63 * 1000 / 1001) and its other side, where the product sits just past each end.
+    let den = 1000i64
+    let num = 1001i64
+    let edge = 9_214_157_878_975_800_007i64
+    let rate = Rational.new(num, den)?
+    assert Ticks.new(edge).checked_mul_rational(rate)? == Ticks.new(std.i64.MAX)
+    assert Ticks.new(-edge).checked_mul_rational(rate)? == Ticks.new(std.i64.MIN)
+    assert (try Ticks.new(edge + 1).checked_mul_rational(rate)) == .Err(TimeError.Overflow)
+    assert (try Ticks.new(-(edge + 1)).checked_mul_rational(rate)) == .Err(TimeError.Overflow)
+}
+
+test "ticks_per_frame checks a zero denominator before dividing" {
+    let bad_den = FrameRate { num: 30, den: 0 }
+    assert (try bad_den.ticks_per_frame()) == .Err(TimeError.NonPositiveFrameRate { num: 30, den: 0 })
+    let bad_num = FrameRate { num: 0, den: 30 }
+    assert (try bad_num.ticks_per_frame()) == .Err(TimeError.NonPositiveFrameRate { num: 0, den: 30 })
+}
+
+test "JSON validation errors carry the real TimeError message" {
+    let zero = try { std.json.decode<Rational>(" {\"num\":0,\"den\":0}")? }
+    match zero {
+        .Ok(_) => assert false,
+        .Err(bad) => {
+            assert bad.expected == TimeError.ZeroDenominator.message()
+            assert bad.field == .Some("value")
+            assert bad.at == 1
+        }
+    }
+    let inverted = try { std.json.decode<TimeRange>("{\"start\":10,\"end\":5}")? }
+    match inverted {
+        .Ok(_) => assert false,
+        .Err(bad) => {
+            assert bad.expected == (TimeError.InvalidRange { start: Ticks.new(10), end: Ticks.new(5) }).message()
+            assert bad.field == .Some("value")
+            assert bad.at == 0
+        }
+    }
+    let frame = try { std.json.decode<FrameRate>("{\"num\":0,\"den\":1}")? }
+    match frame {
+        .Ok(_) => assert false,
+        .Err(bad) => {
+            assert bad.expected == (TimeError.NonPositiveFrameRate { num: 0, den: 1 }).message()
+            assert bad.field == .Some("value")
+        }
+    }
+}
