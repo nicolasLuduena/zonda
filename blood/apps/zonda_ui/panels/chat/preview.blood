@@ -1,0 +1,661 @@
+/// Inline `render_frame` visual QA PNG preview extraction, safe path containment,
+/// bounded nofollow reading, pre-decode PNG IHDR bounds check, downscaling, and
+/// bounded preview cache — ported from `crates/zonda-ui/src/chat.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+/// Extracted metadata for an inline `render_frame` visual QA PNG capture.
+@derive(Eq, Show, std.Json)
+pub struct RenderFramePreviewRef {
+    pub relative_path: Option<str> = .None
+    pub output_path: Option<str> = .None
+    pub deliverable_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub mime_type: Option<str> = .None
+    pub sha256: Option<str> = .None
+}
+
+/// Returns the preferred lookup key string (`relative_path` when present, else `output_path`).
+fn RenderFramePreviewRef.path_key(p: RenderFramePreviewRef) -> Option<str> {
+    if p.relative_path is .Some(rel) && !zonda.doc.is_blank(rel) {
+        return .Some(rel.clone())
+    }
+    if p.output_path is .Some(out) && !zonda.doc.is_blank(out) {
+        return .Some(out.clone())
+    }
+    .None
+}
+
+/// Validation or decoding error when loading an inline `render_frame` visual QA PNG preview.
+@derive(Eq, Show)
+pub enum ChatPreviewError {
+    Doc(zonda.doc.DocError)
+    Io { path: str, reason: str }
+    InvalidPath { reason: str }
+    OutsideCache { path: str }
+    NotAPngFile { path: str }
+    DimensionsOutOfBounds { width: u32, height: u32 }
+    Decode { reason: str }
+}
+
+priv fn preview_error_message(e: ChatPreviewError) -> str {
+    match e {
+        .Doc(d) => "document/path validation error: ${d.message()}",
+        .Io { path, reason } => "I/O error at `$path`: $reason",
+        .InvalidPath { reason } => "invalid preview path: $reason",
+        .OutsideCache { path } => "preview path `$path` escapes project `.zonda/cache/` directory",
+        .NotAPngFile { path } => "preview file `$path` is not a regular PNG file",
+        .DimensionsOutOfBounds { width, height } => "preview PNG dimensions ${width}x${height} exceed safe decode limits",
+        .Decode { reason } => "preview PNG decode error: $reason",
+    }
+}
+
+/// Extracts bounded `render_frame` visual QA PNG preview references from a tool-call `raw_output`.
+///
+/// Supports:
+/// - `{ "renders": [ { ... }, ... ] }` (multi-render MCP wrapper)
+/// - `{ "structuredContent": { ... } }` (raw MCP tool result)
+/// - flat single `render_frame` result object
+fn extract_render_frame_previews(raw_output: std.json.Value) -> Vec<RenderFramePreviewRef> {
+    let out: Vec<RenderFramePreviewRef> = []
+    if !raw_output.is_object() { return out }
+
+    if raw_output.get_view("renders") is .Some(renders) && renders.is_array() {
+        for i in 0..renders.len() {
+            if out.len() >= MAX_PREVIEWS_PER_STEP { break }
+            let .Some(item) = renders.at_view(i) else { continue }
+            if parse_single_preview_object(item) is .Some(preview) {
+                out.push(move preview)
+            }
+        }
+        return out
+    }
+
+    if raw_output.get_view("structuredContent") is .Some(structured) {
+        if structured.get_view("renders") is .Some(renders) && renders.is_array() {
+            for i in 0..renders.len() {
+                if out.len() >= MAX_PREVIEWS_PER_STEP { break }
+                let .Some(item) = renders.at_view(i) else { continue }
+                if parse_single_preview_object(item) is .Some(preview) {
+                    out.push(move preview)
+                }
+            }
+            return out
+        }
+        if parse_single_preview_object(structured) is .Some(preview) {
+            out.push(move preview)
+            return out
+        }
+    }
+
+    if parse_single_preview_object(raw_output) is .Some(preview) {
+        out.push(move preview)
+    }
+    out
+}
+
+priv fn parse_single_preview_object(val: view std.json.Value) -> Option<RenderFramePreviewRef> {
+    if !val.is_object() { return .None }
+    let relative_path = trimmed_opt_str(val.get_view("relative_path"))
+    let output_path = trimmed_opt_str(val.get_view("output_path"))
+    if relative_path.is_none() && output_path.is_none() { return .None }
+
+    let mime_type: Option<str> = match trimmed_opt_str(val.get_view("mime_type")) {
+        .Some(m) => .Some(m),
+        .None => trimmed_opt_str(val.get_view("mimeType")),
+    }
+
+    if mime_type is .Some(mime) {
+        if !eq_ignore_ascii_case(mime, "image/png") { return .None }
+    } else {
+        let candidate = match relative_path {
+            .Some(r) => r,
+            .None => output_path ?? "",
+        }
+        if !has_png_extension(candidate) { return .None }
+    }
+
+    let deliverable_id: Option<str> = match val.get_view("deliverable_id") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let composition_id: Option<str> = match val.get_view("composition_id") {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+    let width = parse_opt_u32(val.get_view("width"))
+    let height = parse_opt_u32(val.get_view("height"))
+    let sha256 = trimmed_opt_str(val.get_view("sha256"))
+
+    .Some(RenderFramePreviewRef {
+        relative_path,
+        output_path,
+        deliverable_id,
+        composition_id,
+        width,
+        height,
+        mime_type,
+        sha256,
+    })
+}
+
+priv fn trimmed_opt_str(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(val) = v else { return .None }
+    let .Some(raw) = val.as_str() else { return .None }
+    let t = raw.trim()
+    if t.is_empty() { .None } else { .Some("${t}") }
+}
+
+priv fn parse_opt_u32(v: Option<view std.json.Value>) -> Option<u32> {
+    let .Some(val) = v else { return .None }
+    let .Some(n) = val.as_u64() else { return .None }
+    if n > 4_294_967_295u64 { return .None }
+    .Some(n.to_u32())
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = ascii_lower(a.byte(i))
+        let cb = ascii_lower(b.byte(i))
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// True when `path` has a `.png` file extension (case-insensitive, matching `Path::extension`).
+fn has_png_extension(path: str) -> bool {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return false }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name = "${path[start..end]}"
+    if name.len() < 5 { return false }
+    // Find last '.' that is not at index 0 (dotfile without extension).
+    let dot: Option<u64> = .None
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' {
+            dot = .Some(i)
+            break
+        }
+    }
+    let .Some(pos) = dot else { return false }
+    let ext = "${name[pos + 1..name.len()]}"
+    eq_ignore_ascii_case(ext, "png")
+}
+
+priv fn path_within(path: str, root: str) -> bool {
+    if path == root { return true }
+    if root == "/" { return path.starts_with("/") }
+    path.starts_with("${root}/")
+}
+
+priv fn io_err(path: str, e: std.sys.IoError) -> ChatPreviewError {
+    let std.sys.IoError { kind, .. } = e
+    ChatPreviewError.Io { path: path.clone(), reason: std.sys.IoKind.message(kind) }
+}
+
+/// Validates and canonicalizes an inline `render_frame` preview path, enforcing strict
+/// containment inside `<canonical_project_dir>/.zonda/cache/` (rejecting traversal segments,
+/// symlink escapes, paths outside `.zonda/cache/`, directories, and non-`.png` files).
+priv fn resolve_safe_preview_path(
+    project_dir: str,
+    preview: RenderFramePreviewRef,
+) -> str needs { std.sys.Fs } fails { ChatPreviewError } {
+    try { zonda.doc.validate_no_traversal_str(project_dir)? } catch {
+        e => fail ChatPreviewError.Doc(e),
+    }
+    let canonical_project = try { std.sys.Fs.resolve(project_dir)? } catch {
+        e => fail io_err(project_dir, e),
+    }
+    let proj_st = try { std.sys.Fs.stat(canonical_project)? } catch {
+        e => fail io_err(canonical_project, e),
+    }
+    if !(proj_st.kind is .Dir) {
+        fail ChatPreviewError.InvalidPath { reason: "project directory is not a directory" }
+    }
+
+    let internals_opt = try {
+        zonda.doc.verify_existing_child_within_root(canonical_project, ".zonda")?
+    } catch {
+        e => fail ChatPreviewError.Doc(e),
+    }
+    let .Some(internals) = internals_opt else {
+        fail ChatPreviewError.InvalidPath { reason: "project `.zonda` directory does not exist" }
+    }
+    let int_st = try { std.sys.Fs.stat(internals)? } catch {
+        e => fail io_err(internals, e),
+    }
+    if !(int_st.kind is .Dir) {
+        fail ChatPreviewError.InvalidPath { reason: "project `.zonda` entry is not a directory" }
+    }
+
+    let cache_opt = try {
+        zonda.doc.verify_existing_child_within_root(internals, CACHE_DIR_NAME)?
+    } catch {
+        e => fail ChatPreviewError.Doc(e),
+    }
+    let .Some(canonical_cache) = cache_opt else {
+        fail ChatPreviewError.InvalidPath { reason: "project `.zonda/cache` directory does not exist" }
+    }
+    let cache_st = try { std.sys.Fs.stat(canonical_cache)? } catch {
+        e => fail io_err(canonical_cache, e),
+    }
+    if !(cache_st.kind is .Dir) {
+        fail ChatPreviewError.InvalidPath { reason: "project `.zonda/cache` entry is not a directory" }
+    }
+
+    let candidate_path: str = if preview.relative_path is .Some(raw_rel) && !zonda.doc.is_blank(raw_rel) {
+        let rel = "${raw_rel.trim()}"
+        if zonda.doc.contains_nul(rel) {
+            fail ChatPreviewError.InvalidPath { reason: "relative_path contains NUL byte" }
+        }
+        if rel.starts_with("/") {
+            fail ChatPreviewError.InvalidPath { reason: "relative_path must be relative to project root" }
+        }
+        try { zonda.doc.validate_no_traversal_str(rel)? } catch {
+            e => fail ChatPreviewError.Doc(e),
+        }
+        std.path.join(canonical_project, rel)
+    } else if preview.output_path is .Some(raw_abs) && !zonda.doc.is_blank(raw_abs) {
+        let abs = "${raw_abs.trim()}"
+        if zonda.doc.contains_nul(abs) {
+            fail ChatPreviewError.InvalidPath { reason: "output_path contains NUL byte" }
+        }
+        if !abs.starts_with("/") {
+            fail ChatPreviewError.InvalidPath { reason: "output_path must be an absolute path" }
+        }
+        try { zonda.doc.validate_no_traversal_str(abs)? } catch {
+            e => fail ChatPreviewError.Doc(e),
+        }
+        abs
+    } else {
+        fail ChatPreviewError.InvalidPath { reason: "preview is missing both relative_path and output_path" }
+    }
+
+    if !has_png_extension(candidate_path) {
+        fail ChatPreviewError.NotAPngFile { path: candidate_path }
+    }
+
+    let candidate_meta = try { std.sys.Fs.stat(candidate_path)? } catch {
+        e => fail io_err(candidate_path, e),
+    }
+    if candidate_meta.kind is .Symlink {
+        fail ChatPreviewError.InvalidPath { reason: "preview path must not be a symlink" }
+    }
+    if !(candidate_meta.kind is .File) {
+        fail ChatPreviewError.NotAPngFile { path: candidate_path }
+    }
+
+    let canonical_file = try { std.sys.Fs.resolve(candidate_path)? } catch {
+        e => fail io_err(candidate_path, e),
+    }
+    if !path_within(canonical_file, canonical_cache) {
+        fail ChatPreviewError.OutsideCache { path: canonical_file }
+    }
+
+    // Reject intra-cache symlinks at any intermediate directory component inside `.zonda/cache/`.
+    let normalized_candidate = std.path.normalize(candidate_path)
+    let cache_prefix = if canonical_cache == "/" { "/" } else { "${canonical_cache}/" }
+    if normalized_candidate.starts_with(cache_prefix) {
+        let rest = "${normalized_candidate[cache_prefix.len()..]}"
+        let cur = canonical_cache.clone()
+        for part in rest.split("/") {
+            if part.is_empty() || part == "." { continue }
+            cur = std.path.join(cur, part)
+            let meta = try { std.sys.Fs.stat(cur)? } catch {
+                e => fail io_err(cur, e),
+            }
+            if meta.kind is .Symlink {
+                fail ChatPreviewError.InvalidPath {
+                    reason: "preview path inside cache must not traverse a symlink",
+                }
+            }
+        }
+    }
+
+    let final_meta = try { std.sys.Fs.stat(canonical_file)? } catch {
+        e => fail io_err(canonical_file, e),
+    }
+    if !(final_meta.kind is .File) || !has_png_extension(canonical_file) {
+        fail ChatPreviewError.NotAPngFile { path: canonical_file }
+    }
+
+    canonical_file
+}
+
+/// Opens a regular file without following symlinks (`O_NOFOLLOW | O_NONBLOCK`), validates `fstat`
+/// `is_file()` on the open descriptor, and reads at most `max_bytes` directly from that FD.
+priv fn read_bounded_regular_file_nofollow(
+    path: str,
+    max_bytes: u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { ChatPreviewError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        e => fail io_err(path, e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        e => fail io_err(path, e),
+    }
+    if !(st.kind is .File) {
+        fail ChatPreviewError.Io { path: path.clone(), reason: "path is not a regular file" }
+    }
+    if st.len > max_bytes {
+        fail ChatPreviewError.Io {
+            path: path.clone(),
+            reason: "file exceeds max byte bound (${st.len} > ${max_bytes})",
+        }
+    }
+    let cap = std.num.min(std.num.min(st.len, max_bytes), 1024u64 * 1024u64)
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got = try { std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)? } catch {
+            e => fail io_err(path, e),
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes {
+        fail ChatPreviewError.Io {
+            path: path.clone(),
+            reason: "file exceeds max byte bound (> ${max_bytes})",
+        }
+    }
+    bytes
+}
+
+/// Inspects the 24-byte PNG signature and IHDR header BEFORE invoking the decoder so crafted
+/// dimension-bomb PNGs (e.g., 65535×65535) are rejected before allocating pixel buffers.
+priv fn validate_png_ihdr_bounds(bytes: [u8]) -> (u32, u32) fails { ChatPreviewError } {
+    if bytes.len < PNG_MIN_HEADER_BYTES {
+        fail ChatPreviewError.Decode { reason: "PNG file is shorter than 24-byte signature + IHDR header" }
+    }
+    for i in 0u64..8 {
+        if bytes[i] != PNG_SIGNATURE[i] {
+            fail ChatPreviewError.Decode { reason: "invalid PNG signature" }
+        }
+    }
+    let ihdr_len = read_be_u32(bytes, 8) ?? fail ChatPreviewError.Decode { reason: "missing IHDR length" }
+    let tag_ok = ihdr_len == 13u32
+        && bytes[12] == PNG_IHDR_TAG[0]
+        && bytes[13] == PNG_IHDR_TAG[1]
+        && bytes[14] == PNG_IHDR_TAG[2]
+        && bytes[15] == PNG_IHDR_TAG[3]
+    if !tag_ok {
+        fail ChatPreviewError.Decode { reason: "invalid or missing PNG IHDR chunk" }
+    }
+    let width = read_be_u32(bytes, 16) ?? fail ChatPreviewError.Decode { reason: "missing IHDR width" }
+    let height = read_be_u32(bytes, 20) ?? fail ChatPreviewError.Decode { reason: "missing IHDR height" }
+    let pixel_count = width.to_u64() * height.to_u64()
+    if width == 0u32
+        || height == 0u32
+        || width > MAX_PREVIEW_DIMENSION
+        || height > MAX_PREVIEW_DIMENSION
+        || pixel_count > MAX_PREVIEW_PIXELS {
+        fail ChatPreviewError.DimensionsOutOfBounds { width, height }
+    }
+    (width, height)
+}
+
+priv fn read_be_u32(bytes: [u8], offset: u64) -> Option<u32> {
+    if offset + 4 > bytes.len { return .None }
+    let b0 = bytes[offset].to_u32() << 24u32
+    let b1 = bytes[offset + 1].to_u32() << 16u32
+    let b2 = bytes[offset + 2].to_u32() << 8u32
+    let b3 = bytes[offset + 3].to_u32()
+    .Some(b0 | b1 | b2 | b3)
+}
+
+/// Downscales an RGBA8 buffer using nearest-neighbor sampling to fit within `(max_w, max_h)`.
+priv fn downscale_rgba_if_needed(
+    src_w: u32,
+    src_h: u32,
+    src_rgba: [u8],
+    max_w: u32,
+    max_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    if src_w == 0u32 || src_h == 0u32 {
+        return (0u32, 0u32, [])
+    }
+    if src_w <= max_w && src_h <= max_h {
+        let copy: Vec<u8> = Vec.with_capacity(src_rgba.len)
+        copy.push_bytes(src_rgba)
+        return (src_w, src_h, copy)
+    }
+
+    let scale_x = max_w.to_f64() / src_w.to_f64()
+    let scale_y = max_h.to_f64() / src_h.to_f64()
+    let scale = std.num.min(scale_x, scale_y)
+    let raw_w = std.f64.round(src_w.to_f64() * scale).to_u32()
+    let raw_h = std.f64.round(src_h.to_f64() * scale).to_u32()
+    let dst_w = std.num.clamp(raw_w, 1u32, max_w)
+    let dst_h = std.num.clamp(raw_h, 1u32, max_h)
+
+    let total_bytes = dst_w.to_u64() * dst_h.to_u64() * 4u64
+    let dst: Vec<u8> = Vec.with_capacity(total_bytes)
+    let sw64 = src_w.to_u64()
+    let sh64 = src_h.to_u64()
+    let dw64 = dst_w.to_u64()
+    let dh64 = dst_h.to_u64()
+    let max_sy = sh64 - 1u64
+    let max_sx = sw64 - 1u64
+
+    for dy in 0..dh64 {
+        let sy = std.num.min((dy * sh64) / dh64, max_sy)
+        for dx in 0..dw64 {
+            let sx = std.num.min((dx * sw64) / dw64, max_sx)
+            let src_idx = (sy * sw64 + sx) * 4u64
+            if src_idx + 4u64 <= src_rgba.len {
+                dst.push(src_rgba[src_idx])
+                dst.push(src_rgba[src_idx + 1u64])
+                dst.push(src_rgba[src_idx + 2u64])
+                dst.push(src_rgba[src_idx + 3u64])
+            } else {
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+                dst.push(0u8)
+            }
+        }
+    }
+    (dst_w, dst_h, dst)
+}
+
+/// Validates, decodes, and downscales one inline `render_frame` QA PNG preview.
+priv fn decode_preview_job_inner(
+    project_dir: str,
+    preview: RenderFramePreviewRef,
+) -> (u32, u32, Vec<u8>) needs { std.sys.Fs } fails { ChatPreviewError } {
+    let canonical_file = resolve_safe_preview_path(project_dir, preview)?
+    let bytes = read_bounded_regular_file_nofollow(canonical_file, MAX_PREVIEW_PNG_BYTES)?
+    let _ = validate_png_ihdr_bounds(bytes.view_of())?
+    let decoded = try { zonda.picture.decode_png_bytes(bytes.view_of())? } catch {
+        err => fail ChatPreviewError.Decode { reason: err.message() },
+    }
+    downscale_rgba_if_needed(
+        decoded.width,
+        decoded.height,
+        decoded.pixels.view_of(),
+        MAX_THUMB_WIDTH,
+        MAX_THUMB_HEIGHT,
+    )
+}
+
+/// Content-addressed key for an inline `render_frame` preview image cached in memory.
+@derive(Eq, Hash, Show)
+pub struct ChatPreviewKey {
+    pub project_dir: str
+    pub path_key: str
+    pub sha256: Option<str> = .None
+}
+
+/// Background job submitted to validate and decode one QA PNG off-thread.
+@derive(Eq, Show)
+pub struct ChatPreviewJob {
+    pub key: ChatPreviewKey
+    pub preview: RenderFramePreviewRef
+}
+
+/// Completed RGBA8 thumbnail produced off the UI render thread.
+@derive(Eq)
+pub struct ChatPreviewResult {
+    pub key: ChatPreviewKey
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub rgba: Vec<u8> = []
+    pub failed: bool = false
+    pub error: Option<str> = .None
+}
+
+/// Decodes one `ChatPreviewJob` into a `ChatPreviewResult`.
+priv fn decode_preview_job(job: ChatPreviewJob) -> ChatPreviewResult needs { std.sys.Fs } {
+    let res = try decode_preview_job_inner(job.key.project_dir, job.preview)
+    match move res {
+        .Ok((width, height, rgba)) => ChatPreviewResult {
+            key: job.key.clone(),
+            width,
+            height,
+            rgba: move rgba,
+            failed: false,
+            error: .None,
+        },
+        .Err(err) => ChatPreviewResult {
+            key: job.key.clone(),
+            width: 0u32,
+            height: 0u32,
+            rgba: [],
+            failed: true,
+            error: .Some(preview_error_message(err)),
+        },
+    }
+}
+
+/// Observability counters for preview decoding.
+@derive(Copy, Eq, Show)
+pub struct ChatPreviewWorkerStats {
+    pub submitted_jobs: u64 = 0
+    pub completed_jobs: u64 = 0
+    pub failed_jobs: u64 = 0
+}
+
+/// Bounded in-memory preview cache with strict FIFO/LRU eviction on both decoded textures and
+/// failed-preview tombstones, plus explicit full clearing across project switches.
+pub struct BoundedPreviewCache<V> {
+    priv pixels: Map<ChatPreviewKey, V>
+    priv pixel_order: Vec<ChatPreviewKey>
+    priv max_pixels_cap: u64
+    priv in_flight: Set<ChatPreviewKey>
+    priv failed: Set<ChatPreviewKey>
+    priv failed_order: Vec<ChatPreviewKey>
+    priv max_failed_cap: u64
+    priv rev: u64 = 0
+}
+
+pub fn BoundedPreviewCache.new<V>(max_pixels: u64, max_failed: u64) -> BoundedPreviewCache<V> {
+    BoundedPreviewCache {
+        pixels: Map.new(),
+        pixel_order: [],
+        max_pixels_cap: std.num.max(max_pixels, 1u64),
+        in_flight: Set.new(),
+        failed: Set.new(),
+        failed_order: [],
+        max_failed_cap: std.num.max(max_failed, 1u64),
+        rev: 0u64,
+    }
+}
+
+priv fn preview_cache_revision<V>(c: BoundedPreviewCache<V>) -> u64 { c.rev }
+
+priv fn preview_cache_get_pixel<V>(c: BoundedPreviewCache<V>, key: ChatPreviewKey) -> Option<view V> {
+    c.pixels.get_view(key)
+}
+
+priv fn preview_cache_is_failed<V>(c: BoundedPreviewCache<V>, key: ChatPreviewKey) -> bool {
+    c.failed.contains(key)
+}
+
+pub fn BoundedPreviewCache.is_tracked<V>(c: BoundedPreviewCache<V>, key: ChatPreviewKey) -> bool {
+    c.pixels.contains(key) || c.in_flight.contains(key) || c.failed.contains(key)
+}
+
+pub fn BoundedPreviewCache.mark_in_flight<V>(mut c: BoundedPreviewCache<V>, move key: ChatPreviewKey) {
+    let _ = c.in_flight.insert(move key)
+}
+
+@overflow(wrap)
+priv fn bump_u64(v: u64) -> u64 { v + 1u64 }
+
+priv fn remove_key_from_order(mut order: Vec<ChatPreviewKey>, key: ChatPreviewKey) {
+    let i: u64 = 0
+    while i < order.len() {
+        if order[i] == key {
+            let _ = order.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn BoundedPreviewCache.insert_pixel<V>(mut c: BoundedPreviewCache<V>, move key: ChatPreviewKey, move value: V) {
+    let _ = c.in_flight.remove(key)
+    if c.failed.remove(key) {
+        remove_key_from_order(mut c.failed_order, key)
+    }
+    if c.pixels.contains(key) {
+        remove_key_from_order(mut c.pixel_order, key)
+    }
+    c.pixels.insert(key.clone(), move value)
+    c.pixel_order.push(move key)
+    while c.pixels.len() > c.max_pixels_cap {
+        let .Some(oldest) = c.pixel_order.try_remove(0) else { break }
+        let _ = c.pixels.remove(oldest)
+    }
+    c.rev = bump_u64(c.rev)
+}
+
+pub fn BoundedPreviewCache.insert_failed<V>(mut c: BoundedPreviewCache<V>, move key: ChatPreviewKey) {
+    let _ = c.in_flight.remove(key)
+    if c.failed.contains(key) {
+        remove_key_from_order(mut c.failed_order, key)
+    } else {
+        let _ = c.failed.insert(key.clone())
+    }
+    c.failed_order.push(move key)
+    while c.failed.len() > c.max_failed_cap {
+        let .Some(oldest) = c.failed_order.try_remove(0) else { break }
+        let _ = c.failed.remove(oldest)
+    }
+    c.rev = bump_u64(c.rev)
+}
+
+pub fn BoundedPreviewCache.clear_in_flight<V>(mut c: BoundedPreviewCache<V>) {
+    c.in_flight = Set.new()
+}
+
+pub fn BoundedPreviewCache.clear_all<V>(mut c: BoundedPreviewCache<V>) {
+    c.pixels = Map.new()
+    c.pixel_order.clear()
+    c.in_flight = Set.new()
+    c.failed = Set.new()
+    c.failed_order.clear()
+    c.rev = bump_u64(c.rev)
+}
+
+pub fn BoundedPreviewCache.max_pixels<V>(c: BoundedPreviewCache<V>) -> u64 { c.max_pixels_cap }
+
+priv fn preview_cache_pixel_len<V>(c: BoundedPreviewCache<V>) -> u64 { c.pixels.len() }
+
+priv fn preview_cache_failed_len<V>(c: BoundedPreviewCache<V>) -> u64 { c.failed.len() }
+
+priv fn preview_cache_in_flight_len<V>(c: BoundedPreviewCache<V>) -> u64 { c.in_flight.len() }

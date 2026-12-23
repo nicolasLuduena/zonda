@@ -1,0 +1,104 @@
+/// Reading the tables of a font file. What lies outside the data reads as 0 here, or as `.None`.
+namespace text
+
+fn u16_at(data: [u8], at: u64) -> u32 { read_u16(data, at) ?? 0 }
+fn u32_at(data: [u8], at: u64) -> u32 { read_u32(data, at) ?? 0 }
+fn i16_at(data: [u8], at: u64) -> i32 {
+    let v = u16_at(data, at).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+/// A 16.16 number.
+fn fixed_at(data: [u8], at: u64) -> f32 {
+    if at > data.len() || data.len() - at < 4 { i16_at(data, at).to_f32() }
+    else { i16_at(data, at).to_f32() + u16_at(data, at + 2).to_f32() / 65536.0 }
+}
+
+fn read_u16(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || data.len() - at < 2 { .None } else { .Some(data[at].to_u32() << 8 | data[at + 1].to_u32()) }
+}
+fn read_u32(data: [u8], at: u64) -> Option<u32> {
+    if at > data.len() || data.len() - at < 4 { .None } else { .Some(u16_at(data, at) << 16 | u16_at(data, at + 2)) }
+}
+/// The rest of `data` from `at`, or nothing when it ends before.
+fn from(data: [u8], at: u64) -> [u8] { if at > data.len() { data[0..0] } else { data[at..data.len()] } }
+
+fn tag(name: str) -> u32 { name.byte(0).to_u32() << 24 | name.byte(1).to_u32() << 16 | name.byte(2).to_u32() << 8 | name.byte(3).to_u32() }
+
+@derive(Copy)
+struct Range { start: u64, end: u64 }
+
+/// Where a table is. A table at 0 is no table, as `read-fonts` has it.
+fn find_table(data: [u8], name: str) -> Option<Range> {
+    let want = tag(name)
+    let count = u16_at(data, 4).to_u64()
+    let i: u64 = 0
+    while i < count {
+        let record = 12 + i * 16
+        if u32_at(data, record) == want {
+            let start = u32_at(data, record + 8).to_u64()
+            let end = start + u32_at(data, record + 12).to_u64()
+            return if start == 0 || end > data.len() { .None } else { .Some(Range { start, end }) }
+        }
+        i += 1
+    }
+    .None
+}
+fn has_table(data: [u8], name: str) -> bool { find_table(data, name).is_some() }
+
+/// The bytes of one table, empty when the font has none.
+fn table(data: [u8], name: str) -> [u8] {
+    if find_table(data, name) is .Some(at) { data[at.start..at.end] } else { data[0..0] }
+}
+
+/// Which outline table family wins, matching `OutlineCosts.new`: `glyf`+`loca`, then `CFF2`, then `CFF `.
+@derive(Eq, Copy)
+enum WinningOutlines { Glyf, Cff2, Cff, None }
+
+fn winning_outlines(file: [u8]) -> WinningOutlines {
+    if has_table(file, "glyf") && has_table(file, "loca") { return .Glyf }
+    if read_cff2(table(file, "CFF2")).is_some() { return .Cff2 }
+    if read_cff(table(file, "CFF ")).is_some() { return .Cff }
+    .None
+}
+
+fn keep_outline_table(name: str, winner: WinningOutlines) -> bool {
+    match name {
+        "glyf" | "loca" | "gvar" => winner == .Glyf,
+        "CFF2" => winner == .Cff2,
+        "CFF " => winner == .Cff,
+        _ => true,
+    }
+}
+
+/// Rebuilds a validated font with only its `LOADED_FONT_TABLES` (keeping only the winning outline
+/// table family so HarfBuzz cannot fall through to an uncharged table), and an empty `mort`.
+///
+/// `font_family_name` has checked that they add up to at most the size of the file. Rust adds `mort`
+/// to keep Parley from a check without a limit. Nothing here reads it, but the bytes stay the same.
+fn loaded_tables(file: [u8]) -> Vec<u8> {
+    let winner = winning_outlines(file)
+    let names: Vec<str> = []
+    let mort = false
+    for name in zonda.doc.LOADED_FONT_TABLES {
+        if !mort && tag(name) > tag("mort") { names.push("mort"); mort = true }
+        if keep_outline_table(name, winner) && has_table(file, name) { names.push(name.clone()) }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(file.len())
+    out.push_bytes(file[0..4])
+    out.push_u16_be(names.len().to_u16())
+    out.push_bytes([0u8, 0, 0, 0, 0, 0])
+    let offset = 12 + 16 * names.len()
+    for name in names {
+        let len = table(file, name).len()
+        out.push_str(name)
+        out.push_u32_be(0)
+        out.push_u32_be(offset.to_u32())
+        out.push_u32_be(len.to_u32())
+        offset += (len + 3) / 4 * 4
+    }
+    for name in names {
+        out.push_bytes(table(file, name))
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}

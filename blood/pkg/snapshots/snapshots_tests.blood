@@ -1316,3 +1316,223 @@ test "m2_failed_write_recovers_armed_hot_journal_and_unarmed_journal" {
         assert listed2.len() == 1
     }
 }
+
+priv fn make_armed_genesis_journal() -> Vec<u8> {
+    let jbuf: Vec<u8> = Vec.with_capacity(512)
+    jbuf.push(0xD9u8); jbuf.push(0xD5u8); jbuf.push(0x05u8); jbuf.push(0xF9u8)
+    jbuf.push(0x20u8); jbuf.push(0xA1u8); jbuf.push(0x63u8); jbuf.push(0xD7u8)
+    push_be32(mut jbuf, 0u32)
+    push_be32(mut jbuf, 0x11223344u32)
+    push_be32(mut jbuf, 0u32)
+    push_be32(mut jbuf, 512u32)
+    push_be32(mut jbuf, 4096u32)
+    while jbuf.len() < 512 {
+        jbuf.push(0u8)
+    }
+    jbuf
+}
+
+test "m2_failed_first_snapshot_recovers_armed_genesis_journal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-m2-first1-")?
+        defer close_tmp(move tmp)
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("First Fail Studio", "2026-12-15T10:00:00Z", "Poster", 1)
+
+        // Failed first snapshot leaves 0-byte history.db + armed genesis hot journal.
+        // Recovery must run locked user_version toggle even when history_meta does not exist yet
+        // (0 user tables), retiring the armed journal so read-only opens never hit SQLite 776.
+        let dir1 = make_test_project_dir(tmp, "first-genesis")?
+        let db1 = "${dir1}/.zonda/history.db"
+        let journal1 = "${db1}-journal"
+        let empty_bytes: Vec<u8> = []
+        std.sys.Fs.write(db1, empty_bytes)?
+        std.sys.Fs.write(journal1, make_armed_genesis_journal())?
+        assert std.sys.Fs.exists(journal1)?
+
+        recover_after_failed_write(db1, SQLITE_BUSY_TIMEOUT_MS)
+
+        assert !std.sys.Fs.exists(journal1)?
+        {
+            let ro = bsqlite.Database.open(db1)?
+            bsqlite.Database.close(move ro)
+        }
+        let s1 = create_snapshot(dir1, proj, empty_docs, empty_tr, 0, "First After Recovery", .Named, "2026-12-15T10:01:00Z", limits)?
+        assert s1.snapshot_id == "snap-000001"
+        assert list_snapshots(dir1)?.len() == 1
+    }
+}
+
+test "m2_failed_first_snapshot_recovers_armed_journal_on_empty_one_page_db" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-m2-first2-")?
+        defer close_tmp(move tmp)
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("First Fail Studio", "2026-12-15T10:00:00Z", "Poster", 1)
+
+        // Fresh empty 1-page SQLite DB (0 user tables, no history_meta) + armed 1-page hot journal.
+        let dir2 = make_test_project_dir(tmp, "first-empty-db")?
+        let db2 = "${dir2}/.zonda/history.db"
+        let journal2 = "${db2}-journal"
+        {
+            let init_db = bsqlite.Database.open_writer(db2, "")?
+            defer bsqlite.Database.close(move init_db)
+            let _ = init_db.exec("PRAGMA user_version = 1")?
+            let _ = init_db.exec("PRAGMA user_version = 0")?
+        }
+        let raw_db2 = std.sys.Fs.read(db2)?
+        assert raw_db2.len() >= 4096
+        let total_pages = (raw_db2.len() / 4096u64).to_u32()
+        let nonce: u32 = 0x55667788u32
+        let jbuf2: Vec<u8> = Vec.with_capacity(512 + 4 + 4096 + 4)
+        jbuf2.push(0xD9u8); jbuf2.push(0xD5u8); jbuf2.push(0x05u8); jbuf2.push(0xF9u8)
+        jbuf2.push(0x20u8); jbuf2.push(0xA1u8); jbuf2.push(0x63u8); jbuf2.push(0xD7u8)
+        push_be32(mut jbuf2, 1u32)
+        push_be32(mut jbuf2, nonce)
+        push_be32(mut jbuf2, total_pages)
+        push_be32(mut jbuf2, 512u32)
+        push_be32(mut jbuf2, 4096u32)
+        while jbuf2.len() < 512 { jbuf2.push(0u8) }
+        push_be32(mut jbuf2, 1u32)
+        for bi in 0..4096u64 { jbuf2.push(raw_db2[bi]) }
+        let csum2: u32 = nonce
+        let pos2: i64 = 4096 - 200
+        while pos2 >= 0 {
+            csum2 = std.u32.wrapping_add(csum2, raw_db2[pos2.to_u64()].to_u32())
+            pos2 -= 200
+        }
+        push_be32(mut jbuf2, csum2)
+        std.sys.Fs.write(journal2, jbuf2)?
+        assert std.sys.Fs.exists(journal2)?
+
+        recover_after_failed_write(db2, SQLITE_BUSY_TIMEOUT_MS)
+
+        assert !std.sys.Fs.exists(journal2)?
+        {
+            let ro = bsqlite.Database.open(db2)?
+            bsqlite.Database.close(move ro)
+        }
+        let s2 = create_snapshot(dir2, proj, empty_docs, empty_tr, 0, "Clean After Empty DB", .Named, "2026-12-15T10:02:00Z", limits)?
+        assert s2.snapshot_id == "snap-000001"
+    }
+}
+
+test "m2_recovery_skips_unrelated_database_tables" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-m2-unrel-")?
+        defer close_tmp(move tmp)
+        let dir3 = make_test_project_dir(tmp, "unrelated-db")?
+        let db3 = "${dir3}/.zonda/history.db"
+        let journal3 = "${db3}-journal"
+        {
+            let udb = bsqlite.Database.open_writer(db3, "")?
+            defer bsqlite.Database.close(move udb)
+            let _ = udb.exec("CREATE TABLE foreign_app_table (id INTEGER PRIMARY KEY)")?
+            let _ = udb.exec("PRAGMA user_version = 42")?
+        }
+        let marker_journal = make_repeated_bytes(0u8, 64)
+        marker_journal[40] = 0xAAu8
+        std.sys.Fs.write(journal3, marker_journal)?
+
+        recover_after_failed_write(db3, SQLITE_BUSY_TIMEOUT_MS)
+
+        assert std.sys.Fs.exists(db3)?
+        assert std.sys.Fs.exists(journal3)?
+        assert std.sys.Fs.read(journal3)? == marker_journal
+        {
+            let udb = bsqlite.Database.open(db3)?
+            defer bsqlite.Database.close(move udb)
+            assert pragma_i64(mut udb, "PRAGMA user_version")? == 42i64
+            assert table_exists(mut udb, "foreign_app_table")?
+        }
+    }
+}
+
+test "m2_recovery_never_unlinks_concurrent_writers_journal_or_snapshot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-m2-conc-")?
+        defer close_tmp(move tmp)
+        let empty_docs: Map<str, str> = Map.new()
+        let empty_tr: Map<str, str> = Map.new()
+        let limits = ParseLimits.default()
+        let proj = make_basic_project_json("No Unlink Studio", "2026-12-15T10:00:00Z", "Poster", 1)
+
+        // Concurrent writer holds an active write lock while an unarmed journal file is present
+        // (simulating another writer preparing/holding a journal). Recovery must NEVER unlink
+        // history.db or history.db-journal without holding the SQLite lock, and the concurrent
+        // writer's committed transaction and snapshots must survive intact.
+        let dir1 = make_test_project_dir(tmp, "busy-writer")?
+        let db1 = "${dir1}/.zonda/history.db"
+        let journal1 = "${db1}-journal"
+        let s1 = create_snapshot(dir1, proj, empty_docs, empty_tr, 0, "Committed One", .Named, "2026-12-15T10:01:00Z", limits)?
+
+        let concurrent_journal = make_repeated_bytes(0u8, 4096)
+        concurrent_journal[40] = 0xCAu8
+        concurrent_journal[41] = 0xFEu8
+        std.sys.Fs.write(journal1, concurrent_journal)?
+        {
+            let w2 = bsqlite.Database.open_writer(db1, "")?
+            defer bsqlite.Database.close(move w2)
+            let _ = w2.exec("BEGIN IMMEDIATE")?
+            let _ = w2.exec("UPDATE snapshots SET label = 'Updated By Concurrent Writer' WHERE snapshot_id = 'snap-000001'")?
+
+            // Recovery with short busy timeout cannot acquire lock; must not unlink journal or DB.
+            recover_after_failed_write(db1, 20)
+
+            assert std.sys.Fs.exists(db1)?
+            assert std.sys.Fs.exists(journal1)?
+            assert std.sys.Fs.read(journal1)? == concurrent_journal
+
+            // Concurrent writer commits cleanly under its lock, removing the inert journal safely.
+            let _ = w2.exec("COMMIT")?
+        }
+        assert !std.sys.Fs.exists(journal1)?
+        let listed_after_w2 = list_snapshots(dir1)?
+        assert listed_after_w2.len() == 1
+        assert listed_after_w2[0].snapshot_id == s1.snapshot_id
+        assert listed_after_w2[0].label == "Updated By Concurrent Writer"
+
+        // Subsequent snapshot write also succeeds cleanly and preserves both snapshots.
+        let s2 = create_snapshot(dir1, proj, empty_docs, empty_tr, 1, "Committed Two", .Named, "2026-12-15T10:02:00Z", limits)?
+        assert !std.sys.Fs.exists(journal1)?
+        let listed = list_snapshots(dir1)?
+        assert listed.len() == 2
+        assert listed[0] == s2
+        assert listed[1].snapshot_id == s1.snapshot_id
+        assert listed[1].label == "Updated By Concurrent Writer"
+    }
+}
+
+test "m2_recovery_never_unlinks_readonly_zero_byte_db_or_journal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-snap-m2-zero-")?
+        defer close_tmp(move tmp)
+        // Read-only 0-byte history.db + unarmed journal inside a writable directory.
+        // Previously, unlocked `Fs.remove` unlinked both files (since unlink only needs directory
+        // write permission). Recovery must NEVER unlink history.db or history.db-journal unlocked.
+        let dir2 = make_test_project_dir(tmp, "zero-byte-nounlink")?
+        let db2 = "${dir2}/.zonda/history.db"
+        let journal2 = "${db2}-journal"
+        let empty_bytes: Vec<u8> = []
+        std.sys.Fs.write(db2, empty_bytes)?
+        let inert = make_repeated_bytes(0u8, 128)
+        inert[40] = 0x5Au8
+        std.sys.Fs.write(journal2, inert)?
+        let db2_fd = std.sys.Fs.open(db2, .Read)?
+        defer {
+            let _ = try std.sys.set_file_mode(db2_fd, 0o644u32)
+            std.sys.Fs.close_quiet(move db2_fd)
+        }
+        std.sys.set_file_mode(db2_fd, 0o444u32)?
+
+        recover_after_failed_write(db2, 20)
+
+        assert std.sys.Fs.exists(db2)?
+        assert std.sys.Fs.exists(journal2)?
+        assert std.sys.Fs.read(journal2)? == inert
+    }
+}

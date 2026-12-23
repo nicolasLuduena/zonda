@@ -1,0 +1,136 @@
+namespace player
+
+/// Three clips of 1 s and then 1 s of nothing. A clip without a path opens no file, so these tests need
+/// none, and no sound.
+fn three() -> Player needs { Media } fails { BadSpans } {
+    let s = zonda.time.TICKS_PER_SECOND
+    let spans: Vec<Span> = []
+    for i in 0i64..3 { spans.push(Span { path: "", timeline_in: t(i * s), duration: t(s), source_in: t(0) }) }
+    Player.open(spans, t(4 * s), .Off)?
+}
+
+fn turns(p: Player) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in p.lanes { out.push(l.turn ?? 999) }
+    out.sort()
+    out
+}
+
+test "a seek ends up on the timeline, at once" {
+    provide { Media } {
+        let p = three()?
+        p.seek(t(5))
+        assert p.position() == t(5)
+        p.seek(t(-1))
+        assert p.position() == t(0)
+        p.seek(t(4 * zonda.time.TICKS_PER_SECOND))
+        assert p.position() == t(4 * zonda.time.TICKS_PER_SECOND - 1)
+        p.close()
+    }
+}
+
+test "after a seek nothing counts that was shown, timed or heard before" {
+    provide { Media } {
+        let p = three()?
+        p.play()
+        p.showing = .Some(.Frame { turn: 0, at: 0 })
+        p.started_ns = .Some(1000)
+        let cue = p.cue
+        p.seek(t(0))
+        assert p.showing is .None
+        assert p.started_ns is .None
+        assert p.cue > cue
+        assert p.playing
+        p.close()
+    }
+}
+
+test "lanes hold the clip that is on and the next ones, also after a jump" {
+    provide { Media } {
+        let s = zonda.time.TICKS_PER_SECOND
+        let p = three()?
+        assert turns(p) == [0u64, 1, 2]
+        p.seek(t(s + 5))
+        assert turns(p) == [1u64, 2, 3]
+        p.seek(t(5))
+        assert turns(p) == [0u64, 1, 2]
+        p.fill_lanes(9 * s)
+        assert turns(p) == [7u64, 8, 9]
+        p.close()
+    }
+}
+
+test "a seek keeps a lane only if that waits at the start of a later clip" {
+    provide { Media } {
+        let s = zonda.time.TICKS_PER_SECOND
+        let p = three()?
+        p.seek(t(s + 5))
+        assert !p.lanes[p.lane_of(1) ?? 9].all
+        assert p.lanes[p.lane_of(2) ?? 9].all
+        // Turn 1 was decoded from its middle, so going back before it starts it again.
+        p.seek(t(0))
+        assert p.lanes[p.lane_of(1) ?? 9].all
+        // Turn 1 gave a picture already.
+        p.lanes[p.lane_of(1) ?? 9].at = .Some(0)
+        p.seek(t(0))
+        assert p.lanes[p.lane_of(1) ?? 9].at is .None
+        p.close()
+    }
+}
+
+test "a seek in a later round stays in it" {
+    provide { Media } {
+        let s = zonda.time.TICKS_PER_SECOND
+        let p = three()?
+        p.at = 9 * s
+        p.seek(t(5))
+        assert p.at == 8 * s + 5
+        assert p.position() == t(5)
+        p.close()
+    }
+}
+
+test "spans that can't be played change nothing" {
+    provide { Media } {
+        let s = zonda.time.TICKS_PER_SECOND
+        let p = three()?
+        p.seek(t(7))
+        let cue = p.cue
+        let done = try p.set_spans([Span { path: "", timeline_in: t(0), duration: t(5 * s), source_in: t(0) }], t(0))
+        assert done is .Err(.OutOfRange { at: 0 })
+        assert p.schedule.spans.len() == 3
+        assert p.position() == t(7)
+        assert p.cue == cue
+        p.set_spans([], t(9))?
+        assert p.position() == t(9)
+        assert turns(p) == [999u64, 999, 999]
+        p.close()
+    }
+}
+
+test "a pause holds the place, and a second one changes nothing" {
+    provide { Media } {
+        let p = three()?
+        p.play()
+        p.at = 1234
+        p.pause()
+        assert p.position() == t(1234)
+        assert p.floor == 1234
+        let cue = p.cue
+        p.pause()
+        assert p.cue == cue
+        p.close()
+    }
+}
+
+test "the clock stands until the start and runs from there" {
+    provide { Media } {
+        let p = three()?
+        p.seek(t(500))
+        assert p.clock(5_000_000_000) == 500
+        p.started_ns = .Some(5_000_000_000)
+        assert p.clock(4_000_000_000) == 500
+        assert p.clock(6_000_000_000) == 500 + zonda.time.TICKS_PER_SECOND
+        p.close()
+    }
+}

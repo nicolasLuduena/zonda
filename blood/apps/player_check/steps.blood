@@ -1,0 +1,52 @@
+/// A script for the player: what the user would do, and when.
+namespace player_check
+
+enum Act { Play, Pause, Quit, Seek { to: zonda.time.Ticks }, Spans { spans: Vec<player.Span>, at: zonda.time.Ticks } }
+
+struct Step { at_ns: u64, act: Act, line: str }
+
+/// One step per line, in order: `MS play`, `MS pause`, `MS seek T`, `MS spans T FILE` or `MS quit`. The
+/// time counts from the first refresh, T is a place on the timeline.
+fn read_steps(text: str) -> Vec<Step> needs { std.sys.Fs } fails { std.Malformed, std.Overflow, std.sys.IoError } {
+    let out: Vec<Step> = []
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words.len() < 2 { fail std.Malformed { at: out.len() } }
+        let act = match words[1] {
+            "play" => Act.Play,
+            "pause" => Act.Pause,
+            "quit" => Act.Quit,
+            "seek" if words.len() == 3 => Act.Seek { to: ticks(words[2])? },
+            "spans" if words.len() == 4 => {
+                let timeline = Timeline.parse(std.sys.Fs.read_text(words[3])?)?
+                Act.Spans { spans: timeline.spans, at: ticks(words[2])? }
+            }
+            _ => fail std.Malformed { at: out.len() },
+        }
+        out.push(Step { at_ns: std.num.parse_u64(words[0])? * 1_000_000, act, line: "${line}" })
+    }
+    out
+}
+
+/// Takes the steps that are due at `now`, `since` being the first refresh. Returns false after `quit`.
+/// Logs `call NS TOOK_NS STEP`.
+fn take_steps(mut steps: Vec<Step>, mut next: u64, since: u64, mut p: player.Player, mut app: App) -> bool needs { player.Media, ui.WindowHost, std.sys.Stdio } {
+    while next < steps.len() && ui.WindowHost.now_ns() >= since + steps[next].at_ns {
+        let called = ui.WindowHost.now_ns()
+        let going = true
+        match steps[next].act {
+            .Play => { p.play(); app.playing = true }
+            .Pause => { p.pause(); app.playing = false }
+            .Quit => going = false
+            .Seek { to } => p.seek(to)
+            .Spans { spans, at } => {
+                let done = try p.set_spans(spans.clone(), at)
+                if done is .Err(why) { std.sys.Stdio.eprintln("refused: ${why}") }
+            }
+        }
+        std.sys.Stdio.eprintln("call ${called} ${ui.WindowHost.now_ns() - called} ${steps[next].line}")
+        next += 1
+        if !going { return false }
+    }
+    true
+}

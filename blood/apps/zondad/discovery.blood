@@ -1,0 +1,78 @@
+/// How clients find the one daemon of this user: `daemon.json`, and the lock that keeps a second
+/// daemon from starting. The Rust daemon reads and writes the same two files.
+namespace zondad
+
+pub const PROTOCOL: u32 = 1
+const DISCOVERY_FILE: str = "daemon.json"
+const LOCK_FILE: str = "daemon.lock"
+const DISCOVERY_MAX_BYTES: u64 = 16384
+
+/// What `daemon.json` says. Not `Show`: `token` must not end up in a message.
+@derive(std.Json, Eq)
+@std.Json(deny_unknown_fields)
+pub struct Discovery { pid: u32, port: u16, token: str, protocol_version: u32 }
+
+pub fn lock_path(folder: str) -> str { std.path.join(folder, LOCK_FILE) }
+pub fn discovery_path(folder: str) -> str { std.path.join(folder, DISCOVERY_FILE) }
+
+/// 256 random bits as 64 lowercase hex digits.
+pub fn new_token() -> str needs { std.sys.Random } fails { Failure } {
+    let bytes = std.sys.Random.bytes(32) ?? fail Failure { message: "cryptographic random generator failed" }
+    std.enc.hex_str(bytes)
+}
+
+/// Takes the lock in `folder`, or answers `None` when another daemon has it. The lock lasts until
+/// the descriptor is closed, which the system does for a daemon that is killed.
+pub fn take_lock(folder: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Failure } {
+    let path = lock_path(folder)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) ?? fail Failure { message: "cannot open ${path}" }
+    let taken = try {
+        std.sys.set_file_mode(fd, 0o600)?
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => false,
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close(move fd) ?? ()
+            fail io_failure(path, kind)
+        }
+    }
+    if taken { return .Some(move fd) }
+    std.sys.Fs.close(move fd) ?? ()
+    .None
+}
+
+/// The daemon `folder` names, or `None` when there is no file or it is not a valid one.
+pub fn read_discovery(folder: str) -> Option<Discovery> needs { std.sys.Fs } {
+    let path = discovery_path(folder)
+    let text = try {
+        let seen = std.sys.Fs.stat(path)?
+        if !(seen.kind is .File) || seen.len > DISCOVERY_MAX_BYTES { return .None }
+        std.sys.Fs.read_text(path)?
+    } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    let found = std.json.decode<Discovery>(text) ?? return .None
+    if found.pid == 0 || found.port == 0 || found.protocol_version != PROTOCOL || !is_token(found.token) { return .None }
+    .Some(found)
+}
+
+/// Writes `daemon.json` so that a reader sees the old one or the whole new one, never open to
+/// other users.
+pub fn write_discovery(folder: str, d: Discovery) needs { std.sys.Fs } fails { Failure } {
+    let path = discovery_path(folder)
+    if kind_of(path)? is .Some(kind) && !(kind is .File) { fail Failure { message: "expected a regular file at ${path}" } }
+    let text = std.json.format_pretty(std.json.encode(d)) ?? fail Failure { message: "cannot write ${path}" }
+    try {
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        let written = try std.sys.AtomicFile.write_all(file, std.bytes.of_str("${text.trim()}\n"))
+        if written is .Err(e) {
+            std.sys.AtomicFile.abort(move file)
+            fail e
+        }
+        std.sys.AtomicFile.commit_durable(move file, .Stable)?
+    } catch { std.sys.IoError { kind, .. } => fail io_failure(path, kind) }
+}
+
+/// Removes `daemon.json` when it is still the one that `d` wrote.
+pub fn remove_discovery(folder: str, d: Discovery) needs { std.sys.Fs } {
+    if read_discovery(folder) is .Some(found) && found == d { std.sys.Fs.remove(discovery_path(folder)) ?? () }
+}

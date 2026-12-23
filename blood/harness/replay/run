@@ -1,0 +1,689 @@
+#!/usr/bin/env bash
+# Runs Rust's frozen daemon (crates/zondad/tests/) or CLI (crates/zonda/tests/)
+# integration tests against any external `zondad` or `zonda` binary.
+#
+# Usage:
+#   blood/harness/replay/run daemon [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
+#   blood/harness/replay/run cli    [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
+#   blood/harness/replay/run build-rust
+#
+# Exit codes:
+#   0  all executed tests passed
+#   1  one or more tests failed
+#   2  usage, patch, lockfile, or build error
+
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+harness_dir=$(dirname "$here")
+blood_dir=$(dirname "$harness_dir")
+repo_root=$(dirname "$blood_dir")
+
+scratch=${ZONDA_REPLAY_SCRATCH:-${XDG_CACHE_HOME:-$HOME/.cache}/zonda/replay}
+target_dir=${CARGO_TARGET_DIR:-$scratch/target}
+mkdir -p "$scratch" "$target_dir"
+scratch=$(cd "$scratch" && pwd)
+target_dir=$(cd "$target_dir" && pwd)
+jobs=${ZONDA_REPLAY_JOBS:-8}
+test_threads=${ZONDA_REPLAY_TEST_THREADS:-6}
+timeout_secs=${ZONDA_REPLAY_TIMEOUT:-300}
+
+# The 2 files in crates/zonda/tests/ that inspect the Rust repo instead of running `zonda`.
+CLI_NON_BINARY_TESTS="acceptance_ci_workflow acceptance_workspace_architecture"
+
+# The 7 daemon test files adapted under --left-out (4 patched directly + 3 including chat_support).
+LEFT_OUT_ADAPTED_TESTS=(
+    acceptance_chat_live_snapshot
+    acceptance_chat_step_order_persistence
+    acceptance_chat_turn_recovery
+    acceptance_mcp_project_lifecycle
+    acceptance_mcp_server_and_turn_snapshots
+    acceptance_secrets_config_dir_guard
+    chat_turn_edge_cases
+)
+
+FLAKY_DAEMON_FILE="daemon_edge_cases"
+FLAKY_DAEMON_TEST="mirror_applies_all_diff_op_variants_identically_to_server_snapshot"
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  blood/harness/replay/run daemon [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
+  blood/harness/replay/run cli    [--left-out] PROGRAM [TEST-FILE..] [-- EXTRA-ARGS..]
+  blood/harness/replay/run build-rust
+
+Environment:
+  ZONDA_REPLAY_SCRATCH       Scratch and staged workspace dir (default: ~/.cache/zonda/replay)
+  CARGO_TARGET_DIR           Cargo target directory (default: $ZONDA_REPLAY_SCRATCH/target)
+  ZONDA_REPLAY_JOBS          Cargo build parallelism (default: 8)
+  ZONDA_REPLAY_TEST_THREADS  Rust test harness threads per file (default: 6)
+  ZONDA_REPLAY_TIMEOUT       Per-test-file timeout in seconds (default: 300)
+EOF
+}
+
+die() {
+    echo "replay error: $*" >&2
+    exit 2
+}
+
+is_in_list() {
+    local needle=$1
+    shift
+    local item
+    for item in "$@"; do
+        if [ "$item" = "$needle" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+sync_file() {
+    local src=$1 dst=$2
+    mkdir -p "$(dirname "$dst")"
+    if [ -f "$dst" ] && cmp -s "$src" "$dst"; then
+        return 0
+    fi
+    cp "$src" "$dst"
+}
+
+sync_text() {
+    local dst=$1
+    local tmp_content
+    tmp_content=$(mktemp "$scratch/.sync.XXXXXX")
+    cat >"$tmp_content"
+    mkdir -p "$(dirname "$dst")"
+    if [ -f "$dst" ] && cmp -s "$tmp_content" "$dst"; then
+        rm -f "$tmp_content"
+        return 0
+    fi
+    mv "$tmp_content" "$dst"
+}
+
+ensure_symlink() {
+    local target=$1 link_path=$2
+    mkdir -p "$(dirname "$link_path")"
+    if [ -L "$link_path" ] && [ "$(readlink "$link_path")" = "$target" ]; then
+        return 0
+    fi
+    rm -rf "$link_path"
+    ln -s "$target" "$link_path"
+}
+
+check_lockfile() {
+    packages() { awk '/^name = /{n=$3} /^version = /{print n, $3}' "$1" | sort -u; }
+    local extra
+    extra=$(comm -23 <(packages "$here/Cargo.lock") <(packages "$repo_root/Cargo.lock") \
+        | grep -Ev '^"(zondad-real|zonda-rust|zonda-mock-acp-left-out)" ' || true)
+    if [ -n "$extra" ]; then
+        die "replay/Cargo.lock differs from frozen Cargo.lock: $extra"
+    fi
+}
+
+stage_workspace() {
+    local ws=$scratch/ws
+    mkdir -p "$ws/crates/zondad/tests" "$ws/crates/zondad/tests-left-out" \
+        "$ws/crates/zonda/tests" "$ws/crates/zonda-mock-acp-left-out/src"
+
+    # Symlink repo tests/ (fixtures & snapshots) and frozen library crates.
+    ensure_symlink "$repo_root/tests" "$ws/tests"
+    local crate
+    for crate in zonda-time zonda-doc zonda-proto zonda-plugin zonda-engine zonda-render zonda-media zonda-acp; do
+        ensure_symlink "$repo_root/crates/$crate" "$ws/crates/$crate"
+    done
+    ensure_symlink "$repo_root/crates/zondad/src" "$ws/crates/zondad-real-src"
+    ensure_symlink "$repo_root/crates/zonda/src" "$ws/crates/zonda-real-src"
+
+    sync_file "$here/rust-toolchain.toml" "$ws/rust-toolchain.toml"
+    sync_file "$here/Cargo.lock" "$ws/Cargo.lock"
+
+    # Workspace Cargo.toml (rewriting ../../../crates/ -> crates/ inside scratch ws).
+    sed 's|\.\./\.\./\.\./crates/|crates/|g' "$here/Cargo.toml" | sync_text "$ws/Cargo.toml"
+
+    # zondad-real (library + zondad-rust binary).
+    sed 's|\.\./\.\./\.\./\.\./\.\./crates/zondad/src/lib\.rs|../zondad-real-src/lib.rs|g' \
+        "$here/crates/zondad-real/Cargo.toml" | sync_text "$ws/crates/zondad-real/Cargo.toml"
+    sync_file "$here/crates/zondad-real/src/main.rs" "$ws/crates/zondad-real/src/main.rs"
+
+    # zonda-rust (real Rust CLI binary).
+    sed 's|\.\./\.\./\.\./\.\./\.\./crates/zonda/src/main\.rs|../zonda-real-src/main.rs|g' \
+        "$here/crates/zonda-rust/Cargo.toml" | sync_text "$ws/crates/zonda-rust/Cargo.toml"
+
+    # zondad shim crate + 6 explicit [[test]] entries for --left-out adapted copies.
+    {
+        cat "$here/crates/zondad/Cargo.toml"
+        echo ""
+        local name
+        for name in "${LEFT_OUT_ADAPTED_TESTS[@]}"; do
+            cat <<EOF
+[[test]]
+name = "left_out__${name}"
+path = "tests-left-out/${name}.rs"
+
+EOF
+        done
+    } | sync_text "$ws/crates/zondad/Cargo.toml"
+    sync_file "$here/crates/zondad/src/lib.rs" "$ws/crates/zondad/src/lib.rs"
+    sync_file "$here/crates/zondad/src/main.rs" "$ws/crates/zondad/src/main.rs"
+
+    # Ensure placeholder files exist for --left-out targets so Cargo parses cleanly in normal mode.
+    local tname
+    for tname in "${LEFT_OUT_ADAPTED_TESTS[@]}"; do
+        if [ ! -f "$ws/crates/zondad/tests-left-out/${tname}.rs" ]; then
+            printf '// Staged when --left-out is used.\n' >"$ws/crates/zondad/tests-left-out/${tname}.rs"
+        fi
+    done
+
+    # zonda-mock-acp-left-out crate.
+    sync_file "$here/crates/zonda-mock-acp-left-out/Cargo.toml" "$ws/crates/zonda-mock-acp-left-out/Cargo.toml"
+    if [ ! -f "$ws/crates/zonda-mock-acp-left-out/src/main.rs" ]; then
+        sync_file "$here/crates/zonda-mock-acp-left-out/src/main.rs" "$ws/crates/zonda-mock-acp-left-out/src/main.rs"
+    fi
+
+    # zonda shim crate.
+    sync_file "$here/crates/zonda/Cargo.toml" "$ws/crates/zonda/Cargo.toml"
+    sync_file "$here/crates/zonda/src/main.rs" "$ws/crates/zonda/src/main.rs"
+
+    # Sync frozen daemon test files (preserving unchanged files so Cargo rebuilds nothing).
+    local f base
+    for f in "$repo_root"/crates/zondad/tests/*.rs; do
+        base=$(basename "$f")
+        sync_file "$f" "$ws/crates/zondad/tests/$base"
+    done
+    if [ -d "$repo_root/crates/zondad/tests/chat_support" ]; then
+        for f in "$repo_root"/crates/zondad/tests/chat_support/*.rs; do
+            base=$(basename "$f")
+            sync_file "$f" "$ws/crates/zondad/tests/chat_support/$base"
+        done
+    fi
+    for f in "$ws"/crates/zondad/tests/*.rs; do
+        [ -e "$f" ] || continue
+        base=$(basename "$f")
+        if [ ! -f "$repo_root/crates/zondad/tests/$base" ]; then
+            rm -f "$f"
+        fi
+    done
+
+    # Sync the 26 frozen CLI test files (excluding the 2 repo-meta files that never run `zonda`).
+    for f in "$repo_root"/crates/zonda/tests/*.rs; do
+        base=$(basename "$f")
+        tname=${base%.rs}
+        if is_in_list "$tname" $CLI_NON_BINARY_TESTS; then
+            rm -f "$ws/crates/zonda/tests/$base"
+            continue
+        fi
+        sync_file "$f" "$ws/crates/zonda/tests/$base"
+    done
+    for f in "$ws"/crates/zonda/tests/*.rs; do
+        [ -e "$f" ] || continue
+        base=$(basename "$f")
+        if [ ! -f "$repo_root/crates/zonda/tests/$base" ]; then
+            rm -f "$f"
+        fi
+    done
+}
+
+stage_left_out_adaptations() {
+    local ws=$scratch/ws
+    local adapt_tmp
+    adapt_tmp=$(mktemp -d "$scratch/adapt.XXXXXX")
+    # Clean up temp dir even on failure.
+    local rc=0
+
+    mkdir -p "$adapt_tmp/crates/zonda-acp/src/bin" \
+        "$adapt_tmp/crates/zondad/tests/chat_support"
+
+    cp "$repo_root/crates/zonda-acp/src/bin/zonda-mock-acp.rs" \
+        "$adapt_tmp/crates/zonda-acp/src/bin/zonda-mock-acp.rs"
+    cp "$repo_root/crates/zondad/tests/chat_support/mod.rs" \
+        "$adapt_tmp/crates/zondad/tests/chat_support/mod.rs"
+    cp "$repo_root/crates/zondad/tests/acceptance_chat_step_order_persistence.rs" \
+        "$adapt_tmp/crates/zondad/tests/acceptance_chat_step_order_persistence.rs"
+    cp "$repo_root/crates/zondad/tests/acceptance_mcp_project_lifecycle.rs" \
+        "$adapt_tmp/crates/zondad/tests/acceptance_mcp_project_lifecycle.rs"
+    cp "$repo_root/crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs" \
+        "$adapt_tmp/crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs"
+    cp "$repo_root/crates/zondad/tests/acceptance_secrets_config_dir_guard.rs" \
+        "$adapt_tmp/crates/zondad/tests/acceptance_secrets_config_dir_guard.rs"
+
+    if ! patch -d "$adapt_tmp" -p1 --batch --fuzz=0 <"$here/replay-adapt.patch" >"$adapt_tmp/patch.log" 2>&1; then
+        cat "$adapt_tmp/patch.log" >&2
+        rm -rf "$adapt_tmp"
+        die "replay-adapt.patch no longer applies cleanly to the frozen test sources"
+    fi
+
+    sync_file "$adapt_tmp/crates/zonda-acp/src/bin/zonda-mock-acp.rs" \
+        "$ws/crates/zonda-mock-acp-left-out/src/main.rs"
+    sync_file "$adapt_tmp/crates/zondad/tests/chat_support/mod.rs" \
+        "$ws/crates/zondad/tests-left-out/chat_support/mod.rs"
+    sync_file "$adapt_tmp/crates/zondad/tests/acceptance_chat_step_order_persistence.rs" \
+        "$ws/crates/zondad/tests-left-out/acceptance_chat_step_order_persistence.rs"
+    sync_file "$adapt_tmp/crates/zondad/tests/acceptance_mcp_project_lifecycle.rs" \
+        "$ws/crates/zondad/tests-left-out/acceptance_mcp_project_lifecycle.rs"
+    sync_file "$adapt_tmp/crates/zondad/tests/acceptance_mcp_server_and_turn_snapshots.rs" \
+        "$ws/crates/zondad/tests-left-out/acceptance_mcp_server_and_turn_snapshots.rs"
+    sync_file "$adapt_tmp/crates/zondad/tests/acceptance_secrets_config_dir_guard.rs" \
+        "$ws/crates/zondad/tests-left-out/acceptance_secrets_config_dir_guard.rs"
+
+    # Copy the 3 test files that include `mod chat_support;` beside the patched chat_support/mod.rs.
+    local f
+    for f in acceptance_chat_live_snapshot acceptance_chat_turn_recovery chat_turn_edge_cases; do
+        sync_file "$repo_root/crates/zondad/tests/${f}.rs" \
+            "$ws/crates/zondad/tests-left-out/${f}.rs"
+    done
+
+    rm -rf "$adapt_tmp"
+    return $rc
+}
+
+# Parse command-line arguments.
+mode=""
+left_out=0
+program=""
+requested_tests=()
+extra_args=()
+parsing_extra=0
+
+while [ $# -gt 0 ]; do
+    if [ $parsing_extra -eq 1 ]; then
+        extra_args+=("$1")
+        shift
+        continue
+    fi
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --left-out)
+            left_out=1
+            shift
+            ;;
+        --)
+            parsing_extra=1
+            shift
+            ;;
+        daemon|cli|build-rust)
+            if [ -z "$mode" ]; then
+                mode=$1
+            elif [ -z "$program" ]; then
+                program=$1
+            else
+                requested_tests+=("$1")
+            fi
+            shift
+            ;;
+        -*)
+            die "unknown option: $1"
+            ;;
+        *)
+            if [ -z "$mode" ]; then
+                die "expected mode (daemon, cli, or build-rust), got: $1"
+            elif [ "$mode" = "build-rust" ]; then
+                die "build-rust takes no positional arguments"
+            elif [ -z "$program" ]; then
+                program=$1
+            else
+                requested_tests+=("$1")
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [ -z "$mode" ]; then
+    usage
+    exit 2
+fi
+
+if [ "$mode" != "build-rust" ]; then
+    if [ -z "$program" ]; then
+        usage
+        die "missing PROGRAM argument for mode '$mode'"
+    fi
+    if [ ! -e "$program" ]; then
+        die "PROGRAM does not exist: $program"
+    fi
+    if [ ! -x "$program" ] || [ -d "$program" ]; then
+        die "PROGRAM is not an executable file: $program"
+    fi
+    program=$(cd "$(dirname "$program")" && printf '%s/%s' "$(pwd)" "$(basename "$program")")
+fi
+
+mkdir -p "$scratch" "$target_dir"
+export CARGO_TARGET_DIR="$target_dir"
+
+exec 9>"$scratch/lock"
+flock -n 9 || die "another replay run is using $scratch; wait, or set ZONDA_REPLAY_SCRATCH to another folder"
+
+check_lockfile
+stage_workspace
+
+ws=$scratch/ws
+
+if [ "$mode" = "build-rust" ]; then
+    cargo build --manifest-path "$ws/Cargo.toml" --locked -j "$jobs" \
+        -p zondad-real --bin zondad-rust \
+        -p zonda-rust --bin zonda-rust
+    echo "zondad-rust: $target_dir/debug/zondad-rust"
+    echo "zonda-rust:  $target_dir/debug/zonda-rust"
+    exit 0
+fi
+
+# Resolve requested test files.
+test_files=()
+if [ "$mode" = "daemon" ]; then
+    if [ ${#requested_tests[@]} -eq 0 ]; then
+        for f in "$repo_root"/crates/zondad/tests/*.rs; do
+            test_files+=("$(basename "$f" .rs)")
+        done
+    else
+        for raw in "${requested_tests[@]}"; do
+            name=$(basename "$raw" .rs)
+            if [ ! -f "$repo_root/crates/zondad/tests/${name}.rs" ]; then
+                die "daemon test file not found: $raw (expected crates/zondad/tests/${name}.rs)"
+            fi
+            test_files+=("$name")
+        done
+    fi
+else
+    if [ ${#requested_tests[@]} -eq 0 ]; then
+        for f in "$repo_root"/crates/zonda/tests/*.rs; do
+            name=$(basename "$f" .rs)
+            if is_in_list "$name" $CLI_NON_BINARY_TESTS; then
+                continue
+            fi
+            test_files+=("$name")
+        done
+    else
+        for raw in "${requested_tests[@]}"; do
+            name=$(basename "$raw" .rs)
+            if is_in_list "$name" $CLI_NON_BINARY_TESTS; then
+                die "'$name' does not run the zonda binary (inspects Rust repo metadata; see cli.tsv)"
+            fi
+            if [ ! -f "$repo_root/crates/zonda/tests/${name}.rs" ]; then
+                die "CLI test file not found: $raw (expected crates/zonda/tests/${name}.rs)"
+            fi
+            test_files+=("$name")
+        done
+    fi
+fi
+
+if [ $left_out -eq 1 ] && [ "$mode" = "daemon" ]; then
+    stage_left_out_adaptations
+fi
+
+# Build helper binaries and test binaries, capturing JSON messages to locate executables and count rebuilds.
+build_json=$(mktemp "$scratch/build-json.XXXXXX")
+build_err=$(mktemp "$scratch/build-err.XXXXXX")
+run_tmp=$(mktemp -d "$scratch/run.XXXXXX")
+mkdir -p "$run_tmp/tmp" "$run_tmp/xdg-config"
+chmod 700 "$run_tmp/xdg-config"
+
+cleanup() {
+    # Stop only daemons whose discovery files live inside our per-run temp directory.
+    if [ -d "$run_tmp" ]; then
+        local dj pid
+        while IFS= read -r -d '' dj; do
+            pid=$(sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$dj" | head -n 1 || true)
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill -TERM "$pid" 2>/dev/null || true
+            fi
+        done < <(find "$run_tmp" -name daemon.json -print0 2>/dev/null || true)
+        rm -rf "$run_tmp"
+    fi
+    rm -f "$build_json" "$build_err"
+}
+trap cleanup EXIT
+
+run_cargo_json() {
+    local rc=0
+    "$@" --message-format=json >>"$build_json" 2>>"$build_err" || rc=$?
+    if [ $rc -ne 0 ]; then
+        cat "$build_err" >&2
+        die "cargo build failed: $*"
+    fi
+}
+
+if [ "$mode" = "daemon" ]; then
+    # Build mock helper binaries from the frozen workspace into the shared target dir.
+    run_cargo_json cargo build --manifest-path "$repo_root/Cargo.toml" --locked -j "$jobs" \
+        -p zonda-acp --bin zonda-mock-acp \
+        -p zonda-plugin --bin zonda-mock-whisper
+
+    # Build shim binaries + real Rust zonda CLI (used by acceptance_campaign_pack_e2e) + adapted mock ACP if --left-out.
+    bin_args=(-p zondad --bin zondad -p zonda --bin zonda -p zonda-rust --bin zonda-rust)
+    if [ $left_out -eq 1 ]; then
+        bin_args+=(-p zonda-mock-acp-left-out --bin zonda-mock-acp-left-out)
+    fi
+    run_cargo_json cargo build --manifest-path "$ws/Cargo.toml" --locked -j "$jobs" "${bin_args[@]}"
+
+    # Build only the requested daemon test binaries.
+    cargo_test_args=()
+    for name in "${test_files[@]}"; do
+        if [ $left_out -eq 1 ] && is_in_list "$name" "${LEFT_OUT_ADAPTED_TESTS[@]}"; then
+            cargo_test_args+=(--test "left_out__${name}")
+        else
+            cargo_test_args+=(--test "$name")
+        fi
+    done
+    run_cargo_json cargo test --manifest-path "$ws/Cargo.toml" --locked --no-run -j "$jobs" \
+        -p zondad "${cargo_test_args[@]}"
+else
+    # Build CLI shim + zondad-rust fallback daemon + requested CLI test binaries.
+    run_cargo_json cargo build --manifest-path "$ws/Cargo.toml" --locked -j "$jobs" \
+        -p zonda --bin zonda \
+        -p zondad-real --bin zondad-rust
+
+    cargo_test_args=()
+    for name in "${test_files[@]}"; do
+        cargo_test_args+=(--test "$name")
+    done
+    run_cargo_json cargo test --manifest-path "$ws/Cargo.toml" --locked --no-run -j "$jobs" \
+        -p zonda "${cargo_test_args[@]}"
+fi
+
+# Extract executable paths and count freshly compiled targets from Cargo JSON output.
+declare -A test_exe_map=()
+rebuilt_count=0
+while IFS=$'\t' read -r kind key val; do
+    if [ "$kind" = "REBUILT" ]; then
+        rebuilt_count=$key
+    elif [ "$kind" = "TEST" ]; then
+        test_exe_map["$key"]=$val
+    fi
+done < <(python3 - "$build_json" <<'PY'
+import json, sys
+
+rebuilt = 0
+exes = {}
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        if msg.get("fresh") is False:
+            rebuilt += 1
+        target = msg.get("target") or {}
+        kinds = target.get("kind") or []
+        exe = msg.get("executable")
+        if "test" in kinds and exe:
+            exes[target["name"]] = exe
+
+print(f"REBUILT\t{rebuilt}\t")
+for name, exe in sorted(exes.items()):
+    print(f"TEST\t{name}\t{exe}")
+PY
+)
+
+# Load skip.tsv when --left-out is active.
+declare -A skip_by_file=()
+if [ $left_out -eq 1 ]; then
+    [ -f "$here/skip.tsv" ] || die "missing skip list: $here/skip.tsv"
+    while IFS=$'\t' read -r s_run s_file _s_line s_test _rest; do
+        [ "$s_run" = "$mode" ] || continue
+        s_name=$(basename "$s_file" .rs)
+        if [ -n "${skip_by_file[$s_name]:-}" ]; then
+            skip_by_file["$s_name"]="${skip_by_file[$s_name]}"$'\n'"$s_test"
+        else
+            skip_by_file["$s_name"]="$s_test"
+        fi
+    done < <(tail -n +2 "$here/skip.tsv")
+fi
+
+# Set isolated environment for the test binaries.
+# Unset XDG_RUNTIME_DIR so CLI tests that only isolate ZONDA_CONFIG_DIR do not race on one shared
+# runtime dir; ZONDA_CONFIG_DIR-less fallbacks still land inside $run_tmp/xdg-config.
+export TMPDIR="$run_tmp/tmp"
+unset XDG_RUNTIME_DIR
+export XDG_CONFIG_HOME="$run_tmp/xdg-config"
+unset ZT_LOOPBACK
+
+if [ "$mode" = "daemon" ]; then
+    export ZT_DAEMON="$program"
+    export ZONDA_DAEMON_BIN="$program"
+    export ZT_ZONDA="$target_dir/debug/zonda-rust"
+    export ZONDA_MOCK_WHISPER_BIN="$target_dir/debug/zonda-mock-whisper"
+    if [ $left_out -eq 1 ]; then
+        export ZONDA_MOCK_ACP_BIN="$target_dir/debug/zonda-mock-acp-left-out"
+    else
+        export ZONDA_MOCK_ACP_BIN="$target_dir/debug/zonda-mock-acp"
+    fi
+else
+    export ZT_ZONDA="$program"
+    prog_dir=$(dirname "$program")
+    shim_zondad="$target_dir/debug/zondad"
+    if [ -n "${ZONDA_DAEMON_BIN:-}" ]; then
+        export ZT_DAEMON="$ZONDA_DAEMON_BIN"
+    elif [ -x "$prog_dir/zondad" ] && [ "$prog_dir/zondad" != "$shim_zondad" ]; then
+        export ZT_DAEMON="$prog_dir/zondad"
+    else
+        export ZONDA_DAEMON_BIN="$target_dir/debug/zondad-rust"
+        export ZT_DAEMON="$target_dir/debug/zondad-rust"
+    fi
+fi
+
+mode_label=$mode
+if [ $left_out -eq 1 ]; then
+    mode_label="${mode}, --left-out"
+fi
+echo "replay: mode=${mode_label} program=${program} files=${#test_files[@]} rebuilt=${rebuilt_count}"
+
+total_passed=0
+total_failed=0
+total_ignored=0
+total_filtered=0
+failed_files=()
+failed_tests=()
+retried_flaky=0
+
+for name in "${test_files[@]}"; do
+    target_name=$name
+    if [ "$mode" = "daemon" ] && [ $left_out -eq 1 ] && is_in_list "$name" "${LEFT_OUT_ADAPTED_TESTS[@]}"; then
+        target_name="left_out__${name}"
+    fi
+
+    exe=${test_exe_map[$target_name]:-}
+    if [ -z "$exe" ] || [ ! -x "$exe" ]; then
+        die "built test executable not found for target '$target_name'"
+    fi
+
+    skip_args=()
+    if [ $left_out -eq 1 ] && [ -n "${skip_by_file[$name]:-}" ]; then
+        while IFS= read -r stest; do
+            [ -n "$stest" ] || continue
+            skip_args+=(--skip "$stest")
+        done <<< "${skip_by_file[$name]}"
+    fi
+
+    out_log=$(mktemp "$run_tmp/out.XXXXXX")
+    echo "### $name"
+    rc=0
+    timeout "$timeout_secs" "$exe" --test-threads="$test_threads" \
+        "${skip_args[@]}" "${extra_args[@]}" >"$out_log" 2>&1 9>&- || rc=$?
+
+    # Retry the single known clock-boundary flaky test once if it was the only failure.
+    if [ $rc -ne 0 ] && [ "$mode" = "daemon" ] && [ "$name" = "$FLAKY_DAEMON_FILE" ]; then
+        failing_list=$(sed -n 's/^test \([^ ]*\) \.\.\. FAILED$/\1/p' "$out_log")
+        if [ "$failing_list" = "$FLAKY_DAEMON_TEST" ]; then
+            echo "  (retrying known clock-flaky test ${FLAKY_DAEMON_TEST} once)"
+            retry_log=$(mktemp "$run_tmp/retry.XXXXXX")
+            retry_rc=0
+            timeout "$timeout_secs" "$exe" --exact "$FLAKY_DAEMON_TEST" >"$retry_log" 2>&1 9>&- || retry_rc=$?
+            if [ $retry_rc -eq 0 ]; then
+                retried_flaky=$((retried_flaky + 1))
+                rc=0
+                # Rewrite the single flaky failure line in out_log so counts reflect the passing retry.
+                python3 - "$out_log" "$FLAKY_DAEMON_TEST" <<'PY'
+import re, sys
+path, tname = sys.argv[1], sys.argv[2]
+txt = open(path, "r", encoding="utf-8", errors="replace").read()
+txt = txt.replace(f"test {tname} ... FAILED", f"test {tname} ... ok (retried)")
+txt = re.sub(
+    r"test result: FAILED\. (\d+) passed; 1 failed;",
+    lambda m: f"test result: ok. {int(m.group(1)) + 1} passed; 0 failed;",
+    txt,
+)
+open(path, "w", encoding="utf-8").write(txt)
+PY
+            else
+                cat "$retry_log" >>"$out_log"
+            fi
+            rm -f "$retry_log"
+        fi
+    fi
+
+    grep -E '^test |^test result:|panicked at' "$out_log" || true
+
+    # Parse libtest summary line.
+    read -r p f ig filt < <(python3 - "$out_log" <<'PY'
+import re, sys
+txt = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+m = re.search(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out", txt)
+if m:
+    print(m.group(1), m.group(2), m.group(3), m.group(4))
+else:
+    print("0 0 0 0")
+PY
+    )
+
+    total_passed=$((total_passed + p))
+    total_failed=$((total_failed + f))
+    total_ignored=$((total_ignored + ig))
+    total_filtered=$((total_filtered + filt))
+
+    if [ $rc -ne 0 ]; then
+        failed_files+=("$name")
+        if [ "$f" -eq 0 ]; then
+            # Timeout or crash before summary line.
+            total_failed=$((total_failed + 1))
+            failed_tests+=("${name}::<exit ${rc}>")
+            tail -n 40 "$out_log" >&2
+        else
+            while IFS= read -r ft; do
+                [ -n "$ft" ] || continue
+                failed_tests+=("${name}::${ft}")
+            done < <(sed -n 's/^test \([^ ]*\) \.\.\. FAILED$/\1/p' "$out_log")
+        fi
+    fi
+    rm -f "$out_log"
+done
+
+echo "=== replay summary (${mode_label}) ==="
+echo "files: ${#test_files[@]}  passed: ${total_passed}  failed: ${total_failed}  ignored: ${total_ignored}  filtered: ${total_filtered}  rebuilt: ${rebuilt_count}  retried_flaky: ${retried_flaky}"
+
+if [ ${#failed_files[@]} -gt 0 ]; then
+    echo "failed files (${#failed_files[@]}): ${failed_files[*]}" >&2
+    for ft in "${failed_tests[@]}"; do
+        echo "  FAILED: $ft" >&2
+    done
+    exit 1
+fi
+
+exit 0

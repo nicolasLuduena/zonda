@@ -186,16 +186,13 @@ priv fn rollback_if_open(mut db: bsqlite.Database) needs { std.sys.Fs } {
 }
 
 /// Best-effort rollback-journal recovery after a failed write/commit (e.g. `ENOSPC`):
-/// 1. Reopens a fresh `bsqlite` writer once; if `history_meta` exists, executes a tiny header
-///    write (`PRAGMA user_version = 0`) which runs `bsqlite`'s `uj_settle_sidecars` (replaying
-///    any armed hot journal onto `history.db` and unlinking it) and `uj_prepare_journal` /
-///    `retire_undo` (cleaning up any inert journal).
-/// 2. If `history.db-journal` still remains (for instance, the disk still had < 68 KiB free so
-///    the no-op write failed before arming, or genesis failed leaving a 0-byte `history.db`),
-///    verifies the journal is a regular file and strictly UNARMED (`len == 0` or byte 0 != `0xD9`)
-///    and removes it once `history.db` is confirmed readable (or 0-byte empty genesis), so Rust's
-///    read-only `SQLITE_OPEN_READ_ONLY` connections immediately succeed instead of hitting
-///    `SQLITE_READONLY_RECOVERY` (`sqlite 776`).
+/// Reopens a fresh `bsqlite` writer once under SQLite lock; if `history_meta` exists OR the
+/// database has no user tables at all (empty/fresh DB from a failed first snapshot), executes a
+/// locked `PRAGMA user_version` toggle (`orig -> alt -> orig`) which runs `bsqlite`'s
+/// `uj_settle_sidecars` (replaying any armed hot/genesis journal onto `history.db` and unlinking
+/// it under lock) and `uj_prepare_journal` / `retire_undo` (cleaning up any inert journal under
+/// lock). Skips databases containing unrelated user tables, and NEVER unlinks `history.db` or
+/// `history.db-journal` without holding the SQLite database lock.
 priv fn recover_after_failed_write(db_path: str, busy_timeout_ms: i64) needs { std.sys.Fs } {
     let journal_path = "${db_path}-journal"
     let has_journal = match (try std.sys.Fs.lstat(journal_path)) {
@@ -204,7 +201,15 @@ priv fn recover_after_failed_write(db_path: str, busy_timeout_ms: i64) needs { s
     }
     if !has_journal { return }
 
-    // Attempt writer-side hot-journal recovery via a fresh writer handle.
+    // Only attempt recovery if `history.db` already exists as a regular file; never conjure up
+    // a new empty `history.db` when genesis failed before creating the database file.
+    let has_db = match (try std.sys.Fs.lstat(db_path)) {
+        .Ok(st) => st.kind is .File,
+        .Err(_) => false,
+    }
+    if !has_db { return }
+
+    // Attempt writer-side hot-journal recovery via a fresh writer handle under SQLite lock.
     let writer_res = try bsqlite.Database.open_writer(db_path, "")
     match move writer_res {
         .Ok(rdb) => {
@@ -215,15 +220,26 @@ priv fn recover_after_failed_write(db_path: str, busy_timeout_ms: i64) needs { s
                 .Ok(v) => v,
                 .Err(_) => false,
             }
-            if has_meta {
-                let orig_uv: i64 = match (try scalar_i64(mut rdb, "PRAGMA user_version")) {
+            let has_no_user_tables = if has_meta {
+                false
+            } else {
+                match (try scalar_i64(
+                    mut rdb,
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                )) {
+                    .Ok(n) => n == 0,
+                    .Err(_) => false,
+                }
+            }
+            if has_meta || has_no_user_tables {
+                let orig_uv: i64 = match (try pragma_i64(mut rdb, "PRAGMA user_version")) {
                     .Ok(v) => v,
                     .Err(_) => 0i64,
                 }
                 let alt_uv: i64 = if orig_uv == 0 { 1i64 } else { 0i64 }
                 // Toggle `user_version` and restore it so `bsqlite` definitely enters `arm_undo` ->
-                // `uj_settle_sidecars` (replaying and unlinking any armed hot journal) instead of
-                // eliding a no-op header write.
+                // `uj_settle_sidecars` (replaying and unlinking any armed hot/genesis journal)
+                // instead of eliding a no-op header write.
                 match (try rdb.exec("PRAGMA user_version = ${alt_uv}")) {
                     .Ok(_) => {
                         match (try rdb.exec("PRAGMA user_version = ${orig_uv}")) {
@@ -237,51 +253,21 @@ priv fn recover_after_failed_write(db_path: str, busy_timeout_ms: i64) needs { s
         },
         .Err(_) => (),
     }
+}
 
-    // Check if an unarmed leftover journal still blocks read-only SQLite openers.
-    let jst = match (try std.sys.Fs.lstat(journal_path)) {
-        .Ok(st) => st,
-        .Err(_) => return,
+priv fn pragma_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { SnapshotError } {
+    let rs = try {
+        db.returning(sql)?
+    } catch {
+        e => fail map_db_error(e)
     }
-    if !(jst.kind is .File) { return }
-
-    // Never unlink an armed hot journal (`0xD9` magic byte 0).
-    let is_armed = if jst.len == 0 {
-        false
-    } else {
-        let fd_res = try std.sys.Fs.open(journal_path, .Read)
-        match move fd_res {
-            .Ok(fd) => {
-                defer std.sys.Fs.close_quiet(move fd)
-                let buf = std.bytes.Bytes.with_capacity(1)
-                match (try std.sys.Fs.read_some_max(fd, mut buf, 1)) {
-                    .Ok(n) => n > 0 && buf.view_of()[0] == 0xD9u8,
-                    .Err(_) => true,
-                }
-            },
-            .Err(_) => true,
-        }
+    let .Some(cell) = rs.cell(0, 0) else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_CORRUPT, detail: "missing pragma row" }
     }
-    if is_armed { return }
-
-    // Safe to remove an unarmed journal when main DB is intact and readable, or 0-byte empty genesis.
-    let db_len: Option<u64> = match (try std.sys.Fs.lstat(db_path)) {
-        .Ok(st) => if st.kind is .File { .Some(st.len) } else { .None },
-        .Err(_) => .None,
+    let .Some(v) = cell.as_i64() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "expected integer pragma cell" }
     }
-    if db_len is .Some(0u64) {
-        match (try std.sys.Fs.remove(journal_path)) { .Ok(_) | .Err(_) => () }
-        match (try std.sys.Fs.remove(db_path)) { .Ok(_) | .Err(_) => () }
-        return
-    }
-    let ro_res = try bsqlite.Database.open(db_path)
-    match move ro_res {
-        .Ok(ro) => {
-            bsqlite.Database.close(move ro)
-            match (try std.sys.Fs.remove(journal_path)) { .Ok(_) | .Err(_) => () }
-        },
-        .Err(_) => (),
-    }
+    v
 }
 
 priv fn scalar_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { SnapshotError } {
@@ -899,7 +885,7 @@ pub fn create_snapshot_with_options(
 
     let encoded_transcripts: Vec<EncodedEntry> = Vec.with_capacity(canonical_transcripts.len())
     for transcript_id in sorted_keys(canonical_transcripts) {
-        if !vp.transcripts.contains(transcript_id) {
+        if !vp.project.transcripts.contains(transcript_id) {
             continue
         }
         let .Some(rendered) = canonical_transcripts.get_view(transcript_id) else { continue }
@@ -1470,9 +1456,7 @@ priv fn try_decode_snapshot_bundle_envelope(text: str) -> Option<RawSnapshotBund
 
 priv fn map_consistency_error(err: SnapshotError, fallback_reason: str) -> SnapshotError {
     match err {
-        .Doc(_)
-        | .DocUnsupportedBindingTarget { .. }
-        | .DocVariableStringTooLong { .. } => err,
+        .Doc(_) => err,
         _ => SnapshotError.CorruptSnapshot { reason: fallback_reason.clone() },
     }
 }
@@ -1816,7 +1800,7 @@ pub fn compute_restore_transcript_updates(
     for id in sorted_keys(current_transcripts) {
         if captured_transcripts.contains(id) { continue }
         let .Some(cur_doc) = current_transcripts.get_view(id) else { continue }
-        let still_matches = match vp.transcripts.get_view(id) {
+        let still_matches = match vp.project.transcripts.get_view(id) {
             .Some(asset) => {
                 let cur_raw: [u8] = cur_doc
                 let parsed = try parse_and_validate_transcript_bytes(cur_raw, limits)

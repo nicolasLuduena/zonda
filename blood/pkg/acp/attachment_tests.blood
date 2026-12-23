@@ -1,0 +1,392 @@
+namespace zonda.acp
+
+// Tests translated from:
+// - `crates/zonda-acp/src/attachment.rs` (unit tests)
+// - `crates/zonda-acp/tests/session_config_and_attachments.rs` (:370)
+// - `crates/zonda-acp/tests/acp_edge_cases.rs` (attachment tests)
+
+priv fn caps_full() -> PromptCapabilities {
+    PromptCapabilities { image: true, audio: true, embedded_context: true }
+}
+
+priv fn caps_none() -> PromptCapabilities {
+    PromptCapabilities { image: false, audio: false, embedded_context: false }
+}
+
+priv fn embedded_caps() -> PromptCapabilities {
+    PromptCapabilities { image: false, audio: false, embedded_context: true }
+}
+
+priv fn json_field_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(fv) => fv.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn result_tuple_err_kind(res: Result<(PromptContentBlock, ChatAttachmentRecord), AcpError>, kinds: [str]) -> bool {
+    match res {
+        .Err(e) => {
+            let got = e.kind()
+            for k in kinds {
+                if got == k { return true }
+            }
+            false
+        },
+        .Ok(_) => false,
+    }
+}
+
+priv fn make_symlink(target: str, link: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ln")
+    cmd.args = ["-s", target.clone(), link.clone()]
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0 }
+}
+
+test "base64 matches rfc4648 vectors" {
+    assert base64_encode(std.bytes.of_str("").view_of()) == ""
+    assert base64_encode(std.bytes.of_str("f").view_of()) == "Zg=="
+    assert base64_encode(std.bytes.of_str("fo").view_of()) == "Zm8="
+    assert base64_encode(std.bytes.of_str("foo").view_of()) == "Zm9v"
+    assert base64_encode(std.bytes.of_str("foobar").view_of()) == "Zm9vYmFy"
+}
+
+test "text attachment uri rejects traversal and bad schemes" {
+    let caps = embedded_caps()
+    let traversal = try encode_text_attachment(
+        "brief.md",
+        "file:///project/../outside.md",
+        "text/markdown",
+        "x",
+        .ProjectCopyDoc,
+        caps,
+        .None,
+        .None,
+    )
+    assert traversal.is_err()
+    let bad_scheme = try encode_text_attachment(
+        "brief.md",
+        "https://example.com/brief.md",
+        "text/markdown",
+        "x",
+        .ProjectCopyDoc,
+        caps,
+        .None,
+        .None,
+    )
+    assert bad_scheme.is_err()
+}
+
+test "mime detection and uri percent encoding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        assert detect_mime_type("A.PNG") == "image/png"
+        assert detect_mime_type("archive.bin") == "application/octet-stream"
+        let uri = path_to_file_uri("/tmp/hero shot.png")?
+        assert uri.contains("hero%20shot.png")
+        assert (try path_to_file_uri("/tmp/../escape")).is_err()
+    }
+}
+
+test "windows drive paths format as rfc8089 file uris" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        assert path_to_file_uri("C:\\foo\\bar.md")? == "file:///C:/foo/bar.md"
+        assert path_to_file_uri("C:/foo/bar.md")? == "file:///C:/foo/bar.md"
+        let spaced = path_to_file_uri("C:\\foo\\hero shot.png")?
+        assert spaced == "file:///C:/foo/hero%20shot.png"
+        assert (try estimate_text_attachment_wire_bytes("brief.md", spaced, "text/markdown", 1, caps_none())).is_ok()
+        assert (try path_to_file_uri("C:\\foo\\..\\escape.md")).is_err()
+    }
+}
+
+test "path_to_file_uri enforces max uri bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let long = "/tmp/${"a".repeat(MAX_URI_BYTES)}"
+        let long_res = try path_to_file_uri(long)
+        assert long_res is .Err(.AttachmentRejected { .. })
+        let long_windows = "C:\\${"a".repeat(MAX_URI_BYTES)}"
+        let win_res = try path_to_file_uri(long_windows)
+        assert win_res is .Err(.AttachmentRejected { .. })
+    }
+}
+
+test "capability gated attachment encoding and bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        assert detect_mime_type("poster.png") == "image/png"
+        assert detect_mime_type("photo.jpg") == "image/jpeg"
+        assert detect_mime_type("clip.wav") == "audio/wav"
+        assert detect_mime_type("script.md") == "text/markdown"
+        assert detect_mime_type("video.mp4") == "video/mp4"
+
+        let tmp = std.r#test.TempDir.with_prefix("attach_caps")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let spaced = std.path.join(tmp.path(), "hero shot.png")
+        let png_bytes = "fake-png-body"
+        std.sys.Fs.write(spaced, std.bytes.of_str(png_bytes))?
+        assert (try encode_text_attachment(
+            "brief.md",
+            "file:///tmp/bad%2Fslash.md",
+            "text/markdown",
+            "x",
+            .ProjectCopyDoc,
+            caps_full(),
+            .None,
+            .None,
+        )).is_err()
+
+        let uri = path_to_file_uri(spaced)?
+        assert uri.starts_with("file://")
+        assert uri.contains("hero%20shot.png")
+        assert (try path_to_file_uri("/tmp/../escape.png")).is_err()
+
+        let wav_path = std.path.join(tmp.path(), "voice.wav")
+        std.sys.Fs.write(wav_path, std.bytes.of_str("RIFF....WAVEfmt "))?
+        let md_path = std.path.join(tmp.path(), "brief.md")
+        std.sys.Fs.write(md_path, std.bytes.of_str("# Campaign Brief\n\nLaunch Q3.\n"))?
+        let mp4_path = std.path.join(tmp.path(), "cut.mp4")
+        std.sys.Fs.write(mp4_path, std.bytes.of_str("ftypmp42"))?
+
+        let full_caps = caps_full()
+        let no_caps = caps_none()
+
+        let img_res = try encode_attachment_from_path(
+            spaced,
+            .ProjectSmartMedia,
+            full_caps,
+            .Some("media-hero"),
+            .Some("assets/hero shot.png"),
+        )
+        let (img_block, img_rec) = match img_res {
+            .Ok(pair) => pair,
+            .Err(e) => {
+                assert false
+                return ()
+            },
+        }
+        assert img_block is .Image { .. }
+        assert img_rec.block_kind == .Image
+        assert img_rec.source_kind == .ProjectSmartMedia
+        assert img_rec.asset_id == .Some("media-hero")
+        assert img_rec.size_bytes == png_bytes.len()
+        let img_json = std.json.Value.parse(img_block.encode_json())?
+        assert json_field_str(img_json, "type") == "image"
+        assert json_field_str(img_json, "mimeType") == "image/png"
+        assert !json_field_str(img_json, "data").is_empty()
+
+        let (img_link_block, img_link_rec) = encode_attachment_from_path(spaced, .LocalFile, no_caps, .None, .None)?
+        assert img_link_block is .ResourceLink { .. }
+        assert img_link_rec.block_kind == .ResourceLink
+        let img_link_json = std.json.Value.parse(img_link_block.encode_json())?
+        assert json_field_str(img_link_json, "type") == "resource_link"
+
+        let (aud_block, aud_rec) = encode_attachment_from_path(wav_path, .LocalFile, full_caps, .None, .None)?
+        assert aud_block is .Audio { .. }
+        assert aud_rec.block_kind == .Audio
+        let aud_json = std.json.Value.parse(aud_block.encode_json())?
+        assert json_field_str(aud_json, "type") == "audio"
+
+        let (aud_link, aud_link_rec) = encode_attachment_from_path(wav_path, .LocalFile, no_caps, .None, .None)?
+        assert aud_link is .ResourceLink { .. }
+        assert aud_link_rec.block_kind == .ResourceLink
+
+        let (md_block, md_rec) = encode_attachment_from_path(md_path, .LocalFile, full_caps, .None, .None)?
+        assert md_block is .Resource { .. }
+        assert md_rec.block_kind == .Resource
+        let md_json = std.json.Value.parse(md_block.encode_json())?
+        assert json_field_str(md_json, "type") == "resource"
+        let .Some(resource_v) = md_json.get_view("resource") else {
+            assert false
+            return ()
+        }
+        assert json_field_str(resource_v, "text").contains("Campaign Brief")
+
+        let (doc_block, doc_rec) = encode_text_attachment(
+            "brief.md",
+            "file:///project/docs/brief.md",
+            "text/markdown",
+            "# Copy Doc\n\nHook line.",
+            .ProjectCopyDoc,
+            full_caps,
+            .Some("copy-brief"),
+            .Some("docs/brief.md"),
+        )?
+        assert doc_block is .Resource { .. }
+        assert doc_rec.block_kind == .Resource
+        assert doc_rec.source_kind == .ProjectCopyDoc
+        assert doc_rec.doc_id == .Some("copy-brief")
+
+        let (doc_link, doc_link_rec) = encode_text_attachment(
+            "brief.md",
+            "file:///project/docs/brief.md",
+            "text/markdown",
+            "# Copy Doc\n\nHook line.",
+            .ProjectCopyDoc,
+            no_caps,
+            .Some("copy-brief"),
+            .Some("docs/brief.md"),
+        )?
+        assert doc_link is .ResourceLink { .. }
+        assert doc_link_rec.block_kind == .ResourceLink
+
+        let (vid_block, vid_rec) = encode_attachment_from_path(mp4_path, .LocalFile, full_caps, .None, .None)?
+        assert vid_block is .ResourceLink { .. }
+        assert vid_rec.block_kind == .ResourceLink
+
+        let big_png = std.path.join(tmp.path(), "huge.png")
+        std.sys.Fs.write(big_png, std.bytes.of_str("x".repeat(MAX_IMAGE_ATTACHMENT_BYTES + 64)))?
+        let (big_img_block, big_img_rec) = encode_attachment_from_path(big_png, .LocalFile, full_caps, .None, .None)?
+        assert big_img_block is .ResourceLink { .. }
+        assert big_img_rec.block_kind == .ResourceLink
+
+        let big_wav = std.path.join(tmp.path(), "huge.wav")
+        std.sys.Fs.write(big_wav, std.bytes.of_str("x".repeat(MAX_AUDIO_ATTACHMENT_BYTES + 64)))?
+        let (big_aud_block, big_aud_rec) = encode_attachment_from_path(big_wav, .LocalFile, full_caps, .None, .None)?
+        assert big_aud_block is .ResourceLink { .. }
+        assert big_aud_rec.block_kind == .ResourceLink
+
+        let big_text = "a".repeat(MAX_TEXT_ATTACHMENT_BYTES + 64)
+        let (big_doc_block, big_doc_rec) = encode_text_attachment(
+            "huge.md",
+            "file:///project/docs/huge.md",
+            "text/markdown",
+            big_text,
+            .ProjectCopyDoc,
+            full_caps,
+            .Some("copy-huge"),
+            .None,
+        )?
+        assert big_doc_block is .ResourceLink { .. }
+        assert big_doc_rec.block_kind == .ResourceLink
+
+        let dir_err = try encode_attachment_from_path(tmp.path(), .LocalFile, full_caps, .None, .None)
+        assert result_tuple_err_kind(dir_err, ["AttachmentRejected", "NotAFile"])
+
+        let trav_err = try encode_attachment_from_path("/tmp/../etc/passwd", .LocalFile, full_caps, .None, .None)
+        assert result_tuple_err_kind(trav_err, ["PathTraversal", "AttachmentRejected"])
+    }
+}
+
+test "encode attachment rejects leaf symlink" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("attach_link")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let real = std.path.join(tmp.path(), "real-secret.txt")
+        std.sys.Fs.write(real, std.bytes.of_str("outside target content"))?
+        let link = std.path.join(tmp.path(), "leaf-link.txt")
+        make_symlink(real, link)?
+        let res = try encode_attachment_from_path(link, .LocalFile, embedded_caps(), .None, .None)
+        match res {
+            .Err(e) => assert e.kind() == "AttachmentRejected",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "chat attachment record rejects unknown and data base64 fields" {
+    let valid = std.json.Value.parse("{\"name\":\"hero.png\",\"mime_type\":\"image/png\",\"size_bytes\":16,\"source_kind\":\"local_file\",\"block_kind\":\"image\"}")?
+    let parsed = ChatAttachmentRecord.from_json_value(valid)?
+    assert parsed.name == "hero.png"
+    assert parsed.source_kind == .LocalFile
+    assert parsed.block_kind == .Image
+    assert parsed.asset_id.is_none()
+    assert parsed.doc_id.is_none()
+    assert parsed.display_path.is_none()
+
+    let with_base64 = std.json.Value.parse("{\"name\":\"hero.png\",\"mime_type\":\"image/png\",\"size_bytes\":16,\"source_kind\":\"local_file\",\"block_kind\":\"image\",\"data_base64\":\"iVBORw0KGgo=\"}")?
+    assert (try ChatAttachmentRecord.from_json_value(with_base64)).is_err()
+
+    let with_unknown = std.json.Value.parse("{\"name\":\"hero.png\",\"mime_type\":\"image/png\",\"size_bytes\":16,\"source_kind\":\"local_file\",\"block_kind\":\"image\",\"unexpected\":true}")?
+    assert (try ChatAttachmentRecord.from_json_value(with_unknown)).is_err()
+
+    let encoded = parsed.encode_json()
+    assert encoded == "{\"name\":\"hero.png\",\"mime_type\":\"image/png\",\"size_bytes\":16,\"source_kind\":\"local_file\",\"block_kind\":\"image\"}"
+    assert ChatAttachmentRecord.decode_json(encoded)? == parsed
+
+    let full = ChatAttachmentRecord {
+        name: "hero.png",
+        mime_type: "image/png",
+        size_bytes: 2048,
+        source_kind: .ProjectSmartMedia,
+        block_kind: .Image,
+        asset_id: .Some("media-hero"),
+        doc_id: .None,
+        display_path: .Some("assets/hero.png"),
+    }
+    let full_encoded = full.encode_json()
+    assert full_encoded.contains("\"asset_id\":\"media-hero\"")
+    assert !full_encoded.contains("doc_id")
+    assert full_encoded.contains("\"display_path\":\"assets/hero.png\"")
+    assert ChatAttachmentRecord.decode_json(full_encoded)? == full
+}
+
+test "attachment wire size estimates match the documented envelope formula" {
+    let full_caps = caps_full()
+    let no_caps = caps_none()
+    let uri = "file:///p/brief.md"
+    let uri_len = std.json.encode(uri).len()
+    let mime_len = std.json.encode("text/markdown").len()
+    let name_len = std.json.encode("brief.md").len()
+    assert estimate_text_attachment_wire_bytes("brief.md", uri, "text/markdown", 10, full_caps)? == uri_len + mime_len + 10 + 96
+    assert estimate_text_attachment_wire_bytes("brief.md", uri, "text/markdown", 10, no_caps)? == uri_len + name_len + mime_len + 24 + 96
+    assert estimate_text_attachment_wire_bytes("brief.md", uri, "", 10, full_caps)? == uri_len + mime_len + 10 + 96
+    assert estimate_text_attachment_wire_bytes("", uri, "text/markdown", 10, no_caps)? == uri_len + std.json.encode("attachment").len() + mime_len + 24 + 96
+    let large = MAX_TEXT_ATTACHMENT_BYTES + 1
+    assert estimate_text_attachment_wire_bytes("brief.md", uri, "text/markdown", large, full_caps)? == uri_len + name_len + mime_len + 24 + 96
+}
+
+test "file attachment wire size estimate matches envelope formula" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let full = caps_full()
+        assert estimate_file_attachment_wire_bytes("/tmp/a bé.png", 100, full)? == 272
+        let no_caps = caps_none()
+        let uri = path_to_file_uri("/tmp/a bé.png")?
+        let fallback = std.json.encode(uri).len()
+            + std.json.encode("a bé.png").len()
+            + std.json.encode("image/png").len()
+            + 24 + 96
+        assert estimate_file_attachment_wire_bytes("/tmp/a bé.png", 100, no_caps)? == fallback
+        assert estimate_file_attachment_wire_bytes("/tmp/a bé.png", MAX_IMAGE_ATTACHMENT_BYTES + 1, full)? == fallback
+    }
+}
+
+test "chat attachment record decode_json rejects lone surrogates and out-of-range numbers" {
+    let lone = r#"{"name":"hero\ud800.png","mime_type":"image/png","size_bytes":16,"source_kind":"local_file","block_kind":"image"}"#
+    let lone_res = try ChatAttachmentRecord.decode_json(lone)
+    assert lone_res is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let low_lone = r#"{"name":"hero\udc00.png","mime_type":"image/png","size_bytes":16,"source_kind":"local_file","block_kind":"image"}"#
+    let low_res = try ChatAttachmentRecord.decode_json(low_lone)
+    assert low_res is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let huge = r#"{"name":"hero.png","mime_type":"image/png","size_bytes":1e999,"source_kind":"local_file","block_kind":"image"}"#
+    let huge_res = try ChatAttachmentRecord.decode_json(huge)
+    assert huge_res is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let valid_pair = r#"{"name":"hero\ud83d\ude00.png","mime_type":"image/png","size_bytes":16,"source_kind":"local_file","block_kind":"image"}"#
+    let pair_res = try ChatAttachmentRecord.decode_json(valid_pair)
+    match pair_res {
+        .Ok(rec) => assert rec.name == "hero😀.png",
+        .Err(_) => assert false,
+    }
+}
+
+test "encode attachment rejects fifo immediately without blocking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("attach_fifo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fifo = std.path.join(tmp.path(), "pipe.md")
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let res = try encode_attachment_from_path(fifo, .LocalFile, embedded_caps(), .None, .None)
+        assert res is .Err(.NotAFile { .. })
+
+        // Also confirm `.ReadNonBlockNoFollow` on a FIFO returns immediately without blocking
+        // and reports a non-regular file via `stat_fd` (covering a post-lstat TOCTOU swap).
+        let fd = std.sys.Fs.open(fifo, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let meta = std.sys.Fs.stat_fd(fd)?
+        assert !(meta.kind is .File)
+    }
+}

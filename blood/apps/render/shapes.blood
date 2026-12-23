@@ -1,0 +1,287 @@
+/// Exact quad/NDC geometry math, cardinal-exact trigonometry, `LayerUniforms` (24 floats = 96 B),
+/// and `ShapeUniforms` (116 floats = 464 B) matching `crates/zonda-render/src/renderer.rs`.
+namespace render
+
+pub const LAYER_UNIFORM_FLOATS: u64 = 24
+pub const LAYER_UNIFORM_BYTES: u32 = 96u32
+pub const SHAPE_UNIFORM_FLOATS: u64 = 116
+pub const SHAPE_UNIFORM_BYTES: u32 = 464u32
+
+@derive(Copy, Show)
+pub struct Turn { sin: f64, cos: f64 }
+
+/// Computes `(sin(deg), cos(deg))` with exact values on cardinal multiples of 90 degrees so
+/// axis-aligned rotated renders have zero floating-point drift.
+pub fn exact_sin_cos_deg(deg: f64) -> Turn {
+    let n = std.f64.rem_euclid(deg, 360.0)
+    if std.f64.abs(n - 0.0) < 1e-12 || std.f64.abs(n - 360.0) < 1e-12 {
+        Turn { sin: 0.0, cos: 1.0 }
+    } else if std.f64.abs(n - 90.0) < 1e-12 {
+        Turn { sin: 1.0, cos: 0.0 }
+    } else if std.f64.abs(n - 180.0) < 1e-12 {
+        Turn { sin: 0.0, cos: -1.0 }
+    } else if std.f64.abs(n - 270.0) < 1e-12 {
+        Turn { sin: -1.0, cos: 0.0 }
+    } else {
+        let rad = deg * (std.f64.PI / 180.0)
+        Turn { sin: rad.sin(), cos: rad.cos() }
+    }
+}
+
+pub fn align_up_u32(value: u32, alignment: u32) -> u32 {
+    if alignment == 0u32 { return value }
+    let rem = value % alignment
+    if rem == 0u32 { value } else { value + (alignment - rem) }
+}
+
+pub fn canvas_point_to_ndc(
+    cx: f64,
+    cy: f64,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+) -> [f32; 2] {
+    let local_x = params.rect[0].to_f64() - params.origin[0].to_f64()
+    let local_y = params.rect[1].to_f64() - params.origin[1].to_f64()
+    let local_w = params.rect[2].to_f64()
+    let local_h = params.rect[3].to_f64()
+
+    let px = local_x + (cx / canvas_width.to_f64()) * local_w
+    let py = local_y + (cy / canvas_height.to_f64()) * local_h
+
+    let target_w = params.size[0].to_f64()
+    let target_h = params.size[1].to_f64()
+
+    let ndc_x = (px / target_w) * 2.0 - 1.0
+    let ndc_y = 1.0 - (py / target_h) * 2.0
+    [ndc_x.to_f32(), ndc_y.to_f32()]
+}
+
+pub fn compute_rect_quad_ndc(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let tl = canvas_point_to_ndc(x0, y0, canvas_width, canvas_height, params)
+    let tr = canvas_point_to_ndc(x1, y0, canvas_width, canvas_height, params)
+    let bl = canvas_point_to_ndc(x0, y1, canvas_width, canvas_height, params)
+    let br = canvas_point_to_ndc(x1, y1, canvas_width, canvas_height, params)
+    [
+        [tl[0], tl[1], 0.0, 0.0],
+        [tr[0], tr[1], 1.0, 0.0],
+        [bl[0], bl[1], 0.0, 1.0],
+        [br[0], br[1], 1.0, 1.0],
+    ]
+}
+
+pub fn compute_canvas_quad_ndc(
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    compute_rect_quad_ndc(0.0, 0.0, canvas_width.to_f64(), canvas_height.to_f64(), canvas_width, canvas_height, params)
+}
+
+pub fn compute_quad_ndc(
+    transform: Transform2D,
+    source_width: u32,
+    source_height: u32,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+) -> [[f32; 4]; 4] {
+    let half_w = 0.5 * source_width.to_f64() * transform.scale_x.to_f64()
+    let half_h = 0.5 * source_height.to_f64() * transform.scale_y.to_f64()
+    let t = exact_sin_cos_deg(transform.rotation_deg.to_f64())
+    let cx = transform.x.to_f64()
+    let cy = transform.y.to_f64()
+
+    let c0 = canvas_point_to_ndc(cx + (-half_w * t.cos - (-half_h) * t.sin), cy + (-half_w * t.sin + (-half_h) * t.cos), canvas_width, canvas_height, params)
+    let c1 = canvas_point_to_ndc(cx + (half_w * t.cos - (-half_h) * t.sin), cy + (half_w * t.sin + (-half_h) * t.cos), canvas_width, canvas_height, params)
+    let c2 = canvas_point_to_ndc(cx + (-half_w * t.cos - half_h * t.sin), cy + (-half_w * t.sin + half_h * t.cos), canvas_width, canvas_height, params)
+    let c3 = canvas_point_to_ndc(cx + (half_w * t.cos - half_h * t.sin), cy + (half_w * t.sin + half_h * t.cos), canvas_width, canvas_height, params)
+    [
+        [c0[0], c0[1], 0.0, 0.0],
+        [c1[0], c1[1], 1.0, 0.0],
+        [c2[0], c2[1], 0.0, 1.0],
+        [c3[0], c3[1], 1.0, 1.0],
+    ]
+}
+
+priv fn push4(mut out: Vec<f32>, a: f32, b: f32, c: f32, d: f32) {
+    out.push(a); out.push(b); out.push(c); out.push(d)
+}
+
+/// Packs one `LayerUniforms` (24 floats = 96 bytes) into `out`.
+pub fn pack_layer_uniforms(
+    mut out: Vec<f32>,
+    corners: [[f32; 4]; 4],
+    tint: [f32; 4],
+    flags: [f32; 4],
+) {
+    out.clear()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let c = corners[i]
+        push4(mut out, c[0], c[1], c[2], c[3])
+        i += 1u64
+    }
+    push4(mut out, tint[0], tint[1], tint[2], tint[3])
+    push4(mut out, flags[0], flags[1], flags[2], flags[3])
+}
+
+/// Validates `shape_layer` and packs one `ShapeUniforms` (116 floats = 464 bytes) into `out`,
+/// supporting all 2..=16 linear gradient stops and matching `build_shape_uniforms` in Rust.
+pub fn pack_shape_uniforms(
+    mut out: Vec<f32>,
+    shape_layer: EvaluatedShapeLayer,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+) fails { RenderError } {
+    shape_layer.validate()?
+    out.clear()
+
+    let shape_kind: f32 = 0.0
+    let geom_x: f32 = 0.0
+    let geom_y: f32 = 0.0
+    let corner_radius: f32 = 0.0
+    let bbox_half_w: f32 = 0.0
+    let bbox_half_h: f32 = 0.0
+    match shape_layer.shape.geometry {
+        .Rect { width, height, corner_radius: cr } => {
+            shape_kind = 0.0
+            geom_x = width * 0.5
+            geom_y = height * 0.5
+            corner_radius = cr
+            bbox_half_w = width * 0.5
+            bbox_half_h = height * 0.5
+        },
+        .Ellipse { width, height } => {
+            shape_kind = 1.0
+            geom_x = width * 0.5
+            geom_y = height * 0.5
+            bbox_half_w = width * 0.5
+            bbox_half_h = height * 0.5
+        },
+        .Line { x2, y2 } => {
+            shape_kind = 2.0
+            geom_x = x2 * 0.5
+            geom_y = y2 * 0.5
+            bbox_half_w = std.f32.abs(x2 * 0.5)
+            bbox_half_h = std.f32.abs(y2 * 0.5)
+        },
+    }
+
+    let stroke_r: f32 = 0.0
+    let stroke_g: f32 = 0.0
+    let stroke_b: f32 = 0.0
+    let stroke_a: f32 = 0.0
+    let stroke_width: f32 = 0.0
+    if shape_layer.shape.stroke is .Some(st) {
+        stroke_r = st.color.r
+        stroke_g = st.color.g
+        stroke_b = st.color.b
+        stroke_a = st.color.a
+        stroke_width = st.width
+    }
+
+    let fill_kind: f32 = 0.0
+    let stop_count: f32 = 0.0
+    let solid_r: f32 = 0.0
+    let solid_g: f32 = 0.0
+    let solid_b: f32 = 0.0
+    let solid_a: f32 = 0.0
+    let grad_dir_x: f32 = 1.0
+    let grad_dir_y: f32 = 0.0
+    let grad_half_extent: f32 = std.f32.max(bbox_half_w, 0.0001)
+    let stop_colors: Vec<f32> = Vec.filled(64u64, 0.0f32)
+    let stop_offsets: Vec<f32> = Vec.filled(16u64, 0.0f32)
+
+    match shape_layer.shape.fill {
+        .None => {},
+        .Solid(c) => {
+            fill_kind = 1.0
+            solid_r = c.r; solid_g = c.g; solid_b = c.b; solid_a = c.a
+        },
+        .LinearGradient { angle_deg, stops } => {
+            fill_kind = 2.0
+            stop_count = stops.len().to_f32()
+            let g = exact_sin_cos_deg(angle_deg.to_f64())
+            grad_dir_x = g.cos.to_f32()
+            grad_dir_y = g.sin.to_f32()
+            grad_half_extent = std.f32.max(
+                bbox_half_w * std.f32.abs(grad_dir_x) + bbox_half_h * std.f32.abs(grad_dir_y),
+                0.0001,
+            )
+            let idx: u64 = 0u64
+            while idx < stops.len() && idx < 16u64 {
+                let stop = stops[idx]
+                stop_colors[idx * 4u64 + 0u64] = stop.color.r
+                stop_colors[idx * 4u64 + 1u64] = stop.color.g
+                stop_colors[idx * 4u64 + 2u64] = stop.color.b
+                stop_colors[idx * 4u64 + 3u64] = stop.color.a
+                stop_offsets[idx] = stop.offset
+                idx += 1u64
+            }
+        },
+    }
+
+    let tr = shape_layer.transform
+    let stroke_half = stroke_width * 0.5
+    let pad_x = std.f32.clamp(3.0 / std.f32.max(std.f32.abs(tr.scale_x), 0.05), 3.0, 64.0)
+    let pad_y = std.f32.clamp(3.0 / std.f32.max(std.f32.abs(tr.scale_y), 0.05), 3.0, 64.0)
+    let quad_half_w = (bbox_half_w + stroke_half + pad_x).to_f64()
+    let quad_half_h = (bbox_half_h + stroke_half + pad_y).to_f64()
+
+    let t = exact_sin_cos_deg(tr.rotation_deg.to_f64())
+    let cx = tr.x.to_f64()
+    let cy = tr.y.to_f64()
+    let sx = tr.scale_x.to_f64()
+    let sy = tr.scale_y.to_f64()
+
+    let corner: u64 = 0u64
+    while corner < 4u64 {
+        let lx = if corner % 2u64 == 0u64 { -quad_half_w } else { quad_half_w }
+        let ly = if corner < 2u64 { -quad_half_h } else { quad_half_h }
+        let scaled_x = lx * sx
+        let scaled_y = ly * sy
+        let rx = scaled_x * t.cos - scaled_y * t.sin
+        let ry = scaled_x * t.sin + scaled_y * t.cos
+        let ndc = canvas_point_to_ndc(cx + rx, cy + ry, canvas_width, canvas_height, params)
+        push4(mut out, ndc[0], ndc[1], lx.to_f32(), ly.to_f32())
+        corner += 1u64
+    }
+
+    let effective_opacity = std.f32.clamp(shape_layer.opacity * slot_opacity, 0.0, 1.0)
+    push4(mut out, shape_kind, fill_kind, stop_count, srgb_flag)
+    push4(mut out, geom_x, geom_y, corner_radius, effective_opacity)
+    push4(mut out, stroke_r, stroke_g, stroke_b, stroke_a)
+    push4(mut out, stroke_width, grad_dir_x, grad_dir_y, grad_half_extent)
+    push4(mut out, solid_r, solid_g, solid_b, solid_a)
+    for v in stop_colors { out.push(v) }
+    for v in stop_offsets { out.push(v) }
+    assert out.len() == SHAPE_UNIFORM_FLOATS
+}
+
+test "align_up and exact_sin_cos_deg match Rust unit tests" {
+    assert align_up_u32(96u32, 256u32) == 256u32
+    assert align_up_u32(256u32, 256u32) == 256u32
+    assert align_up_u32(257u32, 256u32) == 512u32
+    let t0 = exact_sin_cos_deg(0.0)
+    assert t0.sin == 0.0 && t0.cos == 1.0
+    let t90 = exact_sin_cos_deg(90.0)
+    assert t90.sin == 1.0 && t90.cos == 0.0
+    let t180 = exact_sin_cos_deg(180.0)
+    assert t180.sin == 0.0 && t180.cos == -1.0
+    let t270 = exact_sin_cos_deg(270.0)
+    assert t270.sin == -1.0 && t270.cos == 0.0
+    let tm90 = exact_sin_cos_deg(-90.0)
+    assert tm90.sin == -1.0 && tm90.cos == 0.0
+}

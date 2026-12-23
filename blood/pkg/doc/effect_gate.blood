@@ -1,0 +1,365 @@
+// Built-in effects security gate and `EffectPolicy`, distinguishing built-in vs custom shaders
+// ONLY by re-computing SHA-256 of inline WGSL text against the 6 exact built-in (digest, kind)
+// entries — never trusting stored `sha256`, shader `id`, or file-stored shaders.
+namespace zonda.doc
+
+/// Exact SHA-256 of the built-in `color-grade` (`filter`) inline WGSL shader.
+pub const BUILTIN_COLOR_GRADE_SHA256: str =
+    "79d7636d8184d2f2f934a2ed9aff75b90642d1bb9adf982ee495848d05559268"
+
+/// Exact SHA-256 of the built-in `vignette` (`filter`) inline WGSL shader.
+pub const BUILTIN_VIGNETTE_SHA256: str =
+    "1adb23626d4ceb9335a12af4e64ae32aa9feb77eccb3525d3546e7e6a7fe77d9"
+
+/// Exact SHA-256 of the current built-in `crossfade` (`transition`) inline WGSL shader.
+pub const BUILTIN_CROSSFADE_SHA256: str =
+    "3c352ee1d738cb7fb810656ecbac3a083b39440f74aaf681b43ff5ea4332f7db"
+
+/// Exact SHA-256 of the current built-in `wipe-horizontal` (`transition`) inline WGSL shader.
+pub const BUILTIN_WIPE_HORIZONTAL_SHA256: str =
+    "8babb1375d47b6289e9db2b6a3b1749908474cf4c48d30cadadf0de3a4adce11"
+
+/// Exact SHA-256 of the Zonda 0.2.0/0.3.0 `crossfade` (`transition`) inline WGSL shader.
+pub const BUILTIN_CROSSFADE_LEGACY_020_SHA256: str =
+    "bd4d7b389cf12883ade85621050eedd6afa813d3a876889fd7abd71854049e5a"
+
+/// Exact SHA-256 of the Zonda 0.2.0/0.3.0 `wipe-horizontal` (`transition`) inline WGSL shader.
+pub const BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256: str =
+    "43d441f6c23e3dc843eaca977cf783029e0b807d7d9bdcbbbab2431bc9973535"
+
+/// Canonical built-in visual effect recognized by Zonda's renderer.
+@derive(Copy, Eq, Show)
+pub enum BuiltinEffect {
+    ColorGrade
+    Vignette
+    Crossfade
+    WipeHorizontal
+}
+
+/// Canonical built-in effect name passed to the renderer (never raw project WGSL text).
+pub fn BuiltinEffect.name(e: BuiltinEffect) -> str {
+    match e {
+        .ColorGrade => "color-grade",
+        .Vignette => "vignette",
+        .Crossfade => "crossfade",
+        .WipeHorizontal => "wipe-horizontal",
+    }
+}
+
+/// Required `ShaderKind` for this built-in effect.
+pub fn BuiltinEffect.kind(e: BuiltinEffect) -> ShaderKind {
+    match e {
+        .ColorGrade | .Vignette => .Filter,
+        .Crossfade | .WipeHorizontal => .Transition,
+    }
+}
+
+/// Policy governing which shader effects are included during pure evaluation.
+///
+/// - `.All`: matches frozen Rust 100% (used by the comparison harness and F7 reference pictures).
+/// - `.Built_in`: app policy — admits only the 6 exact built-in inline WGSL digests + kinds,
+///   skips unknown/custom/file-stored shader bindings as if absent, records them in
+///   `skipped_effects`, and never forwards raw project WGSL text to the renderer.
+@derive(Copy, Eq, Show)
+pub enum EffectPolicy {
+    All
+    Built_in
+}
+
+/// Where a skipped custom/unknown shader binding was attached.
+@derive(Copy, Eq, Show)
+pub enum SkippedEffectRole {
+    LayerFilter
+    ClipFilter
+    Transition
+}
+
+/// Record of a shader binding skipped under `EffectPolicy.Built_in`.
+@derive(Eq, Show)
+pub struct SkippedEffect {
+    pub role: SkippedEffectRole
+    pub binding_id: str
+    pub shader_id: str
+    pub kind: ShaderKind
+}
+
+/// Renderer-safe built-in effect descriptor carrying ONLY the verified built-in effect name and
+/// packed uniform parameters — never raw WGSL source text or file paths from a project.
+@derive(Eq, Show)
+pub struct ResolvedBuiltinEffectPass {
+    pub binding_id: str
+    pub shader_id: str
+    pub effect: BuiltinEffect
+    pub effect_name: str
+    pub kind: ShaderKind
+    pub uniform_params: [[f32; 4]; 4]
+}
+
+/// Result of policy-aware frame evaluation (`eval_with_policy` / `eval_deliverable_at_with_policy`).
+@derive(Eq, Show)
+pub struct EvaluatedFrameWithSkipped {
+    pub frame: EvaluatedFrame
+    pub skipped_effects: Vec<SkippedEffect>
+}
+
+/// Result of policy-aware static scene evaluation.
+@derive(Eq, Show)
+pub struct EvaluatedSceneWithSkipped {
+    pub scene: EvaluatedScene
+    pub skipped_effects: Vec<SkippedEffect>
+}
+
+/// Result of policy-aware multi-page static scene evaluation.
+@derive(Eq, Show)
+pub struct EvaluatedPagesWithSkipped {
+    pub scenes: Vec<EvaluatedScene>
+    pub skipped_effects: Vec<SkippedEffect>
+}
+
+/// Matches a freshly computed SHA-256 hex digest and `ShaderKind` against the 6 exact built-in
+/// shader entries (4 current + 2 Zonda 0.2.0/0.3.0 legacy transitions).
+pub fn classify_builtin_digest(sha256: str, kind: ShaderKind) -> Option<BuiltinEffect> {
+    match kind {
+        .Filter => {
+            if sha256 == BUILTIN_COLOR_GRADE_SHA256 {
+                .Some(.ColorGrade)
+            } else if sha256 == BUILTIN_VIGNETTE_SHA256 {
+                .Some(.Vignette)
+            } else {
+                .None
+            }
+        },
+        .Transition => {
+            if sha256 == BUILTIN_CROSSFADE_SHA256 || sha256 == BUILTIN_CROSSFADE_LEGACY_020_SHA256 {
+                .Some(.Crossfade)
+            } else if sha256 == BUILTIN_WIPE_HORIZONTAL_SHA256
+                || sha256 == BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256
+            {
+                .Some(.WipeHorizontal)
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Classifies a `ShaderAsset` as built-in ONLY by re-computing SHA-256 of its inline WGSL bytes
+/// and matching `(digest, asset.kind)`.
+///
+/// Never trusts `asset.sha256` or `asset.id`. File-stored shaders (`.AssetFile`) are NEVER
+/// classified as built-in.
+pub fn classify_builtin_shader(asset: ShaderAsset) -> Option<BuiltinEffect> {
+    match asset.source {
+        .AssetFile { .. } => .None,
+        .Inline { wgsl } => {
+            let computed = sha256_bytes(wgsl)
+            classify_builtin_digest(computed, asset.kind)
+        },
+    }
+}
+
+/// Classifies an `EvaluatedShaderPass` as built-in.
+///
+/// If the pass was already gate-verified under `EffectPolicy.Built_in`, returns its verified
+/// `builtin_effect`; otherwise re-computes SHA-256 of its inline WGSL bytes (never trusting
+/// `expected_sha256` or `shader_id`, and always rejecting `.AssetFile`).
+pub fn classify_builtin_shader_pass(pass: EvaluatedShaderPass) -> Option<BuiltinEffect> {
+    if pass.builtin_effect is .Some(effect) {
+        if effect.kind() == pass.kind {
+            return .Some(effect)
+        }
+        return .None
+    }
+    match pass.source {
+        .AssetFile { .. } => .None,
+        .Inline { wgsl } => {
+            let computed = sha256_bytes(wgsl)
+            classify_builtin_digest(computed, pass.kind)
+        },
+    }
+}
+
+/// Converts an `EvaluatedShaderPass` into a renderer-safe `ResolvedBuiltinEffectPass` carrying
+/// only the canonical built-in effect name and packed uniforms — never raw WGSL text.
+pub fn EvaluatedShaderPass.to_builtin_pass(
+    pass: EvaluatedShaderPass,
+) -> Option<ResolvedBuiltinEffectPass> {
+    let .Some(effect) = classify_builtin_shader_pass(pass) else { return .None }
+    .Some(ResolvedBuiltinEffectPass {
+        binding_id: pass.binding_id.clone(),
+        shader_id: pass.shader_id.clone(),
+        effect,
+        effect_name: effect.name(),
+        kind: pass.kind,
+        uniform_params: pass.uniform_params,
+    })
+}
+
+/// Returns the canonical built-in effect name for a pass, or `.None` if custom/file-stored.
+pub fn EvaluatedShaderPass.builtin_effect_name(pass: EvaluatedShaderPass) -> Option<str> {
+    match classify_builtin_shader_pass(pass) {
+        .Some(effect) => .Some(effect.name()),
+        .None => .None,
+    }
+}
+
+/// Evaluates enabled filter passes for a static Page layer under `policy`, appending any skipped
+/// custom/file-stored bindings to `skipped` when `policy is .Built_in`.
+priv fn evaluate_layer_filters_with_policy(
+    ext: AppliedShaderEffectsExt,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+) -> Vec<EvaluatedShaderPass> fails { DocError } {
+    let .Some(pages) = ext.layer_filters.get_view(composition_id) else { return [] }
+    let .Some(layers) = pages.get_view(page_id) else { return [] }
+    let .Some(bindings) = layers.get_view(layer_id) else { return [] }
+    evaluate_filter_bindings_with_policy(
+        bindings.view_of(),
+        ext.shaders,
+        .LayerFilter,
+        policy,
+        mut skipped,
+    )?
+}
+
+/// Evaluates enabled filter passes for a timed Track clip under `policy`, appending any skipped
+/// custom/file-stored bindings to `skipped` when `policy is .Built_in`.
+priv fn evaluate_clip_filters_with_policy(
+    ext: AppliedShaderEffectsExt,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+) -> Vec<EvaluatedShaderPass> fails { DocError } {
+    let .Some(tracks) = ext.clip_filters.get_view(composition_id) else { return [] }
+    let .Some(clips) = tracks.get_view(track_id) else { return [] }
+    let .Some(bindings) = clips.get_view(clip_id) else { return [] }
+    evaluate_filter_bindings_with_policy(
+        bindings.view_of(),
+        ext.shaders,
+        .ClipFilter,
+        policy,
+        mut skipped,
+    )?
+}
+
+/// Evaluates a single `ClipTransitionBinding` shader pass under `policy`.
+///
+/// Under `EffectPolicy.Built_in`, the caller must already have verified `classify_builtin_shader`
+/// so custom transitions are skipped as if absent before entering transition emission; this
+/// function also enforces the gate defensively so raw WGSL text is never emitted.
+priv fn evaluate_transition_pass_with_policy(
+    ext: AppliedShaderEffectsExt,
+    binding: ClipTransitionBinding,
+    policy: EffectPolicy,
+) -> EvaluatedShaderPass fails { DocError } {
+    let .Some(asset) = ext.shaders.get_view(binding.shader_id) else {
+        fail .MissingReference { kind: "shader", id: binding.shader_id.clone() }
+    }
+    if !(asset.kind is .Transition) {
+        fail .InvalidField {
+            field: "shader_transition.shader_id",
+            reason: "transition binding must reference a shader with kind `transition`",
+        }
+    }
+    let uniform_params = asset.resolve_uniform_params(binding.params)?
+    match policy {
+        .All => EvaluatedShaderPass {
+            binding_id: binding.id.clone(),
+            shader_id: asset.id.clone(),
+            kind: asset.kind,
+            source: asset.source.clone(),
+            expected_sha256: asset.sha256.clone(),
+            uniform_params,
+            builtin_effect: .None,
+        },
+        .Built_in => {
+            let .Some((effect, digest)) = classify_builtin_shader_with_digest(asset) else {
+                fail .InvalidField {
+                    field: "shader_transition.shader_id",
+                    reason: "custom transition shader cannot be emitted under built-in effect policy",
+                }
+            }
+            EvaluatedShaderPass {
+                binding_id: binding.id.clone(),
+                shader_id: asset.id.clone(),
+                kind: asset.kind,
+                source: .Inline { wgsl: "" },
+                expected_sha256: .Some(move digest),
+                uniform_params,
+                builtin_effect: .Some(effect),
+            }
+        },
+    }
+}
+
+priv fn classify_builtin_shader_with_digest(asset: ShaderAsset) -> Option<(BuiltinEffect, str)> {
+    match asset.source {
+        .AssetFile { .. } => .None,
+        .Inline { wgsl } => {
+            let computed = sha256_bytes(wgsl)
+            match classify_builtin_digest(computed, asset.kind) {
+                .Some(effect) => .Some((effect, move computed)),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn evaluate_filter_bindings_with_policy(
+    bindings: [ShaderFilterBinding],
+    shaders: Map<str, ShaderAsset>,
+    role: SkippedEffectRole,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+) -> Vec<EvaluatedShaderPass> fails { DocError } {
+    let out: Vec<EvaluatedShaderPass> = []
+    for binding in bindings {
+        if !binding.enabled { continue }
+        let .Some(asset) = shaders.get_view(binding.shader_id) else {
+            fail .MissingReference { kind: "shader", id: binding.shader_id.clone() }
+        }
+        if !(asset.kind is .Filter) {
+            fail .InvalidField {
+                field: "shader_filter.shader_id",
+                reason: "filter binding must reference a shader with kind `filter`",
+            }
+        }
+        let uniform_params = asset.resolve_uniform_params(binding.params)?
+        match policy {
+            .All => out.push(EvaluatedShaderPass {
+                binding_id: binding.id.clone(),
+                shader_id: asset.id.clone(),
+                kind: asset.kind,
+                source: asset.source.clone(),
+                expected_sha256: asset.sha256.clone(),
+                uniform_params,
+                builtin_effect: .None,
+            }),
+            .Built_in => {
+                match classify_builtin_shader_with_digest(asset) {
+                    .Some((effect, digest)) => out.push(EvaluatedShaderPass {
+                        binding_id: binding.id.clone(),
+                        shader_id: asset.id.clone(),
+                        kind: asset.kind,
+                        source: .Inline { wgsl: "" },
+                        expected_sha256: .Some(move digest),
+                        uniform_params,
+                        builtin_effect: .Some(effect),
+                    }),
+                    .None => skipped.push(SkippedEffect {
+                        role,
+                        binding_id: binding.id.clone(),
+                        shader_id: asset.id.clone(),
+                        kind: asset.kind,
+                    }),
+                }
+            },
+        }
+    }
+    out
+}

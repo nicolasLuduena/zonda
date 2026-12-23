@@ -1,0 +1,412 @@
+/// The fonts a text may use: which ones a style asks for, which one has a character, how tall its
+/// lines are. The choices are `fontique`'s and `parley`'s, for the queries zonda-render makes.
+namespace text
+
+@derive(Copy)
+struct Metrics { ascent: f32 = 0.0, descent: f32 = 0.0, leading: f32 = 0.0 }
+
+struct Font {
+    /// In `Fonts.families`.
+    family: u64
+    bundled: bool
+    /// Of the file it was loaded from. Empty for a bundled font.
+    sha256: str
+    weight: f32
+    /// Where the `wght` axis starts, for a font that has one.
+    weight_axis: Option<f32>
+    /// Whether text has to ask for normal width.
+    widens: bool
+    /// In percent, rounded down.
+    width: i32
+    slant: f32
+    varies: bool
+    /// Whether HarfBuzz reads its outlines from `CFF `, not from `glyf`.
+    cff: bool
+    face: u64
+    empties: u64
+    upem: f32
+    data: Vec<u8>
+}
+
+/// A font set to one weight.
+struct Instance {
+    font: u64
+    /// The value of `wght`, when it isn't the font's default.
+    weight: Option<f32>
+    /// Drawn bolder in other programs. Zonda doesn't, but such text is still shaped on its own.
+    embolden: bool
+    handle: u64
+    /// The same font `without_extents`, and whether shaping uses it.
+    bare: u64
+    shape_bare: bool
+    /// Its place on each axis, in 2.14 fixed point. Empty when they are all at their default.
+    coords: Vec<i32>
+    /// In font units: what the font says, and what its variation adds.
+    metrics: Metrics
+    more: Metrics
+}
+
+struct Family {
+    /// As the first font of the family writes it.
+    name: str
+    key: str
+    /// In `Fonts.list`, in the order they were added.
+    fonts: Vec<u64> = []
+}
+
+struct Fonts {
+    list: Vec<Font> = []
+    families: Vec<Family> = []
+    instances: Vec<Instance> = []
+    pen: u64, unicode: u64, buffer: u64
+}
+
+/// The bundled families, first in `Fonts.families`.
+const SANS: u64 = 0
+const SERIF: u64 = 1
+const MONO: u64 = 2
+const BUNDLED: [str; 6] = ["Liberation Sans", "Liberation Sans", "Liberation Serif", "Liberation Serif", "Liberation Mono", "Liberation Mono"]
+
+/// Instances kept for the next text.
+const MAX_INSTANCES: u64 = 256
+
+/// Only the bundled fonts.
+fn Fonts.new() -> Fonts needs { TextFfi } {
+    let f = Fonts { pen: new_pen(), unicode: HarfBuzz.unicode(), buffer: HarfBuzz.buffer() }
+    let i: u32 = 0
+    for name in BUNDLED {
+        let size = BundledFiles.len(i)
+        let data = Vec.zeroed_u8(size)
+        let _ = Memory.copy_back(mut data, BundledFiles.at(i), size)
+        f.add(name, "", move data)
+        i += 1
+    }
+    f
+}
+
+fn Fonts.close(mut f: Fonts) needs { TextFfi } {
+    f.drop_instances()
+    for font in f.list {
+        HarfBuzz.drop_face(font.face)
+        Memory.free(font.empties)
+    }
+    f.list.clear()
+    f.families.clear()
+    if f.buffer != 0 { HarfBuzz.drop_buffer(f.buffer); f.buffer = 0 }
+    if f.pen != 0 { HarfBuzz.drop_pen(f.pen); f.pen = 0 }
+}
+
+fn Fonts.drop_instances(mut f: Fonts) needs { TextFfi } {
+    for i in f.instances {
+        HarfBuzz.drop_font(i.bare)
+        HarfBuzz.drop_font(i.handle)
+    }
+    f.instances.clear()
+}
+
+/// Adds a font under `name`, whatever names it holds. A bundled font has no `sha256`.
+fn Fonts.add(mut f: Fonts, name: str, sha256: str, move data: Vec<u8>) needs { TextFfi } {
+    let family = match f.family(name) {
+        .Some(known) => known,
+        .None => { f.families.push(Family { name: name.clone(), key: family_key(name) }); f.families.len() - 1 }
+    }
+    // HB_MEMORY_MODE_DUPLICATE: HarfBuzz keeps its own copy.
+    let blob = HarfBuzz.blob(data.view_of(), data.len().to_u32(), 0, 0, 0)
+    let face = HarfBuzz.face(blob, 0)
+    HarfBuzz.drop_blob(blob)
+    let d = data.view_of()
+    let cff = !(has_table(d, "glyf") && has_table(d, "loca"))
+    let width = width(d)
+    let font = Font {
+        family, bundled: sha256 == "", sha256: sha256.clone()
+        weight: weight(d)
+        weight_axis: axis_default(d, "wght")
+        widens: width != 100 && axis_default(d, "wdth").is_some()
+        width
+        slant: slant(d)
+        varies: has_table(d, "fvar")
+        cff, face
+        empties: if cff { 0 } else { glyph_empties(empty_glyphs(d).view_of()) }
+        upem: HarfBuzz.upem(face).to_f32()
+        data: move data
+    }
+    f.list.push(move font)
+    f.families[family].fonts.push(f.list.len() - 1)
+}
+
+/// The family with this name, in any case.
+fn Fonts.family(f: Fonts, name: str) -> Option<u64> {
+    let key = family_key(name)
+    f.families.find_index { x => x.key == key }
+}
+
+fn family_key(name: str) -> str {
+    let key: str = ""
+    for c in name.chars() {
+        // The only character that is longer in lower case.
+        if c == 0x130 { key.push("i\u{307}") } else { key.push_scalar(std.text.lower_char(c)) }
+    }
+    key
+}
+
+/// For each glyph of a `glyf` font, 1 when it has no data.
+fn empty_glyphs(data: [u8]) -> Vec<u8> {
+    let loca = table(data, "loca")
+    let long = u16_at(table(data, "head"), 50) != 0
+    let count = u16_at(table(data, "maxp"), 4).to_u64()
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let i: u64 = 0
+    while i < count {
+        out.push(if long {
+            if (i + 2) * 4 <= loca.len() && u32_at(loca, i * 4) == u32_at(loca, i * 4 + 4) { 1 } else { 0 }
+        } else if (i + 2) * 2 <= loca.len() && u16_at(loca, i * 2) == u16_at(loca, i * 2 + 2) { 1 } else { 0 })
+        i += 1
+    }
+    out
+}
+
+fn axis_default(data: [u8], name: str) -> Option<f32> {
+    let fvar = table(data, "fvar")
+    let axes = u16_at(fvar, 4).to_u64()
+    let count = u16_at(fvar, 8).to_u64()
+    let size = u16_at(fvar, 10).to_u64()
+    let i: u64 = 0
+    while i < count {
+        let at = axes + i * size
+        if u32_at(fvar, at) == tag(name) { return .Some(fixed_at(fvar, at + 8)) }
+        i += 1
+    }
+    .None
+}
+
+/// How far a font is from upright, in the order `fontique` tries them for upright text: upright,
+/// slanted from 0 degrees up, italic, then slanted the other way.
+fn slant(data: [u8]) -> f32 {
+    let os2 = table(data, "OS/2")
+    if os2.len() == 0 { return if u16_at(table(data, "head"), 44) & 2 != 0 { 1000.0 } else { 0.0 } }
+    let flags = u16_at(os2, 62)
+    if flags & 1 != 0 { return 1000.0 }
+    if flags & 512 == 0 { return 0.0 }
+    let post = table(data, "post")
+    let angle = if post.len() == 0 { 14.0 } else { fixed_at(post, 4) }
+    if angle >= 0.0 { 1.0 + angle } else { 2000.0 - angle }
+}
+
+const WIDTHS: [i32; 10] = [50, 50, 62, 75, 87, 100, 112, 125, 150, 200]
+fn width(data: [u8]) -> i32 {
+    let os2 = table(data, "OS/2")
+    if os2.len() == 0 { 100 } else { WIDTHS[std.num.min(u16_at(os2, 6), 9).to_u64()] }
+}
+/// Normal width first, then the widest narrow one, then the narrowest wide one.
+fn width_rank(w: i32) -> i32 { if w <= 100 { 100 - w } else { w } }
+
+fn weight(data: [u8]) -> f32 {
+    let os2 = table(data, "OS/2")
+    if os2.len() > 0 { u16_at(os2, 4).to_f32() } else if u16_at(table(data, "head"), 44) & 1 != 0 { 700.0 } else { 400.0 }
+}
+
+/// The better of two weights for `want` (CSS Fonts 4 § 5.2).
+fn closer(want: f32, a: f32, b: f32) -> f32 {
+    let ra = weight_rank(want, a)
+    let rb = weight_rank(want, b)
+    if rb < ra { b } else { a }
+}
+
+/// Smaller is better. Weights between 400 and 500 look up to 500 first, then down, then up.
+fn weight_rank(want: f32, w: f32) -> f32 {
+    if w == want { return 0.0 }
+    if want >= 400.0 && want <= 500.0 {
+        if w > want && w <= 500.0 { return w - want }
+        return if w < want { 1000.0 + want - w } else { 100000.0 + w - want }
+    }
+    let first = if want < 400.0 { w < want } else { w > want }
+    (if first { 0.0 } else { 100000.0 }) + std.f32.abs(w - want)
+}
+
+/// The fonts to try in `families`, best first: in each family those nearest to upright text of normal
+/// width and `weight`, then its plain face.
+fn Fonts.query(f: Fonts, families: [u64], weight: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for family in families {
+        let members: Vec<u64> = []
+        for i in f.families[family].fonts {
+            // Width decides before slant.
+            if !members.is_empty() {
+                let best = members[0]
+                let by = width_rank(f.list[i].width) - width_rank(f.list[best].width)
+                if by > 0 || (by == 0 && f.list[i].slant > f.list[best].slant) { continue }
+                if by < 0 || f.list[i].slant < f.list[best].slant { members.clear() }
+            }
+            members.push(i)
+        }
+        if members.is_empty() { continue }
+        let wants: [f32; 2] = [weight, 400.0]
+        let plain = false
+        for want in wants {
+            let best = f.list[members[0]].weight
+            for m in members { best = closer(want, best, f.list[m].weight) }
+            for m in members {
+                if f.list[m].weight != best { continue }
+                if !out.contains(m) { out.push(m) }
+                if plain { break }
+            }
+            plain = true
+        }
+    }
+    out
+}
+
+/// The `font` as text of this weight uses it, in `Fonts.instances`.
+fn Fonts.instance(mut f: Fonts, font: u64, weight: f32) -> u64 needs { TextFfi } {
+    let set: Option<f32> = match f.list[font].weight_axis { .Some(start) => if start != weight { .Some(weight) } else { .None }, .None => .None }
+    let embolden = f.list[font].weight_axis.is_none() && weight > f.list[font].weight + 200.0
+    let known = f.instances.find_index { i => i.font == font && i.weight == set && i.embolden == embolden }
+    if known is .Some(i) { return i }
+
+    let handle = HarfBuzz.font(f.list[font].face)
+    let upem = f.list[font].upem.to_i32()
+    HarfBuzz.set_scale(handle, upem, upem)
+    let settings: Vec<Variation> = []
+    if f.list[font].widens { settings.push(Variation { tag: tag("wdth"), value: 100.0 }) }
+    if set is .Some(value) { settings.push(Variation { tag: tag("wght"), value }) }
+    if !settings.is_empty() { HarfBuzz.set_variations(handle, settings.view_of(), settings.len().to_u32()) }
+    let coords: Vec<i32> = []
+    let len: [u32; 1] = [0u32]
+    let at = HarfBuzz.coords(handle, mut len)
+    let varied = false
+    let i: u64 = 0
+    while at != 0 && i < len[0].to_u64() {
+        let c = std.ffi.Ptr.from_raw<i32>(at).read_at(i)
+        varied = varied || c != 0
+        coords.push(c)
+        i += 1
+    }
+    if !varied { coords.clear() }
+    let more = Metrics {}
+    if f.list[font].varies {
+        more = Metrics {
+            ascent: HarfBuzz.metric_variation(handle, tag("hasc"))
+            descent: HarfBuzz.metric_variation(handle, tag("hdsc"))
+            leading: HarfBuzz.metric_variation(handle, tag("hlgp"))
+        }
+    }
+    f.instances.push(Instance {
+        font, weight: set, embolden, handle
+        // Made last, so that it has the variation too.
+        bare: without_extents(handle, f.list[font].empties)
+        shape_bare: varied || f.list[font].cff
+        coords, metrics: metrics(f.list[font].data.view_of()), more
+    })
+    f.instances.len() - 1
+}
+
+fn Fonts.has(f: Fonts, instance: u64, code: u32) -> bool needs { TextFfi } {
+    let glyph: [u32; 1] = [0u32]
+    HarfBuzz.nominal_glyph(f.instances[instance].handle, code, mut glyph) != 0 && glyph[0] != 0
+}
+
+/// Line metrics in font units, as `skrifa::metrics::Metrics` reads them.
+fn metrics(data: [u8]) -> Metrics {
+    let os2 = table(data, "OS/2")
+    let hhea = table(data, "hhea")
+    let typo = Metrics { ascent: i16_at(os2, 68).to_f32(), descent: i16_at(os2, 70).to_f32(), leading: i16_at(os2, 72).to_f32() }
+    if u16_at(os2, 62) & 128 != 0 { return typo }
+    let m = Metrics { ascent: i16_at(hhea, 4).to_f32(), descent: i16_at(hhea, 6).to_f32(), leading: i16_at(hhea, 8).to_f32() }
+    if m.ascent == 0.0 && m.descent == 0.0 {
+        m = typo
+        if m.ascent == 0.0 && m.descent == 0.0 {
+            m.ascent = u16_at(os2, 74).to_f32()
+            m.descent = -u16_at(os2, 76).to_f32()
+        }
+    }
+    m
+}
+
+fn Fonts.metrics(f: Fonts, instance: u64, size: f32) -> Metrics {
+    let scale = size / f.list[f.instances[instance].font].upem
+    let m = f.instances[instance].metrics
+    let more = f.instances[instance].more
+    Metrics {
+        ascent: std.f32.abs(m.ascent * scale + more.ascent * scale)
+        descent: std.f32.abs(m.descent * scale + more.descent * scale)
+        leading: m.leading * scale + more.leading * scale
+    }
+}
+
+/// The families a style's `font_family` can name.
+@derive(Eq)
+enum FamilyName {
+    Named(str)
+    Sans, Serif, Mono
+    /// One of CSS's other families, none of which Zonda has.
+    Unknown
+}
+
+/// Reads a style's font family.
+///
+/// Styles use CSS names, but a Project font is selected by the exact name reported at import, even
+/// when CSS would read that name as a list, a quoted string, or a generic family.
+fn Fonts.resolve_family(f: Fonts, font_family: str) -> FamilyName {
+    let name = trimmed(font_family)
+    if f.family(name) is .Some(id) {
+        for i in f.families[id].fonts { if !f.list[i].bundled { return .Named(name) } }
+    }
+    css_family(name) ?? .Named(name)
+}
+
+fn Fonts.find(f: Fonts, name: FamilyName) -> Option<u64> {
+    match name {
+        .Named(n) => f.family(n),
+        .Sans => .Some(SANS),
+        .Serif => .Some(SERIF),
+        .Mono => .Some(MONO),
+        .Unknown => .None,
+    }
+}
+
+fn is_ascii_space(b: u8) -> bool { b == 0x20 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+/// `trim` of Rust, which knows Unicode's white space.
+fn trimmed(s: str) -> str {
+    let start: Option<u64> = .None
+    let end: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !zonda.doc.is_unicode_whitespace(d.c) {
+            if start.is_none() { start = .Some(at) }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    if start is .Some(first) { "${s[first..end]}" } else { "" }
+}
+
+/// `FontFamilyName::parse` of the `parlance` crate: the first name of a CSS list, or `.None` when it
+/// isn't one.
+fn css_family(name: str) -> Option<FamilyName> {
+    let at: u64 = 0
+    while at < name.len() && is_ascii_space(name.byte(at)) { at += 1 }
+    if at == name.len() || name.byte(at) == ',' { return .None }
+    let quote = name.byte(at)
+    let end = at
+    if quote == '"' || quote == '\'' {
+        at += 1
+        end = at
+        while end < name.len() && name.byte(end) != quote { end += 1 }
+        if end == name.len() { return .None }
+        let next = end + 1
+        while next < name.len() && is_ascii_space(name.byte(next)) { next += 1 }
+        if next < name.len() && name.byte(next) != ',' { return .None }
+        return .Some(.Named("${name[at..end]}"))
+    }
+    while end < name.len() && name.byte(end) != ',' { end += 1 }
+    let first = trimmed("${name[at..end]}")
+    .Some(match std.text.ascii_lower_str(first) {
+        "sans-serif" | "system-ui" | "ui-sans-serif" => .Sans,
+        "serif" | "ui-serif" => .Serif,
+        "monospace" | "ui-monospace" => .Mono,
+        "cursive" | "fantasy" | "ui-rounded" | "emoji" | "math" | "fangsong" => .Unknown,
+        _ => .Named(first),
+    })
+}

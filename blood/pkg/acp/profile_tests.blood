@@ -1,0 +1,205 @@
+namespace zonda.acp
+
+// Tests translated from:
+// - `crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs`
+// - `crates/zonda-acp/tests/agent_startup_and_launch_commands.rs`
+// - `crates/zonda-acp/src/profile.rs`
+
+priv fn profile_refused(p: AgentProfile) -> AcpError {
+    let res = try p.validate()
+    match res {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            AcpError.InvalidProfile { field: "", reason: "" }
+        },
+    }
+}
+
+test "agent profiles support all configured kinds and validate argv safety" {
+    let kinds: Vec<AgentProfileKind> = [.ClaudeCode, .GeminiCli, .Codex, .OpenCode, .Mock]
+    let names = ["claude-code", "gemini-cli", "codex", "opencode", "mock"]
+    for i in 0..kinds.len() {
+        let kind = kinds[i]
+        let wire_name = names[i]
+        assert kind.as_str() == wire_name
+        assert std.text.show(kind) == wire_name
+        assert AgentProfileKind.parse(wire_name)? == kind
+        let serialized = kind.encode_json()
+        assert serialized == "\"$wire_name\""
+        assert AgentProfileKind.decode_json(serialized)? == kind
+    }
+
+    let empty_prog = AgentProfile.custom(.Mock, "", [])
+    let empty_err = profile_refused(empty_prog)
+    assert empty_err.kind() == "InvalidProfile"
+    assert empty_err.message().contains("field `program`")
+
+    let zero_prog = AgentProfile.custom(.Mock, "/usr/bin/mock-acp\u{0}path", [])
+    let zero_err = profile_refused(zero_prog)
+    assert zero_err.kind() == "InvalidProfile"
+    assert zero_err.message().contains("NUL bytes")
+
+    let traversal_prog = AgentProfile.custom(.Mock, "/usr/bin/../bin/claude", [])
+    let traversal_err = profile_refused(traversal_prog)
+    assert traversal_err.kind() == "PathTraversal"
+
+    let nul_arg = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", ["--flag\u{0}evil"])
+    let arg_err = profile_refused(nul_arg)
+    assert arg_err.kind() == "InvalidProfile"
+    assert arg_err.message().contains("field `args`")
+
+    let bad_env = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+    bad_env.env.insert("BAD=KEY", "val")
+    let env_err = profile_refused(bad_env)
+    assert env_err.kind() == "InvalidProfile"
+    assert env_err.message().contains("field `env`")
+
+    let bad_env_value = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+    bad_env_value.env.insert("GOOD", "bad\u{0}value")
+    let value_err = profile_refused(bad_env_value)
+    assert value_err.kind() == "InvalidProfile"
+    assert value_err.message().contains("values cannot contain NUL")
+
+    let zero_msg = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+    zero_msg.limits.max_message_bytes = 0
+    let msg_err = profile_refused(zero_msg)
+    assert msg_err.message().contains("limits.max_message_bytes")
+
+    let zero_out = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+    zero_out.limits.max_outbound_prompt_bytes = 0
+    let out_err = profile_refused(zero_out)
+    assert out_err.message().contains("limits.max_outbound_prompt_bytes")
+
+    let zero_depth = AgentProfile.custom(.Mock, "/usr/bin/mock-acp", [])
+    zero_depth.limits.max_json_depth = 0
+    let depth_err = profile_refused(zero_depth)
+    assert depth_err.message().contains("limits.max_json_depth")
+
+    let unknown_res = try AgentProfileKind.parse("unknown")
+    let unknown = match unknown_res {
+        .Err(e) => e,
+        .Ok(_) => {
+            assert false
+            AcpError.InvalidProfile { field: "", reason: "" }
+        },
+    }
+    assert unknown.kind() == "InvalidProfile"
+    assert unknown.message().contains("opencode")
+}
+
+test "real agents launch through the programs that speak the protocol" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let claude = AgentProfile.for_kind(.ClaudeCode)?
+        assert claude.program == "claude-agent-acp" || claude.program == "claude-code-acp"
+        assert claude.args.is_empty()
+        assert (try claude.validate()) is .Ok(_)
+
+        let gemini = AgentProfile.for_kind(.GeminiCli)?
+        assert gemini.program == "gemini"
+        assert gemini.args.len() == 1
+        assert gemini.args[0] == "--acp"
+
+        let codex = AgentProfile.for_kind(.Codex)?
+        assert codex.program == "codex-acp"
+        assert codex.args.is_empty()
+
+        let opencode = AgentProfile.for_kind(.OpenCode)?
+        assert opencode.program == "opencode"
+        assert opencode.args.len() == 1
+        assert opencode.args[0] == "acp"
+        assert (try opencode.validate()).is_ok()
+        assert AgentProfileKind.OpenCode.as_str() == "opencode"
+        assert AgentProfileKind.parse("opencode")? == .OpenCode
+    }
+}
+
+test "locate program tells installed from missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let missing = AgentProfile.custom(.Codex, "zonda-no-such-agent-program", [])
+        assert missing.locate_program().is_none()
+        assert find_program_on_path("zonda-no-such-agent-program").is_none()
+
+        let missing_path = AgentProfile.custom(.Codex, "/zonda-no-such-dir/agent", [])
+        assert missing_path.locate_program().is_none()
+
+        let sh = AgentProfile.custom(.Codex, "sh", [])
+        let .Some(found) = sh.locate_program() else {
+            assert false
+            return ()
+        }
+        assert found.starts_with("/")
+        assert std.sys.Fs.exists(found)?
+    }
+}
+
+test "mcp configs use acp header array schema, reject unknown fields, and redact secrets" {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer tok-123")
+    let http_cfg = McpServerConfig {
+        name: "zonda",
+        transport: .Http {
+            url: "http://127.0.0.1:43210/v1/mcp",
+            headers,
+        },
+    }
+    let encoded = http_cfg.encode_json()
+    assert encoded == "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer tok-123\"}]}"
+    assert McpServerConfig.decode_json(encoded)? == http_cfg
+
+    let redacted = http_cfg.transport.format_redacted()
+    assert redacted.contains("[REDACTED]")
+    assert !redacted.contains("tok-123")
+
+    let shown = std.text.show(http_cfg)
+    assert shown.contains("McpServerConfig { name: \"zonda\", transport: Http { url: \"http://127.0.0.1:43210/v1/mcp\", headers: {")
+    assert shown.contains("[REDACTED]")
+    assert !shown.contains("tok-123")
+    let shown_transport = std.text.show(http_cfg.transport)
+    assert shown_transport.starts_with("Http { url: ")
+    assert !shown_transport.contains("tok-123")
+
+    let map_shaped = "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":{\"Authorization\":\"Bearer tok-123\"}}"
+    assert (try McpServerConfig.decode_json(map_shaped)).is_err()
+
+    let dup_headers = "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer a\"},{\"name\":\"authorization\",\"value\":\"Bearer b\"}]}"
+    assert (try McpServerConfig.decode_json(dup_headers)).is_err()
+
+    let unknown = "{\"name\":\"zonda\",\"type\":\"http\",\"url\":\"http://127.0.0.1:43210/v1/mcp\",\"extra\":true}"
+    assert (try McpServerConfig.decode_json(unknown)).is_err()
+
+    let env: Map<str, str> = Map.new()
+    env.insert("TOKEN", "secret")
+    let stdio_cfg = McpServerConfig {
+        name: "helper",
+        transport: .Stdio {
+            command: "zonda-helper",
+            args: ["--stdio"],
+            env,
+        },
+    }
+    let stdio_encoded = stdio_cfg.encode_json()
+    assert stdio_encoded == "{\"name\":\"helper\",\"type\":\"stdio\",\"command\":\"zonda-helper\",\"args\":[\"--stdio\"],\"env\":{\"TOKEN\":\"secret\"}}"
+    assert McpServerConfig.decode_json(stdio_encoded)? == stdio_cfg
+    let stdio_redacted = stdio_cfg.transport.format_redacted()
+    assert stdio_redacted.contains("[REDACTED]")
+    assert !stdio_redacted.contains("secret")
+    let stdio_shown = std.text.show(stdio_cfg)
+    assert stdio_shown.contains("McpServerConfig { name: \"helper\", transport: Stdio { command: \"zonda-helper\"")
+    assert stdio_shown.contains("[REDACTED]")
+    assert !stdio_shown.contains("secret")
+}
+
+test "profile kind and mcp config decode_json reject lone surrogates and out-of-range numbers" {
+    let kind_lone = try AgentProfileKind.decode_json(r#""\ud800""#)
+    assert kind_lone is .Err(.MalformedJson { class: "json Syntax", .. })
+    let kind_huge = try AgentProfileKind.decode_json("1e999")
+    assert kind_huge is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let mcp_lone = r#"{"name":"srv\udc00","type":"stdio","command":"helper"}"#
+    let mcp_lone_res = try McpServerConfig.decode_json(mcp_lone)
+    assert mcp_lone_res is .Err(.MalformedJson { class: "json Syntax", .. })
+    let mcp_huge = r#"{"name":"srv","type":"stdio","command":"helper","args":1e999}"#
+    let mcp_huge_res = try McpServerConfig.decode_json(mcp_huge)
+    assert mcp_huge_res is .Err(.MalformedJson { class: "json Syntax", .. })
+}

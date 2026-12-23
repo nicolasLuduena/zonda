@@ -11,47 +11,77 @@
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 
-#define RING 65536u // samples, a power of two: 1.4 s
-#define FADE 240u   // samples to fade over at play and pause, so neither clicks. A cut has no fade
+#define RING 65536u  // samples, a power of two: 1.4 s
+#define FADE 240u    // samples to fade over at play, pause and seek, so none clicks. A cut has no fade
+#define ENOUGH 4800u // samples to have before playing starts: 0.1 s
+#define MS 1000000LL
+
+// Playback starts from a cue: a place on the timeline whose sound the decoder writes behind whatever
+// the ring still holds. Cues are numbered from 1. The player says from when a cue plays; the callback
+// fades out what it played before, skips to the first sample of the cue and plays it at that moment.
+// A cue and its place, which change together: published under a sequence lock by one thread.
+typedef struct { _Atomic uint64_t seq, cue, at; } Mark;
 
 static struct {
     struct pw_thread_loop *loop;
     struct pw_stream *stream;
     bool mute;
     float ring[RING * 2];
-    _Atomic uint64_t written, read; // sample numbers on the timeline
+    _Atomic uint64_t written, read; // samples since the stream opened
 
-    // The gate says whether to play and, on the monotonic clock, from when. Its number changes every
-    // time, so a clock reading is only trusted under the gate it was made for. Published under gate_seq.
-    _Atomic uint64_t gate_seq, gate, open_ns;
-    _Atomic bool playing;
+    // From the decoder's thread: the newest cue in the ring, and its first sample.
+    Mark cued;
 
-    // The clock, published by the callback under a sequence lock.
-    _Atomic uint64_t seq, heard_gate, heard_sample, heard_ns;
+    // From the UI thread: the cue to play (0: none) and when its first sample is due, on the monotonic clock.
+    Mark wanted;
+
+    // The clock, published by the callback under a sequence lock: sample `heard_sample` of the cue is
+    // heard at `heard_ns`.
+    _Atomic uint64_t seq, heard_cue, heard_sample, heard_ns;
+    // When the callback ran last, and the first moment that it has not filled for certain.
+    _Atomic uint64_t ran_ns, free_ns;
     _Atomic uint64_t underruns;
 
     // The callback's own.
-    uint32_t gain; // 0..FADE
-    uint64_t started_gate;
+    uint32_t gain;     // 0..FADE
+    uint64_t cue, base; // the cue that `read` is in, and its first sample
+    uint64_t asked;    // the cue that it was last told to play
+    bool begun;        // some of `cue` was heard
+    uint64_t next_ns;  // when sample `read` is due
+    uint64_t expect_ns; // when the next buffer is due if nothing went wrong
+    int odd;           // buffers in a row that were due at another time
 } S;
 
-static void read_gate(uint64_t *gate, bool *open, uint64_t *from) {
-    uint64_t q0, q1;
-    do {
-        q0 = atomic_load_explicit(&S.gate_seq, memory_order_acquire);
-        *gate = atomic_load_explicit(&S.gate, memory_order_relaxed);
-        *open = atomic_load_explicit(&S.playing, memory_order_relaxed);
-        *from = atomic_load_explicit(&S.open_ns, memory_order_relaxed);
-        atomic_thread_fence(memory_order_acquire);
-        q1 = atomic_load_explicit(&S.gate_seq, memory_order_relaxed);
-    } while (q0 != q1 || (q0 & 1));
+static uint64_t samples_ns(uint64_t n) { return (uint64_t)((__uint128_t)n * 1000000000uLL / SOUND_RATE); }
+static uint64_t ns_samples(uint64_t ns) { return (uint64_t)((__uint128_t)ns * SOUND_RATE / 1000000000uLL); }
+
+static void mark(Mark *m, uint64_t cue, uint64_t at) {
+    uint64_t q = atomic_load_explicit(&m->seq, memory_order_relaxed);
+    atomic_store_explicit(&m->seq, q + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&m->cue, cue, memory_order_relaxed);
+    atomic_store_explicit(&m->at, at, memory_order_relaxed);
+    atomic_store_explicit(&m->seq, q + 2, memory_order_release);
 }
 
-static void publish(uint64_t gate, uint64_t sample, uint64_t ns) {
+// Returns the cue, and its place in `*at`.
+static uint64_t marked(const Mark *m, uint64_t *at) {
+    uint64_t q0, q1, cue;
+    do {
+        q0 = atomic_load_explicit(&m->seq, memory_order_acquire);
+        cue = atomic_load_explicit(&m->cue, memory_order_relaxed);
+        *at = atomic_load_explicit(&m->at, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        q1 = atomic_load_explicit(&m->seq, memory_order_relaxed);
+    } while (q0 != q1 || (q0 & 1));
+    return cue;
+}
+
+static void publish(uint64_t cue, uint64_t sample, uint64_t ns) {
     uint64_t q = atomic_load_explicit(&S.seq, memory_order_relaxed);
     atomic_store_explicit(&S.seq, q + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&S.heard_gate, gate, memory_order_relaxed);
+    atomic_store_explicit(&S.heard_cue, cue, memory_order_relaxed);
     atomic_store_explicit(&S.heard_sample, sample, memory_order_relaxed);
     atomic_store_explicit(&S.heard_ns, ns, memory_order_relaxed);
     atomic_store_explicit(&S.seq, q + 2, memory_order_release);
@@ -67,9 +97,78 @@ static uint64_t next_sample_ns(void) {
     return ns > 0 ? (uint64_t)ns : 0;
 }
 
+// A callback that runs late reads the clock of the cycle after its own, which is a buffer or two off.
+// Only a time that stays different is a gap in the sound.
+static uint64_t without_hiccup(uint64_t due) {
+    int64_t off = (int64_t)(due - S.expect_ns);
+    if (off > -MS && off < MS) S.odd = 0;
+    else if (off > -50 * MS && off < 50 * MS && S.odd < 2) { S.odd++; return S.expect_ns; }
+    return due;
+}
+
+// Moves to the newest cue once nothing of the last one is wanted any more. Never back: the decoder may
+// have written over what was read.
+static void enter_cue(void) {
+    uint64_t first, cue = marked(&S.cued, &first);
+    if (cue == S.cue) return;
+    S.cue = cue;
+    S.base = first;
+    S.begun = false;
+    if (first > atomic_load_explicit(&S.read, memory_order_relaxed)) atomic_store_explicit(&S.read, first, memory_order_release);
+}
+
+// How many samples of cue `S.cue` the ring has from `r` on. Behind them may be those of a newer cue: the
+// decoder names it before it writes any, so looking for it after `written` can't miss it.
+static uint64_t left(uint64_t r) {
+    uint64_t end = atomic_load_explicit(&S.written, memory_order_acquire), first;
+    if (marked(&S.cued, &first) != S.cue && first < end) end = first;
+    return end > r ? end - r : 0;
+}
+
+// Puts up to `n` samples into `out`, the gain going up or down by one step per sample. Returns how many.
+static uint32_t copy(float *out, uint32_t n, bool up) {
+    uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed), have = left(r);
+    uint32_t i = 0;
+    for (; i < n && i < have && (up || S.gain); i++) {
+        if (!up) S.gain--;
+        else if (S.gain < FADE) S.gain++;
+        const float *s = &S.ring[((r + i) & (RING - 1)) * 2];
+        float g = S.mute ? 0.0f : (float)S.gain / FADE;
+        out[i * 2] = s[0] * g;
+        out[i * 2 + 1] = s[1] * g;
+    }
+    if (i == have && i < n) S.gain = 0;
+    atomic_store_explicit(&S.read, r + i, memory_order_release);
+    return i;
+}
+
+// Plays cue `S.cue` into `out`, whose first sample is heard at `due`. Every sample has its moment,
+// counted from the start of the cue. If that has passed, because the server or the decoder was late or
+// away, it is left out: the sound goes on where the picture is by now. A difference below a
+// millisecond is only the speaker's clock, which the picture follows.
+static void play(float *out, uint32_t n, uint64_t due) {
+    int64_t off = (int64_t)(due - S.next_ns);
+    if (S.begun && off > -MS && off < MS) S.next_ns = due;
+    uint64_t skip = due > S.next_ns ? ns_samples(due - S.next_ns) : 0;
+    if (skip) {
+        uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed), have = left(r), now = skip < have ? skip : have;
+        atomic_store_explicit(&S.read, r + now, memory_order_release);
+        S.next_ns += samples_ns(now);
+        S.gain = 0;
+        if (now < skip) return;
+    }
+    uint64_t lead = S.next_ns > due ? ns_samples(S.next_ns - due) : 0;
+    if (lead >= n) return;
+    uint64_t at = due + samples_ns(lead), sample = atomic_load_explicit(&S.read, memory_order_relaxed) - S.base;
+    uint32_t got = copy(out + lead * 2, n - (uint32_t)lead, true);
+    if (got) { publish(S.cue, sample, at); S.begun = true; }
+    if (S.begun && got < n - lead) atomic_fetch_add_explicit(&S.underruns, 1, memory_order_relaxed);
+    S.next_ns = at + samples_ns(got);
+}
+
 static void on_process(void *arg) {
     (void)arg;
-    uint64_t due = next_sample_ns();
+    uint64_t due = without_hiccup(next_sample_ns());
     struct pw_buffer *b = pw_stream_dequeue_buffer(S.stream);
     if (!b) return;
     struct spa_data *d = &b->buffer->datas[0];
@@ -78,39 +177,22 @@ static void on_process(void *arg) {
     uint32_t n = d->maxsize / (2 * sizeof(float));
     if (b->requested && b->requested < n) n = (uint32_t)b->requested;
     memset(out, 0, (size_t)n * 2 * sizeof(float));
-    const uint32_t total = n;
 
-    uint64_t gate, from;
-    bool open;
-    read_gate(&gate, &open, &from);
-    if (open && S.gain == 0 && from > due) { // not before the picture it belongs to
-        uint64_t lead = (from - due) * SOUND_RATE / 1000000000uLL;
-        if (lead >= n) open = false;
-        else { out += lead * 2; n -= (uint32_t)lead; due = from; }
+    uint64_t from, cue = marked(&S.wanted, &from);
+    uint32_t faded = S.gain && cue != S.cue ? copy(out, n, false) : 0;
+    if (S.gain == 0) enter_cue();
+    if (cue && cue == S.cue) {
+        if (S.asked != cue) { S.asked = cue; S.next_ns = from; }
+        play(out + faded * 2, n - faded, due + samples_ns(faded));
     }
 
-    if (open || S.gain) {
-        uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed);
-        uint64_t w = atomic_load_explicit(&S.written, memory_order_acquire);
-        uint32_t have = w - r < n ? (uint32_t)(w - r) : n;
-        if (open && have) { publish(gate, r, due); S.started_gate = gate; }
-        if (open && have < n && S.started_gate == gate) atomic_fetch_add_explicit(&S.underruns, 1, memory_order_relaxed);
-        uint32_t i = 0;
-        for (; i < have; i++) {
-            if (open) { if (S.gain < FADE) S.gain++; }
-            else if (S.gain == 0 || --S.gain == 0) break;
-            const float *s = &S.ring[((r + i) & (RING - 1)) * 2];
-            float g = S.mute ? 0.0f : (float)S.gain / FADE;
-            out[i * 2] = s[0] * g;
-            out[i * 2 + 1] = s[1] * g;
-        }
-        if (have < n) S.gain = 0;
-        atomic_store_explicit(&S.read, r + i, memory_order_release);
-    }
+    S.expect_ns = due + samples_ns(n);
+    atomic_store_explicit(&S.free_ns, S.expect_ns + samples_ns(n), memory_order_relaxed); // one buffer more may be on its way
+    atomic_store_explicit(&S.ran_ns, mono_ns(), memory_order_release);
     d->chunk->offset = 0;
     d->chunk->stride = 2 * sizeof(float);
-    d->chunk->size = total * 2 * sizeof(float);
-    b->size = total;
+    d->chunk->size = n * 2 * sizeof(float);
+    b->size = n;
     pw_stream_queue_buffer(S.stream, b);
 }
 
@@ -152,34 +234,42 @@ uint64_t player_sound_open(uint64_t mute) {
     return ok;
 }
 
-void player_sound_gate(uint64_t gate, uint64_t playing, uint64_t open_ns) {
-    uint64_t q = atomic_load_explicit(&S.gate_seq, memory_order_relaxed);
-    atomic_store_explicit(&S.gate_seq, q + 1, memory_order_relaxed);
-    atomic_thread_fence(memory_order_release);
-    atomic_store_explicit(&S.gate, gate, memory_order_relaxed);
-    atomic_store_explicit(&S.playing, playing != 0, memory_order_relaxed);
-    atomic_store_explicit(&S.open_ns, open_ns, memory_order_relaxed);
-    atomic_store_explicit(&S.gate_seq, q + 2, memory_order_release);
-}
+// Plays `cue`, its first sample at `ns`.
+void player_sound_play(uint64_t cue, uint64_t ns) { mark(&S.wanted, cue, ns); }
 
-// Which sample of the timeline was or will be heard at `*ns`. 0 until something played under `gate`.
-uint64_t player_sound_heard(uint64_t gate, uint64_t *sample, uint64_t *ns) {
-    uint64_t q0, q1, g;
+void ring_stop(void) { mark(&S.wanted, 0, 0); }
+
+// Which sample of `cue` was or will be heard at `*ns`. 0 until some of it played.
+uint64_t player_sound_heard(uint64_t cue, uint64_t *sample, uint64_t *ns) {
+    uint64_t q0, q1, c;
     do {
         q0 = atomic_load_explicit(&S.seq, memory_order_acquire);
-        g = atomic_load_explicit(&S.heard_gate, memory_order_relaxed);
+        c = atomic_load_explicit(&S.heard_cue, memory_order_relaxed);
         *sample = atomic_load_explicit(&S.heard_sample, memory_order_relaxed);
         *ns = atomic_load_explicit(&S.heard_ns, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         q1 = atomic_load_explicit(&S.seq, memory_order_relaxed);
     } while (q0 != q1 || (q0 & 1));
-    return q0 != 0 && g == gate;
+    return q0 != 0 && c == cue;
 }
 
-// 1: there are samples to play.
-uint64_t player_sound_ready(void) { return atomic_load(&S.written) != atomic_load(&S.read); }
+// 1: enough of `cue` is decoded to start playing it.
+uint64_t player_sound_ready(uint64_t cue) {
+    uint64_t first;
+    if (marked(&S.cued, &first) != cue) return 0;
+    uint64_t r = atomic_load_explicit(&S.read, memory_order_acquire);
+    return atomic_load_explicit(&S.written, memory_order_acquire) - (r > first ? r : first) >= ENOUGH;
+}
+
+// The first moment for which sound can still be handed over in time. 0: nothing takes it now.
+uint64_t player_sound_free_ns(void) {
+    uint64_t ran = atomic_load_explicit(&S.ran_ns, memory_order_acquire);
+    return ran && mono_ns() < ran + 200 * MS ? atomic_load_explicit(&S.free_ns, memory_order_relaxed) : 0;
+}
 
 uint64_t player_sound_underruns(void) { return atomic_load_explicit(&S.underruns, memory_order_relaxed); }
+
+void ring_cue(uint64_t cue) { mark(&S.cued, cue, atomic_load_explicit(&S.written, memory_order_relaxed)); }
 
 uint32_t ring_space(void) {
     uint64_t used = atomic_load_explicit(&S.written, memory_order_relaxed) - atomic_load_explicit(&S.read, memory_order_acquire);
@@ -198,8 +288,8 @@ void ring_write(const float *stereo, uint32_t frames) {
 
 // Takes samples as they lie in the ring, for a check without a speaker. Returns how many pairs.
 uint64_t player_sound_take(float *stereo, uint64_t len) {
-    uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed);
-    uint64_t have = atomic_load_explicit(&S.written, memory_order_acquire) - r, n = len / 2 < have ? len / 2 : have;
+    enter_cue();
+    uint64_t r = atomic_load_explicit(&S.read, memory_order_relaxed), have = left(r), n = len / 2 < have ? len / 2 : have;
     for (uint64_t i = 0; i < n * 2; i++) stereo[i] = S.ring[(r * 2 + i) & (RING * 2 - 1)];
     atomic_store_explicit(&S.read, r + n, memory_order_release);
     return n;

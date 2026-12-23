@@ -109,7 +109,9 @@ priv fn push_canonical_number(mut out: std.bytes.Bytes, text: str) {
     let f = try std.num.parse_f64(text)
     match f {
         .Ok(n) => {
-            if n == 0.0 && text.starts_with("-") {
+            if !n.is_finite() {
+                out.push_str(text)
+            } else if n == 0.0 && text.starts_with("-") {
                 out.push_str("-0.0")
             } else {
                 out.push_str(std.json.encode(n))
@@ -225,6 +227,21 @@ pub fn check_trailing_json(text: str, pos: u64) fails { AcpError } {
     if i < n {
         fail json_syntax("trailing characters")
     }
+}
+
+/// Parses exactly one JSON value from `text` with `serde_json` lexical validation: rejects
+/// lone UTF-16 surrogates, out-of-range numbers (`1e999`), invalid syntax, truncation, and
+/// trailing characters with `AcpError.MalformedJson` and the matching `json Eof` / `json Syntax`
+/// class.
+pub fn parse_json_strict(text: str) -> std.json.Value fails { AcpError } {
+    let s = JsonStream { text: text.clone(), pos: 0, depth: 0 }
+    skip_ws(mut s)
+    if s.pos >= s.text.len() {
+        fail json_eof("EOF while parsing a value")
+    }
+    let v = parse_value(mut s)?
+    check_trailing_json(text, s.pos)?
+    v
 }
 
 /// Parses an internally-tagged serde enum value from `text`, matching Rust `serde_json` streaming
@@ -779,4 +796,302 @@ priv fn hex_val(b: u8) -> u32 {
     if b >= '0' && b <= '9' { (b - '0').to_u32() }
     else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u32() }
     else { (b - 'A' + 10u8).to_u32() }
+}
+
+/// Classifies a JSON parse error on valid UTF-8 `text` into Rust `serde_json::error::Category`
+/// harness foreign class: `"json Eof"`, `"json Syntax"`, or `"json Data"`.
+pub fn classify_json_error(text: str, bad: std.json.Bad) -> str {
+    if bad.expected == "number out of range" || json_text_has_out_of_range_number(text) {
+        return "json Syntax"
+    }
+    if has_unpaired_surrogate(text) {
+        return "json Syntax"
+    }
+    // Check if the full input parses as a single valid JSON value (and nothing after it).
+    let parsed = try std.json.Value.parse(text)
+    if parsed is .Ok(_) {
+        return "json Data"
+    }
+    if bad.found is .End {
+        return "json Eof"
+    }
+    if is_truncated_json_token(text, bad.at) {
+        return "json Eof"
+    }
+    "json Syntax"
+}
+
+/// Whether one valid RFC 8259 number token fits Rust `serde_json`'s finite f64 range.
+priv fn number_text_in_range(token: str) -> bool {
+    let n = token.len()
+    let has_nonzero_sig = false
+    let exp_neg = false
+    let in_exp = false
+    let i: u64 = 0
+    while i < n {
+        let b = token.byte(i)
+        if b == 'e' || b == 'E' {
+            in_exp = true
+            if i + 1 < n && token.byte(i + 1) == '-' { exp_neg = true }
+        } else if !in_exp {
+            if b >= '1' && b <= '9' { has_nonzero_sig = true }
+        }
+        i += 1
+    }
+    let f = try std.num.parse_f64(token)
+    match f {
+        .Ok(v) => v.is_finite(),
+        .Err(_) => !(has_nonzero_sig && !exp_neg),
+    }
+}
+
+/// Whether `text` has any JSON number token outside string literals that is out of range
+/// for finite `f64` (matching Rust `serde_json` `"number out of range"`).
+pub fn json_text_has_out_of_range_number(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    let escaped = false
+    while i < n {
+        let b = text.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            i += 1
+            continue
+        }
+        if b == '-' || (b >= '0' && b <= '9') {
+            let start = i
+            let j = i
+            if text.byte(j) == '-' { j += 1 }
+            let valid_start = false
+            if j < n {
+                let d = text.byte(j)
+                if d == '0' {
+                    j += 1
+                    valid_start = true
+                } else if d >= '1' && d <= '9' {
+                    j += 1
+                    while j < n && text.byte(j) >= '0' && text.byte(j) <= '9' { j += 1 }
+                    valid_start = true
+                }
+            }
+            if !valid_start {
+                i += 1
+                continue
+            }
+            if j < n && text.byte(j) == '.' {
+                let dot = j
+                j += 1
+                if j < n && text.byte(j) >= '0' && text.byte(j) <= '9' {
+                    j += 1
+                    while j < n && text.byte(j) >= '0' && text.byte(j) <= '9' { j += 1 }
+                } else {
+                    j = dot
+                }
+            }
+            if j < n && (text.byte(j) == 'e' || text.byte(j) == 'E') {
+                let ep = j
+                j += 1
+                if j < n && (text.byte(j) == '+' || text.byte(j) == '-') { j += 1 }
+                if j < n && text.byte(j) >= '0' && text.byte(j) <= '9' {
+                    j += 1
+                    while j < n && text.byte(j) >= '0' && text.byte(j) <= '9' { j += 1 }
+                } else {
+                    j = ep
+                }
+            }
+            let token: str = "${text[start..j]}"
+            if !number_text_in_range(token) {
+                return true
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+/// Rejects out-of-range JSON numbers in valid UTF-8 JSON `text` with `json Syntax`.
+pub fn validate_json_number_ranges(text: str) fails { AcpError } {
+    if json_text_has_out_of_range_number(text) {
+        fail json_syntax("number out of range")
+    }
+}
+
+/// Whether every JSON number in `v` is within Rust `serde_json`'s finite range.
+pub fn json_value_numbers_in_range(v: std.json.Value) -> bool {
+    match v {
+        .Number { value } => number_text_in_range(value.text),
+        .List { items } => {
+            let n = items.len()
+            for i in 0..n {
+                if !json_value_numbers_in_range(items.get(i)) { return false }
+            }
+            true
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if !json_value_numbers_in_range(values.get(i)) { return false }
+            }
+            true
+        },
+        .Null | .Bool { .. } | .Str { .. } => true,
+    }
+}
+
+/// Detects truncated string, literal, or number tokens at the end of `text` that Blood's JSON
+/// lexer reports as `Token.Other` while Rust's `serde_json` reports `Category::Eof`.
+priv fn is_truncated_json_token(text: str, at: u64) -> bool {
+    let n = text.len()
+    let i = at
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '\r' || text.byte(i) == '\n') {
+        i += 1
+    }
+    if i >= n { return true }
+    let first = text.byte(i)
+    if first == '"' {
+        // Scan string: if we hit EOF without an unescaped closing quote and without invalid escapes/control chars, it's EOF.
+        let j = i + 1
+        while j < n {
+            let b = text.byte(j)
+            if b < 0x20u8 { return false }
+            if b == '"' { return false }
+            if b == '\\' {
+                j += 1
+                if j >= n { return true }
+                let esc = text.byte(j)
+                if esc == 'u' {
+                    // Need 4 hex digits; if EOF arrives while reading valid hex digits, it's EOF.
+                    j += 1
+                    for _ in 0..4 {
+                        if j >= n { return true }
+                        if !is_hex_digit(text.byte(j)) { return false }
+                        j += 1
+                    }
+                    continue
+                }
+                if esc != '"' && esc != '\\' && esc != '/' && esc != 'b' && esc != 'f' && esc != 'n' && esc != 'r' && esc != 't' {
+                    return false
+                }
+            }
+            j += 1
+        }
+        return true
+    }
+    let rest = text[i..]
+    if rest == "t" || rest == "tr" || rest == "tru"
+        || rest == "f" || rest == "fa" || rest == "fal" || rest == "fals"
+        || rest == "n" || rest == "nu" || rest == "nul" {
+        return true
+    }
+    if first == '-' || (first >= '0' && first <= '9') {
+        return is_truncated_number(rest)
+    }
+    false
+}
+
+priv fn parse_u4_hex(text: str, at: u64) -> Option<u32> {
+    if at + 4 > text.len() { return .None }
+    let v: u32 = 0
+    for i in 0u64..4 {
+        let b = text.byte(at + i)
+        if !is_hex_digit(b) { return .None }
+        v = (v << 4) | hex_val(b)
+    }
+    .Some(v)
+}
+
+/// Returns `true` when any JSON string literal in `text` contains an unpaired UTF-16 surrogate
+/// escape (`\uD800`..`\uDFFF`), which Rust's `serde_json` rejects as `Category::Syntax`.
+pub fn has_unpaired_surrogate(text: str) -> bool {
+    let n = text.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let b = text.byte(i)
+        if !in_str {
+            if b == '"' { in_str = true }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = false
+            i += 1
+            continue
+        }
+        if b == '\\' {
+            if i + 1 >= n { return false }
+            let esc = text.byte(i + 1)
+            if esc == 'u' {
+                let .Some(code) = parse_u4_hex(text, i + 2) else { return false }
+                i += 6
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    // High surrogate: must be immediately followed by \uXXXX low surrogate.
+                    // Truncated input before the low surrogate completes is EOF, not a lone surrogate.
+                    if i >= n { return false }
+                    if text.byte(i) != '\\' { return true }
+                    if i + 1 >= n { return false }
+                    if text.byte(i + 1) != 'u' { return true }
+                    if i + 6 > n { return false }
+                    let .Some(low) = parse_u4_hex(text, i + 2) else { return true }
+                    if low < 0xDC00u32 || low > 0xDFFFu32 { return true }
+                    i += 6
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    return true
+                }
+                continue
+            }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_truncated_number(s: view str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && s.byte(i) == '-' {
+        i += 1
+        if i >= n { return true }
+    }
+    if i >= n { return true }
+    if s.byte(i) == '0' {
+        i += 1
+    } else if s.byte(i) >= '1' && s.byte(i) <= '9' {
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    } else {
+        return false
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        if i >= n { return true }
+        if !(s.byte(i) >= '0' && s.byte(i) <= '9') { return false }
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i >= n { return true }
+        if s.byte(i) == '+' || s.byte(i) == '-' {
+            i += 1
+            if i >= n { return true }
+        }
+        if !(s.byte(i) >= '0' && s.byte(i) <= '9') { return false }
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    }
+    false
 }

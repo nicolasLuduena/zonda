@@ -1,0 +1,135 @@
+namespace zondad
+
+/// Runs the daemon until it is asked to stop. Answers `false` when it stops because the Rust
+/// daemon ended by itself: what that one held in memory is gone, so clients must start afresh, as
+/// they do when the Rust version ends.
+fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { Failure } {
+    let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
+    defer { std.sys.Waker.release(move waker) }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut f.poller, fd.raw_fd(), token(KIND_SIGNAL, 0, 0), 0, READ) }
+    let jobs = std.sync.Channel.new<Job>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let done = std.sync.Channel.new<Done>(0)
+    defer { std.sync.Channel.release(move done) }
+    let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..WORKERS {
+            workers.push_linear(fork {
+                let lk = secrets_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                work(jobs, done, waker, lk)
+            })
+        }
+        let clean = f.turn(mut child, signals, folder, me, jobs, done)
+        std.sync.Channel.close(jobs)
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+        clean
+    }
+}
+
+/// One worker: does what may wait for the disk, one job after another.
+fn work(
+    jobs: std.sync.Channel<Job>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) needs { std.sys.Clock, std.sys.Fs } {
+    loop {
+        let job = jobs.recv() ?? return
+        let result: Done = match move job {
+            // A folder that is not there yet goes by the name it was given.
+            .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
+            .Answer { who, group, request, facts } => Done.Answered { who, reply: answer(group, request, facts, secrets_lock) },
+        }
+        let _ = done.send(move result)
+        waker.wake()
+    }
+}
+
+fn Front.turn(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
+    let events: Vec<std.sys.PollEvent> = []
+    let next_tick: u64 = 0
+    let next_watch: u64 = 0
+    // Once stopping: when the Rust daemon is killed, and when we stop waiting for clients.
+    let last_call: Option<u64> = .None
+    let gone_at: Option<u64> = .None
+    let clean = true
+    loop {
+        // The first round only starts listening.
+        let wait_ms = if next_tick == 0 { 0 } else if f.stopping { 10 } else { TICK_MS }
+        let _ = std.sys.Poll.wait(mut f.poller, mut events, .Some(wait_ms * 1_000_000)) ?? 0
+        f.read_clock()
+        for e in events { f.react(e, signals) }
+        loop {
+            let .Ok(result) = done.try_recv() else { break }
+            f.finished(move result)
+        }
+        let given = std.mem.take(mut f.jobs)
+        for job in move given { let _ = jobs.send(move job) }
+
+        if f.now.ms >= next_tick || f.stopping {
+            next_tick = f.now.ms + TICK_MS
+            f.tick()
+            if gone_at is .None && child.ended() {
+                gone_at = .Some(f.now.ms)
+                if !f.stopping { clean = false }
+                f.stopping = true
+            }
+            if !f.accepting && !f.stopping {
+                watch(mut f.poller, f.listener, token(KIND_LISTENER, 0, 0), 0, READ)
+                f.accepting = true
+            }
+        }
+        if f.now.ms >= next_watch && !f.stopping {
+            next_watch = f.now.ms + WATCH_MS
+            if !(read_discovery(folder) is .Some(found) && found == me) { f.stopping = true }
+        }
+
+        if !f.stopping { continue }
+        if last_call is .None {
+            last_call = .Some(f.now.ms + CHILD_STOP_MS)
+            f.say_goodbye()
+            if gone_at is .None { child.ask_to_stop() }
+        }
+        if gone_at is .Some(at) {
+            if !f.busy() || f.now.ms > at + FAREWELL_MS { return clean }
+        } else if last_call is .Some(at) && f.now.ms > at { return clean }
+    }
+}
+
+/// Gives one event to whom it is for, if they are still there.
+fn Front.react(mut f: Front, e: std.sys.PollEvent, signals: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let raw = e.token.raw
+    let slot = raw & 0xffff_ffff
+    match raw >> 56 {
+        KIND_LISTENER => if f.listener >= 0 && !f.accept() {
+            // No descriptor is left. The next tick tries again.
+            watch(mut f.poller, f.listener, e.token, READ, 0)
+            f.accepting = false
+        },
+        KIND_SIGNAL => while (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { f.stopping = true },
+        KIND_CLIENT => if slot < f.clients.len() && token(KIND_CLIENT, f.clients[slot].serial, slot) == e.token && f.clients[slot].fd >= 0 { f.client_ready(slot, e) },
+        KIND_UPSTREAM => if slot < f.clients.len() && token(KIND_UPSTREAM, f.clients[slot].serial, slot) == e.token && f.clients[slot].up.fd >= 0 { f.upstream_ready(slot, e) },
+        KIND_FEED => if slot < f.feeds.len() && token(KIND_FEED, f.feeds[slot].serial, slot) == e.token && f.feeds[slot].fd >= 0 { f.feed_ready(slot, e) },
+        _ => (),
+    }
+}
+
+/// Takes no more clients and lets the listening ones go. Requests under way are finished.
+fn Front.say_goodbye(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
+    hang_up(mut f.poller, f.listener)
+    f.listener = -1
+    for i in 0..f.clients.len() {
+        if f.clients[i].stage is .Listening { f.dismiss(i, 1001); f.settle(i) }
+    }
+}
+
+/// Whether some client still waits for an answer or has not read all of it.
+fn Front.busy(f: Front) -> bool {
+    for c in f.clients {
+        if c.stage is .Passed || (c.stage is .Leaving && c.conn.sent < c.conn.tx.len()) { return true }
+    }
+    false
+}

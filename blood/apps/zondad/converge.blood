@@ -1,0 +1,40 @@
+/// Starting while another daemon runs is not an error: this one checks that the other answers and
+/// leaves it to it.
+namespace zondad
+
+pub const CONVERGE_MS: u64 = 5_000
+
+/// Whether the daemon `d` names answers its health check with its own token before `until`.
+pub fn is_healthy(d: Discovery, v6: bool, until: u64) -> bool needs { std.sys.Clock, std.sys.Net } {
+    let addr = if v6 { std.sys.SocketAddr.localhost_v6(d.port) } else { std.sys.SocketAddr.localhost(d.port) }
+    let answer = std.bytes.Bytes.new()
+    let whole = try {
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer { std.sys.Net.close(move fd) ?? () }
+        let host = if v6 { "[::1]" } else { "127.0.0.1" }
+        std.sys.Net.send(fd, std.bytes.of_str("GET /v1/health HTTP/1.1\r\nHost: ${host}:${d.port}\r\nAuthorization: Bearer ${d.token}\r\nConnection: close\r\n\r\n"))?
+        std.sys.Net.set_nonblocking(fd, true)?
+        loop {
+            let n = try { std.sys.Net.recv_upto(fd, mut answer, 4096)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    if std.sys.Clock.now() > until { break false }
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+                _ => ?,
+            }
+            if n == 0 { break true }
+            if answer.len() > 16384 { break false }
+        }
+    } catch { std.sys.IoError { .. } => false }
+    whole && healthy_answer(answer.view_of())
+}
+
+fn healthy_answer(answer: [u8]) -> bool {
+    let body = std.bytes.find(answer, 0, answer.len(), b"\r\n\r\n") + 4
+    if body > answer.len() || !std.bytes.starts_with(answer, b"HTTP/1.1 200 ") { return false }
+    try {
+        let c = std.json.Cursor.new(answer[body..answer.len()])
+        c.str_or("status", "")? == "ok" && c.u64_or("protocol_version", 0)? == PROTOCOL.to_u64()
+    } catch { std.json.Bad { .. } => false }
+}

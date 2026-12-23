@@ -1,0 +1,317 @@
+/// CLI / oracle parity runner for `frames`:
+/// - `probe <path>`: prints probed metadata in canonical key=value format
+/// - `oneshot <path> <ticks>`: decodes one frame via `decode_frame_at` and prints hashes + meta
+/// - `session <path> <ticks...>`: opens one `VideoDecoderSession` and decodes each timestamp in order
+/// - `async <path> <ticks...>`: decodes each timestamp via `AsyncVideoDecoder` with 3-buffer handoff
+/// - `geometry <w> <h> <sar_num> <sar_den>`: computes display dimensions with SAR clamping
+/// - `manifest <file>`: executes a batch file of `probe` / `oneshot` / `session` commands
+namespace frames
+
+fn println(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${msg}\n"
+    let b = std.bytes.of_str(line)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn parse_i64(s: str) -> i64 fails { std.Malformed } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    let neg = false
+    let i: u64 = 0
+    if trimmed.byte(0) == '-' {
+        neg = true
+        i = 1
+    } else if trimmed.byte(0) == '+' {
+        i = 1
+    }
+    if i >= trimmed.len() {
+        fail std.Malformed { at: i }
+    }
+    let acc: u64 = 0
+    while i < trimmed.len() {
+        let ch = trimmed.byte(i)
+        if ch < '0' || ch > '9' {
+            fail std.Malformed { at: i }
+        }
+        let d = (ch - '0').to_u64()
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        0i64 - acc.cast_signed()
+    } else {
+        acc.cast_signed()
+    }
+}
+
+fn format_frame_line(f: VideoFrame, include_rgba: bool) -> str needs { FramesFfi } fails { FrameError } {
+    let yh = hash_bytes(f.y_plane.view_of())
+    let uh = hash_bytes(f.u_plane.view_of())
+    let vh = hash_bytes(f.v_plane.view_of())
+    let rh: u64 = if include_rgba {
+        let rgba = f.to_rgba8()?
+        hash_bytes(rgba.view_of())
+    } else {
+        0u64
+    }
+    "OK w=${f.width} h=${f.height} pts=${f.pts.as_i64()} cs=${f.color_space.as_str()} cr=${f.color_range.as_str()} ylen=${f.y_plane.len()} ulen=${f.u_plane.len()} vlen=${f.v_plane.len()} yh=${yh} uh=${uh} vh=${vh} rh=${rh}"
+}
+
+fn cmd_probe(path: str) needs { FramesFfi, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = try probe_video(path)
+    match r {
+        .Ok(p) => {
+            let dup = p.dup()
+            let yuv = if dup.is_yuv420p { 1u32 } else { 0u32 }
+            println("OK w=${dup.width} h=${dup.height} dur=${dup.duration.as_i64()} fps=${dup.frame_rate.num}/${dup.frame_rate.den} yuv420=${yuv} cs=${dup.color_space.as_str()} cr=${dup.color_range.as_str()} codec=${dup.codec_name} frames=${dup.frame_count}")?
+        }
+        .Err(e) => {
+            println("ERR ${e.message()}")?
+        }
+    }
+}
+
+fn cmd_oneshot(path: str, ticks: i64, include_rgba: bool) needs { FramesFfi, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = try decode_frame_at(path, zonda.time.Ticks.new(ticks))
+    match r {
+        .Ok(f) => {
+            let line = try format_frame_line(f, include_rgba)
+            match line {
+                .Ok(s) => println(s)?,
+                .Err(e) => println("ERR ${e.message()}")?,
+            }
+        }
+        .Err(e) => println("ERR ${e.message()}")?,
+    }
+}
+
+fn cmd_session_file(path: str, targets: Vec<i64>, include_rgba: bool) needs { FramesFfi, std.sys.Stdio } fails { std.sys.IoError } {
+    let opened = try VideoDecoderSession.open(path)
+    match opened {
+        .Err(e) => {
+            for _ in 0..targets.len() {
+                println("ERR ${e.message()}")?
+            }
+        }
+        .Ok(session) => {
+            errdefer session.close()
+            let _probe = session.probe()
+            for i in 0..targets.len() {
+                let r = try session.decode_at(zonda.time.Ticks.new(targets[i]))
+                match r {
+                    .Ok(f) => {
+                        let line = try format_frame_line(f, include_rgba)
+                        match line {
+                            .Ok(s) => println(s)?,
+                            .Err(e) => println("ERR ${e.message()}")?,
+                        }
+                    }
+                    .Err(e) => println("ERR ${e.message()}")?,
+                }
+            }
+            let _seeks = session.seek_count()
+            let _decoded = session.decoded_frame_count()
+            session.close()
+        }
+    }
+}
+
+fn cmd_async_file(path: str, targets: Vec<i64>, include_rgba: bool) needs { FramesFfi, std.sys.Stdio } fails { std.sys.IoError } {
+    let opened = try AsyncVideoDecoder.open(path)
+    match opened {
+        .Err(e) => {
+            for _ in 0..targets.len() {
+                println("ERR ${e.message()}")?
+            }
+        }
+        .Ok(dec) => {
+            errdefer dec.stop()
+            let p = dec.probe()
+            let local_handoff = FrameHandoff.new()
+            let uploaded_seq: u64 = 0
+            for i in 0..targets.len() {
+                let t = zonda.time.Ticks.new(targets[i])
+                if i == 0 {
+                    dec.request_seek(t)
+                } else {
+                    dec.request_frame(t)
+                }
+                let settled = dec.wait_until_settled(10_000)
+                if !settled {
+                    println("ERR timeout")?
+                } else if dec.last_error() is .Some(msg) {
+                    println("ERR ${msg}")?
+                } else if dec.try_take_newer(uploaded_seq) is .Some((frame, lease)) {
+                    uploaded_seq = frame.seq
+                    let seq_local = local_handoff.publish(move frame)
+                    if local_handoff.try_take_newer(seq_local - 1) is .Some(out_f) {
+                        let line = try format_frame_line(out_f, include_rgba)
+                        match line {
+                            .Ok(s) => println(s)?,
+                            .Err(e) => println("ERR ${e.message()}")?,
+                        }
+                        local_handoff.recycle(move out_f)
+                    }
+                    dec.recycle(lease)
+                } else {
+                    // Unchanged PTS during playback mode: emit stub using local handoff buffer.
+                    let buf = local_handoff.checkout_write_buffer()
+                    buf.ensure_yuv420p_layout(p.width, p.height)
+                    let _st = local_handoff.stats()
+                    println("UNCHANGED w=${buf.width} h=${buf.height} wakes=${dec.wake_count()} pub=${dec.stats().published_count} coalesced=${dec.coalesced_seek_count()} failed=${dec.has_failed()}")?
+                }
+            }
+            dec.stop()
+        }
+    }
+}
+
+fn cmd_geometry(w: u32, h: u32, sar_num: i32, sar_den: i32) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let empty_mat: Vec<u8> = []
+    let orient = Orientation.from_display_matrix(empty_mat.view_of())
+    let _up = Orientation.upright()
+    let g_res = try DisplayGeometry.new(w, h, sar_num, sar_den, orient)
+    match g_res {
+        .Ok(g) => {
+            let (dw, dh) = g.display_size()
+            let src: Vec<u8> = [1u8, 2, 3, 4]
+            let dst: Vec<u8> = [0u8, 0, 0, 0]
+            let cp = try copy_plane_oriented(src.view_of(), 2, 2, 2, orient, mut dst.items.slice_mut(0, 4))
+            match cp {
+                .Ok(_) => {
+                    let _vf = VideoFrame.empty()
+                    println("OK w=${dw} h=${dh}")?
+                }
+                .Err(e) => println("ERR ${e.message()}")?,
+            }
+        }
+        .Err(e) => println("ERR ${e.message()}")?,
+    }
+}
+
+fn split_fields(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') {
+            i += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' {
+            i += 1
+        }
+        parts.push("${line[start..i]}")
+    }
+    parts
+}
+
+/// Reads a manifest of seek queries from a file:
+/// - `probe <path>`
+/// - `oneshot <path> <ticks>`
+/// - `session <path> <ticks1> <ticks2> ...`
+fn cmd_manifest(manifest_path: str) needs { FramesFfi, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read_text(manifest_path)?
+    let n = raw.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || raw.byte(i) == '\n' {
+            if i > start {
+                let line = "${raw[start..i]}"
+                let fields = split_fields(line)
+                if fields.len() >= 2 {
+                    let cmd = fields[0]
+                    if cmd == "probe" {
+                        cmd_probe(fields[1])?
+                    } else if cmd == "oneshot" && fields.len() >= 3 {
+                        let pr = try parse_i64(fields[2])
+                        match pr {
+                            .Ok(t) => cmd_oneshot(fields[1], t, true)?,
+                            .Err(_) => println("ERR bad ticks")?,
+                        }
+                    } else if cmd == "session" && fields.len() >= 3 {
+                        let targets: Vec<i64> = []
+                        let ok = true
+                        for k in 2..fields.len() {
+                            let pr = try parse_i64(fields[k])
+                            match pr {
+                                .Ok(t) => targets.push(t),
+                                .Err(_) => { ok = false },
+                            }
+                        }
+                        if ok {
+                            cmd_session_file(fields[1], targets, true)?
+                        } else {
+                            println("ERR bad ticks")?
+                        }
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+pub fn main() -> u8 {
+    provide { FramesFfi, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { run_cli() }
+}
+
+fn run_cli() -> u8 needs { FramesFfi, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: frames <probe path | oneshot path ticks | session path ticks... | async path ticks... | geometry w h sar_n sar_d | manifest file>")
+        return 2
+    }
+    let mode = args[0]
+    try {
+        if mode == "probe" {
+            cmd_probe(args[1])?
+            0u8
+        } else if mode == "oneshot" && args.len() >= 3 {
+            let t = parse_i64(args[2])?
+            cmd_oneshot(args[1], t, true)?
+            0u8
+        } else if mode == "session" && args.len() >= 3 {
+            let targets: Vec<i64> = []
+            for k in 2..args.len() {
+                targets.push(parse_i64(args[k])?)
+            }
+            cmd_session_file(args[1], targets, true)?
+            0u8
+        } else if mode == "async" && args.len() >= 3 {
+            let targets: Vec<i64> = []
+            for k in 2..args.len() {
+                targets.push(parse_i64(args[k])?)
+            }
+            cmd_async_file(args[1], targets, true)?
+            0u8
+        } else if mode == "geometry" && args.len() >= 5 {
+            let w = parse_i64(args[1])?.to_u32()
+            let h = parse_i64(args[2])?.to_u32()
+            let sn = parse_i64(args[3])?.to_i32()
+            let sd = parse_i64(args[4])?.to_i32()
+            cmd_geometry(w, h, sn, sd)?
+            0u8
+        } else if mode == "manifest" {
+            cmd_manifest(args[1])?
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("unknown mode: $mode")
+            2u8
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("invalid integer argument")
+            2u8
+        }
+    }
+}

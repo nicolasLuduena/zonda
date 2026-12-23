@@ -1,0 +1,418 @@
+// `zonda-chats`: persisted `.zonda/chats/` chat threads.
+namespace zonda.subject
+
+@derive(Copy, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatsLimitsArg {
+    max_bytes: u64 = 4_194_304u64
+    max_depth: u64 = 64u64
+    max_turns: u64 = 1024u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatsAction {
+    kind: str
+    path: Option<str> = .None
+    text: Option<str> = .None
+    hex: Option<str> = .None
+    symlink: Option<str> = .None
+    id: Option<str> = .None
+    thread: Option<std.json.Value> = .None
+    at_project: bool = false
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatsStoreArgs {
+    dir: Option<str> = .None
+    limits: Option<ChatsLimitsArg> = .None
+    actions: Vec<ChatsAction> = []
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ChatsRoundtripArgs {
+    thread: std.json.Value
+    limits: Option<ChatsLimitsArg> = .None
+}
+
+@derive(std.Json)
+priv struct ChatsScanReply {
+    threads: Vec<zonda.chats.ChatThreadSummary>
+    unreadable: Vec<zonda.chats.UnreadableChat>
+    more_unreadable: u64
+}
+
+priv fn run_chats(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    match op {
+        "chats.store" => run_chats_store(a)?,
+        "chats.roundtrip" => run_chats_roundtrip(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn chats_limits(arg: Option<ChatsLimitsArg>) -> zonda.acp.ChatParseLimits {
+    match arg {
+        .Some(l) => zonda.acp.ChatParseLimits {
+            max_bytes: l.max_bytes,
+            max_depth: l.max_depth,
+            max_turns: l.max_turns,
+        },
+        .None => zonda.acp.ChatParseLimits.default(),
+    }
+}
+
+priv fn run_chats_store(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let args = try {
+        std.json.decode<ChatsStoreArgs>(std.json.encode(a))?
+    } catch {
+        std.json.Bad { .. } => fail Fail.BadRequest("chats.store arguments"),
+    }
+    let limits = chats_limits(args.limits)
+    chats_run_script(args.dir, limits, args.actions)?
+}
+
+priv fn run_chats_roundtrip(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let args = try {
+        std.json.decode<ChatsRoundtripArgs>(std.json.encode(a))?
+    } catch {
+        std.json.Bad { .. } => fail Fail.BadRequest("chats.roundtrip arguments"),
+    }
+    let limits = chats_limits(args.limits)
+    let id: str = match args.thread.get_view("id") {
+        .Some(idv) => match idv.as_str() {
+            .Some(s) => s.clone(),
+            .None => "missing-id",
+        },
+        .None => "missing-id",
+    }
+    let actions: Vec<ChatsAction> = [
+        ChatsAction { kind: "mkdir" },
+        ChatsAction { kind: "open" },
+        ChatsAction { kind: "save", thread: .Some(args.thread.clone()) },
+        ChatsAction { kind: "load", id: .Some(id.clone()) },
+        ChatsAction { kind: "scan" },
+        ChatsAction { kind: "list" },
+        ChatsAction { kind: "delete", id: .Some(id.clone()) },
+        ChatsAction { kind: "load", id: .Some(id) },
+    ]
+    chats_run_script(.None, limits, actions)?
+}
+
+priv fn chats_ok_bool(value: bool) -> str {
+    if value { "{\"ok\":true}" } else { "{\"ok\":false}" }
+}
+
+priv fn chats_err_step(e: zonda.acp.AcpError) -> str {
+    let kind: str = e.kind()
+    let message: str = e.message()
+    let foreign: str = match e {
+        .InvalidUtf8 { valid_up_to, reason } => ",\"foreign\":{\"class\":${std.json.encode("utf8 at $valid_up_to")},\"text\":${std.json.encode(reason)}}",
+        .MalformedJson { class, reason } => ",\"foreign\":{\"class\":${std.json.encode(class)},\"text\":${std.json.encode(reason)}}",
+        .Io { kind, reason, .. } => ",\"foreign\":{\"class\":${std.json.encode("io $kind")},\"text\":${std.json.encode(reason)}}",
+        _ => "",
+    }
+    "{\"err\":{\"kind\":${std.json.encode(kind)},\"message\":${std.json.encode(message)}$foreign}}"
+}
+
+priv fn chats_io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "NotFound",
+        .Denied => "PermissionDenied",
+        .Exists => "AlreadyExists",
+        .NotDir => "NotADirectory",
+        .IsDir => "IsADirectory",
+        .Invalid => "InvalidInput",
+        .Other { code } => {
+            if code == std.os.ELOOP {
+                "FilesystemLoop"
+            } else if code == std.os.ENAMETOOLONG {
+                "InvalidFilename"
+            } else if code == std.os.EROFS {
+                "ReadOnlyFilesystem"
+            } else {
+                "Other"
+            }
+        },
+        .NotEmpty => "DirectoryNotEmpty",
+        .TimedOut => "TimedOut",
+        .BrokenPipe => "BrokenPipe",
+        .UnexpectedEof => "UnexpectedEof",
+        .WouldBlock => "WouldBlock",
+    }
+}
+
+priv fn chats_io_error(path: str, e: std.sys.IoError) -> zonda.acp.AcpError {
+    let std.sys.IoError { kind, .. } = e
+    zonda.acp.AcpError.Io {
+        path: path.clone(),
+        kind: chats_io_kind(kind),
+        reason: kind.message(),
+    }
+}
+
+priv fn chats_parent(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let end: u64 = bytes.len
+    while end > 0 && bytes[end - 1] == '/' { end -= 1 }
+    let i: u64 = end
+    while i > 0 {
+        if bytes[i - 1] == '/' {
+            let p_end: u64 = i - 1
+            if p_end == 0 { return .Some("/") }
+            return .Some("${path[..p_end]}")
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn chats_nibble(b: u8) -> u8 fails { Fail } {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { fail missing("hex") }
+}
+
+priv fn chats_hex_bytes(hex: str) -> Vec<u8> fails { Fail } {
+    if hex.len() % 2 != 0 { fail missing("hex") }
+    let out: Vec<u8> = Vec.with_capacity<u8>(hex.len() / 2)
+    let i: u64 = 0
+    while i < hex.len() {
+        let hi = chats_nibble(hex.byte(i))?
+        let lo = chats_nibble(hex.byte(i + 1))?
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn chats_temp_root() -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("chats-op")
+    "/tmp/zonda-chats-op-$pid-$nonce"
+}
+
+priv fn chats_remove_temp(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn chats_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for (_, _) in s.char_indices() { n += 1 }
+    n
+}
+
+priv fn chats_normalize_unreadable_reason(reason: str) -> str {
+    if chats_char_count(reason) > 300u64 {
+        return reason.clone()
+    }
+    let json_prefix = "malformed JSON payload: "
+    if reason.starts_with(json_prefix) && reason.len() > json_prefix.len() {
+        return "malformed JSON payload: <foreign>"
+    }
+    let io_prefix = "I/O error at "
+    if reason.starts_with(io_prefix) {
+        let rest: str = "${reason[io_prefix.len()..]}"
+        let found = try rest.find(": ")
+        if found is .Ok(sep) && sep + 2u64 < rest.len() {
+            return "I/O error at ${rest[..sep]}: <foreign>"
+        }
+    }
+    reason.clone()
+}
+
+priv fn chats_write_action(action: ChatsAction, project_path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let target: str = if action.at_project {
+        project_path.clone()
+    } else {
+        let .Some(path) = action.path else { fail missing("path") }
+        std.path.join(project_path, path)
+    }
+    if chats_parent(target) is .Some(parent) {
+        let made = try std.sys.Fs.make_dir_all(parent)
+        match made {
+            .Ok(_) => {},
+            .Err(e) => return chats_err_step(chats_io_error(parent, e)),
+        }
+    }
+    if action.symlink is .Some(link_target) {
+        let res = try std.sys.Fs.symlink(link_target, target)
+        return match res {
+            .Ok(_) => chats_ok_bool(true),
+            .Err(e) => chats_err_step(chats_io_error(target, e)),
+        }
+    }
+    let bytes: Vec<u8> = match action.hex {
+        .Some(hex) => chats_hex_bytes(hex)?,
+        .None => match action.text {
+            .Some(text) => std.bytes.of_str(text),
+            .None => [],
+        },
+    }
+    let res = try {
+        let fd = std.sys.Fs.open(target, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+    }
+    match res {
+        .Ok(_) => chats_ok_bool(true),
+        .Err(e) => chats_err_step(chats_io_error(target, e)),
+    }
+}
+
+priv fn chats_run_script(
+    dir: Option<str>,
+    limits: zonda.acp.ChatParseLimits,
+    actions: Vec<ChatsAction>,
+) -> str needs { std.sys.Fs } fails { Fail } {
+    let project_path: str = ""
+    let norm_root: str = ""
+    let cleanup: bool = false
+    match dir {
+        .Some(d) => { project_path = d.clone() },
+        .None => {
+            let root = chats_temp_root()
+            let made = try std.sys.Fs.make_dir_all(root)
+            match made {
+                .Ok(_) => {},
+                .Err(_) => fail Fail.BadRequest("chats temp dir"),
+            }
+            project_path = std.path.join(root, "project")
+            norm_root = root.clone()
+            cleanup = true
+        },
+    }
+    let steps: Vec<str> = []
+    let store_opt: Option<zonda.chats.ChatStore> = .None
+    for action in actions {
+        let step: str = match action.kind {
+            "mkdir" => {
+                let target: str = if action.at_project {
+                    project_path.clone()
+                } else {
+                    match action.path {
+                        .Some(path) => std.path.join(project_path, path),
+                        .None => project_path.clone(),
+                    }
+                }
+                let res = try std.sys.Fs.make_dir_all(target)
+                match res {
+                    .Ok(_) => chats_ok_bool(true),
+                    .Err(e) => chats_err_step(chats_io_error(target, e)),
+                }
+            },
+            "write" => chats_write_action(action, project_path)?,
+            "open" => {
+                let store_path: str = match action.path {
+                    .Some(path) => if !path.is_empty() && path != "." { std.path.join(project_path, path) } else { project_path.clone() },
+                    .None => project_path.clone(),
+                }
+                let res = try zonda.chats.ChatStore.with_limits(store_path, limits)
+                match res {
+                    .Ok(opened) => {
+                        store_opt = .Some(opened)
+                        chats_ok_bool(true)
+                    },
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            "save" => {
+                let thread_value = match action.thread {
+                    .Some(v) => v,
+                    .None => fail missing("thread"),
+                }
+                let decoded = try std.json.decode<zonda.chats.ChatThread>(std.json.encode(thread_value))
+                let thread = match decoded {
+                    .Ok(t) => t,
+                    .Err(_) => fail Fail.BadRequest("chats.store thread"),
+                }
+                let .Some(opened) = store_opt.clone() else { fail Fail.BadRequest("chats.store: no open store") }
+                let res = try opened.save_thread(thread)
+                match res {
+                    .Ok(path) => "{\"ok\":${std.json.encode(path)}}",
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            "load" => {
+                let .Some(id) = action.id else { fail missing("id") }
+                let .Some(opened) = store_opt.clone() else { fail Fail.BadRequest("chats.store: no open store") }
+                let res = try opened.load_thread(id)
+                match res {
+                    .Ok(thread) => {
+                        let text: str = std.json.encode(thread)
+                        "{\"ok\":$text}"
+                    },
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            "list" => {
+                let .Some(opened) = store_opt.clone() else { fail Fail.BadRequest("chats.store: no open store") }
+                let res = try opened.list_threads()
+                match res {
+                    .Ok(threads) => {
+                        let text: str = std.json.encode(threads)
+                        "{\"ok\":$text}"
+                    },
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            "scan" => {
+                let .Some(opened) = store_opt.clone() else { fail Fail.BadRequest("chats.store: no open store") }
+                let res = try opened.scan_threads()
+                match res {
+                    .Ok(scan) => {
+                        let unreadable: Vec<zonda.chats.UnreadableChat> = []
+                        for item in scan.unreadable {
+                            unreadable.push(zonda.chats.UnreadableChat {
+                                id: item.id.clone(),
+                                reason: chats_normalize_unreadable_reason(item.reason),
+                            })
+                        }
+                        let reply = ChatsScanReply {
+                            threads: scan.threads.clone(),
+                            unreadable,
+                            more_unreadable: scan.more_unreadable,
+                        }
+                        let text: str = std.json.encode(reply)
+                        "{\"ok\":$text}"
+                    },
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            "delete" => {
+                let .Some(id) = action.id else { fail missing("id") }
+                let .Some(opened) = store_opt.clone() else { fail Fail.BadRequest("chats.store: no open store") }
+                let res = try opened.delete_thread(id)
+                match res {
+                    .Ok(deleted) => chats_ok_bool(deleted),
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            "thread_path" => {
+                let .Some(id) = action.id else { fail missing("id") }
+                let .Some(opened) = store_opt.clone() else { fail Fail.BadRequest("chats.store: no open store") }
+                let res = try opened.thread_path(id)
+                match res {
+                    .Ok(path) => "{\"ok\":${std.json.encode(path)}}",
+                    .Err(e) => chats_err_step(e),
+                }
+            },
+            other => fail Fail.BadRequest("chats.store: unknown action `$other`"),
+        }
+        steps.push(step)
+    }
+    if cleanup {
+        if !chats_remove_temp(norm_root) {
+            fail Fail.BadRequest("chats temp cleanup")
+        }
+    }
+    let answer: str = "{\"steps\":[${std.text.join(steps, ",")}]}"
+    if !norm_root.is_empty() { answer = answer.replace(norm_root, "<ROOT>") }
+    answer
+}

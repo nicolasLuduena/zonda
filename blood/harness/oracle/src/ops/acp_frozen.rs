@@ -48,3 +48,64 @@ pub fn parse_config_update(update: &Value) -> Option<ConfigUpdateKind> {
 pub fn update_replaces_config(update: &Value) -> bool {
     session_config::SessionConfigState::update_replaces_config(update)
 }
+
+/// Minimal `DaemonError` mirror covering the variants reachable from `zondad::context` and
+/// project parsing, with the same `Debug` variant names and `Display` text as `crates/zondad`.
+pub mod error {
+    use std::fmt;
+
+    #[derive(Debug)]
+    pub enum DaemonError {
+        Doc(zonda_doc::DocError),
+        Plugin(zonda_plugin::PluginError),
+        Acp(zonda_acp::AcpError),
+    }
+
+    impl From<zonda_doc::DocError> for DaemonError {
+        fn from(err: zonda_doc::DocError) -> Self {
+            Self::Doc(err)
+        }
+    }
+
+    impl From<zonda_plugin::PluginError> for DaemonError {
+        fn from(err: zonda_plugin::PluginError) -> Self {
+            Self::Plugin(err)
+        }
+    }
+
+    impl From<zonda_acp::AcpError> for DaemonError {
+        fn from(err: zonda_acp::AcpError) -> Self {
+            Self::Acp(err)
+        }
+    }
+
+    impl fmt::Display for DaemonError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::Doc(err) => err.fmt(f),
+                Self::Plugin(err) => err.fmt(f),
+                Self::Acp(err) => err.fmt(f),
+            }
+        }
+    }
+
+    impl std::error::Error for DaemonError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::Doc(err) => err.source(),
+                Self::Plugin(err) => err.source(),
+                Self::Acp(err) => err.source(),
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[path = "../../../../../crates/zondad/src/context.rs"]
+mod zondad_context;
+
+pub use zondad_context::{
+    DEFAULT_PROJECT_LOCALE, PROJECT_LOCALE_EXT_NAMESPACE, assemble_project_session_context,
+    assemble_project_session_context_with_workspace, describe_commands_payload,
+    resolve_project_locale,
+};

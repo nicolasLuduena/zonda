@@ -1,0 +1,815 @@
+// Unit and acceptance tests for Markdown Copy Docs, translated from
+// `crates/zonda-doc/src/copy_doc.rs` (:706, :728, :775) and
+// `crates/zonda-doc/tests/acceptance_copy_docs.rs` (4 tests).
+namespace zonda.doc
+
+priv fn copy_doc_test_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn copy_doc_test_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn copy_doc_test_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    for key in sorted_keys(a) {
+        let .Some(av) = a.lookup(key) else { continue }
+        let .Some(bv) = b.lookup(key) else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+priv fn copy_doc_test_clone_map(map: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for key in sorted_keys(map) {
+        let .Some(value) = map.lookup(key) else { continue }
+        out.insert(key.clone(), move value)
+    }
+    out
+}
+
+test "valid_copy_doc_paths_normalize_cleanly" {
+    assert validate_copy_doc_path("docs/caption.md")? == "docs/caption.md"
+    assert validate_copy_doc_path("docs/campaign/script.md")? == "docs/campaign/script.md"
+    assert validate_copy_doc_rel_path("docs/script.md")? == "docs/script.md"
+    assert validate_copy_doc_rel_path("docs/es/launch-caption.md")? == "docs/es/launch-caption.md"
+}
+
+test "invalid_copy_doc_paths_are_rejected_with_structured_errors" {
+    for bad in [
+        "",
+        "caption.md",
+        "docs",
+        "docs/",
+        "../secret.md",
+        "docs/../secret.md",
+        "docs/../../etc/passwd.md",
+        "docs/./a.md",
+        "docs//a.md",
+        "/docs/a.md",
+        "/etc/passwd.md",
+        "assets/a.md",
+        "docs\\a.md",
+        "docs/.md",
+        "docs/.hidden.md",
+        "docs/sub/.hidden/a.md",
+        "docs/a\0b.md",
+    ] {
+        let res = try validate_copy_doc_rel_path(bad)
+        assert res is .Err(.PathTraversal { .. })
+    }
+
+    for bad_ext in [
+        "docs/readme.txt",
+        "docs/readme.MD",
+        "docs/readme",
+        "docs/ .md",
+        "docs/ leading-space.md",
+    ] {
+        let res = try validate_copy_doc_rel_path(bad_ext)
+        assert res is .Err(.InvalidField { .. })
+    }
+}
+
+test "write_read_sync_and_symlink_escape_guards_work" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_copy_unit")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/proj"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+
+        assert read_copy_docs(project_dir)?.is_empty()
+
+        let _ = write_copy_doc_atomic(project_dir, "docs/caption.md", "# Hello\n")?
+        let _ = write_copy_doc_atomic(project_dir, "docs/sub/script.md", "Line 1\n")?
+
+        let loaded = read_copy_docs(project_dir)?
+        assert loaded.len() == 2
+        assert loaded.lookup("docs/caption.md") is .Some(v) && v == "# Hello\n"
+        assert loaded.lookup("docs/sub/script.md") is .Some(v) && v == "Line 1\n"
+
+        let desired: Map<str, str> = Map.new()
+        desired.insert("docs/caption.md", "# Updated\n")
+        sync_copy_docs_to_disk(project_dir, desired)?
+
+        let after_sync = read_copy_docs(project_dir)?
+        assert copy_doc_test_maps_equal(after_sync, desired)
+        assert !std.sys.Fs.exists("$project_dir/docs/sub/script.md")?
+
+        // Invalid entries under docs/ (oversized, non-UTF-8, spaced segment, deep nesting, symlinks)
+        // are skipped by scan so existing projects remain openable, while explicit read/write paths
+        // still enforce hard guards.
+        copy_doc_test_write("$project_dir/docs/oversized.md", "x".repeat(MAX_COPY_DOC_BYTES + 1024))?
+        let binary: Vec<u8> = Vec.with_capacity(3)
+        binary.push(0xffu8)
+        binary.push(0xfeu8)
+        binary.push(0x00u8)
+        std.sys.Fs.write("$project_dir/docs/non_utf8.md", binary)?
+        copy_doc_test_write("$project_dir/docs/ leading-space.md", "# Spaced\n")?
+        let deep_dir = "$project_dir/docs/a/b/c/d/e/f/g/h/i"
+        std.sys.Fs.make_dir_all(deep_dir)?
+        copy_doc_test_write("$deep_dir/too_deep.md", "# Deep\n")?
+
+        let outside = "${tmp.path()}/outside.md"
+        copy_doc_test_write(outside, "secret")?
+        std.sys.Fs.symlink(outside, "$project_dir/docs/escape.md")?
+
+        let outside_dir = "${tmp.path()}/outside-brand"
+        std.sys.Fs.create_dir_mode(outside_dir, 511u32)?
+        copy_doc_test_write("$outside_dir/brand.md", "brand")?
+        std.sys.Fs.symlink(outside_dir, "$project_dir/docs/brand")?
+
+        assert (try read_copy_doc(project_dir, "docs/escape.md")).is_err()
+        assert (try write_copy_doc_atomic(project_dir, "docs/escape.md", "nope")).is_err()
+
+        let scanned = read_copy_docs(project_dir)?
+        assert copy_doc_test_maps_equal(scanned, desired)
+
+        // Attempting to sync a new Copy Doc onto a skipped/untracked path on disk must fail
+        // without overwriting or deleting the user's original file.
+        let colliding = copy_doc_test_clone_map(desired)
+        colliding.insert("docs/oversized.md", "replacement")
+        assert (try sync_copy_docs_to_disk(project_dir, colliding)).is_err()
+        assert std.sys.Fs.stat("$project_dir/docs/oversized.md")?.len
+            == MAX_COPY_DOC_BYTES + 1024
+
+        let colliding_bin = copy_doc_test_clone_map(desired)
+        colliding_bin.insert("docs/non_utf8.md", "replacement")
+        assert (try sync_copy_docs_to_disk(project_dir, colliding_bin)).is_err()
+        let still_binary = std.sys.Fs.read("$project_dir/docs/non_utf8.md")?
+        assert still_binary.len() == 3
+        assert still_binary[0] == 0xffu8 && still_binary[1] == 0xfeu8 && still_binary[2] == 0x00u8
+
+        // The per-project cap pre-validates before touching disk.
+        let too_many: Map<str, str> = Map.new()
+        for i in 0..(MAX_COPY_DOCS_PER_PROJECT + 1) {
+            too_many.insert("docs/doc-${i}.md", "text")
+        }
+        let cap_res = try validate_copy_doc_sync_targets(project_dir, scanned, too_many)
+        assert cap_res is .Err(.InvalidField { field: "copy_docs", .. })
+    }
+}
+
+test "saves_and_syncs_long_utf8_filenames_up_to_rust_limit" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_copy_long")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/long-proj"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+
+        // Filenames near Linux's 255-byte NAME_MAX where Rust's `.name.tmp.<pid>.<seq>` still fits.
+        let names: Vec<str> = [
+            "${"a".repeat(220)}.md",       // 223 bytes ASCII
+            "${"a".repeat(235)}.md",       // 238 bytes ASCII
+            "${"д".repeat(109)}ab.md",     // 223 bytes Cyrillic + ASCII
+            "${"д".repeat(112)}abc.md",    // 230 bytes Cyrillic + ASCII
+            "${"д".repeat(116)}abc.md",    // 238 bytes Cyrillic + ASCII
+            "${"日".repeat(78)}.md",       // 237 bytes Japanese
+        ]
+        assert names[0].len() == 223
+        assert names[1].len() == 238
+        assert names[2].len() == 223
+        assert names[3].len() == 230
+        assert names[4].len() == 238
+        assert names[5].len() == 237
+
+        let desired: Map<str, str> = Map.new()
+        let i: u64 = 0
+        for leaf in names {
+            let rel = "docs/$leaf"
+            let content = "# Long Doc ${i}\n"
+            let written = write_copy_doc_atomic(project_dir, rel, content)?
+            assert written.ends_with("/$leaf")
+            assert read_copy_doc(project_dir, rel)? == content
+            desired.insert(rel, content)
+            i += 1
+        }
+        assert copy_doc_test_maps_equal(read_copy_docs(project_dir)?, desired)
+
+        // Syncing long names from a fresh folder also succeeds and rewrites in place.
+        let sync_dir = "${tmp.path()}/long-sync"
+        std.sys.Fs.create_dir_mode(sync_dir, 511u32)?
+        sync_copy_docs_to_disk(sync_dir, desired)?
+        assert copy_doc_test_maps_equal(read_copy_docs(sync_dir)?, desired)
+
+        let updated: Map<str, str> = Map.new()
+        for key in sorted_keys(desired) {
+            updated.insert(key.clone(), "# Updated ${key}\n")
+        }
+        sync_copy_docs_to_disk(sync_dir, updated)?
+        assert copy_doc_test_maps_equal(read_copy_docs(sync_dir)?, updated)
+
+        // Syncing to empty removes the long-named docs and prunes their folders.
+        sync_copy_docs_to_disk(sync_dir, Map.new())?
+        assert read_copy_docs(sync_dir)?.is_empty()
+    }
+}
+
+test "pruning_removes_only_empty_directories_and_never_unlinks_files" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_copy_prune")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/prune-proj"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+
+        let _ = write_copy_doc_atomic(project_dir, "docs/empty/deep/a.md", "a")?
+        let _ = write_copy_doc_atomic(project_dir, "docs/keep/a.md", "a")?
+        let _ = write_copy_doc_atomic(project_dir, "docs/keep/b.md", "b")?
+
+        // A non-empty directory is never pruned and its sibling file stays intact.
+        remove_copy_doc_file(project_dir, "docs/keep/a.md")?
+        assert std.sys.Fs.exists("$project_dir/docs/keep/b.md")?
+        assert std.sys.Fs.exists("$project_dir/docs/keep")?
+
+        // Empty intermediate directories are pruned, stopping before docs/ itself.
+        remove_copy_doc_file(project_dir, "docs/empty/deep/a.md")?
+        assert !std.sys.Fs.exists("$project_dir/docs/empty/deep")?
+        assert !std.sys.Fs.exists("$project_dir/docs/empty")?
+        assert std.sys.Fs.exists("$project_dir/docs")?
+
+        // The pruning primitive uses rmdir semantics only: a regular file cannot be unlinked.
+        let regular = "$project_dir/docs/regular.md"
+        copy_doc_test_write(regular, "keep")?
+        assert !copy_doc_rmdir(regular)
+        assert std.sys.Fs.exists(regular)?
+        assert std.sys.Fs.read_text(regular)? == "keep"
+
+        // Empty directories are still removed by the same primitive.
+        std.sys.Fs.create_dir_mode("$project_dir/docs/prunable", 511u32)?
+        assert copy_doc_rmdir("$project_dir/docs/prunable")
+        assert !std.sys.Fs.exists("$project_dir/docs/prunable")?
+
+        // A symlink pointing at an empty directory is neither unlinked nor followed.
+        let outside_empty = "${tmp.path()}/outside-empty"
+        std.sys.Fs.create_dir_mode(outside_empty, 511u32)?
+        let link_dir = "$project_dir/docs/link-dir"
+        std.sys.Fs.symlink(outside_empty, link_dir)?
+        assert !copy_doc_rmdir(link_dir)
+        assert std.sys.Fs.stat(link_dir)?.kind is .Symlink
+        assert std.sys.Fs.exists(outside_empty)?
+    }
+}
+
+test "deliverable_models_attached_copy_docs_with_deterministic_zonda_json_and_utf8_io" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_copy_acc1")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/copy-proj"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+
+        let project = Project.new("A5 Copy Doc Studio", "2026-12-15T15:00:00Z")?
+        project.compositions.insert("comp-main", Composition {
+            id: "comp-main",
+            name: "Main Comp",
+            body: .Static {
+                pages: [
+                    Page {
+                        id: "page-1",
+                        name: "Page 1",
+                        width: 1080,
+                        height: 1080,
+                        background: ColorRgba.from_u8(20, 24, 36, 255),
+                        layers: [],
+                    },
+                ],
+            },
+        })
+        let doc_en = CopyDoc {
+            id: "copy-en",
+            title: "English Script",
+            path: "${DOCS_DIR_NAME}/script-en.md",
+            language: .Some("en"),
+        }
+        let doc_es = CopyDoc {
+            id: "copy-es",
+            title: "Guion en Español",
+            path: "${DOCS_DIR_NAME}/es/caption.md",
+            language: .Some("es-419"),
+        }
+        project.deliverables.insert("deliv-main", Deliverable {
+            id: "deliv-main",
+            name: "Main Deliverable",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 1080,
+            height: 1080,
+            copy_docs: [doc_en, doc_es],
+        })
+
+        let saved_json = project.to_json_pretty()?
+        assert saved_json.contains("\"copy_docs\"")
+        assert saved_json.contains("copy-es")
+        assert saved_json.contains("Guion en Español")
+
+        let saved_path = save_project_dir(project_dir, project)?
+        let first_bytes = std.sys.Fs.read(saved_path)?
+        let reloaded = load_project_dir(project_dir)?
+        assert reloaded.to_json_pretty()? == saved_json
+
+        let _ = save_project_dir(project_dir, reloaded)?
+        let second_bytes = std.sys.Fs.read(saved_path)?
+        assert copy_doc_test_bytes_equal(first_bytes, second_bytes)
+
+        // Multilingual UTF-8 atomic write, read, and removal strictly inside <project>/docs/.
+        let es_markdown = "# Lanzamiento\n\n¡Diseño sin fricción! áéíóúñ ÁÉÍÓÚÑ ¿¡ — 100%\n"
+        let written_path = write_copy_doc_atomic(project_dir, "docs/es/caption.md", es_markdown)?
+        assert written_path.starts_with("$project_dir/docs/")
+        assert read_copy_doc(project_dir, "docs/es/caption.md")? == es_markdown
+
+        remove_copy_doc_file(project_dir, "docs/es/caption.md")?
+        assert !std.sys.Fs.exists(written_path)?
+        assert !std.sys.Fs.exists("$project_dir/docs/es")?
+    }
+}
+
+test "deliverable_without_copy_docs_omits_field_and_deserializes_legacy_json" {
+    let project = Project.new("Legacy", "2026-12-15T15:00:00Z")?
+    project.compositions.insert("comp-main", Composition {
+        id: "comp-main",
+        name: "Main Comp",
+        body: .Static {
+            pages: [
+                Page {
+                    id: "page-1",
+                    name: "Page 1",
+                    width: 512,
+                    height: 512,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    layers: [],
+                },
+            ],
+        },
+    })
+    project.deliverables.insert(
+        "deliv-legacy",
+        Deliverable {
+            id: "deliv-legacy",
+            name: "Legacy Deliverable",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 512,
+            height: 512,
+        },
+    )
+
+    let json = project.to_json_pretty()?
+    assert !json.contains("\"copy_docs\"")
+    let parsed = Project.from_json_str(json)?
+    assert parsed.to_json_pretty()? == json
+
+    // Unknown marketing fields inside CopyDoc are rejected by deny_unknown_fields.
+    let raw_with_marketing = "{\"id\":\"copy-1\",\"title\":\"Caption\",\"path\":\"docs/caption.md\",\"platform\":\"instagram\",\"character_limit\":2200}"
+    let r = JsonReader.new(raw_with_marketing)
+    let rejected = try decode_copy_doc(mut r)
+    assert rejected is .Err(.MalformedJson { .. })
+
+    // Missing language deserializes as None and None omits the field on encode.
+    let legacy_reader = JsonReader.new("{\"id\":\"copy-1\",\"title\":\"Caption\",\"path\":\"docs/caption.md\"}")
+    let legacy = decode_copy_doc(mut legacy_reader)?
+    assert legacy.language is .None
+    let w = std.json.Writer.new()
+    write_copy_doc(legacy, mut w)
+    let encoded = w.finish()
+    assert encoded.contains("\"path\":\"docs/caption.md\"")
+    assert !encoded.contains("language")
+}
+
+test "copy_doc_validation_rejects_duplicates_invalid_language_and_oversized_content" {
+    // Invalid BCP-47 language tags.
+    for tag in [
+        "not_a_bcp47_tag",
+        "",
+        "-en",
+        "en-",
+        "en--US",
+        "en_US",
+        "x",
+        "abcd",
+        "en-12",
+        "en-abc-def-ghi-jkl",
+        "en-u",
+        "en-u-ca-",
+        "en-a-b-a",
+        "en-abcde-ABCDE",
+    ] {
+        let doc = CopyDoc {
+            id: "doc-lang",
+            title: "Bad Lang",
+            path: "docs/lang.md",
+            language: .Some(tag.clone()),
+        }
+        let res = try doc.validate()
+        assert res is .Err(.InvalidField { field: "copy_doc.language", .. })
+    }
+    for tag in [
+        "en",
+        "es",
+        "es-419",
+        "zh-Hant-TW",
+        "zh-cmn-Hans-CN",
+        "de-DE-1901",
+        "x-studio",
+        "en-u-ca-gregory",
+        "en-1234",
+        "abcde",
+        "x-a",
+        "en-x-foo",
+        "en-123",
+        "En-US",
+    ] {
+        let doc = CopyDoc {
+            id: "doc-lang",
+            title: "Good Lang",
+            path: "docs/lang.md",
+            language: .Some(tag.clone()),
+        }
+        doc.validate()?
+    }
+
+    let bad_id = CopyDoc {
+        id: "bad/id",
+        title: "Title",
+        path: "docs/a.md",
+        language: .None,
+    }
+    assert (try bad_id.validate()) is .Err(.InvalidField { field: "copy_doc.id", .. })
+
+    let bad_title = CopyDoc {
+        id: "doc-1",
+        title: "   ",
+        path: "docs/a.md",
+        language: .None,
+    }
+    assert (try bad_title.validate()) is .Err(.InvalidField { field: "copy_doc.title", .. })
+
+    let bad_path = CopyDoc {
+        id: "doc-1",
+        title: "Title",
+        path: "../a.md",
+        language: .None,
+    }
+    assert (try bad_path.validate()) is .Err(.PathTraversal { .. })
+
+    // Oversized content and NUL bytes.
+    let huge = "a".repeat(MAX_COPY_DOC_BYTES + 1)
+    let huge_res = try validate_copy_doc_content(huge)
+    assert huge_res is .Err(.FileTooLarge { actual, max })
+        && actual == MAX_COPY_DOC_BYTES + 1
+        && max == MAX_COPY_DOC_BYTES
+    let nul_res = try validate_copy_doc_content("hello\0world")
+    assert nul_res is .Err(.InvalidField { field: "copy_doc.content", .. })
+}
+
+test "copy_doc_validation_rejects_duplicate_ids_cross_deliverable_paths_and_cap" {
+    let project = Project.new("Copy Doc Rules", "2026-12-15T15:00:00Z")?
+    project.compositions.insert("comp-main", Composition {
+        id: "comp-main",
+        name: "Main Comp",
+        body: .Static {
+            pages: [
+                Page {
+                    id: "page-1",
+                    name: "Page 1",
+                    width: 256,
+                    height: 256,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    layers: [],
+                },
+            ],
+        },
+    })
+
+    // Duplicate CopyDoc id within one Deliverable.
+    project.deliverables.insert(
+        "deliv-a",
+        Deliverable {
+            id: "deliv-a",
+            name: "A",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 256,
+            height: 256,
+            copy_docs: [
+                CopyDoc {
+                    id: "dup-id",
+                    title: "One",
+                    path: "docs/one.md",
+                    language: .None,
+                },
+                CopyDoc {
+                    id: "dup-id",
+                    title: "Two",
+                    path: "docs/two.md",
+                    language: .None,
+                },
+            ],
+        },
+    )
+    let dup_id_err = try project.validate()
+    assert dup_id_err is .Err(.InvalidField { field: "deliverable.copy_docs", reason, .. })
+        && reason == "duplicate copy doc id within deliverable"
+
+    // Duplicate CopyDoc path within one Deliverable.
+    project.deliverables.clear()
+    project.deliverables.insert(
+        "deliv-a",
+        Deliverable {
+            id: "deliv-a",
+            name: "A",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 256,
+            height: 256,
+            copy_docs: [
+                CopyDoc {
+                    id: "doc-1",
+                    title: "One",
+                    path: "docs/same.md",
+                    language: .None,
+                },
+                CopyDoc {
+                    id: "doc-2",
+                    title: "Two",
+                    path: "docs/same.md",
+                    language: .None,
+                },
+            ],
+        },
+    )
+    let dup_path_err = try project.validate()
+    assert dup_path_err is .Err(.InvalidField { field: "deliverable.copy_docs", reason, .. })
+        && reason == "duplicate copy doc path within deliverable"
+
+    // Duplicate CopyDoc path across two different Deliverables.
+    project.deliverables.clear()
+    project.deliverables.insert(
+        "deliv-a",
+        Deliverable {
+            id: "deliv-a",
+            name: "A",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 256,
+            height: 256,
+            copy_docs: [CopyDoc {
+                id: "doc-a",
+                title: "A",
+                path: "docs/shared.md",
+                language: .Some("en"),
+            }],
+        },
+    )
+    project.deliverables.insert(
+        "deliv-b",
+        Deliverable {
+            id: "deliv-b",
+            name: "B",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 256,
+            height: 256,
+            copy_docs: [CopyDoc {
+                id: "doc-b",
+                title: "B",
+                path: "docs/shared.md",
+                language: .Some("es"),
+            }],
+        },
+    )
+    let cross_err = try project.validate()
+    assert cross_err is .Err(.InvalidField { field: "deliverables.copy_docs", reason, .. })
+        && reason == "duplicate copy doc path across deliverables"
+
+    // Exactly MAX_COPY_DOCS_PER_DELIVERABLE (64) is accepted.
+    let at_cap: Vec<CopyDoc> = []
+    for idx in 0..MAX_COPY_DOCS_PER_DELIVERABLE {
+        at_cap.push(CopyDoc {
+            id: "doc-${idx}",
+            title: "Doc ${idx}",
+            path: "docs/doc-${idx}.md",
+            language: .None,
+        })
+    }
+    project.deliverables.clear()
+    project.deliverables.insert(
+        "deliv-at-cap",
+        Deliverable {
+            id: "deliv-at-cap",
+            name: "At Cap",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 256,
+            height: 256,
+            copy_docs: at_cap,
+        },
+    )
+    project.validate()?
+
+    // Exceeding MAX_COPY_DOCS_PER_DELIVERABLE.
+    let too_many: Vec<CopyDoc> = []
+    for idx in 0..=MAX_COPY_DOCS_PER_DELIVERABLE {
+        too_many.push(CopyDoc {
+            id: "doc-${idx}",
+            title: "Doc ${idx}",
+            path: "docs/doc-${idx}.md",
+            language: .None,
+        })
+    }
+    project.deliverables.clear()
+    project.deliverables.insert(
+        "deliv-many",
+        Deliverable {
+            id: "deliv-many",
+            name: "Many",
+            composition_id: "comp-main",
+            format: .Png,
+            width: 256,
+            height: 256,
+            copy_docs: too_many,
+        },
+    )
+    let cap_err = try project.validate()
+    assert cap_err is .Err(.InvalidField { field: "deliverable.copy_docs", reason, .. })
+        && reason == "deliverable exceeds maximum attached copy docs"
+}
+
+test "adversarial_copy_doc_paths_and_symlinks_are_rejected_before_fs_access" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_copy_adv")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/traversal-proj"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+        let outside_secret = "${tmp.path()}/secret.md"
+        copy_doc_test_write(outside_secret, "TOP SECRET")?
+
+        let traversal_cases = [
+            "../secret.md",
+            "docs/../secret.md",
+            "docs/nested/../../secret.md",
+            "/etc/passwd",
+            "/tmp/escape.md",
+            "assets/escape.md",
+            "zonda.json",
+            "docs\\escape.md",
+            "docs/./caption.md",
+            "docs//caption.md",
+            "/docs/caption.md",
+            "docs/",
+            "docs",
+            "",
+            "docs/.hidden.md",
+            "docs/bad\0name.md",
+        ]
+
+        for bad_path in traversal_cases {
+            let v = try validate_copy_doc_rel_path(bad_path)
+            assert v is .Err(.PathTraversal { .. })
+            let resolved = try resolve_copy_doc_path(project_dir, bad_path)
+            assert resolved is .Err(.PathTraversal { .. })
+            assert (try write_copy_doc_atomic(project_dir, bad_path, "overwritten")).is_err()
+            assert (try read_copy_doc(project_dir, bad_path)).is_err()
+        }
+
+        // Non-Markdown extensions inside docs/ must be rejected with structured errors.
+        for non_md in ["docs/notes.txt", "docs/script.MD", "docs/readme", "docs/.md"] {
+            assert (try validate_copy_doc_rel_path(non_md)).is_err()
+            assert (try write_copy_doc_atomic(project_dir, non_md, "bad ext")).is_err()
+        }
+
+        // Outside file must remain completely untouched.
+        assert std.sys.Fs.read_text(outside_secret)? == "TOP SECRET"
+        // And docs/ directory should never have been created by rejected writes.
+        assert !std.sys.Fs.exists("$project_dir/docs")?
+
+        // Symlinked <project>/docs escaping outside project root must be rejected.
+        let outside_dir = "${tmp.path()}/outside-docs"
+        std.sys.Fs.create_dir_mode(outside_dir, 511u32)?
+        copy_doc_test_write("$outside_dir/leak.md", "LEAKED")?
+
+        std.sys.Fs.symlink(outside_dir, "$project_dir/docs")?
+        assert (try resolve_copy_doc_path(project_dir, "docs/leak.md")) is .Err(.PathTraversal { .. })
+        assert (try read_copy_doc(project_dir, "docs/leak.md")) is .Err(.PathTraversal { .. })
+        assert (try write_copy_doc_atomic(project_dir, "docs/leak.md", "pwned")) is .Err(.PathTraversal { .. })
+        assert std.sys.Fs.read_text("$outside_dir/leak.md")? == "LEAKED"
+
+        // Replace symlinked docs/ with real dir, then symlink a single file escaping outside.
+        std.sys.Fs.remove("$project_dir/docs")?
+        std.sys.Fs.create_dir_mode("$project_dir/docs", 511u32)?
+        std.sys.Fs.symlink(outside_secret, "$project_dir/docs/escape.md")?
+        assert (try resolve_copy_doc_path(project_dir, "docs/escape.md")) is .Err(.PathTraversal { .. })
+        assert (try read_copy_doc(project_dir, "docs/escape.md")) is .Err(.PathTraversal { .. })
+        assert (try write_copy_doc_atomic(project_dir, "docs/escape.md", "pwned")) is .Err(.PathTraversal { .. })
+        assert std.sys.Fs.read_text(outside_secret)? == "TOP SECRET"
+    }
+}
+
+test "atomic_write_failure_leaves_old_file_intact_and_disk_guards_match_rust" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_copy_fail")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = "${tmp.path()}/proj"
+        std.sys.Fs.create_dir_mode(project_dir, 511u32)?
+        std.sys.Fs.create_dir_mode("$project_dir/docs", 511u32)?
+
+        // A 255-byte file name is a legal target, but the extra temp-file prefix exceeds NAME_MAX,
+        // so the atomic write fails while the old file must remain byte for byte intact.
+        let long_name = "${"a".repeat(252)}.md"
+        let rel_path = "docs/$long_name"
+        let target_path = "$project_dir/$rel_path"
+        copy_doc_test_write(target_path, "OLD CONTENT")?
+
+        let failed = try write_copy_doc_atomic(project_dir, rel_path, "NEW CONTENT")
+        assert failed is .Err(.Io { .. })
+        assert std.sys.Fs.read_text(target_path)? == "OLD CONTENT"
+        let entries = std.sys.Fs.list("$project_dir/docs")?
+        assert entries.len() == 1 && entries[0].name == long_name
+
+        // Not a directory: project_dir points at a regular file.
+        let file_project = "${tmp.path()}/not-a-dir.txt"
+        copy_doc_test_write(file_project, "plain")?
+        assert (try resolve_copy_doc_path(file_project, "docs/a.md")) is .Err(.NotADirectory { .. })
+        assert (try read_copy_docs(file_project)) is .Err(.NotADirectory { .. })
+
+        // Missing project directory surfaces an I/O NotFound.
+        let missing = "${tmp.path()}/missing"
+        let missing_res = try read_copy_doc(missing, "docs/a.md")
+        assert missing_res is .Err(.Io { kind, .. }) && kind == "NotFound"
+
+        // docs/ as a regular file is not a directory; scan treats it as absent.
+        let file_docs_project = "${tmp.path()}/file-docs"
+        std.sys.Fs.create_dir_mode(file_docs_project, 511u32)?
+        copy_doc_test_write("$file_docs_project/docs", "not a dir")?
+        assert (try resolve_copy_doc_path(file_docs_project, "docs/a.md")) is .Err(.NotADirectory { .. })
+        assert read_copy_docs(file_docs_project)?.is_empty()
+
+        // Invalid UTF-8, NUL content, and oversized existing file errors on explicit read.
+        let bad_utf8_project = "${tmp.path()}/bad-utf8"
+        std.sys.Fs.create_dir_mode(bad_utf8_project, 511u32)?
+        std.sys.Fs.create_dir_mode("$bad_utf8_project/docs", 511u32)?
+        let invalid: Vec<u8> = Vec.with_capacity(3)
+        invalid.push(0xffu8)
+        invalid.push(0xfeu8)
+        invalid.push(0x00u8)
+        std.sys.Fs.write("$bad_utf8_project/docs/bad.md", invalid)?
+        let utf8_res = try read_copy_doc(bad_utf8_project, "docs/bad.md")
+        assert utf8_res is .Err(.InvalidUtf8 { valid_up_to, .. }) && valid_up_to == 0
+
+        let nul_project = "${tmp.path()}/nul"
+        std.sys.Fs.create_dir_mode(nul_project, 511u32)?
+        std.sys.Fs.create_dir_mode("$nul_project/docs", 511u32)?
+        copy_doc_test_write("$nul_project/docs/nul.md", "hello\0world")?
+        assert (try read_copy_doc(nul_project, "docs/nul.md"))
+            is .Err(.InvalidField { field: "copy_doc.content", .. })
+
+        let huge_project = "${tmp.path()}/huge"
+        std.sys.Fs.create_dir_mode(huge_project, 511u32)?
+        std.sys.Fs.create_dir_mode("$huge_project/docs", 511u32)?
+        copy_doc_test_write("$huge_project/docs/huge.md", "x".repeat(MAX_COPY_DOC_BYTES + 1))?
+        let huge_res = try read_copy_doc(huge_project, "docs/huge.md")
+        assert huge_res is .Err(.FileTooLarge { actual, max })
+            && actual == MAX_COPY_DOC_BYTES + 1
+            && max == MAX_COPY_DOC_BYTES
+        // Scanning skips it without failing.
+        assert read_copy_docs(huge_project)?.is_empty()
+
+        // Reading a directory target under docs/ is an InvalidField.
+        std.sys.Fs.create_dir_mode("$project_dir/docs/folder.md", 511u32)?
+        assert (try read_copy_doc(project_dir, "docs/folder.md"))
+            is .Err(.InvalidField { field: "copy_doc.path", .. })
+
+        // Removing a missing file returns Ok without pruning pre-existing empty directories.
+        std.sys.Fs.create_dir_mode("$project_dir/docs/nested", 511u32)?
+        let absent = try remove_copy_doc_file(project_dir, "docs/nested/missing.md")
+        assert absent is .Ok(())
+        assert std.sys.Fs.exists("$project_dir/docs/nested")?
+
+        // Removing the last file in a nested directory prunes the empty intermediate directory.
+        let _ = write_copy_doc_atomic(project_dir, "docs/nested/x.md", "X")?
+        remove_copy_doc(project_dir, "docs/nested/x.md")?
+        assert !std.sys.Fs.exists("$project_dir/docs/nested")?
+
+        // Scanned maps are ordered by key like Rust's BTreeMap even when directory traversal
+        // visits a nested file before its sibling file (`a` sorts before `a.md`).
+        let sorted_project = "${tmp.path()}/sorted"
+        std.sys.Fs.create_dir_mode(sorted_project, 511u32)?
+        std.sys.Fs.create_dir_mode("$sorted_project/docs", 511u32)?
+        std.sys.Fs.create_dir_mode("$sorted_project/docs/a", 511u32)?
+        let _ = write_copy_doc_atomic(sorted_project, "docs/z.md", "z")?
+        let _ = write_copy_doc_atomic(sorted_project, "docs/a.md", "a")?
+        let _ = write_copy_doc_atomic(sorted_project, "docs/a/b.md", "b")?
+        let loaded = read_copy_docs(sorted_project)?
+        let keys = loaded.keys_view()
+        assert keys.len() == 3
+        assert keys[0] == "docs/a.md"
+        assert keys[1] == "docs/a/b.md"
+        assert keys[2] == "docs/z.md"
+    }
+}

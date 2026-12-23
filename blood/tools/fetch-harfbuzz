@@ -1,0 +1,59 @@
+#!/bin/bash
+# Puts the HarfBuzz that `apps/text` links at apps/text/lib/libzonda_harfbuzz.a. `tools/blood` runs
+# this when the library is missing or its stamp (build + size/mtime/inode) no longer matches.
+#
+# HarfBuzz is pinned because another version wraps some texts elsewhere (docs/adr/0008). It is built
+# from the released source with the pinned toolchain's clang, once in $ZONDA_BLOOD_CACHE (default
+# ~/.cache/zonda) for all worktrees. Its public functions are renamed from `hb_...` to
+# `zonda_hb_...`, so a program can also hold the system's HarfBuzz, which `ui` links.
+set -euo pipefail
+# Change the part after the dash whenever the way it is built changes.
+BUILD=13.0.0-1
+VERSION=${BUILD%-*}
+TAR_SHA=1626ebc763d28f4bcca1531fef42e92ca995d45f8ad90ad2ae0b5d1a567fe67a
+FLAGS=(-O2 -fPIC -ffp-contract=off -fvisibility=hidden -fno-exceptions -fno-rtti -fno-threadsafe-statics
+    -DHAVE_PTHREAD=1 -DHB_NO_GETENV -DHB_NO_OPEN -w)
+
+OUT=$(cd "$(dirname "$0")/.." && pwd)/apps/text/lib
+LIB=$OUT/libzonda_harfbuzz.a
+STAMP=$OUT/.harfbuzz.stamp
+CACHE=${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}
+LOCAL=$CACHE/harfbuzz-$BUILD.a
+CLANG=$CACHE/blood-0.0.19/bin/clang
+
+die() { echo "fetch-harfbuzz: $*" >&2; exit 1; }
+[ -x "$CLANG" ] || die "run tools/blood first: it fetches the toolchain"
+mkdir -p "$OUT" "$CACHE"
+T=$(mktemp -d "$OUT/.fetch.XXXXXX"); trap 'rm -rf "$T"' EXIT
+
+build() {
+    local c
+    for c in curl tar xz sha256sum ar; do command -v "$c" >/dev/null || die "missing $c"; done
+    echo "fetch-harfbuzz: building HarfBuzz $VERSION (once, about half a minute)" >&2
+    curl -fsSL --retry 3 -o "$T/h.tar.xz" "https://github.com/harfbuzz/harfbuzz/releases/download/$VERSION/harfbuzz-$VERSION.tar.xz"
+    echo "$TAR_SHA  $T/h.tar.xz" | sha256sum --check --status || die "wrong checksum for the download"
+    mkdir "$T/hb"
+    tar -xJf "$T/h.tar.xz" -C "$T/hb" --strip-components=1 --no-same-owner
+    grep -ohE '\bhb_[a-z0-9_]+ \(' "$T"/hb/src/hb*.h | sort -u \
+        | sed -E 's/^(hb_[a-z0-9_]+) \($/#define \1 zonda_\1/' > "$T/names.h"
+    "$CLANG" -std=c++17 "${FLAGS[@]}" -include "$T/names.h" -I"$T/hb/src" -c "$T/hb/src/harfbuzz.cc" -o "$T/harfbuzz.o"
+    ar rcsD "$T/libzonda_harfbuzz.a" "$T/harfbuzz.o"
+}
+
+# One worktree builds at a time; the others then copy. A corrupt copy in the cache is replaced.
+(
+    flock 9
+    if [ -f "$LOCAL" ] && [ -f "$LOCAL.sha256" ] && echo "$(<"$LOCAL.sha256")  $LOCAL" | sha256sum --check --status; then
+        cp --reflink=auto "$LOCAL" "$T/libzonda_harfbuzz.a"
+    else
+        build
+        cp --reflink=auto "$T/libzonda_harfbuzz.a" "$LOCAL.$$"
+        mv -f "$LOCAL.$$" "$LOCAL"
+        sha256sum < "$LOCAL" | cut -d' ' -f1 > "$LOCAL.sha256.$$"
+        mv -f "$LOCAL.sha256.$$" "$LOCAL.sha256"
+    fi
+) 9>"$LOCAL.lock"
+
+mv -f "$T/libzonda_harfbuzz.a" "$LIB"
+printf '%s %s\n' "$BUILD" "$(stat -c '%s %.9Y %i' "$LIB")" > "$STAMP.$$"
+mv -f "$STAMP.$$" "$STAMP"

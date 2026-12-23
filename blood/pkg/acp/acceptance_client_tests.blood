@@ -1,0 +1,1385 @@
+namespace zonda.acp
+
+// Live acceptance, edge-case, permission, startup-failure, and process-hygiene tests against
+// Rust's `zonda-mock-acp` binary (located via `ZONDA_MOCK_ACP_BIN` / `find_mock_acp_binary()`).
+//
+// Translated from:
+// - `crates/zonda-acp/tests/acceptance_acp_client_and_chat_store.rs`
+// - `crates/zonda-acp/tests/acp_edge_cases.rs`
+// - `crates/zonda-acp/tests/permission_requests.rs`
+// - `crates/zonda-acp/tests/agent_startup_and_launch_commands.rs`
+// Plus process-hygiene / zero-orphan proofs.
+
+const STEP_TIMEOUT_NS: u64 = 10_000_000_000
+
+priv fn mock_profile(move args: Vec<str>, limits: AcpLimits) -> AgentProfile needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { AcpError } {
+    let bin = find_mock_acp_binary()?
+    AgentProfile {
+        kind: .Mock,
+        program: bin,
+        args: move args,
+        env: Map.new(),
+        limits,
+    }
+}
+
+priv fn sh_profile(script: str) -> AgentProfile {
+    AgentProfile.custom(.ClaudeCode, "sh", ["-c", script.clone()])
+}
+
+priv fn is_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    let res = try std.sys.Process.kill(pid.to_u64(), 0)
+    match res {
+        .Ok(()) => true,
+        .Err(errno) => errno.code != std.os.ESRCH,
+    }
+}
+
+priv fn wait_until_pid_dead(pid: u32, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = sat_add_u64(std.sys.Clock.now(), timeout_ms * 1_000_000u64)
+    while std.sys.Clock.now() < deadline {
+        if !is_pid_alive(pid) { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    !is_pid_alive(pid)
+}
+
+priv fn read_until_permission(mut session: AcpSession) -> PermissionRequest needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    loop {
+        match session.next_item_within(STEP_TIMEOUT_NS)? {
+            .Item(.Permission(req)) => return req,
+            .Item(.Event(_)) => continue,
+            .Done => fail AcpError.Protocol { reason: "turn ended before asking permission" },
+            .TimedOut => fail AcpError.Protocol { reason: "timed out waiting for permission request" },
+        }
+    }
+}
+
+priv fn read_turn_to_end(mut session: AcpSession) -> (str, Option<ToolCallStatus>, Option<StopReason>) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
+    let text = ""
+    let tool_status: Option<ToolCallStatus> = .None
+    let stop: Option<StopReason> = .None
+    loop {
+        match session.next_item_within(STEP_TIMEOUT_NS)? {
+            .Item(.Event(.MessageChunk { text: chunk })) => text.push(chunk),
+            .Item(.Event(.ToolCallUpdate(upd))) => tool_status = upd.status,
+            .Item(.Event(.TurnCompleted { stop_reason })) => stop = .Some(stop_reason),
+            .Item(.Event(_)) => (),
+            .Item(.Permission(_)) => fail AcpError.Protocol { reason: "unexpected second permission request" },
+            .Done => break,
+            .TimedOut => fail AcpError.Protocol { reason: "timed out waiting for turn end" },
+        }
+    }
+    (text, tool_status, stop)
+}
+
+// --- acceptance_acp_client_and_chat_store.rs ---
+
+test "acp_session_multi_turn_stream_cancel_and_no_shell_interpolation" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-multi")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let marker_file = tmp.join("shell_should_not_run.txt")?
+
+        let injected_arg = "; touch $marker_file"
+        let profile = mock_profile(["--label", injected_arg], AcpLimits.default())?
+
+        let session = AcpSession.spawn(profile, dir, [])?
+        defer session.close()
+        assert session.profile_kind() == .Mock
+        assert session.initialize_result().protocol_version == ACP_PROTOCOL_VERSION
+        assert !session.session_id().is_empty()
+        assert !(std.sys.Fs.exists(marker_file)?)
+
+        // Turn 1: stream structured tool call + update + ordered assistant chunks.
+        session.start_prompt("Create launch banner")?
+        let (events1, stop1) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+
+        let saw_tool_call = false
+        let saw_tool_update = false
+        let text1 = ""
+        for ev in events1 {
+            match ev {
+                .ToolCall(step) => {
+                    saw_tool_call = true
+                    assert !step.tool_call_id.is_empty()
+                    assert !step.title.is_empty()
+                    assert step.status == .InProgress
+                },
+                .ToolCallUpdate(upd) => {
+                    saw_tool_update = true
+                    assert upd.status == .Some(.Completed)
+                },
+                .MessageChunk { text } => text1.push(text),
+                _ => (),
+            }
+        }
+        assert saw_tool_call
+        assert saw_tool_update
+        assert text1.contains("Create launch banner")
+        let last_idx = events1.len() - 1
+        assert events1[last_idx] == .TurnCompleted { stop_reason: .EndTurn }
+
+        // Turn 2 on the same live session.
+        session.start_prompt("Adjust headline spacing")?
+        let (events2, stop2) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+        let text2 = ""
+        for ev in events2 {
+            if ev is .MessageChunk { text } { text2.push(text) }
+        }
+        assert text2.contains("Adjust headline spacing")
+
+        // Turn 3: cancel an in-flight slow turn cleanly.
+        session.start_prompt("[slow] Render full preview")?
+        let first_poll = session.next_event_within(3_000_000_000u64)?
+        let .Event(first_ev) = first_poll else {
+            assert false
+            return ()
+        }
+        assert first_ev is .ToolCall(_) | .MessageChunk { .. }
+
+        session.cancel()?
+
+        let final_stop: Option<StopReason> = .None
+        loop {
+            match session.next_event_within(3_000_000_000u64)? {
+                .Event(.TurnCompleted { stop_reason }) => final_stop = .Some(stop_reason),
+                .Event(_) => (),
+                .Done => break,
+                .TimedOut => {
+                    assert false
+                    return ()
+                },
+            }
+        }
+        assert final_stop == .Some(.Cancelled)
+    }
+}
+
+test "adversarial_acp_transport_enforces_message_size_depth_and_json_bounds" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-adv")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+
+        let small_limits = AcpLimits {
+            max_message_bytes: 2048,
+            max_outbound_prompt_bytes: DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
+            max_json_depth: 16,
+            shutdown_grace_ms: 1000,
+        }
+
+        // 1. Oversized frame from agent rejected before full allocation/decoding.
+        let s1 = AcpSession.spawn(mock_profile([], small_limits)?, dir, [])?
+        defer s1.close()
+        s1.start_prompt("[oversize]")?
+        let r1 = try s1.collect_events_within(STEP_TIMEOUT_NS)
+        assert r1 is .Err(.MessageTooLarge { .. })
+
+        // 2. Deeply nested JSON frame from agent rejected pre-decode.
+        let s2 = AcpSession.spawn(mock_profile([], small_limits)?, dir, [])?
+        defer s2.close()
+        s2.start_prompt("[deep-json]")?
+        let r2 = try s2.collect_events_within(STEP_TIMEOUT_NS)
+        assert r2 is .Err(.NestingTooDeep { .. })
+
+        // 3. Malformed JSON frame from agent returns structured MalformedJson error.
+        let s3 = AcpSession.spawn(mock_profile([], AcpLimits.default())?, dir, [])?
+        defer s3.close()
+        s3.start_prompt("[malformed]")?
+        let r3 = try s3.collect_events_within(STEP_TIMEOUT_NS)
+        assert r3 is .Err(.MalformedJson { .. })
+    }
+}
+
+// --- acp_edge_cases.rs ---
+
+test "mcp_server_configs_serialize_cleanly_and_pass_through_session_new" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-mcp")?
+        defer tmp.close_quiet()
+        let headers: Map<str, str> = Map.new()
+        headers.insert("Authorization", "Bearer test-token")
+        let mcp_servers: Vec<McpServerConfig> = [
+            McpServerConfig {
+                name: "zonda",
+                transport: .Http { url: "http://127.0.0.1:4321/mcp", headers },
+            },
+            McpServerConfig {
+                name: "helper",
+                transport: .Stdio { command: "zonda-helper", args: ["--stdio"], env: Map.new() },
+            },
+        ]
+
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), mcp_servers)?
+        defer session.close()
+        session.start_prompt("Ping with MCP")?
+        let (_, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+    }
+}
+
+test "concurrent_start_prompt_returns_turn_in_progress_without_corrupting_active_turn" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-conc")?
+        defer tmp.close_quiet()
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("[slow] busy work")?
+        let first = session.next_event_within(3_000_000_000u64)?
+        assert first is .Event(_)
+
+        let overlap = try session.start_prompt("overlapping prompt")
+        assert overlap is .Err(.TurnInProgress)
+
+        session.cancel()?
+        let (_, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .Cancelled
+    }
+}
+
+test "idle_agent_exit_marks_session_closed_for_start_prompt_and_cancel" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-idle")?
+        defer tmp.close_quiet()
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("[exit-after-turn] finish then exit")?
+        let (_, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+
+        // Give the child a brief moment to exit and close stdout while idle.
+        std.sys.Clock.sleep(std.time.millis(80))
+
+        let prompt_res = try session.start_prompt("turn after idle exit")
+        assert prompt_res is .Err(.SessionClosed)
+
+        let cancel_res = try session.cancel()
+        assert cancel_res is .Err(.SessionClosed)
+    }
+}
+
+test "shutdown_during_unresponsive_turn_fails_waiters_so_turn_handle_terminates" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-hang")?
+        defer tmp.close_quiet()
+        let limits = AcpLimits {
+            max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+            max_outbound_prompt_bytes: DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
+            max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+            shutdown_grace_ms: 150,
+        }
+        let session = AcpSession.spawn(mock_profile([], limits)?, tmp.path(), [])?
+        defer session.close()
+        let pid = session.child_pid()
+        assert pid > 0
+
+        session.start_prompt("[hang-ignore-cancel]")?
+        let first = session.next_event_within(3_000_000_000u64)?
+        assert first is .Event(.ToolCall(_))
+
+        session.shutdown()
+        assert !is_pid_alive(pid)
+
+        let next = try session.next_event_within(2_000_000_000u64)
+        assert next is .Err(.SessionClosed)
+
+        // Subsequent poll sees Done without hanging.
+        assert session.next_event_within(1_000_000_000u64)? == .Done
+    }
+}
+
+test "mcp_http_headers_respect_agent_http_capability" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-nohttp")?
+        defer tmp.close_quiet()
+        let headers: Map<str, str> = Map.new()
+        headers.insert("Authorization", "Bearer tok-123")
+        let http_cfg = McpServerConfig {
+            name: "zonda",
+            transport: .Http { url: "http://127.0.0.1:43210/v1/mcp", headers },
+        }
+        let stdio_cfg = McpServerConfig {
+            name: "helper",
+            transport: .Stdio { command: "zonda-helper", args: ["--stdio"], env: Map.new() },
+        }
+
+        let profile = mock_profile(["--no-mcp-http"], AcpLimits.default())?
+        let session = AcpSession.spawn(profile, tmp.path(), [http_cfg, stdio_cfg.clone()])?
+        defer session.close()
+        assert !session.initialize_result().supports_mcp_http
+
+        session.start_prompt("[mcp-echo-servers]")?
+        let (events, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+
+        let full_text = ""
+        for ev in events {
+            if ev is .MessageChunk { text } { full_text.push(text) }
+        }
+        let echoed_val = std.json.Value.parse(full_text)?
+        assert echoed_val.is_array()
+        assert echoed_val.len() == 1
+        let .Some(first_srv) = echoed_val.at_view(0) else {
+            assert false
+            return ()
+        }
+        assert McpServerConfig.from_json_value(first_srv)? == stdio_cfg
+    }
+}
+
+test "partial_legacy_config_update_preserves_sibling_mode_and_malformed_update_is_ignored" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-legacycfg")?
+        defer tmp.close_quiet()
+        let profile = mock_profile(["--config-mode", "legacy"], AcpLimits.default())?
+        let session = AcpSession.spawn(profile, tmp.path(), [])?
+        defer session.close()
+
+        let initial = session.session_config()
+        let .Some(m0) = initial.model_option() else { assert false; return () }
+        assert m0.current_value == "sonnet-4"
+        let .Some(mode0) = initial.mode_option() else { assert false; return () }
+        assert mode0.current_value == "code"
+
+        // Models-only legacy config_option_update must merge model without wiping sibling mode.
+        session.start_prompt("[config-partial-legacy-models]")?
+        let (_, stop1) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+
+        let after_partial = session.session_config()
+        let .Some(m1) = after_partial.model_option() else { assert false; return () }
+        assert m1.current_value == "opus-4"
+        let .Some(mode1) = after_partial.mode_option() else { assert false; return () }
+        assert mode1.current_value == "code"
+        assert mode1.mechanism == .LegacyMode
+
+        // Malformed non-array configOptions update must be ignored without wiping state.
+        session.start_prompt("[config-malformed-update]")?
+        let (_, stop2) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+
+        let after_malformed = session.session_config()
+        let .Some(m2) = after_malformed.model_option() else { assert false; return () }
+        assert m2.current_value == "opus-4"
+        let .Some(mode2) = after_malformed.mode_option() else { assert false; return () }
+        assert mode2.current_value == "code"
+    }
+}
+
+// --- permission_requests.rs ---
+
+test "the_agent_waits_for_the_answer_and_acts_on_the_chosen_option" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-perm1")?
+        defer tmp.close_quiet()
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("[permission] write the notes")?
+        let req = read_until_permission(mut session)?
+        assert req.title == .Some("Write notes.txt")
+        assert req.kind == .Some("edit")
+        assert req.tool_call_id.ends_with("-perm")
+        assert req.options.len() == 3
+        assert req.options[0].option_id == "allow" && req.options[0].kind == .AllowOnce
+        assert req.options[1].option_id == "allow_always" && req.options[1].kind == .AllowAlways
+        assert req.options[2].option_id == "reject" && req.options[2].kind == .RejectOnce
+
+        // Agent is blocked on the question: nothing more arrives until answered.
+        let waited = session.next_item_within(250_000_000u64)?
+        assert waited == .TimedOut
+
+        session.respond_permission(req.request_id, .Selected { option_id: "allow" })?
+        let (text, tool_status, stop) = read_turn_to_end(mut session)?
+        assert text == "Permission granted (allow)."
+        assert tool_status == .Some(.Completed)
+        assert stop == .Some(.EndTurn)
+
+        // Second turn on the same session: refusal is passed on as one.
+        session.start_prompt("[permission] and again")?
+        let req2 = read_until_permission(mut session)?
+        session.respond_permission(req2.request_id, .Selected { option_id: "reject" })?
+        let (text2, tool_status2, stop2) = read_turn_to_end(mut session)?
+        assert text2 == "Permission denied (reject)."
+        assert tool_status2 == .Some(.Failed)
+        assert stop2 == .Some(.EndTurn)
+    }
+}
+
+test "only_an_offered_option_is_accepted_and_only_once" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-perm2")?
+        defer tmp.close_quiet()
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("[permission]")?
+        let req = read_until_permission(mut session)?
+
+        let made_up = try session.respond_permission(
+            req.request_id,
+            .Selected { option_id: "allow_everything_forever" },
+        )
+        assert made_up is .Err(.PermissionOptionNotOffered { option_id: "allow_everything_forever" })
+
+        let unknown = try session.respond_permission("perm-999", .Cancelled)
+        assert unknown is .Err(.UnknownPermissionRequest { request_id: "perm-999" })
+
+        // Neither rejected answer reached the agent or used up the request.
+        assert session.next_item_within(250_000_000u64)? == .TimedOut
+
+        let allow_always = PermissionDecision.Selected { option_id: "allow_always" }
+        session.respond_permission(req.request_id, allow_always)?
+
+        let again = try session.respond_permission(req.request_id, allow_always)
+        assert again is .Err(.UnknownPermissionRequest { .. })
+
+        let (text, _, stop) = read_turn_to_end(mut session)?
+        assert text == "Permission granted (allow_always)."
+        assert stop == .Some(.EndTurn)
+    }
+}
+
+test "cancelling_the_turn_answers_the_open_question_as_cancelled" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-perm3")?
+        defer tmp.close_quiet()
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("[permission]")?
+        let req = read_until_permission(mut session)?
+
+        session.cancel()?
+        let (text, tool_status, stop) = read_turn_to_end(mut session)?
+        assert text == "Permission request cancelled."
+        assert tool_status == .Some(.Cancelled)
+        assert stop == .Some(.Cancelled)
+
+        let late = try session.respond_permission(req.request_id, .Selected { option_id: "allow" })
+        assert late is .Err(.UnknownPermissionRequest { .. })
+    }
+}
+
+test "a_caller_that_reads_only_events_declines_instead_of_hanging" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-perm4")?
+        defer tmp.close_quiet()
+        let session = AcpSession.spawn(mock_profile([], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("[permission]")?
+        let (events, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+        let text = ""
+        for ev in events {
+            if ev is .MessageChunk { text: chunk } { text.push(chunk) }
+        }
+        assert text == "Permission request cancelled."
+
+        // The session is still usable for an ordinary turn afterwards.
+        session.start_prompt("hello")?
+        let (_, stop2) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+    }
+}
+
+// --- agent_startup_and_launch_commands.rs ---
+
+test "an_agent_that_exits_at_startup_is_reported_with_what_it_wrote_to_stderr" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-start1")?
+        defer tmp.close_quiet()
+        let profile = sh_profile("echo \"error: unknown option '--acp'\" >&2; exit 1")
+        let res = try AcpSession.spawn(profile, tmp.path(), [])
+        match move res {
+            .Ok(s) => { s.close(); assert false },
+            .Err(err) => {
+                assert err is .AgentExited { program: "sh", detail: "error: unknown option '--acp'" }
+                assert err.message() == "`sh` exited before it was ready: error: unknown option '--acp'"
+            },
+        }
+    }
+}
+
+test "startup_failure_detail_keeps_the_last_lines_and_drops_terminal_escapes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-start2")?
+        defer tmp.close_quiet()
+        let profile = sh_profile("printf 'one\\ntwo\\n\\033[31mthree\\033[0m\\n\\nfour\\n' >&2; exit 2")
+        let res = try AcpSession.spawn(profile, tmp.path(), [])
+        match move res {
+            .Ok(s) => { s.close(); assert false },
+            .Err(err) => {
+                assert err is .AgentExited { detail: "two · three · four", .. }
+            },
+        }
+    }
+}
+
+test "an_agent_that_exits_silently_says_so" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-start3")?
+        defer tmp.close_quiet()
+        let profile = sh_profile("exit 3")
+        let res = try AcpSession.spawn(profile, tmp.path(), [])
+        match move res {
+            .Ok(s) => { s.close(); assert false },
+            .Err(err) => {
+                assert err is .AgentExited { detail: "it wrote no error output", .. }
+            },
+        }
+    }
+}
+
+test "a_long_stderr_excerpt_is_cut_short" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-start4")?
+        defer tmp.close_quiet()
+        let profile = sh_profile("head -c 20000 /dev/zero | tr '\\0' 'x' >&2; exit 1")
+        let res = try AcpSession.spawn(profile, tmp.path(), [])
+        match move res {
+            .Ok(s) => { s.close(); assert false },
+            .Err(err) => {
+                let .AgentExited { detail, .. } = err else {
+                    assert false
+                    return ()
+                }
+                let count: u64 = 0
+                for _ in detail.chars() { count += 1 }
+                assert count == 401
+                assert detail.ends_with("…")
+            },
+        }
+    }
+}
+
+// --- Session config mutation & context delivery ---
+
+test "set_config_option_works_for_full_and_legacy_modes_and_validates_inputs" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-cfgmut")?
+        defer tmp.close_quiet()
+
+        // 1. Modern configOptions mode
+        let full = AcpSession.spawn(mock_profile(["--config-mode", "full"], AcpLimits.default())?, tmp.path(), [])?
+        defer full.close()
+        assert full.initialize_result().prompt_capabilities.image
+        assert full.initialize_result().prompt_capabilities.audio
+        assert full.initialize_result().prompt_capabilities.embedded_context
+
+        assert (try full.set_config_option("unknown", "x")) is .Err(.InvalidConfigOption { .. })
+        assert (try full.set_config_option("model", "not-offered")) is .Err(.InvalidConfigOption { .. })
+
+        let updated = full.set_config_option("model", "opus-4")?
+        let .Some(m) = updated.model_option() else { assert false; return () }
+        assert m.current_value == "opus-4"
+
+        // 2. Legacy models/modes mode
+        let legacy = AcpSession.spawn(mock_profile(["--config-mode", "legacy"], AcpLimits.default())?, tmp.path(), [])?
+        defer legacy.close()
+        let upd_model = legacy.set_config_option(LEGACY_MODEL_CONFIG_ID, "opus-4")?
+        let .Some(lm) = upd_model.model_option() else { assert false; return () }
+        assert lm.current_value == "opus-4"
+        let upd_mode = legacy.set_config_option(LEGACY_MODE_CONFIG_ID, "plan")?
+        let .Some(lmode) = upd_mode.mode_option() else { assert false; return () }
+        assert lmode.current_value == "plan"
+    }
+}
+
+test "session_context_delivery_deduplicates_fingerprint_and_falls_back_when_oversize" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-ctx")?
+        defer tmp.close_quiet()
+
+        let ctx1 = ClientSessionContext {
+            fingerprint: "fp-alpha-1",
+            rendered_markdown: "<zonda-session-context version=\"1\">alpha</zonda-session-context>",
+            meta_json: "{\"schema_version\":1,\"fingerprint\":\"fp-alpha-1\"}",
+        }
+        let session = AcpSession.spawn_with_context(
+            mock_profile([], AcpLimits.default())?,
+            tmp.path(),
+            [],
+            .Some(ctx1.clone()),
+        )?
+        defer session.close()
+        assert session.initial_context_fingerprint() == .Some("fp-alpha-1")
+        assert session.last_delivered_context_fingerprint().is_none()
+
+        session.start_prompt_with_context("hello with ctx", .Some(ctx1.clone()))?
+        let (_, stop1) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+        assert session.last_delivered_context_fingerprint() == .Some("fp-alpha-1")
+
+        // Same fingerprint on turn 2 stays deduplicated.
+        session.start_prompt_with_context("hello again", .Some(ctx1))?
+        let (_, stop2) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+        assert session.last_delivered_context_fingerprint() == .Some("fp-alpha-1")
+
+        // Tight outbound limit omits oversized context while preserving the user prompt.
+        let tight = AcpLimits {
+            max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+            max_outbound_prompt_bytes: 256,
+            max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+            shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
+        }
+        let s2 = AcpSession.spawn(mock_profile([], tight)?, tmp.path(), [])?
+        defer s2.close()
+        let big_ctx = ClientSessionContext {
+            fingerprint: "fp-big",
+            rendered_markdown: "01234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+            meta_json: "{\"schema_version\":1,\"fingerprint\":\"fp-big\"}",
+        }
+        s2.start_prompt_with_context("short", .Some(big_ctx))?
+        let (_, stop3) = s2.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop3 == .EndTurn
+        assert s2.last_delivered_context_fingerprint().is_none()
+    }
+}
+
+// --- Process-hygiene / zero-orphan proofs ---
+
+test "close_kills_entire_agent_process_group_including_grandchildren" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-pgid")?
+        defer tmp.close_quiet()
+        let pid_file = tmp.join("grandchild.pid")?
+
+        // Fake ACP agent script that spawns a detached-stdio grandchild (`sleep 30 &`) inside
+        // the agent's process group, records its PID, emits a tool_call update, and hangs.
+        let script = r#"while IFS= read -r line; do case "$line" in *"initialize"*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;; *"session/new"*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"pgid-s1"}}' ;; *"session/prompt"*) sleep 30 </dev/null >/dev/null 2>/dev/null & printf '%s\n' "$!" > "$1"; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"pgid-s1","update":{"sessionUpdate":"tool_call","toolCallId":"tc-1","title":"Hang","status":"in_progress"}}}'; while true; do sleep 1; done ;; esac; done"#
+
+        let profile = AgentProfile {
+            kind: .Mock,
+            program: "sh",
+            args: ["-c", script, "_", pid_file.clone()],
+            env: Map.new(),
+            limits: AcpLimits {
+                max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+                max_outbound_prompt_bytes: DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
+                max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+                shutdown_grace_ms: 100,
+            },
+        }
+
+        let session = AcpSession.spawn(profile, tmp.path(), [])?
+        defer session.close()
+        let agent_pid = session.child_pid()
+        assert agent_pid > 0
+
+        session.start_prompt("spawn grandchild and hang")?
+        let first = session.next_event_within(3_000_000_000u64)?
+        assert first is .Event(.ToolCall(_))
+
+        let raw_pid = std.sys.Fs.read_text(pid_file)?.trim()
+        let gc_pid_u64: Option<u64> = try std.num.parse_u64(raw_pid)
+        let .Some(gc_u64) = gc_pid_u64 else {
+            assert false
+            return ()
+        }
+        let grandchild_pid = gc_u64.to_u32()
+        assert grandchild_pid > 0
+        assert is_pid_alive(agent_pid)
+        assert is_pid_alive(grandchild_pid)
+
+        // Shutting down the session must terminate BOTH the agent and its grandchild in -pgid.
+        session.shutdown()
+
+        let agent_dead = wait_until_pid_dead(agent_pid, 2000)
+        let gc_dead = wait_until_pid_dead(grandchild_pid, 2000)
+        if !gc_dead {
+            // Best-effort cleanup by exact PID if the assertion were ever to fail.
+            let _ = try std.sys.Process.kill(grandchild_pid.to_u64(), std.sys.SIGKILL)
+        }
+        assert agent_dead
+        assert gc_dead
+    }
+}
+
+test "killing_parent_with_sigkill_leaves_zero_orphaned_mock_agent_processes" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-orphan")?
+        defer tmp.close_quiet()
+        let dir = tmp.path()
+        let mock_bin = find_mock_acp_binary()?
+        let mock_pid_file = tmp.join("mock.pid")?
+
+        // A parent process that starts zonda-mock-acp, drives initialize + session/new + [slow]
+        // prompt while holding the stdin pipe open, prints READY, and sleeps until SIGKILLed.
+        let parent_script = r#"set -e; mkfifo "$1/in.fifo" "$1/out.fifo"; "$2" < "$1/in.fifo" > "$1/out.fifo" 2>/dev/null & mpid=$!; exec 3>"$1/in.fifo"; exec 4<"$1/out.fifo"; printf '%s\n' "$mpid" > "$3"; printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"zonda","version":"0.3.0"},"clientCapabilities":{}}}\n' >&3; read -r _ <&4; printf '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"%s","mcpServers":[]}}\n' "$1" >&3; read -r _ <&4; printf '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"mock-session-1","prompt":[{"type":"text","text":"[slow] orphan proof"}]}}\n' >&3; read -r _ <&4; printf 'READY\n'; sleep 60"#
+
+        let cmd = std.sys.command("sh")
+        cmd.args = ["-c", parent_script, "_", dir.clone(), mock_bin, mock_pid_file.clone()]
+        cmd.cwd = dir.clone()
+        let parent = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        })?
+        defer parent.abort()
+        let parent_pid = parent.pid()
+        assert parent_pid > 0
+
+        // Wait until parent signals READY.
+        let out_buf = std.bytes.Bytes.new()
+        let ready = false
+        let deadline = sat_add_u64(std.sys.Clock.now(), 5_000_000_000u64)
+        while std.sys.Clock.now() < deadline {
+            let rem = deadline - std.sys.Clock.now()
+            let r = try parent.read_stdout_within(mut out_buf, rem)
+            match r {
+                .Ok(0) => break,
+                .Ok(_) => {
+                    let s = std.text.from_utf8_lossy(out_buf.view_of())
+                    if s.contains("READY") {
+                        ready = true
+                        break
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+        assert ready
+
+        let raw_mpid = std.sys.Fs.read_text(mock_pid_file)?.trim()
+        let mpid_opt: Option<u64> = try std.num.parse_u64(raw_mpid)
+        let .Some(mpid_u64) = mpid_opt else {
+            assert false
+            return ()
+        }
+        let mock_pid = mpid_u64.to_u32()
+        assert mock_pid > 0
+        assert is_pid_alive(parent_pid)
+        assert is_pid_alive(mock_pid)
+
+        // Abruptly SIGKILL ONLY the parent PID (not the process group!).
+        std.sys.Process.kill(parent_pid.to_u64(), std.sys.SIGKILL)?
+        let _ = try parent.wait_within(2_000_000_000u64)
+
+        // Once the parent is SIGKILLed, the kernel closes the stdin pipe and zonda-mock-acp
+        // must exit cleanly with 0 orphans!
+        let mock_dead = wait_until_pid_dead(mock_pid, 3000)
+        if !mock_dead {
+            let killed = try { std.sys.Process.kill(mock_pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+            let _ = killed
+        }
+        assert mock_dead
+    }
+}
+
+test "prompt_blocks_enforce_attachment_cap_and_outbound_limits_and_deliver_attachments" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-blocks")?
+        defer tmp.close_quiet()
+
+        let session = AcpSession.spawn(mock_profile(["--config-mode", "full"], AcpLimits.default())?, tmp.path(), [])?
+        defer session.close()
+
+        // Valid mixed prompt blocks (text + image + resource_link) are echoed by zonda-mock-acp.
+        let blocks: Vec<PromptContentBlock> = [
+            .Text { text: "inspect media" },
+            .Image { data_base64: "iVBORw0KGgo=", mime_type: "image/png", uri: .None },
+            .ResourceLink {
+                uri: "file:///tmp/demo.txt",
+                name: "demo.txt",
+                mime_type: .Some("text/plain"),
+                size: .Some(12),
+                description: .None,
+            },
+        ]
+        session.start_prompt_blocks_with_context(blocks, .None)?
+        let (events, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+        let text = ""
+        for ev in events {
+            if ev is .MessageChunk { text: chunk } { text.push(chunk) }
+        }
+        assert text.contains("Attachments: [image, resource_link].")
+
+        // Exceeding MAX_ATTACHMENTS_PER_PROMPT (12) is rejected with AttachmentRejected.
+        let too_many: Vec<PromptContentBlock> = [.Text { text: "too many" }]
+        for i in 0u64..13 {
+            too_many.push(.ResourceLink {
+                uri: "file:///tmp/item-$i.txt",
+                name: "item-$i.txt",
+                mime_type: .None,
+                size: .None,
+                description: .None,
+            })
+        }
+        let cap_res = try session.start_prompt_blocks_with_context(too_many, .None)
+        assert cap_res is .Err(.AttachmentRejected { .. })
+    }
+}
+
+test "unknown_client_rpc_gets_method_not_found_and_env_overrides_reach_agent" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-clientrpc")?
+        defer tmp.close_quiet()
+
+        // Fake agent that sends an unsupported client-bound request during session/prompt,
+        // verifies it gets JSON-RPC -32601 back, and echoes its custom env var.
+        let script = r#"while IFS= read -r line; do case "$line" in *"initialize"*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;; *"session/new"*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s-rpc"}}' ;; *"session/prompt"*) printf '%s\n' '{"jsonrpc":"2.0","id":77,"method":"client/unsupported_probe","params":{}}'; IFS= read -r reply; case "$reply" in *"-32601"*) printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s-rpc","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"got -32601 env=%s"}}}}\n' "$ZONDA_A2_ENV_TEST"; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;; *) printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"missing -32601"}}' ;; esac ;; esac; done"#
+
+        let profile = AgentProfile.custom(.Mock, "sh", ["-c", script])
+        profile.env.insert("ZONDA_A2_ENV_TEST", "env-ok-42")
+        let session = AcpSession.spawn(profile, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("probe")?
+        let (events, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+        let text = ""
+        for ev in events {
+            if ev is .MessageChunk { text: chunk } { text.push(chunk) }
+        }
+        assert text == "got -32601 env=env-ok-42"
+    }
+}
+
+// --- M4: Complete frozen acceptance test coverage ---
+
+test "non_array_config_options_is_rejected_even_with_legacy_maps" {
+    let payload = std.json.Value.parse("{\"configOptions\":{\"not\":\"an array\"},\"models\":{\"currentModelId\":\"opus-4\",\"availableModels\":[{\"modelId\":\"opus-4\",\"name\":\"Opus 4\"}]},\"modes\":{\"currentModeId\":\"plan\",\"availableModes\":[{\"id\":\"plan\",\"name\":\"Plan\"}]}}")?
+    let state = SessionConfigState.parse_from_session_new(payload)
+    assert state.options.is_empty()
+}
+
+test "mock_acp_full_legacy_and_none_modes_config_switching_attachments_and_permissions" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m4-modes")?
+        defer tmp.close_quiet()
+
+        // --- 1. `--config-mode full` ---
+        let full = AcpSession.spawn(mock_profile(["--config-mode", "full"], AcpLimits.default())?, tmp.path(), [])?
+        defer full.close()
+        let init = full.initialize_result()
+        assert init.prompt_capabilities.image
+        assert init.prompt_capabilities.audio
+        assert init.prompt_capabilities.embedded_context
+
+        let cfg0 = full.session_config()
+        let .Some(model0) = cfg0.model_option() else { assert false; return () }
+        assert model0.current_value == "sonnet-4"
+        assert model0.mechanism == .ConfigOption
+        let .Some(sonnet_effort) = cfg0.effort_option() else { assert false; return () }
+        assert !sonnet_effort.options.is_empty()
+        let .Some(mode0) = cfg0.mode_option() else { assert false; return () }
+        assert !mode0.options.is_empty()
+
+        // Switching model to `flash-lite` hides the effort option dynamically.
+        let cfg_flash = full.set_config_option(model0.id, "flash-lite")?
+        let .Some(flash_model) = cfg_flash.model_option() else { assert false; return () }
+        assert flash_model.current_value == "flash-lite"
+        assert cfg_flash.effort_option().is_none()
+        assert full.session_config().effort_option().is_none()
+
+        // Switching model to `opus-4` restores effort with opus-specific choices.
+        let cfg_opus = full.set_config_option(model0.id, "opus-4")?
+        let .Some(opus_model) = cfg_opus.model_option() else { assert false; return () }
+        assert opus_model.current_value == "opus-4"
+        let .Some(opus_effort) = cfg_opus.effort_option() else { assert false; return () }
+        let opus_effort_vals: Vec<str> = []
+        for c in opus_effort.options { opus_effort_vals.push(c.value.clone()) }
+        let sonnet_effort_vals: Vec<str> = []
+        for c in sonnet_effort.options { sonnet_effort_vals.push(c.value.clone()) }
+        assert opus_effort_vals != sonnet_effort_vals
+
+        let next_effort = for c in opus_effort.options {
+            if c.value != opus_effort.current_value { break c.value.clone() }
+        } else { opus_effort.options[0].value.clone() }
+        let cfg_after_effort = full.set_config_option(opus_effort.id, next_effort)?
+        let .Some(eff_now) = cfg_after_effort.effort_option() else { assert false; return () }
+        assert eff_now.current_value == next_effort
+
+        let next_mode = for c in mode0.options {
+            if c.value != mode0.current_value { break c.value.clone() }
+        } else { mode0.options[0].value.clone() }
+        let cfg_after_mode = full.set_config_option(mode0.id, next_mode)?
+        let .Some(mode_now) = cfg_after_mode.mode_option() else { assert false; return () }
+        assert mode_now.current_value == next_mode
+
+        // Invalid option ID and invalid choice value are rejected cleanly.
+        let bad_opt = try full.set_config_option("no-such-option", "whatever")
+        assert bad_opt is .Err(.InvalidConfigOption { .. } | .RpcError { .. })
+        let bad_val = try full.set_config_option(model0.id, "nonexistent-model-999")
+        assert bad_val is .Err(.InvalidConfigOption { .. } | .RpcError { .. })
+
+        // `[acp-echo-config]` echoes active model, effort, and mode.
+        full.start_prompt("[acp-echo-config]")?
+        let (echo_events, echo_stop) = full.collect_events_within(STEP_TIMEOUT_NS)?
+        assert echo_stop == .EndTurn
+        let echoed = ""
+        for ev in echo_events {
+            if ev is .MessageChunk { text } { echoed.push(text) }
+        }
+        assert echoed.contains("opus-4")
+        assert echoed.contains(next_effort)
+        assert echoed.contains(next_mode)
+
+        // `start_prompt_blocks_with_context` delivers Text + Image(uri: Some) + Audio + Resource + ResourceLink.
+        let blocks: Vec<PromptContentBlock> = [
+            .Text { text: "Inspect all attached media." },
+            .Image {
+                data_base64: "iVBORw0KGgo=",
+                mime_type: "image/png",
+                uri: .Some("file:///tmp/hero.png"),
+            },
+            .Audio {
+                data_base64: "UklGRg==",
+                mime_type: "audio/wav",
+            },
+            .Resource {
+                uri: "file:///tmp/brief.md",
+                mime_type: .Some("text/markdown"),
+                text: "# Brief",
+            },
+            .ResourceLink {
+                uri: "file:///tmp/cut.mp4",
+                name: "cut.mp4",
+                mime_type: .Some("video/mp4"),
+                size: .Some(1024),
+                description: .None,
+            },
+        ]
+        full.start_prompt_blocks_with_context(blocks, .None)?
+        let (blk_events, blk_stop) = full.collect_events_within(STEP_TIMEOUT_NS)?
+        assert blk_stop == .EndTurn
+        let blk_reply = ""
+        for ev in blk_events {
+            if ev is .MessageChunk { text } { blk_reply.push(text) }
+        }
+        assert blk_reply.contains("image")
+        assert blk_reply.contains("audio")
+        assert blk_reply.contains("resource")
+        assert blk_reply.contains("resource_link")
+
+        // `[permission-risky]` lists a refusal option FIRST.
+        full.start_prompt("[permission-risky] delete assets")?
+        let risky_req = read_until_permission(mut full)?
+        assert !risky_req.options.is_empty()
+        assert risky_req.options[0].kind is .RejectOnce | .RejectAlways
+        full.respond_permission(
+            risky_req.request_id,
+            .Selected { option_id: risky_req.options[0].option_id.clone() },
+        )?
+        let (_, _, risky_stop) = read_turn_to_end(mut full)?
+        assert risky_stop == .Some(.EndTurn)
+
+        // `[permission-reject-only]` offers NO allow option.
+        full.start_prompt("[permission-reject-only] forbidden op")?
+        let ro_req = read_until_permission(mut full)?
+        assert !ro_req.options.is_empty()
+        for opt in ro_req.options {
+            assert opt.kind is .RejectOnce | .RejectAlways
+        }
+        full.respond_permission(
+            ro_req.request_id,
+            .Selected { option_id: ro_req.options[0].option_id.clone() },
+        )?
+        let (_, _, ro_stop) = read_turn_to_end(mut full)?
+        assert ro_stop == .Some(.EndTurn)
+
+        // --- 2. `--config-mode legacy` ---
+        let legacy = AcpSession.spawn(mock_profile(["--config-mode", "legacy"], AcpLimits.default())?, tmp.path(), [])?
+        defer legacy.close()
+        let lcfg = legacy.session_config()
+        let .Some(lmodel) = lcfg.model_option() else { assert false; return () }
+        assert lmodel.id == LEGACY_MODEL_CONFIG_ID
+        assert lmodel.mechanism == .LegacyModel
+        let .Some(lmode) = lcfg.mode_option() else { assert false; return () }
+        assert lmode.id == LEGACY_MODE_CONFIG_ID
+        assert lmode.mechanism == .LegacyMode
+
+        let next_lmodel = for c in lmodel.options {
+            if c.value != lmodel.current_value { break c.value.clone() }
+        } else { lmodel.options[0].value.clone() }
+        let updated_lmodel = legacy.set_config_option(LEGACY_MODEL_CONFIG_ID, next_lmodel)?
+        let .Some(lm_now) = updated_lmodel.model_option() else { assert false; return () }
+        assert lm_now.current_value == next_lmodel
+
+        let next_lmode = for c in lmode.options {
+            if c.value != lmode.current_value { break c.value.clone() }
+        } else { lmode.options[0].value.clone() }
+        let updated_lmode = legacy.set_config_option(LEGACY_MODE_CONFIG_ID, next_lmode)?
+        let .Some(lmode_now) = updated_lmode.mode_option() else { assert false; return () }
+        assert lmode_now.current_value == next_lmode
+
+        legacy.start_prompt("[acp-echo-config]")?
+        let (levents, lstop) = legacy.collect_events_within(STEP_TIMEOUT_NS)?
+        assert lstop == .EndTurn
+        let lecho = ""
+        for ev in levents {
+            if ev is .MessageChunk { text } { lecho.push(text) }
+        }
+        assert lecho.contains(next_lmodel)
+        assert lecho.contains(next_lmode)
+
+        // --- 3. `--config-mode none` + outbound prompt byte bound enforcement ---
+        let tight_limits = AcpLimits {
+            max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+            max_outbound_prompt_bytes: 512,
+            max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+            shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
+        }
+        let none = AcpSession.spawn(mock_profile(["--config-mode", "none"], tight_limits)?, tmp.path(), [])?
+        defer none.close()
+        assert none.session_config().options.is_empty()
+
+        let oversized_err = try none.start_prompt_blocks_with_context(
+            [.Text { text: "x".repeat(1024) }],
+            .None,
+        )
+        assert oversized_err is .Err(.MessageTooLarge { max: 512, .. })
+    }
+}
+
+test "acp_session_delivers_initial_context_deduplicates_unchanged_turns_and_refreshes_on_change" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m4-ctx")?
+        defer tmp.close_quiet()
+
+        let ctx_v1 = ClientSessionContext {
+            fingerprint: "fp-campaign-v1",
+            rendered_markdown: "<zonda-session-context version=\"1\">Use V1 opening hook cadence.</zonda-session-context>",
+            meta_json: "{\"schema_version\":1,\"fingerprint\":\"fp-campaign-v1\",\"locale\":\"en\"}",
+        }
+        let session = AcpSession.spawn_with_context(
+            mock_profile([], AcpLimits.default())?,
+            tmp.path(),
+            [],
+            .Some(ctx_v1.clone()),
+        )?
+        defer session.close()
+        assert session.initial_context_fingerprint() == .Some("fp-campaign-v1")
+
+        // Turn 1: initial context delivered both in `session/new` and in Turn 1 `session/prompt`.
+        session.start_prompt_with_context("[acp-echo-context]", .Some(ctx_v1.clone()))?
+        let (events1, stop1) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+        let raw1 = ""
+        for ev in events1 {
+            if ev is .MessageChunk { text } { raw1.push(text) }
+        }
+        let echo1 = std.json.Value.parse(raw1)?
+        let .Some(sid_v) = echo1.get_view("session_id") else { assert false; return () }
+        let .Some(sid) = sid_v.as_str() else { assert false; return () }
+        assert !sid.is_empty()
+        let .Some(t1_recv) = echo1.get_view("turn_context_received") else { assert false; return () }
+        assert t1_recv.as_bool() == .Some(true)
+        let .Some(t1_upd) = echo1.get_view("context_updates_received") else { assert false; return () }
+        assert t1_upd.as_u64() == .Some(1)
+        let .Some(init_ctx) = echo1.get_view("initial_context") else { assert false; return () }
+        let .Some(init_fp) = init_ctx.get_view("fingerprint") else { assert false; return () }
+        assert init_fp.as_str() == .Some("fp-campaign-v1")
+        let .Some(t1_text_v) = echo1.get_view("turn_context_text") else { assert false; return () }
+        let .Some(t1_text) = t1_text_v.as_str() else { assert false; return () }
+        assert t1_text.contains("Use V1 opening hook cadence.")
+        assert session.last_delivered_context_fingerprint() == .Some("fp-campaign-v1")
+
+        // Turn 2: unchanged context fingerprint is NOT redundantly re-sent on the prompt wire.
+        session.start_prompt_with_context("[acp-echo-context]", .Some(ctx_v1))?
+        let (events2, stop2) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+        let raw2 = ""
+        for ev in events2 {
+            if ev is .MessageChunk { text } { raw2.push(text) }
+        }
+        let echo2 = std.json.Value.parse(raw2)?
+        let .Some(sid2_v) = echo2.get_view("session_id") else { assert false; return () }
+        assert sid2_v.as_str() == .Some(sid.clone())
+        let .Some(t2_recv) = echo2.get_view("turn_context_received") else { assert false; return () }
+        assert t2_recv.as_bool() == .Some(false)
+        let .Some(t2_upd) = echo2.get_view("context_updates_received") else { assert false; return () }
+        assert t2_upd.as_u64() == .Some(1)
+
+        // Turn 3: updated context (`ctx_v2`) immediately injects refreshed block on same session.
+        let ctx_v2 = ClientSessionContext {
+            fingerprint: "fp-campaign-v2",
+            rendered_markdown: "<zonda-session-context version=\"1\">Use V2 refreshed hook cadence.</zonda-session-context>",
+            meta_json: "{\"schema_version\":1,\"fingerprint\":\"fp-campaign-v2\",\"locale\":\"en\"}",
+        }
+        session.start_prompt_with_context("[acp-echo-context]", .Some(ctx_v2))?
+        let (events3, stop3) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop3 == .EndTurn
+        let raw3 = ""
+        for ev in events3 {
+            if ev is .MessageChunk { text } { raw3.push(text) }
+        }
+        let echo3 = std.json.Value.parse(raw3)?
+        let .Some(sid3_v) = echo3.get_view("session_id") else { assert false; return () }
+        assert sid3_v.as_str() == .Some(sid)
+        let .Some(t3_recv) = echo3.get_view("turn_context_received") else { assert false; return () }
+        assert t3_recv.as_bool() == .Some(true)
+        let .Some(t3_upd) = echo3.get_view("context_updates_received") else { assert false; return () }
+        assert t3_upd.as_u64() == .Some(2)
+        let .Some(latest_ctx) = echo3.get_view("latest_context") else { assert false; return () }
+        let .Some(latest_fp) = latest_ctx.get_view("fingerprint") else { assert false; return () }
+        assert latest_fp.as_str() == .Some("fp-campaign-v2")
+        let .Some(t3_text_v) = echo3.get_view("turn_context_text") else { assert false; return () }
+        let .Some(t3_text) = t3_text_v.as_str() else { assert false; return () }
+        assert t3_text.contains("Use V2 refreshed hook cadence.")
+        assert !t3_text.contains("Use V1 opening hook cadence.")
+        assert session.last_delivered_context_fingerprint() == .Some("fp-campaign-v2")
+    }
+}
+
+test "wire_budget_omits_optional_context_to_preserve_large_prompt_and_retries_next_turn" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m4-budget")?
+        defer tmp.close_quiet()
+
+        let limits = AcpLimits {
+            max_message_bytes: 4096,
+            max_outbound_prompt_bytes: 4096,
+            max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+            shutdown_grace_ms: DEFAULT_SHUTDOWN_GRACE_MS,
+        }
+        let ctx = ClientSessionContext {
+            fingerprint: "fp-wire-budget",
+            rendered_markdown: "<zonda-session-context version=\"1\">WIRE-CTX-MARKER ${"x".repeat(600)}</zonda-session-context>",
+            meta_json: "{\"schema_version\":1,\"fingerprint\":\"fp-wire-budget\"}",
+        }
+        let session = AcpSession.spawn(mock_profile([], limits)?, tmp.path(), [])?
+        defer session.close()
+
+        // Turn 1: user prompt (~3350 bytes) fits under 4096 bytes alone, but NOT with context.
+        // Must succeed without MessageTooLarge AND must NOT mark context delivered.
+        let big_prompt = "[acp-echo-context] ${"p".repeat(3300)}"
+        session.start_prompt_with_context(big_prompt, .Some(ctx.clone()))?
+        let (events1, stop1) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+        let raw1 = ""
+        for ev in events1 {
+            if ev is .MessageChunk { text } { raw1.push(text) }
+        }
+        let echo1 = std.json.Value.parse(raw1)?
+        let .Some(t1_recv) = echo1.get_view("turn_context_received") else { assert false; return () }
+        assert t1_recv.as_bool() == .Some(false)
+        assert session.last_delivered_context_fingerprint().is_none()
+
+        // Turn 2: short prompt has headroom, so previously omitted context is now delivered.
+        session.start_prompt_with_context("[acp-echo-context]", .Some(ctx.clone()))?
+        let (events2, stop2) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+        let raw2 = ""
+        for ev in events2 {
+            if ev is .MessageChunk { text } { raw2.push(text) }
+        }
+        let echo2 = std.json.Value.parse(raw2)?
+        let .Some(t2_recv) = echo2.get_view("turn_context_received") else { assert false; return () }
+        assert t2_recv.as_bool() == .Some(true)
+        let .Some(t2_text_v) = echo2.get_view("turn_context_text") else { assert false; return () }
+        let .Some(t2_text) = t2_text_v.as_str() else { assert false; return () }
+        assert t2_text.contains("WIRE-CTX-MARKER")
+        assert session.last_delivered_context_fingerprint() == .Some("fp-wire-budget")
+    }
+}
+
+// --- H1, M2, M3, L5 live regression tests ---
+
+test "idle_stdout_flood_does_not_wedge_start_prompt_and_shutdown_kills_cleanly" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-h1-flood")?
+        defer tmp.close_quiet()
+
+        // Agent completes handshake then floods stdout continuously with valid session/update JSON.
+        let flood_script = r#"IFS= read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'; IFS= read -r _; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"flood-s1"}}'; exec yes '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"flood-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"flood"}}}}'"#
+
+        let profile = AgentProfile {
+            kind: .Mock,
+            program: "sh",
+            args: ["-c", flood_script],
+            env: Map.new(),
+            limits: AcpLimits {
+                max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+                max_outbound_prompt_bytes: DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
+                max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+                shutdown_grace_ms: 100,
+            },
+        }
+
+        let session = AcpSession.spawn(profile, tmp.path(), [])?
+        defer session.close()
+        let pid = session.child_pid()
+        assert pid > 0
+
+        // Let the flood fill stdout while idle.
+        std.sys.Clock.sleep(std.time.millis(50))
+
+        let t0 = std.sys.Clock.now()
+        session.start_prompt("must not hang on idle flood")?
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert elapsed_ns < 2_000_000_000u64
+
+        // Turn still streams valid events from the flooding agent.
+        let ev = session.next_event_within(1_000_000_000u64)?
+        assert ev == .Event(.MessageChunk { text: "flood" })
+
+        // Shutdown must kill the flooding child cleanly with zero survivors.
+        session.shutdown()
+        assert wait_until_pid_dead(pid, 2000)
+    }
+}
+
+test "queued_items_stays_bounded_during_rpc_wait_under_session_update_burst" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-h1-qcap")?
+        defer tmp.close_quiet()
+
+        // Agent exposes a model config option; during an active turn it bursts 400 session/update
+        // notifications before replying to session/set_config_option, then completes the turn.
+        let burst_script = r#"while IFS= read -r line; do case "$line" in *"initialize"*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;; *"session/new"*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"q-s1","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"sonnet-4","options":[{"value":"sonnet-4","name":"Sonnet 4"},{"value":"opus-4","name":"Opus 4"}]}]}}' ;; *"session/prompt"*) ;; *"session/set_config_option"*) i=0; while [ "$i" -lt 400 ]; do printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"q-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x"}}}}\n'; i=$((i + 1)); done; printf '%s\n' '{"jsonrpc":"2.0","id":4,"result":{"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"opus-4","options":[{"value":"sonnet-4","name":"Sonnet 4"},{"value":"opus-4","name":"Opus 4"}]}]}}'; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;; esac; done"#
+
+        let session = AcpSession.spawn(sh_profile(burst_script), tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("burst updates")?
+        let cfg = session.set_config_option("model", "opus-4")?
+        let .Some(m) = cfg.model_option() else { assert false; return () }
+        assert m.current_value == "opus-4"
+
+        // Buffered streaming updates must never exceed MAX_QUEUED_ITEMS (256), while terminal
+        // TurnCompleted is still preserved and delivered.
+        assert session.queued_items.len() - session.queue_head <= MAX_QUEUED_ITEMS + 2
+        let (events, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+        let chunk_count: u64 = 0
+        for ev in events {
+            if ev is .MessageChunk { .. } { chunk_count += 1 }
+        }
+        assert chunk_count <= MAX_QUEUED_ITEMS
+        assert chunk_count > 0
+    }
+}
+
+test "stderr_flood_over_1mib_succeeds_and_keeps_bounded_4kib_tail" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m2-stderr")?
+        defer tmp.close_quiet()
+
+        // 1. Agent writes >2 MiB to stderr during handshake and >2 MiB during prompt turn while
+        //    completing normally; session must succeed and retain <= 4 KiB trailing stderr.
+        let noisy_script = r#"while IFS= read -r line; do case "$line" in *"initialize"*) head -c 2097152 /dev/zero | tr '\0' 'a' >&2; printf '\nSTDERR_INIT_TAIL\n' >&2; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;; *"session/new"*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"err-s1"}}' ;; *"session/prompt"*) head -c 2097152 /dev/zero | tr '\0' 'b' >&2; printf '\nSTDERR_TURN_TAIL\n' >&2; printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"err-s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"healthy-despite-stderr"}}}}'; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;; esac; done"#
+
+        let s1 = AcpSession.spawn(sh_profile(noisy_script), tmp.path(), [])?
+        defer s1.close()
+        assert s1.stderr_tail.len() <= STDERR_TAIL_BYTES
+
+        s1.start_prompt("hello noisy")?
+        let (events1, stop1) = s1.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop1 == .EndTurn
+        let text1 = ""
+        for ev in events1 {
+            if ev is .MessageChunk { text } { text1.push(text) }
+        }
+        assert text1 == "healthy-despite-stderr"
+        assert s1.stderr_tail.len() == STDERR_TAIL_BYTES
+        assert std.text.from_utf8_lossy(s1.stderr_tail.view_of()).contains("STDERR_TURN_TAIL")
+
+        // 2. Continuous background stderr flood (`yes >&2 &`) during handshake and turn must not
+        //    wedge stderr draining or abort the session, and shutdown must kill the whole group.
+        let cont_script = r#"yes "continuous-stderr-noise" >&2 & while IFS= read -r line; do case "$line" in *"initialize"*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;; *"session/new"*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"err-s2"}}' ;; *"session/prompt"*) printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"err-s2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"cont-ok"}}}}'; printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' ;; esac; done"#
+
+        let cont_profile = AgentProfile {
+            kind: .Mock,
+            program: "sh",
+            args: ["-c", cont_script],
+            env: Map.new(),
+            limits: AcpLimits {
+                max_message_bytes: DEFAULT_MAX_ACP_MESSAGE_BYTES,
+                max_outbound_prompt_bytes: DEFAULT_MAX_OUTBOUND_PROMPT_BYTES,
+                max_json_depth: DEFAULT_MAX_ACP_JSON_DEPTH,
+                shutdown_grace_ms: 100,
+            },
+        }
+        let s2 = AcpSession.spawn(cont_profile, tmp.path(), [])?
+        defer s2.close()
+        let pid2 = s2.child_pid()
+        assert s2.stderr_tail.len() <= STDERR_TAIL_BYTES
+
+        s2.start_prompt("hello continuous")?
+        let (events2, stop2) = s2.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop2 == .EndTurn
+        let text2 = ""
+        for ev in events2 {
+            if ev is .MessageChunk { text } { text2.push(text) }
+        }
+        assert text2 == "cont-ok"
+        assert s2.stderr_tail.len() <= STDERR_TAIL_BYTES
+
+        s2.shutdown()
+        assert wait_until_pid_dead(pid2, 2000)
+    }
+}
+
+test "profile_env_path_override_runs_custom_echo_binary_not_parent_path" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-m3-path")?
+        defer tmp.close_quiet()
+
+        let override_bin = tmp.join("override-bin")?
+        let empty_bin = tmp.join("empty-bin")?
+        std.sys.Fs.make_dir_all(override_bin)?
+        std.sys.Fs.make_dir_all(empty_bin)?
+
+        let custom_echo = std.path.join(override_bin, "echo")
+        let echo_script = "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$$line\" in\n    *\"initialize\"*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}' ;;\n    *\"session/new\"*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"echo-s1\"}}' ;;\n    *\"session/prompt\"*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"echo-s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ran-override-echo\"}}}}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}' ;;\n  esac\ndone\n"
+        std.sys.write_text(custom_echo, echo_script)?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", custom_echo.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        // Bare `echo` with overridden PATH must launch `override-bin/echo`, NOT `/usr/bin/echo`.
+        let profile = AgentProfile.custom(.Mock, "echo", [])
+        profile.env.insert("PATH", override_bin)
+        let session = AcpSession.spawn(profile, tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("which echo")?
+        let (events, stop) = session.collect_events_within(STEP_TIMEOUT_NS)?
+        assert stop == .EndTurn
+        let text = ""
+        for ev in events {
+            if ev is .MessageChunk { text: chunk } { text.push(chunk) }
+        }
+        assert text == "ran-override-echo"
+
+        // Bare `echo` with an empty override PATH must fail NotFound, NOT fall through to parent PATH.
+        let missing_profile = AgentProfile.custom(.Mock, "echo", [])
+        missing_profile.env.insert("PATH", empty_bin)
+        let missing_res = try AcpSession.spawn(missing_profile, tmp.path(), [])
+        match move missing_res {
+            .Ok(s) => { s.close(); assert false },
+            .Err(err) => assert err is .Io { kind: "NotFound", .. },
+        }
+    }
+}
+
+test "rpc_null_error_field_fails_turn_with_unknown_acp_error" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-l5-nullerr")?
+        defer tmp.close_quiet()
+
+        let null_err_script = r#"while IFS= read -r line; do case "$line" in *"initialize"*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' ;; *"session/new"*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"nullerr-s1"}}' ;; *"session/prompt"*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"error":null}' ;; esac; done"#
+
+        let session = AcpSession.spawn(sh_profile(null_err_script), tmp.path(), [])?
+        defer session.close()
+
+        session.start_prompt("trigger null error")?
+        let res = try session.collect_events_within(STEP_TIMEOUT_NS)
+        assert res is .Err(.RpcError { code: -32000, message: "unknown ACP error" })
+    }
+}

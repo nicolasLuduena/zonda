@@ -1,0 +1,105 @@
+// Source times and joined spans. `tools/measure/spans-check --app` compares both with Rust's `eval`.
+namespace zonda.doc
+
+priv const S: i64 = zonda.time.TICKS_PER_SECOND
+
+priv fn at(value: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(value) }
+
+/// `media` from `source` on, at `start` for `length`, `num / den` times as fast.
+priv fn piece(media: str, start: i64, length: i64, source: i64, num: i64 = 1, den: i64 = 1) -> Clip fails { zonda.time.TimeError } {
+    Clip {
+        id: "$media-$start",
+        name: "Clip",
+        media_id: media.clone(),
+        timeline_in: at(start),
+        duration: at(length),
+        source_in: at(source),
+        playback_rate: zonda.time.Rational.new(num, den)?,
+        opacity: 1.0f32,
+        transform: Transform2D.identity(),
+    }
+}
+
+priv fn lane(kind: TrackKind, visible: bool, move clips: Vec<Clip>) -> Track {
+    Track { id: "t", name: "T", kind, visible, clips: move clips }
+}
+
+test "source time counts from the clip's start, at its speed, rounded down" {
+    let plain = piece("a", 100, 50, 7)?
+    assert plain.source_time(at(100))? == at(7)
+    assert plain.source_time(at(149))? == at(56)
+    let fast = piece("a", 100, 50, 7, 3, 2)?
+    assert fast.source_time(at(101))? == at(8)
+    assert fast.source_time(at(102))? == at(10)
+    assert fast.source_time(at(99))? == at(5)
+    let slow = piece("a", 0, S, 0, 1001, 30000)?
+    assert slow.source_time(at(S - 1))? == at(23543519)
+}
+
+test "a source time that doesn't fit is an error, not a wrong time" {
+    let far = piece("a", 0, 10, std.i64.MAX - 5)?
+    assert far.source_time(at(5))? == at(std.i64.MAX)
+    let over = try far.source_time(at(6))
+    assert over is .Err(.Time(.Overflow))
+    let early = try piece("a", 10, 10, 0)?.source_time(at(std.i64.MIN))
+    assert early is .Err(.Time(.Overflow))
+}
+
+test "a clip is on from its first tick up to the one before its end" {
+    let t = lane(.Video, true, [piece("b", 30, 10, 0)?, piece("a", 10, 10, 5)?])
+    assert t.video_at(at(9))? is .None
+    assert t.video_at(at(10))? == .Some(VideoSource { clip_id: "a-10", media_id: "a", source_time: at(5) })
+    assert t.video_at(at(19))? is .Some(v) && v.source_time == at(14)
+    assert t.video_at(at(20))? is .None
+    assert t.video_at(at(30))? is .Some(v) && v.media_id == "b"
+}
+
+test "spans come in playing order and a cut that changes nothing leaves no trace" {
+    let t = lane(.Video, true, [piece("b", 60, 5, 0)?, piece("a", 20, 10, 25)?, piece("a", 0, 20, 5)?, piece("a", 30, 30, 35)?])
+    let spans = t.video_spans()?
+    assert spans.len() == 2
+    assert spans[0].media_id == "a" && spans[0].timeline_in == at(0) && spans[0].duration == at(60) && spans[0].source_in == at(5)
+    assert spans[1].media_id == "b" && spans[1].timeline_in == at(60)
+}
+
+test "a gap, a trim, another file or another speed keeps spans apart" {
+    let first = piece("a", 0, 20, 5)?
+    for next in [piece("a", 21, 10, 26)?, piece("a", 21, 10, 25)?, piece("a", 20, 10, 26)?, piece("a", 20, 10, 24)?, piece("b", 20, 10, 25)?, piece("a", 20, 10, 25, 2, 1)?] {
+        assert lane(.Video, true, [first.clone(), next.clone()]).video_spans()?.len() == 2
+    }
+    // Halves of a tick are lost at every start, so these don't add up either.
+    let halves = lane(.Video, true, [piece("a", 0, 3, 0, 1, 2)?, piece("a", 3, 3, 1, 1, 2)?])
+    assert halves.video_spans()?.len() == 2
+}
+
+test "every tick has the same source in the spans as in the clips" {
+    let t = lane(.Video, true, [piece("a", 40, 7, 3)?, piece("a", 5, 10, 2)?, piece("a", 15, 6, 12)?, piece("b", 21, 9, 100)?])
+    let spans = t.video_spans()?
+    assert spans.len() == 3
+    for tick in 0i64..60 {
+        let seen: Option<(str, i64)> = .None
+        for s in spans {
+            let on = tick - s.timeline_in.value
+            if on >= 0 && on < s.duration.value { seen = .Some((s.media_id.clone(), s.source_in.value + on)) }
+        }
+        match t.video_at(at(tick))? {
+            .Some(v) => assert seen is .Some(s) && s.0 == v.media_id && s.1 == v.source_time.value
+            .None => assert seen is .None
+        }
+    }
+}
+
+test "the first visible video track with clips is the one that plays" {
+    let tl = Timeline {
+        width: 16u32, height: 9u32, background: ColorRgba.from_u8(0, 0, 0, 255),
+        frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: at(100), tracks: [],
+    }
+    assert tl.first_video_track() is .None
+    tl.tracks.push(lane(.Overlay, true, [piece("i", 0, 5, 0)?]))
+    tl.tracks.push(lane(.Video, false, [piece("a", 0, 5, 0)?]))
+    assert tl.first_video_track() is .None
+    tl.tracks.push(lane(.Video, true, []))
+    assert tl.first_video_track() == .Some(2)
+    tl.tracks.push(lane(.Video, true, [piece("b", 0, 5, 0)?]))
+    assert tl.first_video_track() == .Some(3)
+}

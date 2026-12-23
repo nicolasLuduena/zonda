@@ -1,0 +1,245 @@
+/// `render_check`: verification CLI for `render`.
+///
+/// Modes:
+///   render_check --project DIR --scene FILE --out OUT.rgba [--png OUT.png]
+///                [--format bgra8|bgra8_srgb|rgba8|rgba8_srgb|rgba16f|rgba16f_linear]
+///                [--lent-window] [--skip-slots]
+///   render_check --bench-rss N --project DIR --scene FILE [--skip-slots]
+namespace render_check
+
+struct CliOptions {
+    project: str = ""
+    scene_file: str = ""
+    out_rgba: str = ""
+    out_png: str = ""
+    format_name: str = "bgra8"
+    lent_window: bool = false
+    skip_slots: bool = false
+    bench_rss: u64 = 0u64
+}
+
+fn parse_args() -> Option<CliOptions> needs { std.sys.Env } {
+    let o = CliOptions {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i += 1u64
+        if arg == "--project" { o.project = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--scene" { o.scene_file = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--out" { o.out_rgba = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--png" { o.out_png = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--format" { o.format_name = std.sys.Env.arg(i)?; i += 1u64 }
+        else if arg == "--lent-window" { o.lent_window = true }
+        else if arg == "--skip-slots" { o.skip_slots = true }
+        else if arg == "--bench-rss" {
+            let s = std.sys.Env.arg(i)?
+            i += 1u64
+            o.bench_rss = try { s.parse_u64()? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
+            }
+        }
+        else { return .None }
+    }
+    if o.project == "" || o.scene_file == "" { return .None }
+    if o.bench_rss == 0u64 && o.out_rgba == "" { return .None }
+    .Some(o)
+}
+
+fn parse_format(name: str) -> Option<(u32, bool)> {
+    if name == "bgra8" { .Some((render.FORMAT_BGRA8_UNORM, true)) }
+    else if name == "bgra8_srgb" { .Some((render.FORMAT_BGRA8_UNORM_SRGB, false)) }
+    else if name == "rgba8" { .Some((render.FORMAT_RGBA8_UNORM, true)) }
+    else if name == "rgba8_srgb" { .Some((render.FORMAT_RGBA8_UNORM_SRGB, false)) }
+    else if name == "rgba16f" { .Some((render.FORMAT_RGBA16_FLOAT, true)) }
+    else if name == "rgba16f_linear" { .Some((render.FORMAT_RGBA16_FLOAT, false)) }
+    else { .None }
+}
+
+fn resolve_video_path(project_dir: str, storage: render.MediaStorage, asset_path: str) -> str {
+    match storage {
+        .PathReference => asset_path.clone(),
+        _ => std.path.join(project_dir, asset_path),
+    }
+}
+
+fn upload_frame_videos(
+    mut renderer: render.SceneRenderer,
+    queue: u64,
+    project_dir: str,
+    frame: render.EvaluatedFrame,
+) needs { render.Wgpu, render.WgpuCallbacks, Helper, std.Unsafe } fails { render.RenderError } {
+    for layer in frame.layers {
+        if layer is .Video(v) {
+            let path = resolve_video_path(project_dir, v.storage, v.asset_path)
+            let .Some(planes) = decode_video_yuv420p(path, v.source_time) else {
+                fail render.RenderError.ImageDecode { message: "failed to decode video frame at ${path}" }
+            }
+            let key = render.yuv_layer_cache_key(v.track_id, v.clip_id)
+            renderer.upload_yuv420p(queue, key, planes)?
+        }
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n").view_of())) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+fn run_cli(o: CliOptions) -> u8 needs {
+    render.Wgpu, render.Memory, render.WgpuCallbacks, Helper,
+    ui.WindowHost, ui.LinuxGpu, std.Unsafe, std.sys.Fs, std.sys.Stdio,
+} {
+    let .Some((fmt, srgb_blend)) = parse_format(o.format_name) else {
+        std.sys.Stdio.eprintln("render_check: unknown format `${o.format_name}`")
+        return 2u8
+    }
+    let scene_text = try { std.sys.Fs.read_text(o.scene_file)? } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("render_check: cannot read `${o.scene_file}`: ${kind.message()}")
+            return 1u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("render_check: invalid UTF-8 in `${o.scene_file}`")
+            return 1u8
+        },
+    }
+    let picture = try { render.parse_picture_json(scene_text)? } catch { e => {
+        std.sys.Stdio.eprintln("render_check: invalid scene JSON: ${e.message()}")
+        return 1u8
+    } }
+    let frame = match picture {
+        .Scene(sc) => render.EvaluatedFrame.from_scene(sc),
+        .Frame(fr) => fr,
+    }
+    let params = render.ViewportDrawParams.full_target(frame.output_width, frame.output_height, fmt, srgb_blend)
+
+    if o.bench_rss > 0u64 {
+        let gpu = try { render.OffscreenGpu.new()? } catch { e => {
+            std.sys.Stdio.eprintln("render_check: GPU init failed: ${e.message()}")
+            return 1u8
+        } }
+        let renderer = render.SceneRenderer.new()
+        renderer.skip_unimplemented_slots = o.skip_slots
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let up_res = try upload_frame_videos(mut renderer, gpu.queue(), o.project, frame)
+        if up_res is .Err(e) {
+            std.sys.Stdio.eprintln("render_check: video upload failed: ${e.message()}")
+            renderer.release_gpu()
+            gpu.close()
+            return 1u8
+        }
+        let rss_start = Helper.vmrss_kb()
+        say("bench_rss start: ${rss_start} kB")
+        let n: u64 = 1u64
+        while n <= o.bench_rss {
+            let res = try gpu.render_frame_offscreen(mut renderer, o.project, frame, params)
+            if res is .Err(e) {
+                std.sys.Stdio.eprintln("render_check: frame ${n} failed: ${e.message()}")
+                renderer.release_gpu()
+                gpu.close()
+                return 1u8
+            }
+            if n == 1u64 || n == 200u64 || n == 500u64 || n == 750u64 || n == o.bench_rss {
+                let rss = Helper.vmrss_kb()
+                say("bench_rss frame ${n}: ${rss} kB")
+            }
+            n += 1u64
+        }
+        renderer.release_gpu()
+        gpu.close()
+        return 0u8
+    }
+
+    let rendered_res: Result<render.RgbaImageBuffer, render.RenderError> = if o.lent_window {
+        let w_f = frame.output_width.to_f32()
+        let h_f = frame.output_height.to_f32()
+        let sh = ui.Window.open(w_f, h_f, "render_check", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        if !sh.is_open() {
+            std.sys.Stdio.eprintln("render_check: failed to open headless ui.Window")
+            return 1u8
+        }
+        let .Some(lent) = sh.lend_gpu() else {
+            sh.close()
+            std.sys.Stdio.eprintln("render_check: ui.Window has no lent GPU")
+            return 1u8
+        }
+        let renderer = render.SceneRenderer.new()
+        renderer.skip_unimplemented_slots = o.skip_slots
+        let _ = renderer.ensure_device(render.DeviceKey { id: lent.id }, lent.device)
+        let res = try {
+            upload_frame_videos(mut renderer, lent.queue, o.project, frame)?
+            let target = renderer.create_render_target(lent.queue, frame.output_width, frame.output_height, fmt)?
+            let draw_r = try renderer.render_frame_to_target(lent.queue, target, o.project, frame, params, .None)
+            match draw_r {
+                .Ok(()) => {},
+                .Err(e) => { target.close(); fail e },
+            }
+            let rb = try render.readback_texture_rgba8(
+                lent.device, lent.queue, renderer.probe_buffer(),
+                target.texture, frame.output_width, frame.output_height, fmt, srgb_blend,
+            )
+            target.close()
+            rb?
+        }
+        renderer.release_gpu()
+        sh.close()
+        res
+    } else {
+        let gpu = try { render.OffscreenGpu.new()? } catch { e => {
+            std.sys.Stdio.eprintln("render_check: GPU init failed: ${e.message()}")
+            return 1u8
+        } }
+        let renderer = render.SceneRenderer.new()
+        renderer.skip_unimplemented_slots = o.skip_slots
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        let res = try {
+            upload_frame_videos(mut renderer, gpu.queue(), o.project, frame)?
+            gpu.render_frame_offscreen(mut renderer, o.project, frame, params)?
+        }
+        renderer.release_gpu()
+        gpu.close()
+        res
+    }
+
+    let img = match rendered_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("render_check: render failed: ${e.message()}")
+            return 1u8
+        },
+    }
+    let write_res = try std.sys.Fs.write_atomic(o.out_rgba, img.pixels.view_of())
+    if write_res is .Err(err) {
+        std.sys.Stdio.eprintln("render_check: failed to write `${o.out_rgba}`: ${err.kind.message()}")
+        return 1u8
+    }
+    if o.out_png != "" {
+        let png = try { render.encode_png_bytes(img)? } catch { e => {
+            std.sys.Stdio.eprintln("render_check: PNG encode failed: ${e.message()}")
+            return 1u8
+        } }
+        let p_res = try std.sys.Fs.write_atomic(o.out_png, png.view_of())
+        if p_res is .Err(err) {
+            std.sys.Stdio.eprintln("render_check: failed to write `${o.out_png}`: ${err.kind.message()}")
+            return 1u8
+        }
+    }
+    say("ok ${img.width}x${img.height} format=${o.format_name} bytes=${img.pixels.len()}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        render.Wgpu, render.Memory, render.WgpuCallbacks, Helper,
+        ui.WindowHost, ui.LinuxGpu, std.Unsafe,
+        std.sys.SystemEnv, std.sys.SystemStdio, std.sys.FsSys, std.sys.SystemFs,
+    } {
+        let .Some(o) = parse_args() else {
+            std.sys.Stdio.eprintln("usage: render_check --project DIR --scene FILE --out OUT.rgba [--png OUT.png] [--format bgra8|bgra8_srgb|rgba8|rgba8_srgb|rgba16f|rgba16f_linear] [--lent-window] [--skip-slots]")
+            return 2u8
+        }
+        run_cli(o)
+    }
+}

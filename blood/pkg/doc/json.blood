@@ -291,13 +291,92 @@ pub fn JsonReader.read_f32(mut r: JsonReader) -> f32 fails { DocError } {
     if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a number") }
     let b = r.src.byte(r.at)
     if b != '-' && !is_digit(b) { r.reject_wrong_type("f32")? }
-    let (start, end, _) = r.scan_number()?
+    let (start, end, is_float) = r.scan_number()?
     let token = "${r.src[start..end]}"
+    if !is_float {
+        if token == "-0" {
+            return -0.0f32
+        }
+        if b == '-' {
+            let parsed: Option<i64> = try std.num.parse_i64(token)
+            if parsed is .Some(n) { return n.to_f32() }
+        } else {
+            let parsed: Option<u64> = try std.num.parse_u64(token)
+            if parsed is .Some(n) { return n.to_f32() }
+        }
+    }
     let parsed = try { std.num.parse_f64(token)? } catch { _ => fail malformed(.Syntax, "number out of range") }
     if (parsed.to_bits() & std.f64.INF) == std.f64.INF {
         fail malformed(.Syntax, "number out of range")
     }
     parsed.to_f32()
+}
+
+/// Begins decoding a `serde_json` externally-tagged unit enum or adjacently-tagged enum tag.
+/// Accepts `"variant"` (returning `(variant, false)`) or `{"variant"` (returning `(variant, true)`
+/// so the caller can validate the variant name before calling `finish_enum_variant_map`).
+/// Matches `serde_json::Deserializer::deserialize_enum`: non-string/non-map tokens and empty `{}`
+/// fail with `Syntax`, EOF fails with `Eof`.
+pub fn JsonReader.read_enum_variant_head(mut r: JsonReader) -> (str, bool) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing an enum") }
+    let b = r.src.byte(r.at)
+    if b == '"' {
+        let name = r.read_str()?
+        return (move name, false)
+    }
+    if b == '{' {
+        r.at += 1
+        r.skip_ws()
+        if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing an enum map") }
+        if r.src.byte(r.at) == '}' {
+            fail malformed(.Syntax, "expected enum variant key at byte ${r.at}")
+        }
+        if r.src.byte(r.at) != '"' {
+            fail malformed(.Syntax, "key must be a string at byte ${r.at}")
+        }
+        let name = r.read_str()?
+        return (move name, true)
+    }
+    fail malformed(.Syntax, "expected enum variant string or map at byte ${r.at}")
+}
+
+/// Finishes decoding the `: null }` tail of an externally-tagged unit enum map (`{"variant": null}`).
+/// Rejects non-null values as `Data` (matching `serde_json` unit deserialization) and extra fields
+/// as `Syntax` (`trailing characters`).
+pub fn JsonReader.finish_enum_variant_map(mut r: JsonReader) fails { DocError } {
+    r.expect_byte(':', "`:`")?
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing unit variant") }
+    if r.src.byte(r.at) == 'n' {
+        r.consume_literal("null")?
+    } else {
+        r.reject_wrong_type("unit")?
+    }
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing an object") }
+    if r.src.byte(r.at) != '}' {
+        fail malformed(.Syntax, "trailing characters in enum map at byte ${r.at}")
+    }
+    r.at += 1
+}
+
+/// Decodes a `serde_json` externally-tagged unit enum variant name (`"variant"` or `{"variant": null}`).
+pub fn JsonReader.read_enum_variant(mut r: JsonReader) -> str fails { DocError } {
+    let (name, is_map) = r.read_enum_variant_head()?
+    if is_map { r.finish_enum_variant_map()? }
+    name
+}
+
+/// Consumes the closing `]` of a fixed-size JSON array, classifying over-long arrays
+/// (where `,` follows the final element) as `Syntax` (`trailing characters`) to match `serde_json`.
+pub fn JsonReader.expect_array_end(mut r: JsonReader) fails { DocError } {
+    r.skip_ws()
+    if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a list") }
+    if r.src.byte(r.at) != ']' {
+        fail malformed(.Syntax, "trailing characters in fixed array at byte ${r.at}")
+    }
+    r.at += 1
 }
 
 pub fn JsonReader.begin_object(mut r: JsonReader) fails { DocError } {

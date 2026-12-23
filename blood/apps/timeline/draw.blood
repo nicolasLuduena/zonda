@@ -1,6 +1,7 @@
 /// How the window looks. Colours and sizes are the Rust window's (`docs/ui-style.md`).
 namespace timeline
 
+const BLACK: ui.Color = ui.Color.from_rgb(0u32, 1.0)
 const CANVAS: ui.Color = ui.Color.from_rgb(0x131112u32, 1.0)
 const SURFACE: ui.Color = ui.Color.from_rgb(0x1B1819u32, 1.0)
 const RAISED: ui.Color = ui.Color.from_rgb(0x262223u32, 1.0)
@@ -35,12 +36,19 @@ const LENGTH_PT: f32 = 78.0
 
 /// What the picture area says when there is no picture to show, a sentence a line.
 fn Timeline.notice(t: Timeline) -> Vec<str> {
+    if !t.problem.is_empty() { return t.problem.clone() }
     if t.clips.is_empty() { return ["This timeline has no clips yet."] }
-    if clip_at(t.clips, shown_tick(t)) is .Some(i) && t.clips[i].missing {
-        return ["Zonda can't find the media file for \"${shortened(t.clips[i].name, 32)}\".", "Put the file back where it was to see this clip."]
-    }
+    let .Some(i) = clip_at(t.clips, shown_tick(t)) else { return [] }
+    let c = t.clips[i]
+    let name = shortened(c.name, 32)
+    if c.missing { return ["Zonda can't find the media file for \"$name\".", "Put the file back where it was to see this clip."] }
+    if c.other_speed { return ["\"$name\" runs faster or slower than it was filmed.", "Zonda can't play that here yet. The clip is safe in the project."] }
+    if t.unreadable { return ["Zonda can't show a picture from the media file for \"$name\".", "The file may be damaged, or of a kind that Zonda doesn't know."] }
     []
 }
+
+/// Whether the notice stands on the canvas, as black as a picture that isn't there.
+fn Timeline.has_canvas(t: Timeline) -> bool { t.problem.is_empty() && !t.clips.is_empty() }
 
 /// At most `most` characters of `s`, with an ellipsis where it was cut.
 fn shortened(s: str, most: u64) -> str {
@@ -58,7 +66,7 @@ fn shortened(s: str, most: u64) -> str {
 fn shown_tick(t: Timeline) -> i64 { std.num.min(t.playhead.value, std.num.max(t.duration.value - 1, 0)) }
 
 /// The line under the tracks: the message, or else the clip under the pointer, or else the
-/// selected one.
+/// selected one, or else the aside.
 fn Timeline.note(t: Timeline) -> str {
     if t.message != "" { return t.message.clone() }
     let shown = t.hovered
@@ -72,7 +80,7 @@ fn Timeline.note(t: Timeline) -> str {
         let missing = if c.missing { " · media file not found" } else { "" }
         return "${c.name} · starts at ${timecode(c.start)} · lasts ${timecode(c.length)}${missing}"
     }
-    ""
+    t.aside.clone()
 }
 
 /// One line of text, its capitals centred in the height of the box.
@@ -97,19 +105,35 @@ impl ui.App<Msg> for Timeline {
     fn on(mut t: Timeline, msg: Msg, mut _cmds: ui.Cmds<Msg>) { t.update(msg) }
 }
 
-/// The largest whole-pixel picture that fits, centred on whole pixels.
-fn Timeline.picture_size(t: Timeline, height: f32) -> ui.Size {
-    let room_w = to_px(t.room.width, t.room)
-    let room_h = to_px(height, t.room)
+/// The largest whole-pixel box of `w` by `h` that fits in `room` and can be centred in it on whole
+/// pixels.
+fn fitted(room: (i64, i64), w: u32, h: u32) -> (i64, i64) {
+    let (bw, bh) = (std.num.max(room.0, 0), std.num.max(room.1, 0))
+    let pw = std.num.max(w.to_i64(), 1)
+    let ph = std.num.max(h.to_i64(), 1)
+    if bw * ph > bh * pw { bw = bh * pw / ph } else { bh = bw * ph / pw }
+    // An odd remainder would put the box's edge halfway through a pixel.
+    if bw > 0 && (room.0 - bw) % 2 != 0 { bw -= 1 }
+    if bh > 0 && (room.1 - bh) % 2 != 0 { bh -= 1 }
+    (bw, bh)
+}
+
+/// The canvas's place in the picture area, which is `height` points high.
+fn Timeline.canvas_rect(t: Timeline, height: f32) -> ui.Rect {
     let edge = to_px(PICTURE_PAD, t.room) * 2
-    let w = std.num.max(room_w - edge, 0)
-    let h = std.num.max(room_h - edge, 0)
-    let pw = std.num.max(t.picture_w.to_i64(), 1)
-    let ph = std.num.max(t.picture_h.to_i64(), 1)
-    if w * ph > h * pw { w = h * pw / ph } else { h = w * ph / pw }
-    // An odd remainder would put the picture's edge halfway through a pixel.
-    if w > 0 && (room_w - w) % 2 != 0 { w -= 1 }
-    if h > 0 && (room_h - h) % 2 != 0 { h -= 1 }
+    let room = (to_px(t.room.width, t.room), to_px(height, t.room))
+    let (w, h) = fitted((room.0 - edge, room.1 - edge), t.canvas_w, t.canvas_h)
+    let ppp = t.room.px_per_pt
+    ui.Rect.new(((room.0 - w) / 2).to_f32() / ppp, ((room.1 - h) / 2).to_f32() / ppp, w.to_f32() / ppp, h.to_f32() / ppp)
+}
+
+/// The picture on the canvas.
+fn Timeline.picture_size(t: Timeline, height: f32) -> ui.Size {
+    let c = t.canvas_rect(height)
+    let room = (to_px(c.w, t.room), to_px(c.h, t.room))
+    let (w, h) = fitted(room, t.picture_w, t.picture_h)
+    // Rounded twice, a picture of the canvas's own shape would leave a line of backdrop at its edge.
+    if room.0 - w <= 2 && room.1 - h <= 2 { return ui.Size { w: c.w, h: c.h } }
     ui.Size { w: w.to_f32() / t.room.px_per_pt, h: h.to_f32() / t.room.px_per_pt }
 }
 
@@ -117,6 +141,9 @@ fn Timeline.draw_picture(t: Timeline, mut v: ui.View<Msg>, height: f32) {
     let canvas = v.style(ui.Style { bg: .Some(CANVAS), clip_children: true })
     let notice = t.notice()
     v.col("picture area", ui.Box { w: .Fill, h: .Fixed(height), align: .Center, justify: .Center, style: canvas }) { mut v =>
+        if t.has_canvas() {
+            let _ = v.paint_rect(ui.PaintRect { at: t.canvas_rect(height), fill: if notice.is_empty() { t.backdrop } else { BLACK } })
+        }
         if !notice.is_empty() {
             let words = v.style(ui.Style { color: .Some(TEXT_SECOND), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
             v.col("notice", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: ui.Insets.xy(PAD, 0.0) }) { mut v =>

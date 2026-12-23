@@ -1,0 +1,64 @@
+/// The recent events of one feed, and where each reader is in them. Readers share the events, so
+/// a slow one costs a position and never a queue of its own; one that falls too far behind skips
+/// what it missed and is told so.
+namespace zondad
+
+/// As many events as the Rust daemon keeps for a slow client.
+pub const RING_EVENTS: u64 = 1024
+/// The most bytes of events one feed keeps. The newest event always stays, whatever its size.
+pub const RING_BYTES: u64 = 16_777_216
+
+pub struct Ring {
+    /// Event `n` is `slots[n % RING_EVENTS]`, for `first <= n < next`.
+    priv slots: Vec<std.bytes.Bytes>,
+    priv first: u64,
+    priv next: u64,
+    priv bytes: u64,
+}
+
+/// What a reader at some position gets next.
+@derive(Eq, Show, Copy)
+pub enum Next {
+    /// It has everything.
+    Wait,
+    Event { at: u64 },
+    /// It missed events and continues at `from`.
+    Missed { from: u64 },
+}
+
+pub fn Ring.new() -> Ring { Ring { slots: [], first: 0, next: 0, bytes: 0 } }
+
+/// Where a reader that joins now starts: it gets only what comes later.
+pub fn Ring.end(r: Ring) -> u64 { r.next }
+
+pub fn Ring.held(r: Ring) -> u64 { r.bytes }
+
+pub fn Ring.push(mut r: Ring, move event: std.bytes.Bytes) {
+    if r.next - r.first == RING_EVENTS { r.drop_first() }
+    r.bytes += event.len()
+    let slot = r.next % RING_EVENTS
+    if slot == r.slots.len() { r.slots.push(move event) } else { r.slots[slot] = move event }
+    r.next += 1
+    while r.bytes > RING_BYTES && r.next - r.first > 1 { r.drop_first() }
+}
+
+/// Lets go of the events before `from`, which every reader has.
+pub fn Ring.release(mut r: Ring, from: u64) {
+    while r.first < from && r.first < r.next { r.drop_first() }
+}
+
+pub fn Ring.next_for(r: Ring, at: u64) -> Next {
+    if at >= r.next { .Wait } else if at < r.first { .Missed { from: r.first } } else { .Event { at } }
+}
+
+/// Appends event `at` to `out`.
+pub fn Ring.read(r: Ring, at: u64, mut out: std.bytes.Bytes) {
+    out.push_bytes(r.slots[at % RING_EVENTS].view_of())
+}
+
+fn Ring.drop_first(mut r: Ring) {
+    let slot = r.first % RING_EVENTS
+    r.bytes -= r.slots[slot].len()
+    r.slots[slot] = std.bytes.Bytes.new()
+    r.first += 1
+}

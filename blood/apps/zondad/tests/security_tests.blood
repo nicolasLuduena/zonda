@@ -1,0 +1,60 @@
+namespace zondad
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const INNER: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const OTHER: str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
+fn verdict(line: str, headers: str) -> str {
+    let head = std.bytes.of_str("${line}\r\n${headers}\r\n")
+    let g = Gate.new(4321, TOKEN, INNER)
+    try { let who = g.check(head)?; match who { .Owner => "owner", .Agent { token } => "agent ${token}" } } catch { Refusal { status, message } => "${status} ${message}" }
+}
+
+test "the token's holder may name the daemon by address or as localhost" {
+    let auth = "Authorization: Bearer ${TOKEN}\r\n"
+    for host in ["127.0.0.1:4321", "[::1]:4321", "localhost:4321", "LocalHost:4321"] {
+        assert verdict("GET /v1/health HTTP/1.1", "Host: ${host}\r\n${auth}") == "owner"
+    }
+    assert verdict("GET / HTTP/1.1", "hOST:127.0.0.1:4321 \r\n${auth}") == "owner"
+}
+
+test "a missing, doubled or foreign Host is refused before the token is looked at" {
+    let line = "GET /v1/health HTTP/1.1"
+    assert verdict(line, "") == "400 missing Host header"
+    assert verdict(line, "Host: 127.0.0.1:4321\r\nhost: 127.0.0.1:4321\r\n") == "400 duplicate Host header"
+    assert verdict(line, "Host: 127.0.0.1\u{e9}:4321\r\n") == "400 malformed Host header"
+    for host in ["evil.example:4321", "127.0.0.1:4322", "127.0.0.1", "localhost", "127.0.0.1:4321.evil.example", "0.0.0.0:4321"] {
+        assert verdict(line, "Host: ${host}\r\n") == "403 forbidden Host header"
+    }
+}
+
+test "any Origin is refused, with a good token too" {
+    for origin in ["https://evil.example", "http://127.0.0.1:4321", "null", ""] {
+        let headers = "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${TOKEN}\r\nOrigin: ${origin}\r\n"
+        assert verdict("GET /v1/ws HTTP/1.1", headers) == "403 unexpected Origin header rejected"
+    }
+}
+
+fn with_auth(auth: str) -> str { verdict("POST /v1/projects/tx HTTP/1.1", "Host: 127.0.0.1:4321\r\n${auth}") }
+
+test "each way to get the token wrong has its own message" {
+    assert with_auth("") == "401 missing Authorization header"
+    assert with_auth("Authorization: Bearer ${TOKEN}\r\nAuthorization: Bearer ${TOKEN}\r\n") == "401 duplicate Authorization header"
+    assert with_auth("Authorization: Bearer \u{e9}\r\n") == "401 invalid Authorization header"
+    assert with_auth("Authorization: Basic ${TOKEN}\r\n") == "401 Authorization header must use Bearer scheme"
+    assert with_auth("Authorization: bearer ${TOKEN}\r\n") == "401 Authorization header must use Bearer scheme"
+    assert with_auth("Authorization: Bearer ${OTHER}\r\n") == "401 invalid bearer token"
+    assert with_auth("Authorization: Bearer ${TOKEN}0\r\n") == "401 invalid bearer token"
+    assert with_auth("Authorization: Bearer ${TOKEN[0..63]}\r\n") == "401 invalid bearer token"
+}
+
+fn with_token(line: str, token: str) -> str { verdict(line, "Host: 127.0.0.1:4321\r\nAuthorization: Bearer ${token}\r\n") }
+
+test "another token opens the agents' path only, and only when it looks like one" {
+    assert with_token("POST /v1/mcp HTTP/1.1", OTHER) == "agent ${OTHER}"
+    assert with_token("POST /v1/mcp?x=1 HTTP/1.1", OTHER) == "agent ${OTHER}"
+    assert with_token("POST /v1/mcp/ HTTP/1.1", OTHER) == "401 invalid bearer token"
+    assert with_token("POST /v1/projects/tx?/v1/mcp HTTP/1.1", OTHER) == "401 invalid bearer token"
+    assert with_token("POST /v1/mcp HTTP/1.1", INNER) == "401 invalid bearer token"
+    assert with_token("POST /v1/mcp HTTP/1.1", "short") == "401 invalid bearer token"
+}
