@@ -100,15 +100,22 @@ uint64_t blood_linux_present(
     uint64_t sidebar_w_milli
 );
 uint64_t blood_linux_close(uint64_t host);
+struct WGPUTextureImpl;
+// From Blood, call ui.Window.lend_gpu and ui.Window.show_texture instead of these two: ui draws a
+// slot only once its Blood side knows the slot is in use.
+//
 // Lends the window's WGPUDevice and WGPUQueue to the app's own renderer, for use on the window's
 // thread until it closes. Answers a number that names this device: a different one means that
-// everything made on the last device must be made again. 0: no GPU.
+// everything made on the last device must be made again. 0: no GPU, or it was lost. Ask before
+// every frame, because submitting to a lost device ends the program.
 uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue);
-// Shows a WGPUTextureView of that device in external slot 1..UI_MAX_EXTERNAL until it is replaced
-// or cleared (blood_ui_clear_external_texture). Any filterable 2D format; texels premultiplied and
-// sRGB-encoded. Render into the texture again at any time: work submitted to the lent queue before
-// a present is in that frame. Answers 1 when bound.
-uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, void *view);
+// Shows a WGPUTexture of that device in external slot 1..UI_MAX_EXTERNAL until it is replaced or
+// cleared (blood_ui_clear_external_texture). Any filterable 2D format that is not *Srgb, one sample
+// and one layer, usable as TextureBinding; texels premultiplied and sRGB-encoded. Render into it
+// again at any time: work submitted to the lent queue before a present is in that frame. Answers 1
+// when bound, or 0 and keeps what the slot showed. A texture made on a WGPUInstance of the app's
+// own can't be told apart, and ends the program.
+uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, struct WGPUTextureImpl *texture);
 uint64_t blood_linux_toggle_fullscreen(uint64_t host);
 uint64_t blood_linux_font(uint64_t host, uint64_t face, const uint8_t *spec, uint64_t spec_len, uint64_t weight);
 uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *rgba, uint64_t rgba_len, uint64_t w, uint64_t h);
@@ -242,11 +249,13 @@ void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);
-// External slot 1..UI_MAX_EXTERNAL. The YUV form takes planar 4:2:0, BT.709 limited range.
+// External slot 1..UI_MAX_EXTERNAL. The YUV form takes planar 4:2:0, BT.709 limited range. False
+// keeps what the slot showed: an image wider or taller than the device takes (8,192), or a lost GPU.
+// ui draws the slot only after a Window.upload_external or Window.show_texture on it.
 bool     ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, bool bgra);
 bool     ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
 uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue);
-bool     ui_gpu_show_texture(UiGpu *g, uint32_t slot, void *view);
+bool     ui_gpu_show_texture(UiGpu *g, uint32_t slot, struct WGPUTextureImpl *texture);
 // Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
 UiText  *ui_gpu_text(UiGpu *g);
 bool     ui_gpu_save_png(UiGpu *g, const char *path);

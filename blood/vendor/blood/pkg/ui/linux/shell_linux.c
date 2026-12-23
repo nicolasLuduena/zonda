@@ -698,6 +698,7 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
     if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
         ui_gpu_enable_transparency(s->gpu);
     }
+    ui_gpu_resize(s->gpu, 0u, 0u, 0.0f); // makes the buffers, so pixel_size is right before a frame
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
         destroy_shell(s, false);
@@ -1461,6 +1462,7 @@ static uint64_t present_scene(
     );
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
+    if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_uncount_frame(s);
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
@@ -2041,10 +2043,10 @@ uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue) {
     BORROW_SHELL(s, host);
     return s && s->gpu ? ui_gpu_lend(s->gpu, device, queue) : 0;
 }
-uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, void *view) {
+uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, struct WGPUTextureImpl *texture) {
     BORROW_SHELL(s, host);
-    if (!s || !s->gpu || !view || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
-    return ui_gpu_show_texture(s->gpu, (uint32_t)slot, view) ? 1u : 0u;
+    if (!s || !s->gpu || !texture || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
+    return ui_gpu_show_texture(s->gpu, (uint32_t)slot, texture) ? 1u : 0u;
 }
 // This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
@@ -2448,7 +2450,7 @@ uint64_t blood_linux_upload_external_yuv420(
     return 0u;
 }
 uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue) { (void)host; (void)device; (void)queue; return 0; }
-uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, void *view) { (void)host; (void)slot; (void)view; return 0; }
+uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, struct WGPUTextureImpl *texture) { (void)host; (void)slot; (void)texture; return 0; }
 // This backend has no external texture leases.
 uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
 uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {

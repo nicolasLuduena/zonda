@@ -1041,11 +1041,13 @@ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
 }
 
 UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {
-    if (s->pres_commits) pres_drop(&s->pres_fb[s->pres_commits-- % 16u]);
     if (s->frame_cb) wl_callback_destroy(s->frame_cb);
     s->frame_cb = NULL;
     s->frame_skipped = false;
 }
+
+// The frame just asked for was never committed, so it does not count.
+UI_LINUX_INTERNAL void wayland_uncount_frame(LinuxShell *s) { pres_drop(&s->pres_fb[s->pres_commits-- % 16u]); }
 
 // True once the compositor has shown the last frame. A visible window waits here for its next
 // refresh. A hidden one is never shown, and acquiring a buffer for it would block without

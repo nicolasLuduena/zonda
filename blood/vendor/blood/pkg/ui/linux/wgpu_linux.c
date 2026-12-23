@@ -28,6 +28,7 @@ static void ui_measure_forget_text(const UiText *t);
 #if UI_LINUX_HAS_WGPU
 UI_LINUX_DEP_LIB("wgpu_native");
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,7 +50,8 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define MAX_IMAGE_INSTS 1024u
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
-#define MAX_IMAGE_DIM   16384u
+#define MAX_IMAGE_DIM   (g->max_dim)
+#define MAX_STAGED      (32u << 20)
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -87,6 +89,10 @@ struct UiGpu {
     WGPURenderPipeline  yuv_pso;
     WGPURenderPipeline  app_pso;
     uint64_t            id;           // never reused, unlike the device's address
+    atomic_bool         lost;         // the device is gone: submitting to it ends the program
+    uint32_t            max_dim;      // the widest and tallest texture the device takes
+    uint64_t            staged;       // bytes uploaded since the last submit
+    WGPUSubmissionIndex flushed;      // the last submit flush_uploads made
     WGPUBuffer          uni_buf;
     WGPUBuffer          quad_buf;
     WGPUBuffer          glyph_buf;
@@ -215,6 +221,57 @@ static void on_error(WGPUDevice const *d, WGPUErrorType type, WGPUStringView msg
     fprintf(stderr, "ui wgpu error (%d): %.*s\n", (int)type, (int)msg.length, msg.data ? msg.data : "");
 }
 
+static void on_lost(WGPUDevice const *d, WGPUDeviceLostReason why, WGPUStringView msg, void *gpu, void *u2) {
+    (void)d; (void)why; (void)u2;
+    if (atomic_exchange(&((UiGpu *)gpu)->lost, true)) return;
+    fprintf(stderr, "ui wgpu: the GPU device is lost: %.*s\n", (int)msg.length, msg.data ? msg.data : "");
+}
+
+// Making something always returns a handle, never NULL. If it failed, the handle ends the program
+// at the next submit, so what the app chose is made between catch_errors and caught_none.
+static void catch_errors(UiGpu *g) {
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_Validation);
+    wgpuDevicePushErrorScope(g->device, WGPUErrorFilter_OutOfMemory);
+}
+
+static void on_caught(WGPUPopErrorScopeStatus st, WGPUErrorType type, WGPUStringView msg, void *ok, void *u2) {
+    (void)st;
+    if (type == WGPUErrorType_NoError) return;
+    *(bool *)ok = false;
+    on_error(NULL, type, msg, NULL, u2);
+}
+
+static bool caught_none(UiGpu *g) {
+    bool ok = true;
+    WGPUPopErrorScopeCallbackInfo ci = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
+    ci.mode = WGPUCallbackMode_AllowSpontaneous;
+    ci.callback = on_caught;
+    ci.userdata1 = &ok;
+    for (int i = 0; i < 2; i++) wgpuDevicePopErrorScope(g->device, ci);
+    return ok && !atomic_load(&g->lost);
+}
+
+// wgpu-native says that the device is gone only when a call needs it, so this makes one: an empty
+// write, which can fail in no other way.
+static bool gpu_alive(UiGpu *g) {
+    if (atomic_load(&g->lost)) return false;
+    catch_errors(g);
+    wgpuQueueWriteBuffer(g->queue, g->uni_buf, 0, NULL, 0);
+    if (!caught_none(g)) atomic_store(&g->lost, true);
+    return !atomic_load(&g->lost);
+}
+
+// One instance for every window: a texture of another window's device is then an error to catch.
+// Between two instances it ends the program.
+static WGPUInstance shared_instance;
+static void make_instance(void) {
+    // WithEnv: WGPU_VALIDATION=1 and WGPU_DEBUG=1 turn on the driver's validation layer.
+    WGPUInstanceExtras extras = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .flags = WGPUInstanceFlag_Default | WGPUInstanceFlag_WithEnv };
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    idesc.nextInChain = &extras.chain;
+    shared_instance = wgpuCreateInstance(&idesc);
+}
+
 typedef struct {
     atomic_uint        refs;
     atomic_bool        done;
@@ -330,6 +387,7 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx) {
 
 // Sizes the swapchain (windowed) or the offscreen target (headless) to the window in pixels.
 static bool configure_targets(UiGpu *g) {
+    if (!gpu_alive(g)) return false;
     float fw = roundf((float)g->width_pt * g->scale), fh = roundf((float)g->height_pt * g->scale);
     uint32_t pw = !(fw >= 1.0f) ? 1u : (fw > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fw);
     uint32_t ph = !(fh >= 1.0f) ? 1u : (fh > (float)MAX_IMAGE_DIM ? MAX_IMAGE_DIM : (uint32_t)fh);
@@ -493,12 +551,11 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
-    // WithEnv: WGPU_VALIDATION=1 and WGPU_DEBUG=1 turn on the driver's validation layer.
-    WGPUInstanceExtras extras = { .chain.sType = (WGPUSType)WGPUSType_InstanceExtras, .flags = WGPUInstanceFlag_Default | WGPUInstanceFlag_WithEnv };
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    idesc.nextInChain = &extras.chain;
-    g->instance = wgpuCreateInstance(&idesc);
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, make_instance);
+    g->instance = shared_instance;
     if (!g->instance) { free(g); return NULL; }
+    wgpuInstanceAddRef(g->instance);
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
         WGPUSurfaceSourceWaylandSurface wl = WGPU_SURFACE_SOURCE_WAYLAND_SURFACE_INIT;
@@ -552,6 +609,9 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
 
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.uncapturedErrorCallbackInfo.callback = on_error;
+    ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    ddesc.deviceLostCallbackInfo.callback = on_lost;
+    ddesc.deviceLostCallbackInfo.userdata1 = g;
     DeviceWait *dw = calloc(1, sizeof(*dw));
     if (!dw) { ui_gpu_destroy(g); return NULL; }
     atomic_init(&dw->refs, 2u);
@@ -575,6 +635,9 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     device_wait_release(dw);
     if (!g->device) { ui_gpu_destroy(g); return NULL; }
     g->queue = wgpuDeviceGetQueue(g->device);
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    wgpuDeviceGetLimits(g->device, &limits);
+    g->max_dim = limits.maxTextureDimension2D;
 
     if (!g->headless) choose_surface_format(g, surf->kind);
     g->text = ui_text_create(g->scale);
@@ -636,6 +699,17 @@ static uint32_t image_index(uint32_t id) {
     return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
 }
 
+// Uploads wait in memory for the next submit, and a hidden window submits nothing. Submits them
+// once there are many, and waits for the batch before, so that at most two exist.
+static void flush_uploads(UiGpu *g, uint64_t bytes) {
+    g->staged += bytes;
+    if (g->staged < MAX_STAGED || !gpu_alive(g)) return;
+    g->staged = 0;
+    WGPUSubmissionIndex now = wgpuQueueSubmitForIndex(g->queue, 0, NULL);
+    wgpuDevicePoll(g->device, true, &g->flushed);
+    g->flushed = now;
+}
+
 static uint32_t upload_rgba8(UiGpu *g, uint32_t image, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, WGPUTextureFormat fmt) {
     if (!g || !g->device || !px || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
     if (row_bytes < (uint64_t)w * 4u || row_bytes > UINT32_MAX) return 0;
@@ -657,8 +731,8 @@ static uint32_t upload_rgba8(UiGpu *g, uint32_t image, const uint8_t *px, uint64
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
     td.size = (WGPUExtent3D){ w, h, 1 };
     td.format = fmt;
+    catch_errors(g);
     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
-    if (!im.tex) return 0;
     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dst.texture = im.tex;
     WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
@@ -674,7 +748,8 @@ static uint32_t upload_rgba8(UiGpu *g, uint32_t image, const uint8_t *px, uint64
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
     im.group = im.view ? wgpuDeviceCreateBindGroup(g->device, &bgd) : NULL;
-    if (!im.group) { drop_image(&im); return 0; }
+    if (!caught_none(g)) { drop_image(&im); return 0; }
+    flush_uploads(g, need);
     drop_image(&g->images[slot]);
     g->images[slot] = im;
     return image ? image : slot + 1;
@@ -698,26 +773,22 @@ static WGPUTexture make_plane(UiGpu *g, uint32_t w, uint32_t h) {
     return wgpuDeviceCreateTexture(g->device, &td);
 }
 
-static bool make_planar(UiGpu *g, Image *im, uint32_t w, uint32_t h) {
+static Image make_planar(UiGpu *g, uint32_t w, uint32_t h) {
     uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
-    im->pso = g->yuv_pso; im->w = w; im->h = h;
-    im->tex = make_plane(g, w, h);
-    im->chroma_tex[0] = make_plane(g, cw, ch);
-    im->chroma_tex[1] = make_plane(g, cw, ch);
-    if (!im->tex || !im->chroma_tex[0] || !im->chroma_tex[1]) return false;
-    im->view = wgpuTextureCreateView(im->tex, NULL);
-    for (int i = 0; i < 2; i++) im->chroma_view[i] = wgpuTextureCreateView(im->chroma_tex[i], NULL);
-    if (!im->view || !im->chroma_view[0] || !im->chroma_view[1]) return false;
-    WGPUBindGroupEntry be[4];
-    memset(be, 0, sizeof(be));
-    be[0].binding = 1; be[0].sampler = g->linear;
-    be[1].binding = 2; be[1].textureView = im->view;
-    be[2].binding = 3; be[2].textureView = im->chroma_view[0];
-    be[3].binding = 4; be[3].textureView = im->chroma_view[1];
+    Image im = { .pso = g->yuv_pso, .w = w, .h = h, .tex = make_plane(g, w, h) };
+    im.view = wgpuTextureCreateView(im.tex, NULL);
+    for (int i = 0; i < 2; i++) {
+        im.chroma_tex[i] = make_plane(g, cw, ch);
+        im.chroma_view[i] = wgpuTextureCreateView(im.chroma_tex[i], NULL);
+    }
+    WGPUBindGroupEntry be[4] = {
+        { .binding = 1, .sampler = g->linear }, { .binding = 2, .textureView = im.view },
+        { .binding = 3, .textureView = im.chroma_view[0] }, { .binding = 4, .textureView = im.chroma_view[1] },
+    };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g->yuv_bgl; bgd.entryCount = 4; bgd.entries = be;
-    im->group = wgpuDeviceCreateBindGroup(g->device, &bgd);
-    return im->group != NULL;
+    im.group = wgpuDeviceCreateBindGroup(g->device, &bgd);
+    return im;
 }
 
 // The textures stay for the life of the slot: a queue write is ordered after every frame already
@@ -727,40 +798,69 @@ bool ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const
     uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
     if (!planes[0] || !planes[1] || !planes[2] || strides[0] < w || strides[1] < cw || strides[2] < cw) return false;
     Image *im = &g->images[MAX_IMAGES + slot - 1u];
-    if (im->pso != g->yuv_pso || im->w != w || im->h != h) {
-        drop_image(im);
-        if (!make_planar(g, im, w, h)) { drop_image(im); return false; }
-    }
+    bool same = im->pso == g->yuv_pso && im->w == w && im->h == h;
+    uint64_t bytes = 0;
+    catch_errors(g);
+    Image next = same ? *im : make_planar(g, w, h);
     for (int i = 0; i < 3; i++) {
         uint32_t pw = i ? cw : w, ph = i ? ch : h;
         WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-        dst.texture = i ? im->chroma_tex[i - 1] : im->tex;
+        dst.texture = i ? next.chroma_tex[i - 1] : next.tex;
         WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
         lay.bytesPerRow = strides[i];
         lay.rowsPerImage = ph;
         WGPUExtent3D ext = { pw, ph, 1 };
-        wgpuQueueWriteTexture(g->queue, &dst, planes[i], (size_t)strides[i] * (ph - 1u) + pw, &lay, &ext);
+        size_t len = (size_t)strides[i] * (ph - 1u) + pw;
+        wgpuQueueWriteTexture(g->queue, &dst, planes[i], len, &lay, &ext);
+        bytes += len;
     }
-    return true;
+    bool ok = caught_none(g);
+    if (!same) {
+        drop_image(ok ? im : &next);
+        if (ok) *im = next;
+    }
+    flush_uploads(g, bytes);
+    return ok;
 }
 
 uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue) {
+    if (!gpu_alive(g)) return 0;
     *device = g->device;
     *queue = g->queue;
     return g->id;
 }
 
-// The bind group keeps the view and its texture alive, and wgpu keeps the bind group alive for
-// every submitted frame that reads it, so the app may let go of its own handles at any time.
-bool ui_gpu_show_texture(UiGpu *g, uint32_t slot, void *view) {
+static WGPUBindGroup app_group(UiGpu *g, WGPUTextureView view) {
     WGPUBindGroupEntry be[2] = { { .binding = 0, .textureView = view }, { .binding = 1, .sampler = g->linear } };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g->image_bgl; bgd.entryCount = 2; bgd.entries = be;
-    Image im = { .pso = g->app_pso, .group = wgpuDeviceCreateBindGroup(g->device, &bgd) };
-    if (!im.group) return false;
+    return wgpuDeviceCreateBindGroup(g->device, &bgd);
+}
+
+// The bind group keeps the texture alive, and wgpu keeps the bind group alive for every submitted
+// frame that reads it, so the app may let go of its own handles at any time.
+bool ui_gpu_show_texture(UiGpu *g, uint32_t slot, WGPUTexture texture) {
+    WGPUTextureFormat f = wgpuTextureGetFormat(texture);
+    // Sampling these decodes sRGB, and app_fs would decode it again.
+    if (f == WGPUTextureFormat_BGRA8UnormSrgb || f == WGPUTextureFormat_RGBA8UnormSrgb) return false;
+    catch_errors(g);
+    Image im = { .pso = g->app_pso, .view = wgpuTextureCreateView(texture, NULL) };
+    im.group = app_group(g, im.view);
+    if (!caught_none(g)) { drop_image(&im); return false; }
     drop_image(&g->images[MAX_IMAGES + slot - 1u]);
     g->images[MAX_IMAGES + slot - 1u] = im;
     return true;
+}
+
+// Whether this frame can read the image. The app can have destroyed its own texture since it was
+// shown, and submitting a frame that reads it ends the program. Making a bind group tells.
+static bool can_draw(UiGpu *g, Image *im) {
+    if (!im->group || im->pso != g->app_pso) return im->group != NULL;
+    catch_errors(g);
+    wgpuBindGroupRelease(app_group(g, im->view));
+    if (caught_none(g)) return true;
+    drop_image(im);
+    return false;
 }
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
@@ -779,7 +879,7 @@ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint
         uint32_t j = i + 1;
         while (j < end && g->imgs[j].image == img) j++;
         uint32_t slot = image_index(img);
-        if (slot != UINT32_MAX && g->images[slot].group) {
+        if (slot != UINT32_MAX && can_draw(g, &g->images[slot])) {
             wgpuRenderPassEncoderSetPipeline(rp, g->images[slot].pso ? g->images[slot].pso : g->image_pso);
             wgpuRenderPassEncoderSetBindGroup(rp, 1, g->images[slot].group, 0, NULL);
             wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
@@ -1229,11 +1329,12 @@ uint64_t ui_gpu_render_scene(
     }
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
-    if (!cb) {
+    if (!cb || !gpu_alive(g)) {
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
+    g->staged = 0;
     wgpuCommandBufferRelease(cb);
     bool presented = true;
     if (!g->headless) {
@@ -1471,7 +1572,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     if (dst_cap == 0uLL) {
         return ((uint64_t)g->px_w << 32) | (uint64_t)g->px_h;
     }
-    if (!dst || !g->headless || !g->target_tex) return 0uLL;
+    if (!dst || !g->headless || !g->target_tex || !gpu_alive(g)) return 0uLL;
     uint64_t tight_bpr = (uint64_t)g->px_w * 4uLL;
     if ((uint64_t)g->px_h > UINT64_MAX / tight_bpr) return 0uLL;
     uint64_t tight_total = tight_bpr * (uint64_t)g->px_h;
@@ -1613,7 +1714,8 @@ bool ui_gpu_save_png(UiGpu *g, const char *path) {
 void ui_gpu_destroy(UiGpu *g) {
     if (!g) return;
     // Let every submitted frame finish before its buffers and textures go away.
-    if (g->device) wgpuDevicePoll(g->device, true, NULL);
+    bool alive = g->device && !atomic_load(&g->lost);
+    if (alive) wgpuDevicePoll(g->device, true, NULL);
     // The swapchain is the device's and the queue's: unconfigure it before either is released, or
     // wgpu destroys a surface that still points at them.
     if (g->surface && g->surface_configured) wgpuSurfaceUnconfigure(g->surface);
@@ -1646,7 +1748,8 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->frame_bgl) wgpuBindGroupLayoutRelease(g->frame_bgl);
     if (g->shader) wgpuShaderModuleRelease(g->shader);
     if (g->queue) wgpuQueueRelease(g->queue);
-    if (g->device) wgpuDeviceRelease(g->device);
+    // Releasing it waits for its work, which ends the program if the GPU is gone: leak it instead.
+    if (alive) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
     if (g->instance) wgpuInstanceRelease(g->instance);
@@ -1718,8 +1821,8 @@ uint64_t ui_gpu_lend(UiGpu *g, void **device, void **queue) {
     return 0;
 }
 
-bool ui_gpu_show_texture(UiGpu *g, uint32_t slot, void *view) {
-    (void)g; (void)slot; (void)view;
+bool ui_gpu_show_texture(UiGpu *g, uint32_t slot, struct WGPUTextureImpl *texture) {
+    (void)g; (void)slot; (void)texture;
     return false;
 }
 

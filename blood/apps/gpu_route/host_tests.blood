@@ -1,0 +1,49 @@
+/// Tests of our patch to `ui`'s Linux window host. They live here, outside `vendor/`, so that a move
+/// to another Blood commit keeps them.
+namespace gpu_route
+
+fn run_tool(argv: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+test "the window host survives bad images, a lost GPU and a window nobody sees (host_test.c)" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("gpu_route_host")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("host_test")?
+        let host = "vendor/blood/pkg/ui/linux"
+        let flags = run_tool(["pkg-config", "--cflags", "--libs", "freetype2", "harfbuzz", "fontconfig", "wayland-client", "xkbcommon", "xcb", "xcb-randr"])?
+        let argv: Vec<str> = ["clang", "-std=c23", "-O1", "-I${host}", "-I${host}/third_party", "-I${host}/../mac", "apps/gpu_route/host_test.c"]
+        for f in ["wgpu_linux.c", "text_linux.c", "a11y_linux.c", "protocols_linux.c", "third_party/lib/libwgpu_native.a"] { argv.push("${host}/${f}") }
+        for f in std.text.split_whitespace(flags.stdout) { argv.push(f.clone()) }
+        for f in ["-lm", "-o", bin.clone()] { argv.push(f.clone()) }
+        let built = run_tool(argv.view_of())?
+        assert built.stderr == ""
+        let ran = run_tool([bin])?
+        // It prints a line for each case. The failing ones are shown.
+        let failed: Vec<str> = []
+        for l in ran.stderr.lines() { if l.starts_with("FAILED") || l.starts_with("    line") { failed.push(l.clone()) } }
+        assert failed == []
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "a slot shows a texture with no upload before it" {
+    provide { ui.WindowHost, ui.LinuxGpu, Wgpu, Memory, std.Unsafe } {
+        let sh = ui.Window.open(64.0, 88.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let .Some(gpu) = sh.lend_gpu() else { assert false; return }
+        let renderer = Renderer.new(gpu.device, gpu.queue, BGRA8_UNORM)
+        let target = renderer.target(64, 48)
+        assert sh.show_texture(SLOT, target.texture)
+        renderer.render(scene(0.0, false), target)
+        let app = App { tex_w: 64.0, tex_h: 48.0, win_w: 64.0 }
+        let w = ui.Scene.open<Msg>(64, 64.0, 88.0)
+        let kind = w.step(app, mut sh, ui.OutlineText { advance: 8.5 })
+        assert sh.present(mut w, kind, true) > 0
+        target.close()
+        renderer.close()
+        sh.close()
+    }
+}
