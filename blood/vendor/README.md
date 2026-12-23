@@ -46,6 +46,37 @@ The last four are skipped upstream on machines without wgpu-native, which is why
 
     blood/tools/vendor-blood update COMMIT
 
-It merges three ways: the old commit, our tree, the new commit. On conflicts it stops and names the
-folder to resolve them in; commit there and run `vendor-blood finish`. Then run the tests above and
-rebuild the apps. Do this in a ticket of its own.
+`vendor/blood` and `vendor/blood.commit` must have no uncommitted or untracked changes before
+running `update` or `finish`. It merges three ways in a per-worktree folder: the old commit, our
+tree, and the new commit. On conflicts it stops and names that folder; resolve and commit there,
+then run `blood/tools/vendor-blood finish`. Another `update` is refused while one is pending; run
+`blood/tools/vendor-blood abort` to abandon a pending update. After finishing, run the tests above
+and rebuild the apps. Do this in a ticket of its own.
+
+**The check before installing:** our patch must be the same after the merge as before it: per file,
+the same added and removed lines, mode changes, created and deleted files, and binary contents.
+Otherwise nothing is installed, and each difference is printed as one of:
+
+- `lost`: it was in our patch and no longer is. The merge dropped it, or upstream now has the same change.
+- `extra`: it was not in our patch and now is. The merge undoes a change of upstream's, or it is a new edit.
+
+Go through the list. Correct and commit the merge, or, if every line is intended, run
+`blood/tools/vendor-blood finish --allow-changed-patch`. An update without conflicts is checked too,
+and stops if upstream adopted one of our changes. A conflict over a line that we and upstream both
+rewrote always needs the flag, because the line our patch replaces is now another one. So does a file
+upstream renamed: our lines are `lost` under the old name and `extra` under the new one.
+
+The check ignores positions, so it can't see one of our lines put back in the wrong place in its file,
+or a lost line made up for by an identical one elsewhere in that file. The tests have to catch those.
+
+**Ignored files during an update:** `.blood/` build stores (anywhere under `vendor/blood/`) and
+`pkg/ui/linux/third_party/lib/` (the fetched `libwgpu_native.a` and its `.wgpu.stamp`) survive an
+update. Other gitignored files inside `vendor/blood/` (such as editor backups like `*.swp` or `*~`)
+do not block an update and are not preserved across it.
+
+**Recovering from an interrupted install:** If `update` or `finish` is killed or runs out of disk
+space while installing, the pending merge and your resolution are kept. Re-run
+`blood/tools/vendor-blood finish` (with the flag, if you passed it) to restore tracked files and
+complete the install, or run `blood/tools/vendor-blood abort` to restore the previous `vendor/blood`
+and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
+`vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
