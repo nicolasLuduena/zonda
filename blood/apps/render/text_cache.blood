@@ -1,0 +1,473 @@
+/// GPU text & caption texture cache keys, byte/entry budgets, and protected-set eviction
+/// matching `crates/zonda-render/src/text.rs` and `crates/zonda-render/src/renderer.rs`.
+namespace render
+
+/// Maximum cached GPU text/caption textures before evicting entries outside the active scene.
+pub const MAX_CACHED_TEXT_TEXTURES: u64 = 128u64
+/// Maximum distinct text/caption layers permitted in a single evaluated scene/frame.
+pub const MAX_TEXT_LAYERS_PER_SCENE: u64 = 256u64
+/// Maximum combined GPU byte budget for rasterized text/caption textures (128 MiB).
+pub const MAX_TEXT_CACHE_BYTES: u64 = 128u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CaptionWordCacheKey {
+    byte_start: u64
+    byte_end: u64
+    state: u8
+    progress_bps: u16
+    progress_bits: u32
+    scale_bits: u32
+    color_bits: [u32; 4]
+    font_weight: u16
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CaptionPillCacheKey {
+    scope: u8
+    color_bits: [u32; 4]
+    padding_x_bits: u32
+    padding_y_bits: u32
+    corner_radius_bits: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CaptionOutlineCacheKey {
+    color_bits: [u32; 4]
+    width_bits: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct CaptionShadowCacheKey {
+    color_bits: [u32; 4]
+    offset_x_bits: u32
+    offset_y_bits: u32
+    blur_bits: u32
+}
+
+@derive(Eq, Hash, Show)
+pub struct CaptionCacheKey {
+    full_text: str
+    language: str
+    mode: u8
+    font_family: str
+    font_size_bits: u32
+    alignment: u8
+    max_width_bits: Option<u32>
+    base_color_bits: [u32; 4]
+    active_color_bits: [u32; 4]
+    spoken_color_bits: [u32; 4]
+    active_word_index: Option<u64>
+    background_pill: Option<CaptionPillCacheKey>
+    outline: Option<CaptionOutlineCacheKey>
+    shadow: Option<CaptionShadowCacheKey>
+    words: Vec<CaptionWordCacheKey>
+}
+
+@derive(Eq, Hash, Show)
+pub enum TextCacheKey {
+    Text(text.PlainTextCacheKey),
+    Caption(CaptionCacheKey),
+}
+
+priv fn alignment_tag(a: zonda.doc.TextAlignment) -> u8 {
+    match a {
+        .Start => 0u8,
+        .Center => 1u8,
+        .End => 2u8,
+        .Left => 3u8,
+        .Right => 4u8,
+    }
+}
+
+priv fn caption_mode_tag(m: zonda.doc.CaptionAnimationMode) -> u8 {
+    match m {
+        .Karaoke => 0u8,
+        .WordHighlight => 1u8,
+        .Pop => 2u8,
+    }
+}
+
+priv fn caption_word_state_tag(s: zonda.doc.CaptionWordState) -> u8 {
+    match s {
+        .Upcoming => 0u8,
+        .Active => 1u8,
+        .Spoken => 2u8,
+    }
+}
+
+priv fn caption_pill_scope_tag(s: zonda.doc.CaptionPillScope) -> u8 {
+    match s {
+        .None => 0u8,
+        .ActiveWord => 1u8,
+        .Phrase => 2u8,
+    }
+}
+
+pub fn TextCacheKey.from_layer(layer: EvaluatedTextLayer) -> TextCacheKey {
+    let s = layer.style
+    .Text(text.PlainTextCacheKey {
+        text: layer.text.clone(),
+        language: layer.language.clone(),
+        font_family: s.font_family.clone(),
+        font_size: s.font_size.to_bits(),
+        font_weight: s.font_weight,
+        color: text.color_bits(s.color),
+        alignment: alignment_tag(s.alignment),
+        max_width: if s.max_width is .Some(w) { .Some(w.to_bits()) } else { .None },
+    })
+}
+
+pub fn TextCacheKey.from_caption_layer(layer: EvaluatedCaptionLayer) -> TextCacheKey {
+    let words: Vec<CaptionWordCacheKey> = []
+    for w in layer.words {
+        words.push(CaptionWordCacheKey {
+            byte_start: w.byte_start,
+            byte_end: w.byte_end,
+            state: caption_word_state_tag(w.state),
+            progress_bps: w.progress_bps,
+            progress_bits: w.progress.to_bits(),
+            scale_bits: w.scale.to_bits(),
+            color_bits: text.color_bits(w.color),
+            font_weight: w.font_weight,
+        })
+    }
+    let background_pill: Option<CaptionPillCacheKey> = match layer.background_pill {
+        .Some(p) => .Some(CaptionPillCacheKey {
+            scope: caption_pill_scope_tag(p.scope),
+            color_bits: text.color_bits(p.color),
+            padding_x_bits: p.padding_x.to_bits(),
+            padding_y_bits: p.padding_y.to_bits(),
+            corner_radius_bits: p.corner_radius.to_bits(),
+        }),
+        .None => .None,
+    }
+    let outline: Option<CaptionOutlineCacheKey> = match layer.outline {
+        .Some(o) => .Some(CaptionOutlineCacheKey {
+            color_bits: text.color_bits(o.color),
+            width_bits: o.width_px.to_bits(),
+        }),
+        .None => .None,
+    }
+    let shadow: Option<CaptionShadowCacheKey> = match layer.shadow {
+        .Some(s) => .Some(CaptionShadowCacheKey {
+            color_bits: text.color_bits(s.color),
+            offset_x_bits: s.offset_x.to_bits(),
+            offset_y_bits: s.offset_y.to_bits(),
+            blur_bits: s.blur_px.to_bits(),
+        }),
+        .None => .None,
+    }
+    .Caption(CaptionCacheKey {
+        full_text: layer.full_text.clone(),
+        language: layer.language.clone(),
+        mode: caption_mode_tag(layer.mode),
+        font_family: layer.font_family.clone(),
+        font_size_bits: layer.font_size.to_bits(),
+        alignment: alignment_tag(layer.alignment),
+        max_width_bits: if layer.max_width is .Some(w) { .Some(w.to_bits()) } else { .None },
+        base_color_bits: text.color_bits(layer.base_color),
+        active_color_bits: text.color_bits(layer.active_color),
+        spoken_color_bits: text.color_bits(layer.spoken_color),
+        active_word_index: layer.active_word_index,
+        background_pill,
+        outline,
+        shadow,
+        words: move words,
+    })
+}
+
+@derive(Copy)
+pub struct CachedTextTexture {
+    pub width: u32
+    pub height: u32
+    pub size_bytes: u64
+    pub layout_width: f32
+    pub layout_height: f32
+    pub offset_x: f32
+    pub offset_y: f32
+    pub is_color: bool
+    pub texture: u64
+    pub view: u64
+    pub bind_group: u64
+}
+
+pub fn CachedTextTexture.drop(t: CachedTextTexture) needs { Wgpu } {
+    if t.bind_group != 0u64 { Wgpu.drop_bind_group(t.bind_group) }
+    if t.view != 0u64 { Wgpu.drop_view(t.view) }
+    if t.texture != 0u64 { Wgpu.drop_texture(t.texture) }
+}
+
+@derive(Copy)
+pub enum CachedTextEntry {
+    Empty,
+    Texture(CachedTextTexture),
+}
+
+pub fn CachedTextEntry.size_bytes(e: CachedTextEntry) -> u64 {
+    match e {
+        .Empty => 0u64,
+        .Texture(t) => t.size_bytes,
+    }
+}
+
+pub fn CachedTextEntry.drop(e: CachedTextEntry) needs { Wgpu } {
+    match e {
+        .Empty => {},
+        .Texture(t) => t.drop(),
+    }
+}
+
+/// GPU cache of rasterized text and caption textures with strict entry/byte limits.
+pub struct TextGpuCache {
+    pub entries: Map<TextCacheKey, CachedTextEntry>
+    pub bytes: u64 = 0u64
+}
+
+pub fn TextGpuCache.new() -> TextGpuCache {
+    TextGpuCache { entries: Map.new(), bytes: 0u64 }
+}
+
+pub fn TextGpuCache.len(c: TextGpuCache) -> u64 { c.entries.len() }
+
+pub fn TextGpuCache.contains(c: TextGpuCache, key: TextCacheKey) -> bool {
+    c.entries.contains(key)
+}
+
+pub fn TextGpuCache.clear(mut c: TextGpuCache) needs { Wgpu } {
+    let keys: Vec<TextCacheKey> = []
+    for k in c.entries.keys_view() { keys.push(k.clone()) }
+    for k in keys {
+        if c.entries.remove(k) is .Some(entry) { entry.drop() }
+    }
+    c.bytes = 0u64
+}
+
+/// Drops every cached text/caption GPU texture whose key is not in `protected_keys` and recomputes
+/// `c.bytes`, matching `evict_unprotected_text_cache` in `crates/zonda-render/src/renderer.rs`.
+pub fn evict_unprotected_text_cache(
+    mut c: TextGpuCache,
+    protected_keys: Set<TextCacheKey>,
+) needs { Wgpu } {
+    let to_remove: Vec<TextCacheKey> = []
+    for k in c.entries.keys_view() {
+        if !protected_keys.contains(k) {
+            to_remove.push(k.clone())
+        }
+    }
+    for k in to_remove {
+        if c.entries.remove(k) is .Some(entry) { entry.drop() }
+    }
+    let total: u64 = 0u64
+    for v in c.entries.values_view() {
+        total += v.size_bytes()
+    }
+    c.bytes = total
+}
+
+priv fn push_text_key(mut keys: Set<TextCacheKey>, move key: TextCacheKey) fails { RenderError } {
+    keys.insert(move key)
+    if keys.len() > MAX_TEXT_LAYERS_PER_SCENE {
+        fail RenderError.TextLayoutExceededLimits {
+            reason: "scene exceeds maximum supported distinct text layers (${MAX_TEXT_LAYERS_PER_SCENE})",
+        }
+    }
+}
+
+priv fn collect_nested_visual_source_key(
+    mut keys: Set<TextCacheKey>,
+    source_cursor: std.json.Cursor,
+) fails { RenderError } {
+    let sk = match (try source_cursor.field("source_kind")) {
+        .Ok(c) => match (try c.as_str()) {
+            .Ok(s) => s,
+            .Err(_) => return,
+        },
+        .Err(_) => return,
+    }
+    if sk == "text" {
+        let tx = parse_text_layer_cursor(source_cursor)?
+        push_text_key(mut keys, TextCacheKey.from_layer(tx))?
+    } else if sk == "caption" {
+        let cp = parse_caption_layer_cursor(source_cursor)?
+        push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?
+    }
+}
+
+priv fn collect_visual_source_key(
+    mut keys: Set<TextCacheKey>,
+    src: EvaluatedVisualSource,
+) fails { RenderError } {
+    match src {
+        .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
+        .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
+        .Image(_) | .Video(_) | .Shape(_) => {},
+    }
+}
+
+/// Collects all distinct text & caption cache keys referenced by `layers` (including both
+/// structured sources and fallback JSON payloads inside `Filtered` and `Transition` layers)
+/// and enforces `MAX_TEXT_LAYERS_PER_SCENE`.
+pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails { RenderError } {
+    let keys: Set<TextCacheKey> = Set.new()
+    for layer in layers {
+        match layer {
+            .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
+            .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
+            .Filtered(fl) => {
+                if fl.source is .Some(src) {
+                    collect_visual_source_key(mut keys, src)?
+                } else if fl.raw_json != "" {
+                    let bytes = std.bytes.of_str(fl.raw_json)
+                    let root = std.json.Cursor.new(bytes.view_of())
+                    if (try root.opt_field("source")) is .Ok(.Some(src)) {
+                        collect_nested_visual_source_key(mut keys, src)?
+                    }
+                }
+            },
+            .Transition(tr) => {
+                let handled_from = false
+                if tr.from is .Some(fi) {
+                    collect_visual_source_key(mut keys, fi.source)?
+                    handled_from = true
+                }
+                let handled_to = false
+                if tr.to is .Some(ti) {
+                    collect_visual_source_key(mut keys, ti.source)?
+                    handled_to = true
+                }
+                if (!handled_from || !handled_to) && tr.raw_json != "" {
+                    let bytes = std.bytes.of_str(tr.raw_json)
+                    let root = std.json.Cursor.new(bytes.view_of())
+                    if !handled_from {
+                        if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
+                            if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
+                                collect_nested_visual_source_key(mut keys, src)?
+                            }
+                        }
+                    }
+                    if !handled_to {
+                        if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
+                            if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
+                                collect_nested_visual_source_key(mut keys, src)?
+                            }
+                        }
+                    }
+                }
+            },
+            .Image(_) | .Video(_) | .Shape(_) | .Audio(_) => {},
+        }
+    }
+    keys
+}
+
+/// Uploads a CPU-rasterized text or caption texture to the GPU under OOM + validation error scopes
+/// and inserts it into `cache`, evicting unprotected entries when cache limits would be exceeded.
+priv fn upload_rasterized_text_entry(
+    mut cache: TextGpuCache,
+    mut gpu: GpuState,
+    queue: u64,
+    move key: TextCacheKey,
+    move rasterized: Option<text.RasterizedText>,
+    protected_keys: Set<TextCacheKey>,
+) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
+    match move rasterized {
+        .None => {
+            if cache.len() >= MAX_CACHED_TEXT_TEXTURES {
+                evict_unprotected_text_cache(mut cache, protected_keys)
+            }
+            if cache.entries.remove(key) is .Some(old) {
+                let old_bytes = old.size_bytes()
+                old.drop()
+                if cache.bytes >= old_bytes { cache.bytes -= old_bytes } else { cache.bytes = 0u64 }
+            }
+            cache.entries.insert(move key, .Empty)
+        },
+        .Some(rt) => {
+            if rt.width == 0u32 || rt.height == 0u32 {
+                fail RenderError.InvalidDimensions { width: rt.width, height: rt.height }
+            }
+            let tex_bytes = rt.width.to_u64() * rt.height.to_u64() * 4u64
+            if rt.rgba8.len() != tex_bytes {
+                fail RenderError.InvalidBufferLength { expected: tex_bytes, actual: rt.rgba8.len() }
+            }
+            if cache.len() >= MAX_CACHED_TEXT_TEXTURES || cache.bytes + tex_bytes > MAX_TEXT_CACHE_BYTES {
+                evict_unprotected_text_cache(mut cache, protected_keys)
+            }
+            if cache.bytes + tex_bytes > MAX_TEXT_CACHE_BYTES {
+                let needed = cache.bytes + tex_bytes
+                fail RenderError.TextLayoutExceededLimits {
+                    reason: "active scene text textures (${needed} bytes) exceed GPU text cache budget (${MAX_TEXT_CACHE_BYTES} bytes)",
+                }
+            }
+
+            let val_cell = gpu.scratch.put(ScopeResult {})
+            let oom_cell = gpu.scratch.put(ScopeResult {})
+            Wgpu.push_error_scope(gpu.device, ERROR_FILTER_OOM)
+            Wgpu.push_error_scope(gpu.device, ERROR_FILTER_VALIDATION)
+            let texture = Wgpu.texture(gpu.device, TextureDesc {
+                usage: TEX_BINDING | TEX_COPY_DST,
+                size: Extent3d { w: rt.width, h: rt.height },
+                format: FORMAT_RGBA8_UNORM,
+            })
+            let cb = WgpuCallbacks.on_scope().raw()
+            let _ = Wgpu.pop_error_scope(gpu.device, move CallbackInfo { callback: cb, user1: val_cell })
+            let _ = Wgpu.pop_error_scope(gpu.device, move CallbackInfo { callback: cb, user1: oom_cell })
+            let val_res = std.ffi.Ptr.from_raw<ScopeResult>(val_cell).read()
+            let oom_res = std.ffi.Ptr.from_raw<ScopeResult>(oom_cell).read()
+            gpu.scratch.reset()
+
+            if val_res.had_error != 0u32 {
+                if texture != 0u64 { Wgpu.drop_texture(texture) }
+                fail RenderError.TextLayoutExceededLimits {
+                    reason: "GPU rejected text texture allocation (error type ${val_res.err_type})",
+                }
+            }
+            if oom_res.had_error != 0u32 || texture == 0u64 {
+                if texture != 0u64 { Wgpu.drop_texture(texture) }
+                fail RenderError.TextLayoutExceededLimits {
+                    reason: "GPU out of memory allocating text texture (error type ${oom_res.err_type})",
+                }
+            }
+
+            Wgpu.write_texture(
+                queue,
+                TextureCopy { texture },
+                rt.rgba8.view_of(),
+                rt.rgba8.len(),
+                BufferDataLayout { offset: 0u64, bytes_per_row: rt.width * 4u32, rows_per_image: rt.height },
+                Extent3d { w: rt.width, h: rt.height },
+            )
+            let view = Wgpu.view(texture, 0u64)
+            let entries: [BindGroupEntry; 2] = [
+                BindGroupEntry { binding: 0u32, view },
+                BindGroupEntry { binding: 1u32, sampler: gpu.sampler },
+            ]
+            let bind_group = Wgpu.bind_group(gpu.device, BindGroupDesc {
+                layout: gpu.texture_bgl,
+                count: 2u64,
+                entries: gpu.scratch.put_slice(entries),
+            })
+            gpu.scratch.reset()
+
+            if cache.entries.remove(key) is .Some(old) {
+                let old_bytes = old.size_bytes()
+                old.drop()
+                if cache.bytes >= old_bytes { cache.bytes -= old_bytes } else { cache.bytes = 0u64 }
+            }
+            cache.entries.insert(move key, .Texture(CachedTextTexture {
+                width: rt.width,
+                height: rt.height,
+                size_bytes: tex_bytes,
+                layout_width: rt.layout_width,
+                layout_height: rt.layout_height,
+                offset_x: rt.offset_x,
+                offset_y: rt.offset_y,
+                is_color: rt.is_color,
+                texture,
+                view,
+                bind_group,
+            }))
+            cache.bytes += tex_bytes
+        },
+    }
+}

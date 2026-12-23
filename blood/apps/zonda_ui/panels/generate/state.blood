@@ -1,0 +1,1460 @@
+/// Generate drawers state (`image_gen`, `video_gen`), voiceover synthesis (`audio_synth`)
+/// state & request helpers, background-removal (`matte_segment`) helpers, and strict JSON
+/// wire codecs for `/v1/plugins`, `/v1/media-jobs/*`, and `/v1/media-tools/audio-synth`.
+namespace zonda_ui.panels.generate
+
+// --- Protocol & UI Constants ---
+
+/// Canonical aspect ratio presets offered in the Generate Image drawer.
+pub const IMAGE_GEN_ASPECT_RATIOS: [str; 4] = ["1:1", "4:5", "9:16", "16:9"]
+
+/// Maximum UTF-8 byte length allowed for an `image_gen` text prompt (8 KiB).
+pub const MAX_IMAGE_GEN_PROMPT_BYTES: u64 = 8u64 * 1024u64
+/// Maximum UTF-8 byte length allowed for an optional `image_gen` negative prompt (4 KiB).
+pub const MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES: u64 = 4u64 * 1024u64
+/// Maximum number of read-only Smart Media reference assets attached to a single `image_gen` request.
+pub const MAX_IMAGE_GEN_REFERENCE_ASSETS: u64 = 8u64
+/// Maximum ASCII byte length allowed for an `image_gen` aspect ratio specifier.
+pub const MAX_IMAGE_GEN_ASPECT_RATIO_BYTES: u64 = 32u64
+/// Maximum UTF-8 byte length allowed for an optional placed layer name.
+pub const MAX_IMAGE_GEN_LAYER_NAME_BYTES: u64 = 256u64
+priv const MAX_TOOL_ID_BYTES: u64 = 128u64
+
+/// Maximum UTF-8 byte length permitted for a `VideoGenRequest.prompt`.
+pub const MAX_VIDEO_GEN_PROMPT_BYTES: u64 = 4_096u64
+/// Minimum allowed video duration in seconds.
+pub const MIN_VIDEO_GEN_DURATION_SECS: i32 = 1i32
+/// Maximum allowed video duration in seconds.
+pub const MAX_VIDEO_GEN_DURATION_SECS: i32 = 60i32
+/// Maximum UTF-8 byte length permitted for a `VideoGenRequest.aspect_ratio`.
+pub const MAX_VIDEO_GEN_ASPECT_RATIO_BYTES: u64 = 32u64
+
+/// Maximum UTF-8 byte length accepted for inline voiceover synthesis text (64 KiB).
+pub const MAX_AUDIO_SYNTH_TEXT_BYTES: u64 = 64u64 * 1024u64
+/// Maximum UTF-8 byte length accepted for an optional `voice_id` parameter.
+pub const MAX_AUDIO_SYNTH_VOICE_ID_BYTES: u64 = 128u64
+/// Minimum allowed playback/speech speed multiplier for voiceover synthesis.
+pub const MIN_AUDIO_SYNTH_SPEED: f32 = 0.25
+/// Maximum allowed playback/speech speed multiplier for voiceover synthesis.
+pub const MAX_AUDIO_SYNTH_SPEED: f32 = 4.0
+
+/// Command Palette / registry command IDs for Generate capabilities.
+pub const PALETTE_CMD_GENERATE_IMAGE_ID: str = "media.generate_image"
+pub const PALETTE_CMD_GENERATE_VIDEO_ID: str = "media.generate_video"
+pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: str = "media.remove_background"
+pub const PALETTE_CMD_GENERATE_VOICEOVER_ID: str = "audio_synth.generate"
+pub const COPY_DOC_GENERATE_VOICEOVER_BTN_KEY: str = "copy-doc-generate-voiceover-btn"
+
+/// Exact ticks per second in `zonda-time` (LCM of standard media rates).
+pub const TICKS_PER_SECOND: i64 = 705_600_000i64
+
+priv const MAX_CATALOG_AUDIO_SYNTH_TOOLS: u64 = 64u64
+
+// --- Shared Validation Helpers ---
+
+priv fn bad_field(field: str, reason: str) -> zonda.client.ClientError {
+    .MalformedJson { detail: "$field: $reason" }
+}
+
+priv fn validate_doc_identifier(id: str, field: str) fails { zonda.client.ClientError } {
+    let checked = try zonda.doc.validate_identifier(id, field)
+    if checked is .Err(_) {
+        fail bad_field(field, "invalid identifier")
+    }
+}
+
+priv fn validate_doc_label(name: str, field: str) fails { zonda.client.ClientError } {
+    let checked = try zonda.doc.validate_label(name, field)
+    if checked is .Err(_) {
+        fail bad_field(field, "invalid label")
+    }
+}
+
+priv fn validate_image_gen_tool_id(id: str) fails { zonda.client.ClientError } {
+    if id.is_empty() || id.len() > MAX_TOOL_ID_BYTES {
+        fail bad_field("image_gen.tool_id", "tool_id must be between 1 and 128 ASCII characters")
+    }
+    if id == "." || id == ".." || id.contains("..") {
+        fail bad_field("image_gen.tool_id", "tool_id cannot contain relative path segments")
+    }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 46u8
+            || b == 45u8
+            || b == 95u8
+        if !ok {
+            fail bad_field("image_gen.tool_id", "tool_id must contain only ASCII letters, digits, '.', '-', or '_'")
+        }
+    }
+}
+
+priv fn parse_ascii_u32(raw: str) -> Option<u32> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 4_294_967_295u64 { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn parse_ascii_i32(raw: str) -> Option<i32> {
+    if raw.is_empty() { return .None }
+    let neg = false
+    let start: u64 = 0u64
+    if raw.byte(0u64) == 45u8 {
+        neg = true
+        start = 1u64
+    } else if raw.byte(0u64) == 43u8 {
+        start = 1u64
+    }
+    if start >= raw.len() { return .None }
+    let limit: u64 = if neg { 2_147_483_648u64 } else { 2_147_483_647u64 }
+    let acc: u64 = 0u64
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > limit { return .None }
+    }
+    if neg {
+        if acc == 2_147_483_648u64 { .Some(-2_147_483_648i32) }
+        else { .Some(-(acc.to_i32())) }
+    } else {
+        .Some(acc.to_i32())
+    }
+}
+
+priv fn parse_ascii_u64(raw: str) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let max_u64 = 18_446_744_073_709_551_615u64
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_u64()
+        if acc > (max_u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Validates a compact `W:H` aspect ratio string with positive bounded integer components
+/// (`1..=MAX_CANVAS_DIMENSION`).
+pub fn validate_aspect_ratio(ratio: str) fails { zonda.client.ClientError } {
+    if ratio.is_empty() || ratio.len() > MAX_VIDEO_GEN_ASPECT_RATIO_BYTES || zonda.doc.contains_nul(ratio) {
+        fail bad_field("aspect_ratio", "aspect_ratio must be a compact W:H ratio within 32 bytes")
+    }
+    for cp in ratio.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) || zonda.doc.is_control(cp) {
+            fail bad_field("aspect_ratio", "aspect_ratio cannot contain whitespace or control characters")
+        }
+    }
+    let colon: Option<u64> = .None
+    for i in 0u64..ratio.len() {
+        if ratio.byte(i) == 58u8 {
+            if colon is .Some(_) {
+                fail bad_field("aspect_ratio", "aspect_ratio must contain exactly one ':'")
+            }
+            colon = .Some(i)
+        }
+    }
+    let .Some(at) = colon else {
+        fail bad_field("aspect_ratio", "aspect_ratio must use W:H format")
+    }
+    let lhs = "${ratio[0u64..at]}"
+    let rhs = "${ratio[(at + 1u64)..ratio.len()]}"
+    let .Some(w) = parse_ascii_u32(lhs) else {
+        fail bad_field("aspect_ratio", "aspect_ratio width must be a positive ASCII integer")
+    }
+    let .Some(h) = parse_ascii_u32(rhs) else {
+        fail bad_field("aspect_ratio", "aspect_ratio height must be a positive ASCII integer")
+    }
+    if w == 0u32 || h == 0u32 || w > zonda.doc.MAX_CANVAS_DIMENSION || h > zonda.doc.MAX_CANVAS_DIMENSION {
+        fail bad_field("aspect_ratio", "aspect_ratio components must be within 1..=MAX_CANVAS_DIMENSION")
+    }
+}
+
+// --- MediaToolSummary ---
+
+/// Read-only summary of a discovered declarative Media Tool plugin returned by `GET /v1/plugins`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct MediaToolSummary {
+    pub id: str
+    pub name: str
+    pub kind: str
+    pub backend_kind: str
+}
+
+// --- Image Generation Types & State ---
+
+/// Optional target Deliverable Page where a generated image is placed as an undoable Image Layer.
+@derive(Eq, Show)
+pub struct ImageGenPlacement {
+    pub deliverable_id: str
+    pub page_index: u64 = 0u64
+    pub layer_name: Option<str> = .None
+}
+
+pub fn ImageGenPlacement.validate(p: ImageGenPlacement) fails { zonda.client.ClientError } {
+    validate_doc_identifier(p.deliverable_id, "placement.deliverable_id")?
+    if p.deliverable_id.contains("..") {
+        fail bad_field("placement.deliverable_id", "deliverable_id cannot contain path traversal segments")
+    }
+    if p.layer_name is .Some(name) {
+        validate_doc_label(name, "placement.layer_name")?
+        if name.len() > MAX_IMAGE_GEN_LAYER_NAME_BYTES {
+            fail bad_field("placement.layer_name", "layer_name exceeds MAX_IMAGE_GEN_LAYER_NAME_BYTES")
+        }
+        if zonda.doc.contains_control(name) {
+            fail bad_field("placement.layer_name", "layer_name cannot contain control characters")
+        }
+    }
+}
+
+/// Typed request contract for executing an `image_gen` Media Tool capability.
+@derive(Eq, Show)
+pub struct ImageGenRequest {
+    pub tool_id: Option<str> = .None
+    pub prompt: str
+    pub negative_prompt: Option<str> = .None
+    pub width: Option<u32> = .None
+    pub height: Option<u32> = .None
+    pub aspect_ratio: Option<str> = .None
+    pub seed: Option<u64> = .None
+    pub reference_asset_ids: Vec<str> = []
+    pub placement: Option<ImageGenPlacement> = .None
+}
+
+pub fn ImageGenRequest.validate(r: ImageGenRequest) fails { zonda.client.ClientError } {
+    if r.tool_id is .Some(tid) {
+        validate_image_gen_tool_id(tid)?
+    }
+    if zonda.doc.is_blank(r.prompt) {
+        fail bad_field("image_gen.prompt", "prompt cannot be empty or whitespace")
+    }
+    if r.prompt.len() > MAX_IMAGE_GEN_PROMPT_BYTES {
+        fail bad_field("image_gen.prompt", "prompt exceeds MAX_IMAGE_GEN_PROMPT_BYTES")
+    }
+    if zonda.doc.contains_nul(r.prompt) {
+        fail bad_field("image_gen.prompt", "prompt cannot contain NUL bytes")
+    }
+    if r.negative_prompt is .Some(neg) {
+        if neg.len() > MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES {
+            fail bad_field("image_gen.negative_prompt", "negative_prompt exceeds MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES")
+        }
+        if zonda.doc.contains_nul(neg) {
+            fail bad_field("image_gen.negative_prompt", "negative_prompt cannot contain NUL bytes")
+        }
+    }
+    match (r.width, r.height) {
+        (.None, .None) => {}
+        (.Some(w), .Some(h)) => {
+            if w == 0u32 || h == 0u32 || w > zonda.doc.MAX_CANVAS_DIMENSION || h > zonda.doc.MAX_CANVAS_DIMENSION {
+                fail bad_field("image_gen.dimensions", "width and height must be within 1..=MAX_CANVAS_DIMENSION")
+            }
+        }
+        _ => fail bad_field("image_gen.dimensions", "width and height must both be provided")
+    }
+    if r.aspect_ratio is .Some(ratio) {
+        validate_aspect_ratio(ratio)?
+    }
+    if r.reference_asset_ids.len() > MAX_IMAGE_GEN_REFERENCE_ASSETS {
+        fail bad_field("image_gen.reference_asset_ids", "reference_asset_ids exceeds MAX_IMAGE_GEN_REFERENCE_ASSETS")
+    }
+    let seen: Vec<str> = []
+    for aid in r.reference_asset_ids {
+        validate_doc_identifier(aid, "image_gen.reference_asset_ids")?
+        if aid.contains("..") {
+            fail bad_field("image_gen.reference_asset_ids", "reference asset id cannot contain path traversal segments")
+        }
+        if seen.contains(aid) {
+            fail bad_field("image_gen.reference_asset_ids", "duplicate reference asset id")
+        }
+        seen.push(aid.clone())
+    }
+    if r.placement is .Some(target) {
+        target.validate()?
+    }
+}
+
+/// UI state for the Generate Image (`image_gen`) drawer.
+/// Closed by default so existing desktop snapshots remain untouched.
+@derive(Show)
+pub struct ImageGenDrawerState {
+    open: bool = false
+    tools: Vec<MediaToolSummary> = []
+    selected_tool_id: Option<str> = .None
+    prompt_input: str = ""
+    negative_prompt_input: str = ""
+    aspect_ratio: str = "1:1"
+    place_on_active_page: bool = true
+    status_message: Option<str> = .None
+    error_message: Option<str> = .None
+}
+
+pub fn ImageGenDrawerState.new() -> ImageGenDrawerState { ImageGenDrawerState {} }
+
+pub fn ImageGenDrawerState.is_open(d: ImageGenDrawerState) -> bool { d.open }
+pub fn ImageGenDrawerState.open(mut d: ImageGenDrawerState) { d.open = true }
+pub fn ImageGenDrawerState.close(mut d: ImageGenDrawerState) { d.open = false }
+
+pub fn ImageGenDrawerState.toggle(mut d: ImageGenDrawerState) -> bool {
+    if d.open { d.close() } else { d.open() }
+    d.open
+}
+
+pub fn ImageGenDrawerState.tools(d: ImageGenDrawerState) -> Vec<MediaToolSummary> { d.tools.clone() }
+
+/// Replaces the discovered Media Tools list, filtering strictly to `kind == "image_gen"`
+/// and auto-selecting the first configured tool when no valid selection exists.
+pub fn ImageGenDrawerState.set_tools(mut d: ImageGenDrawerState, move tools: Vec<MediaToolSummary>) {
+    let filtered: Vec<MediaToolSummary> = []
+    for t in move tools {
+        if t.kind == "image_gen" { filtered.push(move t) }
+    }
+    d.tools = move filtered
+    let still_valid = if d.selected_tool_id is .Some(sel) {
+        for t in d.tools {
+            if t.id == sel { break true }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if !still_valid {
+        d.selected_tool_id = if d.tools.is_empty() { .None } else { .Some(d.tools[0u64].id.clone()) }
+    }
+}
+
+pub fn ImageGenDrawerState.has_configured_tools(d: ImageGenDrawerState) -> bool { !d.tools.is_empty() }
+pub fn ImageGenDrawerState.selected_tool_id(d: ImageGenDrawerState) -> Option<str> { d.selected_tool_id.clone() }
+
+pub fn ImageGenDrawerState.select_tool(mut d: ImageGenDrawerState, tool_id: str) {
+    for t in d.tools {
+        if t.id == tool_id {
+            d.selected_tool_id = .Some(tool_id.clone())
+            return
+        }
+    }
+}
+
+pub fn ImageGenDrawerState.prompt_input(d: ImageGenDrawerState) -> str { d.prompt_input.clone() }
+pub fn ImageGenDrawerState.set_prompt_input(mut d: ImageGenDrawerState, prompt: str) { d.prompt_input = prompt.clone() }
+pub fn ImageGenDrawerState.negative_prompt_input(d: ImageGenDrawerState) -> str { d.negative_prompt_input.clone() }
+pub fn ImageGenDrawerState.set_negative_prompt_input(mut d: ImageGenDrawerState, negative_prompt: str) { d.negative_prompt_input = negative_prompt.clone() }
+pub fn ImageGenDrawerState.aspect_ratio(d: ImageGenDrawerState) -> str { d.aspect_ratio.clone() }
+pub fn ImageGenDrawerState.set_aspect_ratio(mut d: ImageGenDrawerState, aspect_ratio: str) { d.aspect_ratio = aspect_ratio.clone() }
+pub fn ImageGenDrawerState.place_on_active_page(d: ImageGenDrawerState) -> bool { d.place_on_active_page }
+pub fn ImageGenDrawerState.set_place_on_active_page(mut d: ImageGenDrawerState, place: bool) { d.place_on_active_page = place }
+pub fn ImageGenDrawerState.status_message(d: ImageGenDrawerState) -> Option<str> { d.status_message.clone() }
+pub fn ImageGenDrawerState.set_status_message(mut d: ImageGenDrawerState, move message: Option<str>) { d.status_message = move message }
+pub fn ImageGenDrawerState.error_message(d: ImageGenDrawerState) -> Option<str> { d.error_message.clone() }
+pub fn ImageGenDrawerState.set_error_message(mut d: ImageGenDrawerState, move message: Option<str>) { d.error_message = move message }
+
+/// Clears project-scoped tools, prompt drafts, and transient banners when switching Projects
+/// or disconnecting from `zondad`.
+pub fn ImageGenDrawerState.clear_for_project_switch(mut d: ImageGenDrawerState) {
+    d.tools.clear()
+    d.selected_tool_id = .None
+    d.prompt_input = ""
+    d.negative_prompt_input = ""
+    d.status_message = .None
+    d.error_message = .None
+}
+
+/// Validates the current drawer state and builds a typed `ImageGenRequest`, returning a
+/// Fluent `.ftl` error key if no tool is configured or any field fails validation.
+pub fn ImageGenDrawerState.build_request(
+    d: ImageGenDrawerState,
+    active_placement: Option<ImageGenPlacement>,
+) -> Result<ImageGenRequest, str> {
+    let .Some(tool_id) = d.selected_tool_id.clone() else {
+        return .Err("image-gen-err-no-tool")
+    }
+    if !d.has_configured_tools() {
+        return .Err("image-gen-err-no-tool")
+    }
+    let trimmed_prompt = "${d.prompt_input.trim()}"
+    if trimmed_prompt.is_empty() {
+        return .Err("image-gen-err-empty-prompt")
+    }
+    if trimmed_prompt.len() > MAX_IMAGE_GEN_PROMPT_BYTES {
+        return .Err("image-gen-err-prompt-too-long")
+    }
+    let neg_trimmed = "${d.negative_prompt_input.trim()}"
+    if neg_trimmed.len() > MAX_IMAGE_GEN_NEGATIVE_PROMPT_BYTES {
+        return .Err("image-gen-err-negative-prompt-too-long")
+    }
+    let negative_prompt: Option<str> = if neg_trimmed.is_empty() { .None } else { .Some(move neg_trimmed) }
+    let ratio_trimmed = "${d.aspect_ratio.trim()}"
+    let aspect_ratio: Option<str> = if ratio_trimmed.is_empty() { .None } else { .Some(move ratio_trimmed) }
+    let placement: Option<ImageGenPlacement> = if d.place_on_active_page { active_placement.clone() } else { .None }
+    let req = ImageGenRequest {
+        tool_id: .Some(move tool_id)
+        prompt: move trimmed_prompt
+        negative_prompt: move negative_prompt
+        aspect_ratio: move aspect_ratio
+        placement: move placement
+    }
+    let valid = try req.validate()
+    if valid is .Err(_) {
+        return .Err("image-gen-err-invalid-request")
+    }
+    .Ok(move req)
+}
+
+/// Resolves the active Deliverable static Page target for `place_on_active_page`,
+/// matching `ShellState::active_image_gen_placement` in `crates/zonda-ui/src/shell.rs`.
+pub fn active_image_gen_placement(desk: zonda_ui.Desk) -> Option<ImageGenPlacement> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(deliv_id) = desk.deliverable_id() else { return .None }
+    let .Some(deliv) = m.project.deliverables.get_view(deliv_id) else { return .None }
+    let .Some(comp) = m.project.compositions.get_view(deliv.composition_id) else { return .None }
+    let .Static { pages } = comp.body else { return .None }
+    let page_index: u64 = 0u64
+    if desk.page_id is .Some(pid) {
+        for i in 0u64..pages.len() {
+            if pages[i].id == pid { page_index = i; break }
+        }
+    }
+    .Some(ImageGenPlacement { deliverable_id: deliv_id.clone(), page_index, layer_name: .None })
+}
+
+// --- Video Generation Types & State ---
+
+/// Typed request parameters for invoking a `video_gen` Media Tool capability.
+@derive(Eq, Show)
+pub struct VideoGenRequest {
+    pub tool_id: Option<str> = .None
+    pub prompt: str
+    pub reference_image_asset_id: Option<str> = .None
+    pub end_frame_asset_id: Option<str> = .None
+    pub aspect_ratio: Option<str> = .None
+    pub duration_secs: Option<i32> = .None
+    pub seed: Option<u64> = .None
+    pub deliverable_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub timeline_start_ticks: Option<i64> = .None
+}
+
+pub fn VideoGenRequest.validate(r: VideoGenRequest) fails { zonda.client.ClientError } {
+    if r.tool_id is .Some(id) { validate_doc_identifier(id, "video_gen.tool_id")? }
+    if zonda.doc.is_blank(r.prompt) {
+        fail bad_field("video_gen.prompt", "prompt cannot be empty or whitespace")
+    }
+    if r.prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES {
+        fail bad_field("video_gen.prompt", "prompt exceeds MAX_VIDEO_GEN_PROMPT_BYTES")
+    }
+    if zonda.doc.contains_nul(r.prompt) {
+        fail bad_field("video_gen.prompt", "prompt cannot contain NUL bytes")
+    }
+    if r.reference_image_asset_id is .Some(id) { validate_doc_identifier(id, "video_gen.reference_image_asset_id")? }
+    if r.end_frame_asset_id is .Some(id) { validate_doc_identifier(id, "video_gen.end_frame_asset_id")? }
+    if r.aspect_ratio is .Some(ratio) { validate_aspect_ratio(ratio)? }
+    if r.duration_secs is .Some(secs) {
+        if secs < MIN_VIDEO_GEN_DURATION_SECS || secs > MAX_VIDEO_GEN_DURATION_SECS {
+            fail bad_field("video_gen.duration_secs", "duration_secs must be within 1..=60")
+        }
+    }
+    if r.deliverable_id is .Some(id) { validate_doc_identifier(id, "video_gen.deliverable_id")? }
+    if r.track_id is .Some(id) { validate_doc_identifier(id, "video_gen.track_id")? }
+    if r.timeline_start_ticks is .Some(ticks) && ticks < 0i64 {
+        fail bad_field("video_gen.timeline_start_ticks", "timeline_start_ticks cannot be negative")
+    }
+}
+
+/// Rational frame rate wire payload inside `VideoGenResult`.
+@derive(Copy, Eq, Show)
+pub struct WireFrameRate {
+    pub num: u32
+    pub den: u32
+}
+
+/// Structured output metadata optionally carried on `MediaJobEnvelope.video_result`.
+@derive(Eq, Show)
+pub struct VideoGenResult {
+    pub job_id: str
+    pub asset_id: str
+    pub relative_path: str
+    pub duration_ticks: i64
+    pub width: u32
+    pub height: u32
+    pub frame_rate: WireFrameRate
+    pub has_audio: bool
+    pub clip_id: Option<str> = .None
+    pub audio_clip_id: Option<str> = .None
+}
+
+/// UI state for the localized **Generate Video** (`video_gen`) right-side drawer.
+@derive(Show)
+pub struct VideoGenDrawerState {
+    open: bool = false
+    prompt: str = ""
+    tool_id: Option<str> = .None
+    reference_image_asset_id: Option<str> = .None
+    end_frame_asset_id: Option<str> = .None
+    aspect_ratio: str = ""
+    duration_secs_input: str = ""
+    seed_input: str = ""
+    place_on_timeline: bool = false
+    deliverable_id: Option<str> = .None
+    track_id: Option<str> = .None
+    timeline_start_ticks: i64 = 0i64
+    status_message: Option<str> = .None
+    error_message: Option<str> = .None
+}
+
+pub fn VideoGenDrawerState.new() -> VideoGenDrawerState { VideoGenDrawerState {} }
+
+pub fn VideoGenDrawerState.is_open(d: VideoGenDrawerState) -> bool { d.open }
+pub fn VideoGenDrawerState.open(mut d: VideoGenDrawerState) { d.open = true }
+pub fn VideoGenDrawerState.close(mut d: VideoGenDrawerState) { d.open = false }
+
+pub fn VideoGenDrawerState.toggle(mut d: VideoGenDrawerState) -> bool {
+    if d.open { d.close() } else { d.open() }
+    d.open
+}
+
+pub fn VideoGenDrawerState.prompt(d: VideoGenDrawerState) -> str { d.prompt.clone() }
+pub fn VideoGenDrawerState.set_prompt(mut d: VideoGenDrawerState, value: str) { d.prompt = value.clone() }
+pub fn VideoGenDrawerState.aspect_ratio(d: VideoGenDrawerState) -> str { d.aspect_ratio.clone() }
+pub fn VideoGenDrawerState.set_aspect_ratio(mut d: VideoGenDrawerState, value: str) { d.aspect_ratio = value.clone() }
+pub fn VideoGenDrawerState.duration_secs_input(d: VideoGenDrawerState) -> str { d.duration_secs_input.clone() }
+pub fn VideoGenDrawerState.set_duration_secs_input(mut d: VideoGenDrawerState, value: str) { d.duration_secs_input = value.clone() }
+pub fn VideoGenDrawerState.seed_input(d: VideoGenDrawerState) -> str { d.seed_input.clone() }
+pub fn VideoGenDrawerState.set_seed_input(mut d: VideoGenDrawerState, value: str) { d.seed_input = value.clone() }
+pub fn VideoGenDrawerState.place_on_timeline(d: VideoGenDrawerState) -> bool { d.place_on_timeline }
+pub fn VideoGenDrawerState.set_place_on_timeline(mut d: VideoGenDrawerState, place: bool) { d.place_on_timeline = place }
+pub fn VideoGenDrawerState.deliverable_id(d: VideoGenDrawerState) -> Option<str> { d.deliverable_id.clone() }
+pub fn VideoGenDrawerState.set_deliverable_id(mut d: VideoGenDrawerState, move value: Option<str>) { d.deliverable_id = move value }
+pub fn VideoGenDrawerState.set_tool_id(mut d: VideoGenDrawerState, move value: Option<str>) { d.tool_id = move value }
+pub fn VideoGenDrawerState.set_reference_image_asset_id(mut d: VideoGenDrawerState, move value: Option<str>) { d.reference_image_asset_id = move value }
+pub fn VideoGenDrawerState.set_end_frame_asset_id(mut d: VideoGenDrawerState, move value: Option<str>) { d.end_frame_asset_id = move value }
+pub fn VideoGenDrawerState.set_track_id(mut d: VideoGenDrawerState, move value: Option<str>) { d.track_id = move value }
+pub fn VideoGenDrawerState.timeline_start_ticks(d: VideoGenDrawerState) -> i64 { d.timeline_start_ticks }
+pub fn VideoGenDrawerState.set_timeline_start_ticks(mut d: VideoGenDrawerState, ticks: i64) { d.timeline_start_ticks = ticks }
+pub fn VideoGenDrawerState.status_message(d: VideoGenDrawerState) -> Option<str> { d.status_message.clone() }
+pub fn VideoGenDrawerState.set_status_message(mut d: VideoGenDrawerState, move msg: Option<str>) { d.status_message = move msg }
+pub fn VideoGenDrawerState.error_message(d: VideoGenDrawerState) -> Option<str> { d.error_message.clone() }
+pub fn VideoGenDrawerState.set_error_message(mut d: VideoGenDrawerState, move msg: Option<str>) { d.error_message = move msg }
+
+pub fn VideoGenDrawerState.clear_for_project_switch(mut d: VideoGenDrawerState) {
+    d.tool_id = .None
+    d.place_on_timeline = false
+    d.deliverable_id = .None
+    d.track_id = .None
+    d.reference_image_asset_id = .None
+    d.end_frame_asset_id = .None
+    d.timeline_start_ticks = 0i64
+    d.status_message = .None
+    d.error_message = .None
+}
+
+/// Validates all form inputs and constructs a typed `VideoGenRequest`, returning a
+/// Fluent `.ftl` error key when validation fails.
+pub fn VideoGenDrawerState.build_request(d: VideoGenDrawerState) -> Result<VideoGenRequest, str> {
+    let trimmed_prompt = "${d.prompt.trim()}"
+    if trimmed_prompt.is_empty() {
+        return .Err("video-gen-err-empty-prompt")
+    }
+    if trimmed_prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES || zonda.doc.contains_nul(trimmed_prompt) {
+        return .Err("video-gen-err-prompt-too-long")
+    }
+
+    let trimmed_ar = "${d.aspect_ratio.trim()}"
+    let aspect_ratio: Option<str> = if trimmed_ar.is_empty() {
+        .None
+    } else {
+        let ar_check = try validate_aspect_ratio(trimmed_ar)
+        if ar_check is .Err(_) { return .Err("video-gen-err-invalid-aspect-ratio") }
+        .Some(move trimmed_ar)
+    }
+
+    let trimmed_dur = "${d.duration_secs_input.trim()}"
+    let duration_secs: Option<i32> = if trimmed_dur.is_empty() {
+        .None
+    } else {
+        let .Some(parsed) = parse_ascii_i32(trimmed_dur) else {
+            return .Err("video-gen-err-invalid-duration")
+        }
+        if parsed < MIN_VIDEO_GEN_DURATION_SECS || parsed > MAX_VIDEO_GEN_DURATION_SECS {
+            return .Err("video-gen-err-invalid-duration")
+        }
+        .Some(parsed)
+    }
+
+    let trimmed_seed = "${d.seed_input.trim()}"
+    let seed: Option<u64> = if trimmed_seed.is_empty() {
+        .None
+    } else {
+        let .Some(parsed) = parse_ascii_u64(trimmed_seed) else {
+            return .Err("video-gen-err-invalid-seed")
+        }
+        .Some(parsed)
+    }
+
+    let deliverable_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let timeline_start_ticks: Option<i64> = .None
+    if d.place_on_timeline {
+        if d.timeline_start_ticks < 0i64 {
+            return .Err("video-gen-err-negative-start-ticks")
+        }
+        let .Some(deliv_id) = d.deliverable_id.clone() else {
+            return .Err("video-gen-err-no-timed-deliverable")
+        }
+        deliverable_id = .Some(move deliv_id)
+        track_id = d.track_id.clone()
+        timeline_start_ticks = .Some(d.timeline_start_ticks)
+    }
+
+    let req = VideoGenRequest {
+        tool_id: d.tool_id.clone()
+        prompt: move trimmed_prompt
+        reference_image_asset_id: d.reference_image_asset_id.clone()
+        end_frame_asset_id: d.end_frame_asset_id.clone()
+        aspect_ratio: move aspect_ratio
+        duration_secs: move duration_secs
+        seed: move seed
+        deliverable_id: move deliverable_id
+        track_id: move track_id
+        timeline_start_ticks: move timeline_start_ticks
+    }
+    let valid = try req.validate()
+    if valid is .Err(_) {
+        return .Err("video-gen-err-invalid-field")
+    }
+    .Ok(move req)
+}
+
+/// Resolves the timed deliverable default placement when opening the Generate Video drawer,
+/// matching `ShellState::open_video_gen_drawer` in `crates/zonda-ui/src/shell.rs`.
+/// Returns `(deliverable_id, place_by_default, start_ticks)`.
+pub fn resolve_video_gen_timed_deliverable(desk: zonda_ui.Desk) -> Option<(str, bool, i64)> {
+    let .Some(m) = desk.mirror else { return .None }
+    let p = m.project
+    if desk.layout.selection.selected_deliverable_id is .Some(did) {
+        if p.deliverables.get_view(did) is .Some(deliv) {
+            if p.compositions.get_view(deliv.composition_id) is .Some(comp) && comp.body is .Timed { .. } {
+                return .Some((did.clone(), true, 0i64))
+            }
+        }
+    }
+    let ids = p.deliverables.keys()
+    ids.sort()
+    for did in ids {
+        if p.deliverables.get_view(did) is .Some(deliv) {
+            if p.compositions.get_view(deliv.composition_id) is .Some(comp) && comp.body is .Timed { .. } {
+                return .Some((did.clone(), false, 0i64))
+            }
+        }
+    }
+    .None
+}
+
+// --- Voiceover / Audio Synthesis (`audio_synth`) Types & Helpers ---
+
+/// Typed request parameters for the `audio_synth` voiceover & TTS Media Tool capability.
+@derive(Show)
+pub struct AudioSynthRequest {
+    pub text: Option<str> = .None
+    pub copy_doc_path: Option<str> = .None
+    pub language: str
+    pub tool_id: Option<str> = .None
+    pub voice_id: Option<str> = .None
+    pub speed: Option<f32> = .None
+    pub deliverable_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub timeline_start_ticks: Option<i64> = .None
+}
+
+priv fn validate_voice_id(voice_id: str) fails { zonda.client.ClientError } {
+    if zonda.doc.is_blank(voice_id) {
+        fail bad_field("audio_synth.voice_id", "voice_id cannot be empty or whitespace")
+    }
+    if voice_id.len() > MAX_AUDIO_SYNTH_VOICE_ID_BYTES {
+        fail bad_field("audio_synth.voice_id", "voice_id exceeds MAX_AUDIO_SYNTH_VOICE_ID_BYTES")
+    }
+    if zonda.doc.contains_nul(voice_id) || zonda.doc.contains_control(voice_id) {
+        fail bad_field("audio_synth.voice_id", "voice_id cannot contain NUL or control characters")
+    }
+    let trimmed = "${voice_id.trim()}"
+    if trimmed == "." || voice_id.contains("/") || voice_id.contains("\\") || voice_id.contains("..") {
+        fail bad_field("audio_synth.voice_id", "voice_id cannot contain path separators or traversal segments")
+    }
+    if voice_id.contains("$${") {
+        fail bad_field("audio_synth.voice_id", "voice_id cannot contain template references")
+    }
+}
+
+pub fn AudioSynthRequest.validate(r: AudioSynthRequest) fails { zonda.client.ClientError } {
+    match (r.text, r.copy_doc_path) {
+        (.Some(raw_text), .None) => {
+            if zonda.doc.is_blank(raw_text) {
+                fail bad_field("audio_synth.text", "text cannot be empty or whitespace")
+            }
+            if zonda.doc.contains_nul(raw_text) {
+                fail bad_field("audio_synth.text", "text cannot contain NUL bytes")
+            }
+            if raw_text.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
+                fail bad_field("audio_synth.text", "text exceeds MAX_AUDIO_SYNTH_TEXT_BYTES")
+            }
+        }
+        (.None, .Some(rel_path)) => {
+            let checked = try zonda.doc.validate_copy_doc_path(rel_path)
+            if checked is .Err(_) {
+                fail bad_field("audio_synth.copy_doc_path", "invalid copy_doc_path")
+            }
+        }
+        (.None, .None) => fail bad_field("audio_synth.text", "exactly one of text or copy_doc_path is required")
+        (.Some(_), .Some(_)) => fail bad_field("audio_synth.text", "text and copy_doc_path are mutually exclusive")
+    }
+
+    let lang_check = try zonda.doc.validate_bcp47_language_tag(r.language)
+    if lang_check is .Err(_) {
+        fail bad_field("audio_synth.language", "invalid BCP-47 language tag")
+    }
+
+    if r.tool_id is .Some(tid) {
+        validate_doc_identifier(tid, "audio_synth.tool_id")?
+        if tid.contains("..") {
+            fail bad_field("audio_synth.tool_id", "tool_id cannot contain traversal segments")
+        }
+    }
+
+    if r.voice_id is .Some(vid) {
+        validate_voice_id(vid)?
+    }
+
+    if r.speed is .Some(spd) {
+        if !std.f32.is_finite(spd) || spd < MIN_AUDIO_SYNTH_SPEED || spd > MAX_AUDIO_SYNTH_SPEED {
+            fail bad_field("audio_synth.speed", "speed must be finite and within [0.25, 4.0]")
+        }
+    }
+
+    match r.deliverable_id {
+        .Some(deliv_id) => {
+            validate_doc_identifier(deliv_id, "audio_synth.deliverable_id")?
+            if deliv_id.contains("..") {
+                fail bad_field("audio_synth.deliverable_id", "deliverable_id cannot contain traversal segments")
+            }
+            if r.track_id is .Some(tid) {
+                validate_doc_identifier(tid, "audio_synth.track_id")?
+                if tid.contains("..") {
+                    fail bad_field("audio_synth.track_id", "track_id cannot contain traversal segments")
+                }
+            }
+            if r.timeline_start_ticks is .Some(start) && start < 0i64 {
+                fail bad_field("audio_synth.timeline_start_ticks", "timeline_start_ticks cannot be negative")
+            }
+        }
+        .None => {
+            if r.track_id is .Some(_) {
+                fail bad_field("audio_synth.track_id", "track_id requires deliverable_id")
+            }
+            if r.timeline_start_ticks is .Some(_) {
+                fail bad_field("audio_synth.timeline_start_ticks", "timeline_start_ticks requires deliverable_id")
+            }
+        }
+    }
+}
+
+/// Typed result returned inside `AudioSynthResponse`.
+@derive(Eq, Show)
+pub struct AudioSynthResult {
+    pub job_id: str
+    pub tool_id: str
+    pub asset_id: str
+    pub relative_path: str
+    pub duration_ticks: i64
+    pub deliverable_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub clip_id: Option<str> = .None
+}
+
+pub fn AudioSynthResult.validate(r: AudioSynthResult) fails { zonda.client.ClientError } {
+    validate_doc_identifier(r.job_id, "audio_synth_result.job_id")?
+    validate_doc_identifier(r.tool_id, "audio_synth_result.tool_id")?
+    validate_doc_identifier(r.asset_id, "audio_synth_result.asset_id")?
+    let path_check = try zonda.doc.validate_relative_asset_path(r.relative_path)
+    if path_check is .Err(_) {
+        fail bad_field("audio_synth_result.relative_path", "relative_path must be a safe path inside assets/")
+    }
+    if r.duration_ticks <= 0i64 {
+        fail bad_field("audio_synth_result.duration_ticks", "duration_ticks must be strictly positive")
+    }
+    if r.deliverable_id is .Some(id) { validate_doc_identifier(id, "audio_synth_result.deliverable_id")? }
+    if r.composition_id is .Some(id) { validate_doc_identifier(id, "audio_synth_result.composition_id")? }
+    if r.track_id is .Some(id) { validate_doc_identifier(id, "audio_synth_result.track_id")? }
+    if r.clip_id is .Some(id) { validate_doc_identifier(id, "audio_synth_result.clip_id")? }
+}
+
+/// Response returned by `POST /v1/media-tools/audio-synth`.
+@derive(Eq, Show)
+pub struct AudioSynthResponse {
+    pub project_dir: str
+    pub result: AudioSynthResult
+    pub base_revision: u64
+    pub revision: u64
+    pub diff_json: str
+}
+
+/// Scoped completion/failure event model matching `scope_audio_synth_error` and
+/// `finalize_audio_synth_task` in `crates/zonda-ui/src/daemon.rs`.
+@derive(Eq, Show)
+pub enum AudioSynthOutcome {
+    Completed { project_dir: str, request_id: Option<u64>, result: AudioSynthResult, revision: u64 }
+    Failed { project_dir: str, request_id: Option<u64>, reason: str }
+    StaleDropped
+}
+
+/// Scoped in-flight tracker for voiceover synthesis (`audio_synth`), preventing duplicate
+/// submissions and dropping stale cross-project completions/failures cleanly.
+@derive(Show)
+pub struct AudioSynthState {
+    next_request_id: u64 = 1u64
+    pending: Option<(u64, str)> = .None
+    last_notice: Option<str> = .None
+    last_error: Option<str> = .None
+}
+
+pub fn AudioSynthState.new() -> AudioSynthState { AudioSynthState {} }
+pub fn AudioSynthState.is_in_flight(a: AudioSynthState) -> bool { a.pending is .Some(_) }
+pub fn AudioSynthState.pending(a: AudioSynthState) -> Option<(u64, str)> { a.pending.clone() }
+pub fn AudioSynthState.last_notice(a: AudioSynthState) -> Option<str> { a.last_notice.clone() }
+pub fn AudioSynthState.last_error(a: AudioSynthState) -> Option<str> { a.last_error.clone() }
+
+pub fn AudioSynthState.begin(mut a: AudioSynthState, project_dir: str) -> Option<u64> {
+    if a.pending is .Some(_) { return .None }
+    let id = a.next_request_id
+    a.next_request_id = if a.next_request_id == 18_446_744_073_709_551_615u64 { 1u64 } else { a.next_request_id + 1u64 }
+    a.pending = .Some((id, project_dir.clone()))
+    a.last_notice = .None
+    a.last_error = .None
+    .Some(id)
+}
+
+/// Evaluates an `audio_synth` completion or failure against the currently active project and
+/// tracked request ID, implementing `scope_audio_synth_error` + `finalize_audio_synth_task`
+/// semantics from `crates/zonda-ui/src/daemon.rs` and `shell.rs`.
+pub fn AudioSynthState.finish(
+    mut a: AudioSynthState,
+    active_project_dir: Option<str>,
+    req_project_dir: str,
+    request_id: Option<u64>,
+    result: Result<AudioSynthResponse, str>,
+) -> AudioSynthOutcome {
+    let is_active = active_project_dir == .Some(req_project_dir.clone())
+    match result {
+        .Ok(resp) => {
+            if !is_active || active_project_dir != .Some(resp.project_dir.clone()) {
+                return .StaleDropped
+            }
+            let matches_pending = if a.pending is .Some((pid, pdir)) {
+                request_id == .Some(pid) && pdir == resp.project_dir
+            } else {
+                false
+            }
+            if matches_pending { a.pending = .None }
+            if request_id is .None || matches_pending {
+                .Completed {
+                    project_dir: resp.project_dir.clone()
+                    request_id
+                    result: resp.result.clone()
+                    revision: resp.revision
+                }
+            } else {
+                .StaleDropped
+            }
+        }
+        .Err(reason) => {
+            let matches_pending = if a.pending is .Some((pid, pdir)) {
+                request_id == .Some(pid) && pdir == req_project_dir && is_active
+            } else {
+                false
+            }
+            if !matches_pending { return .StaleDropped }
+            a.pending = .None
+            .Failed { project_dir: req_project_dir.clone(), request_id, reason: reason.clone() }
+        }
+    }
+}
+
+pub fn AudioSynthState.set_notice(mut a: AudioSynthState, move notice: Option<str>) {
+    if notice is .Some(_) { a.last_error = .None }
+    a.last_notice = move notice
+}
+
+pub fn AudioSynthState.set_error(mut a: AudioSynthState, move err: Option<str>) {
+    if err is .Some(_) { a.last_notice = .None }
+    a.last_error = move err
+}
+
+pub fn AudioSynthState.clear_for_project_switch(mut a: AudioSynthState) {
+    a.pending = .None
+    a.last_notice = .None
+    a.last_error = .None
+}
+
+/// Discovers sorted, validated `audio_synth` tool IDs from a `GET /v1/plugins` JSON payload,
+/// rejecting traversal/control characters and capping at `MAX_CATALOG_AUDIO_SYNTH_TOOLS`.
+pub fn discover_audio_synth_tool_ids(plugins_json: str) -> Vec<str> fails { zonda.client.ClientError } {
+    let tools = parse_media_tools_from_plugins_json(plugins_json)?
+    let ids: Vec<str> = []
+    for t in tools {
+        if ids.len() >= MAX_CATALOG_AUDIO_SYNTH_TOOLS { break }
+        if t.kind != "audio_synth" { continue }
+        let ok = try validate_doc_identifier(t.id, "audio_synth.tool_id")
+        if ok is .Ok(_) && !t.id.contains("..") && !ids.contains(t.id) {
+            ids.push(t.id.clone())
+        }
+    }
+    ids.sort()
+    move ids
+}
+
+/// Constructs and validates an `AudioSynthRequest` from an active Copy Doc, matching
+/// `build_copy_doc_audio_synth_request` in `crates/zonda-ui/src/copy_doc_editor.rs`.
+pub fn build_copy_doc_audio_synth_request(
+    project: zonda.doc.Project,
+    active_deliverable_id: Option<str>,
+    active_copy_doc_id: Option<str>,
+    is_dirty: bool,
+    draft_content: str,
+    fallback_language: str,
+    tool_id: Option<str>,
+    voice_id: Option<str>,
+    speed: Option<f32>,
+) -> Result<AudioSynthRequest, str> {
+    let .Some(deliv_id) = active_deliverable_id else { return .Err("copy-doc-err-no-active-doc") }
+    let .Some(copy_doc_id) = active_copy_doc_id else { return .Err("copy-doc-err-no-active-doc") }
+    let .Some(deliv) = project.deliverables.get_view(deliv_id) else {
+        return .Err("copy-doc-err-deliverable-not-found")
+    }
+    let found: Option<zonda.doc.CopyDoc> = .None
+    for d in deliv.copy_docs {
+        if d.id == copy_doc_id { found = .Some(d.clone()); break }
+    }
+    let .Some(doc) = move found else { return .Err("copy-doc-err-no-active-doc") }
+
+    let (text, copy_doc_path): (Option<str>, Option<str>) = if is_dirty {
+        (.Some(draft_content.clone()), .None)
+    } else {
+        (.None, .Some(doc.path.clone()))
+    }
+
+    let language = if doc.language is .Some(tag) && !tag.trim().is_empty() {
+        "${tag.trim()}"
+    } else {
+        fallback_language.clone()
+    }
+    let lang_ok = try zonda.doc.validate_bcp47_language_tag(language)
+    if lang_ok is .Err(_) {
+        return .Err("copy-doc-err-invalid-language")
+    }
+
+    let is_timed = project.compositions.get_view(deliv.composition_id) is .Some(c) && c.body is .Timed { .. }
+    let (out_deliv, out_track, out_start): (Option<str>, Option<str>, Option<i64>) = if is_timed {
+        (.Some(deliv.id.clone()), .None, .Some(0i64))
+    } else {
+        (.None, .None, .None)
+    }
+
+    let req = AudioSynthRequest {
+        text: move text
+        copy_doc_path: move copy_doc_path
+        language: move language
+        tool_id: tool_id.clone()
+        voice_id: voice_id.clone()
+        speed
+        deliverable_id: move out_deliv
+        track_id: move out_track
+        timeline_start_ticks: move out_start
+    }
+    let valid = try req.validate()
+    if valid is .Err(_) {
+        return .Err("copy-doc-err-invalid-voiceover-request")
+    }
+    .Ok(move req)
+}
+
+// --- Background Removal (`matte_segment`) Types & Helpers ---
+
+/// How a completed `matte_segment` cutout asset should be applied to the Project document.
+@derive(Copy, Eq, Show)
+pub enum MatteApplyMode {
+    ImportOnly
+    ReplaceLayerAsset
+    AddLayerAbove
+}
+
+pub fn MatteApplyMode.as_str(m: MatteApplyMode) -> str {
+    match m {
+        .ImportOnly => "import_only"
+        .ReplaceLayerAsset => "replace_layer_asset"
+        .AddLayerAbove => "add_layer_above"
+    }
+}
+
+/// Optional normalized foreground subject hint in `[0.0, 1.0]` image coordinates.
+@derive(Copy, Show)
+pub enum MatteForegroundHint {
+    Point { x: f64, y: f64 }
+    Box { x: f64, y: f64, width: f64, height: f64 }
+}
+
+priv fn validate_unit_coord(v: f64, field: str) fails { zonda.client.ClientError } {
+    if !std.f64.is_finite(v) || v < 0.0 || v > 1.0 {
+        fail bad_field(field, "normalized coordinate must be finite and within [0.0, 1.0]")
+    }
+}
+
+pub fn MatteForegroundHint.validate(h: MatteForegroundHint) fails { zonda.client.ClientError } {
+    match h {
+        .Point { x, y } => {
+            validate_unit_coord(x, "foreground_hint.x")?
+            validate_unit_coord(y, "foreground_hint.y")?
+        }
+        .Box { x, y, width, height } => {
+            validate_unit_coord(x, "foreground_hint.x")?
+            validate_unit_coord(y, "foreground_hint.y")?
+            if !std.f64.is_finite(width) || width <= 0.0 || width > 1.0 || width > 1.0 - x {
+                fail bad_field("foreground_hint.width", "invalid normalized box width")
+            }
+            if !std.f64.is_finite(height) || height <= 0.0 || height > 1.0 || height > 1.0 - y {
+                fail bad_field("foreground_hint.height", "invalid normalized box height")
+            }
+        }
+    }
+}
+
+/// Typed request parameters for running a `matte_segment` background removal Media Tool.
+@derive(Show)
+pub struct MatteSegmentRequest {
+    pub asset_id: Option<str> = .None
+    pub composition_id: Option<str> = .None
+    pub page_id: Option<str> = .None
+    pub layer_id: Option<str> = .None
+    pub tool_id: Option<str> = .None
+    pub foreground_hint: Option<MatteForegroundHint> = .None
+    pub apply_mode: MatteApplyMode = .ImportOnly
+}
+
+priv fn validate_matte_id(id: str, field: str) fails { zonda.client.ClientError } {
+    validate_doc_identifier(id, field)?
+    if id.contains("..") { fail bad_field(field, "identifier cannot contain traversal segments") }
+}
+
+pub fn MatteSegmentRequest.validate(r: MatteSegmentRequest) fails { zonda.client.ClientError } {
+    if r.asset_id is .None && r.layer_id is .None {
+        fail bad_field("matte_segment.target", "at least one of asset_id or layer_id must be specified")
+    }
+    if r.asset_id is .Some(id) { validate_matte_id(id, "matte_segment.asset_id")? }
+    if r.composition_id is .Some(id) { validate_matte_id(id, "matte_segment.composition_id")? }
+    if r.page_id is .Some(id) { validate_matte_id(id, "matte_segment.page_id")? }
+    if r.layer_id is .Some(id) { validate_matte_id(id, "matte_segment.layer_id")? }
+    if r.tool_id is .Some(id) { validate_matte_id(id, "matte_segment.tool_id")? }
+    if r.foreground_hint is .Some(hint) { hint.validate()? }
+    if r.apply_mode is .ReplaceLayerAsset | .AddLayerAbove && r.layer_id is .None {
+        fail bad_field("matte_segment.layer_id", "layer_id is required for replace_layer_asset and add_layer_above")
+    }
+}
+
+/// Mirrors `ShellState::has_matte_segment_tool` (`crates/zonda-ui/src/shell.rs:4977-4983`).
+pub fn has_matte_segment_tool(desk: zonda_ui.Desk) -> bool {
+    desk.is_command_enabled(PALETTE_CMD_REMOVE_BACKGROUND_ID)
+}
+
+/// Mirrors `ShellState::has_active_matte_segment_job` (`crates/zonda-ui/src/shell.rs:4985-4992`).
+pub fn is_matte_segment_job_active(in_flight: bool, jobs: zonda_ui.panels.providers.MediaJobsState) -> bool {
+    if in_flight { return true }
+    for j in jobs.active_jobs() {
+        if j.tool_kind == "matte_segment" { return true }
+    }
+    false
+}
+
+// --- Daemon Route / Body Builders & Strict JSON Decoders ---
+
+priv fn config_dir_field(config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    match config_dir {
+        .Some(dir) => {
+            zonda.client.validate_no_traversal(dir)?
+            ",\"config_dir\":${zonda_ui.json_text(dir)}"
+        }
+        .None => ""
+    }
+}
+
+/// Builds `GET /v1/plugins` with validated `project` and `config_dir` query parameters.
+pub fn plugins_route(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let params: Vec<(str, str)> = []
+    if project_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        params.push(("project", dir.clone()))
+    }
+    if config_dir is .Some(cfg) {
+        zonda.client.validate_no_traversal(cfg)?
+        params.push(("config_dir", cfg.clone()))
+    }
+    if params.is_empty() { "/v1/plugins" }
+    else { zonda.client.build_query_route("/v1/plugins", params)? }
+}
+
+/// Parses `GET /v1/plugins` JSON and extracts declarative `MediaToolSummary` records.
+pub fn parse_media_tools_from_plugins_json(text: str) -> Vec<MediaToolSummary> fails { zonda.client.ClientError } {
+    try { read_media_tools_from_plugins(std.json.Cursor.new(text))? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid plugins response" }
+    }
+}
+
+priv fn read_media_tools_from_plugins(cur: std.json.Cursor) -> Vec<MediaToolSummary> fails { std.json.Bad } {
+    let out: Vec<MediaToolSummary> = []
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("media_tools") {
+            let arr = f.value
+            while arr.next_elem()? is .Some(entry) {
+                if read_plugin_media_tool_entry(entry)? is .Some(summary) {
+                    out.push(move summary)
+                }
+            }
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    move out
+}
+
+priv fn read_plugin_media_tool_entry(cur: std.json.Cursor) -> Option<MediaToolSummary> fails { std.json.Bad } {
+    let iter = cur
+    let result: Option<MediaToolSummary> = .None
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("tool") {
+            let tool = f.value
+            let id: Option<str> = .None
+            let name: Option<str> = .None
+            let kind: Option<str> = .None
+            let backend_kind = "subprocess"
+            while tool.next_field()? is .Some(tf) {
+                if tf.key_eq("id") { id = .Some(tf.value.as_str()?) }
+                else if tf.key_eq("name") { name = .Some(tf.value.as_str()?) }
+                else if tf.key_eq("kind") { kind = .Some(tf.value.as_str()?) }
+                else if tf.key_eq("backend") {
+                    if tf.value.kind()? is .Null {
+                        let _ = tf.value.raw()?
+                    } else {
+                        let bk = tf.value
+                        while bk.next_field()? is .Some(bf) {
+                            if bf.key_eq("type") { backend_kind = bf.value.as_str()? }
+                            else { let _ = bf.value.raw()? }
+                        }
+                    }
+                } else {
+                    let _ = tf.value.raw()?
+                }
+            }
+            if id is .Some(i) && name is .Some(n) && kind is .Some(k) {
+                result = .Some(MediaToolSummary { id: move i, name: move n, kind: move k, backend_kind })
+            }
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    move result
+}
+
+/// Encodes an `ImageGenRequest` JSON object (omitting `None` / empty fields to match Rust `serde`).
+pub fn encode_image_gen_request(r: ImageGenRequest) -> str {
+    let out = "{\"prompt\":${zonda_ui.json_text(r.prompt)}"
+    if r.tool_id is .Some(tid) { out.push(",\"tool_id\":${zonda_ui.json_text(tid)}") }
+    if r.negative_prompt is .Some(neg) { out.push(",\"negative_prompt\":${zonda_ui.json_text(neg)}") }
+    if r.width is .Some(w) { out.push(",\"width\":$w") }
+    if r.height is .Some(h) { out.push(",\"height\":$h") }
+    if r.aspect_ratio is .Some(ar) { out.push(",\"aspect_ratio\":${zonda_ui.json_text(ar)}") }
+    if r.seed is .Some(sd) { out.push(",\"seed\":$sd") }
+    if !r.reference_asset_ids.is_empty() {
+        out.push(",\"reference_asset_ids\":[")
+        for i in 0u64..r.reference_asset_ids.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(zonda_ui.json_text(r.reference_asset_ids[i]))
+        }
+        out.push("]")
+    }
+    if r.placement is .Some(p) {
+        out.push(",\"placement\":{\"deliverable_id\":${zonda_ui.json_text(p.deliverable_id)},\"page_index\":${p.page_index}")
+        if p.layer_name is .Some(ln) { out.push(",\"layer_name\":${zonda_ui.json_text(ln)}") }
+        out.push("}")
+    }
+    out.push("}")
+    move out
+}
+
+/// Builds the JSON request body for `POST /v1/media-jobs/image-gen`.
+pub fn image_gen_start_body(project_dir: str, req: ImageGenRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    req.validate()?
+    let cfg = config_dir_field(config_dir)?
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"request\":${encode_image_gen_request(req)}$cfg}"
+}
+
+/// Builds the JSON request body for `POST /v1/media-jobs/video-gen` (request fields flattened at top level).
+pub fn video_gen_start_body(project_dir: str, req: VideoGenRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    req.validate()?
+    let cfg = config_dir_field(config_dir)?
+    let out = "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"prompt\":${zonda_ui.json_text(req.prompt)}"
+    if req.tool_id is .Some(v) { out.push(",\"tool_id\":${zonda_ui.json_text(v)}") }
+    if req.reference_image_asset_id is .Some(v) { out.push(",\"reference_image_asset_id\":${zonda_ui.json_text(v)}") }
+    if req.end_frame_asset_id is .Some(v) { out.push(",\"end_frame_asset_id\":${zonda_ui.json_text(v)}") }
+    if req.aspect_ratio is .Some(v) { out.push(",\"aspect_ratio\":${zonda_ui.json_text(v)}") }
+    if req.duration_secs is .Some(v) { out.push(",\"duration_secs\":$v") }
+    if req.seed is .Some(v) { out.push(",\"seed\":$v") }
+    if req.deliverable_id is .Some(v) { out.push(",\"deliverable_id\":${zonda_ui.json_text(v)}") }
+    if req.track_id is .Some(v) { out.push(",\"track_id\":${zonda_ui.json_text(v)}") }
+    if req.timeline_start_ticks is .Some(v) { out.push(",\"timeline_start_ticks\":$v") }
+    out.push("$cfg}")
+    move out
+}
+
+/// Encodes an `AudioSynthRequest` JSON object.
+pub fn encode_audio_synth_request(req: AudioSynthRequest) -> str {
+    let out = "{\"language\":${zonda_ui.json_text(req.language)}"
+    if req.text is .Some(v) { out.push(",\"text\":${zonda_ui.json_text(v)}") }
+    if req.copy_doc_path is .Some(v) { out.push(",\"copy_doc_path\":${zonda_ui.json_text(v)}") }
+    if req.tool_id is .Some(v) { out.push(",\"tool_id\":${zonda_ui.json_text(v)}") }
+    if req.voice_id is .Some(v) { out.push(",\"voice_id\":${zonda_ui.json_text(v)}") }
+    if req.speed is .Some(v) { out.push(",\"speed\":$v") }
+    if req.deliverable_id is .Some(v) { out.push(",\"deliverable_id\":${zonda_ui.json_text(v)}") }
+    if req.track_id is .Some(v) { out.push(",\"track_id\":${zonda_ui.json_text(v)}") }
+    if req.timeline_start_ticks is .Some(v) { out.push(",\"timeline_start_ticks\":$v") }
+    out.push("}")
+    move out
+}
+
+/// Builds the JSON request body for `POST /v1/media-tools/audio-synth`.
+pub fn audio_synth_body(project_dir: str, req: AudioSynthRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    req.validate()?
+    let cfg = config_dir_field(config_dir)?
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"request\":${encode_audio_synth_request(req)}$cfg}"
+}
+
+/// Builds the JSON request body for `POST /v1/media-jobs/matte-segment`.
+pub fn matte_segment_start_body(project_dir: str, req: MatteSegmentRequest, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    req.validate()?
+    let cfg = config_dir_field(config_dir)?
+    let out = "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"apply_mode\":${zonda_ui.json_text(req.apply_mode.as_str())}"
+    if req.asset_id is .Some(v) { out.push(",\"asset_id\":${zonda_ui.json_text(v)}") }
+    if req.composition_id is .Some(v) { out.push(",\"composition_id\":${zonda_ui.json_text(v)}") }
+    if req.page_id is .Some(v) { out.push(",\"page_id\":${zonda_ui.json_text(v)}") }
+    if req.layer_id is .Some(v) { out.push(",\"layer_id\":${zonda_ui.json_text(v)}") }
+    if req.tool_id is .Some(v) { out.push(",\"tool_id\":${zonda_ui.json_text(v)}") }
+    if req.foreground_hint is .Some(hint) {
+        match hint {
+            .Point { x, y } => out.push(",\"foreground_hint\":{\"kind\":\"point\",\"x\":$x,\"y\":$y}")
+            .Box { x, y, width, height } => out.push(",\"foreground_hint\":{\"kind\":\"box\",\"x\":$x,\"y\":$y,\"width\":$width,\"height\":$height}")
+        }
+    }
+    out.push("$cfg}")
+    move out
+}
+
+/// Strictly decodes `MediaJobEnvelope` / `MediaJobSingleEnvelope` / `MediaJobResponseEnvelope`
+/// returned by `/v1/media-jobs/image-gen`, `/v1/media-jobs/video-gen`, and
+/// `/v1/media-jobs/matte-segment`, rejecting unknown fields and missing required fields.
+pub fn decode_media_job_envelope(text: str) -> (str, zonda_ui.panels.providers.MediaJobRecord) fails { zonda.client.ClientError } {
+    try { read_media_job_envelope(std.json.Cursor.new(text))? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid media job envelope" }
+        std.Malformed { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid UTF-8 in media job envelope" }
+        err => fail err
+    }
+}
+
+priv fn read_media_job_envelope(cur: std.json.Cursor) -> (str, zonda_ui.panels.providers.MediaJobRecord) fails { std.json.Bad, std.Malformed, zonda.client.ClientError } {
+    let project_dir: Option<str> = .None
+    let job: Option<zonda_ui.panels.providers.MediaJobRecord> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") {
+            project_dir = .Some(f.value.as_str()?)
+        } else if f.key_eq("job") {
+            let raw = std.text.from_utf8_slice(f.value.raw()?)?
+            job = .Some(zonda_ui.panels.providers.decode_media_job(raw)?)
+        } else if f.key_eq("video_result") {
+            if f.value.kind()? is .Null {
+                let _ = f.value.raw()?
+            } else {
+                let _ = read_video_gen_result(f.value)?
+            }
+        } else {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field in media job envelope" }
+        }
+    }
+    let .Some(pd) = project_dir else {
+        fail zonda.client.ClientError.MalformedJson { detail: "media job envelope missing project_dir" }
+    }
+    let .Some(rec) = move job else {
+        fail zonda.client.ClientError.MalformedJson { detail: "media job envelope missing job" }
+    }
+    (move pd, move rec)
+}
+
+priv fn read_video_gen_result(cur: std.json.Cursor) -> VideoGenResult fails { std.json.Bad, zonda.client.ClientError } {
+    let job_id: Option<str> = .None
+    let asset_id: Option<str> = .None
+    let relative_path: Option<str> = .None
+    let duration_ticks: Option<i64> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let frame_rate: Option<WireFrameRate> = .None
+    let has_audio: Option<bool> = .None
+    let clip_id: Option<str> = .None
+    let audio_clip_id: Option<str> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("job_id") { job_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("asset_id") { asset_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("relative_path") { relative_path = .Some(f.value.as_str()?) }
+        else if f.key_eq("duration_ticks") { duration_ticks = .Some(f.value.as_i64()?) }
+        else if f.key_eq("width") {
+            let v = f.value.as_u64()?
+            if v > 4_294_967_295u64 { fail zonda.client.ClientError.MalformedJson { detail: "video_result width overflow" } }
+            width = .Some(v.to_u32())
+        } else if f.key_eq("height") {
+            let v = f.value.as_u64()?
+            if v > 4_294_967_295u64 { fail zonda.client.ClientError.MalformedJson { detail: "video_result height overflow" } }
+            height = .Some(v.to_u32())
+        } else if f.key_eq("frame_rate") {
+            frame_rate = .Some(read_wire_frame_rate(f.value)?)
+        } else if f.key_eq("has_audio") {
+            has_audio = .Some(f.value.as_bool()?)
+        } else if f.key_eq("clip_id") {
+            if f.value.kind()? is .Null { let _ = f.value.raw()? } else { clip_id = .Some(f.value.as_str()?) }
+        } else if f.key_eq("audio_clip_id") {
+            if f.value.kind()? is .Null { let _ = f.value.raw()? } else { audio_clip_id = .Some(f.value.as_str()?) }
+        } else {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field in video_result" }
+        }
+    }
+    let .Some(jid) = job_id else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing job_id" } }
+    let .Some(aid) = asset_id else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing asset_id" } }
+    let .Some(rp) = relative_path else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing relative_path" } }
+    let .Some(dur) = duration_ticks else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing duration_ticks" } }
+    let .Some(w) = width else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing width" } }
+    let .Some(h) = height else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing height" } }
+    let .Some(fr) = frame_rate else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing frame_rate" } }
+    let .Some(ha) = has_audio else { fail zonda.client.ClientError.MalformedJson { detail: "video_result missing has_audio" } }
+    VideoGenResult {
+        job_id: move jid, asset_id: move aid, relative_path: move rp, duration_ticks: dur
+        width: w, height: h, frame_rate: fr, has_audio: ha, clip_id: move clip_id, audio_clip_id: move audio_clip_id
+    }
+}
+
+priv fn read_wire_frame_rate(cur: std.json.Cursor) -> WireFrameRate fails { std.json.Bad, zonda.client.ClientError } {
+    let num: Option<u32> = .None
+    let den: Option<u32> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("num") {
+            let v = f.value.as_u64()?
+            if v > 4_294_967_295u64 { fail zonda.client.ClientError.MalformedJson { detail: "frame_rate.num overflow" } }
+            num = .Some(v.to_u32())
+        } else if f.key_eq("den") {
+            let v = f.value.as_u64()?
+            if v > 4_294_967_295u64 { fail zonda.client.ClientError.MalformedJson { detail: "frame_rate.den overflow" } }
+            den = .Some(v.to_u32())
+        } else {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field in frame_rate" }
+        }
+    }
+    let .Some(n) = num else { fail zonda.client.ClientError.MalformedJson { detail: "frame_rate missing num" } }
+    let .Some(d) = den else { fail zonda.client.ClientError.MalformedJson { detail: "frame_rate missing den" } }
+    if n == 0u32 || d == 0u32 { fail zonda.client.ClientError.MalformedJson { detail: "frame_rate must be positive" } }
+    WireFrameRate { num: n, den: d }
+}
+
+/// Strictly decodes `AudioSynthResponse` returned by `POST /v1/media-tools/audio-synth`,
+/// rejecting unknown fields and missing required fields.
+pub fn decode_audio_synth_response(text: str) -> AudioSynthResponse fails { zonda.client.ClientError } {
+    try { read_audio_synth_response(std.json.Cursor.new(text))? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid audio_synth response" }
+        std.Malformed { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid UTF-8 in audio_synth response" }
+        err => fail err
+    }
+}
+
+priv fn read_audio_synth_response(cur: std.json.Cursor) -> AudioSynthResponse fails { std.json.Bad, std.Malformed, zonda.client.ClientError } {
+    let project_dir: Option<str> = .None
+    let result: Option<AudioSynthResult> = .None
+    let base_revision: Option<u64> = .None
+    let revision: Option<u64> = .None
+    let diff_json: Option<str> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") { project_dir = .Some(f.value.as_str()?) }
+        else if f.key_eq("result") { result = .Some(read_audio_synth_result(f.value)?) }
+        else if f.key_eq("base_revision") { base_revision = .Some(f.value.as_u64()?) }
+        else if f.key_eq("revision") { revision = .Some(f.value.as_u64()?) }
+        else if f.key_eq("diff") { diff_json = .Some(std.text.from_utf8_slice(f.value.raw()?)?) }
+        else { fail zonda.client.ClientError.MalformedJson { detail: "unknown field in audio_synth response" } }
+    }
+    let .Some(pd) = project_dir else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth response missing project_dir" } }
+    let .Some(res) = move result else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth response missing result" } }
+    let .Some(br) = base_revision else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth response missing base_revision" } }
+    let .Some(rev) = revision else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth response missing revision" } }
+    let .Some(dj) = diff_json else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth response missing diff" } }
+    AudioSynthResponse { project_dir: move pd, result: move res, base_revision: br, revision: rev, diff_json: move dj }
+}
+
+priv fn read_audio_synth_result(cur: std.json.Cursor) -> AudioSynthResult fails { std.json.Bad, zonda.client.ClientError } {
+    let job_id: Option<str> = .None
+    let tool_id: Option<str> = .None
+    let asset_id: Option<str> = .None
+    let relative_path: Option<str> = .None
+    let duration_ticks: Option<i64> = .None
+    let deliverable_id: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let clip_id: Option<str> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("job_id") { job_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("tool_id") { tool_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("asset_id") { asset_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("relative_path") { relative_path = .Some(f.value.as_str()?) }
+        else if f.key_eq("duration_ticks") { duration_ticks = .Some(f.value.as_i64()?) }
+        else if f.key_eq("deliverable_id") {
+            if f.value.kind()? is .Null { let _ = f.value.raw()? } else { deliverable_id = .Some(f.value.as_str()?) }
+        } else if f.key_eq("composition_id") {
+            if f.value.kind()? is .Null { let _ = f.value.raw()? } else { composition_id = .Some(f.value.as_str()?) }
+        } else if f.key_eq("track_id") {
+            if f.value.kind()? is .Null { let _ = f.value.raw()? } else { track_id = .Some(f.value.as_str()?) }
+        } else if f.key_eq("clip_id") {
+            if f.value.kind()? is .Null { let _ = f.value.raw()? } else { clip_id = .Some(f.value.as_str()?) }
+        } else {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field in audio_synth result" }
+        }
+    }
+    let .Some(jid) = job_id else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth result missing job_id" } }
+    let .Some(tid) = tool_id else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth result missing tool_id" } }
+    let .Some(aid) = asset_id else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth result missing asset_id" } }
+    let .Some(rp) = relative_path else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth result missing relative_path" } }
+    let .Some(dur) = duration_ticks else { fail zonda.client.ClientError.MalformedJson { detail: "audio_synth result missing duration_ticks" } }
+    let out = AudioSynthResult {
+        job_id: move jid, tool_id: move tid, asset_id: move aid, relative_path: move rp, duration_ticks: dur
+        deliverable_id: move deliverable_id, composition_id: move composition_id, track_id: move track_id, clip_id: move clip_id
+    }
+    out.validate()?
+    move out
+}

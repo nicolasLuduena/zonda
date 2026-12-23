@@ -1,0 +1,1051 @@
+/// Secret scrubbing for chat turns, streaming agent events, permission requests, session configs,
+/// and ACP errors, ported from `crates/zondad/src/chat.rs` (lines 1550-1975).
+///
+/// Under the S5b contract (external MCP dropped per #210), every stored user secret in
+/// `<config_dir>/secrets.json` with byte length `>= MIN_SCRUBBED_SECRET_BYTES` (4) is scrubbed
+/// from chat streams, live snapshots, API errors, and persisted chats.
+namespace zondad
+
+/// Merges a session's active secrets with newly resolved secrets so rotated or removed secrets
+/// from an active turn continue to be scrubbed until that turn ends.
+/// Ported from `crates/zondad/src/chat.rs:active_and_resolved_secrets`.
+pub fn active_and_resolved_secrets(active: Vec<str>, resolved: Vec<str>) -> Vec<str> {
+    zonda.redact.merge_secret_lists(active, resolved)
+}
+
+/// Loads all scrubbable user secrets (byte length `>= 4`, plus JSON-escaped variants when distinct)
+/// from `<config_dir>/secrets.json`, returning an empty list if `config_dir` is absent or unreadable.
+pub fn resolve_user_secrets_for_session(config_dir: Option<str>) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(dir) = config_dir else { return [] }
+    zonda.redact.load_scrubbed_user_secrets(dir)
+}
+
+/// Checked loader for daemon secret cache refresh: returns `Loaded { secrets: [] }` when
+/// `config_dir` or `secrets.json` is legitimately absent, and `TransientError` on I/O, permission,
+/// symlink/FIFO, depth, size, or JSON parse failures so callers keep the last known good list.
+pub fn resolve_user_secrets_checked(config_dir: Option<str>) -> zonda.redact.SecretLoadOutcome needs { std.sys.Fs } {
+    let .Some(dir) = config_dir else { return .Loaded { secrets: [] } }
+    zonda.redact.load_scrubbed_user_secrets_checked(dir)
+}
+
+/// Scrubs every human-readable field of `request` while preserving `request_id` and each
+/// option's `option_id` so permission answers continue to route cleanly.
+/// Ported from `crates/zondad/src/chat.rs:scrub_permission_request_secrets`.
+pub fn scrub_permission_request_secrets(mut request: zonda.acp.PermissionRequest, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    zonda.redact.scrub_string_secrets(mut request.tool_call_id, secrets)
+    if request.title is .Some(title) {
+        let clean = title.clone()
+        zonda.redact.scrub_string_secrets(mut clean, secrets)
+        request.title = .Some(clean)
+    }
+    if request.kind is .Some(kind) {
+        let clean = kind.clone()
+        zonda.redact.scrub_string_secrets(mut clean, secrets)
+        request.kind = .Some(clean)
+    }
+    for opt in mut request.options {
+        zonda.redact.scrub_string_secrets(mut opt.name, secrets)
+    }
+}
+
+/// Scrubs every string field inside `config` (option ids, labels, descriptions, current values,
+/// and choice metadata). Ported from `crates/zondad/src/chat.rs:scrub_session_config_secrets`.
+pub fn scrub_session_config_secrets(mut config: zonda.acp.SessionConfigState, secrets: Vec<str>) {
+    if secrets.is_empty() { return }
+    for opt in mut config.options {
+        zonda.redact.scrub_string_secrets(mut opt.id, secrets)
+        zonda.redact.scrub_string_secrets(mut opt.name, secrets)
+        if opt.description is .Some(desc) {
+            let clean = desc.clone()
+            zonda.redact.scrub_string_secrets(mut clean, secrets)
+            opt.description = .Some(clean)
+        }
+        zonda.redact.scrub_string_secrets(mut opt.current_value, secrets)
+        for choice in mut opt.options {
+            zonda.redact.scrub_string_secrets(mut choice.value, secrets)
+            zonda.redact.scrub_string_secrets(mut choice.name, secrets)
+            if choice.description is .Some(desc) {
+                let clean = desc.clone()
+                zonda.redact.scrub_string_secrets(mut clean, secrets)
+                choice.description = .Some(clean)
+            }
+            if choice.group is .Some(grp) {
+                let clean = grp.clone()
+                zonda.redact.scrub_string_secrets(mut clean, secrets)
+                choice.group = .Some(clean)
+            }
+        }
+    }
+}
+
+priv fn is_tool_status_in_progress(status: zonda.acp.ToolCallStatus) -> bool {
+    match status {
+        .Pending | .InProgress => true,
+        .Completed | .Failed | .Cancelled => false,
+    }
+}
+
+priv fn is_tool_update_in_progress(status: Option<zonda.acp.ToolCallStatus>) -> bool {
+    match status {
+        .None => true,
+        .Some(st) => is_tool_status_in_progress(st),
+    }
+}
+
+priv fn hold_back_and_scrub_str(text: str, secrets: Vec<str>) -> str {
+    let held = text.clone()
+    zonda.redact.hold_back_partial_secret(mut held, secrets)
+    zonda.redact.scrub_string_secrets(mut held, secrets)
+    held
+}
+
+priv fn hold_back_and_scrub_json(value: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    let held = zonda.redact.hold_back_json_value(value, secrets)
+    zonda.redact.scrub_json_value(held, secrets)
+}
+
+/// Scrubs non-message ACP events (`ThoughtChunk`, `ToolCall`, `ToolCallUpdate`,
+/// `ConfigOptionsUpdated`, `CurrentModeUpdated`, `TurnFailed`).
+/// While a tool step is in progress (`Pending`/`InProgress` or omitted status), partial secrets
+/// at the end of tool titles/kinds/payloads are held back before redacting complete secrets.
+/// Ported from `crates/zondad/src/chat.rs:scrub_non_message_agent_event`.
+pub fn scrub_non_message_agent_event(event: zonda.acp.AgentEvent, secrets: Vec<str>) -> zonda.acp.AgentEvent {
+    if secrets.is_empty() { return event.clone() }
+    match event {
+        .ThoughtChunk { text } => zonda.acp.AgentEvent.ThoughtChunk {
+            text: zonda.redact.scrub_string(text, secrets),
+        },
+        .ToolCall(step) => {
+            let clean = step.clone()
+            let in_progress = is_tool_status_in_progress(step.status)
+            zonda.redact.scrub_string_secrets(mut clean.tool_call_id, secrets)
+            if in_progress {
+                clean.title = hold_back_and_scrub_str(clean.title, secrets)
+                if clean.kind is .Some(k) {
+                    clean.kind = .Some(hold_back_and_scrub_str(k, secrets))
+                }
+                if clean.raw_input is .Some(v) {
+                    clean.raw_input = .Some(hold_back_and_scrub_json(v, secrets))
+                }
+            } else {
+                zonda.redact.scrub_string_secrets(mut clean.title, secrets)
+                if clean.kind is .Some(k) {
+                    clean.kind = .Some(zonda.redact.scrub_string(k, secrets))
+                }
+                if clean.raw_input is .Some(v) {
+                    clean.raw_input = .Some(zonda.redact.scrub_json_value(v, secrets))
+                }
+            }
+            zonda.acp.AgentEvent.ToolCall(move clean)
+        },
+        .ToolCallUpdate(upd) => {
+            let clean = upd.clone()
+            let in_progress = is_tool_update_in_progress(upd.status)
+            zonda.redact.scrub_string_secrets(mut clean.tool_call_id, secrets)
+            if in_progress {
+                if clean.title is .Some(t) {
+                    clean.title = .Some(hold_back_and_scrub_str(t, secrets))
+                }
+                if clean.raw_output is .Some(v) {
+                    clean.raw_output = .Some(hold_back_and_scrub_json(v, secrets))
+                }
+            } else {
+                if clean.title is .Some(t) {
+                    clean.title = .Some(zonda.redact.scrub_string(t, secrets))
+                }
+                if clean.raw_output is .Some(v) {
+                    clean.raw_output = .Some(zonda.redact.scrub_json_value(v, secrets))
+                }
+            }
+            zonda.acp.AgentEvent.ToolCallUpdate(move clean)
+        },
+        .ConfigOptionsUpdated { config } => {
+            let clean = config.clone()
+            scrub_session_config_secrets(mut clean, secrets)
+            zonda.acp.AgentEvent.ConfigOptionsUpdated { config: move clean }
+        },
+        .CurrentModeUpdated { mode_id } => zonda.acp.AgentEvent.CurrentModeUpdated {
+            mode_id: zonda.redact.scrub_string(mode_id, secrets),
+        },
+        .TurnFailed { error } => zonda.acp.AgentEvent.TurnFailed {
+            error: zonda.redact.scrub_string(error, secrets),
+        },
+        other => other.clone(),
+    }
+}
+
+/// Scrubs user secrets out of agent-supplied error payloads before returning API errors.
+/// Ported from `crates/zondad/src/chat.rs:scrub_acp_error_secrets`.
+pub fn scrub_acp_error_secrets(err: zonda.acp.AcpError, secrets: Vec<str>) -> zonda.acp.AcpError {
+    if secrets.is_empty() { return err.clone() }
+    match err {
+        .RpcError { code, message } => zonda.acp.AcpError.RpcError {
+            code,
+            message: zonda.redact.scrub_string(message, secrets),
+        },
+        .AgentExited { program, detail } => zonda.acp.AcpError.AgentExited {
+            program: program.clone(),
+            detail: zonda.redact.scrub_string(detail, secrets),
+        },
+        .Protocol { reason } => zonda.acp.AcpError.Protocol {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .HostNotFound { reason } => zonda.acp.AcpError.HostNotFound {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .HostRejected { reason } => zonda.acp.AcpError.HostRejected {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .InvalidConfigOption { reason } => zonda.acp.AcpError.InvalidConfigOption {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        .UnknownPermissionRequest { request_id } => zonda.acp.AcpError.UnknownPermissionRequest {
+            request_id: zonda.redact.scrub_string(request_id, secrets),
+        },
+        .PermissionOptionNotOffered { option_id } => zonda.acp.AcpError.PermissionOptionNotOffered {
+            option_id: zonda.redact.scrub_string(option_id, secrets),
+        },
+        .AttachmentRejected { reason } => zonda.acp.AcpError.AttachmentRejected {
+            reason: zonda.redact.scrub_string(reason, secrets),
+        },
+        other => other.clone(),
+    }
+}
+
+priv struct PendingToolHold {
+    title: Option<str> = .None
+    raw_output: Option<std.json.Value> = .None
+}
+
+priv fn str_has_partial_hold(text: str, secrets: Vec<str>) -> bool {
+    let probe = text.clone()
+    zonda.redact.hold_back_partial_secret(mut probe, secrets)
+    probe.len() < text.len()
+}
+
+priv fn json_has_partial_hold(val: std.json.Value, secrets: Vec<str>) -> bool {
+    zonda.redact.hold_back_json_value(val, secrets) != val
+}
+
+priv fn compare_str_asc(a: str, b: str) -> std.Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// Stateful per-turn stream redactor for live WebSocket `AgentEvent` streams.
+///
+/// Holds back partial secrets across consecutive `MessageChunk`, `ThoughtChunk`, and in-progress
+/// `ToolCall`/`ToolCallUpdate` events so a stored secret split across ANY boundary of streaming
+/// chunks never escapes unredacted. Emits exactly one event per non-terminal upstream event
+/// (emitting empty chunks `""` when fully held back) so WebSocket sequence numbers never gap.
+pub struct ChatStreamRedactor {
+    priv secrets: Vec<str>
+    priv message_scrubber: zonda.redact.StreamScrubber
+    priv thought_scrubber: zonda.redact.StreamScrubber
+    priv pending_tools: Map<str, PendingToolHold>
+    priv last_emitted_seq: Option<u64> = .None
+}
+
+pub fn ChatStreamRedactor.new(secrets: Vec<str>) -> ChatStreamRedactor {
+    ChatStreamRedactor {
+        secrets: zonda.redact.normalize_secret_list(secrets),
+        message_scrubber: zonda.redact.StreamScrubber.new(secrets),
+        thought_scrubber: zonda.redact.StreamScrubber.new(secrets),
+        pending_tools: Map.new(),
+        last_emitted_seq: .None,
+    }
+}
+
+/// Returns the union of all active secrets tracked for this turn (including secrets rotated or
+/// removed mid-turn).
+pub fn ChatStreamRedactor.active_secrets(r: ChatStreamRedactor) -> Vec<str> {
+    r.secrets.clone()
+}
+
+/// Processes one incoming `AgentEvent` and returns scrubbed events ready for immediate WebSocket
+/// broadcast:
+/// - Every non-terminal event yields **exactly 1** event (an empty `""` chunk when fully held back)
+///   so upstream sequence numbers remain 1-to-1 and gap-free.
+/// - Terminal events (`TurnCompleted`, `TurnFailed`) flush any held-back message, thought, or
+///   in-progress tool tails BEFORE appending the terminal event itself.
+pub fn ChatStreamRedactor.process(mut r: ChatStreamRedactor, event: zonda.acp.AgentEvent) -> Vec<zonda.acp.AgentEvent> {
+    if r.secrets.is_empty() { return [event.clone()] }
+    match event {
+        .MessageChunk { text } => {
+            let emit = r.message_scrubber.push(text)
+            [zonda.acp.AgentEvent.MessageChunk { text: emit }]
+        },
+        .ThoughtChunk { text } => {
+            let emit = r.thought_scrubber.push(text)
+            [zonda.acp.AgentEvent.ThoughtChunk { text: emit }]
+        },
+        .ToolCall(step) => {
+            if is_tool_status_in_progress(step.status) {
+                if str_has_partial_hold(step.title, r.secrets) {
+                    let hold = r.pending_tools.remove(step.tool_call_id) ?? PendingToolHold {}
+                    hold.title = .Some(step.title.clone())
+                    r.pending_tools.insert(step.tool_call_id.clone(), move hold)
+                }
+            } else {
+                let _ = r.pending_tools.remove(step.tool_call_id)
+            }
+            [scrub_non_message_agent_event(.ToolCall(step.clone()), r.secrets)]
+        },
+        .ToolCallUpdate(upd) => {
+            if is_tool_update_in_progress(upd.status) {
+                let hold = r.pending_tools.remove(upd.tool_call_id) ?? PendingToolHold {}
+                if upd.title is .Some(t) {
+                    if str_has_partial_hold(t, r.secrets) {
+                        hold.title = .Some(t.clone())
+                    } else {
+                        hold.title = .None
+                    }
+                }
+                if upd.raw_output is .Some(v) {
+                    if json_has_partial_hold(v, r.secrets) {
+                        hold.raw_output = .Some(v.clone())
+                    } else {
+                        hold.raw_output = .None
+                    }
+                }
+                if hold.title.is_some() || hold.raw_output.is_some() {
+                    r.pending_tools.insert(upd.tool_call_id.clone(), move hold)
+                }
+                [scrub_non_message_agent_event(.ToolCallUpdate(upd.clone()), r.secrets)]
+            } else {
+                let merged = upd.clone()
+                if r.pending_tools.remove(upd.tool_call_id) is .Some(hold) {
+                    if merged.title.is_none() && hold.title.is_some() {
+                        merged.title = hold.title
+                    }
+                    if merged.raw_output.is_none() && hold.raw_output.is_some() {
+                        merged.raw_output = hold.raw_output
+                    }
+                }
+                [scrub_non_message_agent_event(.ToolCallUpdate(merged), r.secrets)]
+            }
+        },
+        .TurnCompleted { stop_reason } => {
+            let out = r.flush_pending()
+            out.push(zonda.acp.AgentEvent.TurnCompleted { stop_reason })
+            out
+        },
+        .TurnFailed { error } => {
+            let out = r.flush_pending()
+            out.push(zonda.acp.AgentEvent.TurnFailed {
+                error: zonda.redact.scrub_string(error, r.secrets),
+            })
+            out
+        },
+        other => {
+            // Note: do NOT flush `message_scrubber` across a `ToolCall` / `ToolCallUpdate` —
+            // a secret can be split around a tool call (see `acceptance_chat_step_order_persistence`).
+            [scrub_non_message_agent_event(other, r.secrets)]
+        },
+    }
+}
+
+/// Flushes any held-back message, thought, or in-progress tool tails at turn completion/cancellation.
+pub fn ChatStreamRedactor.flush_pending(mut r: ChatStreamRedactor) -> Vec<zonda.acp.AgentEvent> {
+    let out: Vec<zonda.acp.AgentEvent> = []
+    let msg_tail = r.message_scrubber.finish()
+    if !msg_tail.is_empty() {
+        out.push(zonda.acp.AgentEvent.MessageChunk { text: msg_tail })
+    }
+    let thought_tail = r.thought_scrubber.finish()
+    if !thought_tail.is_empty() {
+        out.push(zonda.acp.AgentEvent.ThoughtChunk { text: thought_tail })
+    }
+    if r.pending_tools.len() > 0 {
+        let keys: Vec<str> = []
+        let view = r.pending_tools.keys_view()
+        for i in 0..view.len {
+            keys.push(view[i].clone())
+        }
+        keys.sort_by(compare_str_asc)
+        for tool_id in keys {
+            if r.pending_tools.remove(tool_id) is .Some(hold) {
+                let clean_id = zonda.redact.scrub_string(tool_id, r.secrets)
+                let clean_title: Option<str> = match hold.title {
+                    .Some(t) => .Some(zonda.redact.scrub_string(t, r.secrets)),
+                    .None => .None,
+                }
+                let clean_output: Option<std.json.Value> = match hold.raw_output {
+                    .Some(v) => .Some(zonda.redact.scrub_json_value(v, r.secrets)),
+                    .None => .None,
+                }
+                out.push(zonda.acp.AgentEvent.ToolCallUpdate(zonda.acp.ToolCallUpdate {
+                    tool_call_id: clean_id,
+                    title: clean_title,
+                    status: .None,
+                    raw_output: clean_output,
+                }))
+            }
+        }
+    }
+    out
+}
+
+/// Updates the secret list of an active `ChatStreamRedactor` (unioning old active secrets with
+/// newly resolved secrets so rotated/removed secrets remain scrubbed mid-turn without losing
+/// any buffered partial-secret tails).
+pub fn ChatStreamRedactor.add_secrets(mut r: ChatStreamRedactor, extra: Vec<str>) {
+    if extra.is_empty() { return }
+    let merged = active_and_resolved_secrets(r.secrets, extra)
+    if merged == r.secrets { return }
+    r.secrets = merged
+    r.message_scrubber.add_secrets(extra)
+    r.thought_scrubber.add_secrets(extra)
+}
+
+priv fn decode_permission_request_wire(v: std.json.Value) -> Option<zonda.acp.PermissionRequest> {
+    if !v.is_object() { return .None }
+    let .Some(rid_v) = v.get_view("request_id") else { return .None }
+    let .Some(request_id) = rid_v.as_str() else { return .None }
+    let .Some(tc_v) = v.get_view("tool_call_id") else { return .None }
+    let .Some(tool_call_id) = tc_v.as_str() else { return .None }
+    let title: Option<str> = match v.get_view("title") {
+        .Some(tv) => tv.as_str(),
+        .None => .None,
+    }
+    let kind: Option<str> = match v.get_view("kind") {
+        .Some(kv) => kv.as_str(),
+        .None => .None,
+    }
+    let .Some(opts_v) = v.get_view("options") else { return .None }
+    let options: Vec<zonda.acp.PermissionOption> = []
+    match opts_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let .Some(oid_v) = items[i].get_view("option_id") else { return .None }
+                let .Some(option_id) = oid_v.as_str() else { return .None }
+                let .Some(name_v) = items[i].get_view("name") else { return .None }
+                let .Some(name) = name_v.as_str() else { return .None }
+                let .Some(kind_v) = items[i].get_view("kind") else { return .None }
+                let .Some(kind_str) = kind_v.as_str() else { return .None }
+                let opt_kind: zonda.acp.PermissionOptionKind = match kind_str {
+                    "allow_once" => .AllowOnce,
+                    "allow_always" => .AllowAlways,
+                    "reject_once" => .RejectOnce,
+                    "reject_always" => .RejectAlways,
+                    _ => return .None,
+                }
+                options.push(zonda.acp.PermissionOption { option_id, name, kind: opt_kind })
+            }
+        },
+        _ => return .None,
+    }
+    .Some(zonda.acp.PermissionRequest { request_id, tool_call_id, title, kind, options })
+}
+
+priv fn encode_ws_agent_event(
+    project_dir: str,
+    thread_id: str,
+    turn_id: str,
+    sequence: u64,
+    event: zonda.acp.AgentEvent,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"agent_event\",\"project_dir\":")
+    out.push_str(std.json.encode(project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(std.json.encode(thread_id))
+    out.push_str(",\"turn_id\":")
+    out.push_str(std.json.encode(turn_id))
+    out.push_str(",\"sequence\":")
+    out.push_u64(sequence)
+    out.push_str(",\"event\":")
+    out.push_str(event.encode_json())
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Collects the union of `secrets` and every active `ChatStreamRedactor`'s secrets across `redactors`.
+priv fn all_redactor_secrets(secrets: Vec<str>, redactors: Map<str, ChatStreamRedactor>) -> Vec<str> {
+    let combined: Vec<str> = []
+    for s in secrets {
+        if !s.is_empty() { combined.push(s.clone()) }
+    }
+    let keys = redactors.keys_view()
+    for i in 0..keys.len {
+        if redactors.lookup(keys[i]) is .Some(redactor) {
+            for s in redactor.active_secrets() {
+                if !s.is_empty() { combined.push(s.clone()) }
+            }
+        }
+    }
+    zonda.redact.normalize_secret_list(combined)
+}
+
+/// Collects the union of `secrets` and the active secrets of any matching turn/thread in `redactors`
+/// so permission and config events still scrub secrets deleted or rotated mid-turn.
+priv fn effective_secrets_for_thread(
+    secrets: Vec<str>,
+    redactors: Map<str, ChatStreamRedactor>,
+    project_dir: str,
+    thread_id: str,
+    turn_id: Option<str>,
+) -> Vec<str> {
+    let combined: Vec<str> = []
+    for s in secrets {
+        if !s.is_empty() { combined.push(s.clone()) }
+    }
+    if turn_id is .Some(tid) {
+        let exact_key = "$project_dir\u{0000}$thread_id\u{0000}$tid"
+        if redactors.lookup(exact_key) is .Some(redactor) {
+            for s in redactor.active_secrets() {
+                if !s.is_empty() { combined.push(s.clone()) }
+            }
+        }
+    }
+    let prefix = "$project_dir\u{0000}$thread_id\u{0000}"
+    let keys = redactors.keys_view()
+    for i in 0..keys.len {
+        if keys[i].starts_with(prefix) {
+            if redactors.lookup(keys[i]) is .Some(redactor) {
+                for s in redactor.active_secrets() {
+                    if !s.is_empty() { combined.push(s.clone()) }
+                }
+            }
+        }
+    }
+    zonda.redact.normalize_secret_list(combined)
+}
+
+priv fn fail_closed_ws_frame(payload: [u8], secrets: Vec<str>) -> Vec<Vec<u8>> {
+    [zonda.redact.scrub_raw_bytes_fail_closed(payload, secrets)]
+}
+
+/// Scrubs one WebSocket JSON text payload emitted by the daemon against `secrets` and the
+/// feed's per-turn `redactors`.
+///
+/// - `agent_event`: runs through the turn's stateful [[ChatStreamRedactor]] so secrets split
+///   across consecutive `message_chunk`, `thought_chunk`, or in-progress `tool_call`/`tool_call_update`
+///   frames never escape unredacted, keeping emitted `sequence` numbers strictly monotonic and gap-free.
+/// - `permission_request`: scrubs metadata via [[scrub_permission_request_secrets]] using the union
+///   of `secrets` and the turn's active secrets while preserving `request_id` and `option_id`.
+/// - `chat_session_config_updated`: scrubs `session_config` via [[scrub_session_config_secrets]]
+///   using the union of `secrets` and any active turn's secrets for that thread.
+/// - On any UTF-8, JSON parse (e.g. >126 nesting), or wire decode failure, fails closed by
+///   scrubbing raw text/bytes with both literal and JSON-escaped secret forms.
+/// - Other valid non-chat WebSocket message types pass through unchanged.
+pub fn scrub_ws_event_payload(
+    move payload: Vec<u8>,
+    secrets: Vec<str>,
+    mut redactors: Map<str, ChatStreamRedactor>,
+) -> Vec<Vec<u8>> {
+    if secrets.is_empty() && redactors.len() == 0 {
+        return [payload]
+    }
+    let fallback_secrets = all_redactor_secrets(secrets, redactors)
+    if fallback_secrets.is_empty() {
+        return [payload]
+    }
+    let text_res = try std.text.from_utf8_slice(payload)
+    let .Ok(text) = text_res else { return fail_closed_ws_frame(payload, fallback_secrets) }
+    let parsed_res = try std.json.Value.parse(text)
+    let .Ok(val) = parsed_res else { return fail_closed_ws_frame(payload, fallback_secrets) }
+    let .Some(type_v) = val.get_view("type") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+    let .Some(msg_type) = type_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+
+    match msg_type {
+        "agent_event" => {
+            let .Some(proj_v) = val.get_view("project_dir") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(project_dir) = proj_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(tid_v) = val.get_view("thread_id") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(thread_id) = tid_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(turn_v) = val.get_view("turn_id") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(turn_id) = turn_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(seq_v) = val.get_view("sequence") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(sequence) = seq_v.as_u64() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(ev_v) = val.get_view("event") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let ev_res = try zonda.acp.AgentEvent.decode_json(ev_v.encode())
+            let .Ok(event) = ev_res else {
+                let eff = effective_secrets_for_thread(secrets, redactors, project_dir, thread_id, .Some(turn_id.clone()))
+                return fail_closed_ws_frame(payload, if eff.is_empty() { fallback_secrets } else { eff })
+            }
+
+            let key = "$project_dir\u{0000}$thread_id\u{0000}$turn_id"
+            let redactor = match redactors.remove(key) {
+                .Some(existing) => {
+                    let updated = existing
+                    updated.add_secrets(secrets)
+                    updated
+                },
+                .None => ChatStreamRedactor.new(secrets),
+            }
+            let is_terminal = (event is .TurnCompleted { .. }) || (event is .TurnFailed { .. })
+            let emitted = redactor.process(event)
+            let next_seq = match redactor.last_emitted_seq {
+                .Some(prev) if sequence <= prev => prev + 1,
+                _ => sequence,
+            }
+            let frames: Vec<Vec<u8>> = []
+            for ev in emitted {
+                frames.push(encode_ws_agent_event(project_dir, thread_id, turn_id, next_seq, ev))
+                redactor.last_emitted_seq = .Some(next_seq)
+                next_seq += 1
+            }
+            if !is_terminal {
+                redactors.insert(move key, move redactor)
+            }
+            frames
+        },
+        "permission_request" => {
+            let .Some(proj_v) = val.get_view("project_dir") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(project_dir) = proj_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(tid_v) = val.get_view("thread_id") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(thread_id) = tid_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(turn_v) = val.get_view("turn_id") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(turn_id) = turn_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let eff = effective_secrets_for_thread(secrets, redactors, project_dir, thread_id, .Some(turn_id.clone()))
+            if eff.is_empty() { return [payload] }
+            let .Some(req_v) = val.get_view("request") else { return fail_closed_ws_frame(payload, eff) }
+            let .Some(req) = decode_permission_request_wire(req_v) else { return fail_closed_ws_frame(payload, eff) }
+            scrub_permission_request_secrets(mut req, eff)
+            let ev = PermissionRequestEvent { project_dir, thread_id, turn_id, request: req }
+            [std.bytes.of_str(ev.encode_json())]
+        },
+        "chat_session_config_updated" => {
+            let .Some(proj_v) = val.get_view("project_dir") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(project_dir) = proj_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(tid_v) = val.get_view("thread_id") else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let .Some(thread_id) = tid_v.as_str() else { return fail_closed_ws_frame(payload, fallback_secrets) }
+            let eff = effective_secrets_for_thread(secrets, redactors, project_dir, thread_id, .None)
+            if eff.is_empty() { return [payload] }
+            let .Some(sc_v) = val.get_view("session_config") else { return fail_closed_ws_frame(payload, eff) }
+            let sc_res = try zonda.acp.SessionConfigState.from_json_value(sc_v)
+            let .Ok(sc) = sc_res else { return fail_closed_ws_frame(payload, eff) }
+            let .Some(prefs_v) = val.get_view("preferences") else { return fail_closed_ws_frame(payload, eff) }
+            let prefs = ChatThreadPreferences.from_json_value(prefs_v)
+            let .Some(caps_v) = val.get_view("prompt_capabilities") else { return fail_closed_ws_frame(payload, eff) }
+            let caps_res = try std.json.decode<zonda.acp.PromptCapabilities>(caps_v.encode())
+            let .Ok(caps) = caps_res else { return fail_closed_ws_frame(payload, eff) }
+            scrub_session_config_secrets(mut sc, eff)
+            let ev = ChatSessionConfigUpdatedEvent {
+                project_dir,
+                thread_id,
+                session_config: sc,
+                preferences: prefs,
+                prompt_capabilities: caps,
+            }
+            [std.bytes.of_str(ev.encode_json())]
+        },
+        _ => [payload],
+    }
+}
+
+// ---- Proxy HTTP response scrubbing for `/v1/chats/get` and `/v1/chats/list` (H3) ----
+
+priv fn scrub_chat_step_value(
+    step_val: std.json.Value,
+    secrets: Vec<str>,
+    running: bool,
+    held_assistant_len: u64,
+    redactions: Vec<zonda.redact.Redaction>,
+) -> std.json.Value {
+    match step_val {
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let k = keys[i]
+                let v = values[i]
+                let next_v = match k {
+                    "tool_call_id" => match v.as_str() {
+                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                        .None => v.clone(),
+                    },
+                    "title" | "kind" => match v.as_str() {
+                        .Some(s) => {
+                            let clean = s.clone()
+                            if running { zonda.redact.hold_back_partial_secret(mut clean, secrets) }
+                            zonda.redact.scrub_string_secrets(mut clean, secrets)
+                            std.json.Value.Str { value: clean }
+                        },
+                        .None => v.clone(),
+                    },
+                    "raw_input" | "raw_output" => {
+                        let work = if running {
+                            zonda.redact.hold_back_json_value(v, secrets)
+                        } else {
+                            v.clone()
+                        }
+                        zonda.redact.scrub_json_value(work, secrets)
+                    },
+                    "text_offset" => match v.as_u64() {
+                        .Some(orig) => {
+                            let clamped = if running && held_assistant_len < orig { held_assistant_len } else { orig }
+                            let remapped = zonda.redact.offset_after_redaction(redactions, clamped)
+                            std.json.Value.parse("$remapped") ?? v.clone()
+                        },
+                        .None => v.clone(),
+                    },
+                    _ => v.clone(),
+                }
+                obj.push(k, next_v)
+            }
+            obj.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn scrub_chat_turn_value(turn_val: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    match turn_val {
+        .Object { keys, values } => {
+            let running = match turn_val.get_view("status") {
+                .Some(sv) => sv.as_str() == .Some("running"),
+                .None => false,
+            }
+            let assistant = match turn_val.get_view("assistant_text") {
+                .Some(av) => av.as_str() ?? "",
+                .None => "",
+            }
+            if running {
+                zonda.redact.hold_back_partial_secret(mut assistant, secrets)
+            }
+            let held_assistant_len = assistant.len()
+            let redactions = zonda.redact.redact_string_secrets(mut assistant, secrets)
+
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let k = keys[i]
+                let v = values[i]
+                let next_v = match k {
+                    "assistant_text" => if v.as_str().is_some() {
+                        std.json.Value.Str { value: assistant.clone() }
+                    } else {
+                        v.clone()
+                    },
+                    "thought_text" => match v.as_str() {
+                        .Some(s) => {
+                            let clean = s.clone()
+                            if running { zonda.redact.hold_back_partial_secret(mut clean, secrets) }
+                            zonda.redact.scrub_string_secrets(mut clean, secrets)
+                            std.json.Value.Str { value: clean }
+                        },
+                        .None => v.clone(),
+                    },
+                    "error" => match v.as_str() {
+                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                        .None => v.clone(),
+                    },
+                    "steps" => match v {
+                        .List { items } => {
+                            let next_steps: buf<std.json.Value> = std.buf.new()
+                            for j in 0..items.len() {
+                                std.buf.push(mut next_steps, scrub_chat_step_value(items[j], secrets, running, held_assistant_len, redactions))
+                            }
+                            std.json.Value.List { items: move next_steps }
+                        },
+                        _ => v.clone(),
+                    },
+                    _ => v.clone(),
+                }
+                obj.push(k, next_v)
+            }
+            obj.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn scrub_chat_thread_value(thread_val: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    match thread_val {
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let k = keys[i]
+                let v = values[i]
+                let next_v = match k {
+                    "title" => match v.as_str() {
+                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                        .None => v.clone(),
+                    },
+                    "turns" => match v {
+                        .List { items } => {
+                            let next_turns: buf<std.json.Value> = std.buf.new()
+                            for j in 0..items.len() {
+                                std.buf.push(mut next_turns, scrub_chat_turn_value(items[j], secrets))
+                            }
+                            std.json.Value.List { items: move next_turns }
+                        },
+                        _ => v.clone(),
+                    },
+                    _ => v.clone(),
+                }
+                obj.push(k, next_v)
+            }
+            obj.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn scrub_chat_summary_value(summary_val: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    match summary_val {
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let k = keys[i]
+                let v = values[i]
+                let next_v = match k {
+                    "title" => match v.as_str() {
+                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                        .None => v.clone(),
+                    },
+                    _ => v.clone(),
+                }
+                obj.push(k, next_v)
+            }
+            obj.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn scrub_unreadable_chat_value(entry_val: std.json.Value, secrets: Vec<str>) -> std.json.Value {
+    match entry_val {
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let k = keys[i]
+                let v = values[i]
+                let next_v = match k {
+                    "reason" => match v.as_str() {
+                        .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                        .None => v.clone(),
+                    },
+                    _ => v.clone(),
+                }
+                obj.push(k, next_v)
+            }
+            obj.finish()
+        },
+        other => other.clone(),
+    }
+}
+
+/// Scrubs the JSON body of proxied chat HTTP endpoints (`/v1/chats/get`, `/v1/chats/list`,
+/// `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`, `/v1/chats/cancel`) returned
+/// by the Rust daemon (both 2xx JSON payloads and error responses), preserving step `text_offset`
+/// alignment and running-turn partial hold-back, and failing closed on any JSON parse error.
+pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8> {
+    if secrets.is_empty() || body.len == 0 {
+        let copy = std.bytes.Bytes.with_capacity(body.len)
+        copy.push_bytes(body)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let text_res = try std.text.from_utf8_slice(body)
+    let .Ok(text) = text_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, secrets) }
+    let parsed_res = try std.json.Value.parse(text)
+    let .Ok(val) = parsed_res else { return zonda.redact.scrub_raw_bytes_fail_closed(body, secrets) }
+
+    match val {
+        .Object { keys, values } => {
+            if path == "/v1/chats/get" {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count {
+                    let k = keys[i]
+                    let v = values[i]
+                    let next_v = match k {
+                        "thread" => scrub_chat_thread_value(v, secrets),
+                        "error" => match v.as_str() {
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                            .None => zonda.redact.scrub_json_value(v, secrets),
+                        },
+                        _ => v.clone(),
+                    }
+                    obj.push(k, next_v)
+                }
+                std.bytes.of_str(obj.finish().encode())
+            } else if path == "/v1/chats/list" {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count {
+                    let k = keys[i]
+                    let v = values[i]
+                    let next_v = match k {
+                        "threads" => match v {
+                            .List { items } => {
+                                let next_list: buf<std.json.Value> = std.buf.new()
+                                for j in 0..items.len() {
+                                    std.buf.push(mut next_list, scrub_chat_summary_value(items[j], secrets))
+                                }
+                                std.json.Value.List { items: move next_list }
+                            },
+                            _ => v.clone(),
+                        },
+                        "unreadable" => match v {
+                            .List { items } => {
+                                let next_list: buf<std.json.Value> = std.buf.new()
+                                for j in 0..items.len() {
+                                    std.buf.push(mut next_list, scrub_unreadable_chat_value(items[j], secrets))
+                                }
+                                std.json.Value.List { items: move next_list }
+                            },
+                            _ => v.clone(),
+                        },
+                        "error" => match v.as_str() {
+                            .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
+                            .None => zonda.redact.scrub_json_value(v, secrets),
+                        },
+                        _ => v.clone(),
+                    }
+                    obj.push(k, next_v)
+                }
+                std.bytes.of_str(obj.finish().encode())
+            } else if path == "/v1/chats/config" {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count {
+                    let k = keys[i]
+                    let v = values[i]
+                    let next_v = match k {
+                        "session_config" => match (try zonda.acp.SessionConfigState.from_json_value(v)) {
+                            .Ok(sc) => {
+                                scrub_session_config_secrets(mut sc, secrets)
+                                match (try std.json.Value.parse(sc.encode_json())) {
+                                    .Ok(parsed) => parsed,
+                                    .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                                }
+                            },
+                            .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                        },
+                        _ => zonda.redact.scrub_json_value(v, secrets),
+                    }
+                    obj.push(zonda.redact.scrub_string(k, secrets), next_v)
+                }
+                std.bytes.of_str(obj.finish().encode())
+            } else {
+                std.bytes.of_str(zonda.redact.scrub_json_value(val, secrets).encode())
+            }
+        },
+        _ => zonda.redact.scrub_raw_bytes_fail_closed(body, secrets),
+    }
+}
+
+priv fn hex_digit_value(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10u8).to_u64()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10u8).to_u64()) }
+    else { .None }
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body. Returns `.None` if malformed.
+priv fn decode_chunked_body(raw: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let crlf = std.bytes.find(raw, pos, raw.len, b"\r\n")
+        if crlf >= raw.len { return .None }
+        let size_end = std.bytes.find_byte(raw, pos, crlf, ';')
+        let size_len = if size_end < crlf { size_end } else { crlf }
+        let start = pos
+        while start < size_len && (raw[start] == ' ' || raw[start] == '\t') { start += 1 }
+        while size_len > start && (raw[size_len - 1] == ' ' || raw[size_len - 1] == '\t') { size_len -= 1 }
+        if start == size_len { return .None }
+        let chunk_len: u64 = 0
+        for i in start..size_len {
+            let .Some(d) = hex_digit_value(raw[i]) else { return .None }
+            if chunk_len > (std.u64.MAX - d) / 16 { return .None }
+            chunk_len = chunk_len * 16 + d
+        }
+        pos = crlf + 2
+        if chunk_len == 0 {
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        if chunk_len > raw.len - pos { return .None }
+        out.push_bytes(raw[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if pos + 2 > raw.len || raw[pos] != '\r' || raw[pos + 1] != '\n' { return .None }
+        pos += 2
+    }
+}
+
+priv fn header_value_contains_chunked(val: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(val) ?? return false
+    for part in text.split(",") {
+        if part.trim().eq_ignore_ascii_case("chunked") { return true }
+    }
+    false
+}
+
+/// Scrubs a full buffered HTTP/1.1 response from the Rust daemon for `/v1/chats/get` or
+/// `/v1/chats/list`, decoding chunked transfer encoding if present, scrubbing the JSON body,
+/// and rewriting `Content-Length` cleanly. Fails closed if framing or JSON is malformed.
+pub fn scrub_http_chat_response(raw_response: [u8], path: str, secrets: Vec<str>) -> Vec<u8> {
+    if secrets.is_empty() {
+        let copy = std.bytes.Bytes.with_capacity(raw_response.len)
+        copy.push_bytes(raw_response)
+        return std.bytes.Bytes.into_vec(move copy)
+    }
+    let sep = std.bytes.find(raw_response, 0, raw_response.len, b"\r\n\r\n")
+    if sep >= raw_response.len {
+        return zonda.redact.scrub_raw_bytes_fail_closed(raw_response, secrets)
+    }
+    let head = raw_response[0..sep]
+    let raw_body = raw_response[(sep + 4)..raw_response.len]
+
+    let first_crlf = std.bytes.find(head, 0, head.len, b"\r\n")
+    let status_line = if first_crlf < head.len { head[0..first_crlf] } else { head }
+
+    let kept_headers = std.bytes.Bytes.new()
+    let is_chunked = false
+    if first_crlf < head.len {
+        let at = first_crlf + 2
+        while at < head.len {
+            let line_end = std.num.min<u64>(std.bytes.find(head, at, head.len, b"\r\n"), head.len)
+            let colon = std.bytes.find_byte(head, at, line_end, ':')
+            if colon < line_end {
+                let name = head[at..colon]
+                let val = head[(colon + 1)..line_end]
+                if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "transfer-encoding") {
+                    if header_value_contains_chunked(val) { is_chunked = true }
+                } else if !std.bytes.eq_ignore_ascii_case(name, 0, name.len, "content-length")
+                    && !std.bytes.eq_ignore_ascii_case(name, 0, name.len, "connection")
+                {
+                    kept_headers.push_bytes(head[at..line_end])
+                    kept_headers.push_str("\r\n")
+                }
+            }
+            if line_end + 2 >= head.len { break }
+            at = line_end + 2
+        }
+    }
+
+    let decoded_body: Vec<u8> = if is_chunked {
+        match decode_chunked_body(raw_body) {
+            .Some(b) => b,
+            .None => zonda.redact.scrub_raw_bytes_fail_closed(raw_body, secrets),
+        }
+    } else {
+        let copy = std.bytes.Bytes.with_capacity(raw_body.len)
+        copy.push_bytes(raw_body)
+        std.bytes.Bytes.into_vec(move copy)
+    }
+
+    let clean_body = scrub_chat_http_body(path, decoded_body, secrets)
+    let out = std.bytes.Bytes.with_capacity(head.len + clean_body.len() + 64)
+    out.push_bytes(status_line)
+    out.push_str("\r\n")
+    out.push_bytes(kept_headers.view_of())
+    out.push_str("Connection: close\r\nContent-Length: ")
+    out.push_u64(clean_body.len())
+    out.push_str("\r\n\r\n")
+    out.push_bytes(clean_body)
+    std.bytes.Bytes.into_vec(move out)
+}

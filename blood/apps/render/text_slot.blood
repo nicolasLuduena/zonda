@@ -1,87 +1,372 @@
-/// Modular extension slot for Phase 2 R3 (canvas text & animated captions).
-/// R3 implements shaping/rasterization/caching here using the passed `GpuState` (device,
-/// `texture_bgl`, `sampler`, `uniform_bind_group`, `write_layer_uniform`, `scratch`, pipelines)
-/// without rewriting `scene.blood`.
+/// Phase 2 R5 implementation of `TextSlotState`: canvas text layers, animated captions,
+/// project font binding, and GPU text texture caching with protected-set eviction.
 namespace render
 
-@derive(Copy)
+/// Re-exported HarfBuzz/text FFI service bundle needed by text shaping and rasterization.
+pub bundle TextFfi = { text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe }
+
 pub struct TextSlotState {
-    ready: bool = true
+    engine: Option<text.TextEngine> = .None
+    font_cache: text.FontCache
+    project_fonts: text.ProjectFonts
+    cache: TextGpuCache
+    protected_keys: Set<TextCacheKey>
 }
 
-pub fn TextSlotState.new() -> TextSlotState { TextSlotState {} }
+pub fn TextSlotState.new() -> TextSlotState {
+    TextSlotState {
+        engine: .None,
+        font_cache: text.FontCache.new(),
+        project_fonts: text.ProjectFonts.none(),
+        cache: TextGpuCache.new(),
+        protected_keys: Set.new(),
+    }
+}
 
 pub fn TextSlotState.on_device_init(mut _s: TextSlotState, mut _gpu: GpuState) needs { Wgpu, Memory, std.Unsafe } {}
 
-pub fn TextSlotState.release(mut _s: TextSlotState) needs { Wgpu, Memory } {}
+/// Drops all GPU text/caption textures on device release while preserving configured `project_fonts`.
+pub fn TextSlotState.release(mut s: TextSlotState) needs { Wgpu, Memory } {
+    s.cache.clear()
+    s.protected_keys = Set.new()
+}
 
-/// Called once at the start of `prepare_frame_images_from_project` so R3 can collect all text
-/// cache keys referenced by `frame` (including filtered/transition sources) before LRU eviction.
+/// Closes the underlying HarfBuzz text engine handles if initialized.
+pub fn TextSlotState.close_engine(mut s: TextSlotState) needs { text.TextFfi } {
+    if std.mem.take(mut s.engine) is .Some(e) {
+        e.close()
+    }
+}
+
+priv fn TextSlotState.ensure_engine(mut s: TextSlotState) needs { text.TextFfi } {
+    if s.engine.is_some() { return }
+    s.engine = .Some(text.TextEngine.with_project_fonts(s.project_fonts, s.font_cache))
+}
+
+pub fn TextSlotState.cached_count(s: TextSlotState) -> u64 { s.cache.len() }
+pub fn TextSlotState.cached_bytes(s: TextSlotState) -> u64 { s.cache.bytes }
+
+/// Makes `fonts` available to text and captions by family name, next to bundled faces.
+/// Drops cached GPU text textures and returns `true` when `fonts` changed; no-op (`false`) otherwise.
+pub fn TextSlotState.set_project_fonts(
+    mut s: TextSlotState,
+    fonts: text.ProjectFonts,
+    cache: text.FontCache,
+) -> bool needs { Wgpu, text.TextFfi } {
+    if s.project_fonts == fonts { return false }
+    s.project_fonts = fonts.clone()
+    s.font_cache = cache.clone()
+    if std.mem.take(mut s.engine) is .Some(e) {
+        e.close()
+    }
+    s.engine = .Some(text.TextEngine.with_project_fonts(s.project_fonts, s.font_cache))
+    s.cache.clear()
+    true
+}
+
+/// Loads usable font assets from `project` in `project_dir` into the renderer's `FontCache` and
+/// updates the active `TextEngine` if the loaded font set changed.
+pub fn TextSlotState.load_project_fonts(
+    mut s: TextSlotState,
+    project_dir: str,
+    project: zonda.doc.Project,
+) -> bool needs { Wgpu, text.TextFfi, std.sys.Fs } {
+    let fonts = s.font_cache.load(project_dir, project)
+    if s.project_fonts == fonts { return false }
+    s.project_fonts = fonts.clone()
+    if std.mem.take(mut s.engine) is .Some(e) {
+        e.close()
+    }
+    s.engine = .Some(text.TextEngine.with_project_fonts(fonts, s.font_cache))
+    s.cache.clear()
+    true
+}
+
+pub fn TextSlotState.shape_text(
+    mut s: TextSlotState,
+    layer: EvaluatedTextLayer,
+) -> text.TextLayoutMetrics needs { text.TextFfi } fails { RenderError } {
+    let _ = validate_text_layer(layer)?
+    s.ensure_engine()
+    let .Some(e) = std.mem.take(mut s.engine) else {
+        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
+    }
+    let res = try e.shape_text_layer(layer.to_text_layer())
+    s.engine = .Some(move e)
+    match res {
+        .Ok(m) => m,
+        .Err(err) => fail map_text_error(err),
+    }
+}
+
+pub fn TextSlotState.shape_caption(
+    mut s: TextSlotState,
+    layer: EvaluatedCaptionLayer,
+) -> text.TextLayoutMetrics needs { text.TextFfi } fails { RenderError } {
+    let doc_layer = layer.to_doc()
+    s.ensure_engine()
+    let .Some(e) = std.mem.take(mut s.engine) else {
+        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
+    }
+    let res = try shape_caption_layer_with_engine(mut e, doc_layer)
+    s.engine = .Some(move e)
+    res?
+}
+
+pub fn TextSlotState.measure_caption(
+    mut s: TextSlotState,
+    layer: EvaluatedCaptionLayer,
+) -> zonda.doc.TextMeasurement needs { text.TextFfi } fails { RenderError } {
+    let doc_layer = layer.to_doc()
+    s.ensure_engine()
+    let .Some(e) = std.mem.take(mut s.engine) else {
+        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
+    }
+    let res = try measure_caption_with_engine(mut e, doc_layer)
+    s.engine = .Some(move e)
+    res?
+}
+
+/// Called once at the start of `prepare_frame_images_from_project` to collect all text/caption
+/// cache keys referenced by `frame` (including filtered/transition sources) before cache eviction.
 pub fn TextSlotState.begin_prepare_frame(
-    mut _s: TextSlotState,
+    mut s: TextSlotState,
     frame: EvaluatedFrame,
 ) fails { RenderError } {
     if frame.canvas_width == 0u32 || frame.canvas_height == 0u32 {
         fail RenderError.InvalidDimensions { width: frame.canvas_width, height: frame.canvas_height }
     }
+    s.protected_keys = collect_text_keys(frame.layers)?
 }
 
 pub fn TextSlotState.prepare_text(
-    mut _s: TextSlotState,
-    mut _gpu: GpuState,
-    _queue: u64,
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
     _project_dir: str,
     layer: EvaluatedTextLayer,
-    skip_unimplemented: bool,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if skip_unimplemented { return }
-    fail RenderError.MissingPreparedText { layer_id: layer.layer_id.clone() }
+    _skip_unimplemented: bool,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    let _ = validate_text_layer(layer)?
+    let key = TextCacheKey.from_layer(layer)
+    if s.cache.contains(key) { return }
+
+    s.ensure_engine()
+    let .Some(e) = std.mem.take(mut s.engine) else {
+        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
+    }
+    let max_dim = gpu.max_dim()
+    let rast_res = try e.rasterize_text_layer(layer.to_text_layer(), max_dim)
+    s.engine = .Some(move e)
+    let rasterized = match move rast_res {
+        .Ok(r) => move r,
+        .Err(err) => fail map_text_error(err),
+    }
+    upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, s.protected_keys)?
 }
 
 pub fn TextSlotState.prepare_caption(
-    mut _s: TextSlotState,
-    mut _gpu: GpuState,
-    _queue: u64,
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
     _project_dir: str,
     layer: EvaluatedCaptionLayer,
-    skip_unimplemented: bool,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if skip_unimplemented { return }
-    fail RenderError.MissingPreparedText { layer_id: layer.track_id.clone() }
+    _skip_unimplemented: bool,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    let doc_layer = layer.to_doc()
+    let _ = validate_caption_layer(doc_layer)?
+    let key = TextCacheKey.from_caption_layer(layer)
+    if s.cache.contains(key) { return }
+
+    s.ensure_engine()
+    let .Some(e) = std.mem.take(mut s.engine) else {
+        fail RenderError.InvalidTextLayer { reason: "text engine unavailable" }
+    }
+    let max_dim = gpu.max_dim()
+    let rast_res = try rasterize_caption_layer_with_engine(mut e, doc_layer, max_dim)
+    s.engine = .Some(move e)
+    let rasterized = rast_res?
+    upload_rasterized_text_entry(mut s.cache, mut gpu, queue, move key, move rasterized, s.protected_keys)?
+}
+
+priv fn TextSlotState.prepare_nested_json_source(
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    source_cursor: std.json.Cursor,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    let sk = match (try source_cursor.field("source_kind")) {
+        .Ok(c) => match (try c.as_str()) {
+            .Ok(v) => v,
+            .Err(_) => return,
+        },
+        .Err(_) => return,
+    }
+    if sk == "text" {
+        let tx = parse_text_layer_cursor(source_cursor)?
+        s.prepare_text(mut gpu, queue, "", tx, false)?
+    } else if sk == "caption" {
+        let cp = parse_caption_layer_cursor(source_cursor)?
+        s.prepare_caption(mut gpu, queue, "", cp, false)?
+    }
+}
+
+priv fn TextSlotState.prepare_visual_source_text(
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    src: EvaluatedVisualSource,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    match src {
+        .Text(tx) => s.prepare_text(mut gpu, queue, "", tx, false)?,
+        .Caption(cp) => s.prepare_caption(mut gpu, queue, "", cp, false)?,
+        .Image(_) | .Video(_) | .Shape(_) => {},
+    }
+}
+
+/// Prepares all text and caption layers in `layers` (including nested `Filtered` and `Transition`
+/// structured sources and fallback JSON sources) without requiring a project directory on disk.
+pub fn TextSlotState.prepare_layers(
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    layers: Vec<EvaluatedLayer>,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    s.protected_keys = collect_text_keys(layers)?
+    for layer in layers {
+        match layer {
+            .Text(tx) => s.prepare_text(mut gpu, queue, "", tx, false)?,
+            .Caption(cp) => s.prepare_caption(mut gpu, queue, "", cp, false)?,
+            .Filtered(fl) => {
+                if fl.source is .Some(src) {
+                    s.prepare_visual_source_text(mut gpu, queue, src)?
+                } else if fl.raw_json != "" {
+                    let bytes = std.bytes.of_str(fl.raw_json)
+                    let root = std.json.Cursor.new(bytes.view_of())
+                    if (try root.opt_field("source")) is .Ok(.Some(src)) {
+                        s.prepare_nested_json_source(mut gpu, queue, src)?
+                    }
+                }
+            },
+            .Transition(tr) => {
+                let handled_from = false
+                if tr.from is .Some(fi) {
+                    s.prepare_visual_source_text(mut gpu, queue, fi.source)?
+                    handled_from = true
+                }
+                let handled_to = false
+                if tr.to is .Some(ti) {
+                    s.prepare_visual_source_text(mut gpu, queue, ti.source)?
+                    handled_to = true
+                }
+                if (!handled_from || !handled_to) && tr.raw_json != "" {
+                    let bytes = std.bytes.of_str(tr.raw_json)
+                    let root = std.json.Cursor.new(bytes.view_of())
+                    if !handled_from {
+                        if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
+                            if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
+                                s.prepare_nested_json_source(mut gpu, queue, src)?
+                            }
+                        }
+                    }
+                    if !handled_to {
+                        if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
+                            if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
+                                s.prepare_nested_json_source(mut gpu, queue, src)?
+                            }
+                        }
+                    }
+                }
+            },
+            .Image(_) | .Video(_) | .Shape(_) | .Audio(_) => {},
+        }
+    }
 }
 
 pub fn TextSlotState.draw_text(
-    mut _s: TextSlotState,
-    mut _gpu: GpuState,
-    _queue: u64,
-    _pass: u64,
-    _rgba_pipeline: u64,
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
+    rgba_pipeline: u64,
     layer: EvaluatedTextLayer,
-    _canvas_width: u32,
-    _canvas_height: u32,
-    _params: ViewportDrawParams,
-    _slot_opacity: f32,
-    _srgb_flag: f32,
-    skip_unimplemented: bool,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+    _skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if skip_unimplemented { return }
-    fail RenderError.MissingPreparedText { layer_id: layer.layer_id.clone() }
+    let _ = validate_text_layer(layer)?
+    let key = TextCacheKey.from_layer(layer)
+    let .Some(entry) = s.cache.entries.get_view(key) else {
+        fail RenderError.MissingPreparedText { layer_id: layer.layer_id.clone() }
+    }
+    let .Texture(cached) = entry else { return }
+    let corners = compute_text_quad_ndc(
+        layer.transform,
+        cached.layout_width,
+        cached.layout_height,
+        cached.offset_x,
+        cached.offset_y,
+        cached.width,
+        cached.height,
+        canvas_width,
+        canvas_height,
+        params,
+    )
+    let tint: [f32; 4] = if cached.is_color {
+        [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    } else {
+        [layer.style.color.r, layer.style.color.g, layer.style.color.b, layer.style.color.a]
+    }
+    let flags: [f32; 4] = [std.f32.clamp(layer.opacity * slot_opacity, 0.0f32, 1.0f32), srgb_flag, 0.0f32, 0.0f32]
+    let offset = gpu.write_layer_uniform(queue, corners, tint, flags)
+    let offs: [u32; 1] = [offset]
+    Wgpu.set_pipeline(pass, rgba_pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, cached.bind_group, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }
 
 pub fn TextSlotState.draw_caption(
-    mut _s: TextSlotState,
-    mut _gpu: GpuState,
-    _queue: u64,
-    _pass: u64,
-    _rgba_pipeline: u64,
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    pass: u64,
+    rgba_pipeline: u64,
     layer: EvaluatedCaptionLayer,
-    _canvas_width: u32,
-    _canvas_height: u32,
-    _params: ViewportDrawParams,
-    _slot_opacity: f32,
-    _srgb_flag: f32,
-    skip_unimplemented: bool,
+    canvas_width: u32,
+    canvas_height: u32,
+    params: ViewportDrawParams,
+    slot_opacity: f32,
+    srgb_flag: f32,
+    _skip_unimplemented: bool,
 ) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe } fails { RenderError } {
-    if skip_unimplemented { return }
-    fail RenderError.MissingPreparedText { layer_id: layer.track_id.clone() }
+    let _ = validate_caption_layer(layer.to_doc())?
+    let key = TextCacheKey.from_caption_layer(layer)
+    let .Some(entry) = s.cache.entries.get_view(key) else {
+        fail RenderError.MissingPreparedText { layer_id: layer.track_id.clone() }
+    }
+    let .Texture(cached) = entry else { return }
+    let corners = compute_text_quad_ndc(
+        layer.transform,
+        cached.layout_width,
+        cached.layout_height,
+        cached.offset_x,
+        cached.offset_y,
+        cached.width,
+        cached.height,
+        canvas_width,
+        canvas_height,
+        params,
+    )
+    let tint: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let flags: [f32; 4] = [std.f32.clamp(layer.opacity * slot_opacity, 0.0f32, 1.0f32), srgb_flag, 0.0f32, 0.0f32]
+    let offset = gpu.write_layer_uniform(queue, corners, tint, flags)
+    let offs: [u32; 1] = [offset]
+    Wgpu.set_pipeline(pass, rgba_pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, cached.bind_group, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
 }

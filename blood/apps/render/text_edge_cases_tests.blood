@@ -1,0 +1,562 @@
+/// Translated edge-case tests from `crates/zonda-render/tests/text_edge_cases.rs` (excluding dropped
+/// `#212` PDF export) plus strict cache eviction, byte/entry limits, project-font cache invalidation,
+/// `draw_label_on_canvas`, and F7 picture oracle comparison tests for Phase 2 R5.
+namespace render
+
+priv fn make_edge_text_scene(
+    text_val: str,
+    language: str,
+    alignment: zonda.doc.TextAlignment,
+    rotation_deg: f32,
+    opacity: f32,
+) -> EvaluatedScene {
+    EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "text-edge",
+        page_id: "p1",
+        canvas_width: 240u32,
+        canvas_height: 100u32,
+        output_width: 240u32,
+        output_height: 100u32,
+        background: ColorRgba.from_u8(10u8, 15u8, 25u8, 255u8),
+        layers: [
+            EvaluatedLayer.Text(EvaluatedTextLayer {
+                layer_id: "t1",
+                text: text_val.clone(),
+                language: language.clone(),
+                style: zonda.doc.TextStyle {
+                    font_family: "sans-serif",
+                    font_size: 22.0f32,
+                    font_weight: 400u16,
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                    alignment,
+                    max_width: .Some(200.0f32),
+                },
+                transform: Transform2D {
+                    x: 120.0f32,
+                    y: 50.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg,
+                },
+                opacity,
+            }),
+        ],
+    }
+}
+
+test "text_edge_cases: text_alignment_rotation_and_opacity_produce_distinct_deterministic_renders" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("r5_edge_align")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = td.path().clone()
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let params = ViewportDrawParams.full_target(240u32, 100u32, FORMAT_BGRA8_UNORM, true)
+
+        let left = gpu.render_scene_offscreen(mut renderer, project_dir, make_edge_text_scene("Hola", "es", .Left, 0.0f32, 1.0f32), params)?
+        let center = gpu.render_scene_offscreen(mut renderer, project_dir, make_edge_text_scene("Hola", "es", .Center, 0.0f32, 1.0f32), params)?
+        let right = gpu.render_scene_offscreen(mut renderer, project_dir, make_edge_text_scene("Hola", "es", .Right, 0.0f32, 1.0f32), params)?
+        let rotated = gpu.render_scene_offscreen(mut renderer, project_dir, make_edge_text_scene("Hola", "es", .Center, 15.0f32, 1.0f32), params)?
+        let semi = gpu.render_scene_offscreen(mut renderer, project_dir, make_edge_text_scene("Hola", "es", .Center, 0.0f32, 0.4f32), params)?
+
+        assert left.pixels != center.pixels
+        assert center.pixels != right.pixels
+        assert center.pixels != rotated.pixels
+        assert center.pixels != semi.pixels
+
+        // Re-rendering after release_gpu() produces byte-identical pixels.
+        renderer.release_gpu()
+        assert renderer.cached_text_count() == 0u64
+        assert renderer.cached_text_bytes() == 0u64
+        let center_after_release = gpu.render_scene_offscreen(mut renderer, project_dir, make_edge_text_scene("Hola", "es", .Center, 0.0f32, 1.0f32), params)?
+        assert center.pixels == center_after_release.pixels
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: empty_text_layer_renders_clean_background_and_unprepared_text_returns_error" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("r5_edge_empty")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = td.path().clone()
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let params = ViewportDrawParams.full_target(240u32, 100u32, FORMAT_BGRA8_UNORM, true)
+
+        let empty_scene = make_edge_text_scene("", "en", .Start, 0.0f32, 1.0f32)
+        let img = gpu.render_scene_offscreen(mut renderer, project_dir, empty_scene, params)?
+        assert count_non_bg_pixels(img, [10u8, 15u8, 25u8, 255u8]) == 0u64
+
+        // Calling render_into_pass without preparing text returns MissingPreparedText.
+        let unprepared_scene = make_edge_text_scene("Unprepared", "en", .Start, 0.0f32, 1.0f32)
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        renderer.begin_frame()
+        let target = renderer.create_render_target(gpu.queue(), 240u32, 100u32, FORMAT_RGBA8_UNORM)?
+        let s = Scratch.new()
+        let color_att = s.put_color_attachment(ColorAttachment { view: target.view })
+        let encoder = Wgpu.encoder(gpu.device(), 0u64)
+        let pass = Wgpu.begin_pass(encoder, RenderPassDesc { colors: color_att })
+        s.close()
+        let err_res = try renderer.render_into_pass(
+            gpu.queue(),
+            pass,
+            unprepared_scene,
+            ViewportDrawParams.full_target(240u32, 100u32, FORMAT_RGBA8_UNORM, true),
+        )
+        Wgpu.end_pass(pass)
+        Wgpu.drop_pass(pass)
+        Wgpu.drop_encoder(encoder)
+        target.close()
+        assert err_res is .Err(RenderError.MissingPreparedText { layer_id: "t1" })
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: text_cache_eviction_preserves_active_scene_and_enforces_entry_limit" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let td = std.r#test.TempDir.with_prefix("r5_edge_evict")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let project_dir = td.path().clone()
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        // Prepare 127 distinct text layers right up to the 128-entry cache threshold.
+        let i: u32 = 0u32
+        while i < 127u32 {
+            let scene = make_edge_text_scene("Warmup #${i} — ñáéíóú", "es-AR", .Center, 0.0f32, 1.0f32)
+            renderer.prepare_text_layers(gpu.queue(), scene)?
+            i += 1u32
+        }
+        assert renderer.cached_text_count() == 127u64
+        assert renderer.cached_text_bytes() <= MAX_TEXT_CACHE_BYTES
+
+        // Now render a single scene containing 4 new distinct text layers across the 128-entry
+        // boundary: unprotected warmup entries must be evicted while all 4 active layers survive.
+        let active_layers: Vec<EvaluatedLayer> = []
+        let idx: u32 = 0u32
+        while idx < 4u32 {
+            active_layers.push(EvaluatedLayer.Text(EvaluatedTextLayer {
+                layer_id: "line-${idx}",
+                text: "Active line ${idx}: áéíóúñ¿¡",
+                language: "es",
+                style: zonda.doc.TextStyle {
+                    font_family: "sans-serif",
+                    font_size: 18.0f32,
+                    font_weight: 400u16,
+                    color: zonda.doc.ColorRgba.from_u8(240u8, 240u8, 255u8, 255u8),
+                    alignment: .Center,
+                    max_width: .Some(220.0f32),
+                },
+                transform: Transform2D {
+                    x: 120.0f32,
+                    y: 25.0f32 + idx.to_f32() * 34.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg: 0.0f32,
+                },
+                opacity: 1.0f32,
+            }))
+            idx += 1u32
+        }
+        let multi_text_scene = EvaluatedScene {
+            time_ticks: 0,
+            composition_id: "multi-text-evict",
+            page_id: "p1",
+            canvas_width: 240u32,
+            canvas_height: 160u32,
+            output_width: 240u32,
+            output_height: 160u32,
+            background: ColorRgba.from_u8(12u8, 16u8, 28u8, 255u8),
+            layers: move active_layers,
+        }
+        let multi_img = gpu.render_scene_offscreen(
+            mut renderer, project_dir, multi_text_scene,
+            ViewportDrawParams.full_target(240u32, 160u32, FORMAT_BGRA8_UNORM, true),
+        )?
+        assert count_non_bg_pixels(multi_img, [12u8, 16u8, 28u8, 255u8]) > 0u64
+        // Eviction happened when the 2nd active layer pushed count from 128 -> evict unprotected -> 4 entries left!
+        assert renderer.cached_text_count() == 4u64
+        assert renderer.cached_text_count() <= MAX_CACHED_TEXT_TEXTURES
+        assert renderer.cached_text_bytes() <= MAX_TEXT_CACHE_BYTES
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: scene_exceeding_total_text_cache_byte_budget_fails_with_structured_error" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        // Build 12 distinct large multi-line text layers (~16 MiB each -> > 128 MiB budget) in one scene.
+        let big_block = "W ".repeat(420u64)
+        let layers: Vec<EvaluatedLayer> = []
+        let idx: u32 = 0u32
+        while idx < 12u32 {
+            layers.push(EvaluatedLayer.Text(EvaluatedTextLayer {
+                layer_id: "huge-${idx}",
+                text: "${idx}: ${big_block}",
+                language: "en",
+                style: zonda.doc.TextStyle {
+                    font_family: "sans-serif",
+                    font_size: 120.0f32,
+                    font_weight: 700u16,
+                    color: zonda.doc.ColorRgba.from_u8(255u8, 255u8, 255u8, 255u8),
+                    alignment: .Left,
+                    max_width: .Some(3600.0f32),
+                },
+                transform: Transform2D { x: 100.0f32, y: 100.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                opacity: 1.0f32,
+            }))
+            idx += 1u32
+        }
+        let scene = EvaluatedScene {
+            time_ticks: 0,
+            composition_id: "oom-budget",
+            page_id: "p1",
+            canvas_width: 256u32,
+            canvas_height: 256u32,
+            output_width: 256u32,
+            output_height: 256u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: move layers,
+        }
+        let res = try renderer.prepare_text_layers(gpu.queue(), scene)
+        assert res is .Err(RenderError.TextLayoutExceededLimits { .. })
+        assert renderer.cached_text_bytes() <= MAX_TEXT_CACHE_BYTES
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: scene_exceeding_max_text_layers_per_scene_fails_with_structured_error" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+
+        let layers: Vec<EvaluatedLayer> = []
+        let i: u64 = 0u64
+        while i <= MAX_TEXT_LAYERS_PER_SCENE {
+            layers.push(EvaluatedLayer.Text(EvaluatedTextLayer {
+                layer_id: "t-${i}",
+                text: "Item ${i}",
+                language: "en",
+                style: default_text_style(),
+                transform: Transform2D { x: 64.0f32, y: 32.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+                opacity: 1.0f32,
+            }))
+            i += 1u64
+        }
+        let scene = EvaluatedScene {
+            time_ticks: 0,
+            composition_id: "too-many",
+            page_id: "p1",
+            canvas_width: 128u32,
+            canvas_height: 64u32,
+            output_width: 128u32,
+            output_height: 64u32,
+            background: ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+            layers: move layers,
+        }
+        let res = try renderer.prepare_text_layers(gpu.queue(), scene)
+        assert res is .Err(RenderError.TextLayoutExceededLimits { .. })
+        assert renderer.cached_text_count() == 0u64
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: set_project_fonts_invalidates_text_cache_and_changes_rendered_pixels" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let project_dir = "harness/pictures/projects/project-font"
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let scene = EvaluatedScene.from_doc(zonda.doc.eval_static_composition(project, "project-font")?)
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let params = ViewportDrawParams.full_target(scene.output_width, scene.output_height, FORMAT_BGRA8_UNORM, true)
+
+        // Render first with bundled fonts only (falls back to Liberation Sans).
+        let fallback_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert renderer.cached_text_count() > 0u64
+
+        // Load project fonts -> returns true, drops cached text textures, renders distinct fixture glyphs.
+        let changed = renderer.load_project_fonts(project_dir, project)
+        assert changed
+        assert renderer.cached_text_count() == 0u64
+        assert !renderer.load_project_fonts(project_dir, project)
+
+        let custom_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert fallback_img.pixels != custom_img.pixels
+
+        // Resetting back to bundled-only fonts invalidates cache and restores original pixels.
+        let fc = text.FontCache.new()
+        assert renderer.set_project_fonts(text.ProjectFonts.none(), fc)
+        assert renderer.cached_text_count() == 0u64
+        let restored_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert restored_img.pixels == fallback_img.pixels
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: set_project_fonts_preserves_font_cache_across_close_and_reopen_engine" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let project_dir = "harness/pictures/projects/project-font"
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let scene = EvaluatedScene.from_doc(zonda.doc.eval_static_composition(project, "project-font")?)
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let params = ViewportDrawParams.full_target(scene.output_width, scene.output_height, FORMAT_BGRA8_UNORM, true)
+
+        // Render with bundled fallback first.
+        let fallback_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+
+        // Load fonts into an external FontCache and hand them to set_project_fonts.
+        let ext_cache = text.FontCache.new()
+        let fonts = ext_cache.load(project_dir, project)
+        assert renderer.set_project_fonts(fonts, ext_cache)
+        let custom_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert custom_img.pixels != fallback_img.pixels
+
+        // Close the text engine and release GPU textures so the next render must rebuild the engine
+        // via ensure_engine() using the stored FontCache. Must still render the project font!
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        let reopened_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert reopened_img.pixels == custom_img.pixels
+        assert reopened_img.pixels != fallback_img.pixels
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+test "text_edge_cases: draw_label_on_canvas_renders_prepared_text_cleanly" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let _ = renderer.ensure_device(gpu.device_key(), gpu.device())
+        renderer.begin_frame()
+
+        let scene = make_edge_text_scene("Canvas Label", "en", .Center, 0.0f32, 1.0f32)
+        renderer.prepare_text_layers(gpu.queue(), scene)?
+        let .Text(tx) = scene.layers[0] else { assert false; return }
+
+        let target = renderer.create_render_target(gpu.queue(), 240u32, 100u32, FORMAT_RGBA16_FLOAT)?
+        let encoder = Wgpu.encoder(gpu.device(), 0u64)
+        let label = PreparedLabel {
+            key: TextCacheKey.from_layer(tx),
+            layer_id: tx.layer_id.clone(),
+            color: render_color_from_doc(tx.style.color),
+            transform: tx.transform,
+            opacity: tx.opacity,
+        }
+        draw_label_on_canvas(renderer.text_slot.cache, mut renderer.gpu, gpu.queue(), encoder, target.view, label, [240u32, 100u32])?
+        let cmds: [u64; 1] = [Wgpu.finish(encoder, 0u64)]
+        Wgpu.submit(gpu.queue(), 1u64, cmds)
+        Wgpu.drop_commands(cmds[0])
+        Wgpu.drop_encoder(encoder)
+
+        let img = readback_texture_rgba8(
+            gpu.device(), gpu.queue(), renderer.probe_buffer(),
+            target.texture, 240u32, 100u32, FORMAT_RGBA16_FLOAT, true,
+        )?
+        target.close()
+        assert count_non_bg_pixels(img, [0u8, 0u8, 0u8, 0u8]) > 50u64
+
+        // Verify L5 upload_rasterized_text_entry bounds guards (zero dimension and mismatched rgba8 len).
+        let dummy_key = TextCacheKey.from_layer(tx)
+        let empty_prot: Set<TextCacheKey> = Set.new()
+        let bad_dim = text.RasterizedText {
+            width: 0u32, height: 4u32, rgba8: [],
+            layout_width: 0.0f32, layout_height: 4.0f32, offset_x: 0.0f32, offset_y: 0.0f32, is_color: false,
+        }
+        let r_dim = try upload_rasterized_text_entry(
+            mut renderer.text_slot.cache, mut renderer.gpu, gpu.queue(),
+            dummy_key.clone(), .Some(move bad_dim), empty_prot,
+        )
+        assert r_dim is .Err(RenderError.InvalidDimensions { width: 0u32, height: 4u32 })
+
+        let bad_len = text.RasterizedText {
+            width: 4u32, height: 4u32, rgba8: [0u8, 1u8, 2u8],
+            layout_width: 4.0f32, layout_height: 4.0f32, offset_x: 0.0f32, offset_y: 0.0f32, is_color: false,
+        }
+        let r_len = try upload_rasterized_text_entry(
+            mut renderer.text_slot.cache, mut renderer.gpu, gpu.queue(),
+            move dummy_key, .Some(move bad_len), empty_prot,
+        )
+        assert r_len is .Err(RenderError.InvalidBufferLength { expected: 64u64, actual: 3u64 })
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
+priv struct F7Case {
+    name: str
+    project_rel: str
+    composition: str
+    t_ms: i64
+    use_project_fonts: bool
+}
+
+priv fn assert_metrics_match_json(m: text.TextLayoutMetrics, item: std.json.Cursor) fails { RenderError } {
+    let rw = try { item.field("width")?.as_f64()?.to_f32() } catch { e => fail RenderError.InvalidField { field: "texts.width", reason: e.format() } }
+    let rh = try { item.field("height")?.as_f64()?.to_f32() } catch { e => fail RenderError.InvalidField { field: "texts.height", reason: e.format() } }
+    let rlines = try { item.field("line_count")?.as_u64()? } catch { e => fail RenderError.InvalidField { field: "texts.line_count", reason: e.format() } }
+    let rglyphs = try { item.field("glyph_count")?.as_u64()? } catch { e => fail RenderError.InvalidField { field: "texts.glyph_count", reason: e.format() } }
+    let rlang = try { item.field("language")?.as_str()? } catch { e => fail RenderError.InvalidField { field: "texts.language", reason: e.format() } }
+    assert m.width == rw
+    assert m.height == rh
+    assert m.line_count == rlines
+    assert m.glyph_count == rglyphs
+    assert m.language == rlang
+}
+
+priv fn compare_f7_case(
+    mut gpu: OffscreenGpu,
+    mut renderer: SceneRenderer,
+    c: F7Case,
+    rust_root: Option<str>,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError, zonda.doc.DocError, zonda.time.TimeError, std.sys.IoError, std.Malformed } {
+    let project_dir = "harness/pictures/projects/${c.project_rel}"
+    let project = zonda.doc.load_project_dir(project_dir)?
+    if c.use_project_fonts {
+        let _ = renderer.load_project_fonts(project_dir, project)
+    } else {
+        let fc = text.FontCache.new()
+        let _ = renderer.set_project_fonts(text.ProjectFonts.none(), fc)
+    }
+    let t = zonda.time.Ticks.from_millis(c.t_ms)?
+    let doc_frame = zonda.doc.eval(project, c.composition, t)?
+    let frame = EvaluatedFrame.from_doc(doc_frame)
+
+    // Render from direct zonda.doc.eval and also from F7 scene.json round-trip.
+    let img_eval = gpu.render_frame_rgba(mut renderer, project_dir, frame)?
+    let json_text = doc_frame.to_picture_json()
+    let parsed_pic = parse_picture_json(json_text)?
+    let parsed_frame = match parsed_pic {
+        .Scene(sc) => EvaluatedFrame.from_scene(sc),
+        .Frame(fr) => fr,
+    }
+    let img_json = gpu.render_frame_rgba(mut renderer, project_dir, parsed_frame)?
+    assert img_eval.pixels == img_json.pixels
+
+    if rust_root is .Some(root) {
+        let rust_dir = std.path.join(root, c.name)
+        let rust_rgba_bytes = std.sys.Fs.read(std.path.join(rust_dir, "pixels.rgba"))?
+        let rust_img = RgbaImageBuffer.new(img_eval.width, img_eval.height, move rust_rgba_bytes)?
+        let metrics = compare_rgba_images(img_eval, rust_img)?
+        let mean_d = mean_abs_channel_delta(img_eval, rust_img)
+        let diff_px = count_diff_pixels(img_eval, rust_img)
+        let total_px = img_eval.width.to_u64() * img_eval.height.to_u64()
+
+        // Verify scene.json parsed from Rust oracle renders identically to Blood eval.
+        let rust_scene_text = std.sys.Fs.read_text(std.path.join(rust_dir, "scene.json"))?
+        let rust_pic = parse_picture_json(rust_scene_text)?
+        let rust_frame = match rust_pic {
+            .Scene(sc) => EvaluatedFrame.from_scene(sc),
+            .Frame(fr) => fr,
+        }
+        let img_from_rust_json = gpu.render_frame_rgba(mut renderer, project_dir, rust_frame)?
+        assert img_from_rust_json.pixels == img_eval.pixels
+
+        // Verify shaping metrics for every Text/Caption layer match Rust text.json.
+        let rust_text_json = std.sys.Fs.read_text(std.path.join(rust_dir, "text.json"))?
+        let rust_text_bytes = std.bytes.of_str(rust_text_json)
+        let root_cur = std.json.Cursor.new(rust_text_bytes.view_of())
+        let texts_cur = try { root_cur.field("texts")? } catch { e => fail RenderError.InvalidField { field: "texts", reason: e.format() } }
+        let matched_layers: u64 = 0u64
+        for layer in rust_frame.layers {
+            match layer {
+                .Text(tx) => {
+                    let m = renderer.shape_text_layer(tx)?
+                    let elem = try { texts_cur.next_elem()? } catch { e => fail RenderError.InvalidField { field: "texts", reason: e.format() } }
+                    if elem is .Some(item) {
+                        assert_metrics_match_json(m, item)?
+                        matched_layers += 1u64
+                    }
+                },
+                .Caption(cp) => {
+                    let m = renderer.shape_caption_layer(cp)?
+                    let elem = try { texts_cur.next_elem()? } catch { e => fail RenderError.InvalidField { field: "texts", reason: e.format() } }
+                    if elem is .Some(item) {
+                        assert_metrics_match_json(m, item)?
+                        matched_layers += 1u64
+                    }
+                },
+                _ => {},
+            }
+        }
+        let bg: [u8; 4] = [
+            float_to_u8(frame.background.r),
+            float_to_u8(frame.background.g),
+            float_to_u8(frame.background.b),
+            float_to_u8(frame.background.a),
+        ]
+        let bbox_dx: i64 = 0i64
+        if non_bg_bbox(img_eval, bg) is .Some(ab) && non_bg_bbox(rust_img, bg) is .Some(rb) {
+            let d0 = abs_i64(ab[0] - rb[0])
+            let d1 = abs_i64(ab[1] - rb[1])
+            let d2 = abs_i64(ab[2] - rb[2])
+            let d3 = abs_i64(ab[3] - rb[3])
+            bbox_dx = std.num.max(std.num.max(d0, d1), std.num.max(d2, d3))
+        }
+        std.sys.Stdio.eprintln("F7 ${c.name}: ${img_eval.width}x${img_eval.height} text_layers_exact=${matched_layers} diff_px=${diff_px}/${total_px} max_delta=${metrics.max_channel_delta} mean_delta=${mean_d} psnr=${metrics.psnr_db} bbox_max_err=${bbox_dx}")
+        assert bbox_dx <= 3i64
+        assert mean_d < 12.0
+    }
+}
+
+test "f7_pictures: text_and_caption_projects_render_deterministically_and_match_rust_oracle" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let rust_root = std.sys.Env.var("ZONDA_R5_F7_DIR")
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+
+        let cases: [F7Case; 10] = [
+            F7Case { name: "transforms", project_rel: "transforms", composition: "transforms", t_ms: 0, use_project_fonts: false },
+            F7Case { name: "text-scripts", project_rel: "text-scripts", composition: "text-scripts", t_ms: 0, use_project_fonts: false },
+            F7Case { name: "text-wrap", project_rel: "text-wrap", composition: "text-wrap", t_ms: 0, use_project_fonts: false },
+            F7Case { name: "project-font", project_rel: "project-font", composition: "project-font", t_ms: 0, use_project_fonts: true },
+            F7Case { name: "captions-karaoke-t150", project_rel: "captions", composition: "karaoke", t_ms: 150, use_project_fonts: false },
+            F7Case { name: "captions-karaoke-t1200", project_rel: "captions", composition: "karaoke", t_ms: 1200, use_project_fonts: false },
+            F7Case { name: "captions-highlight-t150", project_rel: "captions", composition: "word-highlight", t_ms: 150, use_project_fonts: false },
+            F7Case { name: "captions-highlight-t750", project_rel: "captions", composition: "word-highlight", t_ms: 750, use_project_fonts: false },
+            F7Case { name: "captions-pop-t750", project_rel: "captions", composition: "pop", t_ms: 750, use_project_fonts: false },
+            F7Case { name: "captions-pop-t1200", project_rel: "captions", composition: "pop", t_ms: 1200, use_project_fonts: false },
+        ]
+        for c in cases {
+            compare_f7_case(mut gpu, mut renderer, c, rust_root)?
+        }
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}

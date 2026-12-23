@@ -1,0 +1,347 @@
+/// Safe optional user secret store reader and redaction constants, ported from
+/// `crates/zonda-acp/src/external_mcp.rs` (lines 26, 36-38, 1001-1083).
+///
+/// External MCP server plumbing is intentionally omitted (#210). Under the S5b contract,
+/// every stored user secret value with byte length `>= MIN_SCRUBBED_SECRET_BYTES` is
+/// eligible for redaction from chat streams and persisted chats.
+namespace zonda.redact
+
+/// Canonical redaction placeholder used in redacted API views, chat streams, and logs.
+pub const REDACTED_VALUE: str = "[REDACTED]"
+
+/// Maximum byte size permitted when reading `<config_dir>/secrets.json` (256 KiB).
+pub const MAX_USER_SECRET_STORE_BYTES: u64 = 262_144
+
+/// Filename of the user-scoped secret store under `~/.config/zonda/`.
+pub const USER_SECRET_STORE_FILE_NAME: str = "secrets.json"
+
+/// Minimum byte length of a stored secret value that will be scrubbed from chat output.
+/// Shorter values (1-3 bytes) are ignored to avoid corrupting normal prose.
+pub const MIN_SCRUBBED_SECRET_BYTES: u64 = 4
+
+/// Maximum JSON container nesting depth permitted when parsing `secrets.json`.
+pub const MAX_USER_SECRET_STORE_JSON_DEPTH: u64 = 8
+
+/// Rejects empty paths, NUL bytes, and any `..` parent-directory traversal component.
+priv fn has_traversal_or_nul(path: str) -> bool {
+    if path.is_empty() { return true }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 { return true }
+    }
+    for part in path.split("/") {
+        if part == ".." { return true }
+    }
+    false
+}
+
+/// Normalizes `path` before `lstat` (`std.sys.Fs.stat`) by collapsing redundant `/` separators
+/// and stripping `.` segments (including trailing `/.` and `/`) so POSIX `lstat` cannot silently
+/// follow a symlink via trailing `/` or `/.`. Returns `.None` when nothing remains.
+pub fn normalize_symlink_check_path(path: str) -> Option<str> {
+    if path.is_empty() { return .None }
+    let absolute = path.starts_with("/")
+    let parts: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        parts.push(seg.clone())
+    }
+    if parts.is_empty() {
+        if absolute { return .Some("/") }
+        // A path like `.` or `./.` normalizes to `.` rather than disappearing.
+        if path.contains(".") { return .Some(".") }
+        return .None
+    }
+    let joined = std.text.join(parts, "/")
+    if absolute { .Some("/$joined") } else { .Some(joined) }
+}
+
+/// Component-wise containment check for canonical absolute paths (`file` sits inside `root`).
+priv fn path_within_root(path: str, root: str) -> bool {
+    if root.is_empty() { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let norm = "${root[0..end]}"
+    if norm == "/" {
+        path.starts_with("/")
+    } else if path == norm {
+        true
+    } else {
+        path.starts_with("$norm/")
+    }
+}
+
+priv fn join_child(dir: str, child: str) -> str {
+    if dir.ends_with("/") { "$dir$child" } else { "$dir/$child" }
+}
+
+/// Single linear non-recursive JSON container (`{` / `[`) nesting depth check,
+/// ignoring braces inside string literals.
+pub fn json_depth_within(bytes: [u8], max_depth: u64) -> bool {
+    let in_string = false
+    let escaped = false
+    let depth: u64 = 0
+    for i in 0..bytes.len {
+        let byte = bytes[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                in_string = false
+            }
+            continue
+        }
+        if byte == '"' {
+            in_string = true
+        } else if byte == '{' || byte == '[' {
+            if depth < std.u64.MAX { depth += 1 }
+            if depth > max_depth { return false }
+        } else if byte == '}' || byte == ']' {
+            if depth > 0 { depth -= 1 }
+        }
+    }
+    true
+}
+
+/// Reads an open descriptor up to `max_bytes` using bounded chunks; returns `.None` if the file
+/// exceeds `max_bytes` or encounters an I/O error.
+priv fn read_fd_bounded(fd: std.os.Fd, max_bytes: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let stat_res = try std.sys.Fs.stat_fd(fd)
+    let .Ok(st) = stat_res else { return .None }
+    if !(st.kind is .File) { return .None }
+    if st.mode != 0u16 && (st.mode & 0o077u16) != 0u16 { return .None }
+    if st.len > max_bytes { return .None }
+    let cap = if st.len < max_bytes { st.len } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let got_res = try std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)
+        let .Ok(got) = got_res else { return .None }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max_bytes { return .None }
+    .Some(bytes)
+}
+
+/// Reads an optional user-scoped secret store map (`<config_dir>/secrets.json`) when present,
+/// enforcing traversal, symlink (both `config_dir` and `secrets.json`), FIFO/non-regular-file,
+/// Unix `0600` mode (`mode & 0o077 == 0`), size (`<= 256 KiB`), and JSON depth (`<= 8`) bounds.
+///
+/// Missing, unreadable, corrupt, or insecure files return an empty map (fail-safe).
+pub fn load_optional_user_secret_store(config_dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let empty: Map<str, str> = Map.new()
+    if has_traversal_or_nul(config_dir) { return empty }
+    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else { return empty }
+
+    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
+    if cfg_lstat is .Ok(meta) && meta.kind is .Symlink {
+        return empty
+    }
+
+    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
+    let .Ok(canonical_cfg) = resolved_cfg_res else { return empty }
+    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
+    let .Ok(follow_cfg) = follow_cfg_res else { return empty }
+    if !(follow_cfg.kind is .Dir) { return empty }
+
+    let path = join_child(canonical_cfg, USER_SECRET_STORE_FILE_NAME)
+    let file_lstat_res = try std.sys.Fs.stat(path)
+    let .Ok(meta) = file_lstat_res else { return empty }
+    if meta.kind is .Symlink || !(meta.kind is .File) { return empty }
+    if meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 { return empty }
+
+    let resolved_file_res = try std.sys.Fs.resolve(path)
+    let .Ok(canonical_file) = resolved_file_res else { return empty }
+    if !path_within_root(canonical_file, canonical_cfg) { return empty }
+
+    // Open non-blocking and without following a final symlink so a TOCTOU swap to a symlink
+    // or a writerless FIFO can never hang or escape.
+    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
+    let .Ok(fd) = open_res else { return empty }
+    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bytes) = maybe_bytes else { return empty }
+
+    if !json_depth_within(bytes, MAX_USER_SECRET_STORE_JSON_DEPTH) { return empty }
+    let text_res = try std.text.from_utf8(bytes)
+    let .Ok(text) = text_res else { return empty }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else { return empty }
+
+    extract_secret_map_from_value(val)
+}
+
+priv fn extract_secret_entries(target: std.json.Value, mut out: Map<str, str>) {
+    match target {
+        .Object { keys, values } => {
+            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+            for i in 0..count {
+                let k = keys[i].clone()
+                let entry_val: Option<str> = match values[i] {
+                    .Str { value } => .Some(value.clone()),
+                    .Object { .. } => match values[i].get_view("value") {
+                        .Some(inner) => inner.as_str(),
+                        .None => .None,
+                    },
+                    _ => .None,
+                }
+                if entry_val is .Some(secret) {
+                    out.insert(move k, move secret)
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Extracts secret key/value pairs from a parsed `secrets.json` document.
+/// Supports both flat string fixtures (`{"KEY": "val"}`) and `UserSecretStore`'s
+/// `{"secrets": {"KEY": {"value": "val", "updated_at": "..."}}}` format.
+pub fn extract_secret_map_from_value(val: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match val.get_view("secrets") {
+        .Some(inner) if inner.is_object() => extract_secret_entries(inner, mut out),
+        _ => extract_secret_entries(val, mut out),
+    }
+    out
+}
+
+/// Returns the RFC 8259 JSON-escaped inner text of `s` (without surrounding quotes)
+/// when it differs from `s`, or `.None` when `s` needs no JSON escaping.
+pub fn json_escaped_variant(s: str) -> Option<str> {
+    let encoded = std.json.encode(s)
+    if encoded.len() < 2 { return .None }
+    let inner = "${encoded[1..encoded.len() - 1]}"
+    if inner == s { .None } else { .Some(inner) }
+}
+
+/// Extracts all scrubbable secret values from `store` (byte length `>= MIN_SCRUBBED_SECRET_BYTES`),
+/// also including their JSON-escaped form when different, sorted longest-first and deduplicated.
+pub fn extract_scrubbed_secrets(store: Map<str, str>) -> Vec<str> {
+    let raw: Vec<str> = []
+    let keys = store.keys_view()
+    for i in 0..keys.len {
+        let key = keys[i]
+        if store.lookup(key) is .Some(val) && val.len() >= MIN_SCRUBBED_SECRET_BYTES {
+            if json_escaped_variant(val) is .Some(escaped) {
+                if escaped.len() >= MIN_SCRUBBED_SECRET_BYTES {
+                    raw.push(escaped)
+                }
+            }
+            raw.push(val)
+        }
+    }
+    normalize_secret_list(raw)
+}
+
+/// Outcome of loading `<config_dir>/secrets.json` for refresh-safe caching.
+@derive(Eq, Show)
+pub enum SecretLoadOutcome {
+    /// Successfully loaded scrubbable secrets (empty if `secrets.json` does not exist yet).
+    Loaded { secrets: Vec<str> }
+    /// Reading, validating, or parsing `secrets.json` failed; callers must keep their last
+    /// known good secret list instead of wiping it.
+    TransientError { reason: str }
+}
+
+/// Loads `<config_dir>/secrets.json` safely, distinguishing a genuinely absent file/directory
+/// (`SecretLoadOutcome.Loaded { secrets: [] }`) from transient I/O, permission, symlink, FIFO,
+/// size, depth, or JSON parse failures (`SecretLoadOutcome.TransientError`).
+pub fn load_scrubbed_user_secrets_checked(config_dir: str) -> SecretLoadOutcome needs { std.sys.Fs } {
+    if has_traversal_or_nul(config_dir) {
+        return .TransientError { reason: "invalid config_dir" }
+    }
+    let .Some(normalized_cfg) = normalize_symlink_check_path(config_dir) else {
+        return .TransientError { reason: "empty config_dir" }
+    }
+
+    let cfg_lstat = try std.sys.Fs.stat(normalized_cfg)
+    match cfg_lstat {
+        .Ok(meta) => {
+            if meta.kind is .Symlink {
+                return .TransientError { reason: "config_dir is a symlink" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to stat config_dir" },
+    }
+
+    let resolved_cfg_res = try std.sys.Fs.resolve(normalized_cfg)
+    let canonical_cfg = match resolved_cfg_res {
+        .Ok(c) => c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to resolve config_dir" },
+    }
+    let follow_cfg_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(normalized_cfg))
+    match follow_cfg_res {
+        .Ok(follow_cfg) => {
+            if !(follow_cfg.kind is .Dir) {
+                return .TransientError { reason: "config_dir is not a directory" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to stat config_dir" },
+    }
+
+    let path = join_child(canonical_cfg, USER_SECRET_STORE_FILE_NAME)
+    let file_lstat_res = try std.sys.Fs.stat(path)
+    match file_lstat_res {
+        .Ok(meta) => {
+            if meta.kind is .Symlink || !(meta.kind is .File) {
+                return .TransientError { reason: "secrets.json is not a regular file" }
+            }
+            if meta.mode != 0u16 && (meta.mode & 0o077u16) != 0u16 {
+                return .TransientError { reason: "secrets.json has insecure permissions" }
+            }
+        },
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to stat secrets.json" },
+    }
+
+    let resolved_file_res = try std.sys.Fs.resolve(path)
+    let canonical_file = match resolved_file_res {
+        .Ok(c) => c,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to resolve secrets.json" },
+    }
+    if !path_within_root(canonical_file, canonical_cfg) {
+        return .TransientError { reason: "secrets.json escaped config_dir" }
+    }
+
+    let open_res = try std.sys.Fs.open(canonical_file, .ReadNonBlockNoFollow)
+    let fd = match open_res {
+        .Ok(f) => f,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Loaded { secrets: [] },
+        .Err(_) => return .TransientError { reason: "failed to open secrets.json" },
+    }
+    let maybe_bytes = read_fd_bounded(fd, MAX_USER_SECRET_STORE_BYTES)
+    std.sys.Fs.close_quiet(move fd)
+    let .Some(bytes) = maybe_bytes else {
+        return .TransientError { reason: "failed to read secrets.json within bounds" }
+    }
+
+    if !json_depth_within(bytes, MAX_USER_SECRET_STORE_JSON_DEPTH) {
+        return .TransientError { reason: "secrets.json exceeded maximum JSON depth" }
+    }
+    let text_res = try std.text.from_utf8(bytes)
+    let .Ok(text) = text_res else {
+        return .TransientError { reason: "secrets.json is not valid UTF-8" }
+    }
+    let val_res = try std.json.Value.parse(text)
+    let .Ok(val) = val_res else {
+        return .TransientError { reason: "secrets.json is malformed JSON" }
+    }
+
+    .Loaded { secrets: extract_scrubbed_secrets(extract_secret_map_from_value(val)) }
+}
+
+/// Loads `<config_dir>/secrets.json` safely and returns all scrubbable secret values
+/// (byte length `>= MIN_SCRUBBED_SECRET_BYTES`, plus JSON-escaped variants when distinct),
+/// sorted longest-first and deduplicated.
+pub fn load_scrubbed_user_secrets(config_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    extract_scrubbed_secrets(load_optional_user_secret_store(config_dir))
+}

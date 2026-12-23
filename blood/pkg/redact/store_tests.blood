@@ -1,0 +1,214 @@
+namespace zonda.redact
+
+priv fn write_file_mode(path: str, content: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn write_secret_file(dir: str, content: [u8], mode: u32) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, USER_SECRET_STORE_FILE_NAME)
+    write_file_mode(path, content, mode)?
+    path
+}
+
+test "load_optional_user_secret_store reads flat and structured formats with 0600 mode" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-redact-store-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // 1. Missing secrets.json returns empty map
+        assert load_optional_user_secret_store(dir).len() == 0
+
+        // 2. Flat string fixture with 0600
+        let flat = "{\"OPENAI_API_KEY\":\"sk-flat-123456\",\"TINY\":\"abc\",\"EXACT4\":\"abcd\"}"
+        let _ = write_secret_file(dir, std.bytes.of_str(flat), 0o600u32)?
+        let store1 = load_optional_user_secret_store(dir)
+        assert store1.len() == 3
+        assert store1.lookup("OPENAI_API_KEY") == .Some("sk-flat-123456")
+        assert store1.lookup("TINY") == .Some("abc")
+        assert store1.lookup("EXACT4") == .Some("abcd")
+
+        // < 4 byte secrets are ignored by extract_scrubbed_secrets / load_scrubbed_user_secrets
+        let scrubbed = load_scrubbed_user_secrets(dir)
+        assert scrubbed == ["sk-flat-123456", "abcd"]
+
+        // 3. UserSecretStore structured format (`{"schema_version":1,"secrets":{...}}`) with 0400
+        let structured = "{\"schema_version\":1,\"secrets\":{\"ANTHROPIC\":{\"value\":\"sk-ant-999999\",\"updated_at\":\"2026-12-23T00:00:00Z\"},\"QUOTED\":{\"value\":\"my\\\"secret\\\\val\",\"updated_at\":\"2026-12-23T00:00:00Z\"},\"SHORT3\":{\"value\":\"xyz\",\"updated_at\":\"2026-12-23T00:00:00Z\"}}}"
+        let _ = write_secret_file(dir, std.bytes.of_str(structured), 0o400u32)?
+        let store2 = load_optional_user_secret_store(dir)
+        assert store2.len() == 3
+        assert store2.lookup("ANTHROPIC") == .Some("sk-ant-999999")
+        assert store2.lookup("QUOTED") == .Some("my\"secret\\val")
+        assert store2.lookup("SHORT3") == .Some("xyz")
+
+        // Scrubbed list drops 3-byte secret and includes both raw and JSON-escaped form of QUOTED
+        let scrubbed2 = load_scrubbed_user_secrets(dir)
+        assert scrubbed2.contains("sk-ant-999999")
+        assert scrubbed2.contains("my\"secret\\val")
+        assert scrubbed2.contains("my\\\"secret\\\\val")
+        assert !scrubbed2.contains("xyz")
+    }
+}
+
+test "load_optional_user_secret_store rejects lax permissions" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-redact-perm-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        let payload = std.bytes.of_str("{\"API_KEY\":\"super-secret-value\"}")
+        for mode in [0o644u32, 0o640u32, 0o604u32, 0o660u32, 0o601u32, 0o666u32] {
+            let _ = write_secret_file(dir, payload, mode)?
+            assert load_optional_user_secret_store(dir).len() == 0
+        }
+
+        // Tightening back to 0600 succeeds
+        let _ = write_secret_file(dir, payload, 0o600u32)?
+        assert load_optional_user_secret_store(dir).lookup("API_KEY") == .Some("super-secret-value")
+    }
+}
+
+test "load_optional_user_secret_store rejects symlinks traversal and non-regular files" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-redact-sym-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let real_cfg = std.path.join(root, "real_cfg")
+        std.sys.Fs.make_dir_all(real_cfg)?
+        let target_file = std.path.join(root, "outside.json")
+        write_file_mode(target_file, std.bytes.of_str("{\"KEY\":\"secret-outside-1234\"}"), 0o600u32)?
+
+        // 1. Symlinked secrets.json rejected
+        let link_cfg = std.path.join(root, "link_file_cfg")
+        std.sys.Fs.make_dir_all(link_cfg)?
+        std.sys.Fs.symlink(target_file, std.path.join(link_cfg, USER_SECRET_STORE_FILE_NAME))?
+        assert load_optional_user_secret_store(link_cfg).len() == 0
+
+        // 2. Symlinked config_dir rejected (bare, trailing `/`, trailing `/.`)
+        let _ = write_secret_file(real_cfg, std.bytes.of_str("{\"KEY\":\"secret-inside-1234\"}"), 0o600u32)?
+        assert load_optional_user_secret_store(real_cfg).lookup("KEY") == .Some("secret-inside-1234")
+
+        let cfg_symlink = std.path.join(root, "cfg_link")
+        std.sys.Fs.symlink(real_cfg, cfg_symlink)?
+        assert load_optional_user_secret_store(cfg_symlink).len() == 0
+        assert load_optional_user_secret_store("$cfg_symlink/").len() == 0
+        assert load_optional_user_secret_store("$cfg_symlink/.").len() == 0
+        assert load_optional_user_secret_store("$cfg_symlink//./").len() == 0
+
+        // 3. Traversal `..` and empty path rejected
+        assert load_optional_user_secret_store("$real_cfg/../real_cfg").len() == 0
+        assert load_optional_user_secret_store("").len() == 0
+
+        // 4. Directory in place of secrets.json rejected
+        let dir_cfg = std.path.join(root, "dir_cfg")
+        std.sys.Fs.make_dir_all(std.path.join(dir_cfg, USER_SECRET_STORE_FILE_NAME))?
+        assert load_optional_user_secret_store(dir_cfg).len() == 0
+
+        // 5. Character special file (/dev/null) symlinked as secrets.json rejected
+        let dev_cfg = std.path.join(root, "dev_cfg")
+        std.sys.Fs.make_dir_all(dev_cfg)?
+        std.sys.Fs.symlink("/dev/null", std.path.join(dev_cfg, USER_SECRET_STORE_FILE_NAME))?
+        assert load_optional_user_secret_store(dev_cfg).len() == 0
+    }
+}
+
+test "load_optional_user_secret_store rejects oversized deep corrupt and invalid UTF-8 files" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-redact-bounds-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+
+        // 1. Oversize: MAX_USER_SECRET_STORE_BYTES + 1 rejected
+        let huge = std.bytes.Bytes.with_capacity(MAX_USER_SECRET_STORE_BYTES + 16)
+        huge.push_str("{\"K\":\"")
+        while huge.len() < MAX_USER_SECRET_STORE_BYTES {
+            huge.push_byte('a')
+        }
+        huge.push_str("\"}")
+        assert huge.len() > MAX_USER_SECRET_STORE_BYTES
+        let _ = write_secret_file(dir, huge.view_of(), 0o600u32)?
+        assert load_optional_user_secret_store(dir).len() == 0
+
+        // 2. Exact boundary <= MAX_USER_SECRET_STORE_BYTES accepted
+        let prefix = "{\"K\":\""
+        let suffix = "\"}"
+        let fit_len = MAX_USER_SECRET_STORE_BYTES - prefix.len() - suffix.len()
+        let exact = std.bytes.Bytes.with_capacity(MAX_USER_SECRET_STORE_BYTES)
+        exact.push_str(prefix)
+        for _ in 0..fit_len { exact.push_byte('z') }
+        exact.push_str(suffix)
+        assert exact.len() == MAX_USER_SECRET_STORE_BYTES
+        let _ = write_secret_file(dir, exact.view_of(), 0o600u32)?
+        let loaded = load_optional_user_secret_store(dir)
+        assert loaded.len() == 1
+        let .Some(big_val) = loaded.lookup("K") else { assert false; return }
+        assert big_val.len() == fit_len
+
+        // 3. Nesting depth > 8 rejected (9 nested objects)
+        let deep = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":{\"g\":{\"h\":{\"i\":\"val\"}}}}}}}}}"
+        let _ = write_secret_file(dir, std.bytes.of_str(deep), 0o600u32)?
+        assert load_optional_user_secret_store(dir).len() == 0
+
+        // 4. Braces inside string literals do not count toward nesting depth
+        let braces_in_str = "{\"KEY\":\"{{{{{{{{{{{{secret}}}}}}}}}}}}\"}"
+        let _ = write_secret_file(dir, std.bytes.of_str(braces_in_str), 0o600u32)?
+        assert load_optional_user_secret_store(dir).lookup("KEY") == .Some("{{{{{{{{{{{{secret}}}}}}}}}}}}")
+
+        // 5. Corrupt JSON rejected
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"KEY\": "), 0o600u32)?
+        assert load_optional_user_secret_store(dir).len() == 0
+
+        // 6. Invalid UTF-8 rejected
+        let _ = write_secret_file(dir, [0xffu8, 0xfeu8, 0xfdu8], 0o600u32)?
+        assert load_optional_user_secret_store(dir).len() == 0
+
+        // 7. Non-object top-level JSON rejected cleanly
+        let _ = write_secret_file(dir, std.bytes.of_str("[\"not\",\"an\",\"object\"]"), 0o600u32)?
+        assert load_optional_user_secret_store(dir).len() == 0
+    }
+}
+
+test "normalize_symlink_check_path collapses redundant slashes and trailing dot segments" {
+    assert normalize_symlink_check_path("/a/b/") == .Some("/a/b")
+    assert normalize_symlink_check_path("/a/b/.") == .Some("/a/b")
+    assert normalize_symlink_check_path("/a//b/./") == .Some("/a/b")
+    assert normalize_symlink_check_path("/") == .Some("/")
+    assert normalize_symlink_check_path("///") == .Some("/")
+    assert normalize_symlink_check_path(".") == .Some(".")
+    assert normalize_symlink_check_path("") == .None
+}
+
+test "load_scrubbed_user_secrets_checked distinguishes missing files from transient read/parse errors" {
+    provide { std.sys.SystemFs } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-checked-")?
+        defer std.test.TempDir.close_quiet(move tmp)
+
+        // 1. Missing directory -> Loaded empty (not an error)
+        let missing_dir = std.path.join(tmp.path(), "does-not-exist")
+        assert load_scrubbed_user_secrets_checked(missing_dir) == .Loaded { secrets: [] }
+
+        // 2. Existing directory without secrets.json -> Loaded empty
+        let dir = std.path.join(tmp.path(), "cfg")
+        std.sys.Fs.make_dir_all(dir)?
+        assert load_scrubbed_user_secrets_checked(dir) == .Loaded { secrets: [] }
+
+        // 3. Valid secrets.json -> Loaded secrets
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"API\":\"checked-secret-1234\"}"), 0o600u32)?
+        assert load_scrubbed_user_secrets_checked(dir) == .Loaded { secrets: ["checked-secret-1234"] }
+
+        // 4. Truncated/corrupt JSON -> TransientError (so caller retains last good secrets)
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"API\": "), 0o600u32)?
+        assert load_scrubbed_user_secrets_checked(dir) is .TransientError { .. }
+
+        // 5. Insecure permissions (0644) -> TransientError
+        let _ = write_secret_file(dir, std.bytes.of_str("{\"API\":\"checked-secret-1234\"}"), 0o644u32)?
+        assert load_scrubbed_user_secrets_checked(dir) is .TransientError { .. }
+
+        // 6. Traversal path -> TransientError
+        assert load_scrubbed_user_secrets_checked("$dir/../cfg") is .TransientError { .. }
+    }
+}

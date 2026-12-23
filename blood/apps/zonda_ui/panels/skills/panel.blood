@@ -1,15 +1,617 @@
-/// The agent skills of this computer and of the project.
-/// Not built yet (U20). README.md, "Panels", says how to fill this in.
+/// The agent skills of this computer and of the project (U20).
+/// Ported from `crates/zonda-ui/src/skills_view.rs` and the Skills handlers in `shell.rs`.
 namespace zonda_ui.panels.skills
 
-@derive(Copy)
-pub struct State {}
+enum InFlight {
+    Fetch { project_dir: Option<str>, request_gen: u64 }
+    Reload { project_dir: Option<str>, request_gen: u64 }
+    Toggle { project_dir: Option<str>, skill_id: str, request_gen: u64 }
+}
 
-@derive(Copy)
-pub enum Msg { Nothing }
+pub struct State {
+    pub model: SkillsPanelState = SkillsPanelState.new()
+    pub active_badges: Vec<ActiveSkillBadge> = []
+    in_flight: Map<str, InFlight> = Map.new()
+    last_skills_ext: Option<str> = .None
+    hydrated: bool = false
+    tag_seq: u64 = 0
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "skills", "U20", desk) }
+pub enum Msg {
+    SetScope(SkillToggleScope)
+    Reload
+    Toggle(str)
+    Nothing
+}
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .SetScope(scope) => s.model.set_toggle_scope(scope, desk.mirror is .Some(_))
+        .Reload => trigger_reload(mut s, desk, mut out)
+        .Toggle(skill_id) => trigger_toggle(mut s, skill_id, desk, mut out)
+        .Nothing => {}
+    }
+}
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.model.reset_for_project_switch(desk.project_dir())
+            s.active_badges.clear()
+            s.in_flight.clear()
+            s.last_skills_ext = extract_skills_ext(desk)
+            s.hydrated = false
+            if desk.is_connected() {
+                s.hydrated = true
+                request_fetch(mut s, desk, mut out)
+            }
+        }
+        .Connected => {
+            if s.model.active_project_dir != desk.project_dir() {
+                s.model.reset_for_project_switch(desk.project_dir())
+                s.active_badges.clear()
+                s.in_flight.clear()
+                s.last_skills_ext = extract_skills_ext(desk)
+                s.hydrated = false
+            }
+            if !s.hydrated {
+                s.hydrated = true
+                request_fetch(mut s, desk, mut out)
+            }
+        }
+        .Disconnected => {
+            s.model.reset_for_disconnect()
+            s.active_badges.clear()
+            s.in_flight.clear()
+            s.hydrated = false
+        }
+        .LocaleChanged => refresh_active_badges(mut s, desk)
+        .Synced { .. } => {
+            let next_ext = extract_skills_ext(desk)
+            if next_ext != s.last_skills_ext {
+                s.last_skills_ext = next_ext
+                if desk.is_connected() && !s.model.is_reload_in_flight() && !s.model.has_pending_toggles() {
+                    request_fetch(mut s, desk, mut out)
+                }
+            }
+        }
+        .EventsMissed => {
+            if desk.is_connected() && !s.model.is_reload_in_flight() && !s.model.has_pending_toggles() {
+                request_fetch(mut s, desk, mut out)
+            }
+        }
+        .Answer { tag, result } => on_answer(mut s, tag, result, desk, mut out)
+        .Refused { tag, .. } => on_refused(mut s, tag)
+        _ => {}
+    }
+}
+
+priv fn next_tag(mut s: State, prefix: str) -> str {
+    s.tag_seq = zonda.client.saturating_add_u64(s.tag_seq, 1)
+    "$prefix-${s.tag_seq}"
+}
+
+priv fn dispatch_read(mut out: zonda_ui.Out, desk: zonda_ui.Desk, tag: str, route: str, body: Option<str>) {
+    if desk.project_dir() is .Some(_) {
+        out.call_project(desk, tag, route, body)
+    } else {
+        out.call(tag, route, body)
+    }
+}
+
+/// Builds the `/v1/skills` query route after validating optional directory paths against traversal.
+pub fn build_list_skills_route(project_dir: Option<str>, config_dir: Option<str>, locale: Option<str> = .None) -> str fails { zonda.client.ClientError } {
+    let params: Vec<(str, str)> = []
+    if project_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        params.push(("project", dir.clone()))
+    }
+    if config_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        params.push(("config_dir", dir.clone()))
+    }
+    if locale is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed != "" {
+            if (try zonda.doc.validate_bcp47_language_tag(trimmed)) is .Err(err) {
+                fail zonda.client.ClientError.InvalidIdentifier { field: "locale", reason: err.message() }
+            }
+            params.push(("locale", trimmed.clone()))
+        }
+    }
+    zonda.client.build_query_route("/v1/skills", params)?
+}
+
+/// Builds the JSON payload for `POST /v1/skills/reload`.
+pub fn build_reload_skills_body(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let parts: Vec<str> = []
+    if project_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        parts.push("\"project_dir\":${zonda_ui.json_text(dir)}")
+    }
+    if config_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Builds the JSON payload for `POST /v1/skills/toggle`.
+pub fn build_toggle_skill_body(skill_id: str, enabled: bool, scope: SkillToggleScope, project_dir: Option<str>, config_dir: Option<str>) -> Result<str, str> {
+    if validate_skill_id(skill_id) is .Err(err_key) { return .Err(err_key) }
+    if scope == .Project && project_dir is .None { return .Err("skills-err-no-active-project") }
+    let parts: Vec<str> = [
+        "\"skill_id\":${zonda_ui.json_text(skill_id)}"
+        "\"enabled\":${if enabled { "true" } else { "false" }}"
+        "\"scope\":${zonda_ui.json_text(scope.as_wire_str())}"
+    ]
+    if project_dir is .Some(dir) {
+        if (try zonda.client.validate_no_traversal(dir)) is .Err(e) { return .Err(e.message()) }
+        parts.push("\"project_dir\":${zonda_ui.json_text(dir)}")
+    }
+    if config_dir is .Some(dir) {
+        if (try zonda.client.validate_no_traversal(dir)) is .Err(e) { return .Err(e.message()) }
+        parts.push("\"config_dir\":${zonda_ui.json_text(dir)}")
+    }
+    .Ok("{${std.text.join(parts, ",")}}")
+}
+
+priv fn request_fetch(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let proj = desk.project_dir()
+    let built = try build_list_skills_route(proj, desk.launch.config_dir)
+    let .Ok(route) = built else {
+        if built is .Err(err) {
+            let reason = localize_skill_error_reason(desk.i18n, err.message())
+            let msg = desk.say_about("skills-fetch-failed", "reason", reason)
+            s.model.set_error_message(.Some(msg))
+        }
+        return
+    }
+    let req_gen = s.model.generation
+    let tag = next_tag(mut s, "fetch")
+    s.in_flight.insert(tag.clone(), .Fetch { project_dir: proj, request_gen: req_gen })
+    dispatch_read(mut out, desk, tag, route, .None)
+}
+
+priv fn trigger_reload(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() {
+        let msg = desk.say_about("plugins-fetch-failed", "reason", desk.say("skills-err-disconnected"))
+        out.ask(.Say(msg.clone()))
+        s.model.set_error_message(.Some(msg))
+        return
+    }
+    let .Some(req_gen) = s.model.begin_reload() else { return }
+    let proj = desk.project_dir()
+    let built = try build_reload_skills_body(proj, desk.launch.config_dir)
+    let .Ok(body) = built else {
+        if built is .Err(err) {
+            let reason = localize_skill_error_reason(desk.i18n, err.message())
+            let msg = desk.say_about("plugins-fetch-failed", "reason", reason)
+            out.ask(.Say(msg.clone()))
+            s.model.fail_reload(msg)
+        }
+        return
+    }
+    out.ask(.Say(""))
+    let tag = next_tag(mut s, "reload")
+    s.in_flight.insert(tag.clone(), .Reload { project_dir: proj, request_gen: req_gen })
+    dispatch_read(mut out, desk, tag, "/v1/skills/reload", .Some(body.clone()))
+}
+
+priv fn trigger_toggle(mut s: State, skill_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() {
+        let msg = desk.say_about("skills-toggle-failed", "reason", desk.say("skills-err-disconnected"))
+        out.ask(.Say(msg.clone()))
+        s.model.set_error_message(.Some(msg))
+        return
+    }
+    if validate_skill_id(skill_id) is .Err(err_key) {
+        let msg = desk.say_about("skills-toggle-failed", "reason", desk.say(err_key))
+        out.ask(.Say(msg.clone()))
+        s.model.set_error_message(.Some(msg))
+        return
+    }
+    let current_enabled: Option<bool> = .None
+    for sk in s.model.skills {
+        if sk.id == skill_id {
+            current_enabled = .Some(sk.enabled)
+            break
+        }
+    }
+    let .Some(was_enabled) = current_enabled else { return }
+    let has_project = desk.mirror is .Some(_)
+    let scope = s.model.effective_toggle_scope(skill_id, has_project)
+    let .Some(req_gen) = s.model.begin_toggle(skill_id) else { return }
+    let proj = desk.project_dir()
+    let built = build_toggle_skill_body(skill_id, !was_enabled, scope, proj, desk.launch.config_dir)
+    let .Ok(body) = built else {
+        if built is .Err(err) {
+            let reason = localize_skill_error_reason(desk.i18n, err)
+            let msg = desk.say_about("skills-toggle-failed", "reason", reason)
+            out.ask(.Say(msg.clone()))
+            s.model.fail_toggle(skill_id, req_gen, msg)
+        }
+        return
+    }
+    out.ask(.Say(""))
+    let tag = next_tag(mut s, "toggle")
+    s.in_flight.insert(tag.clone(), .Toggle { project_dir: proj, skill_id: skill_id.clone(), request_gen: req_gen })
+    if scope == .Project {
+        out.call_project_edit(desk, tag, "/v1/skills/toggle", .Some(body.clone()))
+    } else {
+        out.call(tag, "/v1/skills/toggle", .Some(body.clone()))
+    }
+}
+
+priv fn refresh_active_badges(mut s: State, desk: zonda_ui.Desk) {
+    let cat = SkillsCatalog { skills: s.model.skills.clone(), warning_count: s.model.warning_count }
+    s.active_badges = cat.active_badges(desk.i18n.active_locale_tag())
+}
+
+priv fn on_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(kind) = s.in_flight.remove(tag) else { return }
+    match kind {
+        .Fetch { project_dir, request_gen } => match result {
+            .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
+                .Ok(cat) => if s.model.apply_catalog(project_dir, .Some(request_gen), cat) {
+                    refresh_active_badges(mut s, desk)
+                    out.ask(.Say(""))
+                }
+                .Err(err) => if project_dir == s.model.active_project_dir && request_gen >= s.model.min_valid_generation {
+                    let msg = desk.say_about("skills-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                    s.model.set_error_message(.Some(msg))
+                }
+            }
+            .Err(reason) => if project_dir == s.model.active_project_dir && request_gen >= s.model.min_valid_generation {
+                let msg = desk.say_about("skills-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
+                s.model.set_error_message(.Some(msg))
+            }
+        }
+        .Reload { project_dir, request_gen } => {
+            if project_dir != s.model.active_project_dir
+                || request_gen < s.model.min_valid_generation
+                || s.model.reload_gen != .Some(request_gen)
+            {
+                return
+            }
+            match result {
+                .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
+                    .Ok(cat) => {
+                        let count = cat.skills.len()
+                        if s.model.finish_reload_catalog(project_dir, .Some(cat)) {
+                            refresh_active_badges(mut s, desk)
+                            let args = zonda.i18n.Args.new()
+                            args.number("count", count.cast_signed())
+                            s.model.set_status_notice(.Some(desk.say_with("skills-reloaded-notice", args)))
+                            out.ask(.Say(""))
+                        }
+                    }
+                    .Err(err) => {
+                        let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                        out.ask(.Say(msg.clone()))
+                        s.model.fail_reload(msg)
+                    }
+                }
+                .Err(reason) => {
+                    let msg = desk.say_about("plugins-fetch-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
+                    out.ask(.Say(msg.clone()))
+                    s.model.fail_reload(msg)
+                }
+            }
+        }
+        .Toggle { project_dir, skill_id, request_gen } => {
+            if project_dir != s.model.active_project_dir
+                || request_gen < s.model.min_valid_generation
+                || s.model.pending_toggles.get_cloned(skill_id) != .Some(request_gen)
+            {
+                return
+            }
+            match result {
+                .Ok(raw) => match SkillsCatalog.from_json_str(raw) {
+                    .Ok(cat) => if s.model.apply_toggle_result(project_dir, request_gen, skill_id, cat) {
+                        refresh_active_badges(mut s, desk)
+                        out.ask(.Say(""))
+                    }
+                    .Err(err) => {
+                        let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, err))
+                        out.ask(.Say(msg.clone()))
+                        s.model.fail_toggle(skill_id, request_gen, msg)
+                    }
+                }
+                .Err(reason) => {
+                    let msg = desk.say_about("skills-toggle-failed", "reason", localize_skill_error_reason(desk.i18n, reason))
+                    out.ask(.Say(msg.clone()))
+                    s.model.fail_toggle(skill_id, request_gen, msg)
+                }
+            }
+        }
+    }
+}
+
+priv fn on_refused(mut s: State, tag: str) {
+    let .Some(kind) = s.in_flight.remove(tag) else { return }
+    match kind {
+        .Reload { project_dir, request_gen } => if project_dir == s.model.active_project_dir { s.model.cancel_reload(request_gen) }
+        .Toggle { project_dir, skill_id, request_gen } => if project_dir == s.model.active_project_dir { s.model.cancel_toggle(skill_id, request_gen) }
+        .Fetch { .. } => {}
+    }
+}
+
+priv fn extract_skills_ext(desk: zonda_ui.Desk) -> Option<str> {
+    let .Some(m) = desk.mirror else { return .None }
+    if m.project_json == "" { return .None }
+    let root = std.json.Cursor.new(m.project_json)
+    let ext = try root.field("ext")
+    let .Ok(ext_cur) = ext else { return .None }
+    let skills = try ext_cur.field("zonda.skills")
+    let .Ok(sk_cur) = skills else { return .None }
+    let raw = try sk_cur.raw()
+    let .Ok(bytes) = raw else { return .None }
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+/// Renders the Left Sidebar Skills panel: persistence scope switch + manual Reload control
+/// on one toolbar line, optional error/notice/warnings callout banners, then each Skill with
+/// its localized name, provenance label (`Built-in` / `Global` / `Project override`), and
+/// enable/disable switch.
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let has_project = desk.mirror is .Some(_)
+    let is_connected = desk.is_connected()
+    let active_locale = desk.i18n.active_locale_tag()
+    let reloading = s.model.is_reload_in_flight()
+    let heading_label = desk.say("skills-panel-heading")
+
+    v.col("skills-panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        probe.name(mut v, "skills-panel")
+        probe.note(mut v, .Label, heading_label)
+
+        toolbar_row(mut v, s, desk, has_project, is_connected, reloading)
+
+        if s.model.error_message is .Some(err_msg) {
+            callout_banner(mut v, "skills-error-banner", t.status_error_soft, err_msg, t)
+        } else if s.model.status_notice is .Some(notice) {
+            callout_banner(mut v, "skills-status-notice", t.status_ok_soft, notice, t)
+        }
+
+        if s.model.warning_count > 0 {
+            let warn_args = zonda.i18n.Args.new()
+            warn_args.number("count", s.model.warning_count.cast_signed())
+            let warn_text = desk.say_with("skills-warnings-count", warn_args)
+            callout_banner(mut v, "skills-warnings-banner", t.accent_amber_soft, warn_text, t)
+        }
+
+        if s.model.skills.is_empty() {
+            v.col("skills-empty", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                probe.name(mut v, "skills-empty")
+                let look = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+                v.text_box("text", desk.say("skills-empty"), .Fill, .Hug, look)
+            }
+            return
+        }
+
+        skills_list(mut v, s, desk, active_locale, is_connected, reloading)
+    }
+}
+
+priv fn toolbar_row(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, has_project: bool, is_connected: bool, reloading: bool) {
+    let t = desk.theme
+    let active_scope = s.model.toggle_scope
+    let global_selected = active_scope == .Global
+    let project_selected = active_scope == .Project && has_project
+    let can_reload = is_connected && !reloading
+
+    let global_label = desk.say(SkillToggleScope.Global.label_key())
+    let global_tip = desk.say(SkillToggleScope.Global.tooltip_key())
+    let project_label = desk.say(SkillToggleScope.Project.label_key())
+    let project_tip = desk.say(SkillToggleScope.Project.tooltip_key())
+    let reload_label = desk.say(if reloading { "skills-reloading-btn" } else { "skills-reload-btn" })
+    let reload_tip = desk.say("skills-reload-tooltip")
+
+    v.row("skills-header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        probe.name(mut v, "skills-header")
+        v.row("skills-scope-bar", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            probe.name(mut v, "skills-scope-bar")
+            scope_button(mut v, "btn-skills-scope-global", global_label, global_tip, global_selected, false, t, .SetScope(.Global))
+            scope_button(mut v, "btn-skills-scope-project", project_label, project_tip, project_selected, !has_project, t, .SetScope(.Project))
+        }
+        toolbar_quiet_button(mut v, "btn-reload-skills", reload_label, reload_tip, !can_reload, t, .Reload)
+    }
+}
+
+priv fn callout_banner(mut v: ui.View<Msg>, key: str, bg: ui.Color, message: str, t: kit.Theme) {
+    v.col(key, ui.Box { w: .Fill, h: .Hug, min_h: 34.0, justify: .Center, style: v.style(ui.Style { bg: .Some(bg), corners: .Sharp, pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
+        probe.name(mut v, key)
+        let look = v.style(ui.Style { font: kit.sans(12.5, ui.FACE_REGULAR), color: .Some(t.text_primary) })
+        v.text_box("message", message, .Fill, .Hug, look)
+    }
+}
+
+priv fn scope_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, selected: bool, disabled: bool, t: kit.Theme, move msg: Msg) {
+    let font = kit.sans(12.5, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let color = if selected { t.accent_amber } else if disabled { t.text_muted } else { t.text_secondary }
+    let bg = if selected { t.bg_surface_raised } else { ui.Color.clear() }
+    let pad = ui.Insets.xy(12.0, 0.0)
+    let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style { bg: .Some(bg), corners: .Sharp, pad })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, label)
+            probe.note(mut v, .Help, tooltip)
+            probe.note(mut v, .Description, tooltip)
+            v.describe(ui.DISABLED | flags, "")
+            let words = v.style(ui.Style { font, color: .Some(color) })
+            zonda_ui.unbroken(mut v, "label", label, font, words)
+        }
+        return
+    }
+    let look = zonda_ui.pressable(bg, t.bg_surface_hover, t, pad)
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, color, move msg, flags)
+    probe.note(mut v, .Help, tooltip)
+    probe.note(mut v, .Description, tooltip)
+}
+
+priv fn toolbar_quiet_button(mut v: ui.View<Msg>, key: str, label: str, tooltip: str, disabled: bool, t: kit.Theme, move msg: Msg) {
+    let font = kit.sans(12.5, ui.FACE_REGULAR)
+    let pad = ui.Insets.xy(12.0, 0.0)
+    if disabled {
+        let _ = move msg
+        let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Sharp, pad })
+        v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+            probe.name(mut v, key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, label)
+            probe.note(mut v, .Help, tooltip)
+            probe.note(mut v, .Description, tooltip)
+            v.describe(ui.DISABLED, "")
+            let words = v.style(ui.Style { font, color: .Some(t.text_muted) })
+            zonda_ui.unbroken(mut v, "label", label, font, words)
+        }
+        return
+    }
+    let look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, pad)
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, t.text_secondary, move msg)
+    probe.note(mut v, .Help, tooltip)
+    probe.note(mut v, .Description, tooltip)
+}
+
+priv fn skills_list(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, active_locale: str, is_connected: bool, reloading: bool) {
+    let enabled_label = desk.say("skills-toggle-enabled")
+    let disabled_label = desk.say("skills-toggle-disabled")
+    let pending_label = desk.say("skills-toggle-pending")
+
+    let ids: Vec<str> = [sk.id.clone() for sk in s.model.skills]
+    let segments = allocate_unique_skill_key_segments(ids)
+    let room = std.num.max(zonda_ui.pane_widths(mut v, desk).left - 24.0, 80.0)
+
+    v.col("skills-list-scroll-area", ui.Box { w: .Fill, h: .Hug, max_h: 360.0 }) { mut v =>
+        probe.name(mut v, "skills-list-scroll-area")
+        v.scroll("skills-list", ui.Box { w: .Fill, h: .Hug, max_h: 360.0, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "skills-list")
+            for i in 0..s.model.skills.len() {
+                let skill = s.model.skills[i]
+                let seg = segments[i]
+                skill_row(mut v, s, skill, seg, desk, active_locale, is_connected, reloading, enabled_label, disabled_label, pending_label, room)
+            }
+        }
+    }
+}
+
+priv fn skill_row(
+    mut v: ui.View<Msg>,
+    s: State,
+    skill: SkillItem,
+    seg: str,
+    desk: zonda_ui.Desk,
+    active_locale: str,
+    is_connected: bool,
+    reloading: bool,
+    enabled_label: str,
+    disabled_label: str,
+    pending_label: str,
+    panel_room: f32,
+) {
+    let t = desk.theme
+    let display_name = skill.localized_name(active_locale)
+    let is_pending = s.model.is_toggle_pending(skill.id)
+    let can_toggle = is_connected && !reloading && !is_pending
+    let toggle_text = if is_pending { pending_label.clone() } else if skill.enabled { enabled_label.clone() } else { disabled_label.clone() }
+    let toggle_tip = desk.say_about(if skill.enabled { "skills-toggle-disable-tooltip" } else { "skills-toggle-enable-tooltip" }, "name", display_name)
+    let provenance_label = desk.say(skill.source.badge_key())
+
+    let toggle_font = kit.sans(11.5, ui.FACE_REGULAR)
+    let toggle_w = std.f32.ceil(v.measure_text(toggle_text, toggle_font)) + 8.0 + 36.0
+    let title_room = std.num.max(panel_room - toggle_w - 24.0, 40.0)
+
+    let item_key = skill_item_element_key(seg)
+    let source_key = skill_source_badge_element_key(seg)
+    let toggle_key = skill_toggle_element_key(seg)
+
+    v.row(item_key, ui.Box { w: .Fill, h: .Hug, min_h: 38.75, gap: 8.0, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0) }) }) { mut v =>
+        probe.name(mut v, item_key)
+        probe.note(mut v, .Role, "listitem")
+        probe.note(mut v, .Label, display_name)
+
+        v.col("title-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.row("skill-title-row-$seg", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                probe.name(mut v, "skill-title-row-$seg")
+                let name_font = kit.sans(12.0, ui.FACE_MEDIUM)
+                let shown_name = zonda_ui.cut(mut v, display_name, name_font, title_room)
+                let name_look = v.style(ui.Style { font: name_font, color: .Some(if skill.enabled { t.text_primary } else { t.text_muted }) })
+                v.text_box("skill-name-$seg", shown_name, .Fill, .Hug, name_look)
+                probe.name(mut v, "skill-name-$seg")
+                if shown_name != display_name { probe.note(mut v, .Label, display_name) }
+            }
+            v.row("skill-meta-row-$seg", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                probe.name(mut v, "skill-meta-row-$seg")
+                v.rect("skill-toggle-dot-$seg", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } })
+                probe.name(mut v, "skill-toggle-dot-$seg")
+                v.decorative()
+                v.row(source_key, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    probe.name(mut v, source_key)
+                    zonda_ui.line(mut v, "text", provenance_label, kit.sans(11.0, ui.FACE_REGULAR), t.text_muted, title_room)
+                }
+            }
+        }
+
+        skill_switch(mut v, toggle_key, skill.enabled, can_toggle, toggle_text, toggle_tip, t, Msg.Toggle(skill.id.clone()))
+    }
+}
+
+/// Direction C flat capsule switch matching `Switch::new(...).label(...).flat()`:
+/// state label on the left, 8pt gap, 36x16 `.Capsule` track with 21x14 `.Capsule` thumb on the right.
+priv fn skill_switch(
+    mut v: ui.View<Msg>,
+    key: str,
+    checked: bool,
+    enabled: bool,
+    label: str,
+    tooltip: str,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let track_bg = if !enabled {
+        t.bg_input
+    } else if checked {
+        t.accent_amber
+    } else {
+        t.border_subtle
+    }
+    let knob_bg = if !enabled {
+        t.text_muted
+    } else if checked {
+        t.accent_amber_ink
+    } else {
+        t.text_secondary
+    }
+    let font = kit.sans(11.5, ui.FACE_REGULAR)
+
+    let outer_look = if enabled {
+        zonda_ui.pressable(ui.Color.clear(), ui.Color.clear(), t, ui.Insets.all(0.0))
+    } else {
+        ui.Style { corners: .Sharp }
+    }
+
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, gap: 8.0, align: .Center, style: v.style(outer_look) }) { mut v =>
+        if enabled { v.on_click(move msg) } else { let _ = move msg }
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "switch")
+        probe.note(mut v, .Label, label)
+        probe.note(mut v, .Help, tooltip)
+        let flags: u8 = (if checked { ui.CHECKED } else { 0u8 }) | (if !enabled { ui.DISABLED } else { 0u8 })
+        if flags != 0u8 { v.describe(flags, "") }
+
+        let words = v.style(ui.Style { font, color: .Some(t.text_muted) })
+        zonda_ui.unbroken(mut v, "label", label, font, words)
+        let track_st = v.style(ui.Style { bg: .Some(track_bg), corners: .Capsule, pad: ui.Insets.all(1.0) })
+        v.row("track", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 16.0 }, align: .Center, justify: if checked { .End } else { .Start }, style: track_st }) { mut v =>
+            v.decorative()
+            let knob_st = v.style(ui.Style { bg: .Some(knob_bg), corners: .Capsule })
+            v.rect("knob", ui.Box { w: .Fixed { pt: 21.0 }, h: .Fixed { pt: 14.0 }, style: knob_st })
+            v.decorative()
+        }
+    }
+}
