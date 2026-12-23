@@ -1,10 +1,13 @@
 // desk-guard: subreaper and crash-proof process-group supervisor for a private desk.
 //
-// Starts CHILD in a fresh session/process group with PR_SET_CHILD_SUBREAPER and
+// Starts CHILD in its own process group under PR_SET_CHILD_SUBREAPER with
 // PR_SET_PDEATHSIG(SIGKILL). If desk-guard receives SIGTERM/SIGINT/SIGHUP, if an optional
-// --watch-fd closes (caller crashed), or if CHILD exits, desk-guard cleanly terminates its
-// entire process group, reaps every descendant, and removes the desk's runtime directory.
+// --watch-fd closes (caller crashed), or if CHILD exits, desk-guard cleanly terminates the
+// child process group and any subreaped descendants, reaps every descendant, and removes
+// the desk's runtime directory.
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
@@ -62,24 +65,59 @@ static long long mono_ms(void) {
     return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
 }
 
-static void reap_all_nonblock(pid_t main_child, int *main_exited, int *main_status) {
+static int reap_all_nonblock(pid_t main_child, int *main_exited, int *main_status) {
     for (;;) {
         int st = 0;
         pid_t p = waitpid(-1, &st, WNOHANG);
-        if (p <= 0) break;
-        if (p == main_child && main_exited) {
-            *main_exited = 1;
-            if (main_status) *main_status = st;
+        if (p > 0) {
+            if (p == main_child && main_exited) {
+                *main_exited = 1;
+                if (main_status) *main_status = st;
+            }
+            continue;
         }
+        if (p == 0) return 1;
+        if (errno == EINTR) continue;
+        return errno != ECHILD;
     }
 }
 
-static int has_children(void) {
-    int st = 0;
-    pid_t p = waitpid(-1, &st, WNOHANG);
-    if (p > 0) return 1;
-    if (p == 0) return 1;
-    return errno != ECHILD;
+static void kill_direct_children(pid_t guard_pid, pid_t guard_pgid, int sig) {
+    DIR *dir = opendir("/proc");
+    if (!dir) return;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        char *end = NULL;
+        long pid_l = strtol(de->d_name, &end, 10);
+        if (!end || *end != '\0' || pid_l <= 0) continue;
+        pid_t pid = (pid_t)pid_l;
+        if (pid == guard_pid) continue;
+
+        char stat_path[64];
+        snprintf(stat_path, sizeof stat_path, "/proc/%ld/stat", pid_l);
+        FILE *fp = fopen(stat_path, "r");
+        if (!fp) continue;
+        char buf[1024];
+        size_t n = fread(buf, 1, sizeof buf - 1, fp);
+        fclose(fp);
+        if (n == 0) continue;
+        buf[n] = '\0';
+
+        char *rp = strrchr(buf, ')');
+        if (!rp || rp[1] != ' ') continue;
+        char state = 0;
+        long ppid_l = 0, pgrp_l = 0;
+        if (sscanf(rp + 2, "%c %ld %ld", &state, &ppid_l, &pgrp_l) != 3) continue;
+        if ((pid_t)ppid_l != guard_pid) continue;
+
+        pid_t pgrp = (pid_t)pgrp_l;
+        if (pgrp > 0 && pgrp != guard_pgid) {
+            kill(-pgrp, sig);
+        }
+        kill(pid, sig);
+    }
+    closedir(dir);
 }
 
 int main(int argc, char **argv) {
@@ -129,16 +167,20 @@ int main(int argc, char **argv) {
     sa_chld.sa_flags = SA_NOCLDSTOP;
     sigaction(SIGCHLD, &sa_chld, NULL);
 
-    pid_t pgid = getpid();
+    pid_t guard_pid = getpid();
+    pid_t guard_pgid = getpgrp();
     pid_t child = fork();
     if (child < 0) {
         perror("desk-guard: fork");
         return 1;
     }
     if (child == 0) {
+        // Place the child subtree in its own process group so desk-guard's SIGKILL
+        // fallback never kills desk-guard itself before rm_tree(rt_dir) runs.
+        setpgid(0, 0);
         // Ensure child dies immediately if desk-guard is ever SIGKILL'd.
         prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
-        if (getppid() != pgid) _exit(127);
+        if (getppid() != guard_pid) _exit(127);
         if (watch_fd >= 0) close(watch_fd);
         signal(SIGTERM, SIG_DFL);
         signal(SIGINT, SIG_DFL);
@@ -148,6 +190,9 @@ int main(int argc, char **argv) {
         perror("desk-guard: execvp");
         _exit(127);
     }
+    // Race-free with child's setpgid(0, 0): ensure child leads its own process group.
+    setpgid(child, child);
+    pid_t child_pgid = child;
 
     int main_exited = 0;
     int main_status = 0;
@@ -182,26 +227,26 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Ignore SIGTERM while signalling our own process group so we don't kill ourselves early.
+    // Ignore termination signals while tearing down the child tree.
     signal(SIGTERM, SIG_IGN);
     signal(SIGINT, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
 
-    kill(-pgid, SIGTERM);
+    kill(-child_pgid, SIGTERM);
+    kill_direct_children(guard_pid, guard_pgid, SIGTERM);
     long long deadline = mono_ms() + 1500;
     while (mono_ms() < deadline) {
-        reap_all_nonblock(child, &main_exited, &main_status);
-        if (!has_children()) break;
+        if (!reap_all_nonblock(child, &main_exited, &main_status)) break;
         usleep(20000);
     }
 
-    // Force-kill anything remaining in our process group.
-    if (has_children()) {
-        kill(-pgid, SIGKILL);
+    // Force-kill anything remaining in the child process group or subreaped under desk-guard.
+    if (reap_all_nonblock(child, &main_exited, &main_status)) {
         long long kill_deadline = mono_ms() + 1000;
         while (mono_ms() < kill_deadline) {
-            reap_all_nonblock(child, &main_exited, &main_status);
-            if (!has_children()) break;
+            kill(-child_pgid, SIGKILL);
+            kill_direct_children(guard_pid, guard_pgid, SIGKILL);
+            if (!reap_all_nonblock(child, &main_exited, &main_status)) break;
             usleep(10000);
         }
     }
@@ -210,8 +255,13 @@ int main(int argc, char **argv) {
         rm_tree(rt_dir);
     }
 
-    if (main_exited && WIFEXITED(main_status)) {
-        return WEXITSTATUS(main_status);
+    if (!stop_requested && main_exited) {
+        if (WIFEXITED(main_status)) {
+            return WEXITSTATUS(main_status);
+        }
+        if (WIFSIGNALED(main_status)) {
+            return 128 + WTERMSIG(main_status);
+        }
     }
     return 0;
 }

@@ -424,6 +424,10 @@ def _desk_state_dir(desk_id: str) -> pathlib.Path:
     return DEFAULT_STATE_BASE / desk_id
 
 
+def guard_bin() -> pathlib.Path:
+    return build.ensure_helper("desk-guard", [HERE / "guard.c"])
+
+
 def start_desk(
     *,
     name: str | None = None,
@@ -436,7 +440,7 @@ def start_desk(
     watch_fd: int | None = None,
 ) -> dict[str, Any]:
     """Start a fresh isolated private desk and return its metadata dict."""
-    guard_bin = build.ensure_helper("desk-guard", [HERE / "guard.c"])
+    guard_exe = guard_bin()
     input_bin = build.ensure_helper(
         "desk-input",
         [HERE / "desk-input.c"],
@@ -484,7 +488,7 @@ def start_desk(
     cfg_path = work / "config.json"
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
 
-    guard_cmd = [str(guard_bin), "--rt", str(rt)]
+    guard_cmd = [str(guard_exe), "--rt", str(rt)]
     pass_fds: tuple[int, ...] = ()
     if watch_fd is not None:
         guard_cmd.extend(["--watch-fd", str(watch_fd)])
@@ -606,13 +610,17 @@ def list_desks() -> list[dict[str, Any]]:
         alive = _pid_alive(int(meta.get("guard_pid", 0)))
         meta["alive"] = alive
         if alive:
-            meta["rss_kb"] = desk_rss_kb(int(meta["guard_pid"]))
+            pgids = {int(meta["guard_pid"])}
+            if meta.get("supervisor_pid"):
+                pgids.add(int(meta["supervisor_pid"]))
+            meta["rss_kb"] = desk_rss_kb(pgids)
         out.append(meta)
     return out
 
 
-def desk_rss_kb(pgid: int) -> int:
-    """Sum VmRSS across all processes belonging to the desk's process group."""
+def desk_rss_kb(pgids: int | set[int]) -> int:
+    """Sum VmRSS across all processes belonging to the desk's process group(s)."""
+    target_pgids = {pgids} if isinstance(pgids, int) else set(pgids)
     total = 0
     proc_root = pathlib.Path("/proc")
     for p in proc_root.iterdir():
@@ -622,7 +630,7 @@ def desk_rss_kb(pgid: int) -> int:
             stat_txt = (p / "stat").read_text()
             rparen = stat_txt.rfind(")")
             fields = stat_txt[rparen + 2 :].split()
-            if int(fields[2]) != pgid:
+            if int(fields[2]) not in target_pgids:
                 continue
             for line in (p / "status").read_text().splitlines():
                 if line.startswith("VmRSS:"):
