@@ -486,9 +486,22 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_sur
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
 }
+static void reset_axis_frame(LinuxShell *s) {
+    s->axis_fine = false;
+    s->axis_has_source = false;
+    s->axis_has_v = false;
+    s->axis_has_h = false;
+    s->axis_stop_v = false;
+    s->axis_stop_h = false;
+    s->axis_dx = 0.0;
+    s->axis_dy = 0.0;
+}
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
     (void)p; (void)ser; (void)sf;
-    ((LinuxShell *)d)->ptr_inside = false;
+    LinuxShell *s = d;
+    s->ptr_inside = false;
+    s->axis_touch_active = false;
+    reset_axis_frame(s);
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
@@ -511,20 +524,74 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     uint32_t kind = state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP;
     push_point(s, kind, xkb_mods(s->xkb_st) | btn_bits, s->ptr_x, s->ptr_y);
 }
-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+static void flush_axis_frame(LinuxShell *s) {
+    bool has_delta = s->axis_has_v || s->axis_has_h;
+    bool has_stop = s->axis_stop_v || s->axis_stop_h;
+    if (!has_delta && !has_stop) {
+        reset_axis_frame(s);
+        return;
+    }
+    bool fine = s->axis_has_source && s->axis_fine;
+    double mult = fine ? 1.0 : 2.4;
+    int32_t a = s->axis_has_h ? clamp_fp16(-s->axis_dx * mult) : 0;
+    int32_t b = s->axis_has_v ? clamp_fp16(-s->axis_dy * mult) : 0;
+    uint32_t phase = UI_WHEEL_PHASE_NONE;
+    bool emit = false;
+    if (fine) {
+        if (has_delta && !has_stop) {
+            phase = s->axis_touch_active ? UI_WHEEL_PHASE_CHANGED : UI_WHEEL_PHASE_BEGAN;
+            s->axis_touch_active = true;
+            emit = true;
+        } else if (has_stop) {
+            if (s->axis_touch_active || has_delta) {
+                phase = UI_WHEEL_PHASE_ENDED;
+                emit = true;
+            }
+            s->axis_touch_active = false;
+        }
+    } else {
+        s->axis_touch_active = false;
+        emit = has_delta && (a != 0 || b != 0);
+    }
+    reset_axis_frame(s);
+    if (!emit) return;
+    uint32_t mods = xkb_mods(s->xkb_st)
+        | (phase << UI_WHEEL_PHASE_SHIFT)
+        | (fine ? UI_WHEEL_PRECISE : 0u);
+    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods, .a = a, .b = b, .t_ns = mono_ns() });
+}
+
+// Wayland scrolls down/right by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        s->axis_dy += wl_fixed_to_double(v);
+        s->axis_has_v = true;
+    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
+        s->axis_dx += wl_fixed_to_double(v);
+        s->axis_has_h = true;
+    } else {
+        return;
+    }
+    if (s->wl_seat_ver < 5u) flush_axis_frame(s);
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_frame(void *d, struct wl_pointer *p) {
+    (void)p;
+    flush_axis_frame((LinuxShell *)d);
+}
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
-    ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    LinuxShell *s = d;
+    s->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+    s->axis_has_source = true;
 }
-static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
+static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) {
+    (void)p; (void)t;
+    LinuxShell *s = d;
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) s->axis_stop_v = true;
+    else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) s->axis_stop_h = true;
+}
 static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
@@ -541,6 +608,8 @@ static void release_wl_keyboard(LinuxShell *s) {
 
 static void release_wl_pointer(LinuxShell *s) {
     s->ptr_inside = false;
+    s->axis_touch_active = false;
+    reset_axis_frame(s);
     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);

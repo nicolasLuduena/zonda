@@ -1222,9 +1222,11 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP,
                                x11_pointer_mods(s, bp->state) | btn_bits,
                                bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
+                } else if (type == XCB_BUTTON_PRESS && (bp->detail >= 4 && bp->detail <= 7)) {
+                    int32_t a = bp->detail == 6 ? 24 * 16 : (bp->detail == 7 ? -24 * 16 : 0);
+                    int32_t b = bp->detail == 4 ? 24 * 16 : (bp->detail == 5 ? -24 * 16 : 0);
                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = x11_pointer_mods(s, bp->state),
-                                                 .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+                                                 .a = a, .b = b, .t_ns = mono_ns() });
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {

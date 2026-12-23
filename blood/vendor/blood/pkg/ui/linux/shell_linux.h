@@ -185,6 +185,14 @@ typedef struct LinuxShell {
     bool                  pending_full;
     double                ptr_x, ptr_y;
     bool                  axis_fine;
+    bool                  axis_has_source;
+    bool                  axis_has_v;
+    bool                  axis_has_h;
+    bool                  axis_stop_v;
+    bool                  axis_stop_h;
+    bool                  axis_touch_active;
+    double                axis_dx;
+    double                axis_dy;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;
