@@ -84,6 +84,9 @@ test "is_font_candidate_matches_extensions_and_magics" {
     assert is_font_candidate("f.ttc", [])
     assert is_font_candidate("f.otc", [])
     assert is_font_candidate("f.woff", [])
+    assert is_font_candidate("dir/font.ttf/.", [])
+    assert is_font_candidate("dir/font.ttf/./", [])
+    assert !is_font_candidate("dir/font.ttf/..", [])
     assert !is_font_candidate("image.png", [])
     assert !is_font_candidate("noext", [0x89u8, 0x50u8, 0x4Eu8, 0x47u8])
     assert is_font_candidate("noext", [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
@@ -241,6 +244,34 @@ priv fn write_font_tables(tables: Map<str, Vec<u8>>) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move header)
 }
 
+/// Like `write_font_tables` without padding between tables, so an adjacent table follows
+/// immediately after the previous table's last byte.
+priv fn write_font_tables_tight(tables: Map<str, Vec<u8>>) -> Vec<u8> {
+    let keys = sorted_keys(tables)
+    let count = keys.len()
+    let header = std.bytes.Bytes.new()
+    if tables.contains("glyf") {
+        header.push_bytes([0x00u8, 0x01u8, 0x00u8, 0x00u8])
+    } else {
+        header.push_bytes([0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
+    }
+    header.push_u16_be(count.to_u16())
+    header.push_u16_be(0u16)
+    header.push_u16_be(0u16)
+    header.push_u16_be(0u16)
+    let data = std.bytes.Bytes.new()
+    for key in keys {
+        let .Some(table) = tables.lookup(key) else { continue }
+        for j in 0..4 { header.push_byte(key.byte(j)) }
+        header.push_u32_be(0u32)
+        header.push_u32_be((12u64 + 16u64 * count + data.len()).to_u32())
+        header.push_u32_be(table.len().to_u32())
+        data.push_bytes(table.view_of())
+    }
+    header.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move header)
+}
+
 priv fn weight_axis_table() -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     for v in [1u16, 0u16, 16u16, 2u16, 1u16, 20u16, 0u16, 8u16] { b.push_u16_be(v) }
@@ -301,6 +332,61 @@ priv fn font_with_table(tag: str, table: Vec<u8>) -> Vec<u8> needs { std.sys.Fs 
     tables.insert("fvar", weight_axis_table())
     tables.insert(tag.clone(), table.clone())
     write_font_tables(tables)
+}
+
+priv fn avar_v2_without_var_store_offset() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(2u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(1u16)
+    b.push_u16_be(3u16)
+    b.push_u32_be(16u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u16_be(65u16)
+    b.push_u16_be(0u16)
+    b.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "v2_avar_does_not_read_a_store_offset_from_adjacent_avaz_table" {
+    provide { std.sys.Host } {
+        let tables = fixture_font_tables("zonda-fixture-block.ttf")?
+        tables.insert("fvar", weight_axis_table())
+        tables.insert("avar", avar_v2_without_var_store_offset())
+        let avaz = std.bytes.Bytes.new()
+        avaz.push_u16_be(2u16)
+        avaz.push_u16_be(0u16)
+        tables.insert("avaz", std.bytes.Bytes.into_vec(move avaz))
+        let font = write_font_tables(tables)
+        assert font_family_name(font.view_of())? == "Zonda Fixture Block"
+    }
+}
+
+priv fn kern_with_64_subtables_tail_and_forged_count() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(0u16)
+    b.push_u16_be(66u16)
+    for _ in 0..64u64 {
+        for v in [0u16, 14u16, 1u16, 0u16, 0u16, 0u16, 0u16] { b.push_u16_be(v) }
+    }
+    b.push_u16_be(0u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "kern_with_64_subtables_tail_does_not_read_adjacent_kero_table" {
+    provide { std.sys.Host } {
+        let tables = fixture_font_tables("zonda-fixture-block.ttf")?
+        tables.insert("fvar", weight_axis_table())
+        tables.insert("kern", kern_with_64_subtables_tail_and_forged_count())
+        let kero = std.bytes.Bytes.new()
+        kero.push_u16_be(2u16)
+        kero.push_u16_be(0u16)
+        tables.insert("kero", std.bytes.Bytes.into_vec(move kero))
+        let font = write_font_tables_tight(tables)
+        assert font_family_name(font.view_of())? == "Zonda Fixture Block"
+    }
 }
 
 test "variations_that_slow_down_the_whole_font_are_refused_at_import" {
