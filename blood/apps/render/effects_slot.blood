@@ -857,6 +857,7 @@ priv fn full_ndc_quad() -> [[f32; 4]; 4] {
 priv fn EffectsSlotState.render_source_tight_to_rgba8(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
+    text_slot: TextSlotState,
     queue: u64,
     encoder: u64,
     frame: EvaluatedFrame,
@@ -977,12 +978,78 @@ priv fn EffectsSlotState.render_source_tight_to_rgba8(
             })
         },
         .Text(tx) => {
-            s.render_test_label_tight(mut gpu, queue, encoder, tx.layer_id, tx.transform, tx.opacity)?
+            if s.has_test_label(tx.layer_id) {
+                s.render_test_label_tight(mut gpu, queue, encoder, tx.layer_id, tx.transform, tx.opacity)?
+            } else {
+                let _ = validate_text_layer(tx)?
+                let key = TextCacheKey.from_layer(tx)
+                let .Some(entry) = text_slot.cache.entries.get_view(key) else {
+                    fail RenderError.MissingPreparedText { layer_id: tx.layer_id.clone() }
+                }
+                let .Texture(meta) = entry else { return .None }
+                let tint: [f32; 4] = if meta.is_color {
+                    [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+                } else {
+                    [tx.style.color.r, tx.style.color.g, tx.style.color.b, tx.style.color.a]
+                }
+                s.render_cached_label_tight(mut gpu, queue, encoder, meta, tint, tx.transform, tx.opacity)
+            }
         },
         .Caption(cp) => {
-            s.render_test_label_tight(mut gpu, queue, encoder, cp.track_id, cp.transform, cp.opacity)?
+            if s.has_test_label(cp.track_id) {
+                s.render_test_label_tight(mut gpu, queue, encoder, cp.track_id, cp.transform, cp.opacity)?
+            } else {
+                let _ = validate_caption_layer(cp.to_doc())?
+                let key = TextCacheKey.from_caption_layer(cp)
+                let .Some(entry) = text_slot.cache.entries.get_view(key) else {
+                    fail RenderError.MissingPreparedText { layer_id: cp.track_id.clone() }
+                }
+                let .Texture(meta) = entry else { return .None }
+                s.render_cached_label_tight(mut gpu, queue, encoder, meta, [1.0f32, 1.0f32, 1.0f32, 1.0f32], cp.transform, cp.opacity)
+            }
         },
     }
+}
+
+priv fn EffectsSlotState.render_cached_label_tight(
+    mut s: EffectsSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    encoder: u64,
+    meta: CachedTextTexture,
+    tint: [f32; 4],
+    transform: Transform2D,
+    opacity: f32,
+) -> Option<TightSourceResult> needs { Wgpu, Memory, std.Unsafe } {
+    let w = meta.width
+    let h = meta.height
+    let tb = TextBoxMetrics {
+        layout_width: meta.layout_width,
+        layout_height: meta.layout_height,
+        offset_x: meta.offset_x,
+        offset_y: meta.offset_y,
+    }
+    let target_fmt = PREMULTIPLIED_FORMAT
+    let pipeline = gpu.ensure_rgba_pipeline(target_fmt)
+    let (view, premul_bg) = s.premultiplied_target(mut gpu, w, h)
+    let offset = gpu.write_layer_uniform(queue, full_ndc_quad(), tint, [1.0, 1.0, 0.0, 0.0])
+    let offs: [u32; 1] = [offset]
+    let pass = begin_clear_pass(encoder, view, mut gpu.scratch)
+    Wgpu.set_pipeline(pass, pipeline)
+    Wgpu.set_bind_group(pass, 0u32, gpu.uniform_bind_group, 1u64, offs)
+    Wgpu.set_bind_group_static(pass, 1u32, meta.bind_group, 0u64, 0u64)
+    Wgpu.draw(pass, 6u32, 1u32, 0u32, 0u32)
+    Wgpu.end_pass(pass)
+    Wgpu.drop_pass(pass)
+    let out = s.convert_to_straight_alpha(mut gpu, encoder, premul_bg, w, h)
+    .Some(TightSourceResult {
+        target: move out,
+        width: w,
+        height: h,
+        text_box: .Some(tb),
+        transform,
+        opacity,
+    })
 }
 
 priv fn EffectsSlotState.render_test_label_tight(
@@ -1128,6 +1195,7 @@ priv fn EffectsSlotState.draw_test_label_on_canvas(
 priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
     mut s: EffectsSlotState,
     mut gpu: GpuState,
+    text_slot: TextSlotState,
     queue: u64,
     encoder: u64,
     frame: EvaluatedFrame,
@@ -1193,10 +1261,34 @@ priv fn EffectsSlotState.render_transition_input_to_canvas_rgba8(
             Wgpu.drop_pass(pass)
         },
         .Text(tx) => {
-            s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, tx.layer_id, tx.transform, tx.opacity, cw, ch)?
+            if s.has_test_label(tx.layer_id) {
+                s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, tx.layer_id, tx.transform, tx.opacity, cw, ch)?
+            } else {
+                let _ = validate_text_layer(tx)?
+                let label = PreparedLabel {
+                    key: TextCacheKey.from_layer(tx),
+                    layer_id: tx.layer_id.clone(),
+                    color: render_color_from_doc(tx.style.color),
+                    transform: tx.transform,
+                    opacity: tx.opacity,
+                }
+                draw_label_on_canvas(text_slot.cache, mut gpu, queue, encoder, view, label, [cw, ch])?
+            }
         },
         .Caption(cp) => {
-            s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, cp.track_id, cp.transform, cp.opacity, cw, ch)?
+            if s.has_test_label(cp.track_id) {
+                s.draw_test_label_on_canvas(mut gpu, queue, encoder, view, cp.track_id, cp.transform, cp.opacity, cw, ch)?
+            } else {
+                let _ = validate_caption_layer(cp.to_doc())?
+                let label = PreparedLabel {
+                    key: TextCacheKey.from_caption_layer(cp),
+                    layer_id: cp.track_id.clone(),
+                    color: render_color_from_doc(cp.base_color),
+                    transform: cp.transform,
+                    opacity: cp.opacity,
+                }
+                draw_label_on_canvas(text_slot.cache, mut gpu, queue, encoder, view, label, [cw, ch])?
+            }
         },
     }
 
@@ -1228,7 +1320,7 @@ priv fn EffectsSlotState.prepare_visual_source(
     project_dir: str,
     source: EvaluatedVisualSource,
     flags: PrepareFlags,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     match source {
         .Image(img) => gpu.prepare_image_layer(queue, project_dir, img, flags.keep_first_images)?,
         .Video(_) => {},
@@ -1282,7 +1374,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
     project_dir: str,
     frame: EvaluatedFrame,
     flags: PrepareFlags,
-) needs { Wgpu, Memory, WgpuCallbacks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { RenderError } {
     s.clear_prepared()
     s.clear_premultiplied_targets()
 
@@ -1482,7 +1574,7 @@ pub fn EffectsSlotState.prepare_frame_effects(
             }
 
             let tight_opt = s.render_source_tight_to_rgba8(
-                mut gpu, queue, pre_encoder, frame, clone_visual_source(entry.source), max_dim,
+                mut gpu, text_slot, queue, pre_encoder, frame, clone_visual_source(entry.source), max_dim,
             )?
             let .Some(tight) = tight_opt else {
                 s.prepared_filtered.insert(entry.layer_idx, PreparedFilteredDraw {
@@ -1539,12 +1631,12 @@ pub fn EffectsSlotState.prepare_frame_effects(
         while ti_idx < transition_entries.len() {
             let tr = transition_entries[ti_idx]
             let from_t = s.render_transition_input_to_canvas_rgba8(
-                mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.from),
+                mut gpu, text_slot, queue, pre_encoder, frame, clone_transition_input(tr.from),
                 tr.from_hashes, time_secs, mut retired,
             )?
             let to_t = try {
                 s.render_transition_input_to_canvas_rgba8(
-                    mut gpu, queue, pre_encoder, frame, clone_transition_input(tr.to),
+                    mut gpu, text_slot, queue, pre_encoder, frame, clone_transition_input(tr.to),
                     tr.to_hashes, time_secs, mut retired,
                 )?
             } catch {

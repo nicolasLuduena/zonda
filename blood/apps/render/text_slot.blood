@@ -55,10 +55,11 @@ pub fn TextSlotState.set_project_fonts(
 ) -> bool needs { Wgpu, text.TextFfi } {
     if s.project_fonts == fonts { return false }
     s.project_fonts = fonts.clone()
+    s.font_cache = cache.clone()
     if std.mem.take(mut s.engine) is .Some(e) {
         e.close()
     }
-    s.engine = .Some(text.TextEngine.with_project_fonts(fonts, cache))
+    s.engine = .Some(text.TextEngine.with_project_fonts(s.project_fonts, s.font_cache))
     s.cache.clear()
     true
 }
@@ -210,8 +211,21 @@ priv fn TextSlotState.prepare_nested_json_source(
     }
 }
 
+priv fn TextSlotState.prepare_visual_source_text(
+    mut s: TextSlotState,
+    mut gpu: GpuState,
+    queue: u64,
+    src: EvaluatedVisualSource,
+) needs { Wgpu, Memory, WgpuCallbacks, text.TextFfi, std.Unsafe } fails { RenderError } {
+    match src {
+        .Text(tx) => s.prepare_text(mut gpu, queue, "", tx, false)?,
+        .Caption(cp) => s.prepare_caption(mut gpu, queue, "", cp, false)?,
+        .Image(_) | .Video(_) | .Shape(_) => {},
+    }
+}
+
 /// Prepares all text and caption layers in `layers` (including nested `Filtered` and `Transition`
-/// JSON sources) without requiring a project directory on disk.
+/// structured sources and fallback JSON sources) without requiring a project directory on disk.
 pub fn TextSlotState.prepare_layers(
     mut s: TextSlotState,
     mut gpu: GpuState,
@@ -224,7 +238,9 @@ pub fn TextSlotState.prepare_layers(
             .Text(tx) => s.prepare_text(mut gpu, queue, "", tx, false)?,
             .Caption(cp) => s.prepare_caption(mut gpu, queue, "", cp, false)?,
             .Filtered(fl) => {
-                if fl.raw_json != "" {
+                if fl.source is .Some(src) {
+                    s.prepare_visual_source_text(mut gpu, queue, src)?
+                } else if fl.raw_json != "" {
                     let bytes = std.bytes.of_str(fl.raw_json)
                     let root = std.json.Cursor.new(bytes.view_of())
                     if (try root.opt_field("source")) is .Ok(.Some(src)) {
@@ -233,17 +249,31 @@ pub fn TextSlotState.prepare_layers(
                 }
             },
             .Transition(tr) => {
-                if tr.raw_json != "" {
+                let handled_from = false
+                if tr.from is .Some(fi) {
+                    s.prepare_visual_source_text(mut gpu, queue, fi.source)?
+                    handled_from = true
+                }
+                let handled_to = false
+                if tr.to is .Some(ti) {
+                    s.prepare_visual_source_text(mut gpu, queue, ti.source)?
+                    handled_to = true
+                }
+                if (!handled_from || !handled_to) && tr.raw_json != "" {
                     let bytes = std.bytes.of_str(tr.raw_json)
                     let root = std.json.Cursor.new(bytes.view_of())
-                    if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
-                        if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
-                            s.prepare_nested_json_source(mut gpu, queue, src)?
+                    if !handled_from {
+                        if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
+                            if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
+                                s.prepare_nested_json_source(mut gpu, queue, src)?
+                            }
                         }
                     }
-                    if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
-                        if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
-                            s.prepare_nested_json_source(mut gpu, queue, src)?
+                    if !handled_to {
+                        if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
+                            if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
+                                s.prepare_nested_json_source(mut gpu, queue, src)?
+                            }
                         }
                     }
                 }

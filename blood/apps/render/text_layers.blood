@@ -139,35 +139,102 @@ priv fn convert_doc_shape(s: zonda.doc.ShapeLayer) -> ShapeLayer {
     ShapeLayer { geometry, fill: move fill, stroke }
 }
 
+priv fn convert_doc_image_layer(v: zonda.doc.EvaluatedImageLayer) -> EvaluatedImageLayer {
+    EvaluatedImageLayer {
+        layer_id: v.layer_id.clone(),
+        media_id: v.media_id.clone(),
+        asset_path: v.asset_path.clone(),
+        source_width: v.source_width,
+        source_height: v.source_height,
+        transform: render_transform_from_doc(v.transform),
+        opacity: v.opacity,
+    }
+}
+
+priv fn convert_doc_video_layer(v: zonda.doc.EvaluatedVideoLayer) -> EvaluatedVideoLayer {
+    EvaluatedVideoLayer {
+        track_id: v.track_id.clone(),
+        clip_id: v.clip_id.clone(),
+        media_id: v.media_id.clone(),
+        storage: convert_doc_storage(v.storage),
+        asset_path: v.asset_path.clone(),
+        source_time: v.source_time.as_i64(),
+        source_width: v.source_width,
+        source_height: v.source_height,
+        transform: render_transform_from_doc(v.transform),
+        opacity: v.opacity,
+    }
+}
+
+priv fn convert_doc_shape_layer(v: zonda.doc.EvaluatedShapeLayer) -> EvaluatedShapeLayer {
+    EvaluatedShapeLayer {
+        layer_id: v.layer_id.clone(),
+        shape: convert_doc_shape(v.shape),
+        transform: render_transform_from_doc(v.transform),
+        opacity: v.opacity,
+    }
+}
+
+priv fn convert_doc_visual_source(src: zonda.doc.EvaluatedVisualSource) -> EvaluatedVisualSource {
+    match src {
+        .Image(v) => .Image(convert_doc_image_layer(v)),
+        .Video(v) => .Video(convert_doc_video_layer(v)),
+        .Shape(v) => .Shape(convert_doc_shape_layer(v)),
+        .Text(v) => .Text(EvaluatedTextLayer.from_doc(v)),
+        .Caption(v) => .Caption(EvaluatedCaptionLayer.from_doc(v)),
+    }
+}
+
+priv fn convert_doc_shader_kind(k: zonda.doc.ShaderKind) -> ShaderKind {
+    match k {
+        .Filter => .Filter,
+        .Transition => .Transition,
+    }
+}
+
+priv fn convert_doc_shader_pass(p: zonda.doc.EvaluatedShaderPass) -> EvaluatedShaderPass {
+    let kind = convert_doc_shader_kind(p.kind)
+    let expected_sha256: Option<str> = match p.expected_sha256 {
+        .Some(h) => .Some(h.clone()),
+        .None => .None,
+    }
+    let source: ShaderPassSource = match p.source {
+        .Inline { wgsl } => {
+            if wgsl == "" {
+                match expected_sha256 {
+                    .Some(digest) => match BuiltinEffect.from_digest(digest, kind) {
+                        .Some(eff) => .Builtin(eff),
+                        .None => .UnverifiedInline { wgsl: "" },
+                    },
+                    .None => .UnverifiedInline { wgsl: "" },
+                }
+            } else {
+                .UnverifiedInline { wgsl: wgsl.clone() }
+            }
+        },
+        .AssetFile { path } => .AssetFile { path: path.clone() },
+    }
+    EvaluatedShaderPass {
+        binding_id: p.binding_id.clone(),
+        shader_id: p.shader_id.clone(),
+        kind,
+        source: move source,
+        expected_sha256,
+        uniform_params: p.uniform_params,
+    }
+}
+
+priv fn convert_doc_shader_passes(passes: Vec<zonda.doc.EvaluatedShaderPass>) -> Vec<EvaluatedShaderPass> {
+    let out: Vec<EvaluatedShaderPass> = []
+    for p in passes { out.push(convert_doc_shader_pass(p)) }
+    out
+}
+
 priv fn convert_doc_layer(layer: zonda.doc.EvaluatedLayer) -> EvaluatedLayer {
     match layer {
-        .Image(v) => .Image(EvaluatedImageLayer {
-            layer_id: v.layer_id.clone(),
-            media_id: v.media_id.clone(),
-            asset_path: v.asset_path.clone(),
-            source_width: v.source_width,
-            source_height: v.source_height,
-            transform: render_transform_from_doc(v.transform),
-            opacity: v.opacity,
-        }),
-        .Video(v) => .Video(EvaluatedVideoLayer {
-            track_id: v.track_id.clone(),
-            clip_id: v.clip_id.clone(),
-            media_id: v.media_id.clone(),
-            storage: convert_doc_storage(v.storage),
-            asset_path: v.asset_path.clone(),
-            source_time: v.source_time.as_i64(),
-            source_width: v.source_width,
-            source_height: v.source_height,
-            transform: render_transform_from_doc(v.transform),
-            opacity: v.opacity,
-        }),
-        .Shape(v) => .Shape(EvaluatedShapeLayer {
-            layer_id: v.layer_id.clone(),
-            shape: convert_doc_shape(v.shape),
-            transform: render_transform_from_doc(v.transform),
-            opacity: v.opacity,
-        }),
+        .Image(v) => .Image(convert_doc_image_layer(v)),
+        .Video(v) => .Video(convert_doc_video_layer(v)),
+        .Shape(v) => .Shape(convert_doc_shape_layer(v)),
         .Text(v) => .Text(EvaluatedTextLayer.from_doc(v)),
         .Caption(v) => .Caption(EvaluatedCaptionLayer.from_doc(v)),
         .Audio(v) => .Audio(EvaluatedAudioLayer {
@@ -176,16 +243,41 @@ priv fn convert_doc_layer(layer: zonda.doc.EvaluatedLayer) -> EvaluatedLayer {
             media_id: v.media_id.clone(),
         }),
         .Filtered(v) => {
+            let src = convert_doc_visual_source(v.source)
+            let filters = convert_doc_shader_passes(v.filters)
             let w = std.json.Writer.new()
             zonda.doc.write_evaluated_layer_json(.Filtered(v.clone()), mut w)
-            .Filtered(EvaluatedFilteredLayer { layer_id: "", raw_json: w.finish() })
+            .Filtered(EvaluatedFilteredLayer {
+                layer_id: "",
+                source: .Some(move src),
+                filters: move filters,
+                raw_json: w.finish(),
+            })
         },
         .Transition(v) => {
-            let tid = v.transition_id.clone()
-            let prog = v.progress
+            let from_in = EvaluatedTransitionInput {
+                source: convert_doc_visual_source(v.from.source),
+                filters: convert_doc_shader_passes(v.from.filters),
+            }
+            let to_in = EvaluatedTransitionInput {
+                source: convert_doc_visual_source(v.to.source),
+                filters: convert_doc_shader_passes(v.to.filters),
+            }
+            let shader = convert_doc_shader_pass(v.shader)
             let w = std.json.Writer.new()
             zonda.doc.write_evaluated_layer_json(.Transition(v.clone()), mut w)
-            .Transition(EvaluatedTransitionLayer { transition_id: tid, progress: prog, raw_json: w.finish() })
+            .Transition(EvaluatedTransitionLayer {
+                transition_id: v.transition_id.clone(),
+                from: .Some(move from_in),
+                to: .Some(move to_in),
+                shader: .Some(move shader),
+                overlap_start: v.overlap_start.as_i64(),
+                overlap_duration: v.overlap_duration.as_i64(),
+                elapsed_ticks: v.elapsed_ticks.as_i64(),
+                progress_bps: v.progress_bps,
+                progress: v.progress,
+                raw_json: w.finish(),
+            })
         },
     }
 }
@@ -361,7 +453,7 @@ pub fn draw_label_on_canvas(
     label: PreparedLabel,
     canvas: [u32; 2],
 ) needs { Wgpu, Memory, std.Unsafe } fails { RenderError } {
-    let target_fmt = FORMAT_RGBA8_UNORM
+    let target_fmt = PREMULTIPLIED_FORMAT
     let canvas_width = canvas[0]
     let canvas_height = canvas[1]
     let pipeline = gpu.ensure_rgba_pipeline(target_fmt)

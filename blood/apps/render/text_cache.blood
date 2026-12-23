@@ -293,8 +293,20 @@ priv fn collect_nested_visual_source_key(
     }
 }
 
-/// Collects all distinct text & caption cache keys referenced by `layers` (including sources inside
-/// `Filtered` and `Transition` JSON payloads) and enforces `MAX_TEXT_LAYERS_PER_SCENE`.
+priv fn collect_visual_source_key(
+    mut keys: Set<TextCacheKey>,
+    src: EvaluatedVisualSource,
+) fails { RenderError } {
+    match src {
+        .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
+        .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
+        .Image(_) | .Video(_) | .Shape(_) => {},
+    }
+}
+
+/// Collects all distinct text & caption cache keys referenced by `layers` (including both
+/// structured sources and fallback JSON payloads inside `Filtered` and `Transition` layers)
+/// and enforces `MAX_TEXT_LAYERS_PER_SCENE`.
 pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails { RenderError } {
     let keys: Set<TextCacheKey> = Set.new()
     for layer in layers {
@@ -302,7 +314,9 @@ pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails
             .Text(tx) => push_text_key(mut keys, TextCacheKey.from_layer(tx))?,
             .Caption(cp) => push_text_key(mut keys, TextCacheKey.from_caption_layer(cp))?,
             .Filtered(fl) => {
-                if fl.raw_json != "" {
+                if fl.source is .Some(src) {
+                    collect_visual_source_key(mut keys, src)?
+                } else if fl.raw_json != "" {
                     let bytes = std.bytes.of_str(fl.raw_json)
                     let root = std.json.Cursor.new(bytes.view_of())
                     if (try root.opt_field("source")) is .Ok(.Some(src)) {
@@ -311,17 +325,31 @@ pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails
                 }
             },
             .Transition(tr) => {
-                if tr.raw_json != "" {
+                let handled_from = false
+                if tr.from is .Some(fi) {
+                    collect_visual_source_key(mut keys, fi.source)?
+                    handled_from = true
+                }
+                let handled_to = false
+                if tr.to is .Some(ti) {
+                    collect_visual_source_key(mut keys, ti.source)?
+                    handled_to = true
+                }
+                if (!handled_from || !handled_to) && tr.raw_json != "" {
                     let bytes = std.bytes.of_str(tr.raw_json)
                     let root = std.json.Cursor.new(bytes.view_of())
-                    if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
-                        if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
-                            collect_nested_visual_source_key(mut keys, src)?
+                    if !handled_from {
+                        if (try root.opt_field("from")) is .Ok(.Some(from_c)) {
+                            if (try from_c.opt_field("source")) is .Ok(.Some(src)) {
+                                collect_nested_visual_source_key(mut keys, src)?
+                            }
                         }
                     }
-                    if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
-                        if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
-                            collect_nested_visual_source_key(mut keys, src)?
+                    if !handled_to {
+                        if (try root.opt_field("to")) is .Ok(.Some(to_c)) {
+                            if (try to_c.opt_field("source")) is .Ok(.Some(src)) {
+                                collect_nested_visual_source_key(mut keys, src)?
+                            }
                         }
                     }
                 }
@@ -334,7 +362,7 @@ pub fn collect_text_keys(layers: Vec<EvaluatedLayer>) -> Set<TextCacheKey> fails
 
 /// Uploads a CPU-rasterized text or caption texture to the GPU under OOM + validation error scopes
 /// and inserts it into `cache`, evicting unprotected entries when cache limits would be exceeded.
-pub fn upload_rasterized_text_entry(
+priv fn upload_rasterized_text_entry(
     mut cache: TextGpuCache,
     mut gpu: GpuState,
     queue: u64,
@@ -355,7 +383,13 @@ pub fn upload_rasterized_text_entry(
             cache.entries.insert(move key, .Empty)
         },
         .Some(rt) => {
+            if rt.width == 0u32 || rt.height == 0u32 {
+                fail RenderError.InvalidDimensions { width: rt.width, height: rt.height }
+            }
             let tex_bytes = rt.width.to_u64() * rt.height.to_u64() * 4u64
+            if rt.rgba8.len() != tex_bytes {
+                fail RenderError.InvalidBufferLength { expected: tex_bytes, actual: rt.rgba8.len() }
+            }
             if cache.len() >= MAX_CACHED_TEXT_TEXTURES || cache.bytes + tex_bytes > MAX_TEXT_CACHE_BYTES {
                 evict_unprotected_text_cache(mut cache, protected_keys)
             }

@@ -1,6 +1,5 @@
 /// Built-in shader effect definitions, security gate (#209), EffectUniforms packing,
-/// `ShapeLayer.painted_size`, `compute_text_quad_ndc`, and F7 JSON decoding for `Filtered`
-/// and `Transition` layers (Phase 2 R6).
+/// `ShapeLayer.painted_size`, and F7 JSON decoding for `Filtered` and `Transition` layers (Phase 2 R6).
 ///
 /// Security invariant (#209): production rendering resolves shaders ONLY to one of the 6 exact
 /// built-in WGSL texts compiled from `zonda.data` (4 current + 2 legacy v0.2.0/v0.3.0). Untrusted
@@ -305,59 +304,6 @@ pub fn ShapeLayer.painted_size(s: ShapeLayer) -> [f32; 2] {
     [w + stroke_width, h + stroke_width]
 }
 
-/// Exact port of `crates/zonda-render/src/renderer.rs::compute_text_quad_ndc`.
-pub fn compute_text_quad_ndc(
-    transform: Transform2D,
-    layout_width: f32,
-    layout_height: f32,
-    offset_x: f32,
-    offset_y: f32,
-    tex_width: u32,
-    tex_height: u32,
-    canvas_width: u32,
-    canvas_height: u32,
-    params: ViewportDrawParams,
-) -> [[f32; 4]; 4] {
-    let sx = transform.scale_x.to_f64()
-    let sy = transform.scale_y.to_f64()
-    let left0 = (-0.5 * layout_width.to_f64() - offset_x.to_f64()) * sx
-    let right0 = left0 + tex_width.to_f64() * sx
-    let top0 = (-0.5 * layout_height.to_f64() - offset_y.to_f64()) * sy
-    let bottom0 = top0 + tex_height.to_f64() * sy
-
-    let t = exact_sin_cos_deg(transform.rotation_deg.to_f64())
-    let cx = transform.x.to_f64()
-    let cy = transform.y.to_f64()
-
-    let snap = t.sin == 0.0
-        && t.cos == 1.0
-        && std.f64.abs(sx - 1.0) < 1e-6
-        && std.f64.abs(sy - 1.0) < 1e-6
-    let (left, right, top, bottom) = if snap {
-        let qx = std.f64.round(cx + left0)
-        let qy = std.f64.round(cy + top0)
-        (
-            qx - cx,
-            qx - cx + tex_width.to_f64(),
-            qy - cy,
-            qy - cy + tex_height.to_f64(),
-        )
-    } else {
-        (left0, right0, top0, bottom0)
-    }
-
-    let c0 = canvas_point_to_ndc(cx + (left * t.cos - top * t.sin), cy + (left * t.sin + top * t.cos), canvas_width, canvas_height, params)
-    let c1 = canvas_point_to_ndc(cx + (right * t.cos - top * t.sin), cy + (right * t.sin + top * t.cos), canvas_width, canvas_height, params)
-    let c2 = canvas_point_to_ndc(cx + (left * t.cos - bottom * t.sin), cy + (left * t.sin + bottom * t.cos), canvas_width, canvas_height, params)
-    let c3 = canvas_point_to_ndc(cx + (right * t.cos - bottom * t.sin), cy + (right * t.sin + bottom * t.cos), canvas_width, canvas_height, params)
-    [
-        [c0[0], c0[1], 0.0, 0.0],
-        [c1[0], c1[1], 1.0, 0.0],
-        [c2[0], c2[1], 0.0, 1.0],
-        [c3[0], c3[1], 1.0, 1.0],
-    ]
-}
-
 priv fn push_f32x4(mut out: Vec<f32>, a: f32, b: f32, c: f32, d: f32) {
     out.push(a); out.push(b); out.push(c); out.push(d)
 }
@@ -431,14 +377,8 @@ fn clone_visual_source(src: EvaluatedVisualSource) -> EvaluatedVisualSource {
             shape: ShapeLayer { geometry: v.shape.geometry, fill: clone_fill(v.shape.fill), stroke: v.shape.stroke },
             transform: v.transform, opacity: v.opacity,
         }),
-        .Text(v) => .Text(EvaluatedTextLayer {
-            layer_id: v.layer_id.clone(), text: v.text.clone(), language: v.language.clone(),
-            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
-        }),
-        .Caption(v) => .Caption(EvaluatedCaptionLayer {
-            track_id: v.track_id.clone(), full_text: v.full_text.clone(), language: v.language.clone(),
-            transform: v.transform, opacity: v.opacity, raw_json: v.raw_json.clone(),
-        }),
+        .Text(v) => .Text(clone_text_layer(v)),
+        .Caption(v) => .Caption(clone_caption_layer(v)),
     }
 }
 
@@ -600,25 +540,9 @@ fn parse_visual_source_cursor(c: std.json.Cursor) -> EvaluatedVisualSource fails
         let opacity = try { c.field("opacity")?.as_f64()?.to_f32() } catch { e => fail json_err("source.shape.opacity", e) }
         .Shape(EvaluatedShapeLayer { layer_id, shape: move shape, transform, opacity })
     } else if sk == "text" {
-        let layer_id = try { c.field("layer_id")?.as_str()? } catch { e => fail json_err("source.text.layer_id", e) }
-        let text = try { c.str_or("text", "")? } catch { e => fail json_err("source.text.text", e) }
-        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("source.text.language", e) }
-        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("source.text.opacity", e) }
-        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("source.text.transform", e) }) {
-            .Some(tc) => parse_transform_cursor(tc)?,
-            .None => Transform2D.identity(),
-        }
-        .Text(EvaluatedTextLayer { layer_id, text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+        .Text(parse_text_layer_cursor(c)?)
     } else if sk == "caption" {
-        let track_id = try { c.field("track_id")?.as_str()? } catch { e => fail json_err("source.caption.track_id", e) }
-        let full_text = try { c.str_or("full_text", "")? } catch { e => fail json_err("source.caption.full_text", e) }
-        let language = try { c.str_or("language", "en")? } catch { e => fail json_err("source.caption.language", e) }
-        let opacity = try { c.f64_or("opacity", 1.0)?.to_f32() } catch { e => fail json_err("source.caption.opacity", e) }
-        let transform = match (try { c.opt_field("transform")? } catch { e => fail json_err("source.caption.transform", e) }) {
-            .Some(tc) => parse_transform_cursor(tc)?,
-            .None => Transform2D.identity(),
-        }
-        .Caption(EvaluatedCaptionLayer { track_id, full_text, language, transform, opacity, raw_json: raw_cursor_str(c)? })
+        .Caption(parse_caption_layer_cursor(c)?)
     } else {
         fail RenderError.InvalidField { field: "source.source_kind", reason: "unknown source_kind `${sk}`" }
     }

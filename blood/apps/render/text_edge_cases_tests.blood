@@ -321,6 +321,40 @@ test "text_edge_cases: set_project_fonts_invalidates_text_cache_and_changes_rend
     }
 }
 
+test "text_edge_cases: set_project_fonts_preserves_font_cache_across_close_and_reopen_engine" {
+    provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let project_dir = "harness/pictures/projects/project-font"
+        let project = zonda.doc.load_project_dir(project_dir)?
+        let scene = EvaluatedScene.from_doc(zonda.doc.eval_static_composition(project, "project-font")?)
+
+        let gpu = OffscreenGpu.new()?
+        let renderer = SceneRenderer.new()
+        let params = ViewportDrawParams.full_target(scene.output_width, scene.output_height, FORMAT_BGRA8_UNORM, true)
+
+        // Render with bundled fallback first.
+        let fallback_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+
+        // Load fonts into an external FontCache and hand them to set_project_fonts.
+        let ext_cache = text.FontCache.new()
+        let fonts = ext_cache.load(project_dir, project)
+        assert renderer.set_project_fonts(fonts, ext_cache)
+        let custom_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert custom_img.pixels != fallback_img.pixels
+
+        // Close the text engine and release GPU textures so the next render must rebuild the engine
+        // via ensure_engine() using the stored FontCache. Must still render the project font!
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        let reopened_img = gpu.render_scene_offscreen(mut renderer, project_dir, scene, params)?
+        assert reopened_img.pixels == custom_img.pixels
+        assert reopened_img.pixels != fallback_img.pixels
+
+        renderer.close_text_engine()
+        renderer.release_gpu()
+        gpu.close()
+    }
+}
+
 test "text_edge_cases: draw_label_on_canvas_renders_prepared_text_cleanly" {
     provide { Wgpu, Memory, WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
         let gpu = OffscreenGpu.new()?
@@ -332,7 +366,7 @@ test "text_edge_cases: draw_label_on_canvas_renders_prepared_text_cleanly" {
         renderer.prepare_text_layers(gpu.queue(), scene)?
         let .Text(tx) = scene.layers[0] else { assert false; return }
 
-        let target = renderer.create_render_target(gpu.queue(), 240u32, 100u32, FORMAT_RGBA8_UNORM)?
+        let target = renderer.create_render_target(gpu.queue(), 240u32, 100u32, FORMAT_RGBA16_FLOAT)?
         let encoder = Wgpu.encoder(gpu.device(), 0u64)
         let label = PreparedLabel {
             key: TextCacheKey.from_layer(tx),
@@ -349,10 +383,33 @@ test "text_edge_cases: draw_label_on_canvas_renders_prepared_text_cleanly" {
 
         let img = readback_texture_rgba8(
             gpu.device(), gpu.queue(), renderer.probe_buffer(),
-            target.texture, 240u32, 100u32, FORMAT_RGBA8_UNORM, true,
+            target.texture, 240u32, 100u32, FORMAT_RGBA16_FLOAT, true,
         )?
         target.close()
         assert count_non_bg_pixels(img, [0u8, 0u8, 0u8, 0u8]) > 50u64
+
+        // Verify L5 upload_rasterized_text_entry bounds guards (zero dimension and mismatched rgba8 len).
+        let dummy_key = TextCacheKey.from_layer(tx)
+        let empty_prot: Set<TextCacheKey> = Set.new()
+        let bad_dim = text.RasterizedText {
+            width: 0u32, height: 4u32, rgba8: [],
+            layout_width: 0.0f32, layout_height: 4.0f32, offset_x: 0.0f32, offset_y: 0.0f32, is_color: false,
+        }
+        let r_dim = try upload_rasterized_text_entry(
+            mut renderer.text_slot.cache, mut renderer.gpu, gpu.queue(),
+            dummy_key.clone(), .Some(move bad_dim), empty_prot,
+        )
+        assert r_dim is .Err(RenderError.InvalidDimensions { width: 0u32, height: 4u32 })
+
+        let bad_len = text.RasterizedText {
+            width: 4u32, height: 4u32, rgba8: [0u8, 1u8, 2u8],
+            layout_width: 4.0f32, layout_height: 4.0f32, offset_x: 0.0f32, offset_y: 0.0f32, is_color: false,
+        }
+        let r_len = try upload_rasterized_text_entry(
+            mut renderer.text_slot.cache, mut renderer.gpu, gpu.queue(),
+            move dummy_key, .Some(move bad_len), empty_prot,
+        )
+        assert r_len is .Err(RenderError.InvalidBufferLength { expected: 64u64, actual: 3u64 })
 
         renderer.close_text_engine()
         renderer.release_gpu()
