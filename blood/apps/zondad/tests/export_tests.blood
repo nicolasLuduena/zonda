@@ -249,6 +249,37 @@ test "export_request_done routes validate requests and report PDF rejection exac
     }
 }
 
+priv fn exp_front(move poller: std.sys.Poller, move clients: Vec<Client>) -> Front {
+    Front {
+        poller,
+        listener: -1,
+        accepting: false,
+        gate: Gate.new(0, "tok", "inner"),
+        lines: [],
+        pid: 1u32,
+        config_dir: .None,
+        agents_dir: .None,
+        secret_cache: SecretCache.new([]),
+        port: 0u16,
+        token: "tok",
+        clients,
+        feeds: [],
+        turns: Turns.new(),
+        jobs: [],
+        now: http.Now { ms: 0u64, date: [0u8; 37] },
+        stopping: false,
+    }
+}
+
+priv fn exp_close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn exp_close_raw_quiet(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.sys.Net.close(move fd)
+}
+
 test "export jobs track progress list newest-first cancel and enforce project cleanup" {
     let jobs = ExportJobs.new()
     let cancel = std.sync.Shared.new_atomic<u8>(0u8)
@@ -300,4 +331,201 @@ test "export jobs track progress list newest-first cancel and enforce project cl
     jobs.cancel_all(cancel, "t6")
     assert jobs.list("/q")[0].progress.state is .Cancelled
     assert !export_cancel_requested(cancel)
+}
+
+test "cancelling an active queued job waits for export_finished while a pending job cancels immediately" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic<u8>(move cancel)
+        let f = exp_front(poller, [])
+        let dir = "/export-project"
+        let project = zonda.doc.Project.new("Exports", EXP_NOW)?
+
+        // First job is handed to the worker while its tracked record is still `Queued`.
+        let active_run = ExportRun {
+            job_id: "export-active",
+            project_dir: dir.clone(),
+            deliverable_id: "deliv",
+            composition_id: "comp",
+            format: .Png,
+            total_frames: 1u64,
+            project: project.clone(),
+            plan: ExportPlan.Static { base_rel_out: "active.png" },
+        }
+        f.exports.insert(dir, exp_record("export-active", dir, 1u64))
+        f.exports.enqueue(move active_run)
+        f.exports.queue_next(cancel)
+        assert f.exports.active_job_id == .Some("export-active") && f.exports.worker_busy
+
+        // Second job waits in `pending` behind the active one.
+        let pending_run = ExportRun {
+            job_id: "export-pending",
+            project_dir: dir.clone(),
+            deliverable_id: "deliv",
+            composition_id: "comp",
+            format: .Png,
+            total_frames: 1u64,
+            project,
+            plan: ExportPlan.Static { base_rel_out: "pending.png" },
+        }
+        f.exports.insert(dir, exp_record("export-pending", dir, 1u64))
+        f.exports.enqueue(move pending_run)
+        assert f.exports.active_count() == 2u64 && f.exports.pending.len() == 1u64
+
+        // Cancelling the queued record handed to the worker only signals the worker flag.
+        f.export_cancel(999u64, dir, "export-active", cancel)
+        let .Some(active_record) = f.exports.find(dir, "export-active") else {
+            assert false
+            return
+        }
+        assert active_record.progress.state is .Queued && !active_record.progress.is_terminal()
+        assert f.exports.active_count() == 2u64
+        assert f.exports.pending.len() == 1u64
+        assert export_cancel_requested(cancel)
+
+        // Cancelling the still-pending job removes it and transitions it immediately.
+        f.export_cancel(999u64, dir, "export-pending", cancel)
+        let .Some(pending_record) = f.exports.find(dir, "export-pending") else {
+            assert false
+            return
+        }
+        assert pending_record.progress.state is .Cancelled && pending_record.progress.is_terminal()
+        assert f.exports.pending.len() == 0u64
+        assert f.exports.active_count() == 1u64
+
+        // The terminal transition for the active job arrives with the worker's outcome.
+        f.export_finished(
+            dir,
+            "export-active",
+            ExportWorkerOutcome.Cancelled { current_frame: 0u64 },
+            cancel,
+        )
+        let .Some(finished_record) = f.exports.find(dir, "export-active") else {
+            assert false
+            return
+        }
+        assert finished_record.progress.state is .Cancelled && finished_record.progress.is_terminal()
+        assert f.exports.active_count() == 0u64
+        assert f.exports.active_job_id is .None && !f.exports.worker_busy
+    }
+}
+
+test "export starts enforce MAX_ACTIVE_EXPORT_JOBS and refuse the ninth with 409" {
+    provide { std.sys.Host } {
+        assert MAX_ACTIVE_EXPORT_JOBS == 8u64
+        let poller = std.sys.Poll.open()?
+        let cancel = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic<u8>(move cancel)
+
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer exp_close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client_socket = std.sys.Net.connect(
+            std.sys.SocketAddr.localhost(port),
+            .Some(std.os.Timespec { sec: 1, nsec: 0 }),
+        )?
+        let client_raw = std.os.into_raw(move client_socket)
+        defer exp_close_raw_quiet(client_raw)
+        let server_socket = std.sys.Net.accept(listener)?
+        defer exp_close_fd_quiet(move server_socket)
+
+        let client = Client {
+            fd: client_raw,
+            conn: http.Conn.open(http.Config {}, 0u64),
+            stage: .Waiting,
+        }
+        let f = exp_front(poller, [client])
+        let dir = "/limit-project"
+
+        for i in 0..MAX_ACTIVE_EXPORT_JOBS {
+            let plan = ExportStartPlan {
+                project_dir: dir.clone(),
+                project: zonda.doc.Project.new("Exports", EXP_NOW)?,
+                deliverable_id: "deliv",
+                deliverable_name: "Deliverable",
+                composition_id: "comp",
+                format: .Png,
+                total_frames: 1u64,
+                plan: ExportPlan.Static { base_rel_out: "batch-${i}.png" },
+            }
+            f.export_started(1u64, move plan, cancel)
+        }
+        assert f.exports.list(dir).len() == MAX_ACTIVE_EXPORT_JOBS
+        assert f.exports.active_count() == MAX_ACTIVE_EXPORT_JOBS
+        assert f.exports.next_job_id == MAX_ACTIVE_EXPORT_JOBS + 1u64
+
+        let overflow = ExportStartPlan {
+            project_dir: dir.clone(),
+            project: zonda.doc.Project.new("Exports", EXP_NOW)?,
+            deliverable_id: "deliv",
+            deliverable_name: "Deliverable",
+            composition_id: "comp",
+            format: .Png,
+            total_frames: 1u64,
+            plan: ExportPlan.Static { base_rel_out: "overflow.png" },
+        }
+        f.export_started(0u64, move overflow, cancel)
+        assert f.exports.list(dir).len() == MAX_ACTIVE_EXPORT_JOBS
+        assert f.exports.active_count() == MAX_ACTIVE_EXPORT_JOBS
+        assert f.exports.next_job_id == MAX_ACTIVE_EXPORT_JOBS + 1u64
+
+        let answer = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(server_socket, mut answer, 4096)?
+        let reply_text = std.text.from_utf8_slice(answer.view_of())?
+        assert reply_text.starts_with("HTTP/1.1 409 ")
+        assert reply_text.contains("too many active export jobs (limit ${MAX_ACTIVE_EXPORT_JOBS})")
+    }
+}
+
+test "export store evicts at MAX_TRACKED_JOBS_PER_PROJECT and MAX_TRACKED_PROJECTS bounds" {
+    assert MAX_TRACKED_PROJECTS == 64u64
+    assert MAX_TRACKED_JOBS_PER_PROJECT == 64u64
+
+    // Per-project cap: a terminal job is evicted before older active jobs.
+    let jobs = ExportJobs.new()
+    for i in 0..MAX_TRACKED_JOBS_PER_PROJECT {
+        jobs.insert("/p", exp_record("job-${i}", "/p", 1u64))
+    }
+    assert jobs.list("/p").len() == MAX_TRACKED_JOBS_PER_PROJECT
+    let marked = jobs.transition(
+        "/p",
+        "job-1",
+        ExportChange.Cancelled { current_frame: 0u64, total_frames: 1u64 },
+        "t1",
+    )
+    assert marked is .Some(r) && r.progress.is_terminal()
+    jobs.insert("/p", exp_record("job-new", "/p", 1u64))
+    assert jobs.list("/p").len() == MAX_TRACKED_JOBS_PER_PROJECT
+    assert jobs.find("/p", "job-1") is .None
+    assert jobs.find("/p", "job-0") is .Some(_)
+    assert jobs.find("/p", "job-new") is .Some(_)
+
+    // With no terminal job to evict, the oldest tracked job is dropped.
+    let all_active = ExportJobs.new()
+    for i in 0..MAX_TRACKED_JOBS_PER_PROJECT {
+        all_active.insert("/q", exp_record("job-${i}", "/q", 1u64))
+    }
+    all_active.insert("/q", exp_record("job-overflow", "/q", 1u64))
+    assert all_active.list("/q").len() == MAX_TRACKED_JOBS_PER_PROJECT
+    assert all_active.find("/q", "job-0") is .None
+    assert all_active.find("/q", "job-overflow") is .Some(_)
+
+    // Project cap: the oldest all-terminal project is evicted for a new project.
+    let projects = ExportJobs.new()
+    for i in 0..MAX_TRACKED_PROJECTS {
+        let dir = "/proj-${i}"
+        let record = exp_record("job-${i}", dir, 1u64)
+        record.progress = encode.ExportJobProgress.completed(1u64)
+        record.updated_at = if i == 0u64 { "2026-01-01T00:00:00Z" } else { EXP_NOW.clone() }
+        projects.insert(dir, move record)
+    }
+    assert projects.by_project.len() == MAX_TRACKED_PROJECTS
+    projects.insert("/proj-new", exp_record("job-new", "/proj-new", 1u64))
+    assert projects.by_project.len() == MAX_TRACKED_PROJECTS
+    assert projects.find("/proj-0", "job-0") is .None
+    assert projects.find("/proj-new", "job-new") is .Some(_)
 }
