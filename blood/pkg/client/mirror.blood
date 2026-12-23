@@ -1,0 +1,428 @@
+namespace zonda.client
+
+/// Outcome of reconciling an incoming WebSocket event against a [`ReadOnlyMirror`].
+@derive(Copy, Eq, Show)
+pub enum MirrorSyncOutcome {
+    /// Contiguous diff (`base_revision == local_revision`, `revision == base_revision + 1`)
+    /// applied incrementally without an HTTP snapshot round-trip.
+    Applied { revision: u64 }
+    /// Revision gap, `ResyncRequired`, or unknown diff op: re-baselined via authenticated HTTP
+    /// `POST /v1/projects/snapshot`.
+    Resynced {
+        expected_base_revision: u64
+        observed_base_revision: u64
+        revision: u64
+    }
+}
+
+/// Recorded local transaction echo `(project_dir, base_revision, revision)` used to suppress
+/// duplicate WebSocket processing after a client's own commit.
+@derive(Eq, Show)
+pub struct LocalTxEcho {
+    pub project_dir: str
+    pub base_revision: u64
+    pub revision: u64
+}
+
+/// Decoded full-state snapshot returned by `POST /v1/projects/snapshot`.
+@derive(Eq, Show)
+pub struct ProjectSnapshot {
+    pub project_dir: str
+    pub revision: u64
+    pub can_undo: bool
+    pub can_redo: bool
+    pub project_json: str
+    pub copy_docs: Map<str, str>
+    pub missing_media_json: str
+}
+
+/// Client-side read-only mirror of a Zonda project kept in sync with `zondad` WebSocket diffs
+/// and automatic authenticated HTTP full-state snapshot resyncs.
+///
+/// Holds the snapshot JSON (`project_json`) and `revision`. When `zonda.engine` provides an
+/// incremental diff applier callback (`reconcile_ws_event_with`), contiguous known diffs apply
+/// in memory; for any unknown op or any revision gap, the mirror fetches a fresh full snapshot
+/// over HTTP so no UI panel waits for the engine.
+pub struct ReadOnlyMirror {
+    pub project_dir: str
+    pub revision: u64
+    pub can_undo: bool
+    pub can_redo: bool
+    pub project_json: str
+    pub copy_docs: Map<str, str>
+    pub missing_media_json: str
+    pub transcript_docs: Map<str, str>
+    pub recent_local_tx_echoes: Vec<LocalTxEcho>
+}
+
+/// Constructs a mirror directly from parts (for cached restore or revision-gap testing).
+pub fn ReadOnlyMirror.from_parts(
+    project_dir: str,
+    revision: u64,
+    project_json: str,
+) -> ReadOnlyMirror {
+    ReadOnlyMirror {
+        project_dir: project_dir.clone(),
+        revision,
+        can_undo: false,
+        can_redo: false,
+        project_json: project_json.clone(),
+        copy_docs: Map.new(),
+        missing_media_json: "[]",
+        transcript_docs: Map.new(),
+        recent_local_tx_echoes: [],
+    }
+}
+
+/// Initializes a [`ReadOnlyMirror`] by fetching an authenticated full-state snapshot via
+/// `POST /v1/projects/snapshot` (and bounded transcript docs for any registered transcripts).
+pub fn ReadOnlyMirror.baseline(
+    client: DaemonClient,
+    project_dir: str,
+) -> ReadOnlyMirror needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_no_traversal(project_dir)?
+    let snap: ProjectSnapshot = fetch_project_snapshot(client, project_dir)?
+    let transcript_docs: Map<str, str> = fetch_transcript_docs_bounded(client, snap.project_dir, snap.project_json)?
+    ReadOnlyMirror {
+        project_dir: snap.project_dir,
+        revision: snap.revision,
+        can_undo: snap.can_undo,
+        can_redo: snap.can_redo,
+        project_json: snap.project_json,
+        copy_docs: snap.copy_docs,
+        missing_media_json: snap.missing_media_json,
+        transcript_docs,
+        recent_local_tx_echoes: [],
+    }
+}
+
+/// Records a local transaction commit `(project_dir, base_revision, revision)` for echo dedup,
+/// capped at [`MAX_LOCAL_TX_ECHOES`].
+pub fn ReadOnlyMirror.record_local_tx_echo(
+    mut m: ReadOnlyMirror,
+    project_dir: str,
+    base_revision: u64,
+    revision: u64,
+) {
+    if m.recent_local_tx_echoes.len() >= MAX_LOCAL_TX_ECHOES {
+        let kept: Vec<LocalTxEcho> = Vec.with_capacity(MAX_LOCAL_TX_ECHOES)
+        for i: u64 in 1u64..m.recent_local_tx_echoes.len() {
+            kept.push(m.recent_local_tx_echoes[i].clone())
+        }
+        m.recent_local_tx_echoes = move kept
+    }
+    m.recent_local_tx_echoes.push(LocalTxEcho {
+        project_dir: project_dir.clone(),
+        base_revision,
+        revision,
+    })
+}
+
+/// Returns `true` and removes the matching entry when `ev` is the WebSocket echo of a local
+/// transaction already recorded via `record_local_tx_echo`.
+pub fn ReadOnlyMirror.consume_local_tx_echo(mut m: ReadOnlyMirror, ev: WsEvent) -> bool {
+    let WsEvent.Diff { project_dir, base_revision, revision, .. } = ev else { return false }
+    let found_idx: Option<u64> = .None
+    for i: u64 in 0u64..m.recent_local_tx_echoes.len() {
+        let e: LocalTxEcho = m.recent_local_tx_echoes[i]
+        if e.project_dir == project_dir && e.base_revision == base_revision && e.revision == revision {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = found_idx else { return false }
+    let kept: Vec<LocalTxEcho> = Vec.with_capacity(m.recent_local_tx_echoes.len() - 1u64)
+    for i: u64 in 0u64..m.recent_local_tx_echoes.len() {
+        if i != idx {
+            kept.push(m.recent_local_tx_echoes[i].clone())
+        }
+    }
+    m.recent_local_tx_echoes = move kept
+    true
+}
+
+/// Default no-op incremental diff applier used before `zonda.engine` supplies op application:
+/// returns `None` so every diff triggers a full authenticated snapshot resync.
+pub fn fallback_snapshot_only(_project_json: str, _diff_json: str) -> Option<str> {
+    .None
+}
+
+/// Reconciles an incoming [`WsEvent`] using the default snapshot-fallback behavior.
+///
+/// Returns `Ok(None)` for events not affecting this project's mirror (`Hello`, unrelated projects,
+/// job/chat/registry events), and `Ok(Some(outcome))` when the mirror was updated.
+pub fn ReadOnlyMirror.reconcile_ws_event(
+    mut m: ReadOnlyMirror,
+    client: DaemonClient,
+    ev: WsEvent,
+) -> Option<MirrorSyncOutcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    m.reconcile_ws_event_with(client, ev, fallback_snapshot_only)?
+}
+
+/// Reconciles an incoming [`WsEvent`] with a caller-provided incremental diff applier
+/// `apply_diff(project_json, diff_json) -> Option<updated_project_json>`.
+///
+/// - When `ev` is a contiguous `Diff` (`base_revision == m.revision`, `revision == base_revision + 1`,
+///   and inner `diff_json` revisions match) AND `apply_diff` returns `Some(next_json)`, applies
+///   in-place and returns `Some(MirrorSyncOutcome.Applied { revision })`.
+/// - For any unknown op (`apply_diff` returns `None`), any revision gap, or `ResyncRequired`,
+///   fetches a fresh full snapshot over HTTP and returns `Some(MirrorSyncOutcome.Resynced { .. })`.
+pub fn ReadOnlyMirror.reconcile_ws_event_with(
+    mut m: ReadOnlyMirror,
+    client: DaemonClient,
+    ev: WsEvent,
+    apply_diff: |str, str| -> Option<str>,
+) -> Option<MirrorSyncOutcome> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    match ev {
+        .Hello { .. }
+            | .AgentEvent { .. }
+            | .PermissionRequest { .. }
+            | .ChatSessionConfigUpdated { .. }
+            | .ExportJobEvent { .. }
+            | .MediaJobEvent { .. }
+            | .SwitchProjectRequested { .. }
+            | .ProjectsListUpdated
+            | .TurnReceiptUpdated { .. } => .None,
+        .Diff { project_dir, base_revision, revision, diff_json } => {
+            if project_dir != m.project_dir {
+                return .None
+            }
+            let local_rev: u64 = m.revision
+            let contiguous: bool = base_revision == local_rev
+                && revision == base_revision + 1u64
+                && diff_revisions_match(diff_json, base_revision, revision)
+            if contiguous {
+                if apply_diff(m.project_json, diff_json) is .Some(next_project_json) {
+                    m.project_json = next_project_json
+                    m.revision = revision
+                    return .Some(MirrorSyncOutcome.Applied { revision })
+                }
+            }
+            m.resync_from_daemon(client)?
+            .Some(MirrorSyncOutcome.Resynced {
+                expected_base_revision: local_rev,
+                observed_base_revision: base_revision,
+                revision: m.revision,
+            })
+        },
+        .ResyncRequired { project_dir, latest_revision } => {
+            if !project_dir.is_empty() && project_dir != m.project_dir {
+                return .None
+            }
+            let local_rev: u64 = m.revision
+            m.resync_from_daemon(client)?
+            .Some(MirrorSyncOutcome.Resynced {
+                expected_base_revision: local_rev,
+                observed_base_revision: latest_revision,
+                revision: m.revision,
+            })
+        },
+    }
+}
+
+/// Reconciles a JSON response returned by `POST /v1/projects/tx`, `/undo`, or `/redo` directly
+/// against `m` using the default snapshot-fallback behavior, and records the commit in
+/// `recent_local_tx_echoes` so the subsequent WS echo can be skipped cleanly.
+pub fn ReadOnlyMirror.reconcile_tx_response(
+    mut m: ReadOnlyMirror,
+    client: DaemonClient,
+    tx_response_json: str,
+) -> MirrorSyncOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    m.reconcile_tx_response_with(client, tx_response_json, |pj: str, dj: str| -> Option<str> {
+        fallback_snapshot_only(pj, dj)
+    })?
+}
+
+/// Reconciles a JSON response returned by `POST /v1/projects/tx`, `/undo`, or `/redo` directly
+/// against `m` with a caller-provided incremental diff applier callback.
+pub fn ReadOnlyMirror.reconcile_tx_response_with(
+    mut m: ReadOnlyMirror,
+    client: DaemonClient,
+    tx_response_json: str,
+    apply_diff: |str, str| -> Option<str>,
+) -> MirrorSyncOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_json_depth(tx_response_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    let cur: std.json.Cursor = std.json.Cursor.new(tx_response_json)
+    let project_dir: str = try { cur.field("project_dir")?.as_str()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing project_dir" },
+    }
+    let base_revision: u64 = try { cur.field("base_revision")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing base_revision" },
+    }
+    let revision: u64 = try { cur.field("revision")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing revision" },
+    }
+    let diff_raw: [u8] = try { cur.field("diff")?.raw()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "tx response missing diff" },
+    }
+    let diff_json: str = try { std.text.from_utf8_slice(diff_raw)? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+    let ev: WsEvent = WsEvent.Diff { project_dir: project_dir.clone(), base_revision, revision, diff_json }
+    let outcome_opt: Option<MirrorSyncOutcome> = m.reconcile_ws_event_with(client, ev, apply_diff)?
+    m.record_local_tx_echo(project_dir, base_revision, revision)
+    match outcome_opt {
+        .Some(outcome) => outcome,
+        .None => fail ClientError.MirrorApply {
+            reason: "tx response targeted a different project than the active mirror",
+        },
+    }
+}
+
+priv fn ReadOnlyMirror.resync_from_daemon(
+    mut m: ReadOnlyMirror,
+    client: DaemonClient,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let snap: ProjectSnapshot = fetch_project_snapshot(client, m.project_dir)?
+    let transcripts: Map<str, str> = fetch_transcript_docs_bounded(client, snap.project_dir, snap.project_json)?
+    m.project_dir = snap.project_dir
+    m.revision = snap.revision
+    m.can_undo = snap.can_undo
+    m.can_redo = snap.can_redo
+    m.project_json = snap.project_json
+    m.copy_docs = snap.copy_docs
+    m.missing_media_json = snap.missing_media_json
+    m.transcript_docs = transcripts
+}
+
+priv fn diff_revisions_match(diff_json: str, expected_base: u64, expected_rev: u64) -> bool {
+    let cur: std.json.Cursor = std.json.Cursor.new(diff_json)
+    let br_opt: Option<u64> = try { cur.opt_u64("base_revision")? } catch { std.json.Bad { .. } => .None }
+    let rv_opt: Option<u64> = try { cur.opt_u64("revision")? } catch { std.json.Bad { .. } => .None }
+    match (br_opt, rv_opt) {
+        (.Some(br), .Some(rv)) => br == expected_base && rv == expected_rev,
+        _ => false,
+    }
+}
+
+/// Fetches and parses `POST /v1/projects/snapshot`.
+pub fn fetch_project_snapshot(
+    client: DaemonClient,
+    project_dir: str,
+) -> ProjectSnapshot needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_no_traversal(project_dir)?
+    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(project_dir.len() + 32u64)
+    body_buf.push_str("{\"project_dir\":")
+    std.json.push_str(mut body_buf, project_dir)
+    body_buf.push_str("}")
+    let body_str: str = try { body_buf.to_str()? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+    let resp_json: str = client.call("/v1/projects/snapshot", .Some(body_str))?
+    parse_project_snapshot(resp_json)?
+}
+
+/// Parses a `ProjectSnapshot` JSON payload returned by `POST /v1/projects/snapshot`.
+pub fn parse_project_snapshot(resp_json: str) -> ProjectSnapshot fails { ClientError } {
+    validate_json_depth(resp_json, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    let cur: std.json.Cursor = std.json.Cursor.new(resp_json)
+    let project_dir: str = try { cur.field("project_dir")?.as_str()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot missing project_dir" },
+    }
+    let revision: u64 = try { cur.field("revision")?.as_u64()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot missing revision" },
+    }
+    let can_undo: bool = try { cur.bool_or("can_undo", false)? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid can_undo" },
+    }
+    let can_redo: bool = try { cur.bool_or("can_redo", false)? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid can_redo" },
+    }
+    let project_raw: [u8] = try { cur.field("project")?.raw()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot missing project" },
+    }
+    let project_json: str = try { std.text.from_utf8_slice(project_raw)? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+
+    let copy_docs: Map<str, str> = Map.new()
+    let cd_opt: Option<std.json.Cursor> = try { cur.get_field("copy_docs")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if cd_opt is .Some(cd_cur) {
+        let iter: std.json.Cursor = cd_cur
+        loop {
+            let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs" },
+            }
+            let .Some(f) = nf else { break }
+            let k: str = try { f.key_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs key" },
+            }
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid copy_docs value" },
+            }
+            copy_docs.insert(move k, move v)
+        }
+    }
+
+    let missing_media_json: str = match (try { cur.get_field("missing_media")? } catch { std.json.Bad { .. } => .None }) {
+        .Some(mm_cur) => {
+            let mm_raw: [u8] = try { mm_cur.raw()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "snapshot invalid missing_media" },
+            }
+            try { std.text.from_utf8_slice(mm_raw)? } catch {
+                std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+            }
+        },
+        .None => "[]",
+    }
+
+    ProjectSnapshot {
+        project_dir,
+        revision,
+        can_undo,
+        can_redo,
+        project_json,
+        copy_docs,
+        missing_media_json,
+    }
+}
+
+priv fn fetch_transcript_docs_bounded(
+    client: DaemonClient,
+    project_dir: str,
+    project_json: str,
+) -> Map<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let docs: Map<str, str> = Map.new()
+    let cur: std.json.Cursor = std.json.Cursor.new(project_json)
+    let tr_opt: Option<std.json.Cursor> = try { cur.get_field("transcripts")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(tr_cur) = tr_opt else { return docs }
+    let iter: std.json.Cursor = tr_cur
+    loop {
+        let nf: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(f) = nf else { break }
+        let tid: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let req_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(project_dir.len() + tid.len() + 64u64)
+        req_buf.push_str("{\"project_dir\":")
+        std.json.push_str(mut req_buf, project_dir)
+        req_buf.push_str(",\"transcript_id\":")
+        std.json.push_str(mut req_buf, tid)
+        req_buf.push_str("}")
+        let req_str: str = try { req_buf.to_str()? } catch {
+            std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+        }
+        let resp: str = client.call("/v1/projects/transcript/doc", .Some(req_str))?
+        let rcur: std.json.Cursor = std.json.Cursor.new(resp)
+        let tdoc_opt: Option<std.json.Cursor> = try { rcur.get_field("transcript")? } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if tdoc_opt is .Some(tdoc_cur) {
+            let tk: std.json.Kind = try { tdoc_cur.kind()? } catch { std.json.Bad { .. } => std.json.Kind.Null }
+            if !(tk is .Null) {
+                let raw: [u8] = try { tdoc_cur.raw()? } catch {
+                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid transcript doc" },
+                }
+                let raw_str: str = try { std.text.from_utf8_slice(raw)? } catch {
+                    std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+                }
+                docs.insert(move tid, move raw_str)
+            }
+        }
+    }
+    docs
+}

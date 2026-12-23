@@ -1,0 +1,557 @@
+namespace zonda.client
+
+/// WebSocket event streamed from `zondad` (`/v1/ws`), matching all 11 variants of
+/// `WsServerMessage` / `WsEvent` in `crates/zondad/src/protocol.rs` and `crates/zonda-ui/src/daemon.rs`.
+@derive(Eq, Show)
+pub enum WsEvent {
+    Hello {
+        protocol_version: u32
+        subscribed_project: Option<str>
+    }
+    Diff {
+        project_dir: str
+        base_revision: u64
+        revision: u64
+        diff_json: str
+    }
+    ResyncRequired {
+        project_dir: str
+        latest_revision: u64
+    }
+    AgentEvent {
+        project_dir: str
+        thread_id: str
+        turn_id: str
+        sequence: u64
+        event_json: str
+    }
+    PermissionRequest {
+        project_dir: str
+        thread_id: str
+        turn_id: str
+        request_json: str
+    }
+    ChatSessionConfigUpdated {
+        project_dir: str
+        thread_id: str
+        session_config_json: str
+        preferences_json: str
+        prompt_capabilities_json: str
+    }
+    ExportJobEvent {
+        project_dir: str
+        sequence: u64
+        job_json: str
+    }
+    MediaJobEvent {
+        project_dir: str
+        sequence: u64
+        job_json: str
+    }
+    SwitchProjectRequested {
+        project_dir: str
+    }
+    ProjectsListUpdated
+    TurnReceiptUpdated {
+        project_dir: str
+        thread_id: str
+        turn_id: str
+        snapshot_link_json: str
+        diff_summary_json: str
+    }
+}
+
+/// Strictly parses a `zondad` WebSocket text frame into a [`WsEvent`].
+///
+/// Enforces byte size (`<= MAX_RESPONSE_BYTES`), JSON nesting depth
+/// (`<= DEFAULT_MAX_PROTO_JSON_DEPTH`), and `deny_unknown_fields` for every variant.
+pub fn parse_ws_event(text: str, max_bytes: u64 = MAX_RESPONSE_BYTES) -> WsEvent fails { ClientError } {
+    if text.len() > max_bytes {
+        fail ClientError.PayloadTooLarge { actual: text.len(), max: max_bytes }
+    }
+    validate_json_depth(text, DEFAULT_MAX_PROTO_JSON_DEPTH)?
+
+    let cur: std.json.Cursor = std.json.Cursor.new(text)
+    let kind: std.json.Kind = try { cur.kind()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid JSON in WS event" },
+    }
+    if !(kind is .Object) {
+        fail ClientError.MalformedJson { detail: "WS event must be a JSON object" }
+    }
+
+    let ev_type: str = try { cur.field("type")?.as_str()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "WS event missing string `type` field" },
+    }
+
+    if ev_type == "hello" {
+        return parse_ws_hello(cur)?
+    }
+    if ev_type == "diff" {
+        return parse_ws_diff(cur)?
+    }
+    if ev_type == "resync_required" {
+        return parse_ws_resync_required(cur)?
+    }
+    if ev_type == "agent_event" {
+        return parse_ws_agent_event(cur)?
+    }
+    if ev_type == "permission_request" {
+        return parse_ws_permission_request(cur)?
+    }
+    if ev_type == "chat_session_config_updated" {
+        return parse_ws_chat_session_config(cur)?
+    }
+    if ev_type == "export_job_event" {
+        return parse_ws_export_job(cur)?
+    }
+    if ev_type == "media_job_event" {
+        return parse_ws_media_job(cur)?
+    }
+    if ev_type == "switch_project_requested" {
+        return parse_ws_switch_project(cur)?
+    }
+    if ev_type == "projects_list_updated" {
+        return parse_ws_projects_list_updated(cur)?
+    }
+    if ev_type == "turn_receipt_updated" {
+        return parse_ws_turn_receipt(cur)?
+    }
+    fail ClientError.MalformedJson { detail: "unknown WS event type `$ev_type`" }
+}
+
+priv fn raw_cursor_to_str(c: std.json.Cursor) -> str fails { ClientError } {
+    let raw: [u8] = try { c.raw()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "failed to slice JSON value" },
+    }
+    try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+}
+
+priv fn parse_u32_field(c: std.json.Cursor, name: str) -> u32 fails { ClientError } {
+    let v: u64 = try { c.as_u64()? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "field `$name` must be an unsigned integer" },
+    }
+    if v > 4_294_967_295u64 {
+        fail ClientError.MalformedJson { detail: "field `$name` exceeds u32 range" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_ws_hello(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let protocol_version: Option<u32> = .None
+    let subscribed_project: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed hello object" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("protocol_version") {
+            protocol_version = .Some(parse_u32_field(f.value, "protocol_version")?)
+        } else if f.key_eq("subscribed_project") {
+            let vk: std.json.Kind = try { f.value.kind()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "invalid subscribed_project" },
+            }
+            if vk is .Null {
+                subscribed_project = .None
+            } else {
+                let s: str = try { f.value.as_str()? } catch {
+                    std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "subscribed_project must be string or null" },
+                }
+                subscribed_project = .Some(s)
+            }
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in hello event" }
+        }
+    }
+    let .Some(pv) = protocol_version else {
+        fail ClientError.MalformedJson { detail: "hello event missing `protocol_version`" }
+    }
+    WsEvent.Hello { protocol_version: pv, subscribed_project }
+}
+
+priv fn parse_ws_diff(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let base_revision: Option<u64> = .None
+    let revision: Option<u64> = .None
+    let diff_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed diff object" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "diff.project_dir must be string" },
+            }
+            project_dir = .Some(v)
+        } else if f.key_eq("base_revision") {
+            let v: u64 = try { f.value.as_u64()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "diff.base_revision must be u64" },
+            }
+            base_revision = .Some(v)
+        } else if f.key_eq("revision") {
+            let v: u64 = try { f.value.as_u64()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "diff.revision must be u64" },
+            }
+            revision = .Some(v)
+        } else if f.key_eq("diff") {
+            let vk: std.json.Kind = try { f.value.kind()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "diff.diff invalid" },
+            }
+            if !(vk is .Object) {
+                fail ClientError.MalformedJson { detail: "diff.diff must be an object" }
+            }
+            diff_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in diff event" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "diff missing project_dir" } }
+    let .Some(br) = base_revision else { fail ClientError.MalformedJson { detail: "diff missing base_revision" } }
+    let .Some(rv) = revision else { fail ClientError.MalformedJson { detail: "diff missing revision" } }
+    let .Some(dj) = diff_json else { fail ClientError.MalformedJson { detail: "diff missing diff" } }
+    WsEvent.Diff { project_dir: pd, base_revision: br, revision: rv, diff_json: dj }
+}
+
+priv fn parse_ws_resync_required(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let latest_revision: Option<u64> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed resync_required object" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "resync_required.project_dir must be string" },
+            }
+            project_dir = .Some(v)
+        } else if f.key_eq("latest_revision") {
+            let v: u64 = try { f.value.as_u64()? } catch {
+                std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "resync_required.latest_revision must be u64" },
+            }
+            latest_revision = .Some(v)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in resync_required event" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "resync_required missing project_dir" } }
+    let .Some(lr) = latest_revision else { fail ClientError.MalformedJson { detail: "resync_required missing latest_revision" } }
+    WsEvent.ResyncRequired { project_dir: pd, latest_revision: lr }
+}
+
+priv fn parse_ws_agent_event(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let turn_id: Option<str> = .None
+    let sequence: Option<u64> = .None
+    let event_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed agent_event" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "agent_event.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("thread_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "agent_event.thread_id" } }
+            thread_id = .Some(v)
+        } else if f.key_eq("turn_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "agent_event.turn_id" } }
+            turn_id = .Some(v)
+        } else if f.key_eq("sequence") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "agent_event.sequence" } }
+            sequence = .Some(v)
+        } else if f.key_eq("event") {
+            event_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in agent_event" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "agent_event missing project_dir" } }
+    let .Some(tid) = thread_id else { fail ClientError.MalformedJson { detail: "agent_event missing thread_id" } }
+    let .Some(turn) = turn_id else { fail ClientError.MalformedJson { detail: "agent_event missing turn_id" } }
+    let .Some(seq) = sequence else { fail ClientError.MalformedJson { detail: "agent_event missing sequence" } }
+    let .Some(ev) = event_json else { fail ClientError.MalformedJson { detail: "agent_event missing event" } }
+    WsEvent.AgentEvent { project_dir: pd, thread_id: tid, turn_id: turn, sequence: seq, event_json: ev }
+}
+
+priv fn parse_ws_permission_request(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let turn_id: Option<str> = .None
+    let request_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed permission_request" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "permission_request.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("thread_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "permission_request.thread_id" } }
+            thread_id = .Some(v)
+        } else if f.key_eq("turn_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "permission_request.turn_id" } }
+            turn_id = .Some(v)
+        } else if f.key_eq("request") {
+            request_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in permission_request" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "permission_request missing project_dir" } }
+    let .Some(tid) = thread_id else { fail ClientError.MalformedJson { detail: "permission_request missing thread_id" } }
+    let .Some(turn) = turn_id else { fail ClientError.MalformedJson { detail: "permission_request missing turn_id" } }
+    let .Some(req) = request_json else { fail ClientError.MalformedJson { detail: "permission_request missing request" } }
+    WsEvent.PermissionRequest { project_dir: pd, thread_id: tid, turn_id: turn, request_json: req }
+}
+
+priv fn parse_ws_chat_session_config(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let session_config_json: Option<str> = .None
+    let preferences_json: Option<str> = .None
+    let prompt_capabilities_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed chat_session_config_updated" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "chat_session_config_updated.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("thread_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "chat_session_config_updated.thread_id" } }
+            thread_id = .Some(v)
+        } else if f.key_eq("session_config") {
+            session_config_json = .Some(raw_cursor_to_str(f.value)?)
+        } else if f.key_eq("preferences") {
+            preferences_json = .Some(raw_cursor_to_str(f.value)?)
+        } else if f.key_eq("prompt_capabilities") {
+            prompt_capabilities_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in chat_session_config_updated" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "chat_session_config_updated missing project_dir" } }
+    let .Some(tid) = thread_id else { fail ClientError.MalformedJson { detail: "chat_session_config_updated missing thread_id" } }
+    let .Some(sc) = session_config_json else { fail ClientError.MalformedJson { detail: "chat_session_config_updated missing session_config" } }
+    let .Some(pr) = preferences_json else { fail ClientError.MalformedJson { detail: "chat_session_config_updated missing preferences" } }
+    let .Some(pc) = prompt_capabilities_json else { fail ClientError.MalformedJson { detail: "chat_session_config_updated missing prompt_capabilities" } }
+    WsEvent.ChatSessionConfigUpdated {
+        project_dir: pd,
+        thread_id: tid,
+        session_config_json: sc,
+        preferences_json: pr,
+        prompt_capabilities_json: pc,
+    }
+}
+
+priv fn parse_ws_export_job(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let sequence: Option<u64> = .None
+    let job_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed export_job_event" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "export_job_event.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("sequence") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "export_job_event.sequence" } }
+            sequence = .Some(v)
+        } else if f.key_eq("job") {
+            job_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in export_job_event" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "export_job_event missing project_dir" } }
+    let .Some(seq) = sequence else { fail ClientError.MalformedJson { detail: "export_job_event missing sequence" } }
+    let .Some(job) = job_json else { fail ClientError.MalformedJson { detail: "export_job_event missing job" } }
+    WsEvent.ExportJobEvent { project_dir: pd, sequence: seq, job_json: job }
+}
+
+priv fn parse_ws_media_job(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let sequence: Option<u64> = .None
+    let job_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed media_job_event" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "media_job_event.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("sequence") {
+            let v: u64 = try { f.value.as_u64()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "media_job_event.sequence" } }
+            sequence = .Some(v)
+        } else if f.key_eq("job") {
+            job_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in media_job_event" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "media_job_event missing project_dir" } }
+    let .Some(seq) = sequence else { fail ClientError.MalformedJson { detail: "media_job_event missing sequence" } }
+    let .Some(job) = job_json else { fail ClientError.MalformedJson { detail: "media_job_event missing job" } }
+    WsEvent.MediaJobEvent { project_dir: pd, sequence: seq, job_json: job }
+}
+
+priv fn parse_ws_switch_project(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed switch_project_requested" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "switch_project_requested.project_dir" } }
+            project_dir = .Some(v)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in switch_project_requested" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "switch_project_requested missing project_dir" } }
+    WsEvent.SwitchProjectRequested { project_dir: pd }
+}
+
+priv fn parse_ws_projects_list_updated(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed projects_list_updated" },
+        }
+        let .Some(f) = next_f else { break }
+        if !f.key_eq("type") {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in projects_list_updated" }
+        }
+    }
+    WsEvent.ProjectsListUpdated
+}
+
+priv fn parse_ws_turn_receipt(cur: std.json.Cursor) -> WsEvent fails { ClientError } {
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let turn_id: Option<str> = .None
+    let snapshot_link_json: Option<str> = .None
+    let diff_summary_json: Option<str> = .None
+    let iter: std.json.Cursor = cur
+    loop {
+        let next_f: Option<std.json.Field> = try { iter.next_field()? } catch {
+            std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "malformed turn_receipt_updated" },
+        }
+        let .Some(f) = next_f else { break }
+        if f.key_eq("type") {
+            ()
+        } else if f.key_eq("project_dir") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "turn_receipt_updated.project_dir" } }
+            project_dir = .Some(v)
+        } else if f.key_eq("thread_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "turn_receipt_updated.thread_id" } }
+            thread_id = .Some(v)
+        } else if f.key_eq("turn_id") {
+            let v: str = try { f.value.as_str()? } catch { std.json.Bad { .. } => fail ClientError.MalformedJson { detail: "turn_receipt_updated.turn_id" } }
+            turn_id = .Some(v)
+        } else if f.key_eq("snapshot_link") {
+            snapshot_link_json = .Some(raw_cursor_to_str(f.value)?)
+        } else if f.key_eq("diff_summary") {
+            diff_summary_json = .Some(raw_cursor_to_str(f.value)?)
+        } else {
+            let k: str = try { f.key_str()? } catch { std.json.Bad { .. } => "?" }
+            fail ClientError.MalformedJson { detail: "unknown field `$k` in turn_receipt_updated" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail ClientError.MalformedJson { detail: "turn_receipt_updated missing project_dir" } }
+    let .Some(tid) = thread_id else { fail ClientError.MalformedJson { detail: "turn_receipt_updated missing thread_id" } }
+    let .Some(turn) = turn_id else { fail ClientError.MalformedJson { detail: "turn_receipt_updated missing turn_id" } }
+    let .Some(sl) = snapshot_link_json else { fail ClientError.MalformedJson { detail: "turn_receipt_updated missing snapshot_link" } }
+    let .Some(ds) = diff_summary_json else { fail ClientError.MalformedJson { detail: "turn_receipt_updated missing diff_summary" } }
+    WsEvent.TurnReceiptUpdated {
+        project_dir: pd,
+        thread_id: tid,
+        turn_id: turn,
+        snapshot_link_json: sl,
+        diff_summary_json: ds,
+    }
+}
+
+/// Returns `true` when `ev` is a `Diff` touching smart media or replacing the document, matching
+/// `ws_event_touches_media` in `crates/zonda-ui/src/daemon.rs`.
+pub fn ws_event_touches_media(ev: WsEvent) -> bool {
+    match ev {
+        .Diff { diff_json, .. } => diff_json_touches_media(diff_json),
+        _ => false,
+    }
+}
+
+/// Inspects a serialized `DocumentDiff` JSON for any op that affects smart media availability.
+pub fn diff_json_touches_media(diff_json: str) -> bool {
+    let cur: std.json.Cursor = std.json.Cursor.new(diff_json)
+    let ops_opt: Option<std.json.Cursor> = try { cur.get_field("ops")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(ops_cur) = ops_opt else { return false }
+    let iter: std.json.Cursor = ops_cur
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try { iter.next_elem()? } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(elem) = elem_opt else { return false }
+        let op_opt: Option<str> = try { elem.opt_str("op")? } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if op_opt is .Some(op_name) {
+            if op_name == "smart_media_added"
+                || op_name == "smart_media_removed"
+                || op_name == "smart_media_updated"
+                || op_name == "document_replaced" {
+                return true
+            }
+        }
+    }
+}

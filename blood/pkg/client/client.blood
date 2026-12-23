@@ -1,0 +1,415 @@
+namespace zonda.client
+
+/// Health probe response returned by `GET /v1/health`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct HealthResponse {
+    pub status: str
+    pub pid: u32
+    pub protocol_version: u32
+}
+
+/// Error body returned by `zondad` on non-200 HTTP responses.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ErrorResponseBody {
+    error: str
+}
+
+/// Authenticated loopback HTTP + WebSocket client for `zondad`.
+///
+/// Replaces both `crates/zondad/src/client.rs` and `crates/zonda-ui/src/daemon.rs` with ONE
+/// generic `call(route, body)` transport + `connect_ws` + `ReadOnlyMirror`.
+///
+/// `Show` always redacts the bearer token (`[REDACTED]`).
+pub struct DaemonClient {
+    priv discovery: DiscoveryInfo
+    priv endpoint: Option<LoopbackEndpoint>
+    priv timeouts: ClientTimeouts
+    priv max_response_bytes: u64
+}
+
+impl std.Show for DaemonClient {
+    fn show(x: DaemonClient, mut s: str) {
+        s.push("DaemonClient { discovery: ${x.discovery}, endpoint: ${x.endpoint} }")
+    }
+}
+
+/// Builds a client from validated [`DiscoveryInfo`].
+pub fn DaemonClient.from_discovery(discovery: DiscoveryInfo) -> DaemonClient fails { ClientError } {
+    discovery.validate()?
+    DaemonClient {
+        discovery: discovery.clone(),
+        endpoint: .None,
+        timeouts: ClientTimeouts.default(),
+        max_response_bytes: MAX_RESPONSE_BYTES,
+    }
+}
+
+/// Builds a client targeting an explicit loopback endpoint string (e.g. `"127.0.0.1:8080"` or
+/// `"[::1]:8080"`). Strictly refuses non-loopback endpoints and invalid tokens.
+pub fn DaemonClient.from_endpoint(endpoint: str, token: str) -> DaemonClient fails { ClientError } {
+    let ep: LoopbackEndpoint = validate_loopback_endpoint(endpoint)?
+    validate_token(token)?
+    DaemonClient {
+        discovery: DiscoveryInfo {
+            pid: 1u32,
+            port: ep.port,
+            token: token.clone(),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+        },
+        endpoint: .Some(ep),
+        timeouts: ClientTimeouts.default(),
+        max_response_bytes: MAX_RESPONSE_BYTES,
+    }
+}
+
+/// Returns a copy of `c` with custom per-phase timeouts.
+pub fn DaemonClient.with_timeouts(c: DaemonClient, timeouts: ClientTimeouts) -> DaemonClient {
+    DaemonClient {
+        discovery: c.discovery.clone(),
+        endpoint: c.endpoint,
+        timeouts,
+        max_response_bytes: c.max_response_bytes,
+    }
+}
+
+/// Returns a copy of `c` with a custom response payload byte limit.
+pub fn DaemonClient.with_max_response_bytes(c: DaemonClient, max_response_bytes: u64) -> DaemonClient {
+    DaemonClient {
+        discovery: c.discovery.clone(),
+        endpoint: c.endpoint,
+        timeouts: c.timeouts,
+        max_response_bytes,
+    }
+}
+
+pub fn DaemonClient.discovery(c: DaemonClient) -> DiscoveryInfo { c.discovery.clone() }
+pub fn DaemonClient.port(c: DaemonClient) -> u16 { c.discovery.port }
+pub fn DaemonClient.pid(c: DaemonClient) -> u32 { c.discovery.pid }
+
+/// Connects to an already-running healthy `zondad` in `runtime_dir` without spawning one.
+///
+/// Validates runtime directory (`0700`, owner, non-symlink) and `daemon.json` (`0600`, owner,
+/// non-symlink, bounded JSON), then verifies `GET /v1/health` returns `status == "ok"` and
+/// `protocol_version == 1`.
+pub fn DaemonClient.connect_existing(
+    runtime_dir: str,
+) -> DaemonClient needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let info: DiscoveryInfo = DiscoveryInfo.read_from_dir(runtime_dir)?
+    let client: DaemonClient = DaemonClient.from_discovery(info)?
+    let h: HealthResponse = client.health()?
+    if h.status != "ok" || h.protocol_version != DAEMON_PROTOCOL_VERSION {
+        fail ClientError.Transport {
+            reason: "daemon health probe returned unexpected status or protocol_version",
+        }
+    }
+    client
+}
+
+/// Connects to an already-running healthy `zondad` in `paths.runtime_dir`, or auto-spawns a
+/// detached `zondad` process and polls until healthy (up to `AUTO_SPAWN_TIMEOUT_MS`).
+pub fn DaemonClient.connect_or_spawn(
+    paths: DaemonPaths,
+    timeout_ms: u64 = AUTO_SPAWN_TIMEOUT_MS,
+) -> DaemonClient needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    validate_no_traversal(paths.runtime_dir)?
+    validate_no_traversal(paths.config_dir)?
+    validate_no_traversal(paths.projects_dir)?
+    if paths.daemon_bin_override is .Some(bin) {
+        validate_no_traversal(bin)?
+    }
+
+    if try_connect_healthy(paths.runtime_dir)? is .Some(existing) {
+        return existing
+    }
+
+    let _spawned_pid: u32 = spawn_detached_zondad(paths)?
+
+    let deadline_ns: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let poll_dur: std.time.Duration = std.time.Duration { ns: (AUTO_SPAWN_POLL_MS * 1_000_000u64).cast_signed() }
+    loop {
+        if try_connect_healthy(paths.runtime_dir)? is .Some(ready) {
+            return ready
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail ClientError.StartupTimeout { runtime_dir: paths.runtime_dir.clone() }
+        }
+        std.sys.Clock.sleep(poll_dur)
+    }
+}
+
+priv fn try_connect_healthy(
+    runtime_dir: str,
+) -> Option<DaemonClient> needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    try {
+        .Some(DaemonClient.connect_existing(runtime_dir)?)
+    } catch {
+        // Security violations on an existing runtime_dir or daemon.json must fail immediately.
+        ClientError.SymlinkRejected { path } => fail ClientError.SymlinkRejected { path },
+        ClientError.WrongOwner { path, found_uid, expected_uid } =>
+            fail ClientError.WrongOwner { path, found_uid, expected_uid },
+        ClientError.InsecurePermissions { path, mode, expected } =>
+            fail ClientError.InsecurePermissions { path, mode, expected },
+        ClientError.PathTraversal { path } => fail ClientError.PathTraversal { path },
+        ClientError.NotADirectory { path } => fail ClientError.NotADirectory { path },
+        ClientError.NotAFile { path } => fail ClientError.NotAFile { path },
+        // Missing or stale daemon.json / unreachable dead daemon -> safe to spawn or keep polling.
+        ClientError.Io { .. }
+            | ClientError.Transport { .. }
+            | ClientError.Timeout { .. }
+            | ClientError.HttpStatus { .. }
+            | ClientError.InvalidDiscovery { .. }
+            | ClientError.UnsupportedProtocolVersion { .. }
+            | ClientError.MalformedJson { .. }
+            | ClientError.InvalidUtf8 { .. }
+            | ClientError.NonLoopbackEndpoint { .. }
+            | ClientError.InvalidRoute { .. }
+            | ClientError.DaemonBinaryNotFound
+            | ClientError.MissingHomeDir
+            | ClientError.StartupTimeout { .. }
+            | ClientError.PayloadTooLarge { .. }
+            | ClientError.NestingTooDeep { .. }
+            | ClientError.MirrorApply { .. } => .None,
+    }
+}
+
+/// Calls any `zondad` HTTP route through ONE generic entry point:
+/// - `body: .None` sends `GET <route>`
+/// - `body: .Some("")` sends `POST <route>` with an empty body (e.g. `/v1/shutdown`)
+/// - `body: .Some(json)` sends `POST <route>` with `Content-Type: application/json`
+///
+/// Validates route, loopback host, response byte cap, JSON depth (`<= 64`), and UTF-8.
+/// On non-200 HTTP status, fails `ClientError.HttpStatus` (never echoing the bearer token).
+pub fn DaemonClient.call(
+    c: DaemonClient,
+    route: str,
+    body: Option<str> = .None,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let method: HttpMethod = match body {
+        .None => .Get,
+        .Some(_) => .Post,
+    }
+    c.call_method(method, route, body)?
+}
+
+/// Calls any `zondad` route with an explicit HTTP method.
+pub fn DaemonClient.call_method(
+    c: DaemonClient,
+    method: HttpMethod,
+    route: str,
+    body: Option<str> = .None,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let resp: HttpResponse = http_exchange(
+        c.endpoint,
+        c.discovery.port,
+        c.discovery.token,
+        method,
+        route,
+        body,
+        c.timeouts,
+        c.max_response_bytes,
+    )?
+
+    if resp.status != 200u16 {
+        let msg: str = extract_error_message(resp.body.view_of(), c.discovery.token)
+        fail ClientError.HttpStatus { status: resp.status, message: msg }
+    }
+
+    validate_json_depth(resp.body.view_of(), DEFAULT_MAX_PROTO_JSON_DEPTH)?
+    try { std.text.from_utf8(resp.body)? } catch {
+        std.Malformed { at } => fail ClientError.InvalidUtf8 { at },
+    }
+}
+
+priv fn extract_error_message(bytes: [u8], token: str) -> str {
+    let text_opt: Option<str> = try { .Some(std.text.from_utf8_slice(bytes)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else { return "non-UTF-8 error response" }
+    let depth_ok: bool = (try validate_json_depth(bytes, DEFAULT_MAX_PROTO_JSON_DEPTH)) is .Ok { .. }
+    let raw_msg: str = if depth_ok {
+        let parsed: Option<ErrorResponseBody> = try { .Some(std.json.decode<ErrorResponseBody>(text)?) } catch {
+            std.json.Bad { .. } => .None,
+        }
+        match parsed {
+            .Some(e) => e.error,
+            .None => text.trim(),
+        }
+    } else {
+        text.trim()
+    }
+    redact_token(raw_msg, token)
+}
+
+/// Probes `GET /v1/health` and decodes [`HealthResponse`].
+pub fn DaemonClient.health(
+    c: DaemonClient,
+) -> HealthResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let raw: str = c.call("/v1/health", .None)?
+    try { std.json.decode<HealthResponse>(raw)? } catch {
+        std.json.Bad { .. } => fail ClientError.MalformedJson {
+            detail: "invalid /v1/health response",
+        },
+    }
+}
+
+/// Fast liveness probe (`GET /v1/health` with a short timeout) for disconnect detection.
+pub fn DaemonClient.is_alive(
+    c: DaemonClient,
+    probe_timeout_ms: u64 = 500u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fast: DaemonClient = c.with_timeouts(ClientTimeouts {
+        connect_ms: probe_timeout_ms,
+        headers_ms: probe_timeout_ms,
+        read_ms: probe_timeout_ms,
+        total_ms: probe_timeout_ms,
+    })
+    let res: Result<HealthResponse, ClientError> = try {
+        Result<HealthResponse, ClientError>.Ok(fast.health()?)
+    } catch {
+        err => Result<HealthResponse, ClientError>.Err(err),
+    }
+    match res {
+        .Ok(h) => h.status == "ok" && h.protocol_version == DAEMON_PROTOCOL_VERSION,
+        .Err(_) => false,
+    }
+}
+
+/// Requests graceful shutdown (`POST /v1/shutdown`).
+pub fn DaemonClient.shutdown(
+    c: DaemonClient,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let _ = c.call_method(.Post, "/v1/shutdown", .None)?
+}
+
+/// Opens an authenticated loopback WebSocket event stream (optionally scoped to `project_dir`).
+pub fn DaemonClient.connect_ws(
+    c: DaemonClient,
+    project_dir: Option<str> = .None,
+) -> WsStream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    open_ws_stream(
+        c.endpoint,
+        c.discovery.port,
+        c.discovery.token,
+        project_dir,
+        c.timeouts,
+        c.max_response_bytes,
+    )?
+}
+
+/// Event yielded by [`LiveSession.poll`] so UI/CLI consumers can observe live diffs, arbitrary
+/// WS notifications, and daemon disconnect cleanly.
+@derive(Eq, Show)
+pub enum SessionEvent {
+    /// Mirror updated from a WebSocket diff or resync.
+    MirrorUpdated { outcome: MirrorSyncOutcome, event: WsEvent }
+    /// Non-mirror WebSocket event (Hello, chat, export, media, registry, etc.).
+    Event(WsEvent)
+    /// WebSocket closed and daemon health check failed (daemon died or restarted).
+    Disconnected { reason: str }
+    /// WebSocket dropped while daemon stayed healthy; stream and mirror were re-established.
+    Reconnected { revision: u64 }
+}
+
+/// Bundles a [`DaemonClient`], an authenticated [`WsStream`], and a [`ReadOnlyMirror`] for one
+/// project, handling disconnect detection and clean reconnect (matching `handle_ws_disconnect` in
+/// `crates/zonda-ui/src/daemon.rs`).
+pub struct LiveSession {
+    pub paths: DaemonPaths
+    pub client: DaemonClient
+    pub ws: WsStream
+    pub mirror: ReadOnlyMirror
+}
+
+/// Connects (or auto-spawns) `zondad`, baselines `ReadOnlyMirror`, and opens a project-scoped WS.
+pub fn LiveSession.connect(
+    paths: DaemonPaths,
+    project_dir: str,
+) -> LiveSession needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let client: DaemonClient = DaemonClient.connect_or_spawn(paths)?
+    let mirror: ReadOnlyMirror = ReadOnlyMirror.baseline(client, project_dir)?
+    let ws: WsStream = client.connect_ws(.Some(mirror.project_dir.clone()))?
+    LiveSession { paths: paths.clone(), client, ws: move ws, mirror }
+}
+
+/// Polls for the next event up to `timeout_ms` using default snapshot fallback.
+///
+/// - On WebSocket EOF/transport error: checks `client.is_alive()` immediately.
+///   - If daemon died, returns `SessionEvent.Disconnected` (well within 1 second!).
+///   - If daemon is still healthy, re-opens WS and re-baselines the mirror, returning `Reconnected`.
+/// - On timeout with no event, fails `ClientError.Timeout`.
+pub fn LiveSession.poll(
+    mut s: LiveSession,
+    timeout_ms: u64,
+) -> SessionEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    s.poll_with(timeout_ms, |pj: str, dj: str| -> Option<str> { fallback_snapshot_only(pj, dj) })?
+}
+
+/// Polls for the next event up to `timeout_ms` with a caller-provided incremental diff applier.
+pub fn LiveSession.poll_with(
+    mut s: LiveSession,
+    timeout_ms: u64,
+    apply_diff: |str, str| -> Option<str>,
+) -> SessionEvent needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let next_res: Result<Option<WsEvent>, ClientError> = try {
+        Result<Option<WsEvent>, ClientError>.Ok(s.ws.next_event(timeout_ms)?)
+    } catch {
+        ClientError.Timeout { phase } => fail ClientError.Timeout { phase },
+        err => Result<Option<WsEvent>, ClientError>.Err(err),
+    }
+
+    let disconnect_reason: Option<str> = match move next_res {
+        .Ok(.Some(ev)) => {
+            if s.mirror.consume_local_tx_echo(ev) {
+                return SessionEvent.Event(ev)
+            }
+            let outcome_opt: Option<MirrorSyncOutcome> = s.mirror.reconcile_ws_event_with(s.client, ev, apply_diff)?
+            match outcome_opt {
+                .Some(outcome) => return SessionEvent.MirrorUpdated { outcome, event: ev },
+                .None => return SessionEvent.Event(ev),
+            }
+        },
+        .Ok(.None) => .Some("WebSocket stream closed by peer"),
+        .Err(err) => .Some(err.message()),
+    }
+
+    let reason: str = match disconnect_reason {
+        .Some(r) => r,
+        .None => "WebSocket disconnected",
+    }
+
+    if !s.client.is_alive(250u64) {
+        return SessionEvent.Disconnected { reason }
+    }
+
+    // Daemon is still healthy: transparently re-open WS and re-baseline the mirror.
+    let new_ws: WsStream = s.client.connect_ws(.Some(s.mirror.project_dir.clone()))?
+    let old_ws: WsStream = std.mem.replace(mut s.ws, move new_ws)
+    old_ws.abort()
+    s.mirror = ReadOnlyMirror.baseline(s.client, s.mirror.project_dir)?
+    SessionEvent.Reconnected { revision: s.mirror.revision }
+}
+
+/// Reconnects `s` after a `SessionEvent.Disconnected` (auto-spawning or re-discovering `zondad`),
+/// re-opens the WebSocket stream, and re-baselines the mirror.
+pub fn LiveSession.reconnect(
+    mut s: LiveSession,
+) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { ClientError } {
+    let fresh_client: DaemonClient = DaemonClient.connect_or_spawn(s.paths)?
+    let fresh_mirror: ReadOnlyMirror = ReadOnlyMirror.baseline(fresh_client, s.mirror.project_dir)?
+    let fresh_ws: WsStream = fresh_client.connect_ws(.Some(fresh_mirror.project_dir.clone()))?
+    let old_ws: WsStream = std.mem.replace(mut s.ws, move fresh_ws)
+    old_ws.abort()
+    s.client = fresh_client
+    s.mirror = fresh_mirror
+}
+
+/// Gracefully closes the session's WebSocket stream.
+pub fn LiveSession.close(
+    move s: LiveSession,
+    timeout_ms: u64 = 500u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let LiveSession { paths: _, client: _, ws, mirror: _ } = move s
+    ws.close(timeout_ms)
+}

@@ -1,0 +1,333 @@
+namespace zonda.client
+
+/// Wire protocol version published in `daemon.json` and `GET /v1/health`.
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1u32
+
+/// Runtime discovery filename inside `<runtime_dir>`.
+pub const DISCOVERY_FILE_NAME: str = "daemon.json"
+
+/// Maximum accepted `daemon.json` file size (16 KiB).
+pub const DISCOVERY_MAX_BYTES: u64 = 16_384u64
+
+/// Maximum accepted JSON container nesting depth in `daemon.json`.
+pub const DISCOVERY_MAX_DEPTH: u64 = 16u64
+
+/// Minimum bearer token length (256 bits of hex entropy = 64 ASCII hex chars).
+pub const MIN_TOKEN_HEX_CHARS: u64 = 64u64
+
+/// Default maximum HTTP/WS response payload size (8 MiB, matching `zondad`).
+pub const MAX_RESPONSE_BYTES: u64 = 8_388_608u64
+
+/// Maximum HTTP/1.1 response header block size (16 KiB).
+pub const MAX_HEAD_BYTES: u64 = 16_384u64
+
+/// Maximum JSON container nesting depth for protocol payloads (`DEFAULT_MAX_PROTO_JSON_DEPTH`).
+pub const DEFAULT_MAX_PROTO_JSON_DEPTH: u64 = 64u64
+
+/// Default TCP connect timeout on loopback (2 seconds).
+pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2_000u64
+
+/// Default response-head timeout (10 seconds).
+pub const DEFAULT_HEADERS_TIMEOUT_MS: u64 = 10_000u64
+
+/// Default idle read timeout between body chunks (10 seconds).
+pub const DEFAULT_READ_TIMEOUT_MS: u64 = 10_000u64
+
+/// Default total end-to-end HTTP request timeout (30 seconds).
+pub const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 30_000u64
+
+/// Maximum wait time when auto-spawning `zondad` (5 seconds, matching Rust).
+pub const AUTO_SPAWN_TIMEOUT_MS: u64 = 5_000u64
+
+/// Polling cadence while waiting for auto-spawned `zondad` health (25 ms, matching Rust).
+pub const AUTO_SPAWN_POLL_MS: u64 = 25u64
+
+/// Maximum number of local transaction echoes tracked for duplicate WS suppression.
+pub const MAX_LOCAL_TX_ECHOES: u64 = 16u64
+
+/// Strict loopback host family allowed for daemon connections.
+@derive(Copy, Eq, Show)
+pub enum LoopbackHost {
+    Ipv4
+    Ipv6
+    Localhost
+}
+
+/// A validated loopback-only `(host, port)` endpoint (`127.0.0.1`, `[::1]`, or `localhost`).
+@derive(Copy, Eq, Show)
+pub struct LoopbackEndpoint {
+    pub host: LoopbackHost
+    pub port: u16
+}
+
+/// Constructs a loopback IPv4 endpoint from a non-zero port.
+pub fn LoopbackEndpoint.from_port(port: u16) -> LoopbackEndpoint fails { ClientError } {
+    if port == 0u16 {
+        fail ClientError.InvalidDiscovery { field: "port", reason: "port must be non-zero" }
+    }
+    LoopbackEndpoint { host: .Ipv4, port }
+}
+
+/// Formats the strict `Host` header value (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
+pub fn LoopbackEndpoint.host_header(ep: LoopbackEndpoint) -> str {
+    match ep.host {
+        .Ipv4 => "127.0.0.1:${ep.port}",
+        .Ipv6 => "[::1]:${ep.port}",
+        .Localhost => "localhost:${ep.port}",
+    }
+}
+
+/// Returns the concrete loopback `SocketAddr` (never performs DNS resolution).
+pub fn LoopbackEndpoint.socket_addr(ep: LoopbackEndpoint) -> std.sys.SocketAddr {
+    match ep.host {
+        .Ipv4 | .Localhost => std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ep.port },
+        .Ipv6 => std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ep.port },
+    }
+}
+
+/// Parses and validates a loopback-only daemon endpoint string.
+///
+/// Accepts strictly `127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`, optionally
+/// prefixed by `http://` or `ws://`. Rejects non-loopback IPs (`0.0.0.0`, `127.0.0.2`, LAN),
+/// remote hostnames, userinfo (`@`), paths/queries, `https://`/`wss://`, and port `0`.
+pub fn validate_loopback_endpoint(raw: str) -> LoopbackEndpoint fails { ClientError } {
+    if raw.is_empty() {
+        fail ClientError.NonLoopbackEndpoint { endpoint: raw.clone() }
+    }
+    for i: u64 in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 64u8 || b == 63u8 || b == 35u8 {
+            fail ClientError.NonLoopbackEndpoint { endpoint: raw.clone() }
+        }
+    }
+    let body: str = if raw.starts_with("http://") {
+        "${raw[7u64..raw.len()]}"
+    } else if raw.starts_with("ws://") {
+        "${raw[5u64..raw.len()]}"
+    } else if raw.contains("://") {
+        fail ClientError.NonLoopbackEndpoint { endpoint: raw.clone() }
+    } else {
+        raw.clone()
+    }
+    if body.contains("/") {
+        fail ClientError.NonLoopbackEndpoint { endpoint: raw.clone() }
+    }
+    if body.starts_with("[::1]:") {
+        let port_str: str = "${body[6u64..body.len()]}"
+        let port: u16 = parse_nonzero_port(port_str, raw)?
+        return LoopbackEndpoint { host: .Ipv6, port }
+    }
+    if body.starts_with("127.0.0.1:") {
+        let port_str: str = "${body[10u64..body.len()]}"
+        let port: u16 = parse_nonzero_port(port_str, raw)?
+        return LoopbackEndpoint { host: .Ipv4, port }
+    }
+    if body.len() > 10u64 && body.byte(9u64) == 58u8 && std.text.eq_ignore_ascii_case(body[0u64..9u64], "localhost") {
+        let port_str: str = "${body[10u64..body.len()]}"
+        let port: u16 = parse_nonzero_port(port_str, raw)?
+        return LoopbackEndpoint { host: .Localhost, port }
+    }
+    fail ClientError.NonLoopbackEndpoint { endpoint: raw.clone() }
+}
+
+priv fn parse_nonzero_port(port_str: str, original: str) -> u16 fails { ClientError } {
+    if port_str.is_empty() || port_str.len() > 5u64 {
+        fail ClientError.NonLoopbackEndpoint { endpoint: original.clone() }
+    }
+    for i: u64 in 0u64..port_str.len() {
+        let b: u8 = port_str.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail ClientError.NonLoopbackEndpoint { endpoint: original.clone() }
+        }
+    }
+    let v: u64 = try { std.num.parse_u64(port_str)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } =>
+            fail ClientError.NonLoopbackEndpoint { endpoint: original.clone() },
+    }
+    if v == 0u64 || v > 65_535u64 {
+        fail ClientError.NonLoopbackEndpoint { endpoint: original.clone() }
+    }
+    v.to_u16()
+}
+
+/// Rejects empty paths, NUL/CR/LF bytes, and any `..` parent-directory traversal component.
+pub fn validate_no_traversal(path: str) fails { ClientError } {
+    if path.is_empty() {
+        fail ClientError.PathTraversal { path: path.clone() }
+    }
+    let n: u64 = path.len()
+    let seg_start: u64 = 0u64
+    for i: u64 in 0u64..n {
+        let b: u8 = path.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail ClientError.PathTraversal { path: path.clone() }
+        }
+        if b == 47u8 || b == 92u8 {
+            if is_parent_segment(path, seg_start, i) {
+                fail ClientError.PathTraversal { path: path.clone() }
+            }
+            seg_start = i + 1u64
+        }
+    }
+    if is_parent_segment(path, seg_start, n) {
+        fail ClientError.PathTraversal { path: path.clone() }
+    }
+}
+
+priv fn is_parent_segment(path: str, start: u64, end: u64) -> bool {
+    end - start == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8
+}
+
+/// Validates an HTTP route (`path` with optional `?query`) for loopback daemon requests.
+///
+/// Must start with `/`, contain no whitespace/control bytes, and have no `..` path segment.
+pub fn validate_route(route: str) fails { ClientError } {
+    if route.is_empty() || route.byte(0u64) != 47u8 {
+        fail ClientError.InvalidRoute { route: route.clone(), reason: "route must start with '/'" }
+    }
+    if route.len() > 8_192u64 {
+        fail ClientError.InvalidRoute { route: route.clone(), reason: "route exceeds 8192 bytes" }
+    }
+    let query_at: u64 = route.len()
+    for i: u64 in 0u64..route.len() {
+        let b: u8 = route.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 35u8 {
+            fail ClientError.InvalidRoute {
+                route: route.clone(),
+                reason: "route contains control, whitespace, non-ASCII, or fragment character",
+            }
+        }
+        if b == 63u8 && query_at == route.len() {
+            query_at = i
+        }
+    }
+    let path_part: str = "${route[0u64..query_at]}"
+    try {
+        validate_no_traversal(path_part)?
+    } catch {
+        ClientError.PathTraversal { .. } =>
+            fail ClientError.InvalidRoute { route: route.clone(), reason: "route contains path traversal" },
+        err => fail err,
+    }
+}
+
+/// Validates that a bearer token encodes at least 256 bits of ASCII hex entropy (>= 64 hex chars).
+/// This also prevents header injection (no CR/LF/whitespace/NUL possible).
+pub fn validate_token(token: str) fails { ClientError } {
+    if token.len() < MIN_TOKEN_HEX_CHARS {
+        fail ClientError.InvalidDiscovery {
+            field: "token",
+            reason: "token must encode at least 256 bits of hex entropy",
+        }
+    }
+    for i: u64 in 0u64..token.len() {
+        if !is_ascii_hex(token.byte(i)) {
+            fail ClientError.InvalidDiscovery {
+                field: "token",
+                reason: "token must contain only ASCII hex digits",
+            }
+        }
+    }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+/// Constant-time bearer token comparison via SHA-256 digest + `std.crypto.ct_eq_fixed`
+/// so neither content nor length differences leak timing.
+pub fn tokens_equal_ct(a: str, b: str) -> bool {
+    let da: [u8; 32] = std.crypto.sha256(a)
+    let db: [u8; 32] = std.crypto.sha256(b)
+    let eq: bool = std.crypto.ct_eq_fixed(da, db)
+    std.mem.volatile_zero(mut da)
+    std.mem.volatile_zero(mut db)
+    eq
+}
+
+/// Redacts every occurrence of `token` from `text` so even a buggy/hostile server echoing a
+/// token in an error body cannot leak it through `ClientError`.
+pub fn redact_token(text: str, token: str) -> str {
+    if token.is_empty() || !text.contains(token) {
+        return text.clone()
+    }
+    text.replace(token, "[REDACTED]")
+}
+
+/// Validates JSON container (`{` / `[`) nesting depth in a single non-recursive linear pass,
+/// ignoring braces inside JSON string literals and handling backslash escapes.
+pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { ClientError } {
+    let depth: u64 = 0u64
+    let in_string: bool = false
+    let escaped: bool = false
+    for i: u64 in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+        } else if b == 34u8 {
+            in_string = true
+        } else if b == 123u8 || b == 91u8 {
+            depth += 1u64
+            if depth > max_depth {
+                fail ClientError.NestingTooDeep { max_depth }
+            }
+        } else if b == 125u8 || b == 93u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+        }
+    }
+}
+
+/// Percent-encodes a query parameter value using RFC 3986 unreserved characters
+/// (`A-Za-z0-9-_.~`) and uppercase `%XX` escapes, matching `zondad` and `zonda-ui`.
+pub fn percent_encode_query_value(input: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    for i: u64 in 0u64..input.len() {
+        let b: u8 = input.byte(i)
+        let unreserved: bool =
+            (b >= 65u8 && b <= 90u8)
+                || (b >= 97u8 && b <= 122u8)
+                || (b >= 48u8 && b <= 57u8)
+                || b == 45u8
+                || b == 95u8
+                || b == 46u8
+                || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
+}
+
+/// Builds a route with optional percent-encoded query parameters (`path?k1=v1&k2=v2`).
+pub fn build_query_route(path: str, params: [(str, str)]) -> str fails { ClientError } {
+    validate_route(path)?
+    if params.len() == 0u64 {
+        return path.clone()
+    }
+    let out: str = path.clone()
+    let has_query: bool = path.contains("?")
+    for i: u64 in 0u64..params.len() {
+        let (k, v): (str, str) = params[i]
+        out.push(if i == 0u64 && !has_query { "?" } else { "&" })
+        out.push(percent_encode_query_value(k))
+        out.push("=")
+        out.push(percent_encode_query_value(v))
+    }
+    validate_route(out)?
+    out
+}

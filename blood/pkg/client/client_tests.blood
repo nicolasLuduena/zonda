@@ -1,0 +1,728 @@
+namespace zonda.client
+
+priv const TEST_TOKEN_A: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const TEST_TOKEN_B: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+/// Allocates a private per-test directory under `$ZONDA_CLIENT_TEST_DIR` if set, otherwise
+/// `$TMPDIR` or `/tmp`, with mode `0700`. Never hardcodes any user path.
+pub fn make_test_scratch_dir(
+    tag: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let pid: u32 = std.sys.Process.pid()
+    let ns: u64 = std.sys.Clock.now()
+    let sub: str = "zonda-c1-${tag}-${pid}-${ns}"
+    let base: str = match std.sys.Env.var("ZONDA_CLIENT_TEST_DIR") {
+        .Some(v) => if !v.is_empty() { v } else { default_tmp_base() },
+        .None => default_tmp_base(),
+    }
+    std.sys.Fs.make_dir_all(base)?
+    let dir: str = std.path.join(base, sub)
+    std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+    dir
+}
+
+priv fn default_tmp_base() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TMPDIR") {
+        .Some(v) => if !v.is_empty() { v } else { "/tmp" },
+        .None => "/tmp",
+    }
+}
+
+/// Removes a test scratch directory quietly for use in `defer`.
+pub fn cleanup_scratch_dir(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn write_file_with_mode(
+    path: str,
+    content: str,
+    mode: u32,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+    std.sys.set_file_mode(fd, mode)?
+}
+
+priv fn sample_discovery_json(pid: u32, port: u16, token: str, proto: u32) -> str {
+    "{\"pid\":$pid,\"port\":$port,\"token\":\"$token\",\"protocol_version\":$proto}\n"
+}
+
+test "loopback endpoint validation accepts strict loopback and rejects remote hosts" {
+    let v4: LoopbackEndpoint = validate_loopback_endpoint("127.0.0.1:8080")?
+    assert v4 == LoopbackEndpoint { host: .Ipv4, port: 8080u16 }
+    assert v4.host_header() == "127.0.0.1:8080"
+
+    let v4_http: LoopbackEndpoint = validate_loopback_endpoint("http://127.0.0.1:4321")?
+    assert v4_http == LoopbackEndpoint { host: .Ipv4, port: 4321u16 }
+
+    let v6: LoopbackEndpoint = validate_loopback_endpoint("[::1]:9090")?
+    assert v6 == LoopbackEndpoint { host: .Ipv6, port: 9090u16 }
+    assert v6.host_header() == "[::1]:9090"
+
+    let v6_ws: LoopbackEndpoint = validate_loopback_endpoint("ws://[::1]:9090")?
+    assert v6_ws == LoopbackEndpoint { host: .Ipv6, port: 9090u16 }
+
+    let lh: LoopbackEndpoint = validate_loopback_endpoint("LOCALHOST:7777")?
+    assert lh == LoopbackEndpoint { host: .Localhost, port: 7777u16 }
+
+    let bad: Vec<str> = [
+        "",
+        "0.0.0.0:8080",
+        "127.0.0.2:8080",
+        "192.168.1.5:8080",
+        "10.0.0.1:8080",
+        "evil.example:8080",
+        "127.0.0.1.evil.example:8080",
+        "localhost.evil.example:8080",
+        "https://127.0.0.1:8080",
+        "wss://127.0.0.1:8080",
+        "http://user@127.0.0.1:8080",
+        "127.0.0.1:0",
+        "127.0.0.1:70000",
+        "127.0.0.1",
+        "127.0.0.1:8080/v1/health",
+        "[::]:8080",
+        "[fe80::1]:8080",
+    ]
+    for i: u64 in 0u64..bad.len() {
+        let ep: str = bad[i]
+        let r: Result<LoopbackEndpoint, ClientError> = try validate_loopback_endpoint(ep)
+        assert r is .Err(ClientError.NonLoopbackEndpoint { .. })
+        let cr: Result<DaemonClient, ClientError> = try DaemonClient.from_endpoint(ep, TEST_TOKEN_A)
+        assert cr is .Err(ClientError.NonLoopbackEndpoint { .. })
+    }
+}
+
+test "path traversal, route validation, and query percent encoding match oracle" {
+    validate_no_traversal("/var/run/zonda/project")?
+    validate_no_traversal("./relative/project")?
+
+    let bad_paths: Vec<str> = [
+        "",
+        "..",
+        "../escape",
+        "/a/../b",
+        "a/b/..",
+        "a\\..\\b",
+        "/a\nb",
+        "/a\rb",
+    ]
+    for i: u64 in 0u64..bad_paths.len() {
+        let r: Result<(), ClientError> = try validate_no_traversal(bad_paths[i])
+        assert r is .Err(ClientError.PathTraversal { .. })
+    }
+
+    validate_route("/v1/health")?
+    validate_route("/v1/projects?config_dir=%2Ftmp%2Fcfg")?
+    assert (try validate_route("v1/health")) is .Err(ClientError.InvalidRoute { .. })
+    assert (try validate_route("/v1/../secret")) is .Err(ClientError.InvalidRoute { .. })
+    assert (try validate_route("/v1/health HTTP/1.1\r\nX: 1")) is .Err(ClientError.InvalidRoute { .. })
+    assert (try validate_route("/v1/health#frag")) is .Err(ClientError.InvalidRoute { .. })
+
+    assert percent_encode_query_value("/tmp/Launch Campaign/a+b&c=1%")
+        == "%2Ftmp%2FLaunch%20Campaign%2Fa%2Bb%26c%3D1%25"
+
+    let q: str = build_query_route("/v1/commands", [("project", "/a/b c"), ("config_dir", "/x&y")])?
+    assert q == "/v1/commands?project=%2Fa%2Fb%20c&config_dir=%2Fx%26y"
+}
+
+test "token validation, constant-time equality, and redaction never leak secrets" {
+    validate_token(TEST_TOKEN_A)?
+    assert (try validate_token("deadbeef")) is .Err(ClientError.InvalidDiscovery { .. })
+    assert (try validate_token("${TEST_TOKEN_A}\r\nX-Injected: 1")) is .Err(ClientError.InvalidDiscovery { .. })
+    assert (try validate_token("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"))
+        is .Err(ClientError.InvalidDiscovery { .. })
+
+    assert tokens_equal_ct(TEST_TOKEN_A, TEST_TOKEN_A)
+    assert !tokens_equal_ct(TEST_TOKEN_A, TEST_TOKEN_B)
+    assert !tokens_equal_ct(TEST_TOKEN_A, "short")
+
+    let info: DiscoveryInfo = DiscoveryInfo {
+        pid: 4242u32,
+        port: 12345u16,
+        token: TEST_TOKEN_A,
+        protocol_version: DAEMON_PROTOCOL_VERSION,
+    }
+    let shown_info: str = "$info"
+    assert !shown_info.contains(TEST_TOKEN_A)
+    assert shown_info.contains("[REDACTED]")
+
+    let client: DaemonClient = DaemonClient.from_discovery(info)?
+    let shown_client: str = "$client"
+    assert !shown_client.contains(TEST_TOKEN_A)
+    assert shown_client.contains("[REDACTED]")
+
+    assert redact_token("leaked $TEST_TOKEN_A here", TEST_TOKEN_A) == "leaked [REDACTED] here"
+}
+
+test "json depth validation enforces cap and ignores braces inside strings" {
+    let ok_str: str = "{\"text\":\"{{{{[[[[\\\"escaped\\\\\\\"]]]]}}}}\",\"nested\":{\"a\":[1,2,3]}}"
+    validate_json_depth(ok_str, 4u64)?
+
+    let deep_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i: u64 in 0u64..64u64 { deep_ok.push_byte(91u8) }
+    for _i: u64 in 0u64..64u64 { deep_ok.push_byte(93u8) }
+    validate_json_depth(deep_ok.view_of(), DEFAULT_MAX_PROTO_JSON_DEPTH)?
+
+    let deep_bad: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _i: u64 in 0u64..65u64 { deep_bad.push_byte(91u8) }
+    for _i: u64 in 0u64..65u64 { deep_bad.push_byte(93u8) }
+    let r: Result<(), ClientError> = try validate_json_depth(deep_bad.view_of(), DEFAULT_MAX_PROTO_JSON_DEPTH)
+    assert r is .Err(ClientError.NestingTooDeep { max_depth: 64u64 })
+}
+
+test "stat validators enforce 0700 dir, 0600 file, ownership, and no symlinks" {
+    let dir_ok: u32 = 0o040700u32
+    validate_runtime_dir_stat("/rt", dir_ok, 1000u32, 1000u32)?
+    assert (try validate_runtime_dir_stat("/rt", 0o040755u32, 1000u32, 1000u32))
+        is .Err(ClientError.InsecurePermissions { .. })
+    assert (try validate_runtime_dir_stat("/rt", 0o040700u32, 0u32, 1000u32))
+        is .Err(ClientError.WrongOwner { found_uid: 0u32, expected_uid: 1000u32, .. })
+    assert (try validate_runtime_dir_stat("/rt", 0o120777u32, 1000u32, 1000u32))
+        is .Err(ClientError.SymlinkRejected { .. })
+    assert (try validate_runtime_dir_stat("/rt", 0o100700u32, 1000u32, 1000u32))
+        is .Err(ClientError.NotADirectory { .. })
+
+    validate_discovery_stat("/rt/daemon.json", 0o100600u32, 1000u32, 1000u32)?
+    validate_discovery_stat("/rt/daemon.json", 0o100400u32, 1000u32, 1000u32)?
+    assert (try validate_discovery_stat("/rt/daemon.json", 0o100644u32, 1000u32, 1000u32))
+        is .Err(ClientError.InsecurePermissions { .. })
+    assert (try validate_discovery_stat("/rt/daemon.json", 0o100700u32, 1000u32, 1000u32))
+        is .Err(ClientError.InsecurePermissions { .. })
+    assert (try validate_discovery_stat("/rt/daemon.json", 0o104600u32, 1000u32, 1000u32))
+        is .Err(ClientError.InsecurePermissions { .. })
+    assert (try validate_discovery_stat("/rt/daemon.json", 0o100600u32, 0u32, 1000u32))
+        is .Err(ClientError.WrongOwner { found_uid: 0u32, expected_uid: 1000u32, .. })
+    assert (try validate_discovery_stat("/rt/daemon.json", 0o120777u32, 1000u32, 1000u32))
+        is .Err(ClientError.SymlinkRejected { .. })
+    assert (try validate_discovery_stat("/rt/daemon.json", 0o040600u32, 1000u32, 1000u32))
+        is .Err(ClientError.NotAFile { .. })
+}
+
+test "real filesystem discovery rejects bad perms, wrong owner, symlinks, unknown fields, and oversize" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root: str = make_test_scratch_dir("disc-sec")?
+        defer cleanup_scratch_dir(root)
+
+        let euid: u32 = match std.os.current_euid() {
+            .Some(u) => u,
+            .None => 0u32,
+        }
+
+        // 1. Valid 0700 runtime dir + 0600 daemon.json succeeds.
+        let rt_ok: str = std.path.join(root, "rt-ok")
+        std.sys.Fs.create_dir_mode(rt_ok, 0o700u32)?
+        let dj_ok: str = std.path.join(rt_ok, DISCOVERY_FILE_NAME)
+        write_file_with_mode(dj_ok, sample_discovery_json(4242u32, 18080u16, TEST_TOKEN_A, 1u32), 0o600u32)?
+        let loaded: DiscoveryInfo = DiscoveryInfo.read_from_dir(rt_ok)?
+        assert loaded.pid == 4242u32
+        assert loaded.port == 18080u16
+        assert loaded.protocol_version == 1u32
+
+        // 2. Wrong expected owner UID is refused deterministically.
+        let wrong_owner: Result<DiscoveryInfo, ClientError> =
+            try DiscoveryInfo.read_from_dir_for_uid(rt_ok, euid + 1u32)
+        assert wrong_owner is .Err(ClientError.WrongOwner { .. })
+
+        // 3. Insecure 0644 daemon.json is refused.
+        let rt_bad_file: str = std.path.join(root, "rt-bad-file")
+        std.sys.Fs.create_dir_mode(rt_bad_file, 0o700u32)?
+        write_file_with_mode(
+            std.path.join(rt_bad_file, DISCOVERY_FILE_NAME),
+            sample_discovery_json(4242u32, 18080u16, TEST_TOKEN_A, 1u32),
+            0o644u32,
+        )?
+        let bad_f: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_bad_file)
+        assert bad_f is .Err(ClientError.InsecurePermissions { .. })
+
+        // 4. Insecure 0755 runtime_dir is refused.
+        let rt_bad_dir: str = std.path.join(root, "rt-bad-dir")
+        std.sys.Fs.create_dir_mode(rt_bad_dir, 0o755u32)?
+        write_file_with_mode(
+            std.path.join(rt_bad_dir, DISCOVERY_FILE_NAME),
+            sample_discovery_json(4242u32, 18080u16, TEST_TOKEN_A, 1u32),
+            0o600u32,
+        )?
+        let bad_d: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_bad_dir)
+        assert bad_d is .Err(ClientError.InsecurePermissions { .. })
+
+        // 5. Symlinked daemon.json is refused.
+        let rt_sym_file: str = std.path.join(root, "rt-sym-file")
+        std.sys.Fs.create_dir_mode(rt_sym_file, 0o700u32)?
+        std.os.symlink(dj_ok, std.path.join(rt_sym_file, DISCOVERY_FILE_NAME))?
+        let sym_f: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_file)
+        assert sym_f is .Err(ClientError.SymlinkRejected { .. })
+
+        // 6. Symlinked runtime_dir is refused.
+        let rt_sym_dir: str = std.path.join(root, "rt-sym-dir")
+        std.os.symlink(rt_ok, rt_sym_dir)?
+        let sym_d: Result<DiscoveryInfo, ClientError> = try DiscoveryInfo.read_from_dir(rt_sym_dir)
+        assert sym_d is .Err(ClientError.SymlinkRejected { .. })
+
+        // 7. Unknown field in daemon.json is refused (deny_unknown_fields).
+        let rt_unk: str = std.path.join(root, "rt-unk")
+        std.sys.Fs.create_dir_mode(rt_unk, 0o700u32)?
+        write_file_with_mode(
+            std.path.join(rt_unk, DISCOVERY_FILE_NAME),
+            "{\"pid\":1,\"port\":9999,\"token\":\"$TEST_TOKEN_A\",\"protocol_version\":1,\"extra\":true}\n",
+            0o600u32,
+        )?
+        assert (try DiscoveryInfo.read_from_dir(rt_unk)) is .Err(ClientError.MalformedJson { .. })
+
+        // 8. Unsupported protocol version is refused.
+        let rt_ver: str = std.path.join(root, "rt-ver")
+        std.sys.Fs.create_dir_mode(rt_ver, 0o700u32)?
+        write_file_with_mode(
+            std.path.join(rt_ver, DISCOVERY_FILE_NAME),
+            sample_discovery_json(1u32, 9999u16, TEST_TOKEN_A, 2u32),
+            0o600u32,
+        )?
+        assert (try DiscoveryInfo.read_from_dir(rt_ver))
+            is .Err(ClientError.UnsupportedProtocolVersion { found: 2u32, expected: 1u32 })
+
+        // 9. Oversized daemon.json (> 16 KiB) is refused.
+        let rt_big: str = std.path.join(root, "rt-big")
+        std.sys.Fs.create_dir_mode(rt_big, 0o700u32)?
+        let big_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20_000u64)
+        for _i: u64 in 0u64..17_000u64 { big_buf.push_byte(32u8) }
+        write_file_with_mode(std.path.join(rt_big, DISCOVERY_FILE_NAME), big_buf.to_str()?, 0o600u32)?
+        assert (try DiscoveryInfo.read_from_dir(rt_big)) is .Err(ClientError.PayloadTooLarge { .. })
+    }
+}
+
+test "ws event parser handles all 11 variants and enforces deny_unknown_fields" {
+    let e1: WsEvent = parse_ws_event("{\"type\":\"hello\",\"protocol_version\":1,\"subscribed_project\":\"/p\"}")?
+    assert e1 == WsEvent.Hello { protocol_version: 1u32, subscribed_project: .Some("/p") }
+
+    let e2: WsEvent = parse_ws_event(
+        "{\"type\":\"diff\",\"project_dir\":\"/p\",\"base_revision\":0,\"revision\":1,\"diff\":{\"base_revision\":0,\"revision\":1,\"kind\":\"commit\",\"label\":\"x\",\"ops\":[{\"op\":\"smart_media_added\"}]}}",
+    )?
+    assert ws_event_touches_media(e2)
+
+    let e3: WsEvent = parse_ws_event("{\"type\":\"resync_required\",\"project_dir\":\"/p\",\"latest_revision\":9}")?
+    assert e3 == WsEvent.ResyncRequired { project_dir: "/p", latest_revision: 9u64 }
+
+    let e4: WsEvent = parse_ws_event("{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"u1\",\"sequence\":3,\"event\":{\"k\":1}}")?
+    assert e4 is WsEvent.AgentEvent { sequence: 3u64, .. }
+
+    let e5: WsEvent = parse_ws_event("{\"type\":\"permission_request\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"u1\",\"request\":{\"id\":\"r1\"}}")?
+    assert e5 is WsEvent.PermissionRequest { thread_id: "t1", .. }
+
+    let e6: WsEvent = parse_ws_event("{\"type\":\"chat_session_config_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"session_config\":{},\"preferences\":{},\"prompt_capabilities\":{}}")?
+    assert e6 is WsEvent.ChatSessionConfigUpdated { thread_id: "t1", .. }
+
+    let e7: WsEvent = parse_ws_event("{\"type\":\"export_job_event\",\"project_dir\":\"/p\",\"sequence\":2,\"job\":{\"id\":\"e1\"}}")?
+    assert e7 is WsEvent.ExportJobEvent { sequence: 2u64, .. }
+
+    let e8: WsEvent = parse_ws_event("{\"type\":\"media_job_event\",\"project_dir\":\"/p\",\"sequence\":5,\"job\":{\"id\":\"m1\"}}")?
+    assert e8 is WsEvent.MediaJobEvent { sequence: 5u64, .. }
+
+    let e9: WsEvent = parse_ws_event("{\"type\":\"switch_project_requested\",\"project_dir\":\"/p2\"}")?
+    assert e9 == WsEvent.SwitchProjectRequested { project_dir: "/p2" }
+
+    let e10: WsEvent = parse_ws_event("{\"type\":\"projects_list_updated\"}")?
+    assert e10 == WsEvent.ProjectsListUpdated
+
+    let e11: WsEvent = parse_ws_event("{\"type\":\"turn_receipt_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"u1\",\"snapshot_link\":{},\"diff_summary\":{}}")?
+    assert e11 is WsEvent.TurnReceiptUpdated { turn_id: "u1", .. }
+
+    // Unknown fields and unknown types must be rejected strictly.
+    assert (try parse_ws_event("{\"type\":\"projects_list_updated\",\"rogue\":1}"))
+        is .Err(ClientError.MalformedJson { .. })
+    assert (try parse_ws_event("{\"type\":\"hello\",\"protocol_version\":1,\"rogue\":true}"))
+        is .Err(ClientError.MalformedJson { .. })
+    assert (try parse_ws_event("{\"type\":\"future_unknown\"}"))
+        is .Err(ClientError.MalformedJson { .. })
+    assert (try parse_ws_event("{\"type\":\"hello\",\"protocol_version\":1}", 10u64))
+        is .Err(ClientError.PayloadTooLarge { .. })
+}
+
+test "mirror local tx echo dedup and incremental applier hook work cleanly" {
+    provide { std.sys.Host } {
+        let client: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:1", TEST_TOKEN_A)?
+        let mirror: ReadOnlyMirror = ReadOnlyMirror.from_parts("/proj/a", 0u64, "{\"title\":\"v0\"}")
+
+        // Record > 16 echoes -> FIFO cap keeps newest 16.
+        for i: u64 in 0u64..20u64 {
+            mirror.record_local_tx_echo("/proj/a", i, i + 1u64)
+        }
+        assert mirror.recent_local_tx_echoes.len() == MAX_LOCAL_TX_ECHOES
+        assert mirror.recent_local_tx_echoes[0u64].base_revision == 4u64
+
+        let old_ev: WsEvent = WsEvent.Diff {
+            project_dir: "/proj/a",
+            base_revision: 0u64,
+            revision: 1u64,
+            diff_json: "{}",
+        }
+        assert !mirror.consume_local_tx_echo(old_ev)
+
+        let live_ev: WsEvent = WsEvent.Diff {
+            project_dir: "/proj/a",
+            base_revision: 4u64,
+            revision: 5u64,
+            diff_json: "{}",
+        }
+        assert mirror.consume_local_tx_echo(live_ev)
+        assert mirror.recent_local_tx_echoes.len() == MAX_LOCAL_TX_ECHOES - 1u64
+
+        // Incremental applier hook applies contiguous diff without touching network.
+        let other_proj_ev: WsEvent = WsEvent.Diff {
+            project_dir: "/proj/other",
+            base_revision: 0u64,
+            revision: 1u64,
+            diff_json: "{\"base_revision\":0,\"revision\":1}",
+        }
+        let ignored: Option<MirrorSyncOutcome> = mirror.reconcile_ws_event_with(
+            client,
+            other_proj_ev,
+            |_p: str, _d: str| -> Option<str> { .Some("{\"title\":\"wrong\"}") },
+        )?
+        assert ignored is .None
+        assert mirror.revision == 0u64
+
+        let good_ev: WsEvent = WsEvent.Diff {
+            project_dir: "/proj/a",
+            base_revision: 0u64,
+            revision: 1u64,
+            diff_json: "{\"base_revision\":0,\"revision\":1}",
+        }
+        let applied: Option<MirrorSyncOutcome> = mirror.reconcile_ws_event_with(
+            client,
+            good_ev,
+            |_p: str, _d: str| -> Option<str> { .Some("{\"title\":\"v1\"}") },
+        )?
+        assert applied == .Some(MirrorSyncOutcome.Applied { revision: 1u64 })
+        assert mirror.revision == 1u64
+        assert mirror.project_json == "{\"title\":\"v1\"}"
+    }
+}
+
+priv fn accept_and_stall_forever(listener: std.os.Fd, hold_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move conn_opt {
+        .Some(conn) => {
+            std.sys.Clock.sleep(std.time.Duration { ns: (hold_ms * 1_000_000u64).cast_signed() })
+            let _ = try std.sys.Net.close(move conn)
+        },
+        .None => (),
+    }
+}
+
+priv fn accept_and_send_then_stall(listener: std.os.Fd, prefix: str, hold_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move conn_opt {
+        .Some(conn) => {
+            let _ = try std.sys.Net.send(conn, prefix)
+            std.sys.Clock.sleep(std.time.Duration { ns: (hold_ms * 1_000_000u64).cast_signed() })
+            let _ = try std.sys.Net.close(move conn)
+        },
+        .None => (),
+    }
+}
+
+priv fn accept_and_send_once(listener: std.os.Fd, payload: str) needs { std.sys.Net } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move conn_opt {
+        .Some(conn) => {
+            let _ = try std.sys.Net.send(conn, payload)
+            let _ = try std.sys.Net.close(move conn)
+        },
+        .None => (),
+    }
+}
+
+priv fn close_net_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+test "stalled HTTP server (headers and body) times out cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Server accepts TCP and never answers headers.
+        let l1: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l1)
+        let p1: u16 = std.sys.Net.local_port(l1)?
+        let client1: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p1", TEST_TOKEN_A)?
+            .with_timeouts(ClientTimeouts {
+                connect_ms: 500u64,
+                headers_ms: 150u64,
+                read_ms: 150u64,
+                total_ms: 300u64,
+            })
+
+        let t0: u64 = std.sys.Clock.now()
+        let res1: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_stall_forever(l1, 500u64) }
+            let r: Result<str, ClientError> = try client1.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        let elapsed1_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert res1 is .Err(ClientError.Timeout { .. })
+        assert elapsed1_ms < 2_000u64
+
+        // 2. Server sends response head with Content-Length: 4096 then stalls mid-body forever.
+        let l2: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l2)
+        let p2: u16 = std.sys.Net.local_port(l2)?
+        let client2: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p2", TEST_TOKEN_A)?
+            .with_timeouts(ClientTimeouts {
+                connect_ms: 500u64,
+                headers_ms: 500u64,
+                read_ms: 150u64,
+                total_ms: 300u64,
+            })
+
+        let res2: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_then_stall(
+                    l2,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"partial\":",
+                    500u64,
+                )
+            }
+            let r: Result<str, ClientError> = try client2.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert res2 is .Err(ClientError.Timeout { .. })
+    }
+}
+
+test "oversized response, chunked decoding, and error token redaction work cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Oversized Content-Length refused immediately with PayloadTooLarge.
+        let l1: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l1)
+        let p1: u16 = std.sys.Net.local_port(l1)?
+        let c1: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p1", TEST_TOKEN_A)?
+            .with_max_response_bytes(128u64)
+        let r1: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(l1, "HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n")
+            }
+            let r: Result<str, ClientError> = try c1.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert r1 is .Err(ClientError.PayloadTooLarge { actual: 999999u64, max: 128u64 })
+
+        // 2. Hostile 401 body echoing bearer token gets redacted in ClientError.HttpStatus.
+        let l2: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l2)
+        let p2: u16 = std.sys.Net.local_port(l2)?
+        let c2: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p2", TEST_TOKEN_A)?
+        let echo_body: str = "{\"error\":\"bad token $TEST_TOKEN_A\"}"
+        let r2: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l2,
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: ${echo_body.len()}\r\nConnection: close\r\n\r\n$echo_body",
+                )
+            }
+            let r: Result<str, ClientError> = try c2.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        match r2 {
+            .Err(ClientError.HttpStatus { status, message }) => {
+                assert status == 401u16
+                assert !message.contains(TEST_TOKEN_A)
+                assert message.contains("[REDACTED]")
+            },
+            _ => assert false,
+        }
+
+        // 3. Chunked Transfer-Encoding decodes cleanly.
+        let l3: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l3)
+        let p3: u16 = std.sys.Net.local_port(l3)?
+        let c3: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p3", TEST_TOKEN_A)?
+        let r3: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l3,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\n{\"ok\":t\r\n4\r\nrue}\r\n0\r\n\r\n",
+                )
+            }
+            let r: Result<str, ClientError> = try c3.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert r3 == .Ok("{\"ok\":true}")
+    }
+}
+
+priv fn accept_and_drip_forever(listener: std.os.Fd, total_chunks: u64, interval_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move conn_opt {
+        .Some(conn) => {
+            let _ = try std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"a\":\"")
+            let pause: std.time.Duration = std.time.Duration { ns: (interval_ms * 1_000_000u64).cast_signed() }
+            for _i: u64 in 0u64..total_chunks {
+                std.sys.Clock.sleep(pause)
+                let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn, "x")
+                if sent is .Err(_) { break }
+            }
+            let _ = try std.sys.Net.close(move conn)
+        },
+        .None => (),
+    }
+}
+
+test "ipv6 loopback, oversized chunked/head, smuggling rejection, and slow-drip total timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Slow-drip infinite answer hits total_ms ceiling even when every read is < read_ms.
+        let l_drip: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l_drip)
+        let p_drip: u16 = std.sys.Net.local_port(l_drip)?
+        let c_drip: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p_drip", TEST_TOKEN_A)?
+            .with_timeouts(ClientTimeouts {
+                connect_ms: 500u64,
+                headers_ms: 500u64,
+                read_ms: 500u64,
+                total_ms: 180u64,
+            })
+        let r_drip: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_drip_forever(l_drip, 30u64, 30u64) }
+            let r: Result<str, ClientError> = try c_drip.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert r_drip is .Err(ClientError.Timeout { .. })
+
+        // 2. Oversized chunked flood refused with PayloadTooLarge before unbounded memory growth.
+        let l_chunk: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l_chunk)
+        let p_chunk: u16 = std.sys.Net.local_port(l_chunk)?
+        let c_chunk: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p_chunk", TEST_TOKEN_A)?
+            .with_max_response_bytes(32u64)
+        let r_chunk: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l_chunk,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\r\n0\r\n\r\n",
+                )
+            }
+            let r: Result<str, ClientError> = try c_chunk.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert r_chunk is .Err(ClientError.PayloadTooLarge { .. })
+
+        // 3. Oversized HTTP response headers (> 16 KiB) refused with PayloadTooLarge.
+        let l_head: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l_head)
+        let p_head: u16 = std.sys.Net.local_port(l_head)?
+        let c_head: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p_head", TEST_TOKEN_A)?
+        let big_head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20_000u64)
+        big_head.push_str("HTTP/1.1 200 OK\r\nX-Pad: ")
+        for _i: u64 in 0u64..17_000u64 { big_head.push_byte(65u8) }
+        big_head.push_str("\r\n\r\n{}")
+        let big_head_str: str = big_head.to_str()?
+        let r_head: Result<str, ClientError> = scope {
+            let srv = fork { accept_and_send_once(l_head, big_head_str) }
+            let r: Result<str, ClientError> = try c_head.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert r_head is .Err(ClientError.PayloadTooLarge { .. })
+
+        // 4. Conflicting Transfer-Encoding + Content-Length rejected cleanly.
+        let l_smug: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer close_net_quiet(move l_smug)
+        let p_smug: u16 = std.sys.Net.local_port(l_smug)?
+        let c_smug: DaemonClient = DaemonClient.from_endpoint("127.0.0.1:$p_smug", TEST_TOKEN_A)?
+        let r_smug: Result<str, ClientError> = scope {
+            let srv = fork {
+                accept_and_send_once(
+                    l_smug,
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+                )
+            }
+            let r: Result<str, ClientError> = try c_smug.call("/v1/health", .None)
+            let _ = std.tasks.Task.join_ok(move srv)
+            r
+        }
+        assert r_smug is .Err(ClientError.Transport { .. })
+
+        // 5. IPv6 [::1] loopback server works both explicitly and via fallback from DiscoveryInfo.
+        let v6_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(
+            std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0u16 },
+            std.sys.ListenOptions {},
+        )
+        if move v6_res is .Ok(l_v6) {
+            defer close_net_quiet(move l_v6)
+            let p_v6: u16 = std.sys.Net.local_port(l_v6)?
+            let c_v6: DaemonClient = DaemonClient.from_endpoint("[::1]:$p_v6", TEST_TOKEN_A)?
+            let r_v6: Result<str, ClientError> = scope {
+                let srv = fork {
+                    accept_and_send_once(
+                        l_v6,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"v6\":true}",
+                    )
+                }
+                let r: Result<str, ClientError> = try c_v6.call("/v1/health", .None)
+                let _ = std.tasks.Task.join_ok(move srv)
+                r
+            }
+            assert r_v6 == .Ok("{\"v6\":true}")
+        }
+    }
+}
+
+test "DaemonPaths.resolve honors overrides and rejects path traversal" {
+    provide { std.sys.Host } {
+        let p: DaemonPaths = DaemonPaths.resolve(
+            .Some("/var/tmp/rt"),
+            .Some("/var/tmp/cfg"),
+            .Some("/var/tmp/proj"),
+            .Some("/usr/local/bin/zondad"),
+        )?
+        assert p.runtime_dir == "/var/tmp/rt"
+        assert p.config_dir == "/var/tmp/cfg"
+        assert p.projects_dir == "/var/tmp/proj"
+        assert p.daemon_bin_override == .Some("/usr/local/bin/zondad")
+
+        assert (try DaemonPaths.resolve(.Some("/a/../b"), .Some("/cfg"), .Some("/proj"), .None))
+            is .Err(ClientError.PathTraversal { .. })
+        assert (try DaemonPaths.resolve(.Some("/rt"), .Some("/cfg"), .Some("/proj"), .Some("../zondad")))
+            is .Err(ClientError.PathTraversal { .. })
+    }
+}
