@@ -41,6 +41,12 @@ LEFT_OUT_ADAPTED_TESTS=(
     acceptance_secrets_config_dir_guard
     chat_turn_edge_cases
 )
+# The CLI test files adapted under --left-out by cli-adapt.patch.
+LEFT_OUT_ADAPTED_CLI_TESTS=(
+    acceptance_multipage_export_cli
+    acceptance_wgsl_render_frame_cli
+    acceptance_text_export_cli
+)
 
 FLAKY_DAEMON_FILE="daemon_edge_cases"
 FLAKY_DAEMON_TEST="mirror_applies_all_diff_op_variants_identically_to_server_snapshot"
@@ -123,7 +129,8 @@ check_lockfile() {
 stage_workspace() {
     local ws=$scratch/ws
     mkdir -p "$ws/crates/zondad/tests" "$ws/crates/zondad/tests-left-out" \
-        "$ws/crates/zonda/tests" "$ws/crates/zonda-mock-acp-left-out/src"
+        "$ws/crates/zonda/tests" "$ws/crates/zonda/tests-left-out" \
+        "$ws/crates/zonda-mock-acp-left-out/src"
 
     # Symlink repo tests/ (fixtures & snapshots) and frozen library crates.
     ensure_symlink "$repo_root/tests" "$ws/tests"
@@ -180,9 +187,27 @@ EOF
         sync_file "$here/crates/zonda-mock-acp-left-out/src/main.rs" "$ws/crates/zonda-mock-acp-left-out/src/main.rs"
     fi
 
-    # zonda shim crate.
-    sync_file "$here/crates/zonda/Cargo.toml" "$ws/crates/zonda/Cargo.toml"
+    # zonda shim crate + explicit [[test]] entries for --left-out adapted copies.
+    {
+        cat "$here/crates/zonda/Cargo.toml"
+        echo ""
+        for name in "${LEFT_OUT_ADAPTED_CLI_TESTS[@]}"; do
+            cat <<EOF
+[[test]]
+name = "left_out__${name}"
+path = "tests-left-out/${name}.rs"
+
+EOF
+        done
+    } | sync_text "$ws/crates/zonda/Cargo.toml"
     sync_file "$here/crates/zonda/src/main.rs" "$ws/crates/zonda/src/main.rs"
+
+    # Ensure placeholder files exist for --left-out targets so Cargo parses cleanly in normal mode.
+    for tname in "${LEFT_OUT_ADAPTED_CLI_TESTS[@]}"; do
+        if [ ! -f "$ws/crates/zonda/tests-left-out/${tname}.rs" ]; then
+            printf '// Staged when --left-out is used.\n' >"$ws/crates/zonda/tests-left-out/${tname}.rs"
+        fi
+    done
 
     # Sync frozen daemon test files (preserving unchanged files so Cargo rebuilds nothing).
     local f base
@@ -274,6 +299,27 @@ stage_left_out_adaptations() {
 
     rm -rf "$adapt_tmp"
     return $rc
+}
+
+stage_left_out_cli_adaptations() {
+    local ws=$scratch/ws
+    local adapt_tmp
+    adapt_tmp=$(mktemp -d "$scratch/cli-adapt.XXXXXX")
+    mkdir -p "$adapt_tmp/crates/zonda/tests"
+    local name
+    for name in "${LEFT_OUT_ADAPTED_CLI_TESTS[@]}"; do
+        cp "$repo_root/crates/zonda/tests/${name}.rs" "$adapt_tmp/crates/zonda/tests/${name}.rs"
+    done
+    if ! patch -d "$adapt_tmp" -p1 --batch --fuzz=0 <"$here/cli-adapt.patch" >"$adapt_tmp/patch.log" 2>&1; then
+        cat "$adapt_tmp/patch.log" >&2
+        rm -rf "$adapt_tmp"
+        die "cli-adapt.patch no longer applies cleanly to the frozen test sources"
+    fi
+    for name in "${LEFT_OUT_ADAPTED_CLI_TESTS[@]}"; do
+        sync_file "$adapt_tmp/crates/zonda/tests/${name}.rs" \
+            "$ws/crates/zonda/tests-left-out/${name}.rs"
+    done
+    rm -rf "$adapt_tmp"
 }
 
 # Parse command-line arguments.
@@ -409,8 +455,12 @@ else
     fi
 fi
 
-if [ $left_out -eq 1 ] && [ "$mode" = "daemon" ]; then
-    stage_left_out_adaptations
+if [ $left_out -eq 1 ]; then
+    if [ "$mode" = "daemon" ]; then
+        stage_left_out_adaptations
+    else
+        stage_left_out_cli_adaptations
+    fi
 fi
 
 # Build helper binaries and test binaries, capturing JSON messages to locate executables and count rebuilds.
@@ -477,7 +527,11 @@ else
 
     cargo_test_args=()
     for name in "${test_files[@]}"; do
-        cargo_test_args+=(--test "$name")
+        if [ $left_out -eq 1 ] && is_in_list "$name" "${LEFT_OUT_ADAPTED_CLI_TESTS[@]}"; then
+            cargo_test_args+=(--test "left_out__${name}")
+        else
+            cargo_test_args+=(--test "$name")
+        fi
     done
     run_cargo_json cargo test --manifest-path "$ws/Cargo.toml" --locked --no-run -j "$jobs" \
         -p zonda "${cargo_test_args[@]}"
@@ -585,8 +639,12 @@ retried_flaky=0
 
 for name in "${test_files[@]}"; do
     target_name=$name
-    if [ "$mode" = "daemon" ] && [ $left_out -eq 1 ] && is_in_list "$name" "${LEFT_OUT_ADAPTED_TESTS[@]}"; then
-        target_name="left_out__${name}"
+    if [ $left_out -eq 1 ]; then
+        if [ "$mode" = "daemon" ] && is_in_list "$name" "${LEFT_OUT_ADAPTED_TESTS[@]}"; then
+            target_name="left_out__${name}"
+        elif [ "$mode" = "cli" ] && is_in_list "$name" "${LEFT_OUT_ADAPTED_CLI_TESTS[@]}"; then
+            target_name="left_out__${name}"
+        fi
     fi
 
     exe=${test_exe_map[$target_name]:-}
