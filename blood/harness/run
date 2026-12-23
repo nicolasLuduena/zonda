@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds both sides and compares them: `blood/harness/run`. See README.md.
 #   run [options]   compare; `run --help` lists the options
-#   run mutants     plant each bug of `mutants/` in a copy and check that it is caught
+#   run mutants     plant each bug of `mutants/` in a copy and check that the generated cases catch it
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -36,7 +36,7 @@ quietly ../tools/blood build zonda.compare.main -o "$bin/zonda-compare"
 
 release=$CARGO_TARGET_DIR/release
 export ZH_ORACLE=$release/zonda-oracle ZH_CLI=$release/zonda ZH_DAEMON=$release/zondad
-export ZH_SUBJECT=$bin/zonda-subject ZH_CLOCK=$bin/clock.so
+export ZH_SUBJECT=$bin/zonda-subject ZH_CLOCK=$bin/clock.so ZH_DRIVER=${ZH_DRIVER:-$bin/zonda-compare}
 export ZH_HOME=$here ZH_FIXTURES=$rust/tests/fixtures ZH_WORK=$scratch/work
 
 if [ "${1:-}" != mutants ]; then
@@ -45,6 +45,13 @@ if [ "${1:-}" != mutants ]; then
     "$bin/zonda-compare" "$@" 9>&- || status=$?
     exit $status
 fi
+
+# Exactly the generated cases of a default run: a committed case that catches a bug says nothing about
+# its neighbours.
+generated() { "$bin/zonda-compare" --generated-only --timeout-ms 1000 "$@" >"$scratch/work/mutant.txt" 9>&-; }
+
+# Without a bug nothing may be reported, or else every mutant would count as caught.
+generated || { cat "$scratch/work/mutant.txt" >&2; echo "harness error: the generated cases fail without any mutant" >&2; exit 2; }
 
 failed=0
 for patch in "$here"/mutants/*.patch; do
@@ -56,8 +63,7 @@ for patch in "$here"/mutants/*.patch; do
     patch -s -d "$copy" -p1 <"$patch"
     (cd "$copy/pkg" && quietly ../tools/blood build zonda.subject.main -o "$bin/mutant")
     status=0
-    ZH_SUBJECT=$bin/mutant "$bin/zonda-compare" --op "$(sed -n 's/^op: //p' "$patch")" --cases 20000 --timeout-ms 1000 \
-        >"$scratch/work/mutant.txt" 9>&- || status=$?
+    ZH_SUBJECT=$bin/mutant generated --op "$(sed -n 's/^op: //p' "$patch")" || status=$?
     # 1 means a difference was reported; 2 would mean that the harness broke down.
     if [ $status = 1 ]; then echo "caught  $name"; else echo "MISSED  $name (exit $status)"; failed=1; fi
     # The first report, and the line that counts them all.

@@ -12,12 +12,23 @@ pub struct Committed {
     name: str
     op: str
     args: std.json.Value
+    gap: Option<Gap> = .None
+}
+
+/// A difference that is meant to be there: Rust answers this error, and Blood accepts the input.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Gap {
+    kind: str
+    why: str
 }
 
 pub struct Case {
     pub title: str
     pub args: str
     pub replay: str
+    pub generated: bool = false
+    pub gap: Option<Gap> = .None
 }
 
 pub struct Tally {
@@ -26,26 +37,43 @@ pub struct Tally {
     pub cases: u64 = 0
     pub ok: u64 = 0
     pub mismatches: u64 = 0
+    pub gaps: u64 = 0
+    /// What the generated cases tried, and how much of it succeeded. An answer with steps counts as
+    /// its steps.
+    pub tried: u64 = 0
+    pub worked: u64 = 0
+    /// Cases without a comparison, because a side kept failing or enough differences were found.
+    pub skipped: u64 = 0
     /// How often each error variant came back, and how often each normalisation was needed.
     pub errors: Map<str, u64>
+    /// For an operation with steps: how many there were, and the error variants among them.
+    pub steps: u64 = 0
+    pub step_errors: Map<str, u64>
     pub rules: Map<str, u64>
     /// Failures of the operation as a whole.
     pub notes: Vec<str>
 }
 
 pub fn Tally.new(op: str, pairing: Pairing) -> Tally {
-    Tally { op: op.clone(), pairing, errors: Map.new(), rules: Map.new(), notes: [] }
+    Tally { op: op.clone(), pairing, errors: Map.new(), step_errors: Map.new(), rules: Map.new(), notes: [] }
 }
 
-pub fn Tally.failures(t: Tally) -> u64 { t.mismatches + t.notes.len() }
+/// A case that was not compared counts too: nobody knows whether it passes.
+pub fn Tally.failures(t: Tally) -> u64 { t.mismatches + t.notes.len() + if t.skipped > 0 { 1 } else { 0 } }
 
 pub fn Tally.line(t: Tally) -> str {
     let out = "  ${t.op}: ${t.pairing.show()}, ${t.cases} cases, ${t.ok} ok"
     t.errors.for_each(|kind, n| out.push(", $n $kind"))
+    if t.steps > 0 {
+        out.push("; ${t.steps} steps")
+        t.step_errors.for_each(|kind, n| out.push(", $n $kind"))
+    }
     if t.rules.len() > 0 {
         out.push("; equal only after")
         t.rules.for_each(|rule, n| out.push(" [$rule] in $n"))
     }
+    if t.gaps > 0 { out.push("; known gaps: ${t.gaps}") }
+    if t.skipped > 0 { out.push("; ${t.skipped} cases NOT ASKED") }
     if t.failures() > 0 { out.push("; ${t.failures()} FAILED") }
     out
 }
@@ -62,6 +90,7 @@ pub fn committed(folder: str) -> Vec<Committed> needs { std.sys.Fs } fails { std
             let case = try { std.json.decode<Committed>(line)? } catch {
                 bad => fail Broken.Because("$file: ${bad.format()} in $line"),
             }
+            if case.gap is .Some(gap) && (gap.kind.is_empty() || gap.why.trim().is_empty()) { fail Broken.Because("$file: the gap of case ${case.name} needs a kind and a reason") }
             if !names.insert(case.name.clone()) { fail Broken.Because("$file: two cases are called ${case.name}") }
             all.push(move case)
         }
@@ -74,68 +103,76 @@ pub fn run_cases(mut a: Side, mut b: Side, cases: Vec<Case>, mut tally: Tally, f
     let from: u64 = 0
     while from < cases.len() && tally.mismatches < ENOUGH {
         let to = std.num.min(from + CHUNK, cases.len())
-        let requests = ["{\"id\":$i,\"op\":\"${tally.op}\",\"args\":${cases[i].args}}" for i in from..to]
+        let requests = [request(tally.op, cases[i].args) for i in from..to]
         let (from_a, from_b) = ask_both(mut a, mut b, requests)?
         for i in from..to {
-            if from_a[i - from] is .Skipped || from_b[i - from] is .Skipped { continue }
-            tally.check(i, cases[i], from_a[i - from], from_b[i - from], folder, print)?
+            if from_a[i - from] is .Skipped || from_b[i - from] is .Skipped {
+                tally.skipped += 1
+                continue
+            }
+            tally.check(cases[i], from_a[i - from], from_b[i - from], folder, print)?
         }
+        a.report(mut tally.notes)
+        b.report(mut tally.notes)
         from = to
     }
+    tally.skipped += cases.len() - from
 }
 
-priv fn Tally.check(mut t: Tally, id: u64, case: Case, a: Reply, b: Reply, folder: str, print: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn Tally.check(mut t: Tally, case: Case, a: Reply, b: Reply, folder: str, print: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     t.cases += 1
     let (text_a, text_b) = (a.why(), b.why())
-    let verdict = judge(Said { text: text_a.clone(), root: "" }, Said { text: text_b.clone(), root: "" })
-    if verdict.same { for rule in verdict.rules { bump(mut t.rules, rule) } }
-    let outcome = Outcome.of(a, id)
+    let verdict = judge(Said.new(text_a, ""), Said.new(text_b, ""), .Answers)
+    let remarks: Vec<str> = []
+    let (read_a, read_b) = (a.read(), b.read())
+    if read_a is .Err(.Because(why)) { remarks.push("${t.pairing.names().0} gave no usable answer: $why") }
+    if read_b is .Err(.Because(why)) { remarks.push("${t.pairing.names().1} gave no usable answer: $why") }
     // The same crash, hang or refusal on both sides proves nothing, so it counts as a failure.
-    if verdict.same && !(outcome is .Unusable) {
-        match outcome {
-            .Err(kind) => bump(mut t.errors, kind),
-            _ => { t.ok += 1 },
+    if read_a is .Ok(rust) && read_b is .Ok(blood) {
+        if case.gap is .Some(gap) {
+            if rust.kind == .Some(gap.kind.clone()) && blood.kind is .None {
+                t.gaps += 1
+                return ()
+            }
+            remarks.push("a known gap that is not as stated: Rust should answer err ${gap.kind} and Blood ok, because ${gap.why}")
+        } else if verdict.same {
+            for rule in verdict.rules { bump(mut t.rules, rule) }
+            t.count(rust, case.generated)
+            return ()
         }
-        return ()
     }
     t.mismatches += 1
     if !print || t.mismatches > ENOUGH { return () }
-    let d = Difference { title: case.title.clone(), case: case.args.clone(), a: text_a, b: text_b, verdict: move verdict, replay: case.replay.clone() }
+    let d = Difference { title: case.title.clone(), case: case.args.clone(), a: text_a, b: text_b, verdict: move verdict, replay: case.replay.clone(), remarks: move remarks }
     say(d.text(t.pairing, folder, "${t.op}-${t.mismatches}")?)?
+}
+
+priv fn Tally.count(mut t: Tally, answer: Answer, generated: bool) {
+    t.steps += answer.steps
+    if answer.kind is .Some(kind) { bump(mut t.errors, kind) } else {
+        t.ok += 1
+        for step in answer.errors { bump(mut t.step_errors, step.kind) }
+    }
+    if !generated { return () }
+    let tried = std.num.max(answer.steps, 1)
+    t.tried += tried
+    t.worked += tried - answer.errors.len()
+}
+
+/// A generator that hardly ever gets past the errors compares hardly anything worth comparing.
+/// Committed cases don't count: a good one says nothing about the generator.
+pub fn Tally.judge_generator(mut t: Tally, least_ok: u64) {
+    if t.tried < ENOUGH_TO_JUDGE || t.worked * 100 >= t.tried * least_ok { return () }
+    t.notes.push("${t.worked} of ${t.tried} generated cases or steps succeeded, less than $least_ok%: fix the generator")
 }
 
 pub fn bump(mut counts: Map<str, u64>, key: str) {
     counts.insert(key.clone(), (counts.lookup(key) ?? 0) + 1)
 }
 
-pub enum Outcome {
-    Ok
-    Err(str)
-    /// A crash, a hang, `bad_request`, or a line that breaks the protocol.
-    Unusable
-}
-
-pub fn Outcome.of(r: Reply, id: u64) -> Outcome {
-    let .Line(line) = r else { return .Unusable }
-    let head = "{\"id\":$id,"
-    if !line.starts_with(head) { return .Unusable }
-    let rest: view str = line[head.len()..]
-    if rest.starts_with("\"ok\":") { return .Ok }
-    let error = "\"err\":{\"kind\":\""
-    if !rest.starts_with(error) { return .Unusable }
-    let kind: view str = rest[error.len()..]
-    match find(kind, "\"", 0) {
-        .Some(end) => .Err("${kind[..end]}"),
-        .None => .Unusable,
+pub fn Reply.read(r: Reply) -> Result<Answer, Unusable> {
+    match r {
+        .Line(line) => try read_answer(line),
+        _ => .Err(.Because(r.why())),
     }
-}
-
-test "only a well-formed answer to this very request is usable" {
-    assert Outcome.of(.Line("{\"id\":3,\"ok\":1}"), 3) is .Ok
-    assert Outcome.of(.Line("{\"id\":3,\"ok\":1}"), 4) is .Unusable
-    assert Outcome.of(.Line("{\"id\":3,\"bad_request\":\"unknown op\"}"), 3) is .Unusable
-    assert Outcome.of(.Line("{\"id\":3,\"op\":\"time.new\"}"), 3) is .Unusable
-    assert Outcome.of(.Crashed(""), 3) is .Unusable
-    let .Err(kind) = Outcome.of(.Line("{\"id\":3,\"err\":{\"kind\":\"Overflow\",\"message\":\"\"}}"), 3) else { assert false; return () }
-    assert kind == "Overflow"
 }
