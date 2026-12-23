@@ -1,0 +1,1085 @@
+diff --git a/pkg/ui/linux/protocols_linux.c b/pkg/ui/linux/protocols_linux.c
+index 151c7b1..a6dfc3d 100644
+--- a/pkg/ui/linux/protocols_linux.c
++++ b/pkg/ui/linux/protocols_linux.c
+@@ -7,6 +7,8 @@ UI_LINUX_DEP_LIB("wayland-client");
+ #include "third_party/xdg-shell-protocol.c"
+ #undef WL_PRIVATE
+ #include "third_party/xdg-decoration-unstable-v1-protocol.c"
++#undef WL_PRIVATE
++#include "third_party/presentation-time-protocol.c"
+ #if UI_LINUX_HAS_TEXT_INPUT && __has_include("third_party/text-input-unstable-v3-protocol.c")
+ #undef WL_PRIVATE
+ #include "third_party/text-input-unstable-v3-protocol.c"
+diff --git a/pkg/ui/linux/shaders.wgsl.inc b/pkg/ui/linux/shaders.wgsl.inc
+index 7957acd..a31679a 100644
+--- a/pkg/ui/linux/shaders.wgsl.inc
++++ b/pkg/ui/linux/shaders.wgsl.inc
+@@ -79,6 +79,10 @@ struct ClipRect {
+ @group(0) @binding(7) var atlas_samp: sampler;
+ @group(1) @binding(0) var image_tex: texture_2d<f32>;
+ @group(1) @binding(1) var image_samp: sampler;
++// Planar video slots only (yuv_fs): one R8 texture per plane, chroma at half size.
++@group(1) @binding(2) var yuv_y: texture_2d<f32>;
++@group(1) @binding(3) var yuv_u: texture_2d<f32>;
++@group(1) @binding(4) var yuv_v: texture_2d<f32>;
+ 
+ fn f16x4(v: vec2<u32>) -> vec4<f32> {
+     return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+@@ -790,6 +794,34 @@ fn image_fs(in: ImageVOut) -> @location(0) vec4<f32> {
+     return out_col;
+ }
+ 
++fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
++    let lo = c / 12.92;
++    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
++    return select(hi, lo, c <= vec3<f32>(0.04045));
++}
++
++// A planar YUV 4:2:0 external slot, BT.709 limited range. The result is display-referred like an
++// sRGB image, so it decodes to linear here and the sRGB target encodes it back unchanged.
++@fragment
++fn yuv_fs(in: ImageVOut) -> @location(0) vec4<f32> {
++    let m = images[in.iid];
++    var clip_cov = 1.0;
++    if ((m.flags & 32u) != 0u) {
++        let cslot = m.flags >> 16u;
++        if (cslot >= arrayLength(&clips)) { discard; }
++        clip_cov = clip_coverage(clips[cslot], in.pt, 0.5 / max(u.scale, 1.0));
++        if (clip_cov <= 0.0005) { discard; }
++    } else if (clipped(m.clip, in.pt)) {
++        discard;
++    }
++    let y = (textureSampleLevel(yuv_y, image_samp, in.uv, 0.0).r * 255.0 - 16.0) / 219.0;
++    let cb = (textureSampleLevel(yuv_u, image_samp, in.uv, 0.0).r * 255.0 - 128.0) / 224.0;
++    let cr = (textureSampleLevel(yuv_v, image_samp, in.uv, 0.0).r * 255.0 - 128.0) / 224.0;
++    let rgb = vec3<f32>(y + 1.5748 * cr, y - 0.187324 * cb - 0.468124 * cr, y + 1.8556 * cb);
++    let lin = srgb_decode(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
++    return vec4<f32>(lin, 1.0) * f16x4(m.tint) * clip_cov;
++}
++
+ // Premultiplied linear corner colors. Fixed-function rasterization owns shared
+ // edges; a diagonal never double blends when a gradient spans two triangles.
+ @group(0) @binding(8) var<storage, read> triangles: array<TriInst>;
+diff --git a/pkg/ui/linux/shell_linux.c b/pkg/ui/linux/shell_linux.c
+index a5e15a5..78b65dc 100644
+--- a/pkg/ui/linux/shell_linux.c
++++ b/pkg/ui/linux/shell_linux.c
+@@ -1124,7 +1124,7 @@ uint64_t blood_ui_capabilities(void) {
+     return 0uLL;
+ #endif
+ #if UI_LINUX_HAS_WGPU
+-    uint64_t caps = UI_CAP_UI_SCALE;
++    uint64_t caps = UI_CAP_UI_SCALE | UI_CAP_EXTERNAL_TEX;
+     // UI_CAP_A11Y stays gated off until a real org.a11y.Bus AT-SPI2 adapter with object
+     // registration and siiva{sv} signals is wired (UI_LINUX_A11Y_ENABLED == 0).
+ #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
+@@ -1485,10 +1485,30 @@ uint64_t blood_ui_upload_external_pixels(
+     uint64_t host, uint64_t slot, const uint8_t *pixels, uint64_t pixels_len,
+     uint64_t w, uint64_t h, uint64_t row_bytes, uint64_t order
+ ) {
+-    (void)host; (void)slot; (void)pixels; (void)pixels_len; (void)w; (void)h; (void)row_bytes; (void)order;
+-    return 0u;
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL || w > UINT32_MAX || h > UINT32_MAX || order > 1u) return 0;
++    return ui_gpu_upload_external_rgba(s->gpu, (uint32_t)slot, pixels, pixels_len, (uint32_t)w, (uint32_t)h, row_bytes, order == 1u) ? 1u : 0u;
++}
++uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
++    ui_gpu_release_image(s->gpu, UI_IMAGE_EXTERNAL | (uint32_t)slot);
++    return 1u;
++}
++// When the next frame presented should reach the screen, on the monotonic clock, and the length of
++// a refresh. 0 when the display does not say (offscreen, X11, or before the first frame).
++uint64_t blood_linux_next_shown_ns(uint64_t host, uint64_t *refresh_ns) {
++    BORROW_SHELL(s, host);
++    return s && s->kind == UI_SURFACE_WAYLAND ? wayland_next_shown_ns(s, refresh_ns) : 0;
++}
++// Planar 4:2:0 video, BT.709 limited range. The planes are lent for this call only.
++uint64_t blood_linux_upload_external_yuv420(
++    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
++) {
++    BORROW_SHELL(s, host);
++    if (!s || !s->gpu || slot == 0 || slot > UI_MAX_EXTERNAL) return 0;
++    return ui_gpu_upload_external_yuv420(s->gpu, (uint32_t)slot, planes, strides, w, h) ? 1u : 0u;
+ }
+-uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
+ // This backend has no external texture leases.
+ uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
+ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
+@@ -1872,6 +1892,13 @@ uint64_t blood_ui_upload_external_pixels(
+     return 0u;
+ }
+ uint64_t blood_ui_clear_external_texture(uint64_t host, uint64_t slot) { (void)host; (void)slot; return 0u; }
++uint64_t blood_linux_next_shown_ns(uint64_t host, uint64_t *refresh_ns) { (void)host; (void)refresh_ns; return 0; }
++uint64_t blood_linux_upload_external_yuv420(
++    uint64_t host, uint64_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h
++) {
++    (void)host; (void)slot; (void)planes; (void)strides; (void)w; (void)h;
++    return 0u;
++}
+ // This backend has no external texture leases.
+ uint64_t blood_ui_gpu_fence(uint64_t host, uint64_t token) { (void)host; (void)token; return 0u; }
+ uint64_t blood_ui_evict_icon(uint64_t host, const uint8_t *key, uint64_t key_len) {
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 32490e5..a8f5036 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -10,6 +10,7 @@
+ #if UI_LINUX_HAS_SHELL
+ #include "third_party/xdg-shell-client-protocol.h"
+ #include "third_party/xdg-decoration-unstable-v1-client-protocol.h"
++#include "third_party/presentation-time-client-protocol.h"
+ #if UI_LINUX_HAS_TEXT_INPUT
+ #include "third_party/text-input-unstable-v3-client-protocol.h"
+ #endif
+@@ -154,6 +155,18 @@ typedef struct LinuxShell {
+     char                              ti_commit_pend[UI_IME_BUF_CAP];
+     uint32_t                          ti_commit_pend_len;
+ #endif
++    // When commits reach the screen, as the compositor reports it (wp_presentation).
++    struct wp_presentation *pres;
++    bool                  pres_monotonic;
++    struct PresFeedback {
++        struct LinuxShell *s;
++        struct wp_presentation_feedback *fb;
++        uint64_t commit;
++    }                     pres_fb[16];
++    uint64_t              pres_commits;     // commits made so far
++    uint64_t              pres_shown;       // the newest one reported, when, and the refresh then
++    uint64_t              pres_shown_ns;
++    uint64_t              pres_refresh_ns;
+     struct wl_callback   *frame_cb;
+     bool                  frame_skipped;
+     bool                  configured;
+@@ -273,6 +286,7 @@ UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, int timeout);
+ UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
+ UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
++UI_LINUX_INTERNAL uint64_t wayland_next_shown_ns(LinuxShell *s, uint64_t *refresh_ns);
+ UI_LINUX_INTERNAL bool     wayland_frame_ready(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s);
+ UI_LINUX_INTERNAL uint64_t wayland_toggle_fullscreen(LinuxShell *s);
+diff --git a/pkg/ui/linux/third_party/presentation-time-client-protocol.h b/pkg/ui/linux/third_party/presentation-time-client-protocol.h
+new file mode 100644
+index 0000000..720027d
+--- /dev/null
++++ b/pkg/ui/linux/third_party/presentation-time-client-protocol.h
+@@ -0,0 +1,498 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++#ifndef PRESENTATION_TIME_CLIENT_PROTOCOL_H
++#define PRESENTATION_TIME_CLIENT_PROTOCOL_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include "wayland-client.h"
++
++#ifdef  __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @page page_presentation_time The presentation_time protocol
++ * @section page_ifaces_presentation_time Interfaces
++ * - @subpage page_iface_wp_presentation - timed presentation related wl_surface requests
++ * - @subpage page_iface_wp_presentation_feedback - presentation time feedback event
++ * @section page_copyright_presentation_time Copyright
++ * <pre>
++ *
++ * Copyright © 2013-2014 Collabora, Ltd.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ * </pre>
++ */
++struct wl_output;
++struct wl_surface;
++struct wp_presentation;
++struct wp_presentation_feedback;
++
++#ifndef WP_PRESENTATION_INTERFACE
++#define WP_PRESENTATION_INTERFACE
++/**
++ * @page page_iface_wp_presentation wp_presentation
++ * @section page_iface_wp_presentation_desc Description
++ *
++ *
++ *
++ *
++ * The main feature of this interface is accurate presentation
++ * timing feedback to ensure smooth video playback while maintaining
++ * audio/video synchronization. Some features use the concept of a
++ * presentation clock, which is defined in the
++ * presentation.clock_id event.
++ *
++ * A content update for a wl_surface is submitted by a
++ * wl_surface.commit request. Request 'feedback' associates with
++ * the wl_surface.commit and provides feedback on the content
++ * update, particularly the final realized presentation time.
++ *
++ *
++ *
++ * When the final realized presentation time is available, e.g.
++ * after a framebuffer flip completes, the requested
++ * presentation_feedback.presented events are sent. The final
++ * presentation time can differ from the compositor's predicted
++ * display update time and the update's target time, especially
++ * when the compositor misses its target vertical blanking period.
++ * @section page_iface_wp_presentation_api API
++ * See @ref iface_wp_presentation.
++ */
++/**
++ * @defgroup iface_wp_presentation The wp_presentation interface
++ *
++ *
++ *
++ *
++ * The main feature of this interface is accurate presentation
++ * timing feedback to ensure smooth video playback while maintaining
++ * audio/video synchronization. Some features use the concept of a
++ * presentation clock, which is defined in the
++ * presentation.clock_id event.
++ *
++ * A content update for a wl_surface is submitted by a
++ * wl_surface.commit request. Request 'feedback' associates with
++ * the wl_surface.commit and provides feedback on the content
++ * update, particularly the final realized presentation time.
++ *
++ *
++ *
++ * When the final realized presentation time is available, e.g.
++ * after a framebuffer flip completes, the requested
++ * presentation_feedback.presented events are sent. The final
++ * presentation time can differ from the compositor's predicted
++ * display update time and the update's target time, especially
++ * when the compositor misses its target vertical blanking period.
++ */
++extern const struct wl_interface wp_presentation_interface;
++#endif
++#ifndef WP_PRESENTATION_FEEDBACK_INTERFACE
++#define WP_PRESENTATION_FEEDBACK_INTERFACE
++/**
++ * @page page_iface_wp_presentation_feedback wp_presentation_feedback
++ * @section page_iface_wp_presentation_feedback_desc Description
++ *
++ * A presentation_feedback object returns an indication that a
++ * wl_surface content update has become visible to the user.
++ * One object corresponds to one content update submission
++ * (wl_surface.commit). There are two possible outcomes: the
++ * content update is presented to the user, and a presentation
++ * timestamp delivered; or, the user did not see the content
++ * update because it was superseded or its surface destroyed,
++ * and the content update is discarded.
++ *
++ * Once a presentation_feedback object has delivered a 'presented'
++ * or 'discarded' event it is automatically destroyed.
++ * @section page_iface_wp_presentation_feedback_api API
++ * See @ref iface_wp_presentation_feedback.
++ */
++/**
++ * @defgroup iface_wp_presentation_feedback The wp_presentation_feedback interface
++ *
++ * A presentation_feedback object returns an indication that a
++ * wl_surface content update has become visible to the user.
++ * One object corresponds to one content update submission
++ * (wl_surface.commit). There are two possible outcomes: the
++ * content update is presented to the user, and a presentation
++ * timestamp delivered; or, the user did not see the content
++ * update because it was superseded or its surface destroyed,
++ * and the content update is discarded.
++ *
++ * Once a presentation_feedback object has delivered a 'presented'
++ * or 'discarded' event it is automatically destroyed.
++ */
++extern const struct wl_interface wp_presentation_feedback_interface;
++#endif
++
++#ifndef WP_PRESENTATION_ERROR_ENUM
++#define WP_PRESENTATION_ERROR_ENUM
++/**
++ * @ingroup iface_wp_presentation
++ * fatal presentation errors
++ *
++ * These fatal protocol errors may be emitted in response to
++ * illegal presentation requests.
++ */
++enum wp_presentation_error {
++	/**
++	 * invalid value in tv_nsec
++	 */
++	WP_PRESENTATION_ERROR_INVALID_TIMESTAMP = 0,
++	/**
++	 * invalid flag
++	 */
++	WP_PRESENTATION_ERROR_INVALID_FLAG = 1,
++};
++#endif /* WP_PRESENTATION_ERROR_ENUM */
++
++/**
++ * @ingroup iface_wp_presentation
++ * @struct wp_presentation_listener
++ */
++struct wp_presentation_listener {
++	/**
++	 * clock ID for timestamps
++	 *
++	 * This event tells the client in which clock domain the
++	 * compositor interprets the timestamps used by the presentation
++	 * extension. This clock is called the presentation clock.
++	 *
++	 * The compositor sends this event when the client binds to the
++	 * presentation interface. The presentation clock does not change
++	 * during the lifetime of the client connection.
++	 *
++	 * The clock identifier is platform dependent. On POSIX platforms,
++	 * the identifier value is one of the clockid_t values accepted by
++	 * clock_gettime(). clock_gettime() is defined by POSIX.1-2001.
++	 *
++	 * Timestamps in this clock domain are expressed as tv_sec_hi,
++	 * tv_sec_lo, tv_nsec triples, each component being an unsigned
++	 * 32-bit value. Whole seconds are in tv_sec which is a 64-bit
++	 * value combined from tv_sec_hi and tv_sec_lo, and the additional
++	 * fractional part in tv_nsec as nanoseconds. Hence, for valid
++	 * timestamps tv_nsec must be in [0, 999999999].
++	 *
++	 * Note that clock_id applies only to the presentation clock, and
++	 * implies nothing about e.g. the timestamps used in the Wayland
++	 * core protocol input events.
++	 *
++	 * Compositors should prefer a clock which does not jump and is not
++	 * slewed e.g. by NTP. The absolute value of the clock is
++	 * irrelevant. Precision of one millisecond or better is
++	 * recommended. Clients must be able to query the current clock
++	 * value directly, not by asking the compositor.
++	 * @param clk_id platform clock identifier
++	 */
++	void (*clock_id)(void *data,
++			 struct wp_presentation *wp_presentation,
++			 uint32_t clk_id);
++};
++
++/**
++ * @ingroup iface_wp_presentation
++ */
++static inline int
++wp_presentation_add_listener(struct wp_presentation *wp_presentation,
++			     const struct wp_presentation_listener *listener, void *data)
++{
++	return wl_proxy_add_listener((struct wl_proxy *) wp_presentation,
++				     (void (**)(void)) listener, data);
++}
++
++#define WP_PRESENTATION_DESTROY 0
++#define WP_PRESENTATION_FEEDBACK 1
++
++/**
++ * @ingroup iface_wp_presentation
++ */
++#define WP_PRESENTATION_CLOCK_ID_SINCE_VERSION 1
++
++/**
++ * @ingroup iface_wp_presentation
++ */
++#define WP_PRESENTATION_DESTROY_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_presentation
++ */
++#define WP_PRESENTATION_FEEDBACK_SINCE_VERSION 1
++
++/** @ingroup iface_wp_presentation */
++static inline void
++wp_presentation_set_user_data(struct wp_presentation *wp_presentation, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_presentation, user_data);
++}
++
++/** @ingroup iface_wp_presentation */
++static inline void *
++wp_presentation_get_user_data(struct wp_presentation *wp_presentation)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_presentation);
++}
++
++static inline uint32_t
++wp_presentation_get_version(struct wp_presentation *wp_presentation)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_presentation);
++}
++
++/**
++ * @ingroup iface_wp_presentation
++ *
++ * Informs the server that the client will no longer be using
++ * this protocol object. Existing objects created by this object
++ * are not affected.
++ */
++static inline void
++wp_presentation_destroy(struct wp_presentation *wp_presentation)
++{
++	wl_proxy_marshal_flags((struct wl_proxy *) wp_presentation,
++			 WP_PRESENTATION_DESTROY, NULL, wl_proxy_get_version((struct wl_proxy *) wp_presentation), WL_MARSHAL_FLAG_DESTROY);
++}
++
++/**
++ * @ingroup iface_wp_presentation
++ *
++ * Request presentation feedback for the current content submission
++ * on the given surface. This creates a new presentation_feedback
++ * object, which will deliver the feedback information once. If
++ * multiple presentation_feedback objects are created for the same
++ * submission, they will all deliver the same information.
++ *
++ * For details on what information is returned, see the
++ * presentation_feedback interface.
++ */
++static inline struct wp_presentation_feedback *
++wp_presentation_feedback(struct wp_presentation *wp_presentation, struct wl_surface *surface)
++{
++	struct wl_proxy *callback;
++
++	callback = wl_proxy_marshal_flags((struct wl_proxy *) wp_presentation,
++			 WP_PRESENTATION_FEEDBACK, &wp_presentation_feedback_interface, wl_proxy_get_version((struct wl_proxy *) wp_presentation), 0, surface, NULL);
++
++	return (struct wp_presentation_feedback *) callback;
++}
++
++#ifndef WP_PRESENTATION_FEEDBACK_KIND_ENUM
++#define WP_PRESENTATION_FEEDBACK_KIND_ENUM
++/**
++ * @ingroup iface_wp_presentation_feedback
++ * bitmask of flags in presented event
++ *
++ * These flags provide information about how the presentation of
++ * the related content update was done. The intent is to help
++ * clients assess the reliability of the feedback and the visual
++ * quality with respect to possible tearing and timings.
++ */
++enum wp_presentation_feedback_kind {
++	/**
++	 * presentation was vsync'd
++	 *
++	 * The presentation was synchronized to the "vertical retrace" by
++	 * the display hardware such that tearing does not happen. Relying
++	 * on software scheduling is not acceptable for this flag. If
++	 * presentation is done by a copy to the active frontbuffer, then
++	 * it must guarantee that tearing cannot happen.
++	 */
++	WP_PRESENTATION_FEEDBACK_KIND_VSYNC = 0x1,
++	/**
++	 * hardware provided the presentation timestamp
++	 *
++	 * The display hardware provided measurements that the hardware
++	 * driver converted into a presentation timestamp. Sampling a clock
++	 * in software is not acceptable for this flag.
++	 */
++	WP_PRESENTATION_FEEDBACK_KIND_HW_CLOCK = 0x2,
++	/**
++	 * hardware signalled the start of the presentation
++	 *
++	 * The display hardware signalled that it started using the new
++	 * image content. The opposite of this is e.g. a timer being used
++	 * to guess when the display hardware has switched to the new image
++	 * content.
++	 */
++	WP_PRESENTATION_FEEDBACK_KIND_HW_COMPLETION = 0x4,
++	/**
++	 * presentation was done zero-copy
++	 *
++	 * The presentation of this update was done zero-copy. This means
++	 * the buffer from the client was given to display hardware as is,
++	 * without copying it. Compositing with OpenGL counts as copying,
++	 * even if textured directly from the client buffer. Possible
++	 * zero-copy cases include direct scanout of a fullscreen surface
++	 * and a surface on a hardware overlay.
++	 */
++	WP_PRESENTATION_FEEDBACK_KIND_ZERO_COPY = 0x8,
++};
++#endif /* WP_PRESENTATION_FEEDBACK_KIND_ENUM */
++
++/**
++ * @ingroup iface_wp_presentation_feedback
++ * @struct wp_presentation_feedback_listener
++ */
++struct wp_presentation_feedback_listener {
++	/**
++	 * presentation synchronized to this output
++	 *
++	 * As presentation can be synchronized to only one output at a
++	 * time, this event tells which output it was. This event is only
++	 * sent prior to the presented event.
++	 *
++	 * As clients may bind to the same global wl_output multiple times,
++	 * this event is sent for each bound instance that matches the
++	 * synchronized output. If a client has not bound to the right
++	 * wl_output global at all, this event is not sent.
++	 * @param output presentation output
++	 */
++	void (*sync_output)(void *data,
++			    struct wp_presentation_feedback *wp_presentation_feedback,
++			    struct wl_output *output);
++	/**
++	 * the content update was displayed
++	 *
++	 * The associated content update was displayed to the user at the
++	 * indicated time (tv_sec_hi/lo, tv_nsec). For the interpretation
++	 * of the timestamp, see presentation.clock_id event.
++	 *
++	 * The timestamp corresponds to the time when the content update
++	 * turned into light the first time on the surface's main output.
++	 * Compositors may approximate this from the framebuffer flip
++	 * completion events from the system, and the latency of the
++	 * physical display path if known.
++	 *
++	 * This event is preceded by all related sync_output events telling
++	 * which output's refresh cycle the feedback corresponds to, i.e.
++	 * the main output for the surface. Compositors are recommended to
++	 * choose the output containing the largest part of the wl_surface,
++	 * or keeping the output they previously chose. Having a stable
++	 * presentation output association helps clients predict future
++	 * output refreshes (vblank).
++	 *
++	 * The 'refresh' argument gives the compositor's prediction of how
++	 * many nanoseconds after tv_sec, tv_nsec the very next output
++	 * refresh may occur. This is to further aid clients in predicting
++	 * future refreshes, i.e., estimating the timestamps targeting the
++	 * next few vblanks. If such prediction cannot usefully be done,
++	 * the argument is zero.
++	 *
++	 * For version 2 and later, if the output does not have a constant
++	 * refresh rate, explicit video mode switches excluded, then the
++	 * refresh argument must be either an appropriate rate picked by
++	 * the compositor (e.g. fastest rate), or 0 if no such rate exists.
++	 * For version 1, if the output does not have a constant refresh
++	 * rate, the refresh argument must be zero.
++	 *
++	 * The 64-bit value combined from seq_hi and seq_lo is the value of
++	 * the output's vertical retrace counter when the content update
++	 * was first scanned out to the display. This value must be
++	 * compatible with the definition of MSC in GLX_OML_sync_control
++	 * specification. Note, that if the display path has a non-zero
++	 * latency, the time instant specified by this counter may differ
++	 * from the timestamp's.
++	 *
++	 * If the output does not have a concept of vertical retrace or a
++	 * refresh cycle, or the output device is self-refreshing without a
++	 * way to query the refresh count, then the arguments seq_hi and
++	 * seq_lo must be zero.
++	 * @param tv_sec_hi high 32 bits of the seconds part of the presentation timestamp
++	 * @param tv_sec_lo low 32 bits of the seconds part of the presentation timestamp
++	 * @param tv_nsec nanoseconds part of the presentation timestamp
++	 * @param refresh nanoseconds till next refresh
++	 * @param seq_hi high 32 bits of refresh counter
++	 * @param seq_lo low 32 bits of refresh counter
++	 * @param flags combination of 'kind' values
++	 */
++	void (*presented)(void *data,
++			  struct wp_presentation_feedback *wp_presentation_feedback,
++			  uint32_t tv_sec_hi,
++			  uint32_t tv_sec_lo,
++			  uint32_t tv_nsec,
++			  uint32_t refresh,
++			  uint32_t seq_hi,
++			  uint32_t seq_lo,
++			  uint32_t flags);
++	/**
++	 * the content update was not displayed
++	 *
++	 * The content update was never displayed to the user.
++	 */
++	void (*discarded)(void *data,
++			  struct wp_presentation_feedback *wp_presentation_feedback);
++};
++
++/**
++ * @ingroup iface_wp_presentation_feedback
++ */
++static inline int
++wp_presentation_feedback_add_listener(struct wp_presentation_feedback *wp_presentation_feedback,
++				      const struct wp_presentation_feedback_listener *listener, void *data)
++{
++	return wl_proxy_add_listener((struct wl_proxy *) wp_presentation_feedback,
++				     (void (**)(void)) listener, data);
++}
++
++/**
++ * @ingroup iface_wp_presentation_feedback
++ */
++#define WP_PRESENTATION_FEEDBACK_SYNC_OUTPUT_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_presentation_feedback
++ */
++#define WP_PRESENTATION_FEEDBACK_PRESENTED_SINCE_VERSION 1
++/**
++ * @ingroup iface_wp_presentation_feedback
++ */
++#define WP_PRESENTATION_FEEDBACK_DISCARDED_SINCE_VERSION 1
++
++
++/** @ingroup iface_wp_presentation_feedback */
++static inline void
++wp_presentation_feedback_set_user_data(struct wp_presentation_feedback *wp_presentation_feedback, void *user_data)
++{
++	wl_proxy_set_user_data((struct wl_proxy *) wp_presentation_feedback, user_data);
++}
++
++/** @ingroup iface_wp_presentation_feedback */
++static inline void *
++wp_presentation_feedback_get_user_data(struct wp_presentation_feedback *wp_presentation_feedback)
++{
++	return wl_proxy_get_user_data((struct wl_proxy *) wp_presentation_feedback);
++}
++
++static inline uint32_t
++wp_presentation_feedback_get_version(struct wp_presentation_feedback *wp_presentation_feedback)
++{
++	return wl_proxy_get_version((struct wl_proxy *) wp_presentation_feedback);
++}
++
++/** @ingroup iface_wp_presentation_feedback */
++static inline void
++wp_presentation_feedback_destroy(struct wp_presentation_feedback *wp_presentation_feedback)
++{
++	wl_proxy_destroy((struct wl_proxy *) wp_presentation_feedback);
++}
++
++#ifdef  __cplusplus
++}
++#endif
++
++#endif
+diff --git a/pkg/ui/linux/third_party/presentation-time-protocol.c b/pkg/ui/linux/third_party/presentation-time-protocol.c
+new file mode 100644
+index 0000000..b7eef14
+--- /dev/null
++++ b/pkg/ui/linux/third_party/presentation-time-protocol.c
+@@ -0,0 +1,84 @@
++/* Generated by wayland-scanner 1.26.0 */
++
++/*
++ * Copyright © 2013-2014 Collabora, Ltd.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a
++ * copy of this software and associated documentation files (the "Software"),
++ * to deal in the Software without restriction, including without limitation
++ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
++ * and/or sell copies of the Software, and to permit persons to whom the
++ * Software is furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the next
++ * paragraph) shall be included in all copies or substantial portions of the
++ * Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++ * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++ * DEALINGS IN THE SOFTWARE.
++ */
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include "wayland-util.h"
++
++#ifndef __has_attribute
++# define __has_attribute(x) 0  /* Compatibility with non-clang compilers. */
++#endif
++
++#if (__has_attribute(visibility) || defined(__GNUC__) && __GNUC__ >= 4)
++#define WL_PRIVATE __attribute__ ((visibility("hidden")))
++#else
++#define WL_PRIVATE
++#endif
++
++extern const struct wl_interface wl_output_interface;
++extern const struct wl_interface wl_surface_interface;
++extern const struct wl_interface wp_presentation_feedback_interface;
++
++static const struct wl_interface *presentation_time_types[] = {
++	NULL,
++	NULL,
++	NULL,
++	NULL,
++	NULL,
++	NULL,
++	NULL,
++	&wl_surface_interface,
++	&wp_presentation_feedback_interface,
++	&wl_output_interface,
++};
++
++static const struct wl_message wp_presentation_requests[] = {
++	{ "destroy", "", presentation_time_types + 0 },
++	{ "feedback", "on", presentation_time_types + 7 },
++};
++
++static const struct wl_message wp_presentation_events[] = {
++	{ "clock_id", "u", presentation_time_types + 0 },
++};
++
++WL_PRIVATE const struct wl_interface wp_presentation_interface = {
++	"wp_presentation", 2,
++	2, wp_presentation_requests,
++	1, wp_presentation_events,
++};
++
++static const struct wl_message wp_presentation_feedback_events[] = {
++	{ "sync_output", "o", presentation_time_types + 9 },
++	{ "presented", "uuuuuuu", presentation_time_types + 0 },
++	{ "discarded", "", presentation_time_types + 0 },
++};
++
++WL_PRIVATE const struct wl_interface wp_presentation_feedback_interface = {
++	"wp_presentation_feedback", 2,
++	0, NULL,
++	3, wp_presentation_feedback_events,
++};
++
+diff --git a/pkg/ui/linux/ui_linux.h b/pkg/ui/linux/ui_linux.h
+index 993273f..95a3ebe 100644
+--- a/pkg/ui/linux/ui_linux.h
++++ b/pkg/ui/linux/ui_linux.h
+@@ -227,6 +227,9 @@ uint64_t ui_gpu_render_scene(
+ bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
+ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
+ void     ui_gpu_release_image(UiGpu *g, uint32_t image);
++// External slot 1..UI_MAX_EXTERNAL. The YUV form takes planar 4:2:0, BT.709 limited range.
++bool     ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, bool bgra);
++bool     ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h);
+ // Headless only: the last frame as an 8-bit straight-alpha sRGB PNG.
+ UiText  *ui_gpu_text(UiGpu *g);
+ bool     ui_gpu_save_png(UiGpu *g, const char *path);
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index 13b292b..465774f 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -702,6 +702,16 @@ static const struct zwp_text_input_v3_listener ti_l = {
+ static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *deco, uint32_t mode) { (void)d; (void)deco; (void)mode; }
+ static const struct zxdg_toplevel_decoration_v1_listener deco_l = { .configure = deco_configure };
+ 
++static void pres_drop(struct PresFeedback *f) {
++    if (f->fb) wp_presentation_feedback_destroy(f->fb);
++    f->fb = NULL;
++}
++static void pres_clock(void *d, struct wp_presentation *p, uint32_t clock) {
++    (void)p;
++    ((LinuxShell *)d)->pres_monotonic = clock == CLOCK_MONOTONIC;
++}
++static const struct wp_presentation_listener pres_l = { .clock_id = pres_clock };
++
+ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
+     LinuxShell *s = d;
+     if (strcmp(iface, wl_compositor_interface.name) == 0 && !s->wl_comp) {
+@@ -713,6 +723,9 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
+         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
+     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
+         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
++    } else if (strcmp(iface, wp_presentation_interface.name) == 0 && !s->pres) {
++        s->pres = wl_registry_bind(reg, name, &wp_presentation_interface, 1);
++        if (s->pres) wp_presentation_add_listener(s->pres, &pres_l, s);
+ #if UI_LINUX_HAS_TEXT_INPUT
+     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
+         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
+@@ -790,6 +803,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
+     s->out_n = 0;
+     s->active_out = 0;
+     s->has_active_out = false;
++    for (uint32_t i = 0; i < 16u; i++) pres_drop(&s->pres_fb[i]);
++    if (s->pres) { wp_presentation_destroy(s->pres); s->pres = NULL; }
++    s->pres_shown_ns = 0;
+     if (s->deco_mgr) { zxdg_decoration_manager_v1_destroy(s->deco_mgr); s->deco_mgr = NULL; }
+     if (s->xdg_base) { xdg_wm_base_destroy(s->xdg_base); s->xdg_base = NULL; }
+     if (s->wl_comp) { wl_compositor_destroy(s->wl_comp); s->wl_comp = NULL; }
+@@ -943,13 +959,50 @@ static void frame_done(void *d, struct wl_callback *cb, uint32_t t) {
+ }
+ static const struct wl_callback_listener frame_l = { .done = frame_done };
+ 
++static void pres_output(void *d, struct wp_presentation_feedback *fb, struct wl_output *o) { (void)d; (void)fb; (void)o; }
++static void pres_presented(void *d, struct wp_presentation_feedback *fb, uint32_t sec_hi, uint32_t sec_lo, uint32_t nsec,
++                           uint32_t refresh, uint32_t seq_hi, uint32_t seq_lo, uint32_t flags) {
++    (void)fb; (void)seq_hi; (void)seq_lo; (void)flags;
++    struct PresFeedback *f = d;
++    LinuxShell *s = f->s;
++    if (f->commit > s->pres_shown) {
++        s->pres_shown = f->commit;
++        s->pres_shown_ns = ((uint64_t)sec_hi << 32 | sec_lo) * 1000000000uLL + nsec;
++        s->pres_refresh_ns = refresh;
++    }
++    pres_drop(f);
++}
++static void pres_discarded(void *d, struct wp_presentation_feedback *fb) { (void)fb; pres_drop(d); }
++static const struct wp_presentation_feedback_listener pres_fb_l = {
++    .sync_output = pres_output, .presented = pres_presented, .discarded = pres_discarded,
++};
++
++// When the next commit should reach the screen. A window that keeps up shows one commit per
++// refresh, so it is counted on from the newest commit the compositor reported.
++UI_LINUX_INTERNAL uint64_t wayland_next_shown_ns(LinuxShell *s, uint64_t *refresh_ns) {
++    uint64_t r = s->pres_refresh_ns;
++    if (!s->pres_monotonic || !s->pres_shown_ns || !r) return 0;
++    uint64_t now = mono_ns(), t = s->pres_shown_ns + (s->pres_commits + 1u - s->pres_shown) * r;
++    if (t < now) t += ((now - t) / r + 2u) * r; // drawing again after a rest
++    *refresh_ns = r;
++    return t;
++}
++
+ // Asks to be told when the compositor has shown the next commit.
+ UI_LINUX_INTERNAL void wayland_request_frame(LinuxShell *s) {
++    s->pres_commits++;
++    if (s->pres) {
++        struct PresFeedback *f = &s->pres_fb[s->pres_commits % 16u];
++        pres_drop(f);
++        *f = (struct PresFeedback){ .s = s, .fb = wp_presentation_feedback(s->pres, s->wl_surf), .commit = s->pres_commits };
++        if (f->fb) wp_presentation_feedback_add_listener(f->fb, &pres_fb_l, f);
++    }
+     s->frame_cb = wl_surface_frame(s->wl_surf);
+     if (s->frame_cb) wl_callback_add_listener(s->frame_cb, &frame_l, s);
+ }
+ 
+ UI_LINUX_INTERNAL void wayland_drop_frame(LinuxShell *s) {
++    if (s->pres_commits) pres_drop(&s->pres_fb[s->pres_commits-- % 16u]);
+     if (s->frame_cb) wl_callback_destroy(s->frame_cb);
+     s->frame_cb = NULL;
+     s->frame_skipped = false;
+diff --git a/pkg/ui/linux/wgpu_linux.c b/pkg/ui/linux/wgpu_linux.c
+index 962a617..fed12ec 100644
+--- a/pkg/ui/linux/wgpu_linux.c
++++ b/pkg/ui/linux/wgpu_linux.c
+@@ -57,6 +57,11 @@ typedef struct {
+     WGPUTexture     tex;
+     WGPUTextureView view;
+     WGPUBindGroup   group;
++    // Planar YUV 4:2:0 external slots: tex/view hold Y, these hold U and V. Reused between frames.
++    WGPUTexture     chroma_tex[2];
++    WGPUTextureView chroma_view[2];
++    uint32_t        w, h;
++    bool            planar;
+ } Image;
+ 
+ struct UiGpu {
+@@ -70,13 +75,16 @@ struct UiGpu {
+     WGPUShaderModule    shader;
+     WGPUBindGroupLayout frame_bgl;
+     WGPUBindGroupLayout image_bgl;
++    WGPUBindGroupLayout yuv_bgl;
+     WGPUPipelineLayout  frame_pl;
+     WGPUPipelineLayout  image_pl;
++    WGPUPipelineLayout  yuv_pl;
+     WGPURenderPipeline  quad_pso;
+     WGPURenderPipeline  vibrancy_pso;
+     WGPURenderPipeline  glyph_pso;
+     WGPURenderPipeline  stroke_pso;
+     WGPURenderPipeline  image_pso;
++    WGPURenderPipeline  yuv_pso;
+     WGPUBuffer          uni_buf;
+     WGPUBuffer          quad_buf;
+     WGPUBuffer          glyph_buf;
+@@ -385,6 +393,17 @@ static bool make_pipelines(UiGpu *g) {
+     g->image_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
+     if (!g->frame_pl || !g->image_pl) return false;
+ 
++    // Group 1 of a planar video slot: the shared sampler, then the Y, U and V textures.
++    WGPUBindGroupLayoutEntry ye[4];
++    ye[0] = ie[1];
++    for (uint32_t b = 0; b < 3; b++) { ye[b + 1] = ie[0]; ye[b + 1].binding = b + 2; }
++    id.entryCount = 4; id.entries = ye;
++    g->yuv_bgl = wgpuDeviceCreateBindGroupLayout(g->device, &id);
++    if (!g->yuv_bgl) return false;
++    both[1] = g->yuv_bgl;
++    g->yuv_pl = wgpuDeviceCreatePipelineLayout(g->device, &pld);
++    if (!g->yuv_pl) return false;
++
+     WGPUBlendState vib_blend = {
+         .color = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+         .alpha = { .operation = WGPUBlendOperation_Add, .srcFactor = WGPUBlendFactor_Zero, .dstFactor = WGPUBlendFactor_OneMinusSrcAlpha },
+@@ -395,7 +414,8 @@ static bool make_pipelines(UiGpu *g) {
+     g->tri_pso = make_pso(g, g->frame_pl, "tri_vs", "tri_fs");
+     g->stroke_pso = make_pso(g, g->frame_pl, "stroke_vs", "stroke_fs");
+     g->image_pso = make_pso(g, g->image_pl, "image_vs", "image_fs");
+-    return g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
++    g->yuv_pso = make_pso(g, g->yuv_pl, "image_vs", "yuv_fs");
++    return g->yuv_pso && g->tri_pso && g->quad_pso && g->vibrancy_pso && g->glyph_pso && g->stroke_pso && g->image_pso;
+ }
+ 
+ static bool make_resources(UiGpu *g) {
+@@ -576,6 +596,10 @@ static void drop_image(Image *im) {
+     if (im->group) wgpuBindGroupRelease(im->group);
+     if (im->view) wgpuTextureViewRelease(im->view);
+     if (im->tex) wgpuTextureRelease(im->tex);
++    for (int i = 0; i < 2; i++) {
++        if (im->chroma_view[i]) wgpuTextureViewRelease(im->chroma_view[i]);
++        if (im->chroma_tex[i]) wgpuTextureRelease(im->chroma_tex[i]);
++    }
+     memset(im, 0, sizeof(*im));
+ }
+ 
+@@ -586,9 +610,11 @@ static uint32_t image_index(uint32_t id) {
+     return id && id <= MAX_IMAGES ? id - 1 : UINT32_MAX;
+ }
+ 
+-uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
+-    if (!g || !g->device || !rgba || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
+-    if ((uint64_t)w * (uint64_t)h * 4u > len) return 0;
++static uint32_t upload_rgba8(UiGpu *g, uint32_t image, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, WGPUTextureFormat fmt) {
++    if (!g || !g->device || !px || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return 0;
++    if (row_bytes < (uint64_t)w * 4u || row_bytes > UINT32_MAX) return 0;
++    uint64_t need = row_bytes * (h - 1u) + (uint64_t)w * 4u;
++    if (need > len) return 0;
+     uint32_t slot;
+     if (image == 0) {
+         slot = MAX_IMAGES;
+@@ -604,16 +630,16 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
+     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+     td.size = (WGPUExtent3D){ w, h, 1 };
+-    td.format = WGPUTextureFormat_RGBA8UnormSrgb;
++    td.format = fmt;
+     Image im = { .tex = wgpuDeviceCreateTexture(g->device, &td) };
+     if (!im.tex) return 0;
+     WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+     dst.texture = im.tex;
+     WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+-    lay.bytesPerRow = w * 4u;
++    lay.bytesPerRow = (uint32_t)row_bytes;
+     lay.rowsPerImage = h;
+     WGPUExtent3D ext = { w, h, 1 };
+-    wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
++    wgpuQueueWriteTexture(g->queue, &dst, px, (size_t)need, &lay, &ext);
+     im.view = wgpuTextureCreateView(im.tex, NULL);
+     WGPUBindGroupEntry be[2];
+     memset(be, 0, sizeof(be));
+@@ -628,6 +654,70 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
+     return image ? image : slot + 1;
+ }
+ 
++uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h) {
++    return upload_rgba8(g, image, rgba, len, w, h, (uint64_t)w * 4u, WGPUTextureFormat_RGBA8UnormSrgb);
++}
++
++bool ui_gpu_upload_external_rgba(UiGpu *g, uint32_t slot, const uint8_t *px, uint64_t len, uint32_t w, uint32_t h, uint64_t row_bytes, bool bgra) {
++    if (slot == 0 || slot > UI_MAX_EXTERNAL) return false;
++    return upload_rgba8(g, UI_IMAGE_EXTERNAL | slot, px, len, w, h, row_bytes,
++                        bgra ? WGPUTextureFormat_BGRA8UnormSrgb : WGPUTextureFormat_RGBA8UnormSrgb) != 0;
++}
++
++static WGPUTexture make_plane(UiGpu *g, uint32_t w, uint32_t h) {
++    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
++    td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
++    td.size = (WGPUExtent3D){ w, h, 1 };
++    td.format = WGPUTextureFormat_R8Unorm;
++    return wgpuDeviceCreateTexture(g->device, &td);
++}
++
++static bool make_planar(UiGpu *g, Image *im, uint32_t w, uint32_t h) {
++    uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
++    im->planar = true; im->w = w; im->h = h;
++    im->tex = make_plane(g, w, h);
++    im->chroma_tex[0] = make_plane(g, cw, ch);
++    im->chroma_tex[1] = make_plane(g, cw, ch);
++    if (!im->tex || !im->chroma_tex[0] || !im->chroma_tex[1]) return false;
++    im->view = wgpuTextureCreateView(im->tex, NULL);
++    for (int i = 0; i < 2; i++) im->chroma_view[i] = wgpuTextureCreateView(im->chroma_tex[i], NULL);
++    if (!im->view || !im->chroma_view[0] || !im->chroma_view[1]) return false;
++    WGPUBindGroupEntry be[4];
++    memset(be, 0, sizeof(be));
++    be[0].binding = 1; be[0].sampler = g->linear;
++    be[1].binding = 2; be[1].textureView = im->view;
++    be[2].binding = 3; be[2].textureView = im->chroma_view[0];
++    be[3].binding = 4; be[3].textureView = im->chroma_view[1];
++    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
++    bgd.layout = g->yuv_bgl; bgd.entryCount = 4; bgd.entries = be;
++    im->group = wgpuDeviceCreateBindGroup(g->device, &bgd);
++    return im->group != NULL;
++}
++
++// The textures stay for the life of the slot: a queue write is ordered after every frame already
++// submitted, so the frame that still reads them never sees the new pixels.
++bool ui_gpu_upload_external_yuv420(UiGpu *g, uint32_t slot, const uint8_t *const planes[3], const uint32_t strides[3], uint32_t w, uint32_t h) {
++    if (!g || !g->device || slot == 0 || slot > UI_MAX_EXTERNAL || w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM) return false;
++    uint32_t cw = (w + 1u) / 2u, ch = (h + 1u) / 2u;
++    if (!planes[0] || !planes[1] || !planes[2] || strides[0] < w || strides[1] < cw || strides[2] < cw) return false;
++    Image *im = &g->images[MAX_IMAGES + slot - 1u];
++    if (!im->planar || im->w != w || im->h != h) {
++        drop_image(im);
++        if (!make_planar(g, im, w, h)) { drop_image(im); return false; }
++    }
++    for (int i = 0; i < 3; i++) {
++        uint32_t pw = i ? cw : w, ph = i ? ch : h;
++        WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
++        dst.texture = i ? im->chroma_tex[i - 1] : im->tex;
++        WGPUTexelCopyBufferLayout lay = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
++        lay.bytesPerRow = strides[i];
++        lay.rowsPerImage = ph;
++        WGPUExtent3D ext = { pw, ph, 1 };
++        wgpuQueueWriteTexture(g->queue, &dst, planes[i], (size_t)strides[i] * (ph - 1u) + pw, &lay, &ext);
++    }
++    return true;
++}
++
+ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+     uint32_t slot = image_index(image);
+     if (g && slot != UINT32_MAX) drop_image(&g->images[slot]);
+@@ -637,7 +727,6 @@ void ui_gpu_release_image(UiGpu *g, uint32_t image) {
+ // an instance whose image is not uploaded draws nothing.
+ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint32_t count) {
+     if (count == 0) return;
+-    wgpuRenderPassEncoderSetPipeline(rp, g->image_pso);
+     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
+     uint32_t i = first, end = first + count;
+     while (i < end) {
+@@ -646,6 +735,7 @@ static void draw_images(UiGpu *g, WGPURenderPassEncoder rp, uint32_t first, uint
+         while (j < end && g->imgs[j].image == img) j++;
+         uint32_t slot = image_index(img);
+         if (slot != UINT32_MAX && g->images[slot].group) {
++            wgpuRenderPassEncoderSetPipeline(rp, g->images[slot].planar ? g->yuv_pso : g->image_pso);
+             wgpuRenderPassEncoderSetBindGroup(rp, 1, g->images[slot].group, 0, NULL);
+             wgpuRenderPassEncoderDraw(rp, 6, j - i, 0, i);
+         }
+@@ -1455,11 +1545,13 @@ void ui_gpu_destroy(UiGpu *g) {
+     if (g->atlas_tex) wgpuTextureRelease(g->atlas_tex);
+     WGPUBuffer bufs[6] = { g->uni_buf, g->quad_buf, g->glyph_buf, g->clip_buf, g->stroke_buf, g->image_buf };
+     for (int i = 0; i < 6; i++) if (bufs[i]) wgpuBufferRelease(bufs[i]);
+-    WGPURenderPipeline psos[5] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso };
+-    for (int i = 0; i < 5; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
++    WGPURenderPipeline psos[6] = { g->quad_pso, g->vibrancy_pso, g->glyph_pso, g->stroke_pso, g->image_pso, g->yuv_pso };
++    for (int i = 0; i < 6; i++) if (psos[i]) wgpuRenderPipelineRelease(psos[i]);
+     if (g->image_pl) wgpuPipelineLayoutRelease(g->image_pl);
++    if (g->yuv_pl) wgpuPipelineLayoutRelease(g->yuv_pl);
+     if (g->frame_pl) wgpuPipelineLayoutRelease(g->frame_pl);
+     if (g->image_bgl) wgpuBindGroupLayoutRelease(g->image_bgl);
++    if (g->yuv_bgl) wgpuBindGroupLayoutRelease(g->yuv_bgl);
+     if (g->frame_bgl) wgpuBindGroupLayoutRelease(g->frame_bgl);
+     if (g->shader) wgpuShaderModuleRelease(g->shader);
+     if (g->queue) wgpuQueueRelease(g->queue);
+diff --git a/pkg/ui/package.blood b/pkg/ui/package.blood
+index 62e5d24..ef29447 100644
+--- a/pkg/ui/package.blood
++++ b/pkg/ui/package.blood
+@@ -42,6 +42,7 @@ Package {
+                 "optional=freetype",
+                 "optional=dbus-1",
+             ]
++            lib_dirs: ["linux/third_party/lib"]
+             ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
+         }
+         // Zero-external-DLL Windows native desktop shell: owned D3D12 + DirectWrite + Win32/DComp + UIA.

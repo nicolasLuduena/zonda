@@ -1,0 +1,350 @@
+/// `zview`: a video viewport for Zonda, in Blood. FFmpeg decodes on its own thread, each frame's
+/// planes go to a `ui` external slot, and the interface is rebuilt and drawn at display rate.
+///
+///   zview clip.mp4                       plays in a window (Space, Left/Right, F, Escape)
+///   zview clip.mp4 --window-bench 1200   same window, prints frame timing after N frames
+///   zview clip.mp4 --bench 600           offscreen at 120 Hz, prints frame timing
+///   zview clip.mp4 --bench 600 --unpaced decoder flat out, a new frame every refresh
+///   zview clip.mp4 --selftest            offscreen: clicks and keys, checks what the player did
+///   ... --shot out.png                   offscreen only: saves the last frame
+///   ... --sound | --mute | --no-sound    muted sound still sets the clock; offscreen runs mute
+///   ... --log-flashes                    names when each dark-to-bright cut is due on screen
+namespace zview
+
+const W: f32 = 1280.0
+const H: f32 = 800.0
+const BAR: f32 = 56.0
+const REFRESH_NS: u64 = 8333333
+const WARMUP: u64 = 10
+const SLOT: u32 = 1
+
+/// FFmpeg decode and playback clock (`decode.c`).
+extern service Video {
+    fn open(path: [u8], paced: u64, sound: u64) -> u64 = "zview_open"
+    fn close() = "zview_close"
+    fn pump(host: u64, slot: u64, shown_ns: u64, refresh_ns: u64) -> u64 = "zview_pump"
+    fn set_playing(on: u64) = "zview_set_playing"
+    fn seek(ms: u64) = "zview_seek"
+    fn position_ms() -> u64 = "zview_position_ms"
+    fn duration_ms() -> u64 = "zview_duration_ms"
+    fn width() -> u64 = "zview_width"
+    fn height() -> u64 = "zview_height"
+    fn decoded() -> u64 = "zview_decoded"
+    fn skipped() -> u64 = "zview_skipped"
+    fn has_sound() -> u64 = "zview_has_sound"
+    fn underruns() -> u64 = "zview_underruns"
+    fn log_flashes() = "zview_log_flashes"
+    fn sleep_until(ns: u64) = "zview_sleep_until"
+}
+
+@derive(Eq, Show, Copy)
+enum Msg { TogglePlay, SeekTo(f32), Skip(i64), Fullscreen, Quit }
+
+/// What the interface shows. `want_*` carry requests out to the loop, which owns the decoder.
+@derive(Copy)
+struct Player {
+    playing: bool = true
+    pos_ms: u64 = 0
+    dur_ms: u64
+    aspect: f32
+    fps: u64 = 0
+    sound: bool = false
+    want_play: Option<bool> = .None
+    want_seek: Option<u64> = .None
+}
+
+fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+/// `mm:ss:ff`, frames at 60 per second.
+fn timecode(ms: u64) -> str {
+    let frame = (ms * 60 + 500) / 1000
+    "${two(frame / 3600)}:${two(frame / 60 % 60)}:${two(frame % 60)}"
+}
+
+/// The largest `aspect` rectangle that fits `w` by `h`.
+fn fit(w: f32, h: f32, aspect: f32) -> ui.Size {
+    if w / h > aspect { ui.Size { w: h * aspect, h } } else { ui.Size { w, h: w / aspect } }
+}
+
+impl ui.App<Msg> for Player {
+    fn draw(s: Player, mut v: ui.View<Msg>) {
+        let t = ui.Theme.dark()
+        let view_w = v.width()
+        let view_h = v.height() - BAR
+        let video = fit(view_w, view_h, s.aspect)
+        let black = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+        let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(12.0) })
+        let mono = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MONO) })
+        let muted = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MONO), color: .Some(t.muted) })
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
+            v.key(ui.KeyIn.Left, ui.Mods {}, .Skip(-1000))
+            v.key(ui.KeyIn.Right, ui.Mods {}, .Skip(1000))
+            v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, .Fullscreen)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+            v.col("stage", ui.Box { w: .Fill, h: .Fixed(view_h), align: .Center, justify: .Center, style: black }) { mut v =>
+                v.image("video", video, ui.ImageId.external(ui.ExternalSlot { raw: SLOT }))
+            }
+            v.row("bar", ui.Box { w: .Fill, h: .Fixed(BAR), gap: 14.0, align: .Center, style: bar }) { mut v =>
+                v.col("toggle", ui.Box { w: .Fixed(66.0) }) { mut v =>
+                    let label = if s.playing { "Pause" } else { "Play" }
+                    ui.kit.button(mut v, "play", label, ui.kit.ButtonStyle { fill: true }, .Dark, .TogglePlay)
+                }
+                v.text("time", timecode(s.pos_ms), mono)
+                let spec = ui.kit.SliderSpec { min: 0.0, max: s.dur_ms.to_f32(), width: view_w - 490.0 }
+                ui.kit.slider(mut v, "scrub", "Position", s.pos_ms.to_f32(), spec, .Dark, |ms: f32| -> Msg { Msg.SeekTo(ms) })
+                v.text("length", timecode(s.dur_ms), muted)
+                v.space()
+                if !s.sound { v.text("sound", "no sound", muted) }
+                v.text("fps", "${s.fps} fps", muted)
+            }
+        }
+    }
+    fn on(mut s: Player, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .TogglePlay => { s.playing = !s.playing; s.want_play = .Some(s.playing) }
+            .SeekTo(ms) => s.seek(ms.to_u64())
+            .Skip(by) => {
+                let to = s.pos_ms.to_i64() + by
+                s.seek(if to < 0 { 0 } else { to.to_u64() })
+            }
+            .Fullscreen => cmds.fullscreen()
+            .Quit => cmds.quit()
+        }
+    }
+}
+
+fn Player.seek(mut s: Player, ms: u64) {
+    s.pos_ms = std.num.min(ms, s.dur_ms)
+    s.want_seek = .Some(s.pos_ms)
+}
+
+struct Options {
+    path: str = ""
+    bench: u64 = 0
+    offscreen: bool = false
+    unpaced: bool = false
+    selftest: bool = false
+    shot: str = ""
+    sound: Option<u64> = .None
+    flashes: bool = false
+}
+
+fn parse() -> Option<Options> needs { std.sys.Env } {
+    let o = Options {}
+    let i: u64 = 0
+    while std.sys.Env.arg(i) is .Some(arg) {
+        i += 1
+        if arg == "--bench" || arg == "--window-bench" {
+            o.offscreen = arg == "--bench"
+            o.bench = std.sys.Env.arg(i)?.parse_u64() ?? 0
+            i += 1
+        } else if arg == "--unpaced" {
+            o.unpaced = true
+        } else if arg == "--selftest" {
+            o.selftest = true
+            o.offscreen = true
+        } else if arg == "--sound" {
+            o.sound = .Some(1)
+        } else if arg == "--mute" {
+            o.sound = .Some(2)
+        } else if arg == "--no-sound" {
+            o.sound = .Some(0)
+        } else if arg == "--log-flashes" {
+            o.flashes = true
+        } else if arg == "--shot" {
+            o.shot = std.sys.Env.arg(i)?
+            i += 1
+        } else if o.path == "" {
+            o.path = arg
+        } else {
+            return .None
+        }
+    }
+    if o.path == "" { .None } else { .Some(o) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn ms3(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.${pad}${frac}"
+}
+
+/// The value `percent` of the way through sorted `xs`.
+fn at(xs: [u64], percent: u64) -> u64 { xs[std.num.min(xs.len() * percent / 100, xs.len() - 1)] }
+
+fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
+    if xs.is_empty() { return }
+    xs.sort()
+    say("${name}: p50 ${ms3(at(xs, 50))}  p95 ${ms3(at(xs, 95))}  p99 ${ms3(at(xs, 99))}  max ${ms3(at(xs, 100))} ms")
+}
+
+/// Clicks and keys at fixed refreshes, through the same event queue a window fills. Each check
+/// reads the player a moment after the input it is about.
+@derive(Copy)
+struct SelfTest { tick: u64 = 0, paused_at: u64 = 0, failed: u64 = 0 }
+
+fn click(sh: ui.Window, x: i32, y: i32) needs { ui.WindowHost } {
+    let _ = sh.post_event(ui.engine.EV_MOVE, 0u32, x * 16, y * 16)
+    let _ = sh.post_event(ui.engine.EV_DOWN, 0u32, x * 16, y * 16)
+    let _ = sh.post_event(ui.engine.EV_UP, 0u32, x * 16, y * 16)
+}
+
+fn SelfTest.expect(mut t: SelfTest, what: str, ok: bool, pos: u64) needs { std.sys.Stdio } {
+    if !ok { t.failed += 1 }
+    say("${if ok { "ok  " } else { "FAIL" }} ${what} (at ${pos} ms)")
+}
+
+fn near(a: u64, b: u64, by: u64) -> bool { a <= b + by && b <= a + by }
+
+/// Returns false once the last check has run.
+fn SelfTest.step(mut t: SelfTest, sh: ui.Window, app: Player) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let pos = app.pos_ms
+    match t.tick {
+        60 => {
+            t.expect("plays", app.playing && near(pos, 480, 80), pos)
+            click(sh, 45, 772)
+        }
+        90 => t.paused_at = pos
+        120 => {
+            t.expect("click on Pause holds the frame", !app.playing && pos == t.paused_at, pos)
+            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, 0xF703, 0)
+        }
+        180 => {
+            t.expect("Right steps one second while paused", near(pos, t.paused_at + 1000, 17), pos)
+            click(sh, 575, 772)
+        }
+        240 => {
+            t.expect("click halfway along the slider seeks", !app.playing && near(pos, app.dur_ms / 2, 100), pos)
+            t.paused_at = pos
+            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, 32, 0)
+        }
+        300 => {
+            t.expect("Space plays on from there", app.playing && near(pos, t.paused_at + 480, 80), pos)
+        }
+        600 => return false // plays on a while, for tools/sync.py to listen to
+        _ => {}
+    }
+    t.tick += 1
+    true
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, Video, std.sys.SystemEnv, std.sys.SystemStdio } { run() }
+}
+
+fn run() -> u8 needs { ui.WindowHost, Video, std.sys.Env, std.sys.Stdio } {
+    let .Some(o) = parse() else {
+        std.sys.Stdio.eprintln("usage: zview FILE [--bench N | --window-bench N [--unpaced] | --selftest] [--shot out.png] [--sound | --mute | --no-sound]")
+        return 2
+    }
+    let sound: u64 = o.sound ?? (if o.offscreen { 2 } else { 1 })
+    if Video.open(ui.engine.shell_bytes(o.path).view_of(), if o.unpaced { 0 } else { 1 }, sound) == 0 { return 1 }
+    if o.flashes { Video.log_flashes() }
+    let mode = if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} }
+    let sh = ui.Window.open(W, H, "zview", ui.tokens.Theme.Dark, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("zview: no window")
+        Video.close()
+        return 1
+    }
+    // Binds the slot in ui's render plan; from here the decoder replaces its texture directly.
+    let black = "\u{0}\u{0}\u{0}\u{1}"
+    if !sh.upload_external(ui.ExternalSlot { raw: SLOT }, ui.engine.shell_bytes(black).view_of(), 1, 1, .Rgba8) {
+        std.sys.Stdio.eprintln("zview: this display backend has no external textures")
+        sh.close()
+        Video.close()
+        return 1
+    }
+    let app = Player { dur_ms: Video.duration_ms(), aspect: Video.width().to_f32() / Video.height().to_f32() }
+    let w = ui.Scene.open<Msg>(64, W, H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+
+    let gaps: Vec<u64> = []
+    let cpu: Vec<u64> = []
+    let uploads: Vec<u64> = []
+    let frames: u64 = 0
+    let held: u64 = 0
+    let uneven: u64 = 0
+    let checks = SelfTest {}
+    let start_ns: u64 = 0
+    let decoded_at_start: u64 = 0
+    let last_ns: u64 = 0
+    let second_ns = ui.WindowHost.now_ns()
+    let second_frames: u64 = 0
+    let deadline = second_ns
+
+    // A posted event stops the host's own scripted input for offscreen runs.
+    if o.offscreen { let _ = sh.post_event(ui.engine.EV_FOCUS, 0u32, 1, 0) }
+    let open = true
+    while open {
+        if o.selftest && !checks.step(sh, app) { break }
+        // Asks for no wait: a window's pace comes from `present`, which waits for the display.
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        open = sh.poll_inputs(if app.playing || o.offscreen { 0 } else { 8 }, mut into, mut w, mut app, text)
+        if !open { break }
+        if app.want_play is .Some(on) { Video.set_playing(if on { 1 } else { 0 }); app.want_play = .None }
+        if app.want_seek is .Some(ms) { Video.seek(ms); app.want_seek = .None }
+
+        if o.offscreen {
+            deadline += REFRESH_NS
+            Video.sleep_until(deadline)
+        }
+        let t0 = ui.WindowHost.now_ns()
+        w.input(mut app, ui.Input.Tick { now_ns: t0 })
+        // Until a window's display reports its timing: a frame drawn now waits out two refreshes.
+        let up = Video.pump(sh.host_handle(), SLOT.to_u64(), t0 + (if o.offscreen { 0 } else { REFRESH_NS * 2 }), REFRESH_NS)
+        app.sound = Video.has_sound() == 1
+        if app.want_seek is .None { app.pos_ms = Video.position_ms() }
+        if up > 0 || app.playing { w.invalidate() }
+        let kind = w.step(app, mut sh, text)
+        if kind is ui.engine.FrameKind.Idle { continue }
+        let t1 = ui.WindowHost.now_ns()
+        let gpu_us = sh.present(mut w, kind, app.playing)
+        if gpu_us == 0 { continue }
+        let now = ui.WindowHost.now_ns()
+
+        if !app.playing { second_ns = now; second_frames = 0 }
+        second_frames += 1
+        if now - second_ns >= 1000000000 {
+            app.fps = second_frames * 1000000000 / (now - second_ns)
+            second_frames = 0
+            second_ns = now
+        }
+        if o.bench == 0 { continue }
+        frames += 1
+        if frames == WARMUP { start_ns = now; decoded_at_start = Video.decoded() }
+        if frames > WARMUP {
+            // Presenting from a window includes the wait for the display, so its CPU share is
+            // what the renderer reports for itself.
+            gaps.push((if o.offscreen { t0 } else { now }) - last_ns)
+            cpu.push((t1 - t0) + gpu_us * 1000)
+            held += 1
+            if up > 0 {
+                if uploads.len() > 0 && held != 2 { uneven += 1 }
+                held = 0
+                uploads.push(up)
+            }
+        }
+        last_ns = if o.offscreen { t0 } else { now }
+        if frames == WARMUP + o.bench {
+            let secs_ns = now - start_ns
+            say("${o.bench} frames in ${ms3(secs_ns)} ms, ${uploads.len()} uploads, ${(Video.decoded() - decoded_at_start) * 1000000000 / secs_ns} frames/s decoded, ${Video.skipped()} skipped, sound ${if app.sound { "on, ${Video.underruns()} underruns" } else { "off" }}")
+            if !o.unpaced { say("${uneven} video frames held for other than 2 refreshes") }
+            line("frame gap", mut gaps)
+            line("cpu + submit", mut cpu)
+            line("upload", mut uploads)
+            break
+        }
+    }
+    if o.shot != "" { say(if sh.screenshot(o.shot) { "saved ${o.shot}" } else { "screenshot failed" }) }
+    sh.close()
+    Video.close()
+    if checks.failed > 0 { 1 } else { 0 }
+}
