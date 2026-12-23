@@ -1084,3 +1084,43 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
         }
     }
 }
+
+test "strips: stop_strip_jobs drains pending backlog so worker exits without decoding queued jobs" {
+    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u7_stop_drain")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "StopDrainStudio"))?
+        let video_media = match project.media.lookup("media-video") {
+            .Some(m) => m.clone(),
+            .None => { assert false; return },
+        }
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
+        let total_queued: u64 = 40u64
+        scope {
+            let task = fork { cache_worker_work(jobs, results) }
+            defer std.tasks.Task.join_ok(move task)
+            defer stop_strip_jobs(jobs)
+            let i: u64 = 0u64
+            while i < total_queued {
+                let key = TimelineCacheContentKey {
+                    project_dir: canonical.clone()
+                    media_id: "media-video"
+                    media_sha256: video_media.sha256.clone()
+                    kind: .VideoFilmstrip
+                    source_in: zonda.time.Ticks.from_millis((i * 20u64).to_i64())?
+                    source_duration: zonda.time.Ticks.from_millis(500i64)?
+                }
+                let _ = jobs.try_send(TimelineCacheJob { key, media: video_media.clone() })
+                i += 1u64
+            }
+        }
+        let completed: u64 = 0u64
+        while results.try_recv() is .Ok(_) {
+            completed += 1u64
+        }
+        assert completed < 10u64
+    }
+}
