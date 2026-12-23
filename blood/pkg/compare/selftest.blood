@@ -41,10 +41,12 @@ priv fn damages() -> Vec<(str, str, str)> {
         ("db_label", "engine", "file project/.zonda/history.db"),
         ("db_row_missing", "engine", "file project/.zonda/history.db"),
         ("db_schema", "engine", "CREATE INDEX extra"),
-        ("db_wrong_size", "engine", "size of payload_compressed"),
+        ("db_wrong_size", "engine", "size_of"),
         ("db_payload", "engine", "file project/.zonda/history.db"),
         ("db_wal", "engine", "journal_format"),
         ("file_mode", "engine", "6⟪here⟫00"),
+        ("file_unreadable", "engine", "unreadable file"),
+        ("folder_unreadable", "engine", "unreadable folder"),
         ("file_extra", "cli", "file project/assets/extra.txt"),
         ("file_missing", "cli", "(no such file)"),
         ("png_pixel", "cli", "\"differing_pixels\":1"),
@@ -63,16 +65,19 @@ priv fn look_alikes() -> Vec<str> {
     [
         "gzip_binary.db",
         "gzip_header.db",
+        "gzip_text_flag.db",
         "gzip_tail.db",
         "gzip_broken.db",
         "text_not_utf8.db",
         "size_of_nothing.db",
+        "size_forged.db",
         "path#hash.db",
         "path?question.db",
         "path%41percent.db",
         "broken.db",
         "broken.png",
         "checksum.png",
+        "name_not_utf8",
     ]
 }
 
@@ -104,13 +109,38 @@ priv fn checks(s: Settings) -> Vec<Check> {
         ("foreign-foo", "foreign-words", 0u8, "[foreign text]"),
         ("foreign-foo", "foreign-bar", 1, "MISMATCH"),
         ("foreign-id", "foreign-wrong-id", 1, "MISMATCH"),
+        ("foreign-backslash", "foreign-backslash-words", 0, "[foreign text]"),
+        ("not-json", "not-json", 1, "it is not JSON"),
     ] {
         all.push(Check { name: "$a against $b", env: ["ZH_ORACLE=$programs/$a", "ZH_SUBJECT=$programs/$b"], args: ["--op", "time.error", "--cases", "10"], exit, shows: report.clone() })
     }
     all.push(Check { name: "a snapshot of its own", env: [own.clone(), "ZH_SUBJECT=${s.oracle}"], args: ["--scenario", "snapshot"], exit: 0, shows: "0 failures" })
-    for program in ["no-size", "says-too-much"] {
-        all.push(Check { name: "side b $program in a scenario", env: [own.clone(), honest.clone(), "ZH_SUBJECT=$programs/$program"], args: ["--scenario", "snapshot"], exit: 1, shows: "MISMATCH" })
+    for (program, scenario, report) in [
+        ("no-size", "snapshot", "MISMATCH"),
+        ("forges-size", "snapshot", "MISMATCH"),
+        ("says-too-much", "snapshot", "it was not asked for"),
+        ("answers-ahead", "reopen", "it was not asked for"),
+        ("writes-elsewhere", "reopen", "file stray"),
+    ] {
+        all.push(Check { name: "side b $program in a scenario", env: [own.clone(), honest.clone(), "ZH_SUBJECT=$programs/$program"], args: ["--scenario", scenario.clone()], exit: 1, shows: report.clone() })
     }
+    all.push(Check { name: "side b says-too-much at the very end", env: [honest.clone(), "ZH_SUBJECT=$programs/says-too-much"], args: ["--op", "time.new", "--args", "{\"a\":1}"], exit: 1, shows: "it was not asked for" })
+    for forged in ["root", "bytes", "streams"] {
+        all.push(Check { name: "forged output: $forged", env: [own.clone(), "ZH_CLI=$programs/forges-output"], args: ["--scenario", "forged-$forged"], exit: 1, shows: "MISMATCH" })
+    }
+    for program in ["works-for-one-case", "works-seldom"] {
+        all.push(Check { name: "a generator that $program", env: ["ZH_ORACLE=$programs/$program", "ZH_SUBJECT=$programs/$program"], args: ["--op", "time.checked_div", "--cases", "1000"], exit: 1, shows: "fix the generator", hides: "MISMATCH" })
+    }
+    let blood = s.subject.clone()
+    for (case, subject, exit, report) in [
+        ("gap", "$programs/accepts-all", 0u8, "known gaps: 1"),
+        ("gap", blood, 1, "not as stated"),
+        ("gap-of-another-kind", "$programs/accepts-all", 1, "not as stated"),
+        ("gap-that-rust-accepts", "$programs/accepts-all", 1, "not as stated"),
+    ] {
+        all.push(Check { name: "known gap `$case`, exit $exit", env: [own.clone(), "ZH_SUBJECT=$subject"], args: ["--op", "time.checked_div", "--case", case.clone()], exit, shows: report.clone() })
+    }
+    all.push(Check { name: "a known gap without a reason", env: ["$own/no-reason"], args: ["--case", "gap"], exit: 2, shows: "needs a kind and a reason" })
     for scenario in ["wrong-exit", "wrong-kind"] {
         all.push(Check { name: "scenario $scenario", env: [own.clone()], args: ["--scenario", scenario.clone()], exit: 1, shows: "UNEXPECTED" })
     }
@@ -141,7 +171,7 @@ pub fn tampered(said: str, kind: str) -> str {
 
 /// Damages the project of side b with the oracle's `files.tamper`.
 pub fn damage(mut eyes: Side, root: str, kind: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Broken } {
-    let said = eyes.ask("{\"id\":0,\"op\":\"files.tamper\",\"args\":{\"dir\":\"$root/project\",\"kind\":\"$kind\"}}")?.why()
+    let said = eyes.ask("files.tamper", "{\"dir\":\"$root/project\",\"kind\":\"$kind\"}")?.why()
     if !said.contains("\"ok\":") { fail .Because("tampering with $kind: $said") }
 }
 
@@ -186,10 +216,10 @@ priv fn pipes_hold_large_lines(s: Settings) -> bool needs { std.sys.Process, std
     let b = Side.start("b", [s.subject.clone()], "${s.work}/b.log", s.timeout_ns)?
     defer Side.stop(move b)
     let ops = ["short", "x".repeat(3 << 20), "short", "short", "y".repeat((1 << 20) + 1), "z".repeat(1 << 16), "short"]
-    let requests = ["{\"id\":0,\"op\":\"$op\",\"args\":{}}" for op in ops]
+    let requests = [request(op, "{}") for op in ops]
     let (from_a, from_b) = ask_both(mut a, mut b, requests)?
     for i in 0..ops.len() {
-        let expected = "{\"id\":0,\"bad_request\":\"unknown op ${ops[i]}\"}"
+        let expected = "{\"bad_request\":\"unknown op ${ops[i]}\"}"
         if from_a[i].why() != expected || from_b[i].why() != expected { return false }
     }
     true

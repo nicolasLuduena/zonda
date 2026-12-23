@@ -52,8 +52,10 @@ fn domain<T, E: Error + Debug + 'static>(result: Result<T, E>) -> Result<T, Fail
             json!(variants(&err)),
             json!(err.to_string())
         );
-        if let Some(source) = err.source() {
-            let (class, text) = (foreign_class(source), source.to_string());
+        if let Some(source) = err.source()
+            && let Some(class) = foreign_class(source)
+        {
+            let text = source.to_string();
             out += &format!(
                 ",\"foreign\":{{\"class\":{},\"text\":{}}}",
                 json!(class),
@@ -75,23 +77,22 @@ fn variants(err: &impl Debug) -> String {
 }
 
 /// What a library's error is about, in words that another library can say too. `../README.md` lists
-/// the classes.
-fn foreign_class(source: &(dyn Error + 'static)) -> String {
-    if let Some(e) = source.downcast_ref::<serde_json::Error>() {
+/// the classes. An error without a class may be one of Zonda's own, so its text is compared.
+fn foreign_class(source: &(dyn Error + 'static)) -> Option<String> {
+    let class = if let Some(e) = source.downcast_ref::<serde_json::Error>() {
         format!("json {:?}", e.classify())
     } else if let Some(e) = source.downcast_ref::<std::io::Error>() {
         format!("io {:?}", e.kind())
     } else if let Some(e) = source.downcast_ref::<std::str::Utf8Error>() {
         format!("utf8 at {}", e.valid_up_to())
-    } else if let Some(e) = source.downcast_ref::<rusqlite::Error>() {
-        match e {
+    } else {
+        match source.downcast_ref::<rusqlite::Error>()? {
             // SQLite's own extended result code, the same whoever calls SQLite.
             rusqlite::Error::SqliteFailure(code, _) => format!("sqlite {}", code.extended_code),
             other => format!("sqlite {}", variants(other)),
         }
-    } else {
-        "unknown".to_string()
-    }
+    };
+    Some(class)
 }
 
 fn missing(key: &str) -> Fail {

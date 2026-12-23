@@ -2,8 +2,10 @@
 //! `equal_*` rewrites a file into a different but equally correct one, which must not be reported.
 //! [`samples`] writes files that are hard to tell apart; `sample_*` replaces one of them.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -27,16 +29,19 @@ pub fn tamper(a: &Args) -> Answer {
 const SAMPLES: &[&str] = &[
     "gzip_binary.db",
     "gzip_header.db",
+    "gzip_text_flag.db",
     "gzip_tail.db",
     "gzip_broken.db",
     "text_not_utf8.db",
     "size_of_nothing.db",
+    "size_forged.db",
     "path#hash.db",
     "path?question.db",
     "path%41percent.db",
     "broken.db",
     "broken.png",
     "checksum.png",
+    "name_not_utf8",
 ];
 
 /// Writes the first of the two versions of every sample into `dir`.
@@ -54,6 +59,11 @@ fn sample(dir: &Path, name: &str, version: u8) -> Done {
     let blob = match name {
         "gzip_binary.db" => gzip(GzBuilder::new(), &[0xff - version, 1])?,
         "gzip_header.db" => gzip(GzBuilder::new().mtime(1 + u32::from(version)), b"hello")?,
+        "gzip_text_flag.db" => {
+            let mut packed = gzip(GzBuilder::new(), b"hello")?;
+            packed[3] |= version;
+            packed
+        }
         "gzip_tail.db" => [gzip(GzBuilder::new(), b"hello")?, vec![version]].concat(),
         "gzip_broken.db" => vec![0x1f, 0x8b, 0, version],
         "broken.db" => {
@@ -77,6 +87,21 @@ fn sample(dir: &Path, name: &str, version: u8) -> Done {
                 .ok_or("no IDAT")?;
             bytes[next - 5] ^= version;
             return Ok(fs::write(path, bytes)?);
+        }
+        "name_not_utf8" => {
+            // A folder with one file, whose name is a byte or what a careless report makes of it.
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir(&path)?;
+            let names = [OsStr::from_bytes(b"\xff"), OsStr::new("(not UTF-8) ff")];
+            return Ok(fs::write(path.join(names[usize::from(version)]), "")?);
+        }
+        "size_forged.db" => {
+            let _ = fs::remove_file(&path);
+            let size = ["1", "'size of payload_compressed'"][usize::from(version)];
+            return Ok(Connection::open(&path)?.execute_batch(&format!(
+                "CREATE TABLE t (compressed_bytes, payload_compressed);
+                 INSERT INTO t VALUES ({size}, X'00')"
+            ))?);
         }
         _ => vec![version],
     };
@@ -186,6 +211,14 @@ fn damage(dir: &Path, kind: &str) -> Done {
         "root_file" => Ok(fs::write(dir.with_file_name("stray.txt"), "")?),
         "root_folder" => Ok(fs::create_dir(dir.with_file_name("project.tmp"))?),
         "empty_folder_missing" => Ok(fs::remove_dir(dir.with_file_name("projects"))?),
+        "file_unreadable" => Ok(fs::set_permissions(
+            &project,
+            fs::Permissions::from_mode(0o000),
+        )?),
+        "folder_unreadable" => Ok(fs::set_permissions(
+            dir.with_file_name("projects"),
+            fs::Permissions::from_mode(0o000),
+        )?),
         "file_mode" => Ok(fs::set_permissions(
             &project,
             fs::Permissions::from_mode(0o600),

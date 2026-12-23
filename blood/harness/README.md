@@ -24,12 +24,15 @@ case, both outputs, the first difference and the command that replays it. The se
 printed; the default seed is 1, so two plain runs do the same work. A side that crashes or hangs six
 times is not asked further; the summary then says `cases NOT ASKED` and the run fails.
 
+The driver numbers its requests and never uses a number twice for one program. An answer with another
+number is a difference, and so is anything a program says without being asked, up to its end.
+
 Builds and work files go to `$ZONDA_HARNESS_SCRATCH` (default
 `~/.cache/zonda/harness`). Two runs at once need two such folders. Every
 `zonda` runs with its own home, config, runtime and project folders below it, and the harness stops
 the daemons it started.
 
-`--selftest` runs the driver once for each kind of damage, with programs and scenarios of
+`--selftest` runs the driver once for each kind of damage, with programs, cases and scenarios of
 `selftest/` in place of the real ones. To see what an older driver misses, name it in `$ZH_DRIVER`.
 
 ## What is compared
@@ -39,8 +42,10 @@ the daemons it started.
 | Functions, commands and JSON | `cases/*.jsonl` and generated cases | one JSON request to each side, one answer back |
 | Files, the CLI, exports | `scenarios/*.json` | the same steps in two folders; after each step the answers and all files are compared |
 
+In a scenario both sides must also give the exit code or the error kind that the step expects.
+
 A `reopen` step copies the project of each side and lets each side continue with both copies, so
-Rust also opens what Blood wrote and the other way round.
+Rust also opens what Blood wrote and the other way round. The original folders must stay as they were.
 
 An operation or scenario with `ported: false` runs **Rust against Rust**. That tests the harness and
 shows that the Rust answer is repeatable; it says nothing about Blood. The summary says which is
@@ -60,6 +65,7 @@ Each crate has one file per side, so two tickets that port different crates don'
    cases only; otherwise it is at least 100.
 4. Optional: named cases in `cases/doc.jsonl`, one `{"name":..,"op":..,"args":{..}}` a line. A generator
    that needs a large document finds every `cases/*.json` in `samples`, by file name.
+   For input that Rust refuses and Blood accepts on purpose, see "Known gaps of the port" below.
 5. For each rule that is easy to get almost right, a patch in `mutants/`. The generated cases have to
    catch it.
 
@@ -72,7 +78,13 @@ both `ops.blood`; `doc`, `engine` (also `bus.*` and `store.*`), `proto` and `tim
 about five seconds.
 
 Weight a generator towards the values where the code changes its mind, and read the summary line: it
-counts the successes and every error kind, so a kind that never appears was never tested.
+counts the successes and every error kind, so a kind that never appears was never tested. The run
+fails when less than 10% of the generated cases succeed (of their steps, for an operation with steps);
+committed cases don't count here. `least_ok` sets another percentage for an operation that has to fail
+more often.
+
+For code that rounds, look at `aimed` in `numbers.blood`: it solves for the operands that leave a chosen
+remainder, which random ones hardly ever do.
 
 - **Several steps in one operation**: answer `{"steps":[{"ok":..} or {"err":{..}}, ..], ..}`. The summary
   then counts the steps and their error kinds too. No other answer may start with `{"steps":[`.
@@ -88,22 +100,40 @@ side answers an operation that isn't marked. A scenario that is ported runs its 
 one that also uses the command line needs the path of the Blood `zonda` in `settings` of
 `../pkg/compare/main.blood`, and is refused without it.
 
+### Known gaps of the port
+
+Where Blood accepts input that Rust refuses, and is meant to, a committed case says so and why:
+
+```
+{"name":"bad-transcript","op":"doc.project","args":{..},"gap":{"kind":"InvalidField","why":"transcripts stay raw text"}}
+```
+
+It passes only while Rust answers exactly this error kind and Blood answers `ok`; what is inside that
+`ok` is not compared. When the two agree again, it fails until the mark is removed. Generated cases can't
+have gaps, so keep a generator away from such input. The summary counts the gaps of each operation, and
+`--case NAME` prints the reason.
+
 ## Normalisations
 
-Everything is compared exactly, except for the following. The first three apply only to answers that
-are not already equal, and the summary counts how often each was needed. Both answers must first have
-the right form and the number of the request.
+Everything is compared exactly, except for the following. The summary counts how often each of the first
+three was needed. Both answers must also have the right form and be JSON to the last byte.
+
+What may differ is cut out of the text and leaves a hole with the name of the rule, `⟦root path⟧`. A side
+can't print a hole: where it uses the mark `⟦` itself, the mark is doubled. For the same reason every line
+that a command prints stands behind a bar in a report, and in the list of files the words of the harness
+are keys of an object, never a text or a file name.
 
 | Name | What is ignored | Why | Where |
 |---|---|---|---|
-| root path | a side's own work folder becomes `$ROOT`, in answers and files | the sides work in different folders | `../pkg/compare/normalise.blood` |
+| root path | a side's own work folder is ignored, in answers and files | the sides work in different folders | `../pkg/compare/normalise.blood` |
 | foreign text | in an error object with `foreign`: that text, there and at the end of the same object's message; the class must match | Blood has other libraries | `../pkg/compare/reply.blood` |
 | snapshot size | the `compressed_bytes` of a snapshot, if it is the true size in that side's `history.db` | depends on the compressor | `../pkg/compare/normalise.blood` |
 | sqlite | page layout and row order; schema, pragmas, journal format and every row must match | the same database can have many byte forms | `oracle/src/files.rs` |
-| gzip | the compressed bytes of a snapshot, and the header bytes that name level and system; the unpacked bytes, the rest of the header and what follows must match, and the stored size must be true | as above | `oracle/src/files.rs` |
+| gzip | the compressed bytes of a snapshot, and the two header bytes that name level and system; the unpacked bytes, the rest of the header with its flags, and what follows must match, and the stored size must be true | as above | `oracle/src/files.rs` |
 | png | the compressed `IDAT` data; the pixels, every other chunk and the checksums must match | as above | `oracle/src/files.rs` |
 
-A file that claims to be SQLite, gzip or PNG but can't be read is compared by its bytes.
+A file that claims to be SQLite, gzip or PNG but isn't valid is compared by its bytes. One that can't be
+opened is listed as unreadable, with its size, so it is a difference when only one side has it.
 
 A scenario compares everything in the side's folder: the project and whatever lies beside it, empty
 folders included. Not looked at: file times, owners, and the inside of the `runtime` folder (PID,
@@ -113,7 +143,7 @@ bytes.
 Timestamps are not ignored. Engine operations take the time as an argument, and `clock.c` is preloaded
 into every `zonda` so that both sides read the same clock. Snapshot ids count up, so they match too.
 
-## Known gaps
+## Known gaps of the harness
 
 - Blood programs may not go through libc for the time. If a Blood `zonda` ignores `clock.c`, its
   timestamps differ and the scenario fails; it then needs its own way to read
@@ -128,5 +158,7 @@ into every `zonda` so that both sides read the same clock. Snapshot ids count up
 - Only PNG export is covered: no JPG, WebP, PDF, video, fonts or text layers.
 - `proto.transaction` generates 15 of the 55 commands, and `proto.diff` has committed cases only. The
   tickets that port the others bring their generators.
+- What a program writes to stderr while it answers requests, and its exit code at the end, are not
+  compared. For commands, both are.
 - A crash that no single request explains fails the run, but its report can't name a case.
 - What one side leaves outside its own folder, such as in `/tmp`, is not seen.

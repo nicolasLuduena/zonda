@@ -1,5 +1,5 @@
 // Integers that break integer code: the ends of `i64`, the places where a product or a sum first
-// overflows, halves that round, and plain values between them.
+// overflows, divisions that end next to a half or a whole, and plain values between them.
 namespace zonda.compare
 
 /// Ticks in one second. Written out, because the driver must not lean on the code it judges.
@@ -58,8 +58,104 @@ pub fn partner(mut r: std.rand.Rng, op: str, a: i64) -> i64 {
     exact.saturating_add(step(mut r))
 }
 
+/// From 1 up to `bits` bits, any length as likely as any other.
+priv fn positive(mut r: std.rand.Rng, bits: u64) -> u64 {
+    std.num.max(r.next() >> (63 - r.below(bits)), 1)
+}
+
+/// `a * b % m`, for `a` and `b` below `m`.
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    try { std.u64.div_rem_wide(a.mul_wide(b), m)?.1 } catch { std.DivByZero { .. } => 0, std.Overflow { .. } => 0 }
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let rest = x % y
+        x = y
+        y = rest
+    }
+    x
+}
+
+/// The number below `m` for which `a * inverse % m` is 1. `a` and `m` have no common divisor, and `m`
+/// is below 2^63. This is Euclid's algorithm, keeping `x * a % m == r` for both pairs.
+priv fn inverse(a: u64, m: u64) -> u64 {
+    let (r0, r1, x0, x1): (u64, u64, u64, u64) = (m, a % m, 0, 1 % m)
+    while r1 != 0 {
+        let q = r0 / r1
+        let (r2, x2) = (r0 - q * r1, (x0 + m - mul_mod(q % m, x1, m)) % m)
+        r0 = r1
+        r1 = r2
+        x0 = x1
+        x1 = x2
+    }
+    x0
+}
+
+/// A number `n` below `divisor` that makes `n * factor % divisor` one of the remainders where rounding
+/// goes wrong: the three around half the divisor, or 0 and its two neighbours. Remainders come in steps
+/// of the greatest common divisor. An even number of steps has one that is exactly half; with an odd
+/// number, half lies between two of the three.
+priv fn aimed(mut r: std.rand.Rng, factor: u64, divisor: u64) -> u64 {
+    let step = gcd(factor % divisor, divisor)
+    let steps = divisor / step
+    let half = steps / 2
+    let aim = match r.below(6) {
+        0 => 0,
+        1 => 1,
+        2 => steps - 1,
+        3 => half + steps - 1,
+        4 => half,
+        _ => half + 1,
+    }
+    mul_mod(aim % steps, inverse(factor % divisor / step, steps), steps)
+}
+
+test "aimed at the remainders where rounding goes wrong" {
+    let r = std.rand.seeded(1)
+    // An odd divisor, an even one, one that shares divisors with the factor, and the smallest.
+    for (factor, divisor) in [(705_600_000u64, 1_411_200_001u64), (3, 1 << 62), (705_600_000, 12_348_000_000_014), (5, 1)] {
+        let step = gcd(factor, divisor)
+        let seen: Set<u64> = Set.new()
+        for _ in 0..200 {
+            let rest = mul_mod(aimed(mut r, factor, divisor), factor % divisor, divisor)
+            let from_half = if rest * 2 > divisor { rest * 2 - divisor } else { divisor - rest * 2 }
+            assert rest <= step || rest == divisor - step || from_half <= 3 * step
+            seen.insert(rest)
+        }
+        assert seen.len() == if divisor == 1 { 1 } else { 6 }
+    }
+}
+
+/// `pts`, `num` and `den` that `from_time_base` divides with a remainder that is easy to round wrongly.
+/// `den` has any size, and the result fits an `i64`.
+priv fn aimed_from(mut r: std.rand.Rng) -> (i64, i64, i64) {
+    let (num, den) = (if r.below(2) == 0 { 1 } else { positive(mut r, 33) }, positive(mut r, 63))
+    let pts = aimed(mut r, mul_mod(TPS.to_u64() % den, num % den, den), den)
+    let most = std.num.min(LAST_SECOND / num, (LAST - pts) / den)
+    signed(mut r, pts + r.below(most + 1) / positive(mut r, 34) * den, num, den)
+}
+
+/// The same for `to_time_base`, which divides `ticks * den` by `num` seconds.
+priv fn aimed_to(mut r: std.rand.Rng) -> (i64, i64, i64) {
+    let (num, den) = (if r.below(2) == 0 { 1 } else { positive(mut r, 33) }, positive(mut r, 63))
+    let divisor = num * TPS.to_u64()
+    let ticks = aimed(mut r, den, divisor)
+    let most = std.num.min(LAST / den, (LAST - ticks) / divisor)
+    signed(mut r, ticks + r.below(most + 1) / positive(mut r, 34) * divisor, num, den)
+}
+
+const LAST: u64 = 9_223_372_036_854_775_807
+/// The last whole second that fits an `i64` of ticks.
+const LAST_SECOND: u64 = 13_071_672_387
+
+priv fn signed(mut r: std.rand.Rng, a: u64, num: u64, den: u64) -> (i64, i64, i64) {
+    (a.cast_signed() * sign(mut r), num.cast_signed() * sign(mut r), den.cast_signed() * sign(mut r))
+}
+
 pub fn from_time_base(mut r: std.rand.Rng) -> str {
-    let (pts, num, den): (i64, i64, i64) = match r.below(8) {
+    let (pts, num, den): (i64, i64, i64) = match r.below(11) {
         // Real codec time bases.
         0 => (any_int(mut r), 1, TIME_BASES[r.below(8)]),
         // Exact halves and their neighbours: one unit is `1 / k` ticks.
@@ -81,13 +177,14 @@ pub fn from_time_base(mut r: std.rand.Rng) -> str {
             (y.saturating_add(step(mut r)) * sign(mut r), x * k, 2 * TPS * k)
         },
         6 => (std.i64.MAX.saturating_add(step(mut r)), sign(mut r), TPS + step(mut r) / 2),
+        7 | 8 | 9 => aimed_from(mut r),
         _ => (any_int(mut r), any_int(mut r), any_int(mut r)),
     }
     "{\"a\":$pts,\"num\":$num,\"den\":$den}"
 }
 
 pub fn to_time_base(mut r: std.rand.Rng) -> str {
-    let (ticks, num, den): (i64, i64, i64) = match r.below(7) {
+    let (ticks, num, den): (i64, i64, i64) = match r.below(10) {
         0 => (any_int(mut r), 1, TIME_BASES[r.below(8)]),
         // The result is `ticks / k`: exact, or one tick to either side.
         1 | 2 => {
@@ -108,6 +205,7 @@ pub fn to_time_base(mut r: std.rand.Rng) -> str {
             let short = if times == 1 { k } else { (k + 1) / 2 }
             ((std.i64.MAX - short + 1).saturating_add(step(mut r) / 2) * sign(mut r), num, times * TPS * num + 1)
         },
+        6 | 7 | 8 => aimed_to(mut r),
         _ => (any_int(mut r), any_int(mut r), any_int(mut r)),
     }
     "{\"a\":$ticks,\"num\":$num,\"den\":$den}"

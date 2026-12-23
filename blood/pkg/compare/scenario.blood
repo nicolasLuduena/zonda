@@ -77,7 +77,13 @@ pub fn run_scenario(name: str, scenario: Scenario, w: World, tamper: str, mut a:
     let pairing = if scenario.ported { Pairing.RustBlood } else { Pairing.RustRust }
     let result = Outcomes { pairing, rules: Map.new() }
     stop_daemons(w)?
-    if std.sys.Fs.exists(w.folder)? { std.sys.Fs.remove_tree(w.folder)? }
+    if std.sys.Fs.exists(w.folder)? {
+        // The last run may have left a folder that can't be read.
+        let cmd = std.sys.command("/usr/bin/chmod")
+        cmd.args = ["-R", "u+rwX", w.folder.clone()]
+        let _ = std.sys.Process.run_status(cmd)?
+        std.sys.Fs.remove_tree(w.folder)?
+    }
     let ra = Home.make("${w.folder}/ra", w.a)?
     let rb = Home.make("${w.folder}/rb", w.b)?
     if scenario.steps.is_empty() { fail .Because("scenario $name has no steps") }
@@ -88,12 +94,17 @@ pub fn run_scenario(name: str, scenario: Scenario, w: World, tamper: str, mut a:
         let where = "scenario $name, step ${i + 1} (${step.describe()})"
         if step.reopen.len() > 0 {
             result.failure = reopen(where, step.reopen, i, scenario.ported, w, tamper, mut a, mut b, mut eyes, mut result.rules)?
+            // Neither side had any business in the folders of the steps before.
+            if result.failure is .None { result.failure = compare_files(where, ra, rb, pairing.names(), w, mut eyes, mut result.rules)? }
         } else {
             let said_a = ra.run(step, i, w, mut a)?
             let said_b = tampered(rb.run(step, i, w, mut b)?, tamper)
             let (whole_a, whole_b) = (ra.said(said_a, mut eyes)?, rb.said(said_b, mut eyes)?)
-            result.failure = differ(where, whole_a, whole_b, step.matter(i), pairing.names(), w, mut result.rules)?
-            if result.failure is .None { result.failure = step.surprise(where, said_a, i) }
+            result.failure = differ(where, whole_a, whole_b, step.matter(), pairing.names(), w, mut result.rules)?
+            // Side b too: a rule may have made a wrong answer equal to a right one.
+            for (who, said) in [(pairing.names().0, said_a), (pairing.names().1, said_b)] {
+                if result.failure is .None { result.failure = step.surprise(where, who, said, w)? }
+            }
             let settled = i == last || scenario.steps[i + 1].reopen.len() > 0
             if settled && tamper != "" && !is_answer_tamper(tamper) {
                 damage(mut eyes, rb.root, tamper)?
@@ -119,12 +130,12 @@ pub fn Step.describe(s: Step) -> str {
     }
 }
 
-/// What is wrong when both sides agree on something the scenario didn't expect.
-priv fn Step.surprise(s: Step, where: str, said: str, id: u64) -> Option<str> {
+/// What is wrong with what a side said, whatever the other one said.
+priv fn Step.surprise(s: Step, where: str, name: str, said: str, w: World) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
     let (expected, found) = if s.cli is .Some(_) {
         ("exit ${s.exit}", said.lines()[0].clone())
     } else if s.op is .Some(_) {
-        let read = try read_answer(said, id)
+        let read = try read_answer(said)
         let found = match read {
             .Ok(answer) => if answer.kind is .Some(kind) { "err $kind" } else { "ok" },
             .Err(.Because(why)) => "no usable answer: $why",
@@ -134,11 +145,11 @@ priv fn Step.surprise(s: Step, where: str, said: str, id: u64) -> Option<str> {
         return .None
     }
     if found == expected { return .None }
-    .Some("UNEXPECTED $where: both sides agree on `$found`, but the scenario expects `$expected`\n  both    $said\n")
+    .Some("UNEXPECTED $where: the scenario expects `$expected`, and $name gave `$found`\n  $name: ${shown(said, "${w.folder}/a.txt")?}\n")
 }
 
 /// Which differences between two answers to this step may be ignored.
-priv fn Step.matter(s: Step, id: u64) -> Matter { if s.op is .Some(_) { .Answers(id) } else { .Output } }
+priv fn Step.matter(s: Step) -> Matter { if s.op is .Some(_) { .Answers } else { .Output } }
 
 pub fn Step.uses_cli(s: Step) -> bool { s.cli is .Some(_) || s.reopen.any(|step| step.uses_cli()) }
 
@@ -154,8 +165,7 @@ priv fn Home.said(h: Home, text: str, mut eyes: Side) -> Said needs { std.sys.Pr
     said
 }
 
-/// Runs step number `minute` and returns all it said, as text. The number is also that of the request,
-/// so that an answer to the step before can't pass for one to this step.
+/// Runs a step `minute` minutes after the start and returns all it said, as text.
 priv fn Home.run(h: Home, step: Step, minute: u64, w: World, mut program: Side) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Broken } {
     if step.put is .Some(path) {
         std.sys.write_text("${h.root}/$path", h.fill(std.json.encode(step.json), w))?
@@ -163,7 +173,7 @@ priv fn Home.run(h: Home, step: Step, minute: u64, w: World, mut program: Side) 
     }
     if step.op is .Some(op) {
         let args = h.fill(std.json.encode(step.args), w)
-        return program.ask("{\"id\":$minute,\"op\":${std.json.encode(op)},\"args\":$args}")?.why()
+        return program.ask(op, args)?.why()
     }
     let .Some(args) = step.cli else { fail .Because("a step has none of cli, op, put and reopen") }
     std.sys.write_text("${h.root}/clock", "${CLOCK_START + minute.to_i64() * 60}")?
@@ -208,7 +218,19 @@ priv fn Home.zonda(h: Home, args: Vec<str>, w: World) -> std.sys.BytesOutput nee
     std.sys.run_bytes(cmd, 0)?
 }
 
-priv fn printed(bytes: [u8]) -> str { std.bytes.to_str(bytes) ?? "(not UTF-8) ${hex(bytes)}" }
+/// Every line of a program starts with a bar, so that none can pass for one of ours.
+priv fn printed(bytes: [u8]) -> str {
+    let text = try std.bytes.to_str(bytes)
+    match text {
+        .Ok(text) => "| ${text.replace("\n", "\n| ")}",
+        .Err(_) => "(not UTF-8) ${hex(bytes)}",
+    }
+}
+
+test "what a program prints can't pass for a line of the harness" {
+    assert printed(std.bytes.of_str("a\nstderr:\n")) == "| a\n| stderr:\n| "
+    assert printed(std.bytes.of_str("(not UTF-8) ff")) != printed([0xffu8])
+}
 
 /// `aa` is Rust reading what Rust wrote; the other three must be the same.
 priv fn reopen(where: str, steps: Vec<Step>, minute: u64, ported: bool, w: World, tamper: str, mut a: Side, mut b: Side, mut eyes: Side, mut rules: Map<str, u64>) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Broken } {
@@ -227,12 +249,13 @@ priv fn reopen(where: str, steps: Vec<Step>, minute: u64, ported: bool, w: World
             said.push(if k % 2 == 0 { homes[k].run(steps[i], minute + i, w, mut a)? } else { homes[k].run(steps[i], minute + i, w, mut b)? })
         }
         let what = "$where ${i + 1} (${steps[i].describe()})"
-        if steps[i].surprise(what, said[0], minute + i) is .Some(why) { return .Some(why) }
+        if steps[i].surprise(what, "side a opening its own", said[0], w)? is .Some(why) { return .Some(why) }
         for k in 1..4 {
             let title = "$what, ${opened(pairs[k])}"
             let names = if ported { ("rust alone", "with blood") } else { Pairing.RustRust.names() }
             let (alone, crossed) = (homes[0].said(said[0], mut eyes)?, homes[k].said(said[k], mut eyes)?)
-            if differ(title, alone, crossed, steps[i].matter(minute + i), names, w, mut rules)? is .Some(why) { return .Some(why) }
+            if differ(title, alone, crossed, steps[i].matter(), names, w, mut rules)? is .Some(why) { return .Some(why) }
+            if steps[i].surprise(what, opened(pairs[k]), said[k], w)? is .Some(why) { return .Some(why) }
             if compare_files(title, homes[0], homes[k], names, w, mut eyes, mut rules)? is .Some(why) { return .Some(why) }
         }
     }
@@ -275,7 +298,7 @@ priv fn compare_files(title: str, a: Home, b: Home, names: (str, str), w: World,
         let .Some(why) = found else { continue }
         if !path.ends_with(".png") || in_a == "(no such file)" || in_b == "(no such file)" { return .Some(why) }
         let paths = "{\"a\":${std.json.encode("${a.root}/$path")},\"b\":${std.json.encode("${b.root}/$path")}}"
-        let pixels = eyes.ask("{\"id\":0,\"op\":\"files.png_diff\",\"args\":$paths}")?.why()
+        let pixels = eyes.ask("files.png_diff", paths)?.why()
         return .Some("$why  pixels  $pixels\n")
     }
     fail .Because("$title: the folders differ but no file does")
@@ -283,13 +306,12 @@ priv fn compare_files(title: str, a: Home, b: Home, names: (str, str), w: World,
 
 @derive(std.Json)
 priv struct Listing<T> {
-    id: u64
     ok: Vec<T>
 }
 
 /// Asks the oracle to look at files, whoever wrote them.
 priv fn look<T: std.Json>(mut eyes: Side, op: str, args: str) -> Vec<T> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Broken } {
-    let line = eyes.ask("{\"id\":0,\"op\":\"$op\",\"args\":$args}")?.why()
+    let line = eyes.ask(op, args)?.why()
     try { std.json.decode<Listing<T>>(line)?.ok } catch {
         std.json.Bad { .. } => fail .Because("$op: $line"),
     }

@@ -113,10 +113,9 @@ priv fn run(o: Run, s: Settings) -> u8 needs { std.sys.Process, std.sys.Fs, std.
     let failures: u64 = 0
     if o.scenario is .None {
         say("seed ${o.seed}\n")?
-        for t in run_ops(o, s)? {
-            compared += t.cases
-            failures += t.failures()
-        }
+        let (cases, failed) = run_ops(o, s)?
+        compared += cases
+        failures += failed
     }
     if o.op is .None && o.case is .None && !o.generated_only {
         for file in std.sys.Fs.list("${s.harness}/scenarios")? {
@@ -153,7 +152,14 @@ pub fn run_named(name: str, s: Settings, tamper: str) -> Outcomes needs { std.sy
     defer Side.stop(move eyes)
     // Also when the harness itself breaks off: a daemon must never outlive its scenario.
     defer stop_daemons(world)?
-    run_scenario(name, scenario, world, tamper, mut a, mut b, mut eyes)?
+    let result = run_scenario(name, scenario, world, tamper, mut a, mut b, mut eyes)?
+    a.finish()
+    b.finish()
+    let notes: Vec<str> = []
+    a.report(mut notes)
+    b.report(mut notes)
+    for note in notes { result.failure = .Some("${result.failure ?? ""}FAILED scenario $name: side $note\n") }
+    result
 }
 
 /// The programs a scenario runs: the Blood `zonda` for side b, but only when the scenario is ported,
@@ -179,8 +185,9 @@ priv fn samples(folder: str) -> Map<str, str> needs { std.sys.Fs } fails { std.s
     found
 }
 
-/// Runs the committed and the generated cases of every selected operation.
-priv fn run_ops(o: Run, s: Settings) -> Vec<Tally> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken } {
+/// Runs the committed and the generated cases of every selected operation. Returns how many cases were
+/// compared, and the number of failures.
+priv fn run_ops(o: Run, s: Settings) -> (u64, u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken } {
     let rust = Side.start("rust", [s.oracle.clone()], "${s.work}/rust.log", s.timeout_ns)?
     defer Side.stop(move rust)
     let again = Side.start("rust b", [s.oracle.clone()], "${s.work}/rust-b.log", s.timeout_ns)?
@@ -191,17 +198,18 @@ priv fn run_ops(o: Run, s: Settings) -> Vec<Tally> needs { std.sys.Process, std.
     let samples = samples("${s.harness}/cases")?
     let known = ops()
     for c in all { if !known.any(|op| op.name == c.op) { fail .Because("case ${c.name}: unknown operation ${c.op}") } }
-    let tallies: Vec<Tally> = []
+    let (compared, failures): (u64, u64) = (0, 0)
     for op in known {
         if o.op is .Some(only) && only != op.name { continue }
         let tally = Tally.new(op.name, if op.ported { .RustBlood } else { .RustRust })
-        let cases = [Case { title: "${op.name}, committed case ${c.name}", args: std.json.encode(c.args), replay: "--case ${c.name}" } for c in all if c.op == op.name && o.wants_case(c.name)]
+        let cases = [Case { title: "${op.name}, committed case ${c.name}", args: std.json.encode(c.args), replay: "--case ${c.name}", gap: c.gap.clone() } for c in all if c.op == op.name && o.wants_case(c.name)]
         let generated = o.generated(op)
         for index in generated.0..generated.1 {
             cases.push(Case {
                 title: "${op.name}, generated case $index of seed ${o.seed}",
                 args: generate(op.name, o.seed, index, samples),
                 replay: "--op ${op.name} --seed ${o.seed} --index $index",
+                generated: true,
             })
         }
         if o.args is .Some(args) {
@@ -212,23 +220,37 @@ priv fn run_ops(o: Run, s: Settings) -> Vec<Tally> needs { std.sys.Process, std.
             run_cases(mut rust, mut blood, cases, mut tally, s.work, true)?
         } else {
             run_cases(mut rust, mut again, cases, mut tally, s.work, true)?
-            let said = blood.ask("{\"id\":0,\"op\":\"${op.name}\",\"args\":{}}")?.why()
-            if said != "{\"id\":0,\"bad_request\":\"unknown op ${op.name}\"}" {
+            let said = blood.ask(op.name, "{}")?.why()
+            if said != "{\"bad_request\":\"unknown op ${op.name}\"}" {
                 tally.notes.push("the Blood side answers it now: mark it as ported in `pkg/compare/ops_<crate>.blood`. It said $said")
             }
         }
-        // A generator that only ever reaches errors compares nothing worth comparing.
-        if generated.1 - generated.0 >= ENOUGH_TO_JUDGE && tally.ok == 0 && !op.always_fails {
-            tally.notes.push("not one generated case succeeded: fix the generator")
-        }
+        tally.judge_generator(op.least_ok)
         if cases.is_empty() && tally.failures() == 0 { continue }
         // On a difference the report has already shown both answers.
-        if o.shows_answers() && tally.failures() == 0 { say("  both    ${rust.ask("{\"id\":0,\"op\":\"${op.name}\",\"args\":${cases[0].args}}")?.why()}\n")? }
+        if o.shows_answers() && tally.failures() == 0 {
+            let said = shown(rust.ask(op.name, cases[0].args)?.why(), "${s.work}/${op.name}-a.txt")?
+            if cases[0].gap is .Some(gap) {
+                let accepted = shown(blood.ask(op.name, cases[0].args)?.why(), "${s.work}/${op.name}-b.txt")?
+                say("  rust    $said\n  blood   $accepted\n  known gap: ${gap.why}\n")?
+            } else {
+                say("  both    $said\n")?
+            }
+        }
         say("${tally.line()}\n")?
         for note in tally.notes { say("FAILED ${op.name}: $note\n")? }
-        tallies.push(tally)
+        compared += tally.cases
+        failures += tally.failures()
     }
-    tallies
+    let notes: Vec<str> = []
+    rust.finish()
+    again.finish()
+    blood.finish()
+    rust.report(mut notes)
+    again.report(mut notes)
+    blood.report(mut notes)
+    for note in notes { say("FAILED side $note\n")? }
+    (compared, failures + notes.len())
 }
 
 /// Whether the user asked for one single case.

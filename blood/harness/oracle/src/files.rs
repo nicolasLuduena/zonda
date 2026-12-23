@@ -2,11 +2,12 @@
 //!
 //! Three of the normalisations listed in `../README.md` live here, because they are about file
 //! formats: `sqlite`, `gzip` and `png`. Everything else is reported exactly: bytes that can't be
-//! shown as text appear as hex or as a hash, never as a lossy text that other bytes share.
+//! shown as text appear as hex or as a hash, never as a lossy text that other bytes share. Words of
+//! this program never stand where a text of the project could say the same: they are keys of an object,
+//! or in a path, where two slashes in a row can't come from a file name.
 
-use std::ffi::OsStr;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -28,46 +29,62 @@ type Checked<T> = Result<T, String>;
 pub fn inspect(a: &Args) -> Answer {
     let mut out = Vec::new();
     let (dir, closed) = (Path::new(text(a, "dir")?), text(a, "closed")?);
-    walk(dir, "", closed, &mut out).map_err(Fail::BadRequest)?;
+    let paths = list(dir).map_err(|e| Fail::BadRequest(format!("{}: {e}", dir.display())))?;
+    walk(paths, "", closed, &mut out).map_err(Fail::BadRequest)?;
     ok(out)
 }
 
-fn walk(folder: &Path, below: &str, closed: &str, out: &mut Vec<Value>) -> Checked<()> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(folder)
-        .and_then(|entries| entries.map(|e| Ok(e?.path())).collect())
-        .map_err(|e| format!("{}: {e}", folder.display()))?;
+fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(folder)?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<io::Result<_>>()?;
     paths.sort();
+    Ok(paths)
+}
+
+/// Something that can't be read is a result too: only one side may have it.
+fn walk(paths: Vec<PathBuf>, below: &str, closed: &str, out: &mut Vec<Value>) -> Checked<()> {
     for path in paths {
-        let name = printable(path.file_name().unwrap_or_default());
+        let name = path.file_name().unwrap_or_default();
+        let name = match name.to_str() {
+            Some(text) => text.to_string(),
+            None => format!("/not UTF-8/{}", hex(name.as_bytes())),
+        };
         let rel = format!("{below}{name}");
         let meta = fs::symlink_metadata(&path).map_err(|e| format!("{rel}: {e}"))?;
         let mode = format!("{:o}", meta.permissions().mode() & 0o7777);
         if meta.is_symlink() {
             let target = fs::read_link(&path).map_err(|e| format!("{rel}: {e}"))?;
-            out.push(
-                json!({ "path": rel, "type": "symlink", "target": printable(target.as_os_str()) }),
-            );
+            let target = exact(target.as_os_str().as_bytes());
+            out.push(json!({ "path": rel, "type": "symlink", "target": target }));
         } else if meta.is_dir() {
-            out.push(json!({ "path": rel, "type": "folder", "mode": mode }));
-            if rel != closed {
-                walk(&path, &format!("{rel}/"), closed, out)?;
+            match list(&path) {
+                Ok(paths) => {
+                    out.push(json!({ "path": rel, "type": "folder", "mode": mode }));
+                    if rel != closed {
+                        walk(paths, &format!("{rel}/"), closed, out)?;
+                    }
+                }
+                Err(e) => out.push(json!({
+                    "path": rel, "type": "unreadable folder", "mode": mode, "error": e.to_string(),
+                })),
             }
         } else if meta.is_file() {
-            let bytes = fs::read(&path).map_err(|e| format!("{rel}: {e}"))?;
-            let (kind, content) = content(&path, &bytes);
-            out.push(json!({ "path": rel, "type": kind, "mode": mode, "content": content }));
+            out.push(match fs::read(&path) {
+                Ok(bytes) => {
+                    let (kind, content) = content(&path, &bytes);
+                    json!({ "path": rel, "type": kind, "mode": mode, "content": content })
+                }
+                Err(e) => json!({
+                    "path": rel, "type": "unreadable file", "mode": mode, "error": e.to_string(),
+                    "bytes": meta.len(),
+                }),
+            });
         } else {
             out.push(json!({ "path": rel, "type": "special", "mode": mode }));
         }
     }
     Ok(())
-}
-
-fn printable(name: &OsStr) -> String {
-    match name.to_str() {
-        Some(text) => text.to_string(),
-        None => format!("(not UTF-8) {}", hex(name.as_bytes())),
-    }
 }
 
 /// A file that claims a format but can't be read as one is itself a result worth comparing, by its
@@ -174,7 +191,7 @@ fn cells(row: &Row, names: &[String]) -> rusqlite::Result<Value> {
     {
         out.insert(
             "compressed_bytes".to_string(),
-            json!("size of payload_compressed"),
+            json!({ "size_of": "payload_compressed" }),
         );
     }
     Ok(Value::Object(out))
@@ -189,7 +206,7 @@ fn exact(bytes: &[u8]) -> Value {
 }
 
 /// Normalisation `gzip`: a gzip blob is compared by what it unpacks to, by its header (except for
-/// the bytes that name the compressor's level and system) and by what follows it.
+/// the two bytes that name the compressor's level and system) and by what follows it.
 fn blob(bytes: &[u8]) -> Value {
     if !bytes.starts_with(&[0x1f, 0x8b]) {
         return json!({ "blob": hex(bytes) });
@@ -200,6 +217,8 @@ fn blob(bytes: &[u8]) -> Value {
         Ok(_) => {
             let header = decoder.header().map(|h| {
                 json!({
+                    // Which fields follow, and whether the writer calls the content text.
+                    "flags": bytes[3],
                     "mtime": h.mtime(),
                     "name": h.filename().map(hex),
                     "comment": h.comment().map(hex),

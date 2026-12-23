@@ -21,14 +21,18 @@ also need projects written by one version to open in the other.
   its reason: a library's wording is ignored only in the error object that names it, and a snapshot's
   compressed size only where it is true. Time is made equal with a preloaded clock rather than
   ignored.
-- **Both answers are read before they are compared.** Each must have the right form and the number of
-  its request. In a scenario, everything in the folder of a side is compared, not only the project.
+- **Both answers are read before they are compared.** Each must be JSON of the right form with the
+  number of its request, and no number is used twice. What a rule ignores leaves a hole that no output
+  of a side can imitate. In a scenario, everything in the folder of a side is compared, not only the project.
 - **Each side opens the other's files**, from the first scenario on.
 - **The harness has to prove itself.** It fails on zero cases, on crashes and hangs even when both
-  sides do the same, on cases it had to leave out, and on an operation that never succeeds. For the
-  last, every operation has its own number of cases rather than a share of a total, so adding one never
-  thins out another. `--selftest` runs the whole driver against damaged files and against programs
-  that misbehave, and `run mutants` plants bugs in the Blood code that the generated cases must catch.
+  sides do the same, on cases it had to leave out, and on a generator of which less than a tenth
+  succeeds. For the last, every operation has its own number of cases rather than a share of a total,
+  so adding one never thins out another. `--selftest` runs the whole driver against damaged files and
+  against programs that misbehave, and `run mutants` plants bugs in the Blood code that the generated
+  cases must catch.
+- **An intended difference is a committed case with a reason.** It passes only while Rust refuses and
+  Blood accepts, so it can't outlive its cause or hide another error.
 - **One file per crate on each side**, so tickets that port different crates can run at the same time.
 - **The driver is written in Blood** (`pkg/compare`, beside the Blood side in `pkg/subject`, so building them never loads `ui`). File formats (SQLite, gzip, PNG) are read by the Rust program,
   whichever side wrote them. That avoids trusting a Blood decoder to judge a Blood encoder.
