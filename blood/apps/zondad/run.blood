@@ -24,15 +24,29 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     let install_lock = std.sync.Channel.new<()>(1)
     defer { std.sync.Channel.release(move install_lock) }
     let _ = install_lock.send(())
+    let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..WORKERS {
-            workers.push_linear(fork { work(jobs, done, install_lock, waker) })
+            workers.push_linear(fork {
+                let lk = secrets_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                work(jobs, done, install_lock, lk, waker)
+            })
         }
         for _ in 0..AGENT_STATUS_WORKERS {
-            workers.push_linear(fork { work(agent_status_jobs, done, install_lock, waker) })
+            workers.push_linear(fork {
+                let lk = secrets_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                work(agent_status_jobs, done, install_lock, lk, waker)
+            })
         }
-        workers.push_linear(fork { work(agent_install_jobs, done, install_lock, waker) })
+        workers.push_linear(fork {
+            let lk = secrets_lock.share()
+            defer { std.sync.Shared.release_mutex<u8>(move lk) }
+            work(agent_install_jobs, done, install_lock, lk, waker)
+        })
         workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
         let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, done)
         std.sync.Channel.close(jobs)
@@ -49,6 +63,7 @@ fn work(
     jobs: std.sync.Channel<Job>,
     done: std.sync.Channel<Done>,
     install_lock: std.sync.Channel<()>,
+    secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     waker: std.sys.Waker,
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     loop {
@@ -56,7 +71,22 @@ fn work(
         let result: Done = match move job {
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
-            .Answer { who, group, request, facts } => Done.Answered { who, reply: answer(group, request, facts, install_lock) },
+            .Answer { who, group, request, facts } => {
+                let mutates_secrets = group == "secrets"
+                    && (request.path == "/v1/secrets/set" || request.path == "/v1/secrets/delete")
+                let cfg_dir = facts.chat_config_dir.clone()
+                let reply = answer(group, request, facts, install_lock, secrets_lock)
+                let refreshes_secrets = mutates_secrets && reply.status >= 200u16 && reply.status < 300u16
+                let eager_secrets: Vec<str> = if refreshes_secrets {
+                    match resolve_user_secrets_checked(cfg_dir) {
+                        .Loaded { secrets } => secrets,
+                        .TransientError { .. } => [],
+                    }
+                } else {
+                    []
+                }
+                Done.Answered { who, reply, refreshes_secrets, eager_secrets }
+            },
         }
         let _ = done.send(move result)
         waker.wake()

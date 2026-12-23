@@ -1,0 +1,1174 @@
+// Full CLI argument parsing, help/usage text, and exit-code classification, ported from
+// `crates/zonda/src/cli.rs` (clap derive) for the `zonda` client.
+namespace zonda_cli
+
+pub const VERSION: str = "0.3.0"
+
+/// Global options accepted before or after any subcommand.
+pub struct GlobalOpts {
+    pub runtime_dir: Option<str> = .None
+    pub config_dir: Option<str> = .None
+    pub projects_dir: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+pub enum CliTranscriptCutMode {
+    DeleteSpans
+    KeepSpans
+}
+
+pub enum Command {
+    ProjectNew { name: str, dir: Option<str> }
+    ProjectOpen { path: str, json: bool }
+    ProjectLs { json: bool }
+
+    Import { source: str, project: str, id: Option<str>, name: Option<str>, ai_generated: bool }
+
+    MediaStatus { project: str, json: bool }
+    MediaRelink {
+        project: str
+        id: Option<str>
+        path: Option<str>
+        search_dir: Option<str>
+        require_checksum: bool
+        json: bool
+    }
+    MediaConsolidate { project: str, ids: Vec<str>, json: bool }
+
+    TranscriptCut {
+        project: str
+        composition: str
+        transcript: str
+        mode: CliTranscriptCutMode
+        words: Vec<str>
+        silences: Vec<str>
+        silences_over_ms: Option<i64>
+        silences_over_ticks: Option<i64>
+        timeline_offset_ticks: Option<i64>
+        label: Option<str>
+        json: bool
+    }
+
+    Export {
+        png: bool
+        jpg: bool
+        webp: bool
+        pdf: bool
+        mp4: bool
+        project: str
+        deliverable: Option<str>
+        composition: Option<str>
+        out: Option<str>
+        out_dir: Option<str>
+        json: bool
+    }
+
+    RenderFrame {
+        t: i64
+        project: str
+        composition: Option<str>
+        deliverable: Option<str>
+        out: Option<str>
+    }
+
+    TxApply { project: str, file: Option<str>, inline: Option<str>, json: bool }
+    Undo { project: str, json: bool }
+    Redo { project: str, json: bool }
+
+    SnapshotCreate { label: Option<str>, auto: bool, project: str, json: bool }
+    SnapshotLs { project: str, json: bool }
+    SnapshotRestore { id: str, project: str, json: bool }
+
+    DaemonStatus
+    DaemonStop
+}
+
+pub struct Parsed {
+    pub global: GlobalOpts
+    pub command: Command
+}
+
+pub enum ParseOutcome {
+    Run { parsed: Parsed }
+    Help { text: str }
+    Version { text: str }
+    Error { text: str }
+}
+
+priv enum ParseStop {
+    Help { text: str }
+    Version { text: str }
+    Error { text: str }
+}
+
+priv struct Tokens {
+    args: Vec<str>
+    at: u64
+    global: GlobalOpts
+}
+
+priv fn Tokens.peek(t: Tokens) -> Option<str> {
+    t.args.get_cloned(t.at)
+}
+
+priv fn Tokens.next(mut t: Tokens) -> Option<str> {
+    let v: Option<str> = t.peek()
+    if v is .Some(_) {
+        t.at += 1u64
+    }
+    v
+}
+
+priv fn take_value(mut t: Tokens, flag: str) -> str fails { ParseStop } {
+    let .Some(v) = t.next() else {
+        fail ParseStop.Error {
+            text: "error: a value is required for `$flag <VALUE>` but none was supplied\n\nFor more information, try '--help'.",
+        }
+    }
+    v
+}
+
+priv fn attached_value(tok: str, flag: str) -> Option<str> {
+    let prefix: str = "${flag}="
+    if tok.starts_with(prefix) {
+        return .Some("${tok[prefix.len()..]}")
+    }
+    .None
+}
+
+priv fn consume_global(mut t: Tokens, tok: str) -> bool fails { ParseStop } {
+    if tok == "--runtime-dir" {
+        t.global.runtime_dir = .Some(take_value(mut t, "--runtime-dir")?)
+        return true
+    }
+    if attached_value(tok, "--runtime-dir") is .Some(v) {
+        t.global.runtime_dir = .Some(v)
+        return true
+    }
+    if tok == "--config-dir" {
+        t.global.config_dir = .Some(take_value(mut t, "--config-dir")?)
+        return true
+    }
+    if attached_value(tok, "--config-dir") is .Some(v) {
+        t.global.config_dir = .Some(v)
+        return true
+    }
+    if tok == "--projects-dir" {
+        t.global.projects_dir = .Some(take_value(mut t, "--projects-dir")?)
+        return true
+    }
+    if attached_value(tok, "--projects-dir") is .Some(v) {
+        t.global.projects_dir = .Some(v)
+        return true
+    }
+    false
+}
+
+priv fn unexpected_arg(tok: str, usage: str) -> ParseStop {
+    ParseStop.Error {
+        text: "error: unexpected argument `$tok` found\n\nUsage: $usage\n\nFor more information, try '--help'.",
+    }
+}
+
+priv fn unrecognized_subcommand(tok: str, usage: str) -> ParseStop {
+    ParseStop.Error {
+        text: "error: unrecognized subcommand `$tok`\n\nUsage: $usage\n\nFor more information, try '--help'.",
+    }
+}
+
+priv fn missing_required(names: str, usage: str) -> ParseStop {
+    ParseStop.Error {
+        text: "error: the following required arguments were not provided:\n$names\n\nUsage: $usage\n\nFor more information, try '--help'.",
+    }
+}
+
+priv fn parse_i64_flag(raw: str, flag: str) -> i64 fails { ParseStop } {
+    let parsed: i64 = try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => fail ParseStop.Error {
+            text: "error: invalid value `$raw` for `$flag <VALUE>`: invalid integer",
+        },
+        std.Overflow { .. } => fail ParseStop.Error {
+            text: "error: invalid value `$raw` for `$flag <VALUE>`: number too large",
+        },
+    }
+    parsed
+}
+
+/// Parses raw process arguments (without the program name, as `std.os.args()` returns them).
+pub fn parse_args(args: Vec<str>) -> ParseOutcome {
+    let tokens = Tokens { args: args.clone(), at: 0u64, global: GlobalOpts {} }
+    let outcome: ParseOutcome = try {
+        let parsed: Parsed = parse_top(mut tokens)?
+        ParseOutcome.Run { parsed }
+    } catch {
+        ParseStop.Help { text } => ParseOutcome.Help { text },
+        ParseStop.Version { text } => ParseOutcome.Version { text },
+        ParseStop.Error { text } => ParseOutcome.Error { text },
+    }
+    outcome
+}
+
+priv fn parse_top(mut t: Tokens) -> Parsed fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda [OPTIONS] <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: root_help() }
+        }
+        if tok == "-V" || tok == "--version" {
+            fail ParseStop.Version { text: "zonda $VERSION\n" }
+        }
+        if consume_global(mut t, tok)? {
+            continue
+        }
+        if tok == "project" {
+            let command: Command = parse_project(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "import" {
+            let command: Command = parse_import(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "media" {
+            let command: Command = parse_media(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "transcript" {
+            let command: Command = parse_transcript(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "export" {
+            let command: Command = parse_export(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "render-frame" {
+            let command: Command = parse_render_frame(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "tx" {
+            let command: Command = parse_tx(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "undo" {
+            let command: Command = parse_history(mut t, HistoryKind.False)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "redo" {
+            let command: Command = parse_history(mut t, HistoryKind.True)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "snapshot" {
+            let command: Command = parse_snapshot(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "daemon" {
+            let command: Command = parse_daemon(mut t)?
+            return Parsed { global: t.global.clone(), command }
+        }
+        if tok == "help" {
+            return parse_help_top(mut t)?
+        }
+        if tok.starts_with("-") {
+            fail unexpected_arg(tok, "zonda [OPTIONS] <COMMAND>")
+        }
+        fail unrecognized_subcommand(tok, "zonda [OPTIONS] <COMMAND>")
+    }
+}
+
+/// Helper marker for `undo`/`redo` selection.
+@derive(Copy)
+priv enum HistoryKind { False, True }
+
+priv fn parse_history(mut t: Tokens, redo: HistoryKind) -> Command fails { ParseStop } {
+    let is_redo: bool = redo is HistoryKind.True
+    let project: str = "."
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            if is_redo { fail ParseStop.Help { text: redo_help() } }
+            fail ParseStop.Help { text: undo_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--json" {
+            json = true
+        } else if tok.starts_with("-") {
+            let usage = if is_redo { "zonda redo [OPTIONS]" } else { "zonda undo [OPTIONS]" }
+            fail unexpected_arg(tok, usage)
+        } else {
+            let usage = if is_redo { "zonda redo [OPTIONS]" } else { "zonda undo [OPTIONS]" }
+            fail unexpected_arg(tok, usage)
+        }
+    }
+    if is_redo {
+        Command.Redo { project, json }
+    } else {
+        Command.Undo { project, json }
+    }
+}
+
+priv fn parse_project(mut t: Tokens) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda project <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: project_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "new" { return parse_project_new(mut t)? }
+        if tok == "open" { return parse_project_open(mut t)? }
+        if tok == "ls" { return parse_project_ls(mut t)? }
+        if tok == "help" { fail ParseStop.Help { text: help_for_group("project", mut t)? } }
+        if tok.starts_with("-") { fail unexpected_arg(tok, "zonda project <COMMAND>") }
+        fail unrecognized_subcommand(tok, "zonda project <COMMAND>")
+    }
+}
+
+priv fn parse_project_new(mut t: Tokens) -> Command fails { ParseStop } {
+    let name: Option<str> = .None
+    let dir: Option<str> = .None
+    let literal: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if !literal {
+            if tok == "--" { literal = true; continue }
+            if tok == "-h" || tok == "--help" {
+                fail ParseStop.Help { text: project_new_help() }
+            }
+            if consume_global(mut t, tok)? { continue }
+            if tok == "--dir" {
+                dir = .Some(take_value(mut t, "--dir")?)
+                continue
+            }
+            if attached_value(tok, "--dir") is .Some(v) {
+                dir = .Some(v)
+                continue
+            }
+            if tok.starts_with("-") {
+                fail unexpected_arg(tok, "zonda project new <NAME> [OPTIONS]")
+            }
+        }
+        if name is .Some(_) {
+            fail unexpected_arg(tok, "zonda project new <NAME> [OPTIONS]")
+        }
+        name = .Some(tok)
+    }
+    let .Some(n) = name else {
+        fail missing_required("  <NAME>", "zonda project new <NAME> [OPTIONS]")
+    }
+    Command.ProjectNew { name: n, dir }
+}
+
+priv fn parse_project_open(mut t: Tokens) -> Command fails { ParseStop } {
+    let path: Option<str> = .None
+    let json: bool = false
+    let literal: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if !literal {
+            if tok == "--" { literal = true; continue }
+            if tok == "-h" || tok == "--help" {
+                fail ParseStop.Help { text: project_open_help() }
+            }
+            if consume_global(mut t, tok)? { continue }
+            if tok == "--json" {
+                json = true
+                continue
+            }
+            if tok.starts_with("-") {
+                fail unexpected_arg(tok, "zonda project open <PATH> [OPTIONS]")
+            }
+        }
+        if path is .Some(_) {
+            fail unexpected_arg(tok, "zonda project open <PATH> [OPTIONS]")
+        }
+        path = .Some(tok)
+    }
+    let .Some(p) = path else {
+        fail missing_required("  <PATH>", "zonda project open <PATH> [OPTIONS]")
+    }
+    Command.ProjectOpen { path: p, json }
+}
+
+priv fn parse_project_ls(mut t: Tokens) -> Command fails { ParseStop } {
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: project_ls_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda project ls [OPTIONS]")
+        }
+    }
+    Command.ProjectLs { json }
+}
+
+priv fn parse_import(mut t: Tokens) -> Command fails { ParseStop } {
+    let source: Option<str> = .None
+    let project: str = "."
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let ai_generated: bool = false
+    let literal: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if !literal {
+            if tok == "--" { literal = true; continue }
+            if tok == "-h" || tok == "--help" {
+                fail ParseStop.Help { text: import_help() }
+            }
+            if consume_global(mut t, tok)? { continue }
+            if tok == "--project" {
+                project = take_value(mut t, "--project")?
+                continue
+            }
+            if attached_value(tok, "--project") is .Some(v) {
+                project = v
+                continue
+            }
+            if tok == "--id" {
+                id = .Some(take_value(mut t, "--id")?)
+                continue
+            }
+            if attached_value(tok, "--id") is .Some(v) {
+                id = .Some(v)
+                continue
+            }
+            if tok == "--name" {
+                name = .Some(take_value(mut t, "--name")?)
+                continue
+            }
+            if attached_value(tok, "--name") is .Some(v) {
+                name = .Some(v)
+                continue
+            }
+            if tok == "--ai-generated" {
+                ai_generated = true
+                continue
+            }
+            if tok.starts_with("-") {
+                fail unexpected_arg(tok, "zonda import <SOURCE> [OPTIONS]")
+            }
+        }
+        if source is .Some(_) {
+            fail unexpected_arg(tok, "zonda import <SOURCE> [OPTIONS]")
+        }
+        source = .Some(tok)
+    }
+    let .Some(src) = source else {
+        fail missing_required("  <SOURCE>", "zonda import <SOURCE> [OPTIONS]")
+    }
+    Command.Import { source: src, project, id, name, ai_generated }
+}
+
+priv fn parse_media(mut t: Tokens) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda media <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: media_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "status" { return parse_media_status(mut t)? }
+        if tok == "relink" { return parse_media_relink(mut t)? }
+        if tok == "consolidate" { return parse_media_consolidate(mut t)? }
+        if tok == "help" { fail ParseStop.Help { text: help_for_group("media", mut t)? } }
+        if tok.starts_with("-") { fail unexpected_arg(tok, "zonda media <COMMAND>") }
+        fail unrecognized_subcommand(tok, "zonda media <COMMAND>")
+    }
+}
+
+priv fn parse_media_status(mut t: Tokens) -> Command fails { ParseStop } {
+    let project: str = "."
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: media_status_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda media status [OPTIONS]")
+        }
+    }
+    Command.MediaStatus { project, json }
+}
+
+priv fn parse_media_relink(mut t: Tokens) -> Command fails { ParseStop } {
+    let project: str = "."
+    let id: Option<str> = .None
+    let path: Option<str> = .None
+    let search_dir: Option<str> = .None
+    let require_checksum: bool = false
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: media_relink_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--id" {
+            id = .Some(take_value(mut t, "--id")?)
+        } else if attached_value(tok, "--id") is .Some(v) {
+            id = .Some(v)
+        } else if tok == "--path" {
+            path = .Some(take_value(mut t, "--path")?)
+        } else if attached_value(tok, "--path") is .Some(v) {
+            path = .Some(v)
+        } else if tok == "--search-dir" {
+            search_dir = .Some(take_value(mut t, "--search-dir")?)
+        } else if attached_value(tok, "--search-dir") is .Some(v) {
+            search_dir = .Some(v)
+        } else if tok == "--require-checksum" {
+            require_checksum = true
+        } else if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda media relink [OPTIONS]")
+        }
+    }
+    if path is .Some(_) && search_dir is .Some(_) {
+        fail ParseStop.Error {
+            text: "error: the argument '--path <PATH>' cannot be used with '--search-dir <SEARCH_DIR>'\n\nUsage: zonda media relink [OPTIONS]\n\nFor more information, try '--help'.",
+        }
+    }
+    if path is .None && search_dir is .None {
+        fail ParseStop.Error {
+            text: "error: the following required arguments were not provided:\n  --path <PATH>\n  --search-dir <SEARCH_DIR>\n\nUsage: zonda media relink [OPTIONS]\n\nFor more information, try '--help'.",
+        }
+    }
+    Command.MediaRelink { project, id, path, search_dir, require_checksum, json }
+}
+
+priv fn parse_media_consolidate(mut t: Tokens) -> Command fails { ParseStop } {
+    let project: str = "."
+    let ids: Vec<str> = []
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: media_consolidate_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--id" {
+            ids.push(take_value(mut t, "--id")?)
+        } else if attached_value(tok, "--id") is .Some(v) {
+            ids.push(v)
+        } else if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda media consolidate [OPTIONS]")
+        }
+    }
+    Command.MediaConsolidate { project, ids, json }
+}
+
+priv fn parse_transcript(mut t: Tokens) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda transcript <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: transcript_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "cut" { return parse_transcript_cut(mut t)? }
+        if tok == "help" { fail ParseStop.Help { text: help_for_group("transcript", mut t)? } }
+        if tok.starts_with("-") { fail unexpected_arg(tok, "zonda transcript <COMMAND>") }
+        fail unrecognized_subcommand(tok, "zonda transcript <COMMAND>")
+    }
+}
+
+priv fn parse_transcript_cut(mut t: Tokens) -> Command fails { ParseStop } {
+    let project: str = "."
+    let composition: Option<str> = .None
+    let transcript: Option<str> = .None
+    let mode: CliTranscriptCutMode = .DeleteSpans
+    let words: Vec<str> = []
+    let silences: Vec<str> = []
+    let silences_over_ms: Option<i64> = .None
+    let silences_over_ticks: Option<i64> = .None
+    let timeline_offset_ticks: Option<i64> = .None
+    let label: Option<str> = .None
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: transcript_cut_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--composition" {
+            composition = .Some(take_value(mut t, "--composition")?)
+        } else if attached_value(tok, "--composition") is .Some(v) {
+            composition = .Some(v)
+        } else if tok == "--transcript" {
+            transcript = .Some(take_value(mut t, "--transcript")?)
+        } else if attached_value(tok, "--transcript") is .Some(v) {
+            transcript = .Some(v)
+        } else if tok == "--mode" {
+            mode = parse_cut_mode(take_value(mut t, "--mode")?)?
+        } else if attached_value(tok, "--mode") is .Some(v) {
+            mode = parse_cut_mode(v)?
+        } else if tok == "--words" {
+            words.push(take_value(mut t, "--words")?)
+        } else if attached_value(tok, "--words") is .Some(v) {
+            words.push(v)
+        } else if tok == "--silence" {
+            silences.push(take_value(mut t, "--silence")?)
+        } else if attached_value(tok, "--silence") is .Some(v) {
+            silences.push(v)
+        } else if tok == "--silences-over-ms" {
+            silences_over_ms = .Some(parse_i64_flag(take_value(mut t, "--silences-over-ms")?, "--silences-over-ms")?)
+        } else if attached_value(tok, "--silences-over-ms") is .Some(v) {
+            silences_over_ms = .Some(parse_i64_flag(v, "--silences-over-ms")?)
+        } else if tok == "--silences-over-ticks" {
+            silences_over_ticks = .Some(parse_i64_flag(take_value(mut t, "--silences-over-ticks")?, "--silences-over-ticks")?)
+        } else if attached_value(tok, "--silences-over-ticks") is .Some(v) {
+            silences_over_ticks = .Some(parse_i64_flag(v, "--silences-over-ticks")?)
+        } else if tok == "--timeline-offset-ticks" {
+            timeline_offset_ticks = .Some(parse_i64_flag(take_value(mut t, "--timeline-offset-ticks")?, "--timeline-offset-ticks")?)
+        } else if attached_value(tok, "--timeline-offset-ticks") is .Some(v) {
+            timeline_offset_ticks = .Some(parse_i64_flag(v, "--timeline-offset-ticks")?)
+        } else if tok == "--label" {
+            label = .Some(take_value(mut t, "--label")?)
+        } else if attached_value(tok, "--label") is .Some(v) {
+            label = .Some(v)
+        } else if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda transcript cut [OPTIONS]")
+        }
+    }
+    if silences_over_ms is .Some(_) && silences_over_ticks is .Some(_) {
+        fail ParseStop.Error {
+            text: "error: the argument '--silences-over-ms <SILENCES_OVER_MS>' cannot be used with '--silences-over-ticks <SILENCES_OVER_TICKS>'\n\nUsage: zonda transcript cut [OPTIONS]\n\nFor more information, try '--help'.",
+        }
+    }
+    let .Some(comp) = composition else {
+        fail missing_required("  --composition <COMPOSITION>", "zonda transcript cut [OPTIONS]")
+    }
+    let .Some(tr) = transcript else {
+        fail missing_required("  --transcript <TRANSCRIPT>", "zonda transcript cut [OPTIONS]")
+    }
+    Command.TranscriptCut {
+        project,
+        composition: comp,
+        transcript: tr,
+        mode,
+        words,
+        silences,
+        silences_over_ms,
+        silences_over_ticks,
+        timeline_offset_ticks,
+        label,
+        json,
+    }
+}
+
+priv fn parse_cut_mode(raw: str) -> CliTranscriptCutMode fails { ParseStop } {
+    if raw == "delete-spans" { return .DeleteSpans }
+    if raw == "keep-spans" { return .KeepSpans }
+    fail ParseStop.Error {
+        text: "error: invalid value `$raw` for '--mode <MODE>`\n  [possible values: delete-spans, keep-spans]",
+    }
+}
+
+priv fn parse_export(mut t: Tokens) -> Command fails { ParseStop } {
+    let png: bool = false
+    let jpg: bool = false
+    let webp: bool = false
+    let pdf: bool = false
+    let mp4: bool = false
+    let project: str = "."
+    let deliverable: Option<str> = .None
+    let composition: Option<str> = .None
+    let out: Option<str> = .None
+    let out_dir: Option<str> = .None
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: export_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--png" { png = true }
+        else if tok == "--jpg" { jpg = true }
+        else if tok == "--webp" { webp = true }
+        else if tok == "--pdf" { pdf = true }
+        else if tok == "--mp4" { mp4 = true }
+        else if tok == "--project" { project = take_value(mut t, "--project")? }
+        else if attached_value(tok, "--project") is .Some(v) { project = v }
+        else if tok == "--deliverable" { deliverable = .Some(take_value(mut t, "--deliverable")?) }
+        else if attached_value(tok, "--deliverable") is .Some(v) { deliverable = .Some(v) }
+        else if tok == "--composition" { composition = .Some(take_value(mut t, "--composition")?) }
+        else if attached_value(tok, "--composition") is .Some(v) { composition = .Some(v) }
+        else if tok == "--out" { out = .Some(take_value(mut t, "--out")?) }
+        else if attached_value(tok, "--out") is .Some(v) { out = .Some(v) }
+        else if tok == "--out-dir" { out_dir = .Some(take_value(mut t, "--out-dir")?) }
+        else if attached_value(tok, "--out-dir") is .Some(v) { out_dir = .Some(v) }
+        else if tok == "--json" { json = true }
+        else { fail unexpected_arg(tok, "zonda export [OPTIONS]") }
+    }
+    Command.Export { png, jpg, webp, pdf, mp4, project, deliverable, composition, out, out_dir, json }
+}
+
+priv fn parse_render_frame(mut t: Tokens) -> Command fails { ParseStop } {
+    let at: Option<i64> = .None
+    let project: str = "."
+    let composition: Option<str> = .None
+    let deliverable: Option<str> = .None
+    let out: Option<str> = .None
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: render_frame_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--t" {
+            at = .Some(parse_i64_flag(take_value(mut t, "--t")?, "--t")?)
+        } else if attached_value(tok, "--t") is .Some(v) {
+            at = .Some(parse_i64_flag(v, "--t")?)
+        } else if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--composition" {
+            composition = .Some(take_value(mut t, "--composition")?)
+        } else if attached_value(tok, "--composition") is .Some(v) {
+            composition = .Some(v)
+        } else if tok == "--deliverable" {
+            deliverable = .Some(take_value(mut t, "--deliverable")?)
+        } else if attached_value(tok, "--deliverable") is .Some(v) {
+            deliverable = .Some(v)
+        } else if tok == "--out" {
+            out = .Some(take_value(mut t, "--out")?)
+        } else if attached_value(tok, "--out") is .Some(v) {
+            out = .Some(v)
+        } else {
+            fail unexpected_arg(tok, "zonda render-frame --t <T> [OPTIONS]")
+        }
+    }
+    let .Some(tval) = at else {
+        fail missing_required("  --t <T>", "zonda render-frame --t <T> [OPTIONS]")
+    }
+    Command.RenderFrame { t: tval, project, composition, deliverable, out }
+}
+
+priv fn parse_tx(mut t: Tokens) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda tx <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: tx_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "apply" { return parse_tx_apply(mut t)? }
+        if tok == "help" { fail ParseStop.Help { text: help_for_group("tx", mut t)? } }
+        if tok.starts_with("-") { fail unexpected_arg(tok, "zonda tx <COMMAND>") }
+        fail unrecognized_subcommand(tok, "zonda tx <COMMAND>")
+    }
+}
+
+priv fn parse_tx_apply(mut t: Tokens) -> Command fails { ParseStop } {
+    let project: str = "."
+    let file: Option<str> = .None
+    let inline: Option<str> = .None
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: tx_apply_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--file" {
+            file = .Some(take_value(mut t, "--file")?)
+        } else if attached_value(tok, "--file") is .Some(v) {
+            file = .Some(v)
+        } else if tok == "--inline" {
+            inline = .Some(take_value(mut t, "--inline")?)
+        } else if attached_value(tok, "--inline") is .Some(v) {
+            inline = .Some(v)
+        } else if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda tx apply [OPTIONS]")
+        }
+    }
+    if file is .Some(_) && inline is .Some(_) {
+        fail ParseStop.Error {
+            text: "error: the argument '--file <FILE>' cannot be used with '--inline <INLINE>'\n\nUsage: zonda tx apply [OPTIONS]\n\nFor more information, try '--help'.",
+        }
+    }
+    if file is .None && inline is .None {
+        fail ParseStop.Error {
+            text: "error: the following required arguments were not provided:\n  --file <FILE>\n  --inline <INLINE>\n\nUsage: zonda tx apply [OPTIONS]\n\nFor more information, try '--help'.",
+        }
+    }
+    Command.TxApply { project, file, inline, json }
+}
+
+priv fn parse_snapshot(mut t: Tokens) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda snapshot <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: snapshot_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "create" { return parse_snapshot_create(mut t)? }
+        if tok == "ls" { return parse_snapshot_ls(mut t)? }
+        if tok == "restore" { return parse_snapshot_restore(mut t)? }
+        if tok == "help" { fail ParseStop.Help { text: help_for_group("snapshot", mut t)? } }
+        if tok.starts_with("-") { fail unexpected_arg(tok, "zonda snapshot <COMMAND>") }
+        fail unrecognized_subcommand(tok, "zonda snapshot <COMMAND>")
+    }
+}
+
+priv fn parse_snapshot_create(mut t: Tokens) -> Command fails { ParseStop } {
+    let label: Option<str> = .None
+    let auto: bool = false
+    let project: str = "."
+    let json: bool = false
+    let literal: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if !literal {
+            if tok == "--" { literal = true; continue }
+            if tok == "-h" || tok == "--help" {
+                fail ParseStop.Help { text: snapshot_create_help() }
+            }
+            if consume_global(mut t, tok)? { continue }
+            if tok == "--auto" {
+                auto = true
+                continue
+            }
+            if tok == "--project" {
+                project = take_value(mut t, "--project")?
+                continue
+            }
+            if attached_value(tok, "--project") is .Some(v) {
+                project = v
+                continue
+            }
+            if tok == "--json" {
+                json = true
+                continue
+            }
+            if tok.starts_with("-") {
+                fail unexpected_arg(tok, "zonda snapshot create [LABEL] --project <PROJECT> [OPTIONS]")
+            }
+        }
+        if label is .Some(_) {
+            fail unexpected_arg(tok, "zonda snapshot create [LABEL] --project <PROJECT> [OPTIONS]")
+        }
+        label = .Some(tok)
+    }
+    if !auto && label is .None {
+        fail missing_required("  <LABEL>", "zonda snapshot create [LABEL] --project <PROJECT> [OPTIONS]")
+    }
+    Command.SnapshotCreate { label, auto, project, json }
+}
+
+priv fn parse_snapshot_ls(mut t: Tokens) -> Command fails { ParseStop } {
+    let project: str = "."
+    let json: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: snapshot_ls_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "--project" {
+            project = take_value(mut t, "--project")?
+        } else if attached_value(tok, "--project") is .Some(v) {
+            project = v
+        } else if tok == "--json" {
+            json = true
+        } else {
+            fail unexpected_arg(tok, "zonda snapshot ls [OPTIONS]")
+        }
+    }
+    Command.SnapshotLs { project, json }
+}
+
+priv fn parse_snapshot_restore(mut t: Tokens) -> Command fails { ParseStop } {
+    let id: Option<str> = .None
+    let project: str = "."
+    let json: bool = false
+    let literal: bool = false
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if !literal {
+            if tok == "--" { literal = true; continue }
+            if tok == "-h" || tok == "--help" {
+                fail ParseStop.Help { text: snapshot_restore_help() }
+            }
+            if consume_global(mut t, tok)? { continue }
+            if tok == "--project" {
+                project = take_value(mut t, "--project")?
+                continue
+            }
+            if attached_value(tok, "--project") is .Some(v) {
+                project = v
+                continue
+            }
+            if tok == "--json" {
+                json = true
+                continue
+            }
+            if tok.starts_with("-") {
+                fail unexpected_arg(tok, "zonda snapshot restore <ID> [OPTIONS]")
+            }
+        }
+        if id is .Some(_) {
+            fail unexpected_arg(tok, "zonda snapshot restore <ID> [OPTIONS]")
+        }
+        id = .Some(tok)
+    }
+    let .Some(sid) = id else {
+        fail missing_required("  <ID>", "zonda snapshot restore <ID> [OPTIONS]")
+    }
+    Command.SnapshotRestore { id: sid, project, json }
+}
+
+priv fn parse_daemon(mut t: Tokens) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else {
+            fail missing_required("  <COMMAND>", "zonda daemon <COMMAND>")
+        }
+        if tok == "-h" || tok == "--help" {
+            fail ParseStop.Help { text: daemon_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        if tok == "status" { return parse_daemon_leaf(mut t, .Status)? }
+        if tok == "stop" { return parse_daemon_leaf(mut t, .Stop)? }
+        if tok == "help" { fail ParseStop.Help { text: help_for_group("daemon", mut t)? } }
+        if tok.starts_with("-") { fail unexpected_arg(tok, "zonda daemon <COMMAND>") }
+        fail unrecognized_subcommand(tok, "zonda daemon <COMMAND>")
+    }
+}
+
+@derive(Copy)
+priv enum DaemonLeaf { Status, Stop }
+
+priv fn parse_daemon_leaf(mut t: Tokens, leaf: DaemonLeaf) -> Command fails { ParseStop } {
+    loop {
+        let .Some(tok) = t.next() else { break }
+        if tok == "-h" || tok == "--help" {
+            if leaf is DaemonLeaf.Status { fail ParseStop.Help { text: daemon_status_help() } }
+            fail ParseStop.Help { text: daemon_stop_help() }
+        }
+        if consume_global(mut t, tok)? { continue }
+        let usage = if leaf is DaemonLeaf.Status { "zonda daemon status" } else { "zonda daemon stop" }
+        fail unexpected_arg(tok, usage)
+    }
+    match leaf {
+        .Status => Command.DaemonStatus,
+        .Stop => Command.DaemonStop,
+    }
+}
+
+priv fn help_for_group(group: str, mut t: Tokens) -> str fails { ParseStop } {
+    let sub: Option<str> = t.next()
+    help_for_sub(group, sub)?
+}
+
+priv fn help_for_sub(group: str, sub: Option<str>) -> str fails { ParseStop } {
+    match group {
+        "project" => match sub {
+            .None => project_help(),
+            .Some("new") => project_new_help(),
+            .Some("open") => project_open_help(),
+            .Some("ls") => project_ls_help(),
+            .Some(other) => fail unrecognized_subcommand(other, "zonda project <COMMAND>"),
+        },
+        "media" => match sub {
+            .None => media_help(),
+            .Some("status") => media_status_help(),
+            .Some("relink") => media_relink_help(),
+            .Some("consolidate") => media_consolidate_help(),
+            .Some(other) => fail unrecognized_subcommand(other, "zonda media <COMMAND>"),
+        },
+        "transcript" => match sub {
+            .None => transcript_help(),
+            .Some("cut") => transcript_cut_help(),
+            .Some(other) => fail unrecognized_subcommand(other, "zonda transcript <COMMAND>"),
+        },
+        "tx" => match sub {
+            .None => tx_help(),
+            .Some("apply") => tx_apply_help(),
+            .Some(other) => fail unrecognized_subcommand(other, "zonda tx <COMMAND>"),
+        },
+        "snapshot" => match sub {
+            .None => snapshot_help(),
+            .Some("create") => snapshot_create_help(),
+            .Some("ls") => snapshot_ls_help(),
+            .Some("restore") => snapshot_restore_help(),
+            .Some(other) => fail unrecognized_subcommand(other, "zonda snapshot <COMMAND>"),
+        },
+        "daemon" => match sub {
+            .None => daemon_help(),
+            .Some("status") => daemon_status_help(),
+            .Some("stop") => daemon_stop_help(),
+            .Some(other) => fail unrecognized_subcommand(other, "zonda daemon <COMMAND>"),
+        },
+        _ => root_help(),
+    }
+}
+
+/// Supports `zonda help`, `zonda help project`, `zonda help project new`, etc.
+priv fn parse_help_top(mut t: Tokens) -> Parsed fails { ParseStop } {
+    let first: Option<str> = t.next()
+    let second: Option<str> = t.next()
+    let text: str = match first {
+        .None => root_help(),
+        .Some("project") => help_for_sub("project", second)?,
+        .Some("media") => help_for_sub("media", second)?,
+        .Some("transcript") => help_for_sub("transcript", second)?,
+        .Some("tx") => help_for_sub("tx", second)?,
+        .Some("snapshot") => help_for_sub("snapshot", second)?,
+        .Some("daemon") => help_for_sub("daemon", second)?,
+        .Some("export") => export_help(),
+        .Some("render-frame") => render_frame_help(),
+        .Some("import") => import_help(),
+        .Some("undo") => undo_help(),
+        .Some("redo") => redo_help(),
+        .Some(other) => fail unrecognized_subcommand(other, "zonda [OPTIONS] <COMMAND>"),
+    }
+    fail ParseStop.Help { text }
+}
+
+fn root_help() -> str {
+    "Zonda local creative studio CLI\n\nUsage: zonda [OPTIONS] <COMMAND>\n\nCommands:\n  project       Create, open, and list local Zonda Projects\n  import        Import an image, video, audio, or font asset non-destructively via Smart Media Import\n  media         Inspect missing Smart Media, relink moved sources, and consolidate external assets into `assets/`\n  transcript    Cut timed clips and captions directly from transcript word or silence spans\n  export        Render and export a Deliverable into `<project>/exports/`\n  render-frame  Render a single frame of a static or timed Composition at exact `zonda-time` ticks to PNG\n  tx            Validate and apply atomic Transactions through `zonda-engine`\n  undo          Deterministically undo the most recent committed Transaction\n  redo          Deterministically redo the most recently undone Transaction\n  snapshot      Create, list, and restore SQLite Time Travel Snapshots in `.zonda/history.db`\n  daemon        Inspect or stop the local loopback `zondad` daemon\n  help          Print this message or the help of the given subcommand(s)\n\nOptions:\n      --runtime-dir <RUNTIME_DIR>    Override runtime discovery directory (defaults to $$XDG_RUNTIME_DIR/zonda or ~/.config/zonda) [env: ZONDA_RUNTIME_DIR=]\n      --config-dir <CONFIG_DIR>      Override config directory (defaults to $$XDG_CONFIG_HOME/zonda or ~/.config/zonda) [env: ZONDA_CONFIG_DIR=]\n      --projects-dir <PROJECTS_DIR>  Override default projects root directory (defaults to ~/ZondaProjects) [env: ZONDA_PROJECTS_DIR=]\n  -h, --help                         Print help\n  -V, --version                      Print version\n"
+}
+
+fn project_help() -> str {
+    "Create, open, and list local Zonda Projects\n\nUsage: zonda project <COMMAND>\n\nCommands:\n  new   Create a new Zonda Project folder (`zonda.json` + `.zonda/`) and register it\n  open  Validate and register an existing local Zonda Project folder\n  ls    List recently opened Zonda Projects from the Hybrid Project registry\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn project_new_help() -> str {
+    "Create a new Zonda Project folder (`zonda.json` + `.zonda/`) and register it\n\nUsage: zonda project new <NAME> [OPTIONS]\n\nArguments:\n  <NAME>  Human-readable project name (also used as the folder name unless --dir is passed)\n\nOptions:\n      --dir <DIR>  Create the project at an explicit local folder instead of under ~/ZondaProjects/<name>\n  -h, --help       Print help\n"
+}
+
+fn project_open_help() -> str {
+    "Validate and register an existing local Zonda Project folder\n\nUsage: zonda project open <PATH> [OPTIONS]\n\nArguments:\n  <PATH>  Path to an existing Zonda Project directory containing `zonda.json`\n\nOptions:\n      --json   Output opened Project info and any `MissingMedia` diagnostics as pretty-printed JSON\n  -h, --help   Print help\n"
+}
+
+fn project_ls_help() -> str {
+    "List recently opened Zonda Projects from the Hybrid Project registry\n\nUsage: zonda project ls [OPTIONS]\n\nOptions:\n      --json   Output registry entries as pretty-printed JSON\n  -h, --help   Print help\n"
+}
+
+fn import_help() -> str {
+    "Import an image, video, audio, or font asset non-destructively via Smart Media Import\n\nUsage: zonda import <SOURCE> [OPTIONS]\n\nArguments:\n  <SOURCE>  Source media file path on disk (never mutated)\n\nOptions:\n      --project <PROJECT>  Path to the target Zonda Project directory (defaults to current directory)\n      --id <ID>            Smart Media identifier stored in `zonda.json` (defaults to a sanitized stem)\n      --name <NAME>        Optional destination filename strictly inside `<project>/assets/`\n      --ai-generated       Mark asset as AI-generated so it is always copied into `<project>/assets/` regardless of size\n  -h, --help               Print help\n"
+}
+
+fn media_help() -> str {
+    "Inspect missing Smart Media, relink moved sources, and consolidate external assets into `assets/`\n\nUsage: zonda media <COMMAND>\n\nCommands:\n  status       Inspect Smart Media records and report structured MissingMedia diagnostics\n  relink       Relink missing Smart Media to a relocated file or search directory via an atomic Transaction\n  consolidate  Consolidate external path-referenced Smart Media into `<project>/assets/` (copy or OS reflink)\n  help         Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn media_status_help() -> str {
+    "Inspect Smart Media records and report structured MissingMedia diagnostics\n\nUsage: zonda media status [OPTIONS]\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --json               Output structured status and `MissingMedia` diagnostics as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn media_relink_help() -> str {
+    "Relink missing Smart Media to a relocated file or search directory via an atomic Transaction\n\nUsage: zonda media relink [OPTIONS]\n\nOptions:\n      --project <PROJECT>        Path to the Zonda Project directory (defaults to current directory)\n      --id <ID>                  Target Smart Media ID to relink (required with --path; optional filter with --search-dir)\n      --path <PATH>              Relocated source file path to relink `--id` to (mutually exclusive with --search-dir)\n      --search-dir <SEARCH_DIR>  Directory to scan for relocated missing media by SHA-256 checksum or filename\n      --require-checksum         Require the relinked candidate's SHA-256 checksum to match the recorded checksum\n      --json                     Output structured relink result and committed `DocumentDiff` as pretty-printed JSON\n  -h, --help                     Print help\n"
+}
+
+fn media_consolidate_help() -> str {
+    "Consolidate external path-referenced Smart Media into `<project>/assets/` (copy or OS reflink)\n\nUsage: zonda media consolidate [OPTIONS]\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --id <ID>            Optional Smart Media IDs to consolidate (repeatable; defaults to all PathReference assets)\n      --json               Output structured consolidate report and committed `DocumentDiff` as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn transcript_help() -> str {
+    "Cut timed clips and captions directly from transcript word or silence spans\n\nUsage: zonda transcript <COMMAND>\n\nCommands:\n  cut   Compile transcript word or silence spans into one atomic, undoable timeline Transaction\n  help  Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn transcript_cut_help() -> str {
+    "Compile transcript word or silence spans into one atomic, undoable timeline Transaction\n\nUsage: zonda transcript cut --composition <COMPOSITION> --transcript <TRANSCRIPT> [OPTIONS]\n\nOptions:\n      --project <PROJECT>                    Path to the Zonda Project directory (defaults to current directory)\n      --composition <COMPOSITION>            Target timed Composition ID\n      --transcript <TRANSCRIPT>              Target registered TranscriptAsset ID\n      --mode <MODE>                          Cut mode: `delete-spans` or `keep-spans` [default: delete-spans]\n      --words <WORDS>                        Inclusive 0-based word index or span (`IDX`, `START..=END`, or `START-END`; repeatable)\n      --silence <SILENCES>                   Explicit silence gap target (`leading` or 0-based word index; repeatable)\n      --silences-over-ms <SILENCES_OVER_MS>  Remove all silence gaps with duration >= exact milliseconds\n      --silences-over-ticks <SILENCES_OVER_TICKS>  Remove all silence gaps with duration >= exact ticks\n      --timeline-offset-ticks <TIMELINE_OFFSET_TICKS>  Optional non-negative timeline offset in exact ticks\n      --label <LABEL>                        Optional human-readable Transaction label\n      --json                                 Output structured `TranscriptCutResponse` and `DocumentDiff` as pretty-printed JSON\n  -h, --help                                 Print help\n"
+}
+
+fn export_help() -> str {
+    "Render and export a Deliverable into `<project>/exports/`\n\nUsage: zonda export [OPTIONS]\n\nOptions:\n      --png  Export the evaluated static Composition as PNG file(s)\n      --jpg  Export the evaluated static Composition as JPG file(s)\n      --webp Export the evaluated static Composition as WebP file(s)\n      --pdf  Export the evaluated static Composition as a single (multi-page) PDF file\n      --mp4  Export the evaluated timed Composition as a playable H.264 (+ AAC audio) MP4 file\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --deliverable <DELIVERABLE>  Deliverable ID to export (optional when the Project defines exactly one Deliverable)\n      --composition <COMPOSITION>  Composition ID to export directly (optional when --deliverable is not set)\n      --out <OUT>           Relative output filename or prefix strictly inside `<project>/exports/` (or `--out-dir`)\n      --out-dir <OUT_DIR>   Optional explicit validated output directory (defaults to `<project>/exports/`)\n      --json                Output structured export summary and final `ExportJobProgress` as pretty-printed JSON\n  -h, --help                Print help\n"
+}
+
+fn render_frame_help() -> str {
+    "Render a single frame of a static or timed Composition at exact `zonda-time` ticks to PNG\n\nUsage: zonda render-frame --t <T> [OPTIONS]\n\nOptions:\n      --t <T>                      Exact evaluation timestamp in `zonda-time` ticks (`0` = start / static fast path)\n      --project <PROJECT>          Path to the Zonda Project directory (defaults to current directory)\n      --composition <COMPOSITION>  Composition ID to evaluate (optional when --deliverable is set or Project defines one Composition)\n      --deliverable <DELIVERABLE>  Deliverable ID to evaluate (optional; applies Deliverable output dimensions)\n      --out <OUT>                  Relative output PNG filename strictly inside `<project>/exports/` (defaults to `frame-<t>.png`)\n  -h, --help                       Print help\n"
+}
+
+fn tx_help() -> str {
+    "Validate and apply atomic Transactions through `zonda-engine`\n\nUsage: zonda tx <COMMAND>\n\nCommands:\n  apply  Apply a JSON-encoded atomic Transaction to a Project\n  help   Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn tx_apply_help() -> str {
+    "Apply a JSON-encoded atomic Transaction to a Project\n\nUsage: zonda tx apply [OPTIONS]\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --file <FILE>        Path to a UTF-8 JSON file containing a `zonda-proto` Transaction\n      --inline <INLINE>    Inline UTF-8 JSON string containing a `zonda-proto` Transaction\n      --json               Output the committed `DocumentDiff` as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn undo_help() -> str {
+    "Deterministically undo the most recent committed Transaction\n\nUsage: zonda undo [OPTIONS]\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --json               Output the resulting `DocumentDiff` as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn redo_help() -> str {
+    "Deterministically redo the most recently undone Transaction\n\nUsage: zonda redo [OPTIONS]\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --json               Output the resulting `DocumentDiff` as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn snapshot_help() -> str {
+    "Create, list, and restore SQLite Time Travel Snapshots in `.zonda/history.db`\n\nUsage: zonda snapshot <COMMAND>\n\nCommands:\n  create   Create a named or auto-labeled Time Travel Snapshot in `.zonda/history.db`\n  ls       List persisted Time Travel Snapshots in `.zonda/history.db`\n  restore  Restore a Time Travel Snapshot as a single atomic, undoable Transaction\n  help     Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn snapshot_create_help() -> str {
+    "Create a named or auto-labeled Time Travel Snapshot in `.zonda/history.db`\n\nUsage: zonda snapshot create [LABEL] --project <PROJECT> [OPTIONS]\n\nArguments:\n  [LABEL]  Human-readable checkpoint label (required unless --auto is passed)\n\nOptions:\n      --auto               Create an auto-labeled snapshot (optional custom label may still be provided)\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --json               Output the created `SnapshotMetadata` as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn snapshot_ls_help() -> str {
+    "List persisted Time Travel Snapshots in `.zonda/history.db`\n\nUsage: zonda snapshot ls [OPTIONS]\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --json               Output snapshot metadata list as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn snapshot_restore_help() -> str {
+    "Restore a Time Travel Snapshot as a single atomic, undoable Transaction\n\nUsage: zonda snapshot restore <ID> [OPTIONS]\n\nArguments:\n  <ID>  Snapshot identifier to restore (from `zonda snapshot ls`)\n\nOptions:\n      --project <PROJECT>  Path to the Zonda Project directory (defaults to current directory)\n      --json               Output the resulting `DocumentDiff` as pretty-printed JSON\n  -h, --help               Print help\n"
+}
+
+fn daemon_help() -> str {
+    "Inspect or stop the local loopback `zondad` daemon\n\nUsage: zonda daemon <COMMAND>\n\nCommands:\n  status  Probe the local `zondad` instance and print its PID, port, and protocol version\n  stop    Request a graceful shutdown of the running local `zondad` instance\n  help    Print this message or the help of the given subcommand(s)\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn daemon_status_help() -> str {
+    "Probe the local `zondad` instance and print its PID, port, and protocol version\n\nUsage: zonda daemon status\n\nOptions:\n  -h, --help  Print help\n"
+}
+
+fn daemon_stop_help() -> str {
+    "Request a graceful shutdown of the running local `zondad` instance\n\nUsage: zonda daemon stop\n\nOptions:\n  -h, --help  Print help\n"
+}

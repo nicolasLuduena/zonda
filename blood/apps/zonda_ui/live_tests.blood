@@ -1,0 +1,185 @@
+/// The whole app without a screen on a real daemon: `acceptance_headless_shell.rs` and the end of
+/// `acceptance_workspace_layout.rs`. (The rest of the latter is in `pkg/layout`.) The pictures that
+/// Rust compares with golden files are left out: `compare-ui` compares with Rust itself.
+///
+/// Needs `zondad`, from `ZONDA_DAEMON_BIN` or the usual target folders. Without it each test says so
+/// and passes.
+namespace zonda_ui
+
+/// Folders for one test, with the daemon to use.
+priv struct Lab { root: str, zondad: str }
+
+priv fn daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/debug/zondad", "../target/release/zondad", "../../target/debug/zondad", "../../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false { let whole = try std.sys.Fs.resolve(near); if whole is .Ok(path) { return .Some(path.clone()) } }
+    }
+    .None
+}
+
+priv fn Lab.open(name: str) -> Option<Lab> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(zondad) = daemon_bin() else {
+        std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+        return .None
+    }
+    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-ui-$name-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(root)?
+    .Some(Lab { root, zondad })
+}
+
+priv fn Lab.at(l: Lab, name: str) -> str { std.path.join(l.root, name) }
+
+priv fn Lab.paths(l: Lab) -> zonda.client.DaemonPaths {
+    zonda.client.DaemonPaths { runtime_dir: l.at("runtime"), config_dir: l.at("config"), projects_dir: l.at("ZondaProjects"), daemon_bin_override: .Some(l.zondad.clone()) }
+}
+
+/// Plays `script` and saves the tree as NAME.json and, with `more`, whatever else `probe` can.
+priv fn Lab.run(l: Lab, name: str, script: str, more: Vec<str>, launch: LaunchConfig) -> u8
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, probe.Refused } {
+    let args: Vec<str> = ["--tree", l.at("$name.json"), "--fps", "120"]
+    if script != "" {
+        std.sys.write_text(l.at("$name-script.json"), script)?
+        args.push("--script")
+        args.push(l.at("$name-script.json"))
+    }
+    for a in more { args.push(a.clone()) }
+    run_with(probe.Plan.parse(args)?, launch, l.paths())
+}
+
+priv fn Lab.tree(l: Lab, name: str) -> probe.Tree needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, probe.Refused } {
+    probe.Tree.parse(std.sys.Fs.read_text(l.at("$name.json"))?)?
+}
+
+/// Stops the daemon that wrote this lab's `daemon.json`, by asking it, and removes the folders.
+priv fn Lab.close(l: Lab) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let info = try zonda.client.DiscoveryInfo.read_from_dir(l.at("runtime"))
+    if info is .Ok(at) {
+        let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+        if client is .Ok(c) { let _ = try c.shutdown() }
+    }
+    let _ = try std.sys.Fs.remove_tree(l.root)
+}
+
+/// Everything that can be read in the tree.
+priv fn texts(t: probe.Tree) -> str {
+    let all: Vec<str> = []
+    for e in t.elements { all.push("${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}") }
+    std.text.join(all, "\n")
+}
+
+priv fn rect(t: probe.Tree, name: str) -> [f64; 4] { if t.find(name) is .Some(e) { e.rect } else { [0.0 - 1.0, 0.0, 0.0, 0.0] } }
+
+priv fn help_of(t: probe.Tree, name: str) -> str { if t.find(name) is .Some(e) { e.help ?? "" } else { "" } }
+
+priv fn holds_near(p: zonda.picture.RgbaImageBuffer, r: i64, g: i64, b: i64, most: i64) -> bool {
+    let at: u64 = 0
+    while at + 3 < p.pixels.len() {
+        let off = [p.pixels[at].to_i64() - r, p.pixels[at + 1].to_i64() - g, p.pixels[at + 2].to_i64() - b]
+        if off[0] <= most && off[0] >= -most && off[1] <= most && off[1] >= -most && off[2] <= most && off[2] >= -most { return true }
+        at += 4
+    }
+    false
+}
+
+priv fn save_project(dir: str, title: str) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "zonda.json"), zonda.doc.Project.new(title, "2026-12-15T00:00:00Z")?.to_json_pretty()?)?
+}
+
+test "headless shell: starts the daemon, both languages, makes, opens and switches projects" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("shell")? else { return }
+        defer lab.close()
+        let spot = lab.at("external/ClientSpot")
+        save_project(spot, "Client Spot")?
+
+        assert lab.run("en", "", ["--at", "0.2", "--snap", lab.at("en.png")], LaunchConfig { locale: .Some("en") })? == 0
+        // Nobody else may read the token.
+        assert std.sys.Fs.stat(lab.at("runtime/daemon.json"))?.mode & 0o777 == 0o600
+        let en = lab.tree("en")?
+        assert en.warnings == []
+        for key in ["projects-switcher-trigger", "locale-switcher", "locale-btn-en", "locale-btn-es", "daemon-status-chip", "projects-switcher-panel", "btn-new-project", "btn-open-folder", "recent-projects-list"] {
+            assert en.find(key) is .Some(_)
+        }
+        assert texts(en).contains("New Project") && texts(en).contains("Open Folder") && texts(en).contains("Connected")
+        let shot = zonda.picture.decode_png_bytes(std.sys.Fs.read(lab.at("en.png"))?)?
+        assert holds_near(shot, 0x13, 0x11, 0x12, 4) && holds_near(shot, 0x1b, 0x18, 0x19, 4) && holds_near(shot, 0xe7, 0xa4, 0x3b, 6)
+
+        assert lab.run("es", "[{\"t\": 0.06, \"type\": \"tap\", \"key\": \"locale-btn-es\"}]", ["--at", "0.25", "--snap", lab.at("es.png")], LaunchConfig { locale: .Some("en") })? == 0
+        let es = lab.tree("es")?
+        assert es.warnings == []
+        assert texts(es).contains("Nuevo proyecto") && texts(es).contains("Abrir carpeta") && texts(es).contains("Conectado")
+        assert zonda.picture.decode_png_bytes(std.sys.Fs.read(lab.at("es.png"))?)?.pixels != shot.pixels
+
+        let script = "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-new-project\"}, {\"t\": 0.14, \"type\": \"tap\", \"key\": \"btn-open-folder\"}, {\"t\": 0.24, \"type\": \"tap\", \"key\": \"recent-project-1\"}]"
+        assert lab.run("switch", script, ["--at", "0.4"], LaunchConfig { locale: .Some("en"), new_project_name: .Some("Alpha Cut"), open_folder_path: .Some(spot) })? == 0
+        let after = lab.tree("switch")?
+        assert after.warnings == []
+        assert after.find("projects-switcher-trigger") is .Some(e) && e.label == .Some("Alpha Cut")
+        assert texts(after).contains("Client Spot")
+        assert std.sys.Fs.exists(lab.at("ZondaProjects/Alpha Cut/zonda.json"))?
+    }
+}
+
+test "workspace: order of the panes, splitters and their limits, what a change of mode keeps" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = Lab.open("workspace")? else { return }
+        defer lab.close()
+        let dir = lab.at("ZondaProjects/LaunchCampaign")
+        save_project(dir, "Launch Campaign Q2")?
+        let launch = LaunchConfig { locale: .Some("en"), project: .Some(dir.clone()) }
+
+        assert lab.run("chat", "", ["--at", "0.2"], launch)? == 0
+        let chat = lab.tree("chat")?
+        assert chat.warnings == [] && texts(chat).contains("Launch Campaign Q2")
+        assert rect(chat, "pane-slot-resources")[0] < rect(chat, "pane-slot-chat")[0] && rect(chat, "pane-slot-chat")[0] < rect(chat, "pane-slot-canvas")[0]
+        assert rect(chat, "pane-slot-resources")[2] >= zonda.layout.MIN_LEFT_WIDTH.to_f64() - 1.0
+        assert rect(chat, "pane-slot-chat")[2] >= zonda.layout.MIN_CENTER_WIDTH.to_f64() - 1.0
+        assert rect(chat, "pane-slot-canvas")[2] >= zonda.layout.MIN_RIGHT_WIDTH.to_f64() - 1.0
+        assert help_of(chat, "mode-btn-chat-first") != "" && help_of(chat, "mode-btn-editor-first") != ""
+
+        assert lab.run("editor", "[{\"t\": 0.06, \"type\": \"tap\", \"key\": \"mode-btn-editor-first\"}]", ["--at", "0.25"], launch)? == 0
+        let editor = lab.tree("editor")?
+        assert editor.warnings == [] && texts(editor).contains("Launch Campaign Q2")
+        assert rect(editor, "pane-slot-resources")[0] < rect(editor, "pane-slot-canvas")[0] && rect(editor, "pane-slot-canvas")[0] < rect(editor, "pane-slot-chat")[0]
+        assert rect(editor, "pane-slot-canvas")[2] > rect(editor, "pane-slot-chat")[2]
+
+        let script = """
+            [{"t": 0.04, "type": "tap", "key": "resource-slot-layers", "hold": 0.02},
+             {"t": 0.10, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+             {"t": 0.16, "type": "tap", "key": "mode-btn-editor-first", "hold": 0.02},
+             {"t": 0.22, "type": "drag", "key": "splitter-left-center", "dx": 70, "dur": 0.06},
+             {"t": 0.34, "type": "drag", "key": "splitter-center-right", "dx": -60, "dur": 0.06},
+             {"t": 0.46, "type": "drag", "key": "splitter-left-center", "dx": 800, "dur": 0.06},
+             {"t": 0.58, "type": "drag", "key": "splitter-left-center", "dx": -800, "dur": 0.06},
+             {"t": 0.70, "type": "tap", "key": "mode-btn-chat-first", "hold": 0.02}]
+            """
+        assert lab.run("resize", script, ["--tree-at", "0.32,0.44,0.56,0.68,0.78", "--at", "0.80"], launch)? == 0
+        for i in 0u64..5 { assert lab.tree("resize.$i")?.warnings == [] }
+        assert rect(lab.tree("resize.0")?, "pane-slot-resources")[2] > 305.0
+        assert rect(lab.tree("resize.1")?, "pane-slot-chat")[2] > 365.0
+        let most = lab.tree("resize.2")?
+        assert rect(most, "pane-slot-resources")[2] <= zonda.layout.MAX_LEFT_WIDTH.to_f64() + 1.5
+        assert rect(most, "pane-slot-canvas")[2] >= zonda.layout.MIN_CENTER_WIDTH.to_f64() - 1.5
+        let least = rect(lab.tree("resize.3")?, "pane-slot-resources")[2]
+        assert least >= zonda.layout.MIN_LEFT_WIDTH.to_f64() - 1.5 && least <= zonda.layout.MIN_LEFT_WIDTH.to_f64() + 2.0
+        let back = lab.tree("resize.4")?
+        assert rect(back, "pane-slot-resources")[0] < rect(back, "pane-slot-chat")[0] && rect(back, "pane-slot-chat")[0] < rect(back, "pane-slot-canvas")[0]
+        assert back.find("resource-slot-layers") is .Some(e) && e.selected
+        assert back.find("chat-tab-copy") is .Some(e) && e.selected
+        assert texts(back).contains("Launch Campaign Q2")
+
+        assert lab.run("es", "[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"locale-btn-es\", \"hold\": 0.02}, {\"t\": 0.12, \"type\": \"tap\", \"key\": \"mode-btn-editor-first\", \"hold\": 0.02}]", ["--at", "0.28"], launch)? == 0
+        let es = lab.tree("es")?
+        assert es.warnings == []
+        assert rect(es, "pane-slot-resources")[0] < rect(es, "pane-slot-canvas")[0] && rect(es, "pane-slot-canvas")[0] < rect(es, "pane-slot-chat")[0]
+        for key in ["mode-btn-chat-first", "mode-btn-editor-first"] { assert help_of(es, key) != "" && help_of(es, key) != help_of(chat, key) }
+    }
+}

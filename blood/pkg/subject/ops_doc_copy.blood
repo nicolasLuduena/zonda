@@ -1,0 +1,350 @@
+// Copy Doc path/content validation operations for `zonda.doc`.
+namespace zonda.subject
+
+priv fn run_doc_copy(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    match op {
+        "doc.copy_doc_path" => {
+            let id = text_arg(a, "id")?
+            let title = text_arg(a, "title")?
+            let path = text_arg(a, "path")?
+            let language = copy_doc_opt_text_arg(a, "language")?
+            let content = copy_doc_content_arg(a)?
+            let doc = zonda.doc.CopyDoc {
+                id: id.clone(),
+                title: title.clone(),
+                path: path.clone(),
+                language,
+            }
+            let res = try {
+                doc.validate()?
+                let normalized = zonda.doc.validate_copy_doc_path(path)?
+                if content is .Some(text) {
+                    zonda.doc.validate_copy_doc_content(text)?
+                }
+                normalized
+            }
+            match res {
+                .Ok(normalized) => std.json.encode(normalized),
+                .Err(e) => fail copy_doc_fail(e),
+            }
+        },
+        "doc.copy_doc_io" => run_copy_doc_io(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn run_copy_doc_io(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let .Some(raw_steps) = a.get_view("steps") else { fail missing("steps") }
+    let .List { items } = raw_steps else { fail .BadRequest("steps must be a list") }
+    let (pid, seed) = std.sys.Fs.temp_seed("copy-io")
+    let base = "/tmp/zonda-copy-io-${pid}-${seed}"
+    let _ = copy_doc_io_remove_quiet(base)
+    copy_doc_io_make_dir(base)?
+    let root_res = try zonda.doc.canonicalize_existing(base)
+    let root = match root_res {
+        .Ok(r) => r,
+        .Err(_) => fail .BadRequest("cannot canonicalize temp root"),
+    }
+    let project = "$root/proj"
+    copy_doc_io_make_dir(project)?
+    defer { let _ = copy_doc_io_remove_quiet(root) }
+    let outputs: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        outputs.push(copy_doc_io_step(items[i], project, root)?)
+    }
+    "{\"steps\":[${std.text.join(outputs, ",")}]}"
+}
+
+priv fn copy_doc_io_step(step: std.json.Value, project: str, root: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let action = text_arg(step, "do")?
+    match action {
+        "write" => {
+            let path = text_arg(step, "path")?
+            let content = text_arg(step, "content")?
+            let res = try zonda.doc.write_copy_doc_atomic(project, path, content)
+            match res {
+                .Ok(written) => copy_doc_io_ok(std.json.encode(copy_doc_io_norm(root, written))),
+                .Err(e) => copy_doc_io_err_step(e, root),
+            }
+        },
+        "read" => {
+            let path = text_arg(step, "path")?
+            let res = try zonda.doc.read_copy_doc(project, path)
+            match res {
+                .Ok(content) => copy_doc_io_ok(std.json.encode(content)),
+                .Err(e) => copy_doc_io_err_step(e, root),
+            }
+        },
+        "read_all" => {
+            let res = try zonda.doc.read_copy_docs(project)
+            match res {
+                .Ok(docs) => copy_doc_io_ok(copy_doc_io_map_json(root, docs)),
+                .Err(e) => copy_doc_io_err_step(e, root),
+            }
+        },
+        "sync" => {
+            let desired = copy_doc_io_desired(step)?
+            let res = try zonda.doc.sync_copy_docs_to_disk(project, desired)
+            match res {
+                .Ok(_) => copy_doc_io_ok("true"),
+                .Err(e) => copy_doc_io_err_step(e, root),
+            }
+        },
+        "remove" => {
+            let path = text_arg(step, "path")?
+            let res = try zonda.doc.remove_copy_doc_file(project, path)
+            match res {
+                .Ok(_) => copy_doc_io_ok("true"),
+                .Err(e) => copy_doc_io_err_step(e, root),
+            }
+        },
+        "resolve" => {
+            let path = text_arg(step, "path")?
+            let res = try zonda.doc.resolve_copy_doc_path(project, path)
+            match res {
+                .Ok(resolved) => copy_doc_io_ok(std.json.encode(copy_doc_io_norm(root, resolved))),
+                .Err(e) => copy_doc_io_err_step(e, root),
+            }
+        },
+        "exists" => {
+            let path = text_arg(step, "path")?
+            let target = "$project/$path"
+            let exists = try {
+                let _ = std.sys.Fs.stat(target)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            copy_doc_io_ok(if exists { "true" } else { "false" })
+        },
+        "put_file" => {
+            let path = text_arg(step, "path")?
+            let bytes = copy_doc_io_step_bytes(step)?
+            let target = "$project/$path"
+            copy_doc_io_make_parent(target)?
+            copy_doc_io_write_raw(target, bytes)?
+            copy_doc_io_ok("true")
+        },
+        "put_dir" => {
+            let path = text_arg(step, "path")?
+            copy_doc_io_make_dir("$project/$path")?
+            copy_doc_io_ok("true")
+        },
+        "put_oversized" => {
+            let path = text_arg(step, "path")?
+            let size = int_arg(step, "size")?
+            if size < 0 { fail missing("size") }
+            let target = "$project/$path"
+            copy_doc_io_make_parent(target)?
+            let bytes = std.bytes.of_str("x".repeat(size.to_u64()))
+            copy_doc_io_write_raw(target, bytes)?
+            copy_doc_io_ok("true")
+        },
+        "make_project_file" => {
+            let _ = copy_doc_io_remove_quiet(project)
+            copy_doc_io_write_raw(project, std.bytes.of_str("not a directory"))?
+            copy_doc_io_ok("true")
+        },
+        "remove_project" => {
+            let _ = copy_doc_io_remove_quiet(project)
+            copy_doc_io_ok("true")
+        },
+        "symlink_file" => {
+            let link_rel = text_arg(step, "link")?
+            let outside = "$root/outside.md"
+            copy_doc_io_write_raw(outside, std.bytes.of_str("secret"))?
+            let link = "$project/$link_rel"
+            copy_doc_io_make_parent(link)?
+            let _ = copy_doc_io_remove_quiet(link)
+            try {
+                std.sys.Fs.symlink(outside, link)?
+            } catch { err => fail copy_doc_io_bad_io(err) }
+            copy_doc_io_ok("true")
+        },
+        "symlink_docs" => {
+            let outside = "$root/outside-docs"
+            copy_doc_io_make_dir(outside)?
+            copy_doc_io_write_raw("$outside/leak.md", std.bytes.of_str("LEAKED"))?
+            let docs = "$project/docs"
+            let _ = copy_doc_io_remove_quiet(docs)
+            copy_doc_io_make_dir(project)?
+            try {
+                std.sys.Fs.symlink(outside, docs)?
+            } catch { err => fail copy_doc_io_bad_io(err) }
+            copy_doc_io_ok("true")
+        },
+        _ => fail .BadRequest("unknown copy doc step `$action`"),
+    }
+}
+
+priv fn copy_doc_io_ok(json_value: str) -> str { "{\"ok\":$json_value}" }
+
+priv fn copy_doc_io_norm(root: str, text: str) -> str {
+    text.replace(root, "<root>")
+}
+
+priv fn copy_doc_io_err_step(e: zonda.doc.DocError, root: str) -> str {
+    let out = "{\"kind\":${std.json.encode(e.kind())},\"message\":${std.json.encode(copy_doc_io_norm(root, e.message()))}"
+    let fc = e.foreign_class()
+    let ft = e.foreign_text()
+    match fc {
+        .Some(class) => {
+            match ft {
+                .Some(text) => {
+                    out.push(",\"foreign\":{\"class\":${std.json.encode(class)},\"text\":${std.json.encode(copy_doc_io_norm(root, text))}}")
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    out.push("}")
+    "{\"err\":$out}"
+}
+
+priv fn copy_doc_io_map_json(root: str, docs: Map<str, str>) -> str {
+    let out = "{"
+    let first = true
+    for key in zonda.doc.sorted_keys(docs) {
+        let .Some(value) = docs.lookup(key) else { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push(std.json.encode(key))
+        out.push(":")
+        out.push(std.json.encode(value))
+    }
+    out.push("}")
+    copy_doc_io_norm(root, out)
+}
+
+priv fn copy_doc_io_desired(step: std.json.Value) -> Map<str, str> fails { Fail } {
+    let .Some(raw) = step.get_view("desired") else { fail missing("desired") }
+    let desired: Map<str, str> = Map.new()
+    match raw {
+        .Object { keys, values } => {
+            let count = std.num.min(keys.len(), values.len())
+            for i in 0..count {
+                let key = keys[i].clone()
+                let .Some(value) = values[i].as_str() else { fail missing("desired") }
+                desired.insert(key, value.clone())
+            }
+        },
+        _ => fail .BadRequest("desired must be an object"),
+    }
+    desired
+}
+
+priv fn copy_doc_io_step_bytes(step: std.json.Value) -> Vec<u8> fails { Fail } {
+    let has_hex = match step.get_view("hex") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_content = match step.get_view("content") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_hex && has_content { fail .BadRequest("pass content or hex, not both") }
+    if has_content {
+        return std.bytes.of_str(text_arg(step, "content")?)
+    }
+    if has_hex {
+        return copy_doc_io_decode_hex(text_arg(step, "hex")?)?
+    }
+    fail .BadRequest("pass content or hex")
+}
+
+priv fn copy_doc_io_decode_hex(hex: str) -> Vec<u8> fails { Fail } {
+    if hex.len() % 2 != 0 { fail missing("hex") }
+    let out: Vec<u8> = Vec.with_capacity(hex.len() / 2)
+    let i: u64 = 0
+    while i < hex.len() {
+        let hi = copy_doc_io_hex_nibble(hex.byte(i))?
+        let lo = copy_doc_io_hex_nibble(hex.byte(i + 1))?
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn copy_doc_io_hex_nibble(b: u8) -> u8 fails { Fail } {
+    if b >= '0' && b <= '9' { b - '0' }
+    else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+    else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+    else { fail missing("hex") }
+}
+
+priv fn copy_doc_io_bad_io(err: std.sys.IoError) -> Fail {
+    Fail.BadRequest(err.kind.message())
+}
+
+priv fn copy_doc_io_make_dir(path: str) needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch { err => fail copy_doc_io_bad_io(err) }
+}
+
+priv fn copy_doc_io_make_parent(path: str) needs { std.sys.Fs } fails { Fail } {
+    let cut: Option<u64> = .None
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            cut = .Some(i)
+            break
+        }
+    }
+    if cut is .Some(at) && at > 0 {
+        copy_doc_io_make_dir("${path[0..at]}")?
+    }
+}
+
+priv fn copy_doc_io_write_raw(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.write(path, bytes)?
+    } catch { err => fail copy_doc_io_bad_io(err) }
+}
+
+priv fn copy_doc_io_remove_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn copy_doc_opt_text_arg(a: std.json.Value, key: str) -> Option<str> fails { Fail } {
+    let .Some(value) = a.get_view(key) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(s) = value.as_str() else { fail missing(key) }
+    .Some(s.clone())
+}
+
+priv fn copy_doc_content_arg(a: std.json.Value) -> Option<str> fails { Fail } {
+    let has_content = match a.get_view("content") {
+        .Some(_) => true,
+        .None => false,
+    }
+    let has_bytes = match a.get_view("content_bytes") {
+        .Some(_) => true,
+        .None => false,
+    }
+    if has_content && has_bytes {
+        fail .BadRequest("pass content or content_bytes, not both")
+    }
+    if has_content {
+        let .Some(value) = a.get_view("content") else { fail missing("content") }
+        let .Some(s) = value.as_str() else { fail missing("content") }
+        return .Some(s.clone())
+    }
+    if has_bytes {
+        let .Some(value) = a.get_view("content_bytes") else { fail missing("content_bytes") }
+        let .Some(n) = value.as_u64() else { fail missing("content_bytes") }
+        return .Some("a".repeat(n))
+    }
+    .None
+}
+
+priv fn copy_doc_fail(e: zonda.doc.DocError) -> Fail {
+    let foreign: Option<Foreign> = match (e.foreign_class(), e.foreign_text()) {
+        (.Some(class), .Some(text)) => .Some(Foreign { class, text }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}

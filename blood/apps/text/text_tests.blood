@@ -1,0 +1,194 @@
+/// The unit tests of `text.rs` and `fonts.rs` that don't need captions, and of the pixel effects.
+namespace text
+
+fn sample_text_layer(text: str, language: str, max_width: Option<f32>) -> EvaluatedTextLayer {
+    let style = plain_style("sans-serif", 24.0, 400)
+    style.max_width = max_width
+    EvaluatedTextLayer { layer_id: "t1", text: text.clone(), language: language.clone(), style }
+}
+
+fn sizes(mut e: TextEngine, layer: EvaluatedTextLayer) -> [f32; 2] needs { TextFfi } fails { TextError } {
+    e.measure_text(layer.text, layer.language, layer.style)?.size
+}
+
+test "empty and whitespace text layers rasterize cleanly to none" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        assert e.rasterize_text_layer(sample_text_layer("", "en", .Some(200.0)), 2048)?.is_none()
+        assert e.rasterize_text_layer(sample_text_layer("   ", "es", .Some(200.0)), 2048)?.is_none()
+        e.close()
+    }
+}
+
+test "spanish diacritics and bold weight rasterize distinct alpha masks" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let regular = sample_text_layer("¡Diseño español! áéíóúñ¿¡", "es", .Some(300.0))
+        let bold = regular.clone()
+        bold.style.font_weight = 700
+        let light = e.rasterize_text_layer(regular, 2048)?
+        let heavy = e.rasterize_text_layer(bold, 2048)?
+        assert light.is_some() && heavy.is_some()
+        if light is .Some(a) {
+            let solid = false
+            let at: u64 = 3
+            while at < a.rgba8.len() { if a.rgba8[at] > 200 { solid = true }; at += 4 }
+            assert solid
+            if heavy is .Some(b) { assert a.rgba8 != b.rgba8 }
+        }
+        e.close()
+    }
+}
+
+test "shaping keeps the full canonical language tag" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        assert e.shape_text_layer(sample_text_layer("Grüß Gott", "de-de-1901", .Some(240.0)))?.language == "de-DE-1901"
+        let extended = e.shape_text_layer(sample_text_layer("Hello Mandarin", "zh-cmn-hans-cn", .Some(240.0)))?
+        assert extended.language == "zh-cmn-Hans-CN" && extended.glyph_count > 0
+        let private = e.shape_text_layer(sample_text_layer("Studio Copy", "X-Studio", .Some(240.0)))?
+        assert private.language == "x-studio" && private.glyph_count > 0
+        e.close()
+    }
+}
+
+test "measured text matches how it is shaped and drawn" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let english = sizes(mut e, sample_text_layer("Hello Zonda", "en", .None))?
+        assert english[0] > 1.0 && english[1] > 1.0
+        let spanish = sample_text_layer("¡Lanzamiento!", "es", .None)
+        let spanish_size = sizes(mut e, spanish)?
+        assert spanish_size[0] > 1.0 && spanish_size[1] > 1.0
+
+        let long_text = "Zonda renders deterministic multilingual typography across wrapped lines."
+        let wrapped = sample_text_layer(long_text, "en", .Some(160.0))
+        let wrapped_size = sizes(mut e, wrapped)?
+        assert wrapped_size[1] > sizes(mut e, sample_text_layer(long_text, "en", .None))?[1]
+        assert wrapped_size[0] >= 160.0
+
+        let doubled = spanish.clone()
+        doubled.style.font_size = 48.0
+        let doubled_size = sizes(mut e, doubled)?
+        for i in 0u64..2 {
+            let ratio = doubled_size[i] / spanish_size[i]
+            assert ratio >= 1.75 && ratio <= 2.25
+        }
+
+        for layer in [spanish.clone(), wrapped] {
+            let measured = sizes(mut e, layer)?
+            let shaped = e.shape_text_layer(layer)?
+            assert measured[1] == std.f32.max(shaped.height, 1.0)
+            assert measured[0] >= std.f32.max(shaped.width, 1.0)
+            let picture = e.rasterize_text_layer(layer, 2048)?
+            assert picture is .Some(it) && it.layout_width == measured[0] && it.layout_height == measured[1]
+        }
+
+        let empty = sizes(mut e, sample_text_layer("", "en", .None))?
+        assert empty[0] >= 1.0 && empty[1] >= 1.0
+        let spaces = sizes(mut e, sample_text_layer("   ", "es", .Some(120.0)))?
+        assert spaces[0] >= 120.0 && spaces[1] >= 1.0
+
+        let zero: f32 = 0.0
+        for bad_size in [zero, -12.0, zero / zero, 1.0 / zero, -1.0 / zero] {
+            let bad = spanish.clone()
+            bad.style.font_size = bad_size
+            let result = try sizes(mut e, bad)
+            assert result is .Err(why) && why is .InvalidTextLayer { .. }
+        }
+        e.close()
+    }
+}
+
+fn many(part: str, times: u64) -> str { let out: str = ""; for _ in 0..times { out.push(part) }; out }
+
+test "explicit line breaks past the limit are refused before shaping" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        assert count_explicit_lines("") == 0
+        assert count_explicit_lines("hello") == 1
+        for text in ["a\nb", "a\r\nb", "a\rb", "a\u{2028}b", "a\u{2029}b"] { assert count_explicit_lines(text) == 2 }
+        assert count_explicit_lines("a\n\r") == 3
+
+        let e = TextEngine.new()
+        for (part, times) in [("a\n", 32768u64), ("a\r", 3000), ("a\u{2028}", 3000), ("a\u{2029}", 3000), ("a\r\n", MAX_TEXT_LINES)] {
+            let layer = sample_text_layer(many(part, times), "en", .Some(400.0))
+            let checked = try validate_text_layer(layer)
+            assert checked is .Err(why) && why is .TextLayoutExceededLimits { .. }
+            let measured = try sizes(mut e, layer)
+            assert measured is .Err(why) && why is .TextLayoutExceededLimits { .. }
+        }
+        e.close()
+        // `\r\n` is a single break, so this many lines pass.
+        let at_limit = "${many("a\r\n", MAX_TEXT_LINES - 1)}a"
+        assert (try validate_text_layer(sample_text_layer(at_limit, "en", .Some(400.0)))) is .Ok(_)
+    }
+}
+
+test "a loaded font keeps only the tables that drawing text needs" {
+    provide { std.sys.Host } {
+        let file = font_bytes("LiberationSans-Regular.ttf")?
+        let font = loaded_tables(file)
+        assert has_table(file, "fpgm")
+        // The empty table that keeps Rust's shaper from checking the layout tables.
+        assert has_table(font, "mort") && table(font, "mort").is_empty()
+        for i in 0..u16_at(font, 4).to_u64() {
+            let name = u32_at(font, 12 + 16 * i)
+            assert name == tag("mort") || zonda.doc.LOADED_FONT_TABLES.any({ kept => tag(kept) == name })
+        }
+        for name in zonda.doc.LOADED_FONT_TABLES {
+            assert has_table(font, name) == has_table(file, name)
+            assert table(font, name) == table(file, name)
+        }
+    }
+}
+
+test "text layers that look the same share a cache key" {
+    let layer = sample_text_layer("Same", "en-us", .None)
+    let moved = layer.clone()
+    moved.layer_id = "t2"
+    moved.opacity = 0.5
+    moved.transform.x = 9.0
+    assert TextCacheKey.from_layer(layer) == TextCacheKey.from_layer(moved)
+    moved.style.font_size = 25.0
+    assert TextCacheKey.from_layer(layer) != TextCacheKey.from_layer(moved)
+}
+
+test "blending keeps straight alpha" {
+    let pixel: Vec<u8> = [0u8, 0, 0, 0]
+    blend_straight_rgba_over(mut pixel, 0, [200u8, 100, 50, 255], 128)
+    assert pixel == [200u8, 100, 50, 128]
+    blend_straight_rgba_over(mut pixel, 0, [10u8, 20, 30, 255], 255)
+    assert pixel == [10u8, 20, 30, 255]
+}
+
+test "closing a text engine twice is safe" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe } {
+        let e = TextEngine.new()
+        let _ = e.rasterize_text_layer(sample_text_layer("Double close", "en", .None), 2048)?
+        assert e.project_fonts().content_hashes().is_empty()
+        e.close()
+        e.close()
+        assert e.project_fonts().content_hashes().is_empty()
+    }
+}
+
+test "sfnt and cff readers do not overflow at extreme offsets" {
+    let d: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    for at in [std.u64.MAX, std.u64.MAX - 1, std.u64.MAX - 2, std.u64.MAX - 3] {
+        assert u16_at(d, at) == 0
+        assert u32_at(d, at) == 0
+        assert read_u16(d, at).is_none()
+        assert read_u32(d, at).is_none()
+        assert fixed_at(d, at) == 0.0
+        assert read_index(d, at, false).is_none()
+        assert read_index(d, at, true).is_none()
+    }
+}
+
+test "bundled font accessors reject out-of-range indices" {
+    provide { BundledFiles } {
+        assert BundledFiles.at(0) != 0 && BundledFiles.len(0) > 0
+        assert BundledFiles.at(6) == 0 && BundledFiles.len(6) == 0
+        assert BundledFiles.at(999999) == 0 && BundledFiles.len(999999) == 0
+    }
+}

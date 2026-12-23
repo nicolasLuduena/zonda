@@ -1,0 +1,116 @@
+/// Image magic routing and thin `MediaError`-adapting wrappers over `zonda.doc`
+/// (`blood/pkg/doc/{image_check,font_info,media_files}.blood`), ported from
+/// `crates/zonda-media/src/import.rs`.
+namespace media_import
+
+priv fn bytes_eq4(b: [u8], off: u64, a: u8, c: u8, d: u8, e: u8) -> bool {
+    if off + 4 > b.len() { return false }
+    b[off] == a && b[off + 1] == c && b[off + 2] == d && b[off + 3] == e
+}
+
+priv fn starts_with_str(b: [u8], s: str) -> bool {
+    if b.len() < s.len() { return false }
+    for i in 0..s.len() {
+        if b[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Validates a single-component asset filename by delegating to `zonda.doc`.
+pub fn validate_asset_file_name(name: str) -> str fails { MediaError } {
+    let r = try zonda.doc.validate_asset_file_name(name)
+    match r {
+        .Ok(v) => v,
+        .Err(d) => fail MediaError.Doc(d),
+    }
+}
+
+/// Extracts the final path component of `source_path` (matching Rust's `Path::file_name`)
+/// as the default asset filename and validates it via `zonda.doc.validate_asset_file_name`.
+pub fn requested_asset_name(source_path: str, explicit: Option<str>) -> str fails { MediaError } {
+    let raw = match explicit {
+        .Some(name) => name,
+        .None => {
+            let scan = source_path.len()
+            let inferred: Option<str> = .None
+            loop {
+                while scan > 0 && source_path.byte(scan - 1) == '/' {
+                    scan -= 1
+                }
+                if scan == 0 { break }
+                let seg_end = scan
+                while scan > 0 && source_path.byte(scan - 1) != '/' {
+                    scan -= 1
+                }
+                let seg = "${source_path[scan..seg_end]}"
+                if seg == "." { continue }
+                if seg == ".." { break }
+                inferred = .Some(seg)
+                break
+            }
+            let .Some(name) = inferred else {
+                fail MediaError.Doc(zonda.doc.DocError.InvalidField {
+                    field: "asset_file_name",
+                    reason: "source path must end with a valid UTF-8 file name",
+                })
+            }
+            name
+        },
+    }
+    validate_asset_file_name(raw)?
+}
+
+/// Returns `true` for standard still image container magic bytes (PNG, JPEG, BMP, WebP, GIF),
+/// so `smart_media_import` routes them away from FFmpeg's `image2` demuxer.
+pub fn is_known_image_magic(bytes: [u8]) -> bool {
+    let is_png = bytes.len() >= 8
+        && bytes[0] == 0x89u8
+        && bytes[1] == 'P'
+        && bytes[2] == 'N'
+        && bytes[3] == 'G'
+        && bytes[4] == 0x0Du8
+        && bytes[5] == 0x0Au8
+        && bytes[6] == 0x1Au8
+        && bytes[7] == 0x0Au8
+    let is_jpeg = bytes.len() >= 2 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8
+    let is_bmp = bytes.len() >= 2 && bytes[0] == 'B' && bytes[1] == 'M'
+    let is_webp = bytes.len() >= 12
+        && starts_with_str(bytes, "RIFF")
+        && bytes_eq4(bytes, 8, 'W', 'E', 'B', 'P')
+    let is_gif = starts_with_str(bytes, "GIF87a") || starts_with_str(bytes, "GIF89a")
+    is_png || is_jpeg || is_bmp || is_webp || is_gif
+}
+
+/// Probes and structurally validates complete image bytes via `zonda.doc.probe_image_bytes`,
+/// returning `(width, height, size_bytes, sha256)`.
+pub fn probe_image_bytes(
+    bytes: [u8],
+    declared_size: u64,
+    path: str,
+) -> (u32, u32, u64, str) fails { MediaError } {
+    let r = try zonda.doc.probe_image_bytes(bytes, declared_size, path)
+    match r {
+        .Ok(info) => info,
+        .Err(d) => fail MediaError.Doc(d),
+    }
+}
+
+/// Probes and validates image dimensions and complete structure via `zonda.doc.probe_image_bytes`.
+pub fn validate_and_probe_image(bytes: [u8], path: str) -> (u32, u32) fails { MediaError } {
+    let (width, height, _, _) = probe_image_bytes(bytes, bytes.len(), path)?
+    (width, height)
+}
+
+/// Returns `true` when a file claims to be a font by extension or leading bytes (`zonda.doc`).
+pub fn is_font_candidate(path: str, leading_bytes: [u8]) -> bool {
+    zonda.doc.is_font_candidate(path, leading_bytes)
+}
+
+/// Validates a TrueType / OpenType font and extracts its usable family name via `zonda.doc`.
+pub fn font_family_name(bytes: [u8]) -> str fails { MediaError } {
+    let r = try zonda.doc.font_family_name(bytes)
+    match r {
+        .Ok(name) => name,
+        .Err(d) => fail MediaError.Doc(d),
+    }
+}

@@ -54,14 +54,22 @@ fn queue_for_blood_request(group: str, path: str) -> JobQueue {
 
 /// Monotonic secret-cache tracker preventing out-of-order refreshes from overwriting newer state
 /// and preserving the last known good secret list across transient disk/parse errors.
+/// Also accumulates retired (deleted or rotated) secrets in memory for the daemon's lifetime so
+/// older chats and post-turn `/v1/chats/get` responses stay redacted.
 pub struct SecretCache {
     pub secrets: Vec<str> = []
+    pub retired: Vec<str> = []
     pub next_gen: u64 = 0
     pub applied_gen: u64 = 0
 }
 
 pub fn SecretCache.new(initial: Vec<str>) -> SecretCache {
-    SecretCache { secrets: initial.clone(), next_gen: 0, applied_gen: 0 }
+    SecretCache {
+        secrets: zonda.redact.normalize_secret_list(initial),
+        retired: [],
+        next_gen: 0,
+        applied_gen: 0,
+    }
 }
 
 pub fn SecretCache.next_refresh_gen(mut c: SecretCache) -> u64 {
@@ -69,12 +77,50 @@ pub fn SecretCache.next_refresh_gen(mut c: SecretCache) -> u64 {
     c.next_gen
 }
 
+/// Returns the union of current store secrets and every retired secret seen during this daemon's
+/// lifetime, normalized longest-first and deduplicated.
+pub fn SecretCache.all_secrets(c: SecretCache) -> Vec<str> {
+    zonda.redact.merge_secret_lists(c.secrets, c.retired)
+}
+
+/// Eagerly adds newly written active secrets (e.g. immediately after Blood-answered
+/// `/v1/secrets/set`) before the queued `RefreshSecrets` job finishes, closing any race window.
+pub fn SecretCache.remember_active(mut c: SecretCache, extra: Vec<str>) {
+    if extra.is_empty() { return }
+    c.secrets = zonda.redact.merge_secret_lists(c.secrets, extra)
+}
+
 pub fn SecretCache.apply(mut c: SecretCache, gen: u64, outcome: zonda.redact.SecretLoadOutcome) -> bool {
-    if gen <= c.applied_gen { return false }
+    if gen <= c.applied_gen {
+        // Even if a stale refresh arrived out of order, remember any secrets it observed as
+        // retired so a secret set-then-deleted during an overlapping refresh stays scrubbed.
+        if outcome is .Loaded { secrets } && !secrets.is_empty() {
+            let stale_retired: Vec<str> = []
+            for s in secrets {
+                if !s.is_empty() && !c.secrets.contains(s) {
+                    stale_retired.push(s.clone())
+                }
+            }
+            if !stale_retired.is_empty() {
+                c.retired = zonda.redact.merge_secret_lists(c.retired, stale_retired)
+            }
+        }
+        return false
+    }
     c.applied_gen = gen
     match outcome {
         .Loaded { secrets } => {
-            c.secrets = secrets.clone()
+            let next_secrets = zonda.redact.normalize_secret_list(secrets)
+            let newly_retired: Vec<str> = []
+            for old in c.secrets {
+                if !old.is_empty() && !next_secrets.contains(old) {
+                    newly_retired.push(old.clone())
+                }
+            }
+            if !newly_retired.is_empty() {
+                c.retired = zonda.redact.merge_secret_lists(c.retired, newly_retired)
+            }
+            c.secrets = next_secrets
             true
         },
         .TransientError { .. } => false,
@@ -94,7 +140,7 @@ struct SecretRefreshJob {
 }
 enum Done {
     Resolved { who: u64, path: str },
-    Answered { who: u64, reply: Reply },
+    Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [] },
     Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
 }
 
@@ -161,6 +207,7 @@ struct Front {
     lines: Vec<Line>,
     pid: u32,
     config_dir: Option<str>,
+    default_config_dir: Option<str> = .None,
     agents_dir: Option<str>,
     /// Cached scrubbable user secrets from `<config_dir>/secrets.json` for live WS and HTTP redaction.
     secret_cache: SecretCache,
@@ -458,13 +505,22 @@ fn Front.enqueue_secret_refresh(mut f: Front) {
     f.secret_jobs.push(SecretRefreshJob { gen, config_dir: f.config_dir.clone() })
 }
 
-/// Returns the union of cached store secrets and every active turn redactor's secrets across all
-/// live feeds, so `/v1/chats/get` and `/v1/chats/list` still scrub secrets deleted mid-turn.
+/// Whether an upstream `.Rust` HTTP response for `path` must be buffered and scrubbed against
+/// `all_known_secrets()` (covering both 2xx JSON payloads and error responses).
+pub fn should_scrub_chat_response(path: str) -> bool {
+    path == "/v1/chats/get"
+        || path == "/v1/chats/list"
+        || path == "/v1/chats/config"
+        || path == "/v1/chats/prompt"
+        || path == "/v1/chats/permission"
+        || path == "/v1/chats/cancel"
+}
+
+/// Returns the union of current cached store secrets, all retired secrets observed during this
+/// daemon's lifetime, and every active turn redactor's secrets across all live feeds, so both WS
+/// events and HTTP chat responses stay scrubbed even after secrets are deleted or rotated.
 fn Front.all_known_secrets(f: Front) -> Vec<str> {
-    let combined: Vec<str> = []
-    for s in f.secret_cache.secrets {
-        if !s.is_empty() { combined.push(s.clone()) }
-    }
+    let combined = f.secret_cache.all_secrets()
     for feed in f.feeds {
         if feed.stage is .Free { continue }
         let keys = feed.redactors.keys_view()
@@ -498,7 +554,12 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 facts: Facts {
                     pid: f.pid,
                     stopping: f.stopping,
-                    config_dir: f.config_dir.clone(),
+                    default_config_dir: f.default_config_dir.clone(),
+                    config_dir: match f.default_config_dir {
+                        .Some(dir) => dir.clone(),
+                        .None => "",
+                    },
+                    chat_config_dir: f.config_dir.clone(),
                     agents_dir: f.agents_dir.clone(),
                 },
             }
@@ -512,9 +573,9 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
             let path = request.path.clone()
             let project = if f.lines[n].group.writes(request.method, path) { project_of(request.body.view_of()) } else { "" }
             f.clients[i].refreshes_secrets = path == "/v1/secrets/set" || path == "/v1/secrets/delete"
-            f.clients[i].scrub_response = path == "/v1/chats/get" || path == "/v1/chats/list"
+            f.clients[i].scrub_response = should_scrub_chat_response(path)
             f.clients[i].scrub_path = if f.clients[i].scrub_response { path.clone() } else { "" }
-            if path == "/v1/chats/prompt" || path == "/v1/chats/start" || path == "/v1/chats/get" || path == "/v1/chats/list" {
+            if path == "/v1/chats/start" || f.clients[i].scrub_response {
                 f.enqueue_secret_refresh()
             }
             f.clients[i].request = .Some(move request)
@@ -526,7 +587,13 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
 /// A worker finished something for a client, who may be gone by now.
 fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Net, std.sys.Poll } {
     match move done {
-        .Answered { who, reply } => {
+        .Answered { who, reply, refreshes_secrets, eager_secrets } => {
+            if refreshes_secrets {
+                if !eager_secrets.is_empty() {
+                    f.secret_cache.remember_active(eager_secrets)
+                }
+                f.enqueue_secret_refresh()
+            }
             let .Some(i) = f.find(who) else { if reply.stops { f.stopping = true }; return }
             f.answer(i, reply)
             f.settle(i)

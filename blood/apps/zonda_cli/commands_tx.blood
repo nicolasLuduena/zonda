@@ -1,0 +1,112 @@
+// Transaction apply and Undo/Redo commands, ported from `TopCommand::Tx`, `Undo`, and `Redo`.
+namespace zonda_cli
+
+pub fn run_tx_apply(
+    global: GlobalOpts,
+    project: str,
+    file: Option<str>,
+    inline: Option<str>,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let tx_json: str = read_transaction_input(file, inline)?
+    let abs_project: str = absolutize_validated(project)?
+    let session = open_session(global, .None)?
+    let body: str = make_object([
+        ("project_dir", json_str(abs_project)),
+        ("transaction", tx_json),
+    ])
+    let resp: str = call_daemon(session.client, "/v1/projects/tx", .Some(body))?
+    let diff: TxDiffSummary = parse_tx_diff(resp)?
+    print_tx_diff("Committed", json, diff)?
+}
+
+pub fn run_undo(
+    global: GlobalOpts,
+    project: str,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    run_history(global, project, json, false)?
+}
+
+pub fn run_redo(
+    global: GlobalOpts,
+    project: str,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    run_history(global, project, json, true)?
+}
+
+priv fn run_history(
+    global: GlobalOpts,
+    project: str,
+    json: bool,
+    redo: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let abs_project: str = absolutize_validated(project)?
+    let session = open_session(global, .None)?
+    let body: str = make_object([
+        ("project_dir", json_str(abs_project)),
+    ])
+    let route: str = if redo { "/v1/projects/redo" } else { "/v1/projects/undo" }
+    let resp: str = call_daemon(session.client, route, .Some(body))?
+    let diff: TxDiffSummary = parse_tx_diff(resp)?
+    let verb: str = if redo { "Redid" } else { "Undid" }
+    print_tx_diff(verb, json, diff)?
+}
+
+priv fn read_transaction_input(file: Option<str>, inline: Option<str>) -> str needs { std.sys.Fs } fails { CliError } {
+    let bytes: Vec<u8> = match (file, inline) {
+        (.Some(path), .None) => {
+            let path_owned: str = path.clone()
+            try { zonda.doc.validate_no_traversal_str(path_owned)? } catch {
+                e => fail CliError.Doc(e),
+            }
+            let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path_owned)?) } catch {
+                err => fail CliError.Message { text: "I/O error at $path_owned: ${err.kind.message()}" },
+            }
+            let .Some(st) = stat_opt else {
+                fail CliError.Message { text: "I/O error at $path_owned" }
+            }
+            if !(st.kind is .File) {
+                fail CliError.NotAFile { path: path_owned.clone() }
+            }
+            let limits: zonda.doc.ParseLimits = zonda.doc.ParseLimits {
+                max_bytes: zonda.proto.DEFAULT_MAX_PROTO_JSON_BYTES,
+                max_depth: zonda.proto.DEFAULT_MAX_PROTO_JSON_DEPTH,
+            }
+            try { zonda.doc.read_bounded_file(path_owned, limits)? } catch {
+                e => fail CliError.Doc(e),
+            }
+        },
+        (.None, .Some(raw)) => std.bytes.of_str(raw),
+        _ => fail CliError.MissingTransactionInput,
+    }
+    let proto_limits: zonda.proto.ProtoParseLimits = zonda.proto.ProtoParseLimits.default()
+    let text: str = try { zonda.proto.check_proto_bytes_and_utf8(bytes.view_of(), proto_limits)? } catch {
+        e => fail CliError.Proto(e),
+    }
+    // Full syntax check: the Blood proto model covers only Phase 1 commands, so richer
+    // commands are forwarded to `zondad`, which validates them against the frozen schema.
+    let doc: std.json.Doc = try { std.json.Doc.parse(text)? } catch {
+        bad => fail CliError.Message { text: "malformed transaction JSON: ${bad.format()}" },
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        fail CliError.Message { text: "malformed transaction JSON: expected an object" }
+    }
+    let label_opt: Option<std.json.DocNode> = root.get("label")
+    let .Some(label_node) = label_opt else {
+        fail CliError.Message { text: "malformed transaction JSON: missing field `label`" }
+    }
+    if !label_node.is_str() {
+        fail CliError.Message { text: "malformed transaction JSON: `label` must be a string" }
+    }
+    let commands_opt: Option<std.json.DocNode> = root.get("commands")
+    let .Some(commands_node) = commands_opt else {
+        fail CliError.Message { text: "malformed transaction JSON: missing field `commands`" }
+    }
+    if !commands_node.is_array() {
+        fail CliError.Message { text: "malformed transaction JSON: `commands` must be an array" }
+    }
+    text
+}

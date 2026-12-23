@@ -1,0 +1,390 @@
+/// The app: what the window knows, what its messages do, and how it trades requests and news with the
+/// daemon's side. `frame.blood` draws it.
+namespace zonda_ui
+
+pub const WINDOW_W: f32 = 1160.0
+pub const WINDOW_H: f32 = 720.0
+pub const MIN_WINDOW_W: f32 = 860.0
+pub const MIN_WINDOW_H: f32 = 560.0
+
+/// Without a window every action waits for its answer, so that a script finds the result on screen.
+/// (Rust gives up after 3 s, too soon for a daemon on a busy disk.)
+priv const HEADLESS_ACTION_NS: u64 = 30_000_000_000
+/// The same for the connection at the start.
+priv const HEADLESS_START_NS: u64 = 5_000_000_000
+
+pub enum Msg {
+    ToggleSwitcher
+    SetMode(zonda.layout.WorkspaceMode)
+    SetLocale(str)
+    /// Opens it, or closes it when it is open.
+    Toggle(Overlay)
+    Show(Overlay)
+    ToggleMask
+    Escape
+    Section(zonda.layout.ResourceSection)
+    Tab(zonda.layout.ChatPaneTab)
+    /// `window_w` is the width that the panes had to share in the frame that sent this.
+    Splitter { handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32 }
+    ResetSplitters
+    Undo
+    Redo
+    DismissNotice
+    Panel(PanelMsg)
+}
+
+/// A request that has no answer yet.
+priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool }
+
+/// An ask that needs the world outside, waiting for the next `pump`.
+priv struct Errand { from: PanelId, ask: Ask }
+
+pub struct Shell {
+    desk: Desk
+    panels: Panels = Panels {}
+    /// The splitter that is being dragged, and how wide its pane was at the start.
+    dragging: Option<(zonda.layout.SplitterHandle, f32)> = .None
+    priv out: Out
+    errands: Vec<Errand> = []
+    priv awaited: Vec<Awaited> = []
+    priv next_id: u64 = 1
+    priv dialog: Option<(PanelId, str)> = .None
+}
+
+pub fn Shell.new(launch: LaunchConfig, headless: bool) -> Shell fails { zonda.i18n.Error } {
+    let s = Shell { desk: Desk.new(launch, headless)?, panels: Panels { projects: zonda_ui.panels.projects.State.new(launch) }, out: Out.new() }
+    if launch.locale is .Some(tag) { s.set_locale(tag) }
+    s
+}
+
+impl ui.App<Msg> for Shell {
+    fn draw(s: Self, mut v: ui.View<Msg>) { view(s, mut v) }
+
+    fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let was_palette = s.desk.overlay == .Some(.Palette)
+        match msg {
+            .ToggleSwitcher => s.desk.switcher_open = !s.desk.switcher_open
+            .SetMode(mode) => s.desk.layout.set_mode(mode)
+            .SetLocale(tag) => s.set_locale(tag)
+            .Toggle(one) => s.toggle(one)
+            .Show(one) => s.show(one)
+            .ToggleMask => if s.desk.overlay is .None { s.desk.over_canvas = if s.desk.over_canvas == .Some(.Mask) { .None } else { .Some(.Mask) } }
+            .Escape => s.escape()
+            .Section(section) => s.desk.layout.selection.active_resource_section = section
+            .Tab(tab) => s.desk.layout.selection.active_chat_tab = tab
+            .Splitter { handle, event, window_w } => s.on_splitter(handle, event, window_w)
+            .ResetSplitters => { s.dragging = .None; s.desk.layout.reset_widths() }
+            .Undo => s.edit_history("edit.undo", .Undo)
+            .Redo => s.edit_history("edit.redo", .Redo)
+            .DismissNotice => s.desk.notice = .None
+            .Panel(m) => s.panels.on(m, s.desk, mut s.out, mut cmds)
+        }
+        s.settle()
+        let is_palette = s.desk.overlay == .Some(.Palette)
+        if !was_palette && is_palette {
+            s.out.speak_for(.Palette)
+            zonda_ui.panels.palette.on_open(mut s.panels.palette, s.desk, mut s.out, mut cmds)
+            s.settle()
+        } else if was_palette && !is_palette {
+            zonda_ui.panels.palette.on_close(mut s.panels.palette, mut cmds)
+        }
+    }
+}
+
+/// With a tag that nobody can read the language stays as it is.
+fn Shell.set_locale(mut s: Shell, tag: str) {
+    let set = try s.desk.i18n.set_locale(tag)
+    if set is .Ok(_) { s.tell(.None, .LocaleChanged) }
+}
+
+priv fn Shell.set_overlay(mut s: Shell, now: Option<Overlay>) {
+    let was = s.desk.overlay
+    if was == now { return }
+    s.desk.overlay = now
+    s.tell(.None, .OverlayChanged { was, now })
+}
+
+fn Shell.show(mut s: Shell, one: Overlay) {
+    if one is .TimeTravel | .VideoGen && s.desk.mirror is .None { return }
+    s.set_overlay(.Some(one))
+}
+
+/// The palette covers everything, so while it is open only its own key works.
+priv fn Shell.toggle(mut s: Shell, one: Overlay) {
+    if s.desk.overlay == .Some(one) { s.set_overlay(.None); return }
+    if s.desk.has_blocking_modal() && !s.desk.has_open_drawer() { return }
+    s.show(one)
+}
+
+/// Closes the topmost thing that Escape closes.
+fn Shell.escape(mut s: Shell) {
+    if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
+    else if s.desk.over_canvas is .Some(_) { s.desk.over_canvas = .None }
+    else { s.dragging = .None }
+}
+
+/// Undo and Redo from the keyboard: not under an open drawer, and only when the daemon offers them.
+fn Shell.edit_history(mut s: Shell, command: str, move ask: Ask) {
+    if !s.desk.has_blocking_modal() && s.desk.is_command_enabled(command) { s.errands.push(Errand { from: .Projects, ask: move ask }) }
+}
+
+fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: kit.SplitterEvent, window_w: f32) {
+    s.desk.layout.set_viewport_width(window_w)
+    let widths = s.desk.layout.resolved_widths()
+    let now = match handle { .LeftCenter => widths.left, .CenterRight => widths.right }
+    match event {
+        .Start => s.dragging = .Some((handle, now))
+        .Drag { dx } => if s.dragging is .Some((_, from)) { let _ = s.desk.layout.resize_splitter_from_start(handle, from, dx) }
+        .End { dx } => {
+            if s.dragging is .Some((_, from)) { let _ = s.desk.layout.resize_splitter_from_start(handle, from, dx) }
+            s.dragging = .None
+        }
+        .Cancel => s.dragging = .None
+        .Step { dx } => { let _ = s.desk.layout.resize_splitter_from_start(handle, now, dx) }
+    }
+}
+
+/// Does what the panels asked for, as far as it needs no one else. What the panels say to that is
+/// done too, a few rounds at most, so that two of them can't keep each other busy for ever.
+priv fn Shell.settle(mut s: Shell) {
+    for _ in 0u64..8 {
+        let asks = s.out.take()
+        if asks.is_empty() { return }
+        for (from, ask) in move asks { s.do_ask(from, move ask) }
+    }
+}
+
+priv fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
+    match ask {
+        .Show(one) => s.show(one)
+        .CoverCanvas(one) => s.desk.over_canvas = .Some(one)
+        .Close => s.escape()
+        .ShowTab(tab) => s.desk.layout.selection.active_chat_tab = tab
+        .ShowSection(section) => s.desk.layout.selection.active_resource_section = section
+        .SelectDeliverable(id) => s.desk.layout.selection.selected_deliverable_id = id.clone()
+        .SelectComposition { id, page_id } => { s.desk.composition_id = id.clone(); s.desk.page_id = page_id.clone() }
+        .SelectLayer(id) => s.desk.layout.selection.selected_layer_id = id.clone()
+        .SetMode(mode) => s.desk.layout.set_mode(mode)
+        .SetLocale(tag) => s.set_locale(tag)
+        .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
+        .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } =>
+            s.errands.push(Errand { from, ask: move ask })
+    }
+}
+
+/// Tells the panels, and does what they ask in return.
+priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
+    s.panels.hear(to, event, s.desk, mut s.out)
+}
+
+/// What happens between two frames: takes in the news, sends what was asked for, looks after the
+/// system's dialog. Says whether the window has to be drawn anew.
+pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost } {
+    let changed = false
+    // Every notice that is there now has been on screen.
+    if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
+    if s.desk.headless && s.desk.status is .Connecting { changed = s.wait_for(news, HEADLESS_START_NS) || changed }
+    loop {
+        changed = s.take_waiting(news) || changed
+        s.settle()
+        if s.errands.is_empty() { break }
+        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run(move errand, orders, sh) || changed }
+        if !s.desk.headless { break }
+        changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
+    }
+    s.watch_dialog(sh) || changed
+}
+
+/// Whether it is worth looking again soon.
+pub fn Shell.is_busy(s: Shell) -> bool { !s.awaited.is_empty() || s.dialog is .Some(_) || s.desk.status is .Connecting }
+
+priv fn Shell.take_waiting(mut s: Shell, news: std.sync.Channel<News>) -> bool {
+    let any = false
+    while news.try_recv() is .Ok(one) { s.take_in(move one); any = true }
+    any
+}
+
+/// Takes in news until nothing is awaited, or until `limit_ns` are over.
+priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + limit_ns
+    let any = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || !(s.desk.status is .Connecting) && s.awaited.is_empty() { return any }
+        let got = news.recv_timeout(until - now)
+        let .Ok(one) = move got else { return any }
+        s.take_in(move one)
+        any = true
+    }
+}
+
+priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) -> bool needs { ui.LinuxDesktop, ui.WindowHost } {
+    let from = errand.from
+    let open = s.desk.project_dir()
+    match errand.ask {
+        .Call { tag, route, body, project_dir, edits } => s.order(orders, from, tag, project_dir, edits, .Call { route: route.clone(), body: body.clone() })
+        .Edit { tag, transaction } => if open is .Some(_) { s.order(orders, from, tag, open, true, .Edit { transaction: transaction.clone() }) }
+        .Undo => if open is .Some(_) { s.order(orders, from, "undo", open, true, .Undo) }
+        .Redo => if open is .Some(_) { s.order(orders, from, "redo", open, true, .Redo) }
+        .NewProject { name, untitled } => s.order(orders, from, "new-project", .None, true, .NewProject { name: name.clone(), untitled: untitled.clone() })
+        .OpenProject { path } => s.order(orders, from, "open-project", .None, true, .OpenProject { path: path.clone() })
+        .PickFolder { tag, title } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })
+        .PickFiles { tag, title, extensions, many } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: extensions.clone() })
+        .ReadClipboard { tag } => {
+            if sh.clipboard_read() is .Some(text) {
+                s.tell(.Some(from), .Clipboard { tag: tag.clone(), text: move text })
+                s.settle()
+                return true
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: PanelId, tag: str, project_dir: Option<str>, edits: bool, move order: Order) {
+    // A new action makes the last message old.
+    if !(order is .Call { .. }) { s.desk.notice = .None }
+    let id = s.next_id
+    s.next_id += 1
+    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits })
+    let _ = orders.send(Request { id, project_dir: project_dir.clone(), order: move order })
+}
+
+/// Without a window there is no dialog, so nothing gets picked.
+priv fn Shell.pick(mut s: Shell, sh: ui.Window, from: PanelId, tag: str, options: ui.OpenFileOptions) needs { ui.LinuxDesktop } {
+    if s.desk.headless || s.dialog is .Some(_) { return }
+    let started = try sh.start_open_files(options)
+    match started {
+        .Ok(_) => s.dialog = .Some((from, tag.clone()))
+        .Err(e) => s.tell(.Some(from), .Answer { tag: tag.clone(), result: .Err("$e") })
+    }
+}
+
+priv fn Shell.watch_dialog(mut s: Shell, sh: ui.Window) -> bool needs { ui.LinuxDesktop } {
+    let .Some((from, tag)) = s.dialog.clone() else { return false }
+    let state = try sh.poll_dialog()
+    match state {
+        .Ok(.Pending) => return false
+        .Ok(.Cancelled) => s.dialog = .None
+        .Ok(.Selected { paths }) => { s.dialog = .None; s.tell(.Some(from), .Picked { tag, paths: paths.clone() }) }
+        .Err(e) => { s.dialog = .None; s.tell(.Some(from), .Answer { tag, result: .Err("$e") }) }
+    }
+    s.settle()
+    true
+}
+
+fn Shell.take_in(mut s: Shell, move news: News) {
+    match move news {
+        .Connected { pid, port, picture } => {
+            let before = s.desk.project_dir()
+            s.desk.status = .Connected { pid, port }
+            s.desk.notice = .None
+            s.adopt(move picture)
+            if before != s.desk.project_dir() {
+                s.desk.layout.selection.selected_layer_id = .None
+                s.tell(.None, .ProjectChanged)
+            }
+            s.tell(.None, .Connected)
+        }
+        // The project stays on screen, as it was last seen.
+        .Disconnected { reason } => {
+            s.desk.status = .Disconnected { reason }
+            s.desk.ws_live = false
+            s.desk.commands_json = ""
+            s.desk.enabled_commands.clear()
+            s.tell(.None, .Disconnected)
+        }
+        .Opened(picture) => s.opened(move picture)
+        .Synced { ours, picture } => {
+            s.adopt(move picture)
+            s.tell(.None, .Synced { ours })
+        }
+        .RecentChanged(recent) => s.desk.recent = move recent
+        .Live(event) => s.tell(.None, .Live { event: move event })
+        .Missed => s.tell(.None, .EventsMissed)
+        .Done { id, outcome } => s.done(id, move outcome)
+    }
+    s.settle()
+}
+
+priv fn Shell.adopt(mut s: Shell, move picture: Picture) {
+    let Picture { recent, mirror, ws_live, commands_json, enabled_commands } = move picture
+    s.desk.recent = move recent
+    s.desk.mirror = move mirror
+    s.desk.ws_live = ws_live
+    s.desk.commands_json = move commands_json
+    s.desk.enabled_commands = move enabled_commands
+}
+
+priv fn Shell.opened(mut s: Shell, move picture: Picture) {
+    let before = s.desk.project_dir()
+    s.adopt(move picture)
+    let now = s.desk.project_dir()
+    // A refused edit can be followed at once by another update, which must not hide it unread. Once
+    // read, it goes when the project it is about is open again.
+    let keep = if s.desk.notice is .Some(n) && n.refused_for is .Some(about) { now != .Some(about.clone()) || !n.seen } else { false }
+    if !keep { s.desk.notice = .None }
+    if before == now {
+        // Opening the open project again starts a new event stream; what came in between is lost.
+        s.tell(.None, .EventsMissed)
+        return
+    }
+    s.desk.layout.selection.selected_deliverable_id = .None
+    s.desk.layout.selection.selected_layer_id = .None
+    s.desk.composition_id = .None
+    s.desk.page_id = .None
+    s.desk.over_canvas = .None
+    s.tell(.None, .ProjectChanged)
+}
+
+priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
+    let at: u64 = 0
+    while at < s.awaited.len() && s.awaited[at].id != id { at += 1 }
+    let .Some(asked) = s.awaited.try_remove(at) else { return }
+    match move outcome {
+        .Ok(reply) => s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Ok(reply) })
+        .Err { key, reason } => {
+            if key != "" { s.desk.notice = .Some(Notice { text: s.desk.say_about(key, "reason", in_words(s.desk, reason)) }) }
+            s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Err(reason) })
+        }
+        .Refused { project_dir } => {
+            if asked.edits { s.show_refused(project_dir, false) }
+            s.tell(.Some(asked.from), .Refused { tag: asked.tag, project_dir })
+        }
+    }
+}
+
+/// The reasons that the daemon gives, and the message for each. Others are shown as they come.
+priv fn in_words(d: Desk, reason: str) -> str {
+    let bare = reason.trim()
+    for prefix in ["mirror diff application error:", "mirror diff apply failed:"] {
+        if bare.starts_with(prefix) { bare = bare[prefix.len()..].trim(); break }
+    }
+    let key = match bare {
+        "no active project" | "no active project mirror" => "time-travel-err-no-active-project"
+        "transcript cut resolved to zero removable timeline ranges" => "transcript-err-no-removable-ranges"
+        "checkpoint label cannot contain control characters" => "time-travel-err-label-control"
+        "checkpoint label cannot be empty" => "time-travel-err-label-empty"
+        "checkpoint label exceeds 256 UTF-8 bytes" => "time-travel-err-label-too-long"
+        "snapshot_id must be non-empty and within length bounds" => "time-travel-err-id-bounds"
+        "snapshot_id cannot contain path traversal segments" => "time-travel-err-id-traversal"
+        "snapshot_id must contain only ASCII letters, digits, '-', '_', or '.'" => "time-travel-err-id-charset"
+        _ => return reason.clone()
+    }
+    d.say(key)
+}
+
+/// Says that an edit of `project_dir` didn't happen because another project is open now.
+fn Shell.show_refused(mut s: Shell, project_dir: str, keeps_draft: bool) {
+    // An undo refused right after a save must not hide where the text went.
+    if !keeps_draft && s.desk.notice is .Some(n) && n.keeps_draft && n.refused_for == .Some(project_dir.clone()) { return }
+    let title = folder_name(project_dir)
+    for r in s.desk.recent {
+        // A copied project often has the same title. Then the folder tells them apart.
+        if r.path == project_dir && !(s.desk.mirror is .Some(m) && m.project_dir != project_dir && m.project.title == r.title) { title = r.title.clone() }
+    }
+    let key = if keeps_draft { "copy-doc-save-refused-other-project" } else { "edit-refused-other-project" }
+    s.desk.notice = .Some(Notice { text: s.desk.say_about(key, "project", title), refused_for: .Some(project_dir.clone()), keeps_draft })
+}

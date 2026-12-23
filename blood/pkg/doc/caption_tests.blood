@@ -1,0 +1,296 @@
+// Acceptance and unit tests for caption styles, ported from
+// `crates/zonda-doc/tests/acceptance_animated_captions_eval.rs` (:342) and caption helpers.
+namespace zonda.doc
+
+priv const CAP_TEST_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn sample_caption_style(mode: CaptionAnimationMode) -> CaptionStyle {
+    CaptionStyle {
+        mode,
+        font_family: "Liberation Sans",
+        font_size: .Some(28.0f32),
+        font_weight: 700,
+        active_font_weight: 700,
+        alignment: .Center,
+        max_width: .Some(360.0f32),
+        max_words_per_line: 3,
+        max_gap_ticks: .Some(zonda.time.Ticks.new(352_800_000)),
+        base_color: ColorRgba.from_u8(240, 244, 248, 255),
+        active_color: ColorRgba.from_u8(250, 204, 21, 255),
+        spoken_color: match mode {
+            .Karaoke => ColorRgba.from_u8(253, 224, 71, 255),
+            .WordHighlight | .Pop => ColorRgba.from_u8(240, 244, 248, 255),
+        },
+        scale_curve: CaptionScaleCurve {
+            base_scale: 1.0f32,
+            peak_scale: if mode is .Pop { 1.30f32 } else { 1.08f32 },
+            settle_scale: if mode is .Pop { 1.14f32 } else { 1.04f32 },
+            peak_at: 0.25f32,
+            easing: if mode is .Pop { .SpringPop } else { .EaseOutCubic },
+        },
+        background_pill: .Some(CaptionPillStyle {
+            scope: if mode is .Karaoke { .Phrase } else { .ActiveWord },
+            color: ColorRgba.from_u8(20, 24, 40, 220),
+            padding_x: 10.0f32,
+            padding_y: 5.0f32,
+            corner_radius: 8.0f32,
+        }),
+        outline: .Some(CaptionOutlineStyle {
+            color: ColorRgba.from_u8(10, 12, 20, 255),
+            width_px: 2.0f32,
+        }),
+        shadow: .Some(CaptionShadowStyle {
+            color: ColorRgba.from_u8(0, 0, 0, 180),
+            offset_x: 0.0f32,
+            offset_y: 2.0f32,
+            blur_px: 2.0f32,
+        }),
+    }
+}
+
+priv fn build_timed_caption_project() -> Project fails { DocError } {
+    let text = "{\"schema_version\":1,\"title\":\"Caption Eval Project\",\"created_at\":\"2026-12-15T12:00:00Z\",\"updated_at\":\"2026-12-15T12:00:00Z\",\"transcripts\":{\"tx-cap\":{\"id\":\"tx-cap\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tx-cap.json\",\"sha256\":\"$CAP_TEST_SHA\",\"size_bytes\":512,\"word_count\":1,\"duration\":352800000}},\"compositions\":{\"comp-main\":{\"id\":\"comp-main\",\"name\":\"Timed Captions\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":400,\"height\":160,\"background\":{\"r\":0.0625,\"g\":0.078,\"b\":0.125,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1058400000,\"tracks\":[{\"id\":\"track-captions\",\"name\":\"Captions\",\"kind\":\"caption\",\"visible\":true,\"clips\":[{\"id\":\"cap-0\",\"name\":\"Hello\",\"media_id\":\"tx-cap\",\"timeline_in\":0,\"duration\":352800000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":200.0,\"y\":120.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}},\"ext\":{}}"
+    Project.from_json_str(text)?
+}
+
+test "project validation rejects malformed or out of bounds caption styles ext" {
+    let project = build_timed_caption_project()?
+    // 1. Wrong schema_version rejected.
+    project.ext.insert(CAPTION_STYLE_EXT_NAMESPACE.clone(), "{\"schema_version\":99,\"tracks\":{}}")
+    let bad_schema = try project.validate()
+    assert bad_schema is .Err(.UnsupportedSchemaVersion { found: 99, expected: 1 })
+
+    // 2. Out-of-bounds scale (> 4.0) rejected.
+    let bad_style = sample_caption_style(.Pop).scale_curve
+    let mut_style = CaptionStyle {
+        scale_curve: CaptionScaleCurve { peak_scale: 9.0f32, ..bad_style },
+        ..sample_caption_style(.Pop)
+    }
+    let comp_tracks: Map<str, CaptionTrackStyle> = Map.new()
+    comp_tracks.insert("track-captions", CaptionTrackStyle {
+        track_style: .Some(AppliedCaptionStyleRef {
+            preset_id: .Some("pop"),
+            plugin_id: .None,
+            style: mut_style,
+        }),
+        clip_styles: Map.new(),
+    })
+    let tracks: Map<str, Map<str, CaptionTrackStyle>> = Map.new()
+    tracks.insert("comp-main", comp_tracks)
+    let ext = AppliedCaptionStylesExt { schema_version: CAPTION_STYLE_EXT_SCHEMA_VERSION, tracks }
+    let w = std.json.Writer.new()
+    write_applied_caption_styles_ext(ext, mut w)
+    project.ext.insert(CAPTION_STYLE_EXT_NAMESPACE.clone(), w.finish())
+    let bad_scale = try project.validate()
+    assert bad_scale is .Err(.InvalidField { field: "caption_style.scale_curve.peak_scale", .. })
+
+    // 3. A valid extension round-trips through read/write helpers.
+    let good = AppliedCaptionStylesExt {
+        schema_version: 1,
+        tracks: {
+            let comp: Map<str, CaptionTrackStyle> = Map.new()
+            comp.insert("track-captions", CaptionTrackStyle {
+                track_style: .Some(AppliedCaptionStyleRef {
+                    preset_id: .Some("pop"),
+                    plugin_id: .Some("zonda.builtin.caption-styles"),
+                    style: sample_caption_style(.Pop),
+                }),
+                clip_styles: Map.new(),
+            })
+            let all: Map<str, Map<str, CaptionTrackStyle>> = Map.new()
+            all.insert("comp-main", comp)
+            all
+        },
+    }
+    let clean = build_timed_caption_project()?
+    write_caption_styles_ext(mut clean, good)?
+    clean.validate()?
+    assert read_caption_styles_ext(clean)? == .Some(good)
+}
+
+test "caption scale curve evaluation and exact tick progress" {
+    let pop = sample_caption_style(.Pop).scale_curve
+    assert (pop.evaluate(0.0f32) - 1.0f32).abs() < 1e-6
+    assert (pop.evaluate(0.25f32) - 1.30f32).abs() < 1e-5
+    assert (pop.evaluate(1.0f32) - 1.14f32).abs() < 1e-5
+    let karaoke = sample_caption_style(.Karaoke).scale_curve
+    assert (karaoke.evaluate(0.25f32) - 1.08f32).abs() < 1e-5
+    assert (karaoke.evaluate(1.0f32) - 1.04f32).abs() < 1e-5
+
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let one_third = zonda.time.Ticks.new(one_sec.as_i64() / 3)
+    assert progress_bps_from_ticks(one_third, one_sec) == 3333
+    assert progress_bps_from_ticks(zonda.time.ZERO, one_sec) == 0
+    assert progress_bps_from_ticks(one_sec, one_sec) == 10_000
+    assert progress_bps_from_ticks(one_sec, zonda.time.ZERO) == 0
+    assert (progress_f32_from_ticks(one_third, one_sec) - 0.33333334f32).abs() < 1e-6
+    assert progress_f32_from_ticks(one_sec, zonda.time.ZERO) == 0.0f32
+    assert progress_f32_from_ticks(one_sec, one_sec) == 1.0f32
+}
+
+test "caption validation bounds and decorations geometry" {
+    let style = sample_caption_style(.Pop)
+    style.validate()?
+    let bad_family = CaptionStyle { font_family: "   ", ..style.clone() }
+    assert (try bad_family.validate()) is .Err(.InvalidField { field: "caption_style.font_family", .. })
+    let bad_weight = CaptionStyle { font_weight: 0, ..style.clone() }
+    assert (try bad_weight.validate()) is .Err(.InvalidField { field: "caption_style.font_weight", .. })
+    let bad_active = CaptionStyle { active_font_weight: 1001, ..style.clone() }
+    assert (try bad_active.validate()) is .Err(.InvalidField { field: "caption_style.active_font_weight", .. })
+    let bad_words = CaptionStyle { max_words_per_line: 33, ..style.clone() }
+    assert (try bad_words.validate()) is .Err(.InvalidField { field: "caption_style.max_words_per_line", .. })
+    let bad_gap = CaptionStyle { max_gap_ticks: .Some(zonda.time.Ticks.new(-1)), ..style.clone() }
+    assert (try bad_gap.validate()) is .Err(.InvalidField { field: "caption_style.max_gap_ticks", .. })
+    let bad_pill = CaptionStyle {
+        background_pill: .Some(CaptionPillStyle { padding_x: 129.0f32, ..style.background_pill ?? CaptionPillStyle { scope: .None, color: ColorRgba.from_u8(0, 0, 0, 0), padding_x: 0.0f32, padding_y: 0.0f32, corner_radius: 0.0f32 } }),
+        ..style.clone()
+    }
+    assert (try bad_pill.validate()) is .Err(.InvalidField { field: "caption_style.background_pill.padding_x", .. })
+
+    let layer = EvaluatedCaptionLayer {
+        track_id: "track-captions",
+        active_clip_id: .Some("cap-0"),
+        active_word_index: .Some(0),
+        full_text: "Hello",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 28.0f32,
+        alignment: .Center,
+        max_width: .Some(360.0f32),
+        base_color: ColorRgba.from_u8(240, 244, 248, 255),
+        active_color: ColorRgba.from_u8(250, 204, 21, 255),
+        spoken_color: ColorRgba.from_u8(240, 244, 248, 255),
+        background_pill: .Some(CaptionPillStyle { scope: .ActiveWord, color: ColorRgba.from_u8(20, 24, 40, 220), padding_x: 10.0f32, padding_y: 5.0f32, corner_radius: 8.0f32 }),
+        outline: .Some(CaptionOutlineStyle { color: ColorRgba.from_u8(10, 12, 20, 255), width_px: 2.0f32 }),
+        shadow: .Some(CaptionShadowStyle { color: ColorRgba.from_u8(0, 0, 0, 180), offset_x: 0.0f32, offset_y: 2.0f32, blur_px: 2.0f32 }),
+        words: [],
+        transform: Transform2D.identity(),
+        opacity: 1.0f32,
+    }
+    assert layer.pill_rect([0i32, 0, 100, 40], .Some([50i32, 0, 90, 40])) == .Some([40i32, -5, 100, 45])
+    assert layer.pill_rect([0i32, 0, 100, 40], .None) == .None
+    assert layer.has_decorations()
+    assert layer.painted_outline() is .Some(_)
+    assert layer.painted_shadow() is .Some(_)
+    let covered = layer.cover_decorations([0i32, 0, 100, 40], [0i32, 0, 100, 40], .None)
+    assert covered[0] <= -2 && covered[1] <= -2 && covered[2] >= 102 && covered[3] >= 42
+    let covered_active = layer.cover_decorations([0i32, 0, 100, 40], [0i32, 0, 100, 40], .Some([50i32, 0, 90, 40]))
+    assert covered_active[0] <= -2 && covered_active[1] <= -5 && covered_active[2] >= 102 && covered_active[3] >= 45
+    let estimated = layer.estimate_visual_bounds([100.0f32, 40.0f32])
+    assert estimated[0] <= 0.0f32 && estimated[3] >= 40.0f32
+}
+
+test "caption decoders reject unknown duplicate fields and lone surrogates" {
+    let scale = "{\"base_scale\":1.0,\"peak_scale\":1.3,\"settle_scale\":1.14,\"peak_at\":0.25,\"easing\":\"spring_pop\"}"
+    let pill = "{\"scope\":\"active_word\",\"color\":{\"r\":0.1,\"g\":0.1,\"b\":0.1,\"a\":1.0},\"padding_x\":1.0,\"padding_y\":1.0,\"corner_radius\":1.0}"
+    let outline = "{\"color\":{\"r\":0.1,\"g\":0.1,\"b\":0.1,\"a\":1.0},\"width_px\":2.0}"
+    let shadow = "{\"color\":{\"r\":0.1,\"g\":0.1,\"b\":0.1,\"a\":1.0},\"offset_x\":0.0,\"offset_y\":1.0,\"blur_px\":1.0}"
+    let style = "{\"mode\":\"pop\",\"font_family\":\"Sans\",\"font_weight\":700,\"active_font_weight\":700,\"alignment\":\"center\",\"max_words_per_line\":3,\"base_color\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"active_color\":{\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"spoken_color\":{\"r\":1.0,\"g\":1.0,\"b\":0.0,\"a\":1.0},\"scale_curve\":$scale}"
+    let ref = "{\"preset_id\":\"pop\",\"style\":$style}"
+    let track = "{\"track_style\":$ref,\"clip_styles\":{\"cap-0\":$ref}}"
+    let ext = "{\"schema_version\":1,\"tracks\":{\"comp-main\":{\"track-cap\":$track}}}"
+
+    for raw in [
+        scale.replace("\"base_scale\":1.0", "\"base_scale\":1.0,\"rogue\":1"),
+        scale.replace("\"base_scale\":1.0", "\"base_scale\":1.0,\"base_scale\":1.0"),
+        scale.replace("\"spring_pop\"", "\"\\ud800\""),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_caption_scale_curve(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        pill.replace("\"scope\"", "\"rogue\":1,\"scope\""),
+        pill.replace("\"scope\":\"active_word\"", "\"scope\":\"active_word\",\"scope\":\"active_word\""),
+        pill.replace("\"active_word\"", "\"\\ud800\""),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_caption_pill_style(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        outline.replace("\"width_px\":2.0", "\"width_px\":2.0,\"rogue\":1"),
+        outline.replace("\"width_px\":2.0", "\"width_px\":2.0,\"width_px\":2.0"),
+        outline.replace("\"width_px\":2.0", "\"width_px\":2.0,\"\\ud800\":1"),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_caption_outline_style(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        shadow.replace("\"blur_px\":1.0", "\"blur_px\":1.0,\"rogue\":1"),
+        shadow.replace("\"blur_px\":1.0", "\"blur_px\":1.0,\"blur_px\":1.0"),
+        shadow.replace("\"blur_px\":1.0", "\"blur_px\":1.0,\"\\ud800\":1"),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_caption_shadow_style(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        style.replace("\"mode\":\"pop\"", "\"rogue\":1,\"mode\":\"pop\""),
+        style.replace("\"mode\":\"pop\"", "\"mode\":\"pop\",\"mode\":\"pop\""),
+        style.replace("\"Sans\"", "\"\\ud800\""),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_caption_style(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        ref.replace("\"style\"", "\"rogue\":1,\"style\""),
+        ref.replace("\"preset_id\":\"pop\"", "\"preset_id\":\"pop\",\"preset_id\":\"pop\""),
+        ref.replace("\"pop\"", "\"\\ud800\""),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_applied_caption_style_ref(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        track.replace("\"track_style\"", "\"rogue\":1,\"track_style\""),
+        track.replace("\"track_style\"", "\"track_style\":$ref,\"track_style\""),
+        track.replace("\"cap-0\"", "\"\\ud800\""),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_caption_track_style(mut r)
+        assert res.is_err()
+    }
+    for raw in [
+        ext.replace("\"schema_version\"", "\"rogue\":1,\"schema_version\""),
+        ext.replace("\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1"),
+        ext.replace("\"comp-main\"", "\"\\ud800\""),
+    ] {
+        let r = JsonReader.new(raw)
+        let res = try decode_applied_caption_styles_ext(mut r)
+        assert res.is_err()
+    }
+
+    // Limits: more than 256 styled tracks and more than 4096 clip overrides.
+    let tracks: Map<str, Map<str, CaptionTrackStyle>> = Map.new()
+    let inner: Map<str, CaptionTrackStyle> = Map.new()
+    for i in 0..257u64 { inner.insert("t$i", CaptionTrackStyle { track_style: .None, clip_styles: Map.new() }) }
+    tracks.insert("comp", inner)
+    let over_tracks = try AppliedCaptionStylesExt { schema_version: 1, tracks }.validate()
+    assert over_tracks is .Err(.InvalidField { field: "caption_styles.tracks", .. })
+    let clips: Map<str, AppliedCaptionStyleRef> = Map.new()
+    let minimal_style = CaptionStyle {
+        mode: .Pop,
+        font_family: "Sans",
+        font_size: .None,
+        font_weight: 400,
+        active_font_weight: 400,
+        alignment: .Center,
+        max_width: .None,
+        max_words_per_line: 1,
+        max_gap_ticks: .None,
+        base_color: ColorRgba.from_u8(0, 0, 0, 255),
+        active_color: ColorRgba.from_u8(255, 0, 0, 255),
+        spoken_color: ColorRgba.from_u8(255, 255, 0, 255),
+        scale_curve: CaptionScaleCurve { base_scale: 1.0, peak_scale: 1.0, settle_scale: 1.0, peak_at: 0.5, easing: .Linear },
+        background_pill: .None,
+        outline: .None,
+        shadow: .None,
+    }
+    for i in 0..4097u64 { clips.insert("c$i", AppliedCaptionStyleRef { preset_id: .None, plugin_id: .None, style: minimal_style.clone() }) }
+    let over_clips = try CaptionTrackStyle { track_style: .None, clip_styles: clips }.validate()
+    assert over_clips is .Err(.InvalidField { field: "caption_styles.clip_styles", .. })
+}

@@ -1,0 +1,708 @@
+// Pure evaluated scene, frame, layer, shader-pass, and audio-plan types plus exact F7 Scene JSON
+// serialization, ported from `crates/zonda-doc/src/eval.rs`, `crates/zonda-doc/src/shader.rs`,
+// and `blood/harness/pictures/src/scene_json.rs`.
+//
+// Designed so Phase 2 Ticket D8 (`eval_timeline.blood`) plugs directly into these types and
+// serializers without duplicating evaluated structures or JSON writers.
+namespace zonda.doc
+
+/// Pure evaluated image draw call emitted by static Composition evaluation at `t = 0`
+/// (and Overlay tracks in timed Compositions).
+@derive(Eq, Show)
+pub struct EvaluatedImageLayer {
+    pub layer_id: str
+    pub media_id: str
+    pub asset_path: str
+    pub source_width: u32
+    pub source_height: u32
+    pub transform: Transform2D
+    pub opacity: f32
+}
+
+/// Pure evaluated video clip draw call resolved at an exact `zonda-time` source timestamp.
+@derive(Eq, Show)
+pub struct EvaluatedVideoLayer {
+    pub track_id: str
+    pub clip_id: str
+    pub media_id: str
+    pub storage: MediaStorage
+    pub asset_path: str
+    pub source_time: zonda.time.Ticks
+    pub source_width: u32
+    pub source_height: u32
+    pub transform: Transform2D
+    pub opacity: f32
+}
+
+/// Pure evaluated multilingual text draw call emitted by static Composition evaluation at `t = 0`
+/// (and unstyled Caption tracks in timed Compositions).
+@derive(Eq, Show)
+pub struct EvaluatedTextLayer {
+    pub layer_id: str
+    pub text: str
+    pub language: str
+    pub style: TextStyle
+    pub transform: Transform2D
+    pub opacity: f32
+}
+
+/// Pure evaluated audio clip active at an exact `zonda-time` tick `t`.
+@derive(Eq, Show)
+pub struct EvaluatedAudioLayer {
+    pub track_id: str
+    pub clip_id: str
+    pub media_id: str
+    pub storage: MediaStorage
+    pub asset_path: str
+    pub source_time: zonda.time.Ticks
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+    pub effective_gain: f32
+}
+
+/// Pure evaluated visual source payload that can feed a runtime `.wgsl` filter or transition pass.
+@derive(Eq, Show)
+pub enum EvaluatedVisualSource {
+    Image(EvaluatedImageLayer)
+    Video(EvaluatedVideoLayer)
+    Text(EvaluatedTextLayer)
+    Caption(EvaluatedCaptionLayer)
+    Shape(EvaluatedShapeLayer)
+}
+
+/// Pure evaluated runtime `.wgsl` shader pass carrying its validated source and packed `p0..p3`
+/// uniform parameter array.
+///
+/// Under `EffectPolicy.Built_in`, `builtin_effect` carries the verified built-in effect identity
+/// and `source` never exposes raw project WGSL text.
+@derive(Eq, Show)
+pub struct EvaluatedShaderPass {
+    pub binding_id: str
+    pub shader_id: str
+    pub kind: ShaderKind
+    pub source: ShaderSource
+    pub expected_sha256: Option<str>
+    pub uniform_params: [[f32; 4]; 4]
+    pub builtin_effect: Option<BuiltinEffect> = .None
+}
+
+/// Pure evaluated visual layer/clip wrapped with one or more ordered runtime `.wgsl` filter passes.
+@derive(Eq, Show)
+pub struct EvaluatedFilteredLayer {
+    pub source: EvaluatedVisualSource
+    pub filters: Vec<EvaluatedShaderPass>
+}
+
+/// One side (`from` or `to`) of an evaluated clip-to-clip transition pass, including any per-clip
+/// filters that run before the transition.
+@derive(Eq, Show)
+pub struct EvaluatedTransitionInput {
+    pub source: EvaluatedVisualSource
+    pub filters: Vec<EvaluatedShaderPass>
+}
+
+/// Pure evaluated two-input clip-to-clip transition pass driven by exact `zonda-time` overlap ticks.
+@derive(Eq, Show)
+pub struct EvaluatedTransitionLayer {
+    pub transition_id: str
+    pub from: EvaluatedTransitionInput
+    pub to: EvaluatedTransitionInput
+    pub shader: EvaluatedShaderPass
+    pub overlap_start: zonda.time.Ticks
+    pub overlap_duration: zonda.time.Ticks
+    pub elapsed_ticks: zonda.time.Ticks
+    pub progress_bps: u16
+    pub progress: f32
+}
+
+/// Unified evaluated layer emitted by pure evaluation in back-to-front painter's order.
+@derive(Eq, Show)
+pub enum EvaluatedLayer {
+    Image(EvaluatedImageLayer)
+    Video(EvaluatedVideoLayer)
+    Text(EvaluatedTextLayer)
+    Audio(EvaluatedAudioLayer)
+    Caption(EvaluatedCaptionLayer)
+    Shape(EvaluatedShapeLayer)
+    /// A visual layer/clip wrapped with one or more validated runtime `.wgsl` filter passes.
+    Filtered(EvaluatedFilteredLayer)
+    /// Two overlapping visual clips composited through a validated runtime `.wgsl` transition pass.
+    Transition(EvaluatedTransitionLayer)
+}
+
+/// Pure evaluated audio clip span across a timed Composition's Timeline for deterministic mixing.
+@derive(Eq, Show)
+pub struct EvaluatedAudioSpan {
+    pub track_id: str
+    pub clip_id: str
+    pub media_id: str
+    pub storage: MediaStorage
+    pub asset_path: str
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+    pub effective_gain: f32
+    /// `true` for attached audio from a visible `TrackKind.Video` clip (optional if video-only);
+    /// `false` for explicit `AudioTrack` clips (which require a decodable audio stream).
+    pub optional_video_audio: bool
+}
+
+/// Pure, deterministic timeline audio mix plan emitted by `eval_audio_plan`.
+@derive(Eq, Show)
+pub struct EvaluatedAudioPlan {
+    pub composition_id: str
+    pub duration: zonda.time.Ticks
+    pub has_explicit_audio_tracks: bool
+    pub spans: Vec<EvaluatedAudioSpan>
+}
+
+/// Pure, deterministic evaluated scene produced for static Compositions at `t = 0`.
+@derive(Eq, Show)
+pub struct EvaluatedScene {
+    /// Always `0` for static Compositions.
+    pub time_ticks: i64
+    pub composition_id: str
+    pub page_id: str
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub background: ColorRgba
+    /// Visible layers ordered back-to-front (painter's order).
+    pub layers: Vec<EvaluatedLayer>
+}
+
+/// Pure, deterministic evaluated frame emitted by `eval` for both static (`t = 0` fast path)
+/// and timed (`Timeline`/`Track`/`Clip`) Compositions without depending on `zonda.engine` or SQLite.
+@derive(Eq, Show)
+pub struct EvaluatedFrame {
+    pub time: zonda.time.Ticks
+    pub composition_id: str
+    pub page_id: Option<str>
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub output_width: u32
+    pub output_height: u32
+    pub background: ColorRgba
+    /// Visible layers or active clips ordered back-to-front (painter's order).
+    pub layers: Vec<EvaluatedLayer>
+}
+
+/// Plain field-by-field conversion from an `EvaluatedScene` to its `EvaluatedFrame` view.
+pub fn EvaluatedFrame.from_scene(scene: EvaluatedScene) -> EvaluatedFrame {
+    EvaluatedFrame {
+        time: zonda.time.Ticks.new(scene.time_ticks),
+        composition_id: scene.composition_id.clone(),
+        page_id: .Some(scene.page_id.clone()),
+        canvas_width: scene.canvas_width,
+        canvas_height: scene.canvas_height,
+        output_width: scene.output_width,
+        output_height: scene.output_height,
+        background: scene.background,
+        layers: scene.layers.clone(),
+    }
+}
+
+/// Returns every active `EvaluatedVideoLayer` referenced by this frame, including video clips
+/// wrapped inside runtime `.wgsl` filters or participating in clip-to-clip transitions.
+pub fn EvaluatedFrame.video_layers(frame: EvaluatedFrame) -> Vec<EvaluatedVideoLayer> {
+    let out: Vec<EvaluatedVideoLayer> = []
+    for layer in frame.layers {
+        match layer {
+            .Video(v) => out.push(v.clone()),
+            .Filtered(filtered) => {
+                if filtered.source is .Video(v) {
+                    out.push(v.clone())
+                }
+            },
+            .Transition(tr) => {
+                if tr.from.source is .Video(v) {
+                    out.push(v.clone())
+                }
+                if tr.to.source is .Video(v) {
+                    out.push(v.clone())
+                }
+            },
+            .Image(_) | .Text(_) | .Audio(_) | .Caption(_) | .Shape(_) => {},
+        }
+    }
+    out
+}
+
+/// Wraps a visual source with `filters` when non-empty, or unwraps it to a direct `EvaluatedLayer`.
+pub fn wrap_visual_source_with_filters(
+    move source: EvaluatedVisualSource,
+    move filters: Vec<EvaluatedShaderPass>,
+) -> EvaluatedLayer {
+    if filters.is_empty() {
+        match move source {
+            .Image(img) => .Image(move img),
+            .Video(vid) => .Video(move vid),
+            .Text(txt) => .Text(move txt),
+            .Caption(cap) => .Caption(move cap),
+            .Shape(shp) => .Shape(move shp),
+        }
+    } else {
+        .Filtered(EvaluatedFilteredLayer {
+            source: move source,
+            filters: move filters,
+        })
+    }
+}
+
+/// Evaluates enabled filter passes for a static Page layer, returning an empty `Vec` if none.
+pub fn AppliedShaderEffectsExt.evaluate_layer_filters(
+    ext: AppliedShaderEffectsExt,
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+) -> Vec<EvaluatedShaderPass> fails { DocError } {
+    let .Some(pages) = ext.layer_filters.get_view(composition_id) else { return [] }
+    let .Some(layers) = pages.get_view(page_id) else { return [] }
+    let .Some(bindings) = layers.get_view(layer_id) else { return [] }
+    evaluate_filter_bindings(bindings.view_of(), ext.shaders)?
+}
+
+/// Evaluates enabled filter passes for a timed Track clip, returning an empty `Vec` if none.
+pub fn AppliedShaderEffectsExt.evaluate_clip_filters(
+    ext: AppliedShaderEffectsExt,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+) -> Vec<EvaluatedShaderPass> fails { DocError } {
+    let .Some(tracks) = ext.clip_filters.get_view(composition_id) else { return [] }
+    let .Some(clips) = tracks.get_view(track_id) else { return [] }
+    let .Some(bindings) = clips.get_view(clip_id) else { return [] }
+    evaluate_filter_bindings(bindings.view_of(), ext.shaders)?
+}
+
+/// Evaluates a single `ClipTransitionBinding`'s shader pass payload.
+pub fn AppliedShaderEffectsExt.evaluate_transition_pass(
+    ext: AppliedShaderEffectsExt,
+    binding: ClipTransitionBinding,
+) -> EvaluatedShaderPass fails { DocError } {
+    let .Some(asset) = ext.shaders.get_view(binding.shader_id) else {
+        fail .MissingReference { kind: "shader", id: binding.shader_id.clone() }
+    }
+    if !(asset.kind is .Transition) {
+        fail .InvalidField {
+            field: "shader_transition.shader_id",
+            reason: "transition binding must reference a shader with kind `transition`",
+        }
+    }
+    let uniform_params = asset.resolve_uniform_params(binding.params)?
+    EvaluatedShaderPass {
+        binding_id: binding.id.clone(),
+        shader_id: asset.id.clone(),
+        kind: asset.kind,
+        source: asset.source.clone(),
+        expected_sha256: asset.sha256.clone(),
+        uniform_params,
+    }
+}
+
+priv fn evaluate_filter_bindings(
+    bindings: [ShaderFilterBinding],
+    shaders: Map<str, ShaderAsset>,
+) -> Vec<EvaluatedShaderPass> fails { DocError } {
+    let out: Vec<EvaluatedShaderPass> = []
+    for binding in bindings {
+        if !binding.enabled { continue }
+        let .Some(asset) = shaders.get_view(binding.shader_id) else {
+            fail .MissingReference { kind: "shader", id: binding.shader_id.clone() }
+        }
+        if !(asset.kind is .Filter) {
+            fail .InvalidField {
+                field: "shader_filter.shader_id",
+                reason: "filter binding must reference a shader with kind `filter`",
+            }
+        }
+        let uniform_params = asset.resolve_uniform_params(binding.params)?
+        out.push(EvaluatedShaderPass {
+            binding_id: binding.id.clone(),
+            shader_id: asset.id.clone(),
+            kind: asset.kind,
+            source: asset.source.clone(),
+            expected_sha256: asset.sha256.clone(),
+            uniform_params,
+        })
+    }
+    out
+}
+
+/// Snake-case wire representation of `CaptionWordState`, matching F7 `scene_json.rs`.
+pub fn CaptionWordState.as_str(s: CaptionWordState) -> str {
+    match s {
+        .Upcoming => "upcoming",
+        .Active => "active",
+        .Spoken => "spoken",
+    }
+}
+
+// --- Exact F7 Scene / Frame / AudioPlan JSON serialization ---
+
+/// Serializes an `EvaluatedScene` in F7 `Picture::Scene` JSON format (`{"kind":"scene",...}`).
+pub fn EvaluatedScene.to_picture_json(scene: EvaluatedScene) -> str {
+    let w = std.json.Writer.new()
+    write_scene_picture_json(scene, mut w)
+    w.finish()
+}
+
+/// Serializes an `EvaluatedFrame` in F7 `Picture::Frame` JSON format (`{"kind":"frame",...}`).
+pub fn EvaluatedFrame.to_picture_json(frame: EvaluatedFrame) -> str {
+    let w = std.json.Writer.new()
+    write_frame_picture_json(frame, mut w)
+    w.finish()
+}
+
+/// Serializes a list of `EvaluatedScene`s in F7 `pages` reply format (`{"scenes":[...]}`).
+pub fn write_pages_picture_json(scenes: Vec<EvaluatedScene>, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("scenes")
+    w.begin_array()
+    for scene in scenes {
+        write_scene_picture_json(scene, mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Serializes an `EvaluatedAudioPlan` in F7 `AudioPlanJson` format.
+pub fn EvaluatedAudioPlan.to_json(plan: EvaluatedAudioPlan) -> str {
+    let w = std.json.Writer.new()
+    write_audio_plan_json(plan, mut w)
+    w.finish()
+}
+
+pub fn write_scene_picture_json(scene: EvaluatedScene, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("kind", "scene")
+    w.field_i64("time_ticks", scene.time_ticks)
+    w.field_str("composition_id", scene.composition_id)
+    w.field_str("page_id", scene.page_id)
+    w.field_u64("canvas_width", scene.canvas_width.to_u64())
+    w.field_u64("canvas_height", scene.canvas_height.to_u64())
+    w.field_u64("output_width", scene.output_width.to_u64())
+    w.field_u64("output_height", scene.output_height.to_u64())
+    w.key("background")
+    write_color_rgba(scene.background, mut w)
+    w.key("layers")
+    w.begin_array()
+    for layer in scene.layers {
+        write_evaluated_layer_json(layer, mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn write_frame_picture_json(frame: EvaluatedFrame, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("kind", "frame")
+    w.field_i64("time", frame.time.as_i64())
+    w.field_str("composition_id", frame.composition_id)
+    w.key("page_id")
+    match frame.page_id {
+        .Some(pid) => w.str(pid),
+        .None => w.null(),
+    }
+    w.field_u64("canvas_width", frame.canvas_width.to_u64())
+    w.field_u64("canvas_height", frame.canvas_height.to_u64())
+    w.field_u64("output_width", frame.output_width.to_u64())
+    w.field_u64("output_height", frame.output_height.to_u64())
+    w.key("background")
+    write_color_rgba(frame.background, mut w)
+    w.key("layers")
+    w.begin_array()
+    for layer in frame.layers {
+        write_evaluated_layer_json(layer, mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn write_evaluated_layer_json(layer: EvaluatedLayer, mut w: std.json.Writer) {
+    w.begin_object()
+    match layer {
+        .Image(v) => {
+            w.field_str("layer_kind", "image")
+            write_evaluated_image_fields(v, mut w)
+        },
+        .Video(v) => {
+            w.field_str("layer_kind", "video")
+            write_evaluated_video_fields(v, mut w)
+        },
+        .Text(v) => {
+            w.field_str("layer_kind", "text")
+            write_evaluated_text_fields(v, mut w)
+        },
+        .Audio(v) => {
+            w.field_str("layer_kind", "audio")
+            write_evaluated_audio_fields(v, mut w)
+        },
+        .Caption(v) => {
+            w.field_str("layer_kind", "caption")
+            write_evaluated_caption_fields(v, mut w)
+        },
+        .Shape(v) => {
+            w.field_str("layer_kind", "shape")
+            write_evaluated_shape_fields(v, mut w)
+        },
+        .Filtered(v) => {
+            w.field_str("layer_kind", "filtered")
+            w.key("source")
+            write_evaluated_visual_source_json(v.source, mut w)
+            w.key("filters")
+            w.begin_array()
+            for pass in v.filters {
+                write_evaluated_shader_pass_json(pass, mut w)
+            }
+            w.end_array()
+        },
+        .Transition(v) => {
+            w.field_str("layer_kind", "transition")
+            w.field_str("transition_id", v.transition_id)
+            w.key("from")
+            write_evaluated_transition_input_json(v.from, mut w)
+            w.key("to")
+            write_evaluated_transition_input_json(v.to, mut w)
+            w.key("shader")
+            write_evaluated_shader_pass_json(v.shader, mut w)
+            w.field_i64("overlap_start", v.overlap_start.as_i64())
+            w.field_i64("overlap_duration", v.overlap_duration.as_i64())
+            w.field_i64("elapsed_ticks", v.elapsed_ticks.as_i64())
+            w.field_u64("progress_bps", v.progress_bps.to_u64())
+            w.field_f32("progress", v.progress)
+        },
+    }
+    w.end_object()
+}
+
+pub fn write_evaluated_visual_source_json(source: EvaluatedVisualSource, mut w: std.json.Writer) {
+    w.begin_object()
+    match source {
+        .Image(v) => {
+            w.field_str("source_kind", "image")
+            write_evaluated_image_fields(v, mut w)
+        },
+        .Video(v) => {
+            w.field_str("source_kind", "video")
+            write_evaluated_video_fields(v, mut w)
+        },
+        .Text(v) => {
+            w.field_str("source_kind", "text")
+            write_evaluated_text_fields(v, mut w)
+        },
+        .Caption(v) => {
+            w.field_str("source_kind", "caption")
+            write_evaluated_caption_fields(v, mut w)
+        },
+        .Shape(v) => {
+            w.field_str("source_kind", "shape")
+            write_evaluated_shape_fields(v, mut w)
+        },
+    }
+    w.end_object()
+}
+
+priv fn write_evaluated_image_fields(v: EvaluatedImageLayer, mut w: std.json.Writer) {
+    w.field_str("layer_id", v.layer_id)
+    w.field_str("media_id", v.media_id)
+    w.field_str("asset_path", v.asset_path)
+    w.field_u64("source_width", v.source_width.to_u64())
+    w.field_u64("source_height", v.source_height.to_u64())
+    w.key("transform")
+    write_transform2d(v.transform, mut w)
+    w.field_f32("opacity", v.opacity)
+}
+
+priv fn write_evaluated_video_fields(v: EvaluatedVideoLayer, mut w: std.json.Writer) {
+    w.field_str("track_id", v.track_id)
+    w.field_str("clip_id", v.clip_id)
+    w.field_str("media_id", v.media_id)
+    w.field_str("storage", v.storage.as_str())
+    w.field_str("asset_path", v.asset_path)
+    w.field_i64("source_time", v.source_time.as_i64())
+    w.field_u64("source_width", v.source_width.to_u64())
+    w.field_u64("source_height", v.source_height.to_u64())
+    w.key("transform")
+    write_transform2d(v.transform, mut w)
+    w.field_f32("opacity", v.opacity)
+}
+
+priv fn write_evaluated_text_fields(v: EvaluatedTextLayer, mut w: std.json.Writer) {
+    w.field_str("layer_id", v.layer_id)
+    w.field_str("text", v.text)
+    w.field_str("language", v.language)
+    w.key("style")
+    write_text_style(v.style, mut w)
+    w.key("transform")
+    write_transform2d(v.transform, mut w)
+    w.field_f32("opacity", v.opacity)
+}
+
+priv fn write_evaluated_audio_fields(v: EvaluatedAudioLayer, mut w: std.json.Writer) {
+    w.field_str("track_id", v.track_id)
+    w.field_str("clip_id", v.clip_id)
+    w.field_str("media_id", v.media_id)
+    w.field_str("storage", v.storage.as_str())
+    w.field_str("asset_path", v.asset_path)
+    w.field_i64("source_time", v.source_time.as_i64())
+    w.field_i64("timeline_in", v.timeline_in.as_i64())
+    w.field_i64("duration", v.duration.as_i64())
+    w.field_i64("source_in", v.source_in.as_i64())
+    w.key("playback_rate")
+    write_rational(v.playback_rate, mut w)
+    w.field_f32("effective_gain", v.effective_gain)
+}
+
+priv fn write_evaluated_caption_word_json(word: EvaluatedCaptionWord, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("clip_id", word.clip_id)
+    w.field_u64("word_index", word.word_index)
+    w.field_str("text", word.text)
+    w.field_u64("byte_start", word.byte_start)
+    w.field_u64("byte_end", word.byte_end)
+    w.field_str("state", word.state.as_str())
+    w.field_i64("timeline_in", word.timeline_in.as_i64())
+    w.field_i64("duration", word.duration.as_i64())
+    w.field_i64("elapsed_ticks", word.elapsed_ticks.as_i64())
+    w.field_u64("progress_bps", word.progress_bps.to_u64())
+    w.field_f32("progress", word.progress)
+    w.field_f32("scale", word.scale)
+    w.key("color")
+    write_color_rgba(word.color, mut w)
+    w.field_u64("font_weight", word.font_weight.to_u64())
+    w.end_object()
+}
+
+priv fn write_evaluated_caption_fields(v: EvaluatedCaptionLayer, mut w: std.json.Writer) {
+    w.field_str("track_id", v.track_id)
+    w.key("active_clip_id")
+    match v.active_clip_id {
+        .Some(cid) => w.str(cid),
+        .None => w.null(),
+    }
+    w.key("active_word_index")
+    match v.active_word_index {
+        .Some(idx) => w.u64(idx),
+        .None => w.null(),
+    }
+    w.field_str("full_text", v.full_text)
+    w.field_str("language", v.language)
+    w.field_str("mode", v.mode.as_str())
+    w.field_str("font_family", v.font_family)
+    w.field_f32("font_size", v.font_size)
+    w.field_str("alignment", v.alignment.as_str())
+    w.key("max_width")
+    match v.max_width {
+        .Some(mw) => w.f32(mw),
+        .None => w.null(),
+    }
+    w.key("base_color")
+    write_color_rgba(v.base_color, mut w)
+    w.key("active_color")
+    write_color_rgba(v.active_color, mut w)
+    w.key("spoken_color")
+    write_color_rgba(v.spoken_color, mut w)
+    w.key("background_pill")
+    match v.background_pill {
+        .Some(pill) => write_caption_pill_style(pill, mut w),
+        .None => w.null(),
+    }
+    w.key("outline")
+    match v.outline {
+        .Some(outline) => write_caption_outline_style(outline, mut w),
+        .None => w.null(),
+    }
+    w.key("shadow")
+    match v.shadow {
+        .Some(shadow) => write_caption_shadow_style(shadow, mut w),
+        .None => w.null(),
+    }
+    w.key("words")
+    w.begin_array()
+    for word in v.words {
+        write_evaluated_caption_word_json(word, mut w)
+    }
+    w.end_array()
+    w.key("transform")
+    write_transform2d(v.transform, mut w)
+    w.field_f32("opacity", v.opacity)
+}
+
+priv fn write_evaluated_shape_fields(v: EvaluatedShapeLayer, mut w: std.json.Writer) {
+    w.field_str("layer_id", v.layer_id)
+    w.key("shape")
+    write_shape_layer(v.shape, mut w)
+    w.key("transform")
+    write_transform2d(v.transform, mut w)
+    w.field_f32("opacity", v.opacity)
+}
+
+pub fn write_evaluated_shader_pass_json(pass: EvaluatedShaderPass, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("binding_id", pass.binding_id)
+    w.field_str("shader_id", pass.shader_id)
+    w.field_str("kind", pass.kind.as_str())
+    w.key("source")
+    write_shader_source(pass.source, mut w)
+    w.key("expected_sha256")
+    match pass.expected_sha256 {
+        .Some(digest) => w.str(digest),
+        .None => w.null(),
+    }
+    w.key("uniform_params")
+    w.begin_array()
+    for row in 0..4u64 {
+        w.begin_array()
+        for col in 0..4u64 {
+            w.f32(pass.uniform_params[row][col])
+        }
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn write_evaluated_transition_input_json(inp: EvaluatedTransitionInput, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("source")
+    write_evaluated_visual_source_json(inp.source, mut w)
+    w.key("filters")
+    w.begin_array()
+    for pass in inp.filters {
+        write_evaluated_shader_pass_json(pass, mut w)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn write_audio_plan_json(plan: EvaluatedAudioPlan, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("composition_id", plan.composition_id)
+    w.field_i64("duration", plan.duration.as_i64())
+    w.field_bool("has_explicit_audio_tracks", plan.has_explicit_audio_tracks)
+    w.key("spans")
+    w.begin_array()
+    for span in plan.spans {
+        w.begin_object()
+        w.field_str("track_id", span.track_id)
+        w.field_str("clip_id", span.clip_id)
+        w.field_str("media_id", span.media_id)
+        w.field_str("storage", span.storage.as_str())
+        w.field_str("asset_path", span.asset_path)
+        w.field_i64("timeline_in", span.timeline_in.as_i64())
+        w.field_i64("duration", span.duration.as_i64())
+        w.field_i64("source_in", span.source_in.as_i64())
+        w.key("playback_rate")
+        write_rational(span.playback_rate, mut w)
+        w.field_f32("effective_gain", span.effective_gain)
+        w.field_bool("optional_video_audio", span.optional_video_audio)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

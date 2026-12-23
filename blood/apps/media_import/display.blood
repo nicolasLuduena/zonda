@@ -1,0 +1,250 @@
+/// Container display-matrix orientation, SAR-stretched display geometry, and oriented plane copy,
+/// ported from `crates/zonda-media/src/display.rs`.
+namespace media_import
+
+/// Largest ratio between minor and major cells of a quarter-turn / mirror display matrix.
+const MAX_SKEW: u64 = 64
+
+/// Source rows turned together for cache-friendly transpose.
+const TRANSPOSED_ROWS: u64 = 8
+
+priv fn abs_i32_to_u64(v: i32) -> u64 {
+    v.to_i64().unsigned_abs()
+}
+
+priv fn dominates(major_a: i32, major_b: i32, minor_a: i32, minor_b: i32) -> bool {
+    let mx = abs_i32_to_u64(major_a)
+    let my = abs_i32_to_u64(major_b)
+    let nx = abs_i32_to_u64(minor_a)
+    let ny = abs_i32_to_u64(minor_b)
+    let least = if mx < my { mx } else { my }
+    let most_minor = if nx > ny { nx } else { ny }
+    least > 0 && most_minor * MAX_SKEW <= least
+}
+
+/// Reads a container display matrix from its 5 top-left cells `[a, b, _, c, d]`.
+/// Matrices that are not a quarter turn or a mirror of one leave the picture as coded.
+pub fn Orientation.from_cells(a: i32, b: i32, c: i32, d: i32) -> Orientation {
+    if dominates(a, d, b, c) {
+        Orientation {
+            transpose: false,
+            reverse_columns: a < 0,
+            reverse_rows: d < 0,
+        }
+    } else if dominates(b, c, a, d) {
+        Orientation {
+            transpose: true,
+            reverse_columns: b < 0,
+            reverse_rows: c < 0,
+        }
+    } else {
+        Orientation.upright()
+    }
+}
+
+priv fn read_i32_le(bytes: [u8], off: u64) -> i32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).cast_signed()
+}
+
+/// Reads a native-endian (little-endian on x86_64/arm64 Linux) 36-byte display matrix.
+pub fn Orientation.from_display_matrix(bytes: [u8]) -> Orientation {
+    if bytes.len() < 20 {
+        return Orientation.upright()
+    }
+    let a = read_i32_le(bytes, 0)
+    let b = read_i32_le(bytes, 4)
+    let c = read_i32_le(bytes, 12)
+    let d = read_i32_le(bytes, 16)
+    Orientation.from_cells(a, b, c, d)
+}
+
+/// Computes the exact integer square root `floor(sqrt(n))` for `u64`.
+priv fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 { return n }
+    let lo: u64 = 1
+    let hi: u64 = if n < 4_294_967_295u64 { n } else { 4_294_967_295u64 }
+    let ans: u64 = 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let sq = mid * mid
+        if sq == n { return mid }
+        if sq < n {
+            ans = mid
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    ans
+}
+
+priv fn saturating_mul_u32(a: u32, b: u32) -> u32 {
+    let p = a.to_u64() * b.to_u64()
+    let max_u32 = std.u32.MAX.to_u64()
+    if p > max_u32 { std.u32.MAX } else { p.to_u32() }
+}
+
+/// Shrinks a stretched size to the limits, keeping its proportions as far as whole pixels allow.
+/// Matches `crates/zonda-media/src/display.rs::fit_stretched` using exact 128-bit arithmetic.
+priv fn fit_stretched(width: u64, coded_width: u32, coded_height: u32) -> (u32, u32) {
+    let side_a = if MAX_STRETCHED_SIDE > coded_width { MAX_STRETCHED_SIDE } else { coded_width }
+    let side_b = if side_a > coded_height { side_a } else { coded_height }
+    let stretch_cap = saturating_mul_u32(coded_width, MAX_STRETCH)
+    let max_width = if side_b < stretch_cap { side_b } else { stretch_cap }
+
+    let coded_pixels = coded_width.to_u64() * coded_height.to_u64()
+    let max_pixels = if MAX_STRETCHED_PIXELS > coded_pixels { MAX_STRETCHED_PIXELS } else { coded_pixels }
+
+    if width <= max_width.to_u64() && width * coded_height.to_u64() <= max_pixels {
+        return (width.to_u32(), coded_height)
+    }
+
+    let wide = if width > 1 { width } else { 1u64 }
+    let tall = if coded_height > 1 { coded_height.to_u64() } else { 1u64 }
+
+    // Exact 128-bit `(max_pixels * wide) / tall`.
+    let prod = std.u64.mul_wide(max_pixels, wide)
+    let q_hi = prod.hi / tall
+    let rem_hi = prod.hi % tall
+    let (q_lo, _) = try {
+        std.u64.div_rem_wide(std.u64.Wide { hi: rem_hi, lo: prod.lo }, tall)?
+    } catch {
+        std.DivByZero { .. } => (0u64, 0u64),
+        std.Overflow { .. } => (std.u64.MAX, 0u64),
+    }
+
+    let max_w64 = max_width.to_u64()
+    let max_w_sq = max_w64 * max_w64
+    let widest: u64 = if q_hi > 0 || q_lo >= max_w_sq {
+        max_w64
+    } else {
+        isqrt_u64(q_lo)
+    }
+    let fitted_width: u64 = if widest < 1 {
+        1u64
+    } else if widest > max_w64 {
+        max_w64
+    } else {
+        widest
+    }
+
+    // `fitted_width <= MAX_CANVAS_DIMENSION` and `tall <= MAX_CANVAS_DIMENSION`, so `fitted_width * tall`
+    // fits cleanly in `u64` without overflow.
+    let raw_height = (fitted_width * tall) / wide
+    let fitted_height: u64 = if raw_height > 1 { raw_height } else { 1u64 }
+    (fitted_width.to_u32(), fitted_height.to_u32())
+}
+
+/// Computes the display geometry from coded dimensions, sample aspect ratio, and orientation.
+pub fn DisplayGeometry.new(
+    coded_width: u32,
+    coded_height: u32,
+    sar_num: i32,
+    sar_den: i32,
+    orientation: Orientation,
+) -> DisplayGeometry fails { MediaError } {
+    if coded_width == 0
+        || coded_height == 0
+        || coded_width > MAX_CANVAS_DIMENSION
+        || coded_height > MAX_CANVAS_DIMENSION
+    {
+        fail MediaError.InvalidDimensions { width: coded_width, height: coded_height }
+    }
+
+    let (num, den): (u64, u64) = if sar_num > 0 && sar_den > 0 {
+        (sar_num.to_i64().cast_unsigned(), sar_den.to_i64().cast_unsigned())
+    } else {
+        (1u64, 1u64)
+    }
+
+    let numer = coded_width.to_u64() * num + den / 2
+    let stretched = numer / den
+    let stretched_width = if stretched > 1 { stretched } else { 1u64 }
+    let (square_width, square_height) = fit_stretched(stretched_width, coded_width, coded_height)
+    DisplayGeometry { square_width, square_height, orientation }
+}
+
+/// Displayed `(width, height)`, which every probe result and decoded frame reports.
+pub fn DisplayGeometry.display_size(g: DisplayGeometry) -> (u32, u32) {
+    if g.orientation.transpose {
+        (g.square_height, g.square_width)
+    } else {
+        (g.square_width, g.square_height)
+    }
+}
+
+/// Copies a `width` x `height` plane into the tightly packed `dst`, applying `orientation`.
+pub fn copy_plane_oriented(
+    src: [u8],
+    src_stride: u64,
+    width: u64,
+    height: u64,
+    orientation: Orientation,
+    mut dst: [u8],
+) fails { MediaError } {
+    if width == 0 || height == 0 || src_stride < width {
+        fail MediaError.DecodeFailed { message: "invalid plane size or stride" }
+    }
+    let src_len = try {
+        (height - 1).checked_mul(src_stride)?.checked_add(width)?
+    } catch {
+        std.Overflow { .. } => fail MediaError.DecodeFailed { message: "plane size overflow" },
+    }
+    if src.len() < src_len {
+        fail MediaError.DecodeFailed { message: "decoded plane is shorter than expected" }
+    }
+    let expected_dst = try {
+        width.checked_mul(height)?
+    } catch {
+        std.Overflow { .. } => fail MediaError.DecodeFailed { message: "plane size overflow" },
+    }
+    if expected_dst != dst.len() {
+        fail MediaError.DecodeFailed { message: "destination plane size differs from the frame size" }
+    }
+
+    if orientation.transpose {
+        let first_row: u64 = 0
+        while first_row < height {
+            let rem = height - first_row
+            let rows = if TRANSPOSED_ROWS < rem { TRANSPOSED_ROWS } else { rem }
+            let dst_start = if orientation.reverse_rows {
+                height - first_row - rows
+            } else {
+                first_row
+            }
+            for row in 0..width {
+                let col = if orientation.reverse_columns { width - 1 - row } else { row }
+                let dst_row_off = row * height
+                for k in 0..rows {
+                    let src_idx = (first_row + k) * src_stride + col
+                    let dst_off = if orientation.reverse_rows {
+                        dst_row_off + dst_start + (rows - 1 - k)
+                    } else {
+                        dst_row_off + dst_start + k
+                    }
+                    dst[dst_off] = src[src_idx]
+                }
+            }
+            first_row += TRANSPOSED_ROWS
+        }
+    } else {
+        for row in 0..height {
+            let src_row = if orientation.reverse_rows { height - 1 - row } else { row }
+            let src_start = src_row * src_stride
+            let dst_start = row * width
+            if orientation.reverse_columns {
+                for x in 0..width {
+                    dst[dst_start + (width - 1 - x)] = src[src_start + x]
+                }
+            } else {
+                for x in 0..width {
+                    dst[dst_start + x] = src[src_start + x]
+                }
+            }
+        }
+    }
+}

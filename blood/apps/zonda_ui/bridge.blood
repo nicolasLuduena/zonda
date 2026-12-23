@@ -1,0 +1,401 @@
+/// The side that talks to the daemon, in a task of its own so that the window never waits for the
+/// network. The window sends a `Request` and gets one `.Done` for it; everything else that arrives
+/// is `News` that nobody asked for.
+namespace zonda_ui
+
+pub enum Order {
+    Call { route: str, body: Option<str> }
+    Edit { transaction: str }
+    Undo
+    Redo
+    NewProject { name: str, untitled: str }
+    OpenProject { path: str }
+}
+
+pub struct Request {
+    id: u64
+    /// Refuse it unless this project is the open one.
+    project_dir: Option<str> = .None
+    order: Order
+}
+
+/// How a request ended.
+pub enum Outcome {
+    Ok(str)
+    /// `key` is the message to show, or empty when only the one who asked has to know.
+    Err { key: str, reason: str }
+    Refused { project_dir: str }
+}
+
+/// What the window shows of the daemon.
+pub struct Picture {
+    recent: Vec<Recent>
+    mirror: Option<Mirror>
+    ws_live: bool
+    commands_json: str
+    enabled_commands: Vec<str>
+}
+
+pub enum News {
+    Connected { pid: u32, port: u16, picture: Picture }
+    Disconnected { reason: str }
+    /// A project was opened or made. It can be the one that was open already.
+    Opened(Picture)
+    Synced { ours: bool, picture: Picture }
+    RecentChanged(Vec<Recent>)
+    Live(zonda.client.WsEvent)
+    /// Events may have been lost.
+    Missed
+    Done { id: u64, outcome: Outcome }
+}
+
+/// How long the worker listens to the daemon's events before it looks for a request again.
+priv const LISTEN_MS: u64 = 15
+/// How long it waits for a request while there is no event stream, before it tries to get one.
+priv const IDLE_NS: u64 = 1_000_000_000
+/// How long the daemon has to say that it is alive after a connection broke.
+priv const ALIVE_MS: u64 = 250
+
+struct Worker {
+    paths: zonda.client.DaemonPaths
+    url: Option<str>
+    client: Option<zonda.client.DaemonClient> = .None
+    mirror: Option<zonda.client.ReadOnlyMirror> = .None
+    recent: Vec<Recent> = []
+    /// The number that the next project without a name tries.
+    untitled: u64 = 1
+}
+
+/// Runs until `orders` is closed.
+fn work(orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, paths: zonda.client.DaemonPaths, launch: LaunchConfig)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let w = Worker { paths: paths.clone(), url: launch.daemon_url.clone() }
+    let ws: Option<zonda.client.WsStream> = .None
+    try {
+        w.connect()?
+        let first = launch.project ?? (if w.recent.is_empty() { "" } else { w.recent[0].path.clone() })
+        // As in Rust the window says nothing when this project can't be opened.
+        if first != "" { try { w.open("/v1/projects/open", open_body(first, w.paths))? } catch { err => log("$first can't be opened", err) } }
+        swap_stream(mut ws, w.stream())
+        tell(news, w.connected(ws is .Some(_)))
+    } catch {
+        err => { log("no connection to the daemon", err); w.client = .None; tell(news, News.Disconnected { reason: err.message() }) }
+    }
+    loop {
+        let next: Option<Request> = .None
+        if ws is .Some(_) {
+            let got = orders.try_recv()
+            if got is .Err(.Closed) { break }
+            if move got is .Ok(request) { next = .Some(move request) }
+        } else {
+            let got = orders.recv_timeout(IDLE_NS)
+            if got is .Err(.Closed) { break }
+            if move got is .Ok(request) { next = .Some(move request) }
+        }
+        if move next is .Some(request) { w.serve(move request, mut ws, news) }
+        else if ws is .Some(_) { w.listen(mut ws, news) }
+        else if w.client is .Some(_) { w.listen_again(mut ws, news, "no event stream") }
+    }
+    if move ws is .Some(old) { old.close() }
+}
+
+/// Fails only when the window is already gone.
+priv fn tell(news: std.sync.Channel<News>, move one: News) { let _ = news.send(move one) }
+
+/// For what goes wrong without anybody having to act on it.
+priv fn log(what: str, err: zonda.client.ClientError) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("zonda: $what: ${err.message()}") }
+
+/// Finds or starts the daemon, and reads the list of projects.
+priv fn Worker.connect(mut w: Worker) needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+    if w.url is .Some(url) {
+        let token = zonda.client.DiscoveryInfo.read_from_dir(w.paths.runtime_dir)?.token
+        let bare = if url.starts_with("http://") { "${url[7..]}" } else { url.clone() }
+        let one = zonda.client.DaemonClient.from_endpoint(zonda.client.strip_trailing_dir_separators(bare), token)?
+        let _ = one.health()?
+        w.client = .Some(one)
+    } else {
+        w.client = .Some(zonda.client.DaemonClient.connect_or_spawn(w.paths)?)
+    }
+    w.list_again()
+}
+
+priv fn Worker.connected(w: Worker, ws_live: bool) -> News needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let (pid, port) = if w.client is .Some(c) { (c.pid(), c.port()) } else { (0u32, 0u16) }
+    .Connected { pid, port, picture: w.picture(ws_live) }
+}
+
+priv fn Worker.the_client(w: Worker) -> zonda.client.DaemonClient fails { zonda.client.ClientError } {
+    if w.client is .Some(c) { return c.clone() }
+    fail zonda.client.ClientError.Transport { reason: "the daemon isn't connected" }
+}
+
+@derive(std.Json)
+priv struct ListedProject { path: str, title: str }
+
+@derive(std.Json)
+priv struct ProjectList { projects: Vec<ListedProject> }
+
+@derive(std.Json)
+priv struct ListedCommand { id: str, enabled: bool }
+
+@derive(std.Json)
+priv struct CommandList { commands: Vec<ListedCommand> }
+
+priv fn unreadable(what: str) -> zonda.client.ClientError { .MalformedJson { detail: "invalid $what" } }
+
+priv fn Worker.list(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { zonda.client.ClientError } {
+    let route = zonda.client.build_query_route("/v1/projects", [("config_dir", w.paths.config_dir.clone())])?
+    let text = w.the_client()?.call(route)?
+    let list = try { std.json.decode<ProjectList>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of projects") }
+    w.recent = [Recent { path: p.path.clone(), title: p.title.clone() } for p in list.projects]
+}
+
+/// Reads the list of projects anew. When that fails the last one stays.
+priv fn Worker.list_again(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try { w.list()? } catch { err => log("no list of projects", err) }
+}
+
+/// The list of commands, as text and as the ids of those that can run. Nothing without a daemon.
+priv fn Worker.commands(w: Worker) -> (str, Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let config = w.paths.config_dir.clone()
+        let route = if w.mirror is .Some(m) {
+            zonda.client.build_query_route("/v1/commands", [("project", m.project_dir.clone()), ("config_dir", config)])?
+        } else {
+            zonda.client.build_query_route("/v1/commands", [("config_dir", config)])?
+        }
+        let text = w.the_client()?.call(route)?
+        let list = try { std.json.decode<CommandList>(text)? } catch { std.json.Bad { .. } => fail unreadable("list of commands") }
+        (text, [c.id.clone() for c in list.commands if c.enabled])
+    } catch {
+        err => { log("no list of commands", err); ("", []) }
+    }
+}
+
+priv fn Worker.picture(w: Worker, ws_live: bool) -> Picture needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let (commands_json, enabled_commands) = w.commands()
+    Picture { recent: w.recent.clone(), mirror: if w.mirror is .Some(m) { shown(m) } else { .None }, ws_live, commands_json, enabled_commands }
+}
+
+/// The daemon checks every project it hands out, so one that can't be read here is a bug in
+/// `zonda.doc`, and the window shows no project rather than a wrong one.
+priv fn shown(m: zonda.client.ReadOnlyMirror) -> Option<Mirror> {
+    let project = try zonda.doc.Project.from_json_str(m.project_json)
+    let .Ok(p) = move project else { return .None }
+    .Some(Mirror {
+        project_dir: m.project_dir.clone(), revision: m.revision, can_undo: m.can_undo, can_redo: m.can_redo
+        project: move p, project_json: m.project_json.clone(), copy_docs: m.copy_docs.clone(), transcript_docs: m.transcript_docs.clone()
+        missing_media: count(m.missing_media_json) ?? 0, missing_media_json: m.missing_media_json.clone()
+    })
+}
+
+priv fn count(json_list: str) -> u64 fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_list)
+    let n: u64 = 0
+    while cur.next_elem()? is .Some(_) { n += 1 }
+    n
+}
+
+priv fn open_body(path: str, paths: zonda.client.DaemonPaths) -> str {
+    "{\"path\":${json_text(path)},\"config_dir\":${json_text(paths.config_dir)}}"
+}
+
+/// Asks for a project through `route` and makes it the open one.
+priv fn Worker.open(mut w: Worker, route: str, body: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+    let client = w.the_client()?
+    let text = client.call(route, .Some(body.clone()))?
+    let (dir, revision, project) = try { opened(text)? } catch { std.json.Bad { .. } => fail unreadable("project"), std.Malformed { .. } => fail unreadable("project") }
+    let whole = try zonda.client.ReadOnlyMirror.baseline(client, dir)
+    w.mirror = .Some(match move whole { .Ok(m) => m, .Err(_) => zonda.client.ReadOnlyMirror.from_parts(dir, revision, project) })
+    w.list_again()
+}
+
+priv fn opened(text: str) -> (str, u64, str) fails { std.json.Bad, std.Malformed } {
+    let cur = std.json.Cursor.new(text)
+    let dir = ""
+    let revision: u64 = 0
+    let project = ""
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") { dir = f.value.as_str()? }
+        else if f.key_eq("revision") { revision = f.value.as_u64()? }
+        else if f.key_eq("project") { project = std.text.from_utf8_slice(f.value.raw()?)? }
+    }
+    (dir, revision, project)
+}
+
+/// Opens the event stream for the open project. Without one the window says that it is syncing.
+priv fn Worker.stream(w: Worker) -> Option<zonda.client.WsStream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let .Some(c) = w.client else { return .None }
+    let dir: Option<str> = if w.mirror is .Some(m) { .Some(m.project_dir.clone()) } else { .None }
+    try { .Some(c.connect_ws(dir)?) } catch { err => { log("no event stream", err); .None } }
+}
+
+priv fn swap_stream(mut ws: Option<zonda.client.WsStream>, move fresh: Option<zonda.client.WsStream>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if std.mem.replace(mut ws, move fresh) is .Some(old) { old.abort() }
+}
+
+/// Reads the open project anew. When that fails the last copy stays.
+priv fn Worker.refresh(mut w: Worker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(c) = w.client else { return }
+    let .Some(m) = w.mirror else { return }
+    let fresh = try zonda.client.ReadOnlyMirror.baseline(c, m.project_dir)
+    if move fresh is .Ok(f) { w.mirror = .Some(move f) }
+}
+
+/// Does one request and says how it ended, after the news that it caused.
+priv fn Worker.serve(mut w: Worker, move r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if w.client is .None {
+        let again = try w.connect()
+        if again is .Ok(_) {
+            // What was open stays open, as fresh as it can be had.
+            w.refresh()
+            swap_stream(mut ws, w.stream())
+            tell(news, w.connected(ws is .Some(_)))
+        }
+    }
+    if r.project_dir is .Some(dir) && !(w.mirror is .Some(m) && m.project_dir == dir) {
+        tell(news, News.Done { id: r.id, outcome: .Refused { project_dir: dir.clone() } })
+        return
+    }
+    let outcome = try { Outcome.Ok(w.carry_out(r, mut ws, news)?) } catch {
+        err => {
+            w.check_alive(mut ws, news, err)
+            Outcome.Err { key: banner_key(r.order), reason: err.message() }
+        }
+    }
+    tell(news, News.Done { id: r.id, outcome: move outcome })
+}
+
+priv fn banner_key(order: Order) -> str {
+    match order {
+        .Call { .. } => ""
+        .Edit { .. } => "tx-dispatch-failed"
+        .Undo => "palette-undo-failed"
+        .Redo => "palette-redo-failed"
+        .NewProject { .. } => "switcher-create-failed"
+        .OpenProject { .. } => "switcher-open-failed"
+    }
+}
+
+priv fn Worker.carry_out(mut w: Worker, r: Request, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> str
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
+    match r.order {
+        .Call { route, body } => w.the_client()?.call(route, body)?
+        .Edit { transaction } => w.change("/v1/projects/tx", ",\"transaction\":$transaction", news, ws is .Some(_))?
+        .Undo => w.change("/v1/projects/undo", "", news, ws is .Some(_))?
+        .Redo => w.change("/v1/projects/redo", "", news, ws is .Some(_))?
+        .OpenProject { path } => w.switch("/v1/projects/open", open_body(path, w.paths), mut ws, news)?
+        .NewProject { name, untitled } => {
+            let called = if name.trim() != "" { "${name.trim()}" } else { w.free_name(untitled) }
+            let body = "{\"name\":${json_text(called)},\"config_dir\":${json_text(w.paths.config_dir)},\"projects_dir\":${json_text(w.paths.projects_dir)}}"
+            w.switch("/v1/projects/new", body, mut ws, news)?
+        }
+    }
+}
+
+/// `base`, or `base 2` and so on: the first that no recent project and no folder has. The count
+/// never goes back, so a deleted project's name isn't used again.
+priv fn Worker.free_name(mut w: Worker, base: str) -> str needs { std.sys.Fs } {
+    loop {
+        let name = if w.untitled == 1 { base.clone() } else { "$base ${w.untitled}" }
+        w.untitled += 1
+        let taken = w.recent.any(|p| p.title == name) || (std.sys.Fs.exists(std.path.join(w.paths.projects_dir, name)) ?? false)
+        if !taken || w.untitled > 10_000 { return name }
+    }
+}
+
+priv fn Worker.switch(mut w: Worker, route: str, body: str, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { zonda.client.ClientError } {
+    w.open(route, body)?
+    swap_stream(mut ws, w.stream())
+    tell(news, News.Opened(w.picture(ws is .Some(_))))
+    if w.mirror is .Some(m) { m.project_dir.clone() } else { "" }
+}
+
+/// Changes the open project and brings the mirror up to date. The event about this change, which
+/// comes too, is then skipped.
+priv fn Worker.change(mut w: Worker, route: str, more: str, news: std.sync.Channel<News>, ws_live: bool) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { zonda.client.ClientError } {
+    let client = w.the_client()?
+    let .Some(m) = std.mem.replace(mut w.mirror, .None) else { fail zonda.client.ClientError.Transport { reason: "no active project" } }
+    let changed = try change_mirror(mut m, client, route, more)
+    w.mirror = .Some(move m)
+    let reply = match move changed { .Ok(text) => text, .Err(e) => fail e }
+    tell(news, News.Synced { ours: true, picture: w.picture(ws_live) })
+    reply
+}
+
+priv fn change_mirror(mut m: zonda.client.ReadOnlyMirror, client: zonda.client.DaemonClient, route: str, more: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { zonda.client.ClientError } {
+    let reply = client.call(route, .Some("{\"project_dir\":${json_text(m.project_dir)}$more}"))?
+    let _ = m.reconcile_tx_response(client, reply)?
+    reply
+}
+
+/// After a failure: is the daemon gone, or did only this go wrong?
+priv fn Worker.check_alive(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, why: zonda.client.ClientError)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !(why is .Transport { .. } | .Timeout { .. } | .Io { .. }) { return }
+    if w.client is .Some(c) && !c.is_alive(ALIVE_MS) { w.lose(mut ws, news, why.message()) }
+}
+
+priv fn Worker.lose(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, reason: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    w.client = .None
+    swap_stream(mut ws, .None)
+    tell(news, News.Disconnected { reason: reason.clone() })
+}
+
+/// Takes in one event of the daemon, if one comes soon.
+priv fn Worker.listen(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let heard = try { next_event(mut ws)? } catch {
+        zonda.client.ClientError.Timeout { .. } => return
+        err => { w.listen_again(mut ws, news, err.message()); return }
+    }
+    let .Some(event) = move heard else { w.listen_again(mut ws, news, "the event stream was closed"); return }
+    try {
+        match event {
+            .SwitchProjectRequested { project_dir } => { let _ = w.switch("/v1/projects/open", open_body(project_dir, w.paths), mut ws, news)?; return }
+            .ProjectsListUpdated => {
+                w.list()?
+                tell(news, News.RecentChanged(w.recent.clone()))
+                return
+            }
+            _ => {}
+        }
+        let client = w.the_client()?
+        if std.mem.replace(mut w.mirror, .None) is .Some(m) {
+            let ours = m.consume_local_tx_echo(event)
+            let changed = if ours { Result<bool, zonda.client.ClientError>.Ok(false) } else { try { m.reconcile_ws_event(client, event)? is .Some(_) } }
+            w.mirror = .Some(move m)
+            let newer = match changed { .Ok(yes) => yes, .Err(e) => fail e }
+            if newer { tell(news, News.Synced { ours: false, picture: w.picture(true) }) }
+            if event is .ResyncRequired { .. } { tell(news, News.Missed) }
+            if ours || newer { return }
+        }
+        tell(news, News.Live(move event))
+    } catch {
+        err => w.check_alive(mut ws, news, err)
+    }
+}
+
+priv fn next_event(mut ws: Option<zonda.client.WsStream>) -> Option<zonda.client.WsEvent> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { zonda.client.ClientError } {
+    let .Some(stream) = std.mem.replace(mut ws, .None) else { return .None }
+    let got = try stream.next_event(LISTEN_MS)
+    swap_stream(mut ws, .Some(move stream))
+    match move got { .Ok(event) => move event, .Err(e) => fail e }
+}
+
+/// The event stream is gone. When the daemon still answers, a new one starts, with a fresh copy of
+/// the project, because changes may have been missed.
+priv fn Worker.listen_again(mut w: Worker, mut ws: Option<zonda.client.WsStream>, news: std.sync.Channel<News>, reason: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    swap_stream(mut ws, .None)
+    let .Some(c) = w.client else { return }
+    if !c.is_alive(ALIVE_MS) { w.lose(mut ws, news, reason); return }
+    swap_stream(mut ws, w.stream())
+    w.refresh()
+    tell(news, News.Synced { ours: false, picture: w.picture(ws is .Some(_)) })
+    tell(news, News.Missed)
+}

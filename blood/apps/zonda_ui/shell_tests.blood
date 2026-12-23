@@ -1,0 +1,273 @@
+/// The frame without a daemon: a project is handed to it as news, and `probe.Stage` presses the keys.
+namespace zonda_ui
+
+/// A project with a still poster ("a-poster") and a reel that runs in time ("b-reel").
+priv const TWO: str = """
+    {"schema_version":1,"title":"Launch Campaign Q2","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "comp-still":{"id":"comp-still","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}},
+       "comp-timed":{"id":"comp-timed","name":"Reel","body":{"kind":"timed","timeline":{"width":1080,"height":1920,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":705600000,"tracks":[]}}}},
+     "deliverables":{
+       "b-reel":{"id":"b-reel","name":"Summer Reel","composition_id":"comp-timed","format":"mp4","width":1080,"height":1920},
+       "a-poster":{"id":"a-poster","name":"Hero Poster","composition_id":"comp-still","format":"png","width":1080,"height":1350}}}
+    """
+
+priv const DIR: str = "/projects/LaunchCampaign"
+
+priv fn mirror(dir: str) -> Mirror fails { zonda.doc.DocError } {
+    Mirror { project_dir: dir.clone(), revision: 7, can_undo: true, project: zonda.doc.Project.from_json_str(TWO)?, project_json: TWO }
+}
+
+priv fn picture(move m: Option<Mirror>) -> Picture {
+    let recent: Vec<Recent> = [Recent { path: DIR, title: "Launch Campaign Q2" }, Recent { path: "/projects/Other", title: "Other" }]
+    Picture { recent, mirror: move m, ws_live: true, commands_json: "", enabled_commands: ["edit.undo"] }
+}
+
+priv fn window() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error } {
+    probe.Stage.open(Shell.new(LaunchConfig {}, true)?, WINDOW_W, WINDOW_H)
+}
+
+priv fn window_with_project() -> probe.Stage<Shell, Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = window()?
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(mirror(DIR)?)) })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn width_of(mut s: probe.Stage<Shell, Msg>, name: str) -> f64 fails { probe.Refused } { s.get(name)?.rect[2] }
+
+test "the command line: known flags, flags without a value, and nonsense" {
+    let c = LaunchConfig.parse(["--project", "/p", "--layout", "editor-first", "--locale", "es", "--start-time", "1.5", "--autoplay", "--daemon-url", "127.0.0.1:9", "--what", "--page", "p2"])
+    assert c.project == .Some("/p") && c.layout == .Some(.EditorFirst) && c.locale == .Some("es")
+    assert c.start_time_secs == .Some(1.5) && c.autoplay && c.daemon_url == .Some("127.0.0.1:9") && c.page == .Some("p2")
+    let odd = LaunchConfig.parse(["--layout", "sideways", "--start-time", "-1", "--chat-thread", "  ", "--project"])
+    assert odd == LaunchConfig {}
+    assert LaunchConfig.parse(["--start-time", "NaN"]).start_time_secs is .None
+}
+
+test "without a project the window says so, and every part of the frame is there" {
+    let s = window()?
+    let t = s.tree()
+    assert t.warnings == []
+    for key in ["kit-root", "zonda-shell-root", "top-chrome-bar", "projects-switcher-trigger", "daemon-status-chip", "workspace-mode-toggle", "locale-switcher", "btn-open-export-drawer", "pane-slot-resources", "splitter-left-center", "pane-slot-chat", "splitter-center-right", "pane-slot-canvas", "stage-empty-card", "slot-canvas-viewport", "recent-projects-empty"] {
+        assert t.find(key) is .Some(_)
+    }
+    assert t.find("active-revision-badge") is .None && t.find("shell-error-banner") is .None
+    assert s.get("projects-switcher-trigger")?.label == .Some("Select Project")
+    assert s.get("daemon-status-chip")?.label == .Some("Connecting…")
+}
+
+test "an open project is named with its revision, and Export turns to amber" {
+    let s = window_with_project()?
+    assert s.tree().warnings == []
+    assert s.get("projects-switcher-trigger")?.label == .Some("Launch Campaign Q2")
+    assert s.get("active-revision-badge")?.help == .Some("Snapshots, undo and redo (Ctrl+Shift+H)")
+    assert s.get("chat-active-deliverable-badge")?.label == .Some(s.app.desk.say_with("deliverables-active-indicator", named("Hero Poster", s.app.desk.say("deliverable-kind-static"))))
+    assert s.get("daemon-status-chip")?.label == .Some("Connected")
+    assert s.tree().find("stage-empty-card") is .None
+}
+
+priv fn named(name: str, kind: str) -> zonda.i18n.Args {
+    let a = zonda.i18n.Args.new()
+    a.text("name", name)
+    a.text("kind", kind)
+    a
+}
+
+test "which deliverable and composition are open" {
+    let s = window_with_project()?
+    let d = s.app.desk.layout.clone()
+    assert s.app.desk.deliverable_id() == .Some("a-poster") && s.app.desk.active_composition_id() == .Some("comp-still")
+    // One picked by hand counts while no deliverable is selected.
+    s.app.desk.composition_id = .Some("comp-timed")
+    assert s.app.desk.active_composition_id() == .Some("comp-timed") && s.app.desk.is_timed("comp-timed")
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("a-poster")
+    assert s.app.desk.active_composition_id() == .Some("comp-still")
+    // What doesn't exist any more counts for nothing.
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("gone")
+    s.app.desk.composition_id = .Some("gone")
+    assert s.app.desk.deliverable_id() == .Some("a-poster") && s.app.desk.active_composition_id() == .Some("comp-still")
+    assert !s.app.desk.is_timed("gone") && d.mode() == .ChatFirst
+}
+
+test "only one thing lies over the window, and Escape closes the topmost" {
+    let s = window_with_project()?
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}]")?
+    assert s.app.desk.overlay == .Some(.Export) && s.app.desk.has_open_drawer() && s.app.desk.has_blocking_modal()
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.Providers)
+    s.play("[{\"type\": \"key\", \"name\": \"p\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.Palette) && !s.app.desk.has_open_drawer()
+    // The palette takes the keys of the others.
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}]")?
+    assert s.app.desk.overlay == .Some(.Palette)
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+    s.play("[{\"type\": \"key\", \"name\": \"m\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.over_canvas == .Some(.Mask)
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}, {\"t\": 0.1, \"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None && s.app.desk.over_canvas == .Some(.Mask)
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.over_canvas is .None
+}
+
+test "history and the video drawer need a project" {
+    let s = window()?
+    s.play("[{\"type\": \"key\", \"name\": \"h\", \"ctrl\": true, \"shift\": true}, {\"t\": 0.1, \"type\": \"key\", \"name\": \"v\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay is .None
+    s.play("[{\"type\": \"key\", \"name\": \"g\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.ImageGen)
+}
+
+test "undo runs only when the daemon offers it and nothing covers the window" {
+    let s = window_with_project()?
+    s.app.edit_history("edit.redo", .Redo)
+    assert s.app.errands.is_empty()
+    s.play("[{\"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+    assert s.app.errands.len() == 1
+    s.app.errands.clear()
+    s.app.desk.overlay = .Some(.Export)
+    s.app.edit_history("edit.undo", .Undo)
+    assert s.app.errands.is_empty()
+}
+
+test "the language changes at once, and one that nobody knows changes nothing" {
+    let s = window_with_project()?
+    s.play("[{\"key\": \"locale-btn-es\"}]")?
+    assert s.get("btn-new-project")?.label == .Some("Nuevo proyecto") && s.get("btn-open-folder")?.label == .Some("Abrir carpeta")
+    assert s.get("locale-btn-es")?.selected && !s.get("locale-btn-en")?.selected
+    s.app.set_locale("???")
+    assert s.app.desk.i18n.resolved_locale() == "es"
+    assert Shell.new(LaunchConfig { locale: .Some("es-AR") }, true)?.desk.i18n.resolved_locale() == "es"
+}
+
+test "the splitters: drag, clamp, arrow keys, reset" {
+    let s = window_with_project()?
+    let start = width_of(mut s, "pane-slot-resources")?
+    s.play("[{\"type\": \"drag\", \"key\": \"splitter-left-center\", \"dx\": 70, \"dur\": 0.1}]")?
+    assert std.f64.abs(width_of(mut s, "pane-slot-resources")? - start - 70.0) < 0.6
+    assert s.app.dragging is .None
+    let right = width_of(mut s, "pane-slot-canvas")?
+    s.play("[{\"type\": \"drag\", \"key\": \"splitter-center-right\", \"dx\": 40, \"dur\": 0.1}]")?
+    assert std.f64.abs(width_of(mut s, "pane-slot-canvas")? - right + 40.0) < 0.6
+    s.play("[{\"type\": \"move\", \"key\": \"btn-new-project\"}]")?
+    assert cursor(s.app, s.scene) == .Default
+    s.play("[{\"type\": \"move\", \"key\": \"splitter-left-center\"}]")?
+    assert cursor(s.app, s.scene) == .ResizeEW
+    // The press leaves the focus on the splitter.
+    let left = width_of(mut s, "pane-slot-resources")?
+    s.play("[{\"key\": \"splitter-left-center\"}, {\"t\": 0.1, \"type\": \"key\", \"name\": \"Right\"}, {\"t\": 0.2, \"type\": \"key\", \"name\": \"Right\"}, {\"t\": 0.3, \"type\": \"key\", \"name\": \"Left\"}]")?
+    assert std.f64.abs(width_of(mut s, "pane-slot-resources")? - left - kit.KEYBOARD_SPLITTER_STEP.to_f64()) < 0.6
+    s.app.on_splitter(.LeftCenter, .Start, WINDOW_W)
+    s.app.escape()
+    s.app.on_splitter(.LeftCenter, .Drag { dx: 100.0 }, WINDOW_W)
+    assert std.f64.abs(s.app.desk.layout.resolved_widths().left.to_f64() - left - kit.KEYBOARD_SPLITTER_STEP.to_f64()) < 0.6
+    s.app.desk.layout.reset_widths()
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert std.f64.abs(width_of(mut s, "pane-slot-resources")? - start) < 0.6
+}
+
+test "a message above the chat stays until it was seen, and goes with Dismiss" {
+    let s = window_with_project()?
+    s.app.show_refused("/projects/Other", false)
+    assert s.app.desk.notice is .Some(n) && n.text.contains("Other") && !n.seen
+    // Something else opens before anybody could read it.
+    s.app.take_in(.Opened(picture(.Some(mirror("/projects/Other")?))))
+    assert s.app.desk.notice is .Some(_)
+    s.app.desk.notice = .Some(Notice { text: "x", refused_for: .Some("/projects/Other"), seen: true })
+    s.app.take_in(.Opened(picture(.Some(mirror("/projects/Other")?))))
+    assert s.app.desk.notice is .None
+    s.app.desk.notice = .Some(Notice { text: "Something went wrong." })
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("shell-error-banner")?.name is .Some(_)
+    s.play("[{\"key\": \"shell-error-banner-dismiss\"}]")?
+    assert s.app.desk.notice is .None
+}
+
+test "a refused undo doesn't hide where refused text went" {
+    let s = window_with_project()?
+    s.app.show_refused("/projects/Gone", true)
+    let kept = if s.app.desk.notice is .Some(n) { n.text.clone() } else { "" }
+    assert kept.contains("Gone")
+    s.app.show_refused("/projects/Gone", false)
+    assert s.app.desk.notice is .Some(n) && n.text == kept
+    s.app.show_refused("/projects/Third", false)
+    assert s.app.desk.notice is .Some(n) && n.text.contains("Third")
+}
+
+test "another project forgets what was selected; the same one keeps it" {
+    let s = window_with_project()?
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("b-reel")
+    s.app.desk.over_canvas = .Some(.Compare)
+    s.app.take_in(.Opened(picture(.Some(mirror(DIR)?))))
+    assert s.app.desk.layout.selection.selected_deliverable_id == .Some("b-reel")
+    s.app.take_in(.Opened(picture(.Some(mirror("/projects/Other")?))))
+    assert s.app.desk.layout.selection.selected_deliverable_id is .None && s.app.desk.over_canvas is .None
+}
+
+test "without the daemon the project stays on screen and commands don't run" {
+    let s = window_with_project()?
+    s.app.take_in(.Disconnected { reason: "gone" })
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("daemon-status-chip")?.label == .Some("Disconnected")
+    assert s.get("projects-switcher-trigger")?.label == .Some("Launch Campaign Q2")
+    assert !s.app.desk.is_command_enabled("edit.undo")
+}
+
+test "the switcher asks for what was typed, and names the folder when the full path would show" {
+    let s = window_with_project()?
+    s.play("[{\"key\": \"new-project-name-input\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"Alpha\"}, {\"t\": 0.4, \"key\": \"btn-new-project\"}]")?
+    assert s.app.errands.len() == 1 && s.app.errands[0].ask is .NewProject { name: "Alpha", .. }
+    assert s.app.panels.projects.name == ""
+    s.app.errands.clear()
+    s.play("[{\"key\": \"recent-project-1\"}]")?
+    assert s.app.errands.len() == 1 && s.app.errands[0].ask is .OpenProject { path: "/projects/Other" }
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-open-folder\"}]")?
+    assert s.app.errands.len() == 1 && s.app.errands[0].ask is .PickFolder { .. }
+    assert s.get("recent-project-0")?.selected
+    assert zonda_ui.panels.projects.shown_path("/a/b/", true) == "b" && zonda_ui.panels.projects.shown_path("/a/b", false) == "/a/b"
+}
+
+test "Ctrl+Z in a text field is not an undo of the project" {
+    let s = window_with_project()?
+    s.play("[{\"key\": \"new-project-name-input\"}, {\"t\": 0.1, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+    assert s.app.errands.is_empty()
+}
+
+test "text that doesn't fit is cut at a letter and gets dots" {
+    let s = window()?
+    let m = mirror(DIR)?
+    m.project.title = "Ñandú ".repeat(20)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(move m)) })
+    s.scene.invalidate()
+    s.pass(0.1)
+    let whole = "Ñandú ".repeat(20)
+    let trigger = s.get("projects-switcher-trigger")?
+    assert trigger.label == .Some(whole.clone()) && trigger.rect[2] < 270.0
+    let shown = [t.clone() for e in s.tree().elements if e.text is .Some(t) && t.starts_with("Ñandú")]
+    assert shown.len() > 0 && shown[0].ends_with("…") && whole.starts_with("${shown[0][..shown[0].len() - 3]}")
+}
+
+test "small helpers" {
+    assert folder_name("/a/b c/") == "b c" && folder_name("") == "" && folder_name("///") == ""
+    assert json_text("a\"b") == "\"a\\\"b\""
+}
+
+test "in a small window the tabs and buttons keep their words on one line, and the recent path is cut" {
+    let s: probe.Stage<Shell, Msg> = probe.Stage.open(Shell.new(LaunchConfig { locale: .Some("es"), layout: .Some(.EditorFirst) }, true)?, 640.0, 400.0)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: picture(.Some(mirror("/projects/a-folder-with-a-name-longer-than-its-pane-is-wide")?)) })
+    s.scene.invalidate()
+    s.pass(0.1)
+    for key in ["chat-tab-transcript", "mode-btn-editor-first"] {
+        let one = s.get(key)?
+        assert one.rect[2] > 60.0 && one.rect[3] < 40.0
+    }
+    let row = s.get("recent-project-0")?.rect
+    assert row[2] <= width_of(mut s, "pane-slot-resources")? && row[3] < 45.0
+}

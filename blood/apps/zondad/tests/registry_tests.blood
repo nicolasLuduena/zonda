@@ -1,0 +1,217 @@
+namespace zondad
+
+test "find and remove project preserve recency order and clear duplicates" {
+    let reg = ProjectRegistry.empty()
+    registry_record_opened(mut reg, "/tmp/proj-a", "Alpha", "2026-12-19T10:00:00Z")
+    registry_record_opened(mut reg, "/tmp/proj-b", "Beta", "2026-12-19T10:01:00Z")
+
+    assert reg.projects.len() == 2
+    assert reg.projects[0].title == "Beta"
+    assert reg.projects[1].title == "Alpha"
+
+    let found_a = registry_find_by_path(reg, "/tmp/proj-a")
+    assert found_a is .Some(e) && e.title == "Alpha"
+
+    let removed = registry_remove_project(mut reg, "/tmp/proj-b")
+    assert removed is .Some(e) && e.title == "Beta"
+    assert registry_find_by_path(reg, "/tmp/proj-b") == .None
+    assert reg.projects.len() == 1
+    assert reg.projects[0].title == "Alpha"
+
+    // Duplicate entries (e.g. hand-edited projects.json) are all cleared on removal.
+    reg.projects.push(RegistryEntry {
+        path: "/tmp/proj-a",
+        title: "Alpha Duplicate",
+        last_opened: "2026-12-19T09:00:00Z",
+    })
+    assert reg.projects.len() == 2
+    let removed_a = registry_remove_project(mut reg, "/tmp/proj-a")
+    assert removed_a is .Some(e) && e.title == "Alpha"
+    assert reg.projects.is_empty()
+}
+
+test "record_opened promotes an existing project to the front without duplicating it" {
+    let reg = ProjectRegistry.empty()
+    registry_record_opened(mut reg, "/tmp/proj-a", "Alpha", "2026-12-19T10:00:00Z")
+    registry_record_opened(mut reg, "/tmp/proj-b", "Beta", "2026-12-19T10:01:00Z")
+    registry_record_opened(mut reg, "/tmp/proj-a", "Alpha Renamed", "2026-12-19T10:05:00Z")
+
+    assert reg.projects.len() == 2
+    assert reg.projects[0].path == "/tmp/proj-a"
+    assert reg.projects[0].title == "Alpha Renamed"
+    assert reg.projects[0].last_opened == "2026-12-19T10:05:00Z"
+    assert reg.projects[1].path == "/tmp/proj-b"
+}
+
+test "registry save and load roundtrip and return empty when missing" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_reg_rt_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let missing_cfg = std.path.join(td.path(), "does-not-exist")
+
+        let empty_missing = ProjectRegistry.load(missing_cfg)?
+        assert empty_missing == ProjectRegistry.empty()
+
+        let cfg_dir = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let empty_no_file = ProjectRegistry.load(cfg_dir)?
+        assert empty_no_file == ProjectRegistry.empty()
+
+        let reg = ProjectRegistry.empty()
+        registry_record_opened(mut reg, "/work/first", "First Cut", "2026-12-20T01:00:00Z")
+        registry_record_opened(mut reg, "/work/second", "Second Cut", "2026-12-20T02:00:00Z")
+        let saved_path = registry_save(reg, cfg_dir)?
+        let raw = std.sys.Fs.read_text(saved_path)?
+        assert raw.ends_with("\n")
+
+        let loaded = ProjectRegistry.load(cfg_dir)?
+        assert loaded == reg
+    }
+}
+
+test "registry load rejects traversal, symlink escape, non-file, unknown fields, and bounds" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_reg_sec_")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        // 1. Traversal in config_dir
+        let trav = try ProjectRegistry.load("${td.path()}/../escape")
+        assert trav is .Err(.Doc(.PathTraversal { .. }))
+
+        // 2. config_dir is a regular file -> NotADirectory
+        let file_as_cfg = std.path.join(td.path(), "not-a-dir")
+        std.sys.write_text(file_as_cfg, "hello")?
+        let not_dir = try ProjectRegistry.load(file_as_cfg)
+        assert not_dir is .Err(.Doc(.NotADirectory { .. }))
+
+        // 3. Symlink escape on projects.json
+        let outside = std.path.join(td.path(), "outside.json")
+        std.sys.write_text(outside, "{\"schema_version\":1,\"projects\":[]}")?
+        let cfg_sym = std.path.join(td.path(), "cfg-sym")
+        std.sys.Fs.make_dir_all(cfg_sym)?
+        std.sys.Fs.symlink(outside, std.path.join(cfg_sym, REGISTRY_FILE_NAME))?
+        let sym_err = try ProjectRegistry.load(cfg_sym)
+        assert sym_err is .Err(.Doc(.PathTraversal { .. }))
+
+        // 4. Directory in place of projects.json -> NotAFile
+        let cfg_dir_file = std.path.join(td.path(), "cfg-dir-file")
+        std.sys.Fs.make_dir_all(std.path.join(cfg_dir_file, REGISTRY_FILE_NAME))?
+        let not_file = try ProjectRegistry.load(cfg_dir_file)
+        assert not_file is .Err(.NotAFile { .. })
+
+        // 5. Unknown field rejected (deny_unknown_fields)
+        let cfg_bad = std.path.join(td.path(), "cfg-bad")
+        std.sys.Fs.make_dir_all(cfg_bad)?
+        std.sys.write_text(
+            std.path.join(cfg_bad, REGISTRY_FILE_NAME),
+            "{\"schema_version\":1,\"projects\":[],\"extra\":true}",
+        )?
+        let unk = try ProjectRegistry.load(cfg_bad)
+        assert unk is .Err(.MalformedJson { .. })
+
+        // 6. Unsupported schema_version rejected
+        std.sys.write_text(
+            std.path.join(cfg_bad, REGISTRY_FILE_NAME),
+            "{\"schema_version\":99,\"projects\":[]}",
+        )?
+        let bad_ver = try ProjectRegistry.load(cfg_bad)
+        assert bad_ver is .Err(.UnsupportedRegistryVersion { found: 99, expected: 1 })
+
+        // 7. Blank entry field rejected
+        std.sys.write_text(
+            std.path.join(cfg_bad, REGISTRY_FILE_NAME),
+            "{\"schema_version\":1,\"projects\":[{\"path\":\"/p\",\"title\":\"   \",\"last_opened\":\"2026-12-20T00:00:00Z\"}]}",
+        )?
+        let blank_title = try ProjectRegistry.load(cfg_bad)
+        assert blank_title is .Err(.InvalidRegistryEntry { field: "title", .. })
+
+        // 8. Size limit exceeded -> FileTooLarge (413)
+        let valid_reg = ProjectRegistry.empty()
+        registry_record_opened(mut valid_reg, "/work/a", "Alpha", "2026-12-20T00:00:00Z")
+        let _ = registry_save(valid_reg, cfg_bad)?
+        let tiny_limits = zonda.doc.ParseLimits { max_bytes: 16, max_depth: 64 }
+        let too_big = try ProjectRegistry.load_with_limits(cfg_bad, tiny_limits)
+        assert too_big is .Err(.Doc(.FileTooLarge { .. }))
+        if too_big is .Err(e) {
+            assert e.status() == 413
+        }
+
+        // 9. Depth limit exceeded -> NestingTooDeep (400)
+        let shallow_limits = zonda.doc.ParseLimits { max_bytes: 65536, max_depth: 1 }
+        let too_deep = try ProjectRegistry.load_with_limits(cfg_bad, shallow_limits)
+        assert too_deep is .Err(.Doc(.NestingTooDeep { max_depth: 1 }))
+    }
+}
+
+test "GET /v1/projects handler answers directly with recency order and enforces query and method guards" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_projects_http_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+
+        let reg = ProjectRegistry.empty()
+        registry_record_opened(mut reg, "/p/launch", "Launch Campaign", "2026-12-20T01:00:00Z")
+        registry_record_opened(mut reg, "/p/summer", "Summer Reel", "2026-12-20T02:00:00Z")
+        let _ = registry_save(reg, cfg)?
+
+        let facts = Facts { pid: 100, stopping: false, config_dir: cfg.clone() }
+        let ok = answer_no_lock("projects_list", asked(.Get, "/v1/projects"), facts)
+        assert ok.status == 200
+        let decoded = std.json.Value.parse(ok.body)?
+        let sv = decoded.get("schema_version")?
+        assert sv.encode() == "1"
+        let projs = decoded.get("projects")?
+        assert projs.len() == 2
+        assert (projs.at(0)?.get("title")?.as_str() ?? "") == "Summer Reel"
+        assert (projs.at(1)?.get("title")?.as_str() ?? "") == "Launch Campaign"
+
+        // Method not allowed
+        let post_reply = answer_no_lock("projects_list", asked(.Post, "/v1/projects"), Facts { pid: 100, stopping: false, config_dir: cfg.clone() })
+        assert post_reply.status == 405
+
+        // Unknown query parameter -> 400
+        let unk_reply = answer_no_lock("projects_list", asked_with_query(.Get, "/v1/projects", "unexpected=1"), Facts { pid: 100, stopping: false, config_dir: cfg.clone() })
+        assert unk_reply.status == 400
+
+        // Traversal in config_dir query -> 400
+        let trav_reply = answer_no_lock("projects_list", asked_with_query(.Get, "/v1/projects", "config_dir=%2Ftmp%2Fa%2F..%2Fb"), Facts { pid: 100, stopping: false, config_dir: cfg })
+        assert trav_reply.status == 400
+    }
+}
+
+test "MissingHomeDir maps to HTTP 400 on GET /v1/projects and GET /v1/commands" {
+    provide { std.sys.Host } {
+        assert RegistryError.MissingHomeDir.status() == 400
+
+        let no_home = Facts { pid: 100, stopping: false, config_dir: "" }
+        let proj_reply = answer_no_lock("projects_list", asked(.Get, "/v1/projects"), no_home)
+        assert proj_reply.status == 400
+        assert proj_reply.body.contains("unable to determine default home directory")
+
+        let cmd_reply = answer_no_lock("commands", asked(.Get, "/v1/commands"), Facts { pid: 100, stopping: false, config_dir: "" })
+        assert cmd_reply.status == 400
+        assert cmd_reply.body.contains("unable to determine default home directory")
+    }
+}
+
+test "registry load rejects a writerless FIFO at projects.json immediately without blocking" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_reg_fifo_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let fifo = std.path.join(cfg, REGISTRY_FILE_NAME)
+
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+
+        let loaded = try ProjectRegistry.load(cfg)
+        assert loaded is .Err(.NotAFile { .. })
+
+        let reply = answer_no_lock("projects_list", asked(.Get, "/v1/projects"), Facts { pid: 100, stopping: false, config_dir: cfg })
+        assert reply.status == 400
+    }
+}
+

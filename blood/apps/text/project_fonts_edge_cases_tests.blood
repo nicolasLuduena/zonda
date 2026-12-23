@@ -1,0 +1,345 @@
+/// Loading limits, files that change on disk, fallback reporting, and damaged fonts that still pass
+/// import validation: `crates/zonda-render/tests/project_fonts_edge_cases.rs`. Each test has a font
+/// cache of its own, where Rust shares one between all of them.
+namespace text
+
+const BLOCK: str = "Zonda Fixture Block"
+const REGULAR_FILE: str = "zonda-fixture-block.ttf"
+const OTHER_FILE: str = "zonda-fixture-block-alt.ttf"
+
+@derive(Copy)
+enum NotAFont { Unreadable }
+
+/// Bytes after the tables are ignored by the format, and make a file distinct.
+fn with_tail(font: [u8], tail: str) -> Vec<u8> { let out = font.to_vec(); out.push_str(tail); out }
+
+fn fallback_of(text: str, fonts: ProjectFonts, cache: FontCache) -> Option<zonda.doc.FontFallback> needs { TextFfi } fails { TextError } {
+    let e = TextEngine.with_project_fonts(fonts, cache)
+    let measured = e.measure_text(text, "en", plain_style(BLOCK, 48.0, 400))?
+    e.close()
+    measured.font_fallback.clone()
+}
+fn is_missing(found: Option<zonda.doc.FontFallback>) -> bool {
+    found is .Some(it) && it.requested == BLOCK && it.resolved == "Liberation Sans"
+}
+
+fn usage_of(p: FontProject, id: str) -> zonda.doc.ImportedFont needs { TextFfi, std.sys.Fs } fails { NotAFont } {
+    let e = TextEngine.new()
+    let cache = FontCache.new()
+    let found = e.imported_font(mut cache, p.dir, p.project, p.media(id))
+    e.close()
+    if found is .Some(font) { font.clone() } else { fail .Unreadable }
+}
+fn is_used(font: zonda.doc.ImportedFont) -> bool { font.usage == zonda.doc.FontUsage.Used }
+fn is_shadowed(font: zonda.doc.ImportedFont) -> bool { font.usage == zonda.doc.FontUsage.Shadowed }
+
+test "only a loaded project font resolves by name" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let cache = FontCache.new()
+        assert is_missing(fallback_of("Hi", ProjectFonts.none(), cache)?)
+        p.add_font("block", font_bytes(REGULAR_FILE)?)?
+        let fonts = cache.load(p.dir, p.project)
+        assert fallback_of("Hi", fonts, cache)?.is_none()
+        assert cache.already_loaded(p.project) == fonts
+        // The fixture only maps ASCII, so other letters are drawn by the fallback face.
+        assert is_missing(fallback_of("Ñandú", fonts, cache)?)
+    }
+}
+
+test "a font that changes or disappears on disk is no longer used" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let imported = font_bytes(REGULAR_FILE)?
+        let swapped = font_bytes(OTHER_FILE)?
+        assert imported.len() == swapped.len()
+        p.add_font("block", imported)?
+        let asset = "${p.dir}/assets/block.ttf"
+        let cache = FontCache.new()
+        let original = cache.load(p.dir, p.project)
+        assert original.content_hashes().len() == 1
+        // Same length and a valid font, but not the bytes that were imported.
+        std.sys.Fs.write_atomic(asset, swapped)?
+        assert cache.load(p.dir, p.project).content_hashes().is_empty()
+        std.sys.Fs.write_atomic(asset, imported)?
+        assert cache.load(p.dir, p.project) == original
+        std.sys.Fs.remove(asset)?
+        assert cache.load(p.dir, p.project).content_hashes().is_empty()
+        // Measurement must follow what can be drawn.
+        assert cache.already_loaded(p.project).content_hashes().is_empty()
+    }
+}
+
+test "a project loads a bounded number of fonts" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let base = font_bytes(REGULAR_FILE)?
+        for index in 100..101 + MAX_PROJECT_FONTS { p.add_font("font-${index}", with_tail(base, "limit ${index}"))? }
+        let cache = FontCache.new()
+        assert cache.load(p.dir, p.project).content_hashes().len() == MAX_PROJECT_FONTS
+        // The font over the limit is reported.
+        let last = usage_of(p, "font-${100 + MAX_PROJECT_FONTS}")?
+        assert last.usage == zonda.doc.FontUsage.NotLoaded
+        assert last.family_name == BLOCK
+    }
+}
+
+test "unusable font records count against the project limit" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        for index in 100..100 + MAX_PROJECT_FONTS { p.add_font("broken-${index}", letters("not a font ${index}", false))? }
+        p.add_font("usable", font_bytes(REGULAR_FILE)?)?
+        let cache = FontCache.new()
+        assert cache.load(p.dir, p.project).content_hashes().is_empty()
+        let _ = p.project.media.remove("broken-100")
+        assert cache.load(p.dir, p.project).content_hashes().len() == 1
+    }
+}
+
+test "a corrected record is loaded without touching the file" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        p.add_font("block", font_bytes(REGULAR_FILE)?)?
+        let correct = p.media("block")
+        let wrong = correct.clone()
+        wrong.size_bytes += 1
+        p.project.media.insert("block", wrong)
+        let cache = FontCache.new()
+        assert cache.load(p.dir, p.project).content_hashes().is_empty()
+        p.project.media.insert("block", correct)
+        assert cache.load(p.dir, p.project).content_hashes().len() == 1
+    }
+}
+
+test "a font is selected by the name reported at import even when css reads it otherwise" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let names = ["Zonda, Fixture Bloc", "\"Zonda Fixture Bl\"", "fantasy", "Math", "Serif"]
+        for i in 0..names.len() {
+            let name = names[i]
+            let p = new_project("${td.path()}/${i}")?
+            // Pads with spaces, which the importer trims.
+            let font = renamed(font_bytes(REGULAR_FILE)?, BLOCK, padded(name, BLOCK.len()))
+            assert zonda.doc.font_family_name(font)? == name
+            p.add_font("named", font)?
+            let cache = FontCache.new()
+            let e = TextEngine.with_project_fonts(cache.load(p.dir, p.project), cache)
+            let measured = e.measure_text("ii", "en", plain_style(name, 48.0, 400))?
+            e.close()
+            assert measured.font_fallback.is_none()
+            // Every fixture glyph is 1 em wide.
+            assert close_to(measured.size[0], 96.0)
+        }
+    }
+}
+
+test "switching project fonts redraws text with the new face" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        p.add_font("block", font_bytes(REGULAR_FILE)?)?
+        let cache = FontCache.new()
+        let fonts = cache.load(p.dir, p.project)
+        let style = plain_style(BLOCK, 48.0, 400)
+        let e = TextEngine.new()
+        let fallback = drawn(mut e, "Hi", style)?
+        e.use_fonts(fonts, cache)
+        let with_font = drawn(mut e, "Hi", style)?
+        assert with_font != fallback
+        e.use_fonts(ProjectFonts.none(), cache)
+        assert drawn(mut e, "Hi", style)? == fallback
+        e.close()
+    }
+}
+
+/// Small repeatable generator: the next number under `bound`.
+@overflow(wrap)
+fn below(mut state: u64, bound: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state % bound
+}
+
+/// A Liberation font under another family name, so the bundled face does not win over it.
+fn renamed_liberation(file: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { renamed(font_bytes(file)?, "Liberation", "Damagedfon") }
+
+/// Damages a few bytes inside tables that shaping and rasterizing read.
+fn damage(mut bytes: Vec<u8>, mut rng: u64) {
+    let times = 1 + below(mut rng, 4)
+    for _ in 0..times {
+        let record = 12 + 16 * below(mut rng, u16_at(bytes, 4).to_u64())
+        let offset = u32_at(bytes, record + 8).to_u64()
+        let length = u32_at(bytes, record + 12).to_u64()
+        if length == 0 { continue }
+        // Headers hold the counts and offsets, so aim at them half of the time.
+        let span = if below(mut rng, 2) == 0 { std.num.min(length, 64) } else { length }
+        let at = offset + below(mut rng, span)
+        let random = below(mut rng, 256).to_u8()
+        let values: [u8; 5] = [0, 0xff, 0x7f, 0x80, random]
+        bytes[at] = values[below(mut rng, 5)]
+    }
+}
+
+test "damaged fonts that pass validation never crash while shaping or drawing" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let sources = [
+            renamed_liberation("LiberationMono-Regular.ttf")?, renamed_liberation("LiberationSerif-Bold.ttf")?
+            font_bytes("zonda-fixture-slab.otf")?
+        ]
+        for i in 0u64..2 { assert zonda.doc.font_family_name(sources[i])?.starts_with("Damagedfon") }
+        let e = TextEngine.new()
+        let cache = FontCache.new()
+        let rendered: u64 = 0
+        for round in 0u64..120 {
+            let rng: u64 = 0x9e3779b97f4a7c15 ^ (round + 1)
+            let bytes = sources[round % 3].clone()
+            damage(mut bytes, mut rng)
+            let named = try zonda.doc.font_family_name(bytes)
+            let .Ok(family) = named else { continue }
+            let p = new_project("${td.path()}/${round}")?
+            p.add_font("damaged", bytes)?
+            e.use_fonts(cache.load(p.dir, p.project), cache)
+            // An error is fine; a crash or a hang is not.
+            let result = try drawn(mut e, "AVATAR ffi Té 1l|", plain_style(family, 48.0, 400))
+            if result is .Ok(_) { rendered += 1 }
+        }
+        e.close()
+        assert rendered > 0
+    }
+}
+
+test "an imported font that another one hides is reported" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let alt = font_bytes(OTHER_FILE)?
+        p.add_font("a-regular", font_bytes(REGULAR_FILE)?)?
+        p.add_font("b-duplicate", restyled(alt, 400, false))?
+        p.add_font("c-bold", restyled(alt, 700, false))?
+        p.add_font("d-italic", restyled(alt, 400, true))?
+        assert is_used(usage_of(p, "a-regular")?)
+        assert is_shadowed(usage_of(p, "b-duplicate")?)
+        assert is_used(usage_of(p, "c-bold")?)
+        let italic = usage_of(p, "d-italic")?
+        assert is_shadowed(italic) && italic.family_name == BLOCK
+        let _ = p.project.media.remove("a-regular")
+        // Nothing hides it now.
+        assert is_used(usage_of(p, "b-duplicate")?)
+    }
+}
+
+test "an import that takes over from an older font is reported" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let alt = font_bytes(OTHER_FILE)?
+        p.add_font("z-older", font_bytes(REGULAR_FILE)?)?
+        let older = usage_of(p, "z-older")?
+        assert is_used(older) && older.replaces.is_empty()
+        // Bold text was drawn with the only font there was.
+        p.add_font("b-bold", restyled(alt, 700, false))?
+        let bold = usage_of(p, "b-bold")?
+        assert is_used(bold) && bold.replaces == ["z-older"]
+        p.add_font("a-newer", restyled(alt, 400, false))?
+        let newer = usage_of(p, "a-newer")?
+        assert is_used(newer) && newer.replaces == ["z-older"]
+        p.add_font("c-hidden", with_tail(restyled(alt, 700, false), "hidden"))?
+        let hidden = usage_of(p, "c-hidden")?
+        assert is_shadowed(hidden) && hidden.replaces.is_empty()
+    }
+}
+
+test "a regular font imported after its bold takes over regular text" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let regular = font_bytes(REGULAR_FILE)?
+        p.add_font("bold", restyled(regular, 700, false))?
+        p.add_font("regular", regular)?
+        assert usage_of(p, "regular")?.replaces == ["bold"]
+        // A family of its own changes no text.
+        p.add_font("slab", font_bytes("zonda-fixture-slab.otf")?)?
+        assert usage_of(p, "slab")?.replaces.is_empty()
+    }
+}
+
+test "text is measured with the font it is drawn with when a duplicate is missing" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let p = new_project("${td.path()}/p")?
+        let twice = font_bytes(REGULAR_FILE)?
+        let other = font_bytes(OTHER_FILE)?
+        p.add_font("a", twice)?
+        p.add_font("b", other)?
+        p.add_font("c", twice)?
+        std.sys.Fs.remove("${p.dir}/assets/a.ttf")?
+        let cache = FontCache.new()
+        let drawn_with = cache.load(p.dir, p.project)
+        assert drawn_with.content_hashes() == [zonda.doc.sha256_bytes(other), zonda.doc.sha256_bytes(twice)]
+        assert cache.already_loaded(p.project) == drawn_with
+    }
+}
+
+test "a font missing from one project is not measured with the copy in another" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let font = font_bytes(REGULAR_FILE)?
+        let complete = new_project("${td.path()}/complete")?
+        complete.add_font("complete", font)?
+        let broken = new_project("${td.path()}/broken")?
+        broken.add_font("broken", font)?
+        std.sys.Fs.remove("${broken.dir}/assets/broken.ttf")?
+        let cache = FontCache.new()
+        for _ in 0..2 {
+            let whole = cache.load(complete.dir, complete.project)
+            assert whole.content_hashes().len() == 1
+            assert cache.already_loaded(complete.project) == whole
+            let without = cache.load(broken.dir, broken.project)
+            assert without.content_hashes().is_empty()
+            assert cache.already_loaded(broken.project) == without
+        }
+        // Each keeps its own.
+        assert cache.already_loaded(complete.project).content_hashes().len() == 1
+    }
+}
+
+test "a font named like a bundled family is used only at weights the bundle lacks" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_text")?
+        defer std.test.TempDir.close_quiet(move td)
+        let mono = renamed(font_bytes(REGULAR_FILE)?, BLOCK, padded("Liberation Mono", BLOCK.len()))
+        for (weight, used) in [(400u16, false), (500, true), (700, false), (900, true)] {
+            let p = new_project("${td.path()}/${weight}")?
+            p.add_font("mono", restyled(mono, weight.to_u32(), false))?
+            let font = usage_of(p, "mono")?
+            assert is_used(font) == used && is_shadowed(font) == !used
+            // The report agrees with what text measures as. Fixture glyphs are 1 em wide, Liberation
+            // Mono's are 0.6 em.
+            let cache = FontCache.new()
+            let e = TextEngine.with_project_fonts(cache.load(p.dir, p.project), cache)
+            let width = e.measure_text("ii", "en", plain_style("Liberation Mono", 48.0, weight))?.size[0]
+            e.close()
+            assert (width > 90.0) == used
+        }
+    }
+}

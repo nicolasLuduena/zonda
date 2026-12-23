@@ -1,0 +1,432 @@
+// Unit and integration tests for the project-to-ACP-context bridge, translated from
+// `crates/zondad/src/context.rs` and extended for `zonda.data` starter skills.
+namespace zonda.acp
+
+priv fn pc_project(
+    title: str,
+    ext: str,
+    deliv_lang: Option<str>,
+    layer_lang: Option<str>,
+    transcript_lang: Option<str>,
+) -> str {
+    let fields: Vec<str> = [
+        "\"schema_version\":1",
+        "\"title\":${std.json.encode(title)}",
+        "\"created_at\":\"2026-01-01T00:00:00Z\"",
+        "\"updated_at\":\"2026-01-01T00:00:00Z\"",
+    ]
+    let layer = match layer_lang {
+        .Some(lang) => "{\"id\":\"l1\",\"name\":\"Title\",\"visible\":true,\"locked\":false,\"opacity\":1,\"transform\":{\"x\":0,\"y\":0,\"scale_x\":1,\"scale_y\":1,\"rotation_deg\":0},\"content\":{\"kind\":\"text\",\"text\":\"Hola\",\"language\":${std.json.encode(lang)},\"style\":{\"font_family\":\"Liberation Sans\",\"font_size\":24,\"font_weight\":400,\"color\":{\"r\":1,\"g\":1,\"b\":1,\"a\":1},\"alignment\":\"left\"}}}",
+        .None => "",
+    }
+    let layers = if layer_lang is .Some(_) { "[$layer]" } else { "[]" }
+    let comp = "\"c1\":{\"id\":\"c1\",\"name\":\"Main\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"Page\",\"width\":64,\"height\":64,\"background\":{\"r\":0,\"g\":0,\"b\":0,\"a\":1},\"layers\":$layers}]}}"
+    fields.push("\"compositions\":{$comp}")
+    if deliv_lang is .Some(lang) {
+        let doc_lang = if lang.is_empty() { "" } else { ",\"language\":${std.json.encode(lang)}" }
+        fields.push("\"deliverables\":{\"d1\":{\"id\":\"d1\",\"name\":\"Out\",\"composition_id\":\"c1\",\"format\":\"png\",\"width\":64,\"height\":64,\"copy_docs\":[{\"id\":\"cd1\",\"title\":\"Caption\",\"path\":\"docs/caption.md\"$doc_lang}]}}")
+    }
+    if transcript_lang is .Some(lang) {
+        fields.push("\"transcripts\":{\"t1\":{\"id\":\"t1\",\"language\":${std.json.encode(lang)},\"asset_path\":\"assets/transcripts/t1.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":10,\"word_count\":1,\"duration\":705600000}}")
+    }
+    fields.push("\"ext\":$ext")
+    "{${std.text.join(fields, ",")}}"
+}
+
+priv fn pc_project_parse(text: str) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    zonda.doc.Project.from_json_str(text)?
+}
+
+test "resolve_project_locale_uses_ext_then_document_signals_then_en_fallback" {
+    let proj = zonda.doc.Project.new("Locale Test", "2026-12-15T00:00:00Z")?
+    assert resolve_project_locale(proj) == "en"
+
+    // Text layer language picked up when ext is absent.
+    let with_layer = pc_project_parse(pc_project("Layer", "{}", .None, .Some("es-419"), .None))?
+    assert resolve_project_locale(with_layer) == "es-419"
+
+    // Deliverable CopyDoc language takes priority over text layer.
+    let with_deliv = pc_project_parse(pc_project("Deliv", "{}", .Some("fr-CA"), .Some("es-419"), .None))?
+    assert resolve_project_locale(with_deliv) == "fr-CA"
+
+    // Deliverable without language falls through to text layer.
+    let no_doc_lang = pc_project_parse(pc_project("NoDocLang", "{}", .Some(""), .Some("es-419"), .None))?
+    assert resolve_project_locale(no_doc_lang) == "es-419"
+
+    // Explicit Project.ext["zonda.locale"] string takes top priority.
+    let ext_string = pc_project_parse(pc_project("Ext", "{\"zonda.locale\":\"es\"}", .Some("fr-CA"), .Some("es-419"), .None))?
+    assert resolve_project_locale(ext_string) == "es"
+
+    // Object form { "locale": "pt-BR" } also accepted.
+    let ext_obj_locale = pc_project_parse(pc_project("ExtObj", "{\"zonda.locale\":{\"locale\":\"pt-BR\"}}", .Some("fr-CA"), .None, .None))?
+    assert resolve_project_locale(ext_obj_locale) == "pt-BR"
+
+    // Object form { "language": "ja" } also accepted.
+    let ext_obj_lang = pc_project_parse(pc_project("ExtLang", "{\"zonda.locale\":{\"language\":\"ja\"}}", .None, .None, .None))?
+    assert resolve_project_locale(ext_obj_lang) == "ja"
+
+    // Malformed ext tag falls back cleanly without panicking.
+    let ext_bad = pc_project_parse(pc_project("ExtBad", "{\"zonda.locale\":\"invalid/../tag\"}", .Some("fr-CA"), .None, .None))?
+    assert resolve_project_locale(ext_bad) == "fr-CA"
+
+    // Malformed locale in object falls through to valid language.
+    let ext_fallback_field = pc_project_parse(pc_project("ExtLangFallback", "{\"zonda.locale\":{\"locale\":\"bad tag\",\"language\":\"de-DE\"}}", .None, .None, .None))?
+    assert resolve_project_locale(ext_fallback_field) == "de-DE"
+
+    // Non-string/non-object ext value falls back to signals.
+    let ext_number = pc_project_parse(pc_project("ExtNumber", "{\"zonda.locale\":123}", .Some("fr-CA"), .None, .None))?
+    assert resolve_project_locale(ext_number) == "fr-CA"
+
+    // Transcript language picked up when no ext/copy doc/text layer signal exists.
+    let with_transcript = pc_project_parse(pc_project("Transcript", "{}", .None, .None, .Some("el")))?
+    assert resolve_project_locale(with_transcript) == "el"
+
+    // Sorted key order wins deterministically across deliverables/transcripts.
+    let multiple_transcripts = "{\"schema_version\":1,\"title\":\"Many\",\"created_at\":\"t\",\"updated_at\":\"t\",\"transcripts\":{\"b\":{\"id\":\"b\",\"language\":\"fr\",\"asset_path\":\"assets/transcripts/b.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":10,\"word_count\":1,\"duration\":705600000},\"a\":{\"id\":\"a\",\"language\":\"es\",\"asset_path\":\"assets/transcripts/a.json\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":10,\"word_count\":1,\"duration\":705600000}},\"ext\":{}}"
+    let p_many = pc_project_parse(multiple_transcripts)?
+    assert resolve_project_locale(p_many) == "es"
+
+    // extract_valid_locale_from_ext handles strings, objects, and non-locale values directly.
+    let value_str = std.json.Value.parse("\" es-419 \"")?
+    assert extract_valid_locale_from_ext(value_str) == .Some("es-419")
+    let value_obj = std.json.Value.parse("{\"locale\":\"ES\",\"language\":\"fr\"}")?
+    assert extract_valid_locale_from_ext(value_obj) == .Some("ES")
+    let value_bad = std.json.Value.parse("{\"locale\":7,\"language\":\"de\"}")?
+    assert extract_valid_locale_from_ext(value_bad) == .Some("de")
+    let value_none = std.json.Value.parse("{\"locale\":\"bad tag\"}")?
+    assert extract_valid_locale_from_ext(value_none).is_none()
+    let value_num = std.json.Value.parse("42")?
+    assert extract_valid_locale_from_ext(value_num).is_none()
+    assert normalize_valid_bcp47("  zh-Hant-TW  ") == .Some("zh-Hant-TW")
+    assert normalize_valid_bcp47("en_US").is_none()
+    assert normalize_valid_bcp47("   ").is_none()
+}
+
+test "workspace_context_renders_changes_fingerprint_and_rejects_invalid_ranges" {
+    let project = pc_project_parse(pc_project("Workspace Context", "{}", .None, .None, .None))?
+    let limits = SessionContextLimits.default()
+
+    let without_workspace = assemble_project_context_without_starter_skills(project, limits, .None)?
+    assert !without_workspace.rendered_markdown.contains("<zonda-workspace-selection>")
+
+    let workspace = ActiveWorkspaceContext {
+        active_deliverable_id: .Some("deliv-main"),
+        active_composition_id: .Some("comp-main"),
+        active_page_id: .Some("page-1"),
+        active_page_index: .Some(0),
+        selected_layer_id: .Some("layer-title"),
+        selected_track_id: .Some("track-1"),
+        selected_clip_id: .Some("clip-1"),
+        playhead_ticks: .Some(352_800_000),
+        selected_range_start_ticks: .Some(100_000),
+        selected_range_end_ticks: .Some(900_000),
+    }
+    let with_workspace = assemble_project_context_without_starter_skills(project, limits, .Some(workspace.clone()))?
+    assert with_workspace.rendered_markdown.contains("<zonda-workspace-selection>")
+    for expected in ["deliv-main", "comp-main", "page-1", "layer-title", "track-1", "clip-1", "352800000", "0", "100000..900000"] {
+        assert with_workspace.rendered_markdown.contains(expected)
+    }
+    assert without_workspace.fingerprint != with_workspace.fingerprint
+    assert with_workspace.workspace_context == .Some(workspace)
+
+    // Invalid workspace cases surface AcpError::InvalidContext.
+    let invalid_cases = [
+        ActiveWorkspaceContext {
+            active_deliverable_id: .None,
+            active_composition_id: .None,
+            active_page_id: .None,
+            active_page_index: .None,
+            selected_layer_id: .None,
+            selected_track_id: .None,
+            selected_clip_id: .None,
+            playhead_ticks: .Some(-1),
+            selected_range_start_ticks: .None,
+            selected_range_end_ticks: .None,
+        },
+        ActiveWorkspaceContext {
+            active_deliverable_id: .None,
+            active_composition_id: .None,
+            active_page_id: .None,
+            active_page_index: .None,
+            selected_layer_id: .None,
+            selected_track_id: .None,
+            selected_clip_id: .None,
+            playhead_ticks: .None,
+            selected_range_start_ticks: .Some(10),
+            selected_range_end_ticks: .None,
+        },
+        ActiveWorkspaceContext {
+            active_deliverable_id: .None,
+            active_composition_id: .None,
+            active_page_id: .None,
+            active_page_index: .None,
+            selected_layer_id: .None,
+            selected_track_id: .None,
+            selected_clip_id: .None,
+            playhead_ticks: .None,
+            selected_range_start_ticks: .None,
+            selected_range_end_ticks: .Some(20),
+        },
+        ActiveWorkspaceContext {
+            active_deliverable_id: .None,
+            active_composition_id: .None,
+            active_page_id: .None,
+            active_page_index: .None,
+            selected_layer_id: .None,
+            selected_track_id: .None,
+            selected_clip_id: .None,
+            playhead_ticks: .None,
+            selected_range_start_ticks: .Some(500),
+            selected_range_end_ticks: .Some(100),
+        },
+        ActiveWorkspaceContext {
+            active_deliverable_id: .None,
+            active_composition_id: .None,
+            active_page_id: .None,
+            active_page_index: .None,
+            selected_layer_id: .None,
+            selected_track_id: .None,
+            selected_clip_id: .None,
+            playhead_ticks: .None,
+            selected_range_start_ticks: .Some(-5),
+            selected_range_end_ticks: .Some(100),
+        },
+    ]
+    for invalid in invalid_cases {
+        let res = try assemble_project_context_without_starter_skills(project, limits, .Some(invalid.clone()))
+        assert res is .Err(.InvalidContext { .. })
+    }
+}
+
+test "describe_commands_payload_backs_filtered_schema" {
+    let all_text = describe_commands_payload(.None)
+    let all = std.json.Value.parse(all_text)?
+    let .Some(one_of) = all.get_view("oneOf") else { assert false; return () }
+    assert one_of.len() > 0
+    let .Some(meta) = all.get_view("x-zonda-meta") else { assert false; return () }
+    let .Some(ticks) = meta.get_view("ticks_per_second") else { assert false; return () }
+    assert ticks.as_u64() == .Some(705_600_000u64)
+    let .Some(filter) = meta.get_view("filter") else { assert false; return () }
+    assert filter.is_null()
+    assert all_text == zonda.data.command_schema(.None)
+
+    let filtered_text = describe_commands_payload(.Some("layer"))
+    assert filtered_text != all_text
+    let filtered = std.json.Value.parse(filtered_text)?
+    let .Some(fmeta) = filtered.get_view("x-zonda-meta") else { assert false; return () }
+    let .Some(ffilter) = fmeta.get_view("filter") else { assert false; return () }
+    assert ffilter.as_str() == .Some("layer")
+    let .Some(fone_of) = filtered.get_view("oneOf") else { assert false; return () }
+    assert fone_of.len() > 0
+    assert filtered_text == zonda.data.command_schema(.Some("layer"))
+    // Case-insensitive command/category filter (preserves filter text in x-zonda-meta, same oneOf),
+    // and unknown filters produce an empty oneOf.
+    let upper_filtered = std.json.Value.parse(describe_commands_payload(.Some("LAYER")))?
+    let .Some(uone_of) = upper_filtered.get_view("oneOf") else { assert false; return () }
+    assert uone_of.len() == fone_of.len()
+    let .Some(umeta) = upper_filtered.get_view("x-zonda-meta") else { assert false; return () }
+    let .Some(ufilter) = umeta.get_view("filter") else { assert false; return () }
+    assert ufilter.as_str() == .Some("LAYER")
+    let unknown = std.json.Value.parse(describe_commands_payload(.Some("not_a_command")))?
+    let .Some(unknown_items) = unknown.get_view("oneOf") else { assert false; return () }
+    assert unknown_items.len() == 0
+}
+
+test "starter skills from zonda.data localize and assemble deterministically" {
+    let en_skills = starter_skills_for_locale("en")
+    assert en_skills.len() == 5
+    let es_skills = starter_skills_for_locale("es")
+    assert es_skills.len() == 5
+    let es_primary = starter_skills_for_locale("es-419")
+    assert es_primary.len() == 5
+    let fr_fallback = starter_skills_for_locale("fr-CA")
+    assert fr_fallback.len() == 5
+    let upper_fallback = starter_skills_for_locale("EN-us")
+    assert upper_fallback.len() == 5
+
+    let hook_en = false
+    let hook_es = false
+    let hook_es_primary = false
+    let hook_fr = false
+    let hook_upper = false
+    for s in en_skills {
+        assert s.source == .Builtin
+        assert s.locale == "en"
+        if s.id == "hook-writer" {
+            assert s.name == "Hook Writer"
+            hook_en = true
+        }
+    }
+    for s in es_skills {
+        assert s.source == .Builtin
+        assert s.locale == "es"
+        if s.id == "hook-writer" {
+            assert s.name == "Redactor de Ganchos"
+            hook_es = true
+        }
+    }
+    for s in es_primary {
+        assert s.locale == "es"
+        if s.id == "hook-writer" {
+            assert s.name == "Redactor de Ganchos"
+            hook_es_primary = true
+        }
+    }
+    for s in fr_fallback {
+        assert s.locale == "en"
+        if s.id == "hook-writer" {
+            assert s.name == "Hook Writer"
+            hook_fr = true
+        }
+    }
+    for s in upper_fallback {
+        assert s.locale == "en"
+        if s.id == "hook-writer" {
+            assert s.name == "Hook Writer"
+            hook_upper = true
+        }
+    }
+    assert hook_en && hook_es && hook_es_primary && hook_fr && hook_upper
+
+    // Project context with starter skills sorts skills by ID and localizes to the project locale.
+    let project_en = pc_project_parse(pc_project("Starter EN", "{}", .None, .Some("en"), .None))?
+    let ctx_en = assemble_project_session_context(project_en, SessionContextLimits.default())?
+    assert ctx_en.skills.len() == 5
+    assert ctx_en.skills[0].id == "ad-variant-matrix"
+    assert ctx_en.skills[1].id == "design-cheat-sheet"
+    assert ctx_en.skills[2].id == "hook-writer"
+    assert ctx_en.skills[3].id == "repurposer"
+    assert ctx_en.skills[4].id == "visual-brand-qa"
+    assert ctx_en.rendered_markdown.contains("<zonda-skill id=\"hook-writer\" source=\"builtin\" locale=\"en\">")
+    assert ctx_en.rendered_markdown.contains("## Skill: Hook Writer")
+    assert !ctx_en.rendered_markdown.contains("<zonda-brand-kit")
+
+    let project_es = pc_project_parse(pc_project("Starter ES", "{\"zonda.locale\":\"es-419\"}", .None, .None, .None))?
+    let ctx_es = assemble_project_session_context(project_es, SessionContextLimits.default())?
+    assert ctx_es.locale == "es-419"
+    assert ctx_es.skills.len() == 5
+    for skill in ctx_es.skills {
+        assert skill.locale == "es"
+    }
+    assert ctx_es.rendered_markdown.contains("## Skill: Redactor de Ganchos")
+    assert ctx_es.rendered_markdown.contains("<zonda-skill id=\"hook-writer\" source=\"builtin\" locale=\"es\">")
+    assert ctx_es.fingerprint != ctx_en.fingerprint
+    assert ctx_test_count_terms(ctx_es.rendered_markdown, "brand kit") == 0
+    assert ctx_test_count_terms(ctx_es.rendered_markdown, "kit de marca") == 0
+    assert ctx_test_count_terms(ctx_es.rendered_markdown, "apply_brand_kit") == 0
+    assert ctx_test_count_terms(ctx_es.rendered_markdown, "create_brand_kit") == 0
+    assert ctx_test_count_terms(ctx_es.rendered_markdown, "instantiate_copy_template") == 0
+    assert ctx_test_count_terms(ctx_es.rendered_markdown, "evaluate_copy_guide") == 0
+
+    // Byte budget truncates starter-skill context deterministically and never exceeds the cap.
+    let small_limits = SessionContextLimits {
+        max_total_bytes: 1024,
+        max_skills: 2,
+        max_skill_body_bytes: 128,
+        max_brand_voice_bytes: 32,
+        max_brand_tokens: 1,
+        max_token_value_bytes: 16,
+    }
+    let small = assemble_project_session_context(project_es, small_limits)?
+    assert small.rendered_markdown.len() <= 1024
+    assert small.truncated
+    assert small.skills.len() <= 2
+    assert small.omitted_skills >= 3
+    assert small.rendered_markdown.ends_with("</zonda-session-context>")
+
+    // Workspace selection changes the project context fingerprint.
+    let ws = ActiveWorkspaceContext {
+        active_deliverable_id: .Some("d"),
+        active_composition_id: .None,
+        active_page_id: .None,
+        active_page_index: .None,
+        selected_layer_id: .None,
+        selected_track_id: .None,
+        selected_clip_id: .None,
+        playhead_ticks: .Some(1),
+        selected_range_start_ticks: .None,
+        selected_range_end_ticks: .None,
+    }
+    let with_ws = assemble_project_session_context_with_workspace(project_es, SessionContextLimits.default(), .Some(ws))?
+    assert with_ws.rendered_markdown.contains("<zonda-workspace-selection>")
+    assert with_ws.fingerprint != ctx_es.fingerprint
+
+    // The no-skills helper matches direct assembly with an empty skill list.
+    let bare = assemble_project_context_without_starter_skills(project_es, SessionContextLimits.default(), .None)?
+    assert bare.skills.len() == 0
+    assert bare.locale == "es-419"
+    assert bare.rendered_markdown.contains("Project: Starter ES")
+    assert bare.rendered_markdown.contains("Locale: es-419")
+}
+
+priv fn ctx_test_count_terms(hay: str, needle: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i + needle.len() <= hay.len() {
+        let match_all = true
+        for j in 0..needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                match_all = false
+                break
+            }
+        }
+        if match_all {
+            count += 1
+            i += needle.len()
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+test "format helpers match Rust formatting and variable parsing" {
+    let orange = zonda.doc.ColorRgba.from_u8(232, 74, 39, 255)
+    assert format_color_hex(orange) == "#E84A27"
+    let half = zonda.doc.ColorRgba { r: 1.0f32, g: 0.5f32, b: 0.0f32, a: 0.5f32 }
+    assert format_color_hex(half) == "#FF800080"
+    let clamped = zonda.doc.ColorRgba { r: 1.5f32, g: -0.5f32, b: 0.999f32, a: 1.0f32 }
+    assert format_color_hex(clamped) == "#FF00FF"
+
+    assert format_font_size(24.0f32) == "24px"
+    assert format_font_size(12.5f32) == "12.5px"
+    assert format_font_size(12.345f32) == "12.35px"
+    assert format_font_size(1.234f32) == "1.23px"
+    assert format_font_size(0.00001f32) == "0px"
+    assert format_font_size(1.005f32) == "1px"
+    assert format_font_size(2.675f32) == "2.67px"
+    assert format_font_size(100.0f32) == "100px"
+
+    assert format_scalar(0.0f32) == "0"
+    assert format_scalar(2.5f32) == "2.5"
+    assert format_scalar(-2.5f32) == "-2.5"
+    assert format_scalar(0.125f32) == "0.125"
+    assert format_scalar(1.23456f32) == "1.235"
+    assert format_scalar(12.3456f32) == "12.346"
+    assert format_scalar(1.0005f32) == "1"
+
+    let (k1, v1) = format_variable_value(.Color(orange))
+    assert k1 == "color" && v1 == "#E84A27"
+    let (k2, v2) = format_variable_value(.Font("Inter"))
+    assert k2 == "font" && v2 == "Inter"
+    let (k3, v3) = format_variable_value(.Scalar(1.5f32))
+    assert k3 == "scalar" && v3 == "1.5"
+    let (k4, v4) = format_variable_value(.String("hola"))
+    assert k4 == "string" && v4 == "hola"
+
+    let color_json = "{\"id\":\"v1\",\"value\":{\"type\":\"color\",\"value\":{\"r\":1.0,\"g\":0.5,\"b\":0.0,\"a\":1.0}}}"
+    let (ck, cv) = format_variable_from_json(color_json) ?? ("", "")
+    assert ck == "color" && cv == "#FF8000"
+    let scalar_json = "{\"id\":\"v2\",\"value\":{\"type\":\"scalar\",\"value\":1.5}}"
+    let (sk, sv) = format_variable_from_json(scalar_json) ?? ("", "")
+    assert sk == "scalar" && sv == "1.5"
+    let string_json = "{\"id\":\"v3\",\"value\":{\"type\":\"string\",\"value\":\"text\"}}"
+    let (tk, tv) = format_variable_from_json(string_json) ?? ("", "")
+    assert tk == "string" && tv == "text"
+    let font_json = "{\"id\":\"v4\",\"value\":{\"type\":\"font\",\"value\":\"Liberation Sans\"}}"
+    let (fk, fv) = format_variable_from_json(font_json) ?? ("", "")
+    assert fk == "font" && fv == "Liberation Sans"
+    assert format_variable_from_json("not json").is_none()
+    assert format_variable_from_json("{\"id\":\"v5\"}").is_none()
+    assert format_variable_from_json("{\"id\":\"v6\",\"value\":{\"type\":\"unknown\",\"value\":1}}").is_none()
+}

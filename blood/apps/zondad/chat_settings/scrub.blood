@@ -95,13 +95,13 @@ priv fn is_tool_update_in_progress(status: Option<zonda.acp.ToolCallStatus>) -> 
 
 priv fn hold_back_and_scrub_str(text: str, secrets: Vec<str>) -> str {
     let held = text.clone()
-    let _ = zonda.redact.hold_back_any_partial_secret(mut held, secrets)
+    zonda.redact.hold_back_partial_secret(mut held, secrets)
     zonda.redact.scrub_string_secrets(mut held, secrets)
     held
 }
 
 priv fn hold_back_and_scrub_json(value: std.json.Value, secrets: Vec<str>) -> std.json.Value {
-    let held = zonda.redact.hold_back_any_json_value(value, secrets)
+    let held = zonda.redact.hold_back_json_value(value, secrets)
     zonda.redact.scrub_json_value(held, secrets)
 }
 
@@ -220,12 +220,12 @@ priv struct PendingToolHold {
 
 priv fn str_has_partial_hold(text: str, secrets: Vec<str>) -> bool {
     let probe = text.clone()
-    let held = zonda.redact.hold_back_any_partial_secret(mut probe, secrets)
-    !held.is_empty()
+    zonda.redact.hold_back_partial_secret(mut probe, secrets)
+    probe.len() < text.len()
 }
 
 priv fn json_has_partial_hold(val: std.json.Value, secrets: Vec<str>) -> bool {
-    zonda.redact.hold_back_any_json_value(val, secrets) != val
+    zonda.redact.hold_back_json_value(val, secrets) != val
 }
 
 priv fn compare_str_asc(a: str, b: str) -> std.Ordering {
@@ -838,9 +838,10 @@ priv fn scrub_unreadable_chat_value(entry_val: std.json.Value, secrets: Vec<str>
     }
 }
 
-/// Scrubs the JSON body of `/v1/chats/get` or `/v1/chats/list` returned by the Rust daemon,
-/// preserving step `text_offset` alignment and running-turn partial hold-back, and failing closed
-/// on any JSON parse error.
+/// Scrubs the JSON body of proxied chat HTTP endpoints (`/v1/chats/get`, `/v1/chats/list`,
+/// `/v1/chats/config`, `/v1/chats/prompt`, `/v1/chats/permission`, `/v1/chats/cancel`) returned
+/// by the Rust daemon (both 2xx JSON payloads and error responses), preserving step `text_offset`
+/// alignment and running-turn partial hold-back, and failing closed on any JSON parse error.
 pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8> {
     if secrets.is_empty() || body.len == 0 {
         let copy = std.bytes.Bytes.with_capacity(body.len)
@@ -854,22 +855,30 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
 
     match val {
         .Object { keys, values } => {
-            let obj = std.json.object()
-            let count = if keys.len() < values.len() { keys.len() } else { values.len() }
-            for i in 0..count {
-                let k = keys[i]
-                let v = values[i]
-                let next_v = if path == "/v1/chats/get" {
-                    match k {
+            if path == "/v1/chats/get" {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count {
+                    let k = keys[i]
+                    let v = values[i]
+                    let next_v = match k {
                         "thread" => scrub_chat_thread_value(v, secrets),
                         "error" => match v.as_str() {
                             .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                            .None => v.clone(),
+                            .None => zonda.redact.scrub_json_value(v, secrets),
                         },
                         _ => v.clone(),
                     }
-                } else if path == "/v1/chats/list" {
-                    match k {
+                    obj.push(k, next_v)
+                }
+                std.bytes.of_str(obj.finish().encode())
+            } else if path == "/v1/chats/list" {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count {
+                    let k = keys[i]
+                    let v = values[i]
+                    let next_v = match k {
                         "threads" => match v {
                             .List { items } => {
                                 let next_list: buf<std.json.Value> = std.buf.new()
@@ -892,16 +901,38 @@ pub fn scrub_chat_http_body(path: str, body: [u8], secrets: Vec<str>) -> Vec<u8>
                         },
                         "error" => match v.as_str() {
                             .Some(s) => std.json.Value.Str { value: zonda.redact.scrub_string(s, secrets) },
-                            .None => v.clone(),
+                            .None => zonda.redact.scrub_json_value(v, secrets),
                         },
                         _ => v.clone(),
                     }
-                } else {
-                    zonda.redact.scrub_json_value(v, secrets)
+                    obj.push(k, next_v)
                 }
-                obj.push(k, next_v)
+                std.bytes.of_str(obj.finish().encode())
+            } else if path == "/v1/chats/config" {
+                let obj = std.json.object()
+                let count = if keys.len() < values.len() { keys.len() } else { values.len() }
+                for i in 0..count {
+                    let k = keys[i]
+                    let v = values[i]
+                    let next_v = match k {
+                        "session_config" => match (try zonda.acp.SessionConfigState.from_json_value(v)) {
+                            .Ok(sc) => {
+                                scrub_session_config_secrets(mut sc, secrets)
+                                match (try std.json.Value.parse(sc.encode_json())) {
+                                    .Ok(parsed) => parsed,
+                                    .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                                }
+                            },
+                            .Err(_) => zonda.redact.scrub_json_value(v, secrets),
+                        },
+                        _ => zonda.redact.scrub_json_value(v, secrets),
+                    }
+                    obj.push(zonda.redact.scrub_string(k, secrets), next_v)
+                }
+                std.bytes.of_str(obj.finish().encode())
+            } else {
+                std.bytes.of_str(zonda.redact.scrub_json_value(val, secrets).encode())
             }
-            std.bytes.of_str(obj.finish().encode())
         },
         _ => zonda.redact.scrub_raw_bytes_fail_closed(body, secrets),
     }

@@ -1,0 +1,436 @@
+// Project-to-ACP-session-context bridge, ported from `crates/zondad/src/context.rs`
+// (brand kit resolution dropped per issue #214; starter skills come from `zonda.data`).
+namespace zonda.acp
+
+/// Canonical `Project.ext` namespace storing a Project's explicit BCP-47 locale tag.
+pub const PROJECT_LOCALE_EXT_NAMESPACE: str = "zonda.locale"
+
+/// Default fallback BCP-47 locale when a Project carries no explicit or document-level language tag.
+pub const DEFAULT_PROJECT_LOCALE: str = "en"
+
+/// Resolves a Project's effective BCP-47 language tag generically (zero hardcoded language enums).
+pub fn resolve_project_locale(project: zonda.doc.Project) -> str {
+    if project.ext.lookup(PROJECT_LOCALE_EXT_NAMESPACE) is .Some(raw) {
+        let value = parse_json_or_null(raw)
+        if extract_valid_locale_from_ext(value) is .Some(tag) {
+            return tag
+        }
+    }
+
+    for key in zonda.doc.sorted_keys(project.deliverables) {
+        let .Some(deliverable) = project.deliverables.lookup(key) else { continue }
+        for doc in deliverable.copy_docs {
+            if doc.language is .Some(lang) {
+                if normalize_valid_bcp47(lang) is .Some(valid) {
+                    return valid
+                }
+            }
+        }
+    }
+
+    for key in zonda.doc.sorted_keys(project.compositions) {
+        let .Some(composition) = project.compositions.lookup(key) else { continue }
+        match composition.body {
+            .Static { pages } => {
+                for page in pages {
+                    for layer in page.layers {
+                        match layer.content {
+                            .Text { language, .. } => {
+                                if normalize_valid_bcp47(language) is .Some(valid) {
+                                    return valid
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            .Timed { .. } => (),
+        }
+    }
+
+    for key in zonda.doc.sorted_keys(project.transcripts) {
+        let .Some(transcript) = project.transcripts.lookup(key) else { continue }
+        if normalize_valid_bcp47(transcript.language) is .Some(valid) {
+            return valid
+        }
+    }
+
+    DEFAULT_PROJECT_LOCALE.clone()
+}
+
+/// Assembles a bounded, deterministic ACP `RenderedSessionContext` for `project` using the
+/// built-in Starter Markdown Skills (localized to the Project locale) and the Project's BCP-47
+/// locale tag. Brand Kit sections are never rendered (issue #214).
+pub fn assemble_project_session_context(
+    project: zonda.doc.Project,
+    limits: SessionContextLimits,
+) -> RenderedSessionContext fails { AcpError } {
+    assemble_project_session_context_with_workspace(project, limits, .None)?
+}
+
+/// Assembles like `assemble_project_session_context`, including optional live workspace
+/// selection/playhead metadata.
+pub fn assemble_project_session_context_with_workspace(
+    project: zonda.doc.Project,
+    limits: SessionContextLimits,
+    workspace_context: Option<ActiveWorkspaceContext>,
+) -> RenderedSessionContext fails { AcpError } {
+    let locale = resolve_project_locale(project)
+    let skills = starter_skills_for_locale(locale)
+    let input = SessionContextInput {
+        project_title: project.title.clone(),
+        locale,
+        workspace_context: workspace_context.clone(),
+        skills: skills.clone(),
+    }
+    RenderedSessionContext.assemble(input, limits)?
+}
+
+
+/// Assembles the project context bridge with an explicit empty skill list (used by the
+/// comparison harness where frozen Rust starter skill text still mentions dropped Brand Kit tools).
+pub fn assemble_project_context_without_starter_skills(
+    project: zonda.doc.Project,
+    limits: SessionContextLimits,
+    workspace_context: Option<ActiveWorkspaceContext>,
+) -> RenderedSessionContext fails { AcpError } {
+    let locale = resolve_project_locale(project)
+    let input = SessionContextInput {
+        project_title: project.title.clone(),
+        locale,
+        workspace_context: workspace_context.clone(),
+        skills: [],
+    }
+    RenderedSessionContext.assemble(input, limits)?
+}
+
+/// Deterministic `zonda_proto::Command` JSON Schema payload exposed by the MCP
+/// `describe_commands` tool, serialized compactly from `zonda.data`.
+pub fn describe_commands_payload(filter: Option<str>) -> str {
+    zonda.data.command_schema(filter)
+}
+
+/// Extracts a valid BCP-47 locale from a `Project.ext["zonda.locale"]` JSON value: either a
+/// string or an object with a `locale` or `language` string field.
+pub fn extract_valid_locale_from_ext(value: std.json.Value) -> Option<str> {
+    match value {
+        .Str { value: raw } => normalize_valid_bcp47(raw),
+        .Object { .. } => {
+            if object_last_str(value, "locale") is .Some(raw) {
+                if normalize_valid_bcp47(raw) is .Some(valid) {
+                    return .Some(valid)
+                }
+            }
+            if object_last_str(value, "language") is .Some(raw) {
+                if normalize_valid_bcp47(raw) is .Some(valid) {
+                    return .Some(valid)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Trims `raw` and returns it when `zonda.doc.validate_bcp47_language_tag` accepts it.
+pub fn normalize_valid_bcp47(raw: str) -> Option<str> {
+    let trimmed = trim_whitespace(raw)
+    if trimmed.is_empty() {
+        return .None
+    }
+    let ok = (try zonda.doc.validate_bcp47_language_tag(trimmed)).is_ok()
+    if ok {
+        .Some(trimmed.clone())
+    } else {
+        .None
+    }
+}
+
+pub fn format_color_hex(color: zonda.doc.ColorRgba) -> str {
+    let r = hex_channel(color.r)
+    let g = hex_channel(color.g)
+    let b = hex_channel(color.b)
+    let a = hex_channel(color.a)
+    if a == 255u8 {
+        "#${hex_byte(r)}${hex_byte(g)}${hex_byte(b)}"
+    } else {
+        "#${hex_byte(r)}${hex_byte(g)}${hex_byte(b)}${hex_byte(a)}"
+    }
+}
+
+priv fn hex_channel(channel: f32) -> u8 {
+    let c = std.f32.clamp(channel, 0.0f32, 1.0f32)
+    let scaled = std.f32.round(c * 255.0f32)
+    scaled.to_u8()
+}
+
+priv fn hex_byte(b: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let hi = (b >> 4u8).to_u64()
+    let lo = (b & 15u8).to_u64()
+    "${digits[hi..hi + 1]}${digits[lo..lo + 1]}"
+}
+
+pub fn format_font_size(size: f32) -> str {
+    let rounded = std.f32.round(size)
+    if std.f32.abs(size - rounded) < 0.0001f32 {
+        return "${rounded.to_i64()}px"
+    }
+    let raw = ""
+    std.text.push_f32_ties_even(mut raw, size, 2u8)
+    let trimmed = trim_trailing_dot(trim_end_matches_char(raw, '0'))
+    "${trimmed}px"
+}
+
+pub fn format_scalar(val: f32) -> str {
+    let rounded = std.f32.round(val)
+    if std.f32.abs(val - rounded) < 0.0001f32 {
+        return "${rounded.to_i64()}"
+    }
+    let raw = ""
+    std.text.push_f32_ties_even(mut raw, val, 3u8)
+    trim_trailing_dot(trim_end_matches_char(raw, '0'))
+}
+
+/// Typed variable value matching `zonda_doc::VariableValue`.
+@derive(Eq, Show)
+pub enum VariableValue {
+    Color(zonda.doc.ColorRgba)
+    String(str)
+    Scalar(f32)
+    Font(str)
+}
+
+pub fn format_variable_value(value: VariableValue) -> (str, str) {
+    match value {
+        .Color(c) => ("color", format_color_hex(c)),
+        .Font(f) => ("font", f.clone()),
+        .Scalar(s) => ("scalar", format_scalar(s)),
+        .String(s) => ("string", s.clone()),
+    }
+}
+
+/// Parses one raw `Project.variables` JSON variable object (for example
+/// `{"id":"color.accent","value":{"type":"color","value":{...}}}`) and formats its typed value,
+/// returning `(kind, formatted)` like `format_variable_value`.
+pub fn format_variable_from_json(raw: str) -> Option<(str, str)> {
+    let parsed = parse_json_or_null(raw)
+    let .Some(value_obj) = parsed.get_view("value") else { return .None }
+    let value = match parse_variable_value(value_obj.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(format_variable_value(value))
+}
+
+/// Decodes a serde `VariableValue` object (`{"type":..., "value":...}`).
+pub fn parse_variable_value(value: std.json.Value) -> Option<VariableValue> {
+    let .Some(type_val) = value.get_view("type") else { return .None }
+    let .Some(type_name) = type_val.as_str() else { return .None }
+    let .Some(payload) = value.get_view("value") else { return .None }
+    match type_name {
+        "color" => {
+            let .Some(rv) = payload.get_view("r") else { return .None }
+            let .Some(gv) = payload.get_view("g") else { return .None }
+            let .Some(bv) = payload.get_view("b") else { return .None }
+            let .Some(av) = payload.get_view("a") else { return .None }
+            let .Some(rf) = rv.as_f64() else { return .None }
+            let .Some(gf) = gv.as_f64() else { return .None }
+            let .Some(bf) = bv.as_f64() else { return .None }
+            let .Some(af) = av.as_f64() else { return .None }
+            .Some(.Color(zonda.doc.ColorRgba {
+                r: rf.to_f32(),
+                g: gf.to_f32(),
+                b: bf.to_f32(),
+                a: af.to_f32(),
+            }))
+        },
+        "string" => {
+            let .Some(s) = payload.as_str() else { return .None }
+            .Some(.String(s))
+        },
+        "scalar" => {
+            let .Some(n) = payload.as_f64() else { return .None }
+            .Some(.Scalar(n.to_f32()))
+        },
+        "font" => {
+            let .Some(s) = payload.as_str() else { return .None }
+            .Some(.Font(s))
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_json_or_null(raw: str) -> std.json.Value {
+    let res = try std.json.Value.parse(raw)
+    match res {
+        .Ok(v) => v,
+        .Err(_) => .Null,
+    }
+}
+
+priv fn object_last_str(value: std.json.Value, key_name: str) -> Option<str> {
+    match value {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            let found: Option<str> = .None
+            for i in 0..n {
+                if keys[i] == key_name {
+                    match values[i].as_str() {
+                        .Some(s) => found = .Some(s),
+                        .None => found = .None,
+                    }
+                }
+            }
+            found
+        },
+        _ => .None,
+    }
+}
+
+priv struct StarterLocalized {
+    pub name: str
+    pub description: Option<str>
+    pub body: str
+}
+
+/// Builds the five built-in Starter Skill inputs localized for `locale`, matching
+/// `PluginRegistry::discover(None, None).active_skills()` + `with_locale(locale)`.
+pub fn starter_skills_for_locale(locale: str) -> Vec<InjectedSkillInput> {
+    let raw = zonda.data.builtin("starter_skills") ?? "[]"
+    let parsed = parse_json_or_null(raw)
+    let items = match parsed {
+        .List { items } => items.clone(),
+        _ => return [],
+    }
+    let out: Vec<InjectedSkillInput> = []
+    for i in 0..items.len() {
+        let skill_value = items.get(i).clone()
+        let id = match field_str(skill_value, "id") {
+            .Some(s) => s,
+            .None => continue,
+        }
+        let fallback_name = field_str(skill_value, "name") ?? id.clone()
+        let fallback_description = field_str(skill_value, "description")
+        let fallback_body = field_str(skill_value, "body") ?? ""
+        let fallback_locale = field_str(skill_value, "locale") ?? DEFAULT_PROJECT_LOCALE.clone()
+
+        let selected = select_localized(skill_value, locale)
+        let localized = match selected {
+            .Some(pair) => pair.1,
+            .None => StarterLocalized {
+                name: fallback_name,
+                description: fallback_description,
+                body: fallback_body,
+            },
+        }
+        let matched_locale = match selected {
+            .Some(pair) => pair.0,
+            .None => fallback_locale,
+        }
+        let skill_locale = match normalize_valid_bcp47(matched_locale) {
+            .Some(valid) => valid,
+            .None => locale.clone(),
+        }
+        out.push(InjectedSkillInput {
+            id,
+            name: localized.name,
+            source: .Builtin,
+            locale: skill_locale,
+            description: localized.description,
+            body: localized.body,
+        })
+    }
+    out
+}
+
+priv fn field_str(value: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = value.get_view(key) else { return .None }
+    match v.as_str() {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// Mirrors `MarkdownSkill::for_locale`: exact -> primary subtag -> `"en"` -> top-level.
+priv fn select_localized(skill: std.json.Value, locale: str) -> Option<(str, StarterLocalized)> {
+    let .Some(localized) = skill.get_view("localized") else { return .None }
+    if !localized.is_object() {
+        return .None
+    }
+    if localized.len() == 0 {
+        return .None
+    }
+    let normalized = ascii_lower_str(trim_whitespace(locale).replace("_", "-"))
+    if localized_match_key(localized, normalized) is .Some(k) {
+        let variant = localized_variant(localized, k)
+        if variant is .Some(v) {
+            return .Some((k, v))
+        }
+    }
+    let parts = normalized.split("-")
+    if parts.len() > 1 {
+        if localized_match_key(localized, parts[0]) is .Some(k) {
+            let variant = localized_variant(localized, k)
+            if variant is .Some(v) {
+                return .Some((k, v))
+            }
+        }
+    }
+    if localized_match_key(localized, DEFAULT_PROJECT_LOCALE) is .Some(k) {
+        let variant = localized_variant(localized, k)
+        if variant is .Some(v) {
+            return .Some((k, v))
+        }
+    }
+    .None
+}
+
+priv fn localized_match_key(localized: std.json.Value, target_lower: str) -> Option<str> {
+    match localized {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                let key = keys.get(i)
+                if ascii_eq_ignore_case(key, target_lower) {
+                    return .Some(key.clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn localized_variant(localized: std.json.Value, key: str) -> Option<StarterLocalized> {
+    match localized {
+        .Object { keys, values } => {
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                if keys.get(i) == key {
+                    let v = values.get(i)
+                    return .Some(StarterLocalized {
+                        name: field_str(v.clone(), "name") ?? "",
+                        description: field_str(v.clone(), "description"),
+                        body: field_str(v.clone(), "body") ?? "",
+                    })
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn trim_end_matches_char(s: str, ch: u8) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ch {
+        end -= 1
+    }
+    "${s[..end]}"
+}
+
+priv fn trim_trailing_dot(s: str) -> str {
+    trim_end_matches_char(s, '.')
+}

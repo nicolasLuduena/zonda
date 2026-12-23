@@ -1,0 +1,503 @@
+// Disk resolution, bounded recursive scanning, atomic writes and section synchronization for
+// Markdown Copy Docs under `<project>/docs/`, ported from `crates/zonda-doc/src/copy_doc.rs`.
+namespace zonda.doc
+
+/// Maximum UTF-8 byte length accepted for a single Markdown Copy Doc (512 KiB).
+pub const MAX_COPY_DOC_BYTES: u64 = 512 * 1024
+
+/// Maximum number of Markdown Copy Docs retained or scanned inside a Project's `docs/` folder.
+pub const MAX_COPY_DOCS_PER_PROJECT: u64 = 256
+
+/// Validates a project-relative POSIX Markdown path strictly under `docs/` and returns its
+/// normalized project-relative path without touching disk.
+pub fn validate_copy_doc_rel_path(rel_path: str) -> str fails { DocError } {
+    validate_copy_doc_path(rel_path)?
+}
+
+/// Validates Markdown Copy Doc content bounds and rejects NUL bytes.
+pub fn validate_copy_doc_content(content: str) fails { DocError } {
+    if content.len() > MAX_COPY_DOC_BYTES {
+        fail .FileTooLarge {
+            actual: content.len(),
+            max: MAX_COPY_DOC_BYTES,
+        }
+    }
+    if contains_nul(content) {
+        fail .InvalidField {
+            field: "copy_doc.content",
+            reason: "Copy Doc content cannot contain NUL bytes",
+        }
+    }
+    ()
+}
+
+/// Verifies that an existing child entry is not a symlink and resolves strictly inside
+/// `root_canonical`; returns `.None` when the child does not exist.
+priv fn copy_doc_check_existing_non_symlink(
+    root_canonical: str,
+    child_name: str,
+) -> Option<str> needs { std.sys.Fs } fails { DocError } {
+    let candidate = join_path(root_canonical, child_name)
+    let meta: Option<std.sys.Stat> = try {
+        let st = std.sys.Fs.stat(candidate)?
+        .Some(st)
+    } catch { err => {
+        if err.kind is .NotFound { return .None }
+        fail io_error(candidate, err)
+    }}
+    let .Some(meta) = meta else { return .None }
+    if meta.kind is .Symlink {
+        fail .PathTraversal { path: candidate.clone() }
+    }
+    verify_existing_child_within_root(root_canonical, child_name)?
+}
+
+priv fn copy_doc_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn copy_doc_lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { DocError } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        .Some(st)
+    } catch { err => {
+        if err.kind is .NotFound { .None } else { fail io_error(path, err) }
+    }}
+}
+
+/// Validates and resolves a project-relative `docs/...md` path strictly inside canonical
+/// `<project>/docs/` without creating any directories or files.
+///
+/// Rejects traversal (`..`), absolute paths, backslashes, non-`.md` paths, and any symlink along
+/// `<project>/docs/` or its descendants.
+pub fn resolve_copy_doc_path(
+    project_dir: str,
+    copy_doc_rel_path: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let rel = validate_copy_doc_rel_path(copy_doc_rel_path)?
+
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let docs_candidate = join_path(canonical_project, DOCS_DIR_NAME)
+    let docs_root: str = match copy_doc_check_existing_non_symlink(
+        canonical_project,
+        DOCS_DIR_NAME,
+    )? {
+        .Some(existing) => {
+            if !path_is_dir(existing) {
+                fail .NotADirectory { path: existing }
+            }
+            existing
+        },
+        .None => docs_candidate.clone(),
+    }
+
+    let all_segments = rel.split("/")
+    let tail_len = all_segments.len() - 1
+    let last_idx = tail_len - 1
+    let current = docs_root.clone()
+    let missing_ancestor = !copy_doc_path_exists(docs_root)
+    let idx: u64 = 0
+    while idx < tail_len {
+        let seg = all_segments[idx + 1]
+        if missing_ancestor {
+            current = join_path(current, seg)
+            idx += 1
+            continue
+        }
+        match copy_doc_check_existing_non_symlink(current, seg)? {
+            .Some(existing) => {
+                if !path_starts_with(existing, docs_root) {
+                    fail .PathTraversal { path: copy_doc_rel_path.clone() }
+                }
+                if idx < last_idx {
+                    if !path_is_dir(existing) {
+                        fail .NotADirectory { path: existing }
+                    }
+                } else if !path_is_file(existing) {
+                    fail .InvalidField {
+                        field: "copy_doc.path",
+                        reason: "Copy Doc target must be a regular file",
+                    }
+                }
+                current = existing
+            },
+            .None => {
+                missing_ancestor = true
+                current = join_path(current, seg)
+            },
+        }
+        idx += 1
+    }
+
+    current
+}
+
+/// Reads all valid Markdown Copy Docs under canonical `<project>/docs/` into a deterministic map
+/// keyed by project-relative POSIX path (`docs/.../*.md`), in sorted key order.
+///
+/// Returns an empty map if `docs/` does not exist, is a symlink, or is not a directory. Invalid
+/// entries encountered during directory scanning (symlinks, oversized files, non-UTF-8 files or
+/// filenames, invalid path segments, nesting beyond depth 8, or files beyond the 256-doc cap) are
+/// skipped rather than failing project open; hard validation guards remain enforced on explicit
+/// read/write/delete/restore operations.
+pub fn read_copy_docs(project_dir: str) -> Map<str, str> needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let docs_path = join_path(canonical_project, DOCS_DIR_NAME)
+    let docs_meta: Option<std.sys.Stat> = try {
+        let st = std.sys.Fs.stat(docs_path)?
+        .Some(st)
+    } catch { err => {
+        if err.kind is .NotFound { return Map.new() }
+        fail io_error(docs_path, err)
+    }}
+    let .Some(docs_sym) = docs_meta else { return Map.new() }
+    if docs_sym.kind is .Symlink || !(docs_sym.kind is .Dir) {
+        return Map.new()
+    }
+    let canonical_docs = try canonicalize_existing(docs_path)
+    let .Ok(canonical_docs) = canonical_docs else { return Map.new() }
+    if !path_starts_with(canonical_docs, canonical_project) || !path_is_dir(canonical_docs) {
+        return Map.new()
+    }
+
+    let out: Map<str, str> = Map.new()
+    let limits = ParseLimits {
+        max_bytes: MAX_COPY_DOC_BYTES,
+        max_depth: DEFAULT_MAX_JSON_DEPTH,
+    }
+    scan_copy_docs_recursive(
+        canonical_docs,
+        canonical_docs,
+        DOCS_DIR_NAME,
+        0,
+        limits,
+        mut out,
+    )?
+    let ordered: Map<str, str> = Map.new()
+    for key in sorted_keys(out) {
+        let .Some(value) = out.lookup(key) else { continue }
+        let k = key.clone()
+        ordered.insert(move k, move value)
+    }
+    ordered
+}
+
+priv fn scan_copy_docs_recursive(
+    canonical_docs_root: str,
+    current_dir: str,
+    rel_prefix: str,
+    depth: u64,
+    limits: ParseLimits,
+    mut out: Map<str, str>,
+) -> () needs { std.sys.Fs } fails { DocError } {
+    if depth > MAX_COPY_DOC_DIR_DEPTH || out.len() >= MAX_COPY_DOCS_PER_PROJECT {
+        return ()
+    }
+
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(current_dir)?
+    } catch { err => fail io_error(current_dir, err) }
+    let names: Vec<str> = []
+    for entry in entries {
+        let name = entry.name.clone()
+        if name.starts_with(".") { continue }
+        names.push(move name)
+    }
+    names.sort()
+
+    for name in names {
+        if out.len() >= MAX_COPY_DOCS_PER_PROJECT { break }
+        let entry_path = join_path(current_dir, name)
+        let .Ok(meta_opt) = try copy_doc_lstat_optional(entry_path) else { continue }
+        let .Some(sym_meta) = meta_opt else { continue }
+        if sym_meta.kind is .Symlink { continue }
+        let .Ok(canonical_child) = try canonicalize_existing(entry_path) else { continue }
+        if !path_starts_with(canonical_child, canonical_docs_root) { continue }
+
+        let child_rel = "${rel_prefix}/${name}"
+        if sym_meta.kind is .Dir {
+            if name.starts_with(" ")
+                || name.ends_with(" ")
+                || contains_control(name)
+            {
+                continue
+            }
+            let next_depth = if depth < std.u64.MAX { depth + 1 } else { depth }
+            scan_copy_docs_recursive(
+                canonical_docs_root,
+                canonical_child,
+                child_rel,
+                next_depth,
+                limits,
+                mut out,
+            )?
+        } else if sym_meta.kind is .File && name.ends_with(".md") {
+            let .Ok(validated_rel) = try validate_copy_doc_path(child_rel) else { continue }
+            let .Ok(bytes) = try read_bounded_file(canonical_child, limits) else { continue }
+            let .Ok(text) = try std.text.from_utf8_slice(bytes) else { continue }
+            let .Ok(()) = try validate_copy_doc_content(text) else { continue }
+            out.insert(move validated_rel, move text)
+        }
+    }
+    ()
+}
+
+/// Safely reads and validates a single UTF-8 Markdown Copy Doc strictly inside `<project>/docs/`.
+pub fn read_copy_doc(project_dir: str, rel_path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    let resolved = resolve_copy_doc_path(project_dir, rel_path)?
+    let sym_meta = try {
+        std.sys.Fs.stat(resolved)?
+    } catch { err => fail io_error(resolved, err) }
+    if sym_meta.kind is .Symlink {
+        fail .PathTraversal { path: resolved.clone() }
+    }
+    if !(sym_meta.kind is .File) {
+        fail .InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc target must be a regular file",
+        }
+    }
+    let limits = ParseLimits {
+        max_bytes: MAX_COPY_DOC_BYTES,
+        max_depth: DEFAULT_MAX_JSON_DEPTH,
+    }
+    let bytes = read_bounded_file(resolved, limits)?
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 {
+                valid_up_to: valid,
+                detail: "invalid utf-8 sequence at byte $valid",
+            }
+        },
+    }
+    validate_copy_doc_content(text)?
+    text
+}
+
+/// Atomically writes UTF-8 Markdown `content` to `<project>/<rel_path>`, creating
+/// `<project>/docs/` and nested subdirectories safely without following symlinks.
+pub fn write_copy_doc_atomic(
+    project_dir: str,
+    rel_path: str,
+    content: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    let rel = validate_copy_doc_rel_path(rel_path)?
+    validate_copy_doc_content(content)?
+    let resolved = resolve_copy_doc_path(project_dir, rel_path)?
+
+    let canonical_project = canonicalize_existing(project_dir)?
+
+    let segments = rel.split("/")
+    let file_name = segments[segments.len() - 1].clone()
+    let dir_count = segments.len() - 1
+
+    let parent = canonical_project.clone()
+    let i: u64 = 0
+    while i < dir_count {
+        let seg = segments[i]
+        match copy_doc_check_existing_non_symlink(parent, seg)? {
+            .Some(existing) => {
+                if !path_is_dir(existing) {
+                    fail .NotADirectory { path: existing }
+                }
+                parent = existing
+            },
+            .None => {
+                let next_dir = join_path(parent, seg)
+                try {
+                    std.sys.Fs.create_dir(next_dir)?
+                } catch { err => fail io_error(next_dir, err) }
+                let verified_opt = copy_doc_check_existing_non_symlink(parent, seg)?
+                let .Some(verified) = verified_opt else {
+                    fail .Io {
+                        path: next_dir,
+                        kind: "NotFound",
+                        detail: "created docs subdirectory missing",
+                    }
+                }
+                if !path_starts_with(verified, canonical_project) || !path_is_dir(verified) {
+                    fail .PathTraversal { path: rel_path.clone() }
+                }
+                parent = verified
+            },
+        }
+        i += 1
+    }
+
+    // Re-verify the target file slot is not a symlink or directory right before atomic rename.
+    match copy_doc_check_existing_non_symlink(parent, file_name)? {
+        .Some(existing_target) => {
+            if !path_is_file(existing_target) {
+                fail .InvalidField {
+                    field: "copy_doc.path",
+                    reason: "Copy Doc target must be a regular file",
+                }
+            }
+        },
+        .None => {},
+    }
+
+    let written = write_atomic(parent, file_name, content)?
+    let _ = resolved
+    written
+}
+
+/// Removes an existing Markdown Copy Doc strictly inside `<project>/docs/` if it exists, and
+/// prunes any newly empty intermediate subdirectories under `<project>/docs/`.
+pub fn remove_copy_doc_file(
+    project_dir: str,
+    rel_path: str,
+) -> () needs { std.sys.Fs } fails { DocError } {
+    let resolved = resolve_copy_doc_path(project_dir, rel_path)?
+    let meta = copy_doc_lstat_optional(resolved)?
+    let .Some(m) = meta else { return () }
+    if m.kind is .Symlink {
+        fail .PathTraversal { path: resolved.clone() }
+    }
+    if !(m.kind is .File) {
+        fail .InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc target must be a regular file",
+        }
+    }
+    try {
+        std.sys.Fs.remove(resolved)?
+    } catch { err => fail io_error(resolved, err) }
+
+    // Best-effort cleanup of empty nested subdirectories strictly inside `<project>/docs/`.
+    let cleanup = try {
+        let canonical_project = canonicalize_existing(project_dir)?
+        copy_doc_check_existing_non_symlink(canonical_project, DOCS_DIR_NAME)?
+    }
+    let .Ok(.Some(canonical_docs)) = cleanup else { return () }
+
+    let cursor = copy_doc_parent(resolved)
+    while cursor is .Some(dir) {
+        if dir == canonical_docs || !path_starts_with(dir, canonical_docs) { break }
+        if !copy_doc_rmdir(dir) { break }
+        cursor = copy_doc_parent(dir)
+    }
+    ()
+}
+
+/// Removes an empty directory with `rmdir` semantics only, so a regular file or symlink swapped
+/// into its place can never be unlinked. The trailing `/` makes the underlying `unlink` refuse
+/// any non-directory with `ENOTDIR`; only `std.sys.Fs.remove`'s `EISDIR` -> `rmdir` fallback can
+/// remove an empty directory.
+priv fn copy_doc_rmdir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove("$path/")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Safely removes a Markdown Copy Doc strictly inside `<project>/docs/` if it exists.
+pub fn remove_copy_doc(project_dir: str, rel_path: str) -> () needs { std.sys.Fs } fails { DocError } {
+    remove_copy_doc_file(project_dir, rel_path)?
+}
+
+priv fn copy_doc_parent(path: str) -> Option<str> {
+    if path.is_empty() || path == "/" { return .None }
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' {
+            if i == 0 { return .Some("/") }
+            return .Some("${path[0..i]}")
+        }
+    }
+    .None
+}
+
+/// Pre-validates that synchronizing `desired` against tracked `current` Copy Docs will not
+/// overwrite any untracked or skipped file/symlink already present on disk under `<project>/docs/`.
+pub fn validate_copy_doc_sync_targets(
+    project_dir: str,
+    current: Map<str, str>,
+    desired: Map<str, str>,
+) -> () needs { std.sys.Fs } fails { DocError } {
+    if desired.len() > MAX_COPY_DOCS_PER_PROJECT {
+        fail .InvalidField {
+            field: "copy_docs",
+            reason: "project exceeds maximum allowed Copy Docs (256)",
+        }
+    }
+    for rel_path in sorted_keys(desired) {
+        let .Some(content) = desired.lookup(rel_path) else { continue }
+        let normalized = validate_copy_doc_path(rel_path)?
+        if normalized != rel_path {
+            fail .PathTraversal { path: rel_path.clone() }
+        }
+        validate_copy_doc_content(content)?
+    }
+
+    for rel_path in sorted_keys(desired) {
+        if current.contains(rel_path) { continue }
+        let target = resolve_copy_doc_path(project_dir, rel_path)?
+        match copy_doc_lstat_optional(target)? {
+            .Some(meta) => {
+                if meta.kind is .Symlink {
+                    fail .PathTraversal { path: target.clone() }
+                }
+                fail .InvalidField {
+                    field: "copy_doc.path",
+                    reason: "refusing to overwrite untracked or skipped file on disk",
+                }
+            },
+            .None => {},
+        }
+    }
+    ()
+}
+
+priv fn copy_doc_maps_equal(a: Map<str, str>, b: Map<str, str>) -> bool {
+    if a.len() != b.len() { return false }
+    for key in sorted_keys(a) {
+        let .Some(av) = a.lookup(key) else { continue }
+        let .Some(bv) = b.lookup(key) else { return false }
+        if av != bv { return false }
+    }
+    true
+}
+
+/// Synchronizes `<project>/docs/**/*.md` on disk to match `desired` atomically per file,
+/// pre-validating every path, content, and untracked on-disk collision before mutating disk.
+pub fn sync_copy_docs_to_disk(
+    project_dir: str,
+    desired: Map<str, str>,
+) -> () needs { std.sys.Fs } fails { DocError } {
+    let current = read_copy_docs(project_dir)?
+    validate_copy_doc_sync_targets(project_dir, current, desired)?
+    if copy_doc_maps_equal(current, desired) { return () }
+
+    for rel_path in sorted_keys(desired) {
+        let .Some(content) = desired.lookup(rel_path) else { continue }
+        let unchanged = match current.lookup(rel_path) {
+            .Some(existing) => existing == content,
+            .None => false,
+        }
+        if !unchanged {
+            let _ = write_copy_doc_atomic(project_dir, rel_path, content)?
+        }
+    }
+
+    for existing_path in sorted_keys(current) {
+        if !desired.contains(existing_path) {
+            remove_copy_doc_file(project_dir, existing_path)?
+        }
+    }
+    ()
+}
