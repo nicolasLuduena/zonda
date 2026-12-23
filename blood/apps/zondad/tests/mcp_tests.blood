@@ -18,9 +18,11 @@ fn refusal(message: str) -> str { "200 ${tool_refusal("7", message).body}" }
 
 /// Calls a tool on an open project and answers its `structuredContent`, or the text of its refusal.
 fn Desk.called(mut d: Desk, tool: str, args: str) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError, Failure } {
+    let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
     match sort_call(std.bytes.of_str(call_text(tool, args)), .Agent { project: d.project.clone() }, no_settings()) {
         .Queued { call, .. } => {
-            let (reply, change) = d.use_tool(call, false)?
+            let (reply, change) = d.use_tool(call, false, Facts { pid: 1, stopping: false }, cache)?
             (content_of(reply.body)?, change)
         }
         .Answered { reply } => (content_of(reply.body)?, .None),
@@ -91,6 +93,38 @@ test "the list has the forty tools, and each of them has a home" {
         assert tool_home("run_media_tool", "list_media") is .Blood
         assert tool_home("run_media_tool", "image_gen") is .Job && tool_home("generate_image", "") is .Job && tool_home("video_gen", "") is .Job
         for other in ["transcribe_media", "start_media_job", "nonsense", ""] { assert tool_home("run_media_tool", other) is .Rust }
+    }
+}
+
+test "plugin tools are Blood's and their arguments are checked in Rust's order" {
+    provide { Machine } {
+        for name in [
+            "list_plugins", "reload_plugins", "apply_platform_preset",
+            "apply_caption_style", "apply_shader_filter", "apply_clip_transition",
+        ] {
+            assert tool_home(name, "") is .Blood
+        }
+        let none: Caller = .Owner
+        assert rpc(call_text("list_plugins", "{\"kind\":3}"), none)
+            == refusal("argument `kind` must be a string")
+        assert rpc(call_text("list_plugins", "{\"bad\":1}"), none)
+            == refusal("unexpected argument `bad`")
+        assert rpc(call_text("reload_plugins", "{\"project_dir\":3}"), none)
+            == refusal("argument `project_dir` must be a string")
+        assert rpc(call_text("apply_platform_preset", "null"), none)
+            == refusal("missing required `project_dir` argument")
+        assert rpc(call_text("apply_platform_preset", "{\"project_dir\":\"/p\"}"), none)
+            == refusal("missing required string argument `composition_id`")
+        assert rpc(call_text("apply_caption_style", "{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"track_id\":\"t\",\"preset_id\":\"x\",\"clip_ids\":\"bad\"}"), none)
+            == refusal("argument `clip_ids` must be an array of strings")
+        assert rpc(call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\"}"), none)
+            == refusal("missing required object argument `target`")
+        assert rpc(call_text("apply_shader_filter", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"target\":3}"), none)
+            == refusal("argument `target` must be a JSON object")
+        assert rpc(call_text("apply_clip_transition", "{\"project_dir\":\"/p\",\"shader_id\":\"x\",\"composition_id\":\"c\",\"from_track_id\":\"a\",\"from_clip_id\":\"b\",\"to_track_id\":\"d\",\"to_clip_id\":\"e\",\"params\":3}"), none)
+            == refusal("argument `params` must be a JSON object")
+        assert rpc(call_text("apply_platform_preset", "{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"preset_id\":\"9:16\"}"), none)
+            == "queued /p"
     }
 }
 
@@ -267,7 +301,9 @@ test "a tool goes on to the Rust daemon when Blood cannot tell what that one is 
         let d = desk_for(folder)?
         // Nobody answers for the Rust daemon here, and this time it has to be asked.
         let undo = ToolCall { id: "1", project: folder.clone(), work: .Undo }
-        assert (try d.use_tool(undo, true)) is .Err(EditError.NotOurs { .. })
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        assert (try d.use_tool(undo, true, Facts { pid: 1, stopping: false }, cache)) is .Err(EditError.NotOurs { .. })
         assert !d.news.wrote && d.is_as_blood_left_it()
     }
 }

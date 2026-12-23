@@ -50,6 +50,10 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Shared.release_atomic<u8>(move export_cancel) }
     let registry_lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move registry_lock) }
+    let skills_state_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move skills_state_lock) }
+    let plugin_cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(plugin_loopback_from_env()))
+    defer { std.sync.Shared.release_mutex<PluginCache>(move plugin_cache) }
     let rust = RustSide { port: f.port, addr: f.rust, token: f.token.clone() }
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -57,27 +61,37 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
             workers.push_linear(fork {
                 let lk = secrets_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                work(jobs, done, install_lock, lk, mask_turns, waker)
+                let pc = plugin_cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                work(jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
             })
         }
         for _ in 0..AGENT_STATUS_WORKERS {
             workers.push_linear(fork {
                 let lk = secrets_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                work(agent_status_jobs, done, install_lock, lk, mask_turns, waker)
+                let pc = plugin_cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                work(agent_status_jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
             })
         }
         workers.push_linear(fork {
             let lk = secrets_lock.share()
             defer { std.sync.Shared.release_mutex<u8>(move lk) }
-            work(agent_install_jobs, done, install_lock, lk, mask_turns, waker)
+            let pc = plugin_cache.share()
+            defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+            work(agent_install_jobs, done, install_lock, lk, mask_turns, pc, rust.clone(), waker)
         })
         workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
         for _ in 0..EDIT_WORKERS {
             workers.push_linear(fork {
                 let lk = registry_lock.share()
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
-                work_edits(edit_jobs, done, lk, rust.clone(), waker)
+                let sk = skills_state_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move sk) }
+                let pc = plugin_cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                work_edits(edit_jobs, done, lk, sk, rust.clone(), pc, waker)
             })
         }
         for _ in 0..TOOL_WORKERS { workers.push_linear(fork { work_tools(tool_jobs, done, rust.clone(), mask_turns, waker) }) }
@@ -108,8 +122,10 @@ fn work(
     install_lock: std.sync.Channel<()>,
     secrets_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     mask_turns: std.sync.Channel<()>,
+    plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    rust: RustSide,
     waker: std.sys.Waker,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     loop {
         let job = jobs.recv() ?? return
         let result: Done = match move job {
@@ -123,7 +139,7 @@ fn work(
                     let mutates_secrets = group == "secrets"
                         && (request.path == "/v1/secrets/set" || request.path == "/v1/secrets/delete")
                     let cfg_dir = facts.chat_config_dir.clone()
-                    let reply = answer(group, request, facts, install_lock, secrets_lock)
+                    let reply = answer_with_cache(group, request, facts, install_lock, secrets_lock, plugin_cache, rust)
                     let refreshes_secrets = mutates_secrets && reply.status >= 200u16 && reply.status < 300u16
                     let eager_secrets: Vec<str> = if refreshes_secrets {
                         match resolve_user_secrets_checked(cfg_dir) {

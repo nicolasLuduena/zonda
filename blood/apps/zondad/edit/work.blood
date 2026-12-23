@@ -46,7 +46,9 @@ fn work_edits(
     jobs: std.sync.Channel<EditJob>,
     done: std.sync.Channel<Done>,
     registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     rust: RustSide,
+    plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
     waker: std.sys.Waker,
 ) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
     loop {
@@ -56,10 +58,10 @@ fn work_edits(
         let result = match move work {
             .Answer { who, turn, request, facts, check, tool } => {
                 let answered = match tool {
-                    .Some(call) => try desk.use_tool(call, check),
+                    .Some(call) => try desk.use_tool(call, check, facts, plugin_cache),
                     // It keeps the project while the program that listens to the audio runs.
                     .None if request.path == TRANSCRIBE_PATH => try transcribe_request(mut desk, request.body.view_of(), facts, check),
-                    .None => try desk.answer(request, facts, check, registry_lock),
+                    .None => try desk.answer(request, facts, check, registry_lock, skills_state_lock, plugin_cache),
                 }
                 let news = desk.news
                 match move answered {
@@ -142,6 +144,8 @@ fn Desk.answer(
     facts: Facts,
     check: bool,
     registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    plugin_cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
 ) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
     let body = request.body.view_of()
     match request.path {
@@ -221,6 +225,13 @@ fn Desk.answer(
         "/v1/projects/media/consolidate" => d.handle_media_consolidate(body, check)?,
         "/v1/mcp" => d.answer_media_mcp_bridge(body, check)?,
         "/v1/projects/transcript/cut" => transcript_cut(mut d, body, check)?,
+        "/v1/plugins/presets/apply" | "/v1/plugins/caption-styles/apply"
+        | "/v1/plugins/shaders/apply-filter" | "/v1/plugins/shaders/apply-transition" => {
+            apply_style_in_desk(mut d, request, facts, check, plugin_cache)?
+        },
+        "/v1/skills/toggle" => {
+            toggle_skill_in_desk(mut d, body, facts, check, skills_state_lock, plugin_cache)?
+        },
         other => fail EditError.NotOurs { reason: "no answer for `${other}`" },
     }
 }

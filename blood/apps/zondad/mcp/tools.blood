@@ -8,8 +8,14 @@ namespace zondad
 
 /// Carries out `call`, and answers in the tool's own way also when it fails. Only what Blood must
 /// leave to the Rust daemon comes back as an error.
-fn Desk.use_tool(mut d: Desk, call: ToolCall, check: bool) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let made = try d.tool_result(call, check)
+fn Desk.use_tool(
+    mut d: Desk,
+    call: ToolCall,
+    check: bool,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let made = try d.tool_result(call, check, facts, cache)
     match move made {
         .Ok((text, change)) => (tool_answer(call.id, as_value(text, true)), change),
         .Err(.NotOurs { reason }) => fail EditError.NotOurs { reason: reason.clone() },
@@ -29,6 +35,7 @@ fn tool_error(e: EditError) -> str {
         .Snapshot(err) => .HostRejected { reason: zonda.snapshots.error_message(err) },
         .Registry(err) => .HostRejected { reason: err.message() },
         .Media(err) => .HostRejected { reason: err.message() },
+        .Plugin(err) => .HostRejected { reason: err.message() },
         .Refused { message, .. } => .HostRejected { reason: message.clone() },
         .NotOurs { reason } => .HostRejected { reason: reason.clone() },
     }
@@ -41,7 +48,34 @@ fn not_found(reason: str) -> EditError { EditError.Chat(.HostNotFound { reason: 
 fn rejected(e: zonda.doc.DocError) -> EditError { EditError.Chat(.HostRejected { reason: e.message() }) }
 
 /// What the tool found or did, as JSON, and the change it made.
-fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn Desk.tool_result(
+    mut d: Desk,
+    call: ToolCall,
+    check: bool,
+    facts: Facts,
+    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    match call.work {
+        .List_plugins { kind } => {
+            let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
+            let canonical = normalize_optional_project_dir(project)?
+            let cfg_dir = resolve_plugin_config_dir(cache, canonical, .None, facts.config_dir)?
+            let registry = get_or_load_plugins(cache, cfg_dir, canonical)?
+            let registry = refresh_project_skill_state(registry, canonical)
+            let payload = try { plugins_payload_for_kind(registry, kind)? } catch { e => fail EditError.Plugin(e) }
+            return (payload, .None)
+        },
+        .Reload_plugins => {
+            let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
+            let canonical = normalize_optional_project_dir(project)?
+            let cfg_dir = resolve_plugin_config_dir(cache, canonical, .None, facts.config_dir)?
+            let registry = reload_plugins_registry(cache, cfg_dir, canonical)?
+            let registry = refresh_project_skill_state(registry, canonical)
+            d.rust.mirror_plugin_reload(canonical, cfg_dir)
+            return (plugins_response_json(registry), .None)
+        },
+        _ => (),
+    }
     d.open(call.project, check)?
     let folder = d.project.clone()
     match call.work {
@@ -53,6 +87,72 @@ fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool) -> (str, Option<Ch
         .Undo => { let (reply, change) = d.change(.Undo)?; return (reply.body, change) }
         .Redo => { let (reply, change) = d.change(.Redo)?; return (reply.body, change) }
         .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (reply.body, change) }
+        .Apply_platform_preset { composition_id, preset_id } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let tx = try {
+                registry.build_apply_platform_preset_transaction(preset_id, composition_id)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        .Apply_caption_style { composition_id, track_id, preset_id, clip_ids } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.caption_styles.ApplyCaptionStyleOptions {
+                composition_id: composition_id.clone(),
+                track_id: track_id.clone(),
+                clip_ids: clip_ids.clone(),
+            }
+            let tx = try {
+                registry.build_apply_caption_style_transaction(preset_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        .Apply_shader_filter { shader_id, target, binding_id, params } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.presets.ApplyShaderFilterOptions {
+                target: target.clone(),
+                binding_id: binding_id.clone(),
+                params: params.clone(),
+            }
+            let tx = try {
+                registry.build_apply_shader_filter_transaction(shader_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
+        .Apply_clip_transition {
+            shader_id, composition_id, from_track_id, from_clip_id,
+            to_track_id, to_clip_id, transition_id, params,
+        } => {
+            let registry = style_registry_for(d, .None, facts, cache)?
+            let project = match d.session {
+                .Some(open) => open.store.project(),
+                .None => fail not_open(),
+            }
+            let options = zonda.presets.ApplyClipTransitionOptions {
+                composition_id: composition_id.clone(),
+                from_track_id: from_track_id.clone(),
+                from_clip_id: from_clip_id.clone(),
+                to_track_id: to_track_id.clone(),
+                to_clip_id: to_clip_id.clone(),
+                transition_id: transition_id.clone(),
+                params: params.clone(),
+            }
+            let tx = try {
+                registry.build_apply_clip_transition_transaction(shader_id, project, options)?
+            } catch { e => fail EditError.Plugin(e) }
+            let (reply, change) = d.change(.Commit { tx })?;
+            return (reply.body, change)
+        },
         _ => (),
     }
     let .Some(s) = d.session else { fail not_open() }
