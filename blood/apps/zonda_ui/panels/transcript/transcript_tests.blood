@@ -1,0 +1,1390 @@
+/// Translated tests for Phase 2 Ticket U12 (Transcript — read, search, cut words):
+/// - Unit tests from `crates/zonda-ui/src/transcript.rs` (`mod tests`)
+/// - Acceptance tests from `crates/zonda-ui/tests/acceptance_transcript_viewer.rs`
+/// - Mirror consistency checks (`transcript_docs_consistent_with_project` from `daemon.rs`)
+/// - Stage UI + keyboard shortcuts (Ctrl+F Find bar, match stepping, Escape layering, EN/ES)
+/// - Direct `Shell.pump` tests (`Channel.new(64)`) for Cut / Undo / Refused / Error flows
+/// - Live `zondad` WebSocket mirror sync + headless `probe` seek, span+cut, undo, and ES diacritics
+namespace zonda_ui.panels.transcript
+
+priv fn en_words() -> Vec<str> { ["Build", "fast", "studio", "cuts", "with", "Zonda"] }
+
+priv fn es_words() -> Vec<str> {
+    ["¡Hola!", "creación", "rápida", "español", "mañana", "¿listo?"]
+}
+
+priv fn make_six_word_transcript(
+    id: str,
+    language: str,
+    words: [str],
+    source_media_id: Option<str> = .None,
+) -> zonda.doc.TranscriptDocument fails { zonda.time.TimeError } {
+    let timings: Vec<(i64, i64)> = [
+        (50i64, 180i64),
+        (200i64, 320i64),
+        (340i64, 480i64),
+        (500i64, 640i64),
+        (660i64, 800i64),
+        (820i64, 940i64),
+    ]
+    let entries: Vec<zonda.doc.TranscriptWord> = []
+    for idx in 0u64..words.len() {
+        let (start_ms, end_ms) = timings[idx]
+        entries.push(zonda.doc.TranscriptWord {
+            index: idx.to_u32(),
+            text: words[idx].clone(),
+            start: zonda.time.Ticks.from_millis(start_ms)?,
+            end: zonda.time.Ticks.from_millis(end_ms)?,
+            confidence_bps: .Some((9_750u64 - idx * 50u64).to_u16()),
+        })
+    }
+    zonda.doc.TranscriptDocument {
+        schema_version: 1u32,
+        id: id.clone(),
+        source_media_id: source_media_id.clone(),
+        language: language.clone(),
+        words: move entries,
+    }
+}
+
+priv fn transcript_asset_from_doc(
+    doc: zonda.doc.TranscriptDocument,
+) -> zonda.doc.TranscriptAsset fails { zonda.doc.DocError } {
+    let rendered = doc.to_json_pretty()?
+    zonda.doc.TranscriptAsset {
+        id: doc.id.clone(),
+        source_media_id: doc.source_media_id.clone(),
+        language: doc.language.clone(),
+        asset_path: "assets/transcripts/${doc.id}.json",
+        sha256: zonda.doc.sha256_bytes(rendered),
+        size_bytes: rendered.len(),
+        word_count: doc.words.len().to_u32(),
+        duration: doc.duration(),
+    }
+}
+
+priv fn build_timed_project_in_memory(
+    title: str,
+    transcript_id: str,
+    language: str,
+    words: [str],
+    caption_offset: zonda.time.Ticks,
+) -> (zonda.doc.Project, zonda.doc.TranscriptDocument)
+    fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new(title, "2026-12-16T00:00:00Z")?
+    let dur = zonda.time.Ticks.from_seconds(1i64)?
+    let doc = make_six_word_transcript(transcript_id, language, words)?
+    let asset = transcript_asset_from_doc(doc)?
+    project.transcripts.insert(asset.id.clone(), move asset)
+
+    let timed_comp = zonda.doc.Composition {
+        id: "comp-reel",
+        name: "Launch Reel",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 320u32,
+                height: 180u32,
+                background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                duration: dur,
+                tracks: [
+                    zonda.doc.Track {
+                        id: "track-cap1",
+                        name: "Captions 1",
+                        kind: .Caption,
+                        visible: true,
+                        clips: [
+                            zonda.doc.Clip {
+                                id: "clip-cap1",
+                                name: "Primary Captions",
+                                media_id: transcript_id.clone(),
+                                timeline_in: caption_offset,
+                                duration: doc.duration(),
+                                source_in: zonda.time.ZERO,
+                                playback_rate: zonda.time.Rational.new(1i64, 1i64)?,
+                                opacity: 1.0f32,
+                                transform: zonda.doc.Transform2D.identity(),
+                            },
+                        ],
+                    },
+                ],
+            },
+        },
+    }
+    project.compositions.insert(timed_comp.id.clone(), move timed_comp)
+
+    let static_comp = zonda.doc.Composition {
+        id: "comp-deck",
+        name: "Launch Deck",
+        body: .Static {
+            pages: [
+                zonda.doc.Page {
+                    id: "page-1",
+                    name: "Cover Slide",
+                    width: 320u32,
+                    height: 240u32,
+                    background: zonda.doc.ColorRgba.from_u8(24u8, 36u8, 54u8, 255u8),
+                    layers: [],
+                },
+            ],
+        },
+    }
+    project.compositions.insert(static_comp.id.clone(), move static_comp)
+
+    project.deliverables.insert("deliv-timed", zonda.doc.Deliverable {
+        id: "deliv-timed",
+        name: "Reel Master",
+        composition_id: "comp-reel",
+        format: .Mp4,
+        width: 320u32,
+        height: 180u32,
+        copy_docs: [],
+    })
+    project.deliverables.insert("deliv-static", zonda.doc.Deliverable {
+        id: "deliv-static",
+        name: "Poster Deck",
+        composition_id: "comp-deck",
+        format: .Png,
+        width: 320u32,
+        height: 240u32,
+        copy_docs: [],
+    })
+
+    (move project, move doc)
+}
+
+priv fn timeline_duration_of(project: zonda.doc.Project, comp_id: str) -> zonda.time.Ticks {
+    let .Some(comp) = project.compositions.get_view(comp_id) else { return zonda.time.ZERO }
+    match comp.body {
+        .Timed { timeline } => timeline.duration
+        .Static { .. } => zonda.time.ZERO
+    }
+}
+
+priv fn has_bidi_isolate(s: str) -> bool {
+    s.contains("\u{2068}") || s.contains("\u{2069}")
+}
+
+priv fn texts_of_tree(t: probe.Tree) -> str {
+    let parts: Vec<str> = []
+    for e in t.elements {
+        parts.push("${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}\n${e.description ?? ""}")
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn visible_text_of(t: probe.Tree, key: str) -> str {
+    let .Some(el) = t.find(key) else { return "" }
+    if el.text is .Some(tx) && tx != "" { return tx.clone() }
+    if el.label is .Some(lbl) && lbl != "" { return lbl.clone() }
+    ""
+}
+
+priv fn stage_with_transcript(
+    locale: str,
+    deliverable: Option<str>,
+    include_es: bool,
+) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let (project, doc_en) = build_timed_project_in_memory(
+        "Transcript Studio",
+        "tr-en",
+        "en",
+        en_words(),
+        zonda.time.ZERO,
+    )?
+    let raw_docs: Map<str, str> = Map.new()
+    raw_docs.insert("tr-en", doc_en.to_json_pretty()?)
+    if include_es {
+        let doc_es = make_six_word_transcript("tr-es", "es", es_words())?
+        let asset_es = transcript_asset_from_doc(doc_es)?
+        project.transcripts.insert(asset_es.id.clone(), move asset_es)
+        raw_docs.insert("tr-es", doc_es.to_json_pretty()?)
+    }
+    let proj_json = project.to_json_pretty()?
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig {
+        locale: .Some(locale.clone()),
+        deliverable: deliverable.clone(),
+        layout: .Some(.EditorFirst),
+    }, true)?
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(
+        move shell,
+        zonda_ui.WINDOW_W,
+        zonda_ui.WINDOW_H,
+    )
+    let m = zonda_ui.Mirror {
+        project_dir: "/projects/TranscriptStudio",
+        revision: 0u64,
+        can_undo: false,
+        can_redo: false,
+        project: move project,
+        project_json: proj_json,
+        transcript_docs: move raw_docs,
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: "/projects/TranscriptStudio", title: "Transcript Studio" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: ["edit.undo"],
+    }
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests from `crates/zonda-ui/src/transcript.rs` (`mod tests`)
+// ---------------------------------------------------------------------------
+
+test "word_span_selection_normalizes_reverse_bounds" {
+    let sel = WordSpanSelection.range(7u32, 3u32)
+    assert sel.start_index() == 3u32
+    assert sel.end_index() == 7u32
+    assert sel.word_count() == 5u32
+    assert sel.contains(5u32)
+    assert !sel.contains(2u32)
+    assert !sel.contains(8u32)
+}
+
+test "toggle_span_extend_requires_existing_selection" {
+    let st = TranscriptPanelState.new()
+    assert !st.toggle_span_extend()
+    assert !st.span_extend_armed()
+
+    let _ = st.click_word(2u32, zonda.time.ZERO, false)
+    assert st.toggle_span_extend()
+    assert st.span_extend_armed()
+    assert !st.toggle_span_extend()
+    assert !st.span_extend_armed()
+}
+
+test "selector_keys_are_injective_on_colliding_inputs" {
+    let samples: Vec<str> = ["", "a-1", "a:1", "a_1", "a__1", "a_3a_1", "tr-en", "TR-EN"]
+    let keys: Set<str> = Set.new()
+    for s in samples {
+        let k = transcript_selector_key(s)
+        assert keys.insert(k)
+    }
+}
+
+test "reconcile_clears_stale_notice_and_error_when_active_transcript_changes" {
+    let st = TranscriptPanelState.new()
+    st.select_transcript("tr-a")
+    st.set_notice(.Some("Applied"))
+    st.set_error(.Some("Err"))
+    let _ = st.select_word_span(0u32, 1u32)
+
+    st.reconcile_with_view(.Some("tr-b"), 4u32)
+    assert st.selected_transcript_id() == .Some("tr-b")
+    assert st.notice() is .None
+    assert st.error() is .None
+    assert st.selection() is .None
+
+    st.set_notice(.Some("Applied B"))
+    st.set_error(.Some("Err B"))
+    st.reconcile_with_view(.None, 0u32)
+    assert st.selected_transcript_id() is .None
+    assert st.notice() is .None
+    assert st.error() is .None
+}
+
+test "keep_spans_rejects_full_timeline_coverage_and_localizes_in_en_and_es" {
+    let dur = zonda.time.Ticks.from_millis(1_000i64)?
+    let doc = zonda.doc.TranscriptDocument {
+        schema_version: 1u32,
+        id: "tr-full",
+        source_media_id: .None,
+        language: "en",
+        words: [
+            zonda.doc.TranscriptWord {
+                index: 0u32,
+                text: "Full",
+                start: zonda.time.ZERO,
+                end: zonda.time.Ticks.from_millis(500i64)?,
+                confidence_bps: .None,
+            },
+            zonda.doc.TranscriptWord {
+                index: 1u32,
+                text: "Span",
+                start: zonda.time.Ticks.from_millis(500i64)?,
+                end: dur,
+                confidence_bps: .None,
+            },
+        ],
+    }
+    let asset = transcript_asset_from_doc(doc)?
+    let project = zonda.doc.Project.new("FullKeep", "2026-12-16T00:00:00Z")?
+    project.transcripts.insert(asset.id.clone(), move asset)
+    project.compositions.insert("comp-1", zonda.doc.Composition {
+        id: "comp-1",
+        name: "Main",
+        body: .Timed {
+            timeline: zonda.doc.Timeline {
+                width: 128u32,
+                height: 96u32,
+                background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+                frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?,
+                duration: dur,
+                tracks: [],
+            },
+        },
+    })
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert(doc.id.clone(), move doc)
+
+    let err_res = try build_transcript_cut_transaction(
+        project,
+        docs,
+        "comp-1",
+        "tr-full",
+        .KeepSpans,
+        WordSpanSelection.range(0u32, 1u32),
+        zonda.time.ZERO,
+        "Keep full",
+    )
+    assert err_res == .Err(.NoRemovableRanges)
+
+    let ok_res = try build_transcript_cut_transaction(
+        project,
+        docs,
+        "comp-1",
+        "tr-full",
+        .KeepSpans,
+        WordSpanSelection.single(0u32),
+        zonda.time.ZERO,
+        "Keep first half",
+    )
+    assert ok_res is .Ok(_)
+
+    let catalog = zonda.i18n.bundled()?
+    let en = localize_transcript_action_error(catalog, .NoRemovableRanges)
+    assert en != "" && !en.starts_with("transcript-")
+    catalog.set_locale("es")?
+    let es = localize_transcript_action_error(catalog, .NoRemovableRanges)
+    assert es != "" && !es.starts_with("transcript-")
+    assert en != es
+
+    let mapped_es = localize_transcript_client_error(
+        catalog,
+        "transcript cut resolved to zero removable timeline ranges",
+    )
+    assert mapped_es == es
+}
+
+// ---------------------------------------------------------------------------
+// 2. Acceptance tests from `crates/zonda-ui/tests/acceptance_transcript_viewer.rs`
+// ---------------------------------------------------------------------------
+
+priv fn has_chat_tab(tabs: [zonda.layout.ChatPaneTab; 4], target: zonda.layout.ChatPaneTab) -> bool {
+    for tab in tabs {
+        if tab == target { return true }
+    }
+    false
+}
+
+test "transcript_view_resolves_active_timed_composition_and_word_timings_en_and_es" {
+    assert has_chat_tab(zonda.layout.ALL_CHAT_PANE_TABS, .Chat)
+    assert has_chat_tab(zonda.layout.ALL_CHAT_PANE_TABS, .CopyDoc)
+    assert has_chat_tab(zonda.layout.ALL_CHAT_PANE_TABS, .Inspector)
+    assert has_chat_tab(zonda.layout.ALL_CHAT_PANE_TABS, .Transcript)
+    assert zonda.layout.ChatPaneTab.Transcript.element_key() == "chat-tab-transcript"
+    assert zonda.layout.ChatPaneTab.Transcript.label_key() == "chat-tab-transcript"
+
+    assert format_transcript_timestamp(zonda.time.ZERO) == "00:00.000"
+    assert format_transcript_timestamp(zonda.time.Ticks.from_millis(340i64)?) == "00:00.340"
+    assert format_transcript_timestamp(zonda.time.Ticks.from_millis(61_250i64)?) == "01:01.250"
+    assert format_transcript_timestamp(zonda.time.Ticks.from_seconds(3_661i64)?) == "01:01:01.000"
+    assert format_transcript_timestamp(zonda.time.Ticks.new(-5_000i64)) == "00:00.000"
+
+    let offset = zonda.time.Ticks.from_millis(50i64)?
+    let (project, tr_en) = build_timed_project_in_memory(
+        "Transcript View Studio",
+        "tr-en",
+        "en",
+        en_words(),
+        offset,
+    )?
+    let tr_es = make_six_word_transcript("tr-es", "es", es_words())?
+    let tr_es_asset = transcript_asset_from_doc(tr_es)?
+    project.transcripts.insert(tr_es_asset.id.clone(), move tr_es_asset)
+
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert(tr_en.id.clone(), tr_en.clone())
+    docs.insert(tr_es.id.clone(), tr_es.clone())
+
+    let panel = TranscriptPanelState.new()
+
+    // Static composition returns None
+    assert resolve_active_transcript_view(project, docs, .Some("deliv-static"), .None, panel) is .None
+    assert resolve_active_transcript_view(project, docs, .None, .Some("comp-deck"), panel) is .None
+
+    // Timed composition resolves EN transcript linked via Caption track with exact offset
+    let _ = panel.select_word_span(1u32, 2u32)
+    let .Some(view) = resolve_active_transcript_view(project, docs, .Some("deliv-timed"), .None, panel) else {
+        assert false
+        return
+    }
+    assert view.composition_id == "comp-reel"
+    assert view.composition_name == "Launch Reel"
+    assert view.timeline_duration == timeline_duration_of(project, "comp-reel")
+    assert view.transcript_id == "tr-en"
+    assert view.language == "en"
+    assert view.asset_path == "assets/transcripts/tr-en.json"
+    assert view.timeline_offset == offset
+    assert view.total_word_count == 6u32
+    assert view.truncated_word_count == 0u64
+    assert view.duration == tr_en.duration()
+    assert view.selection == .Some(WordSpanSelection.range(1u32, 2u32))
+    assert view.cut_mode == .DeleteSpans
+    assert view.can_dispatch_cut
+    assert view.words.len() == 6u64
+    assert view.available_transcripts.len() == 1u64 || view.available_transcripts.len() == 2u64
+    // In `build_timed_project_in_memory`, `tr-en` is on Caption track (Priority 1) while `tr-es`
+    // has no `source_media_id`, so let's verify Priority 2 with shared audio media!
+    let tr_es_linked = make_six_word_transcript("tr-es-linked", "es", es_words(), .Some("media-audio"))?
+    let audio_media = zonda.doc.SmartMedia {
+        id: "media-audio",
+        kind: .Audio,
+        storage: .CopiedAsset,
+        asset_path: "assets/vo.wav",
+        sha256: "a".repeat(64u64),
+        size_bytes: 128u64,
+        width: 0u32,
+        height: 0u32,
+        duration: .Some(zonda.time.Ticks.from_seconds(1i64)?),
+    }
+    project.media.insert(audio_media.id.clone(), move audio_media)
+    project.add_audio_track("comp-reel", zonda.doc.AudioTrack {
+        id: "track-a1",
+        name: "Voiceover",
+        gain: 1.0f32,
+        muted: false,
+        clips: [
+            zonda.doc.AudioClip {
+                id: "clip-a1",
+                name: "VO 1",
+                media_id: "media-audio",
+                timeline_in: zonda.time.ZERO,
+                duration: zonda.time.Ticks.from_seconds(1i64)?,
+                source_in: zonda.time.ZERO,
+                playback_rate: zonda.time.Rational.new(1i64, 1i64)?,
+                gain: 1.0f32,
+                muted: false,
+            },
+        ],
+    })?
+    let linked_asset = transcript_asset_from_doc(tr_es_linked)?
+    project.transcripts.insert(linked_asset.id.clone(), move linked_asset)
+    docs.insert(tr_es_linked.id.clone(), tr_es_linked.clone())
+
+    let .Some(view2) = resolve_active_transcript_view(project, docs, .Some("deliv-timed"), .None, panel) else {
+        assert false
+        return
+    }
+    assert view2.available_transcripts.len() == 2u64
+    assert view2.available_transcripts[0].transcript_id == "tr-en" && view2.available_transcripts[0].is_active
+    assert view2.available_transcripts[1].transcript_id == "tr-es-linked" && !view2.available_transcripts[1].is_active
+
+    let row1 = view2.words[1]
+    assert row1.index == 1u32
+    assert row1.text == "fast"
+    assert row1.transcript_start == tr_en.words[1].start
+    assert row1.transcript_end == tr_en.words[1].end
+    assert row1.timeline_start == offset.checked_add(tr_en.words[1].start)?
+    assert row1.timeline_end == offset.checked_add(tr_en.words[1].end)?
+    assert row1.confidence_bps == tr_en.words[1].confidence_bps
+    assert row1.is_selected && row1.is_span_start && !row1.is_span_end
+
+    let row2 = view2.words[2]
+    assert row2.is_selected && !row2.is_span_start && row2.is_span_end
+    assert !view2.words[0].is_selected && !view2.words[3].is_selected
+    assert view2.selected_timeline_range == .Some((row1.timeline_start, row2.timeline_end))
+    assert word_seek_target_tick(view2, 2u32) == .Some(row2.timeline_start)
+    assert word_seek_target_tick(view2, 999u32) is .None
+
+    // Selecting Spanish transcript preserves all BCP-47 diacritics verbatim
+    panel.select_transcript("tr-es-linked")
+    let .Some(es_view) = resolve_active_transcript_view(project, docs, .Some("deliv-timed"), .None, panel) else {
+        assert false
+        return
+    }
+    assert es_view.transcript_id == "tr-es-linked"
+    assert es_view.language == "es"
+    let es_texts: Vec<str> = [w.text.clone() for w in es_view.words]
+    assert es_texts == es_words()
+
+    // Bounded visible word window truncates cleanly at MAX_VISIBLE_TRANSCRIPT_WORDS (256)
+    assert MAX_VISIBLE_TRANSCRIPT_WORDS == 256u64
+    let long_count = MAX_VISIBLE_TRANSCRIPT_WORDS + 10u64
+    let long_words: Vec<zonda.doc.TranscriptWord> = []
+    for i in 0u64..long_count {
+        let start_ms = (i * 3u64).cast_signed()
+        long_words.push(zonda.doc.TranscriptWord {
+            index: i.to_u32(),
+            text: "w$i",
+            start: zonda.time.Ticks.from_millis(start_ms)?,
+            end: zonda.time.Ticks.from_millis(start_ms + 2i64)?,
+            confidence_bps: .Some(9_500u16),
+        })
+    }
+    let long_doc = zonda.doc.TranscriptDocument {
+        schema_version: 1u32,
+        id: "tr-long",
+        source_media_id: .Some("media-audio"),
+        language: "en",
+        words: move long_words,
+    }
+    let long_asset = transcript_asset_from_doc(long_doc)?
+    project.transcripts.insert(long_asset.id.clone(), move long_asset)
+    docs.insert(long_doc.id.clone(), move long_doc)
+    panel.select_transcript("tr-long")
+    let .Some(long_view) = resolve_active_transcript_view(project, docs, .Some("deliv-timed"), .None, panel) else {
+        assert false
+        return
+    }
+    assert long_view.total_word_count == long_count.to_u32()
+    assert long_view.words.len() == MAX_VISIBLE_TRANSCRIPT_WORDS
+    assert long_view.truncated_word_count == 10u64
+}
+
+test "transcript_word_click_and_span_selection_state_machine" {
+    let single = WordSpanSelection.single(3u32)
+    assert single.start_index() == 3u32
+    assert single.end_index() == 3u32
+    assert single.word_count() == 1u32
+    assert single.contains(3u32) && !single.contains(2u32)
+
+    let reversed = WordSpanSelection { anchor: 4u32, focus: 1u32 }
+    assert reversed.start_index() == 1u32
+    assert reversed.end_index() == 4u32
+    assert reversed.word_count() == 4u32
+    assert !reversed.contains(0u32) && reversed.contains(1u32) && reversed.contains(3u32) && reversed.contains(4u32) && !reversed.contains(5u32)
+
+    let ranged = WordSpanSelection.range(5u32, 2u32)
+    assert ranged.start_index() == 2u32 && ranged.end_index() == 5u32 && ranged.word_count() == 4u32
+
+    let state = TranscriptPanelState.new()
+    assert state == std.Default.default()
+    assert state.selected_transcript_id() is .None
+    assert state.selection() is .None
+    assert !state.span_extend_armed()
+    assert state.cut_mode() == .DeleteSpans
+    assert state.last_seek_word_index() is .None
+    assert state.last_seek_tick() is .None
+    assert !state.is_cut_pending()
+    assert state.error() is .None
+    assert state.notice() is .None
+
+    let t1 = zonda.time.Ticks.from_millis(200i64)?
+    let sel1 = state.click_word(1u32, t1, false)
+    assert sel1 == WordSpanSelection.single(1u32)
+    assert state.selection() == .Some(WordSpanSelection.single(1u32))
+    assert state.last_seek_word_index() == .Some(1u32)
+    assert state.last_seek_tick() == .Some(t1)
+
+    assert state.toggle_span_extend()
+    assert state.span_extend_armed()
+    let t3 = zonda.time.Ticks.from_millis(500i64)?
+    let sel_fwd = state.click_word(3u32, t3, true)
+    assert sel_fwd.start_index() == 1u32 && sel_fwd.end_index() == 3u32 && sel_fwd.word_count() == 3u32
+    assert state.last_seek_word_index() == .Some(3u32)
+    assert state.last_seek_tick() == .Some(t3)
+    assert !state.span_extend_armed()
+
+    let _ = state.click_word(3u32, t3, false)
+    state.set_span_extend_armed(true)
+    assert state.span_extend_armed()
+    let t0 = zonda.time.Ticks.from_millis(50i64)?
+    let sel_back = state.click_word(0u32, t0, true)
+    assert sel_back.start_index() == 0u32 && sel_back.end_index() == 3u32 && sel_back.word_count() == 4u32
+    assert state.last_seek_word_index() == .Some(0u32) && state.last_seek_tick() == .Some(t0)
+
+    state.set_cut_mode(.KeepSpans)
+    assert state.cut_mode() == .KeepSpans
+    state.set_cut_pending(true)
+    assert state.is_cut_pending()
+    state.set_error(.Some("boom"))
+    assert state.error() == .Some("boom")
+    state.set_notice(.Some("ok"))
+    assert state.notice() == .Some("ok")
+
+    state.clear_selection()
+    assert state.selection() is .None
+
+    state.select_transcript("tr-en")
+    assert state.selected_transcript_id() == .Some("tr-en")
+    let _ = state.select_word_span(3u32, 5u32)
+    state.reconcile_with_view(.Some("tr-en"), 4u32)
+    assert state.selection() is .None
+
+    let _ = state.select_word_span(0u32, 1u32)
+    state.reconcile_with_view(.Some("tr-es"), 6u32)
+    assert state.selected_transcript_id() == .Some("tr-es")
+    assert state.selection() is .None
+
+    state.reset()
+    assert state == TranscriptPanelState.new()
+}
+
+test "transcript_cut_transaction_builder_validates_and_rejects_adversarial_inputs" {
+    let (project, tr_en) = build_timed_project_in_memory(
+        "Cut Builder Studio",
+        "tr-en",
+        "en",
+        en_words(),
+        zonda.time.ZERO,
+    )?
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert(tr_en.id.clone(), tr_en.clone())
+
+    // 1. Valid DeleteSpans with reversed selection normalizes [anchor: 2, focus: 1] -> [1, 2]
+    let del_tx = build_transcript_cut_transaction(
+        project,
+        docs,
+        "comp-reel",
+        "tr-en",
+        .DeleteSpans,
+        WordSpanSelection { anchor: 2u32, focus: 1u32 },
+        zonda.time.ZERO,
+        "Delete words 1..=2",
+    )?
+    del_tx.validate()?
+    assert del_tx.label == "Delete words 1..=2"
+    assert del_tx.commands.len() == 1u64
+    let .TranscriptCut { composition_id, transcript_id, mode, spans, timeline_offset } = del_tx.commands[0] else {
+        assert false
+        return
+    }
+    assert composition_id == "comp-reel"
+    assert transcript_id == "tr-en"
+    assert mode == .DeleteSpans
+    assert spans == [zonda.proto.TranscriptCutSpan.Words { start_index: 1u32, end_index: 2u32 }]
+    assert timeline_offset is .None || timeline_offset == .Some(zonda.time.ZERO)
+
+    // 2. Valid KeepSpans
+    let keep_tx = build_transcript_cut_transaction(
+        project,
+        docs,
+        "comp-reel",
+        "tr-en",
+        .KeepSpans,
+        WordSpanSelection.range(1u32, 3u32),
+        zonda.time.ZERO,
+        "Keep highlight",
+    )?
+    keep_tx.validate()?
+    assert keep_tx.commands[0] is .TranscriptCut { mode: .KeepSpans, .. }
+
+    // 3. Adversarial rejections
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-missing", "tr-en", .DeleteSpans,
+        WordSpanSelection.single(0u32), zonda.time.ZERO, "Cut",
+    )) == .Err(.CompositionNotFound { id: "comp-missing" })
+
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-deck", "tr-en", .DeleteSpans,
+        WordSpanSelection.single(0u32), zonda.time.ZERO, "Cut",
+    )) == .Err(.CompositionNotTimed { id: "comp-deck" })
+
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-reel", "tr-missing", .DeleteSpans,
+        WordSpanSelection.single(0u32), zonda.time.ZERO, "Cut",
+    )) == .Err(.TranscriptNotFound { id: "tr-missing" })
+
+    let empty_docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    assert (try build_transcript_cut_transaction(
+        project, empty_docs, "comp-reel", "tr-en", .DeleteSpans,
+        WordSpanSelection.single(0u32), zonda.time.ZERO, "Cut",
+    )) == .Err(.TranscriptDocumentNotLoaded { id: "tr-en" })
+
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-reel", "tr-en", .DeleteSpans,
+        WordSpanSelection.range(1u32, 99u32), zonda.time.ZERO, "Cut",
+    )) == .Err(.WordIndexOutOfRange { index: 99u32, word_count: 6u32 })
+
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-reel", "tr-en", .DeleteSpans,
+        WordSpanSelection.range(0u32, 5u32), zonda.time.ZERO, "Cut all",
+    )) == .Err(.CannotDeleteAllWords { word_count: 6u32 })
+
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-reel", "tr-en", .DeleteSpans,
+        WordSpanSelection.single(1u32), zonda.time.Ticks.from_millis(500i64)?, "Overflow",
+    )) == .Err(.SpanExceedsTimelineDuration)
+
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-reel", "tr-en", .DeleteSpans,
+        WordSpanSelection.single(1u32), zonda.time.ZERO, "   ",
+    )) is .Err(.Protocol { .. })
+
+    // Shared transcript across two timed compositions
+    let .Some(first_comp) = project.compositions.lookup("comp-reel") else { assert false; return }
+    let second_comp = zonda.doc.Composition {
+        id: "comp-reel-2",
+        name: "Second Reel",
+        body: first_comp.body,
+    }
+    project.compositions.insert(second_comp.id.clone(), move second_comp)
+    assert (try build_transcript_cut_transaction(
+        project, docs, "comp-reel", "tr-en", .DeleteSpans,
+        WordSpanSelection.single(1u32), zonda.time.ZERO, "Shared cut",
+    )) == .Err(.SharedAcrossCompositions { transcript_id: "tr-en", other_composition_id: "comp-reel-2" })
+
+    // 4. Every TranscriptActionError variant localizes cleanly in en and es
+    let all_errors: Vec<TranscriptActionError> = [
+        .CompositionNotFound { id: "comp-missing" },
+        .CompositionNotTimed { id: "comp-deck" },
+        .TranscriptNotFound { id: "tr-missing" },
+        .TranscriptDocumentNotLoaded { id: "tr-en" },
+        .NoWordSpanSelected,
+        .WordIndexOutOfRange { index: 99u32, word_count: 6u32 },
+        .CannotDeleteAllWords { word_count: 6u32 },
+        .NoRemovableRanges,
+        .SpanExceedsTimelineDuration,
+        .SharedAcrossCompositions { transcript_id: "tr-en", other_composition_id: "comp-reel-2" },
+        .Protocol { reason: "empty label" },
+    ]
+    let catalog = zonda.i18n.bundled()?
+    let en_msgs: Vec<str> = []
+    for err in all_errors {
+        let msg = localize_transcript_action_error(catalog, err)
+        assert msg != "" && !msg.starts_with("transcript-") && !has_bidi_isolate(msg)
+        en_msgs.push(move msg)
+    }
+    catalog.set_locale("es")?
+    for i in 0u64..all_errors.len() {
+        let es_msg = localize_transcript_action_error(catalog, all_errors[i])
+        assert es_msg != "" && !es_msg.starts_with("transcript-") && !has_bidi_isolate(es_msg)
+        assert en_msgs[i] != es_msg
+    }
+}
+
+test "transcript_element_keys_are_deterministic_and_collision_free" {
+    assert transcript_word_key(0u32) == "transcript-word-0"
+    assert transcript_word_key(42u32) == "transcript-word-42"
+
+    let colliding_ids: Vec<str> = [
+        "a:1", "a-1", "a_1", "a/1", "a.1", "tr-en", "tr_en", "tr:en", "TR-EN",
+    ]
+    let seen: Set<str> = Set.new()
+    for raw in colliding_ids {
+        let k1 = transcript_selector_key(raw)
+        let k2 = transcript_selector_key(raw)
+        assert k1 == k2 && k1 != ""
+        assert seen.insert(k1)
+    }
+
+    let t2 = zonda.time.Ticks.from_millis(340i64)?
+    let m1 = format_transcript_tree_marker("tr-en", 6u32, .Some(WordSpanSelection.single(2u32)), .Some(t2), .DeleteSpans)
+    let m2 = format_transcript_tree_marker("tr-en", 6u32, .Some(WordSpanSelection.single(2u32)), .Some(t2), .DeleteSpans)
+    let m3 = format_transcript_tree_marker("tr-en", 4u32, .None, .Some(t2), .KeepSpans)
+    assert m1 == m2 && m1 != m3
+    assert m1.contains("tr-en") && m3.contains("tr-en")
+}
+
+test "transcript_module_enforces_strict_layer_firewall_and_generic_i18n" {
+    provide { std.sys.SystemFs } {
+        let model_src = std.sys.Fs.read_text("apps/zonda_ui/panels/transcript/model.blood")?
+        for forbidden in ["ui.View", "ui.Style", "zonda.engine", "zondad", "enum Language", "enum Locale", "enum Lang"] {
+            assert !model_src.contains(forbidden)
+        }
+        let pkg_src = std.sys.Fs.read_text("apps/zonda_ui/package.blood")?
+        for forbidden in ["zonda.engine", "zondad"] {
+            assert !pkg_src.contains(forbidden)
+        }
+    }
+
+    let catalog = zonda.i18n.bundled()?
+    let en_tab = catalog.lookup_exact_locale("en", "chat-tab-transcript") ?? ""
+    let es_tab = catalog.lookup_exact_locale("es", "chat-tab-transcript") ?? ""
+    assert en_tab != "" && en_tab != "chat-tab-transcript"
+    assert es_tab != "" && es_tab != "chat-tab-transcript"
+    assert en_tab != es_tab && !has_bidi_isolate(en_tab) && !has_bidi_isolate(es_tab)
+
+    let keys: Vec<str> = [
+        "transcript-panel-title",
+        "transcript-word-count",
+        "transcript-lang-badge",
+        "transcript-playhead-label",
+        "transcript-selector-label",
+        "transcript-empty-static-title",
+        "transcript-empty-static-body",
+        "transcript-empty-none-title",
+        "transcript-empty-none-body",
+        "transcript-selection-hint",
+        "transcript-selection-summary",
+        "transcript-extend-span-btn",
+        "transcript-extend-span-armed",
+        "transcript-extend-span-tooltip",
+        "transcript-mode-delete",
+        "transcript-mode-keep",
+        "transcript-btn-cut",
+        "transcript-btn-cut-pending",
+        "transcript-btn-cut-tooltip",
+        "transcript-btn-clear",
+        "transcript-btn-undo",
+        "transcript-btn-undo-tooltip",
+        "transcript-word-seek-tooltip",
+        "transcript-truncated-notice",
+        "transcript-cut-tx-label",
+        "transcript-cut-applied-notice",
+        "transcript-cut-failed",
+        "transcript-err-comp-not-found",
+        "transcript-err-comp-not-timed",
+        "transcript-err-not-found",
+        "transcript-err-doc-not-loaded",
+        "transcript-err-no-selection",
+        "transcript-err-word-out-of-range",
+        "transcript-err-cannot-delete-all",
+        "transcript-err-no-removable-ranges",
+        "transcript-err-exceeds-duration",
+        "transcript-err-shared-across-compositions",
+        "transcript-err-protocol",
+        "transcript-err-stale-project",
+        "transcript-find-label",
+        "transcript-find-placeholder",
+        "transcript-find-previous",
+        "transcript-find-next",
+        "transcript-find-close",
+    ]
+    for key in keys {
+        let en_val = catalog.lookup_exact_locale("en", key) ?? ""
+        let es_val = catalog.lookup_exact_locale("es", key) ?? ""
+        assert en_val != "" && en_val != key && !has_bidi_isolate(en_val)
+        assert es_val != "" && es_val != key && !has_bidi_isolate(es_val)
+    }
+}
+
+test "transcript_docs_consistent_with_project validates metadata and registration ops" {
+    let (project, doc) = build_timed_project_in_memory(
+        "Consistency Studio",
+        "tr-en",
+        "en",
+        en_words(),
+        zonda.time.ZERO,
+    )?
+    let docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    docs.insert("tr-en", doc.clone())
+    let no_ops: Vec<zonda.proto.DiffOp> = []
+    assert transcript_docs_consistent_with_project(project, docs, no_ops)
+
+    // Mismatched language fails consistency
+    let bad_doc = doc.clone()
+    bad_doc.language = "es"
+    let bad_docs: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    bad_docs.insert("tr-en", move bad_doc)
+    assert !transcript_docs_consistent_with_project(project, bad_docs, no_ops)
+
+    // Unregistered doc fails consistency
+    let extra_docs = docs.clone()
+    extra_docs.insert("tr-ghost", doc.clone())
+    assert !transcript_docs_consistent_with_project(project, extra_docs, no_ops)
+
+    // TranscriptRegistered op for missing doc fails consistency when below cap
+    let missing_doc = make_six_word_transcript("tr-new", "en", en_words())?
+    let missing_asset = transcript_asset_from_doc(missing_doc)?
+    let reg_ops: Vec<zonda.proto.DiffOp> = [.TranscriptRegistered { transcript: move missing_asset }]
+    assert !transcript_docs_consistent_with_project(project, docs, reg_ops)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stage UI tests: empty states, word click seek, span extend, find bar, Escape layering
+// ---------------------------------------------------------------------------
+
+test "stage transcript panel: static empty state, active view, word seek, span, find bar and escape layering" {
+    // 1. Static deliverable shows static empty card
+    let s_static = stage_with_transcript("en", .Some("deliv-static"), false)?
+    s_static.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"chat-tab-transcript\", \"hold\": 0.02}]")?
+    let t_static = s_static.tree()
+    assert t_static.warnings == []
+    assert t_static.find("transcript-empty-card") is .Some(_)
+    assert texts_of_tree(t_static).contains("No timeline here")
+
+    // 2. Timed deliverable with EN + ES transcripts renders full panel and selector
+    let s = stage_with_transcript("en", .Some("deliv-timed"), true)?
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"chat-tab-transcript\", \"hold\": 0.02}]")?
+    let t0 = s.tree()
+    assert t0.warnings == []
+    for key in [
+        "transcript-panel",
+        "transcript-header-card",
+        "transcript-state-summary",
+        "transcript-lang-badge",
+        "transcript-playhead-chip",
+        "transcript-live-playhead",
+        "transcript-toolbar",
+        "transcript-selection-summary",
+        "transcript-mode-row",
+        "transcript-mode-segment",
+        "transcript-mode-delete",
+        "transcript-mode-keep",
+        "transcript-btn-extend-span",
+        "transcript-actions-row",
+        "transcript-btn-cut",
+        "transcript-btn-clear-selection",
+        "transcript-btn-undo",
+        "transcript-word-list",
+        "transcript-word-0",
+        "transcript-word-5",
+    ] {
+        assert t0.find(key) is .Some(_)
+    }
+    assert visible_text_of(t0, "transcript-live-playhead") == "00:00:00.000"
+
+    // 3. Click word 2 -> seeks playhead to 340ms and updates tree marker
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"transcript-word-2\", \"hold\": 0.02}]")?
+    let t1 = s.tree()
+    let w2_start = zonda.time.Ticks.from_millis(340i64)?
+    assert visible_text_of(t1, "transcript-live-playhead") == format_timecode(w2_start)
+    assert t1.find("transcript-state-summary") is .Some(e) && e.description == .Some(
+        format_transcript_tree_marker("tr-en", 6u32, .Some(WordSpanSelection.single(2u32)), .Some(w2_start), .DeleteSpans)
+    )
+
+    // 4. Arm Span and click word 4 -> selects [2..=4]
+    s.play("""
+        [
+            {"t": 0.02, "type": "tap", "key": "transcript-btn-extend-span", "hold": 0.02},
+            {"t": 0.08, "type": "tap", "key": "transcript-word-4", "hold": 0.02}
+        ]
+        """)?
+    let t2 = s.tree()
+    let w4_start = zonda.time.Ticks.from_millis(660i64)?
+    assert t2.find("transcript-state-summary") is .Some(e) && e.description == .Some(
+        format_transcript_tree_marker("tr-en", 6u32, .Some(WordSpanSelection.range(2u32, 4u32)), .Some(w4_start), .DeleteSpans)
+    )
+
+    // 5. Ctrl+F opens in-pane FindBar, typing matches words, Enter/Shift+Enter steps, Escape closes
+    s.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"f\", \"ctrl\": true}]")?
+    assert s.app.panels.transcript.find_open
+    let t_find = s.tree()
+    assert t_find.find("transcript-find-bar") is .Some(_)
+    assert t_find.find("transcript-find-query") is .Some(_)
+
+    s.play("[{\"t\": 0.02, \"type\": \"type\", \"text\": \"s\"}]")?
+    // "fast", "studio", "cuts" -> 3 matches
+    let (active0, total0) = find_matches(s.app.panels.transcript, s.app.desk)
+    assert total0 == 3u64 && active0 is .None
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"next\", \"hold\": 0.02}]")?
+    assert s.app.panels.transcript.find_active_match == .Some(0u64)
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"next\", \"hold\": 0.02}]")?
+    assert s.app.panels.transcript.find_active_match == .Some(1u64)
+    s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"prev\", \"hold\": 0.02}]")?
+    assert s.app.panels.transcript.find_active_match == .Some(0u64)
+
+    // 6. Escape closes an open overlay FIRST without closing transcript find behind it
+    s.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"v\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.VideoGen)
+    s.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+    assert s.app.panels.transcript.find_open
+
+    // Now Escape closes find bar cleanly
+    s.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert !s.app.panels.transcript.find_open
+    assert s.app.panels.transcript.find_query == ""
+    assert s.app.panels.transcript.find_active_match is .None
+}
+
+test "stage transcript find bar keeps query focus after clicking Next" {
+    let s = stage_with_transcript("en", .Some("deliv-timed"), true)?
+    s.play("""
+        [
+            {"t": 0.02, "type": "tap", "key": "chat-tab-transcript", "hold": 0.02},
+            {"t": 0.08, "type": "key", "name": "f", "ctrl": true},
+            {"t": 0.14, "type": "type", "text": "s"},
+            {"t": 0.20, "type": "tap", "key": "next", "hold": 0.02},
+            {"t": 0.26, "type": "type", "text": "t"}
+        ]
+        """)?
+    assert s.app.panels.transcript.find_query == "st"
+    assert s.app.panels.transcript.find_active_match == .Some(0u64)
+}
+
+test "shell pump with Channel(64): cut dispatch, success notice, localized error, refused, and undo" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock.Live, std.sys.SystemFs } {
+        let s = stage_with_transcript("es", .Some("deliv-timed"), false)?
+        let orders: std.sync.Channel<zonda_ui.Request> = std.sync.Channel.new(64u64)
+        defer std.sync.Channel.release(move orders)
+        let news: std.sync.Channel<zonda_ui.News> = std.sync.Channel.new(64u64)
+        defer std.sync.Channel.release(move news)
+        let win = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "U12-Pump", .Dark, .Headless { scale: .Scale1x })
+        defer win.close()
+
+        s.play("""
+            [
+                {"t": 0.02, "type": "tap", "key": "chat-tab-transcript", "hold": 0.02},
+                {"t": 0.08, "type": "tap", "key": "transcript-word-1", "hold": 0.02},
+                {"t": 0.14, "type": "tap", "key": "transcript-btn-cut", "hold": 0.02}
+            ]
+            """)?
+        assert s.app.panels.transcript.panel.is_cut_pending()
+        // Pump non-headless so pump dispatches without blocking for a real daemon response
+        s.app.desk.headless = false
+        let _ = s.app.pump(orders, news, mut win)
+        let req1 = orders.try_recv()
+        let .Ok(r1) = move req1 else { assert false; return }
+        assert r1.order is .Edit { .. }
+
+        // Deliver error answer -> localized Spanish error in panel, shell notice cleared
+        let _ = news.send(.Done {
+            id: r1.id,
+            outcome: .Err {
+                key: "tx-dispatch-failed",
+                reason: "transcript cut resolved to zero removable timeline ranges",
+            },
+        })
+        let _ = s.app.pump(orders, news, mut win)
+        assert !s.app.panels.transcript.panel.is_cut_pending()
+        assert s.app.desk.notice is .None
+        let .Some(err_text) = s.app.panels.transcript.panel.error() else { assert false; return }
+        assert err_text.contains("no hay nada que cortar")
+        s.scene.invalidate()
+        s.pass(0.1)
+
+        // Dispatch again and deliver Ok -> clears selection and sets localized applied notice
+        s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"transcript-btn-cut\", \"hold\": 0.02}]")?
+        let _ = s.app.pump(orders, news, mut win)
+        let .Ok(r2) = orders.try_recv() else { assert false; return }
+        let _ = news.send(.Done { id: r2.id, outcome: .Ok("{}") })
+        let _ = s.app.pump(orders, news, mut win)
+        assert !s.app.panels.transcript.panel.is_cut_pending()
+        assert s.app.panels.transcript.panel.selection() is .None
+        assert s.app.panels.transcript.panel.notice() == .Some(s.app.desk.say("transcript-cut-applied-notice"))
+        s.scene.invalidate()
+        s.pass(0.1)
+
+        // Dispatch Undo -> emits .Undo request
+        s.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"transcript-btn-undo\", \"hold\": 0.02}]")?
+        let _ = s.app.pump(orders, news, mut win)
+        let .Ok(r3) = orders.try_recv() else { assert false; return }
+        assert r3.order is .Undo
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live `zondad` WebSocket mirror sync + headless `probe` tests
+// ---------------------------------------------------------------------------
+
+priv struct LiveLab {
+    root: str
+    zondad: str
+}
+
+priv fn find_daemon_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" {
+        return .Some(bin.clone())
+    }
+    for near in ["../target/debug/zondad", "../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            let full = try std.sys.Fs.resolve(near)
+            if full is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn LiveLab.open(name: str) -> Option<LiveLab>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock }
+    fails { std.sys.IoError } {
+    let .Some(zondad) = find_daemon_bin() else {
+        std.sys.Stdio.eprintln("skipped, no zondad: set ZONDA_DAEMON_BIN")
+        return .None
+    }
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let root = std.path.join(base, "zonda-u12-$name-${std.sys.Clock.now()}")
+    std.sys.Fs.make_dir_all(root)?
+    .Some(LiveLab { root, zondad })
+}
+
+priv fn LiveLab.at(l: LiveLab, rel: str) -> str { std.path.join(l.root, rel) }
+
+priv fn LiveLab.paths(l: LiveLab) -> zonda.client.DaemonPaths {
+    zonda.client.DaemonPaths {
+        runtime_dir: l.at("runtime"),
+        config_dir: l.at("config"),
+        projects_dir: l.at("ZondaProjects"),
+        daemon_bin_override: .Some(l.zondad.clone()),
+    }
+}
+
+priv fn LiveLab.close(l: LiveLab) needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let info = try zonda.client.DiscoveryInfo.read_from_dir(l.at("runtime"))
+    if info is .Ok(at) {
+        let client = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+        if client is .Ok(c) { let _ = try c.shutdown() }
+    }
+    let _ = try std.sys.Fs.remove_tree(l.root)
+}
+
+priv fn seed_disk_transcript_project(
+    dir: str,
+    title: str,
+    transcript_id: str,
+    language: str,
+    words: [str],
+) -> (str, zonda.doc.Project, zonda.doc.TranscriptDocument)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let (project, doc) = build_timed_project_in_memory(title, transcript_id, language, words, zonda.time.ZERO)?
+    let saved_asset = zonda.doc.save_transcript_asset(dir, doc, .Some("$transcript_id.json"))?
+    project.transcripts.insert(saved_asset.id.clone(), move saved_asset)
+    let _ = zonda.doc.save_project_dir(dir, project)?
+    let canonical = std.sys.Fs.resolve(dir)?
+    (canonical, move project, move doc)
+}
+
+test "live zondad: transcript_doc, ReadOnlyMirror baseline, TranscriptCut and Undo WS sync" {
+    provide {
+        std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio,
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = LiveLab.open("ws-sync")? else { return }
+        defer lab.close()
+
+        let (proj_dir, initial_proj, initial_doc) = seed_disk_transcript_project(
+            lab.at("ZondaProjects/TranscriptSync"),
+            "Transcript Sync Studio",
+            "tr-en",
+            "en",
+            en_words(),
+        )?
+        let orig_dur = timeline_duration_of(initial_proj, "comp-reel")
+
+        let paths = lab.paths()
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        let open_body = "{\"path\":${zonda_ui.json_text(proj_dir)},\"config_dir\":${zonda_ui.json_text(paths.config_dir)}}"
+        let _ = client.call("/v1/projects/open", .Some(open_body))?
+
+        // 1. /v1/projects/transcript/doc returns exact doc, None for missing, Err for traversal
+        let req_ok = "{\"project_dir\":${zonda_ui.json_text(proj_dir)},\"transcript_id\":\"tr-en\"}"
+        let raw_ok = client.call("/v1/projects/transcript/doc", .Some(req_ok))?
+        let .Some(doc_json) = zonda.client.parse_transcript_doc_response(raw_ok)? else { assert false; return }
+        assert zonda.doc.TranscriptDocument.from_json_str(doc_json)? == initial_doc
+
+        let req_missing = "{\"project_dir\":${zonda_ui.json_text(proj_dir)},\"transcript_id\":\"tr-nonexistent\"}"
+        let raw_missing = client.call("/v1/projects/transcript/doc", .Some(req_missing))?
+        assert zonda.client.parse_transcript_doc_response(raw_missing)? is .None
+
+        let req_bad = "{\"project_dir\":${zonda_ui.json_text(proj_dir)},\"transcript_id\":\"../escape\"}"
+        assert (try client.call("/v1/projects/transcript/doc", .Some(req_bad))) is .Err(_)
+
+        // 2. Two independent ReadOnlyMirrors baseline transcript_docs
+        let mirror_a = zonda.client.ReadOnlyMirror.baseline(client, proj_dir)?
+        let mirror_b = zonda.client.ReadOnlyMirror.baseline(client, proj_dir)?
+        assert mirror_a.transcript_docs.len() == 1u64
+        let docs_a = decode_transcript_docs(mirror_a.transcript_docs)
+        assert docs_a.get_view("tr-en") == .Some(initial_doc)
+
+        let ws_a = client.connect_ws(.Some(proj_dir.clone()))?
+        defer ws_a.close()
+        let ws_b = client.connect_ws(.Some(proj_dir.clone()))?
+        defer ws_b.close()
+        assert ws_a.next_event(3_000u64)? is .Some(.Hello { .. })
+        assert ws_b.next_event(3_000u64)? is .Some(.Hello { .. })
+
+        // 3. Dispatch TranscriptCut (DeleteSpans words [1..=2]: 280ms removed)
+        let removed_dur = zonda.time.Ticks.from_millis(280i64)?
+        let cut_tx = build_transcript_cut_transaction(
+            initial_proj,
+            docs_a,
+            "comp-reel",
+            "tr-en",
+            .DeleteSpans,
+            WordSpanSelection.range(1u32, 2u32),
+            zonda.time.ZERO,
+            "Cut words 1..=2",
+        )?
+        let tx_body = "{\"project_dir\":${zonda_ui.json_text(proj_dir)},\"transaction\":${cut_tx.to_json_pretty()?}}"
+        let _ = client.call("/v1/projects/tx", .Some(tx_body))?
+
+        let .Some(ev_a) = ws_a.next_event(3_000u64)? else { assert false; return }
+        let .Some(ev_b) = ws_b.next_event(3_000u64)? else { assert false; return }
+        let _ = mirror_a.reconcile_ws_event(client, ev_a)?
+        let _ = mirror_b.reconcile_ws_event(client, ev_b)?
+
+        let expected_dur = orig_dur.checked_sub(removed_dur)?
+        let proj_a = zonda.doc.Project.from_json_str(mirror_a.project_json)?
+        let proj_b = zonda.doc.Project.from_json_str(mirror_b.project_json)?
+        assert timeline_duration_of(proj_a, "comp-reel") == expected_dur
+        assert timeline_duration_of(proj_b, "comp-reel") == expected_dur
+
+        let after_docs_a = decode_transcript_docs(mirror_a.transcript_docs)
+        let .Some(doc_a) = after_docs_a.get_view("tr-en") else { assert false; return }
+        let words_a: Vec<str> = [w.text.clone() for w in doc_a.words]
+        assert words_a == ["Build", "cuts", "with", "Zonda"]
+        assert doc_a.words[1].start == zonda.time.Ticks.from_millis(220i64)?
+        assert doc_a.words[3].end == zonda.time.Ticks.from_millis(660i64)?
+
+        // 4. Undo restores exact pre-cut timeline & 6 words live via WS
+        let undo_body = "{\"project_dir\":${zonda_ui.json_text(proj_dir)}}"
+        let _ = client.call("/v1/projects/undo", .Some(undo_body))?
+        let .Some(uev_a) = ws_a.next_event(3_000u64)? else { assert false; return }
+        let .Some(uev_b) = ws_b.next_event(3_000u64)? else { assert false; return }
+        let _ = mirror_a.reconcile_ws_event(client, uev_a)?
+        let _ = mirror_b.reconcile_ws_event(client, uev_b)?
+
+        assert timeline_duration_of(zonda.doc.Project.from_json_str(mirror_a.project_json)?, "comp-reel") == orig_dur
+        assert decode_transcript_docs(mirror_a.transcript_docs).get_view("tr-en") == .Some(initial_doc)
+        assert decode_transcript_docs(mirror_b.transcript_docs).get_view("tr-en") == .Some(initial_doc)
+    }
+}
+
+test "headless transcript viewer: seek, span cut, undo, and Spanish diacritics against live zondad" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot,
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(lab) = LiveLab.open("headless")? else { return }
+        defer lab.close()
+
+        let (en_dir, en_proj, en_doc) = seed_disk_transcript_project(
+            lab.at("ZondaProjects/TranscriptStudioEN"),
+            "Transcript Studio EN",
+            "tr-en",
+            "en",
+            en_words(),
+        )?
+        let orig_dur = timeline_duration_of(en_proj, "comp-reel")
+        let w2_start = en_doc.words[2].start
+        let removed_span = en_doc.words[2].end.checked_sub(en_doc.words[1].start)?
+
+        let (es_dir, _es_proj, es_doc) = seed_disk_transcript_project(
+            lab.at("ZondaProjects/TranscriptStudioES"),
+            "Estudio Transcripción ES",
+            "tr-es",
+            "es",
+            es_words(),
+        )?
+        let es_w3_start = es_doc.words[3].start
+
+        // Run 1: EN switch to Transcript tab, click word 2 -> seek playhead & verify marker
+        let seek_script = """
+            [
+                {"t": 0.04, "type": "tap", "key": "chat-tab-transcript", "hold": 0.02},
+                {"t": 0.12, "type": "tap", "key": "transcript-word-2", "hold": 0.02}
+            ]
+            """
+        std.sys.write_text(lab.at("seek_en.json"), seek_script)?
+        let plan1 = probe.Plan.parse([
+            "--script", lab.at("seek_en.json"),
+            "--tree", lab.at("en_seek.json"),
+            "--fps", "120",
+            "--at", "0.26",
+        ])?
+        assert zonda_ui.run_with(plan1, zonda_ui.LaunchConfig {
+            project: .Some(en_dir.clone()),
+            deliverable: .Some("deliv-timed"),
+            layout: .Some(.EditorFirst),
+            locale: .Some("en"),
+        }, lab.paths()) == 0u8
+        let t1 = probe.Tree.parse(std.sys.Fs.read_text(lab.at("en_seek.json"))?)?
+        assert t1.warnings == []
+        assert visible_text_of(t1, "transcript-live-playhead") == format_timecode(w2_start)
+        assert t1.find("transcript-state-summary") is .Some(e) && e.description == .Some(
+            format_transcript_tree_marker("tr-en", 6u32, .Some(WordSpanSelection.single(2u32)), .Some(w2_start), .DeleteSpans)
+        )
+
+        // Run 2: EN select word span [1..=2] and Cut -> 4 words remain live and on disk
+        let cut_script = """
+            [
+                {"t": 0.04, "type": "tap", "key": "chat-tab-transcript", "hold": 0.02},
+                {"t": 0.10, "type": "tap", "key": "transcript-word-1", "hold": 0.02},
+                {"t": 0.16, "type": "tap", "key": "transcript-btn-extend-span", "hold": 0.02},
+                {"t": 0.22, "type": "tap", "key": "transcript-word-2", "hold": 0.02},
+                {"t": 0.30, "type": "tap", "key": "transcript-btn-cut", "hold": 0.02}
+            ]
+            """
+        std.sys.write_text(lab.at("cut_en.json"), cut_script)?
+        let plan2 = probe.Plan.parse([
+            "--script", lab.at("cut_en.json"),
+            "--tree", lab.at("en_cut.json"),
+            "--fps", "120",
+            "--at", "0.48",
+        ])?
+        assert zonda_ui.run_with(plan2, zonda_ui.LaunchConfig {
+            project: .Some(en_dir.clone()),
+            deliverable: .Some("deliv-timed"),
+            layout: .Some(.EditorFirst),
+            locale: .Some("en"),
+        }, lab.paths()) == 0u8
+        let t2 = probe.Tree.parse(std.sys.Fs.read_text(lab.at("en_cut.json"))?)?
+        assert t2.warnings == []
+        assert t2.find("transcript-word-3") is .Some(_)
+        assert t2.find("transcript-word-4") is .None
+        assert t2.find("transcript-word-5") is .None
+        let expected_after: Vec<str> = ["Build", "cuts", "with", "Zonda"]
+        for i in 0u64..4u64 {
+            assert visible_text_of(t2, transcript_word_key(i.to_u32())).contains(expected_after[i])
+        }
+        let persisted_after = zonda.doc.load_project_dir(en_dir)?
+        assert timeline_duration_of(persisted_after, "comp-reel") == orig_dur.checked_sub(removed_span)?
+        let persisted_tr = zonda.doc.load_transcript_asset(en_dir, "assets/transcripts/tr-en.json")?
+        let persisted_words: Vec<str> = [w.text.clone() for w in persisted_tr.words]
+        assert persisted_words == expected_after
+
+        // Run 3: EN Undo from Transcript panel -> restores all 6 words & original duration
+        let undo_script = """
+            [
+                {"t": 0.04, "type": "tap", "key": "chat-tab-transcript", "hold": 0.02},
+                {"t": 0.12, "type": "tap", "key": "transcript-btn-undo", "hold": 0.02}
+            ]
+            """
+        std.sys.write_text(lab.at("undo_en.json"), undo_script)?
+        let plan3 = probe.Plan.parse([
+            "--script", lab.at("undo_en.json"),
+            "--tree", lab.at("en_undo.json"),
+            "--fps", "120",
+            "--at", "0.32",
+        ])?
+        assert zonda_ui.run_with(plan3, zonda_ui.LaunchConfig {
+            project: .Some(en_dir.clone()),
+            deliverable: .Some("deliv-timed"),
+            layout: .Some(.EditorFirst),
+            locale: .Some("en"),
+        }, lab.paths()) == 0u8
+        let t3 = probe.Tree.parse(std.sys.Fs.read_text(lab.at("en_undo.json"))?)?
+        assert t3.warnings == []
+        for i in 0u64..6u64 {
+            assert visible_text_of(t3, transcript_word_key(i.to_u32())).contains(en_words()[i])
+        }
+        assert timeline_duration_of(zonda.doc.load_project_dir(en_dir)?, "comp-reel") == orig_dur
+
+        // Run 4: ES Transcript tab preserves Spanish diacritics & seeks word 3
+        let es_script = """
+            [
+                {"t": 0.04, "type": "tap", "key": "chat-tab-transcript", "hold": 0.02},
+                {"t": 0.12, "type": "tap", "key": "transcript-word-3", "hold": 0.02}
+            ]
+            """
+        std.sys.write_text(lab.at("es.json"), es_script)?
+        let plan4 = probe.Plan.parse([
+            "--script", lab.at("es.json"),
+            "--tree", lab.at("es_out.json"),
+            "--fps", "120",
+            "--at", "0.28",
+        ])?
+        assert zonda_ui.run_with(plan4, zonda_ui.LaunchConfig {
+            project: .Some(es_dir.clone()),
+            deliverable: .Some("deliv-timed"),
+            layout: .Some(.EditorFirst),
+            locale: .Some("es"),
+        }, lab.paths()) == 0u8
+        let t4 = probe.Tree.parse(std.sys.Fs.read_text(lab.at("es_out.json"))?)?
+        assert t4.warnings == []
+        let cat = zonda.i18n.bundled()?
+        let es_tab_lbl = cat.lookup_exact_locale("es", "chat-tab-transcript") ?? ""
+        assert visible_text_of(t4, "chat-tab-transcript").contains(es_tab_lbl)
+        for i in 0u64..6u64 {
+            assert visible_text_of(t4, transcript_word_key(i.to_u32())).contains(es_words()[i])
+        }
+        assert visible_text_of(t4, "transcript-live-playhead") == format_timecode(es_w3_start)
+        assert t4.find("transcript-state-summary") is .Some(e) && e.description == .Some(
+            format_transcript_tree_marker("tr-es", 6u32, .Some(WordSpanSelection.single(3u32)), .Some(es_w3_start), .DeleteSpans)
+        )
+    }
+}
