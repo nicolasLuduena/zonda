@@ -10,7 +10,7 @@ There are three nested workspaces. Blood loads the whole workspace even when you
 
 | Folder | Holds | Run from there |
 |---|---|---|
-| `pkg/` | Pure packages, plus the harness programs (`compare`, `subject`). No C, no `ui` | `../tools/blood test`, `check`, `lint` |
+| `pkg/` | Pure packages, plus the harness programs (`compare`, `subject`) and vendored pure libs in `pkg/vendor/`. No C, no `ui` | `../tools/blood test`, `check`, `lint <pkg..>` (name our packages to skip vendored advice) |
 | `.` | Everything: `apps/` (window programs) and packages that call C | `tools/blood build APP.main -o out/APP`, `tools/blood test APP` (a bare `test` also runs 1,300 `ui` tests) |
 | `vendor/blood/` | Upstream's `ui` with our Linux host patch | `../../tools/blood test pkg/ui` |
 
