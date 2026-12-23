@@ -1,0 +1,710 @@
+/// Pure viewport math, static composition/page resolution, safe-zone preset resolution,
+/// and atomic AddPage/ReorderPage transaction builders.
+/// Ported from `crates/zonda-ui/src/viewport.rs`, `crates/zonda-ui/src/safe_zones.rs`,
+/// and `crates/zonda-ui/src/shell.rs`.
+namespace zonda_ui.panels.canvas
+
+/// Stable slot mark reserving the main GPU canvas viewport (matching Rust `CANVAS_VIEWPORT_SLOT`).
+pub const CANVAS_VIEWPORT_SLOT: u32 = 1
+
+/// Minimum finite viewport zoom multiplier permitted for canvas/guide projection.
+pub const MIN_VIEWPORT_ZOOM: f32 = 0.05
+
+/// Maximum finite viewport zoom multiplier permitted for canvas/guide projection.
+pub const MAX_VIEWPORT_ZOOM: f32 = 64.0
+
+/// Maximum pan offset in logical points.
+pub const MAX_PAN_PT: f32 = 16_384.0
+
+/// Height of the static slide strip dock in logical points (matching Rust `SLIDE_STRIP_H`).
+pub const SLIDE_STRIP_H: f32 = 104.0
+
+/// Height of the viewport info toolbar in logical points.
+pub const VIEWPORT_BAR_H: f32 = 36.0
+
+/// Height of the skipped-effects one-liner strip under the viewport stage.
+pub const SKIPPED_EFFECTS_BAR_H: f32 = 22.0
+
+/// Height of the safe-zone legend caption sitting inside the stage's top margin.
+pub const SAFE_ZONE_INDICATOR_H: f32 = 12.0
+
+/// Action-safe guide stroke color (`#00E5FF`).
+pub const RGB_ACTION_SAFE: u32 = 0x00E5FFu32
+
+/// Title-safe guide stroke color (`#FFD54F`).
+pub const RGB_TITLE_SAFE: u32 = 0xFFD54Fu32
+
+/// `Project.ext` namespace prefix for per-composition applied Platform Preset metadata.
+pub const PLATFORM_PRESET_EXT_NAMESPACE: str = "zonda.platform_preset"
+
+priv const MAX_FITTED_RECT_COORD: f32 = 1.0e18
+priv const DEFAULT_NEW_PAGE_WIDTH: u32 = 1080
+priv const DEFAULT_NEW_PAGE_HEIGHT: u32 = 1080
+priv const RECT_EPSILON: f32 = 1.0e-4
+
+/// Resolved active static composition and its ordered pages.
+pub struct ResolvedStaticComposition {
+    pub id: str
+    pub name: str
+    pub pages: Vec<zonda.doc.Page>
+}
+
+/// Cached pure evaluation of the active static `Page` at `t = 0`.
+@derive(Eq, Show)
+pub struct ActiveStaticCanvas {
+    pub project_dir: str
+    pub composition_id: str
+    pub composition_name: str
+    pub page_id: str
+    pub page_name: str
+    pub page_index: u64
+    pub page_count: u64
+    pub revision: u64
+    pub scene: zonda.doc.EvaluatedScene
+}
+
+/// Renderer-agnostic viewport draw parameters matching `zonda_render::ViewportDrawParams`.
+@derive(Copy, Eq, Show)
+pub struct ViewportDrawParams {
+    pub rect: [f32; 4]
+    pub origin: [f32; 2]
+    pub size: [u32; 2]
+    pub scissor: [u32; 4]
+    pub srgb_blend: bool
+    pub opacity: f32
+}
+
+/// Resolved safe-zone preset configuration for the active composition.
+@derive(Eq, Show)
+pub struct ResolvedSafeZonePreset {
+    pub preset_id: str
+    pub name: Option<str>
+    pub aspect_ratio: str
+    pub width: u32
+    pub height: u32
+    pub action_safe: [f32; 4]
+    pub title_safe: [f32; 4]
+    pub from_applied_preset: bool
+}
+
+/// Viewport pixel-space projections of the fitted canvas and its safe-zone rectangles.
+@derive(Copy, Eq, Show)
+pub struct ScaledSafeZoneOverlay {
+    pub canvas_rect: [f32; 4]
+    pub action_safe_px: [f32; 4]
+    pub title_safe_px: [f32; 4]
+}
+
+/// Resolves the active static `Composition` from `project` if one is active.
+///
+/// Priority (matching `crates/zonda-ui/src/viewport.rs`):
+/// 1. `selected_deliverable_id`'s composition (if present)
+/// 2. `selected_composition_id` (if present in `project.compositions`)
+/// 3. First deliverable's composition by sorted deliverable id (if present)
+/// 4. First composition in `project.compositions` by sorted composition id
+///
+/// Returns `.None` if the resolved composition is timed or the project has no compositions.
+pub fn resolve_active_static_composition(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+) -> Option<ResolvedStaticComposition> {
+    let comp_id: Option<str> = .None
+    if selected_deliverable_id is .Some(deliv_id) && project.deliverables.get_view(deliv_id) is .Some(deliv) {
+        comp_id = .Some(deliv.composition_id.clone())
+    }
+    if comp_id is .None && selected_composition_id is .Some(cid) && project.compositions.contains(cid) {
+        comp_id = .Some(cid.clone())
+    }
+    if comp_id is .None && zonda_ui.first_key(project.deliverables) is .Some(first_deliv_id)
+        && project.deliverables.get_view(first_deliv_id) is .Some(deliv) {
+        comp_id = .Some(deliv.composition_id.clone())
+    }
+    if comp_id is .None {
+        comp_id = zonda_ui.first_key(project.compositions)
+    }
+    let .Some(cid) = comp_id else { return .None }
+    let .Some(comp) = project.compositions.get_view(cid) else { return .None }
+    match comp.body {
+        .Static { pages } => .Some(ResolvedStaticComposition {
+            id: comp.id.clone(),
+            name: comp.name.clone(),
+            pages: pages.clone(),
+        }),
+        .Timed { .. } => .None,
+    }
+}
+
+/// Resolves the deliverable id to pass to `POST /v1/projects/render-frame` for `composition_id`.
+pub fn resolve_render_deliverable_id(
+    project: zonda.doc.Project,
+    selected_deliverable_id: Option<str>,
+    composition_id: str,
+) -> Option<str> {
+    if selected_deliverable_id is .Some(id) && project.deliverables.get_view(id) is .Some(d)
+        && d.composition_id == composition_id {
+        return .Some(id.clone())
+    }
+    let keys = project.deliverables.keys()
+    keys.sort()
+    for id in keys {
+        if project.deliverables.get_view(id) is .Some(d) && d.composition_id == composition_id {
+            return .Some(id.clone())
+        }
+    }
+    .None
+}
+
+/// Purely evaluates the active `Page` of the active static `Composition` at `t = 0`.
+pub fn evaluate_active_static_canvas(
+    project_dir: str,
+    project: zonda.doc.Project,
+    revision: u64,
+    selected_deliverable_id: Option<str>,
+    selected_composition_id: Option<str>,
+    selected_page_id: Option<str>,
+) -> Option<ActiveStaticCanvas> {
+    let .Some(resolved) = resolve_active_static_composition(project, selected_deliverable_id, selected_composition_id) else {
+        return .None
+    }
+    if resolved.pages.is_empty() { return .None }
+
+    let page_index: u64 = 0
+    if selected_page_id is .Some(pid) {
+        for i in 0..resolved.pages.len() {
+            if resolved.pages[i].id == pid {
+                page_index = i
+                break
+            }
+        }
+    }
+    if page_index >= resolved.pages.len() { return .None }
+    let page = resolved.pages[page_index].clone()
+    let eval_res = try zonda.doc.eval_static_composition_pages(project, resolved.id)
+    let .Ok(evaluated_pages) = move eval_res else { return .None }
+    if page_index >= evaluated_pages.len() { return .None }
+    let scene = evaluated_pages[page_index].clone()
+
+    .Some(ActiveStaticCanvas {
+        project_dir: project_dir.clone(),
+        composition_id: resolved.id,
+        composition_name: resolved.name,
+        page_id: page.id,
+        page_name: page.name,
+        page_index,
+        page_count: resolved.pages.len(),
+        revision,
+        scene,
+    })
+}
+
+/// Resolves the active static `Page` from the open mirror and `ActiveStaticCanvas`
+/// (matching `resolve_active_static_page` in `crates/zonda-ui/src/shell.rs`).
+pub fn resolve_active_static_page(
+    mirror: Option<zonda_ui.Mirror>,
+    active: Option<ActiveStaticCanvas>,
+    selected_deliverable_id: Option<str>,
+) -> Option<zonda.doc.Page> {
+    let .Some(m) = mirror else { return .None }
+    let .Some(a) = active else { return .None }
+    let .Some(resolved) = resolve_active_static_composition(
+        m.project,
+        selected_deliverable_id,
+        .Some(a.composition_id.clone()),
+    ) else { return .None }
+    if a.page_index >= resolved.pages.len() { return .None }
+    .Some(resolved.pages[a.page_index].clone())
+}
+
+/// Computes an integer-snapped, centered, aspect-ratio-preserving destination rectangle
+/// `[x, y, w, h]` for a `canvas_width x canvas_height` canvas fitted inside `slot_rect`.
+pub fn fit_canvas_rect_in_slot(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<[f32; 4]> {
+    fit_canvas_rect_in_slot_with_zoom_and_pan(slot_rect, canvas_width, canvas_height, 1.0, [0.0, 0.0])
+}
+
+/// Computes an aspect-ratio-preserving destination rectangle scaled by `zoom` and centered in `slot_rect`.
+pub fn fit_canvas_rect_in_slot_with_zoom(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+) -> Option<[f32; 4]> {
+    fit_canvas_rect_in_slot_with_zoom_and_pan(slot_rect, canvas_width, canvas_height, zoom, [0.0, 0.0])
+}
+
+/// Single-source viewport fit math matching `fit_canvas_rect_in_slot_with_zoom_and_pan` in
+/// `crates/zonda-ui/src/viewport.rs` bit-for-bit.
+pub fn fit_canvas_rect_in_slot_with_zoom_and_pan(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+) -> Option<[f32; 4]> {
+    if !std.f32.is_finite(zoom) || zoom <= 0.0 { return .None }
+    let pan_x = pan[0]
+    let pan_y = pan[1]
+    if !std.f32.is_finite(pan_x) || !std.f32.is_finite(pan_y) { return .None }
+    if canvas_width == 0 || canvas_height == 0 { return .None }
+    for i in 0u64..4 {
+        if !std.f32.is_finite(slot_rect[i]) { return .None }
+    }
+    let slot_x = slot_rect[0]
+    let slot_y = slot_rect[1]
+    let slot_w = slot_rect[2]
+    let slot_h = slot_rect[3]
+    if slot_w <= 0.0 || slot_h <= 0.0 { return .None }
+
+    let cw = canvas_width.to_f64()
+    let ch = canvas_height.to_f64()
+    let sw = slot_w.to_f64()
+    let sh = slot_h.to_f64()
+    let base_scale = std.num.min(sw / cw, sh / ch)
+    if !std.f64.is_finite(base_scale) || base_scale <= 0.0 { return .None }
+
+    let max_w = std.num.max(std.f64.floor(sw), 1.0)
+    let max_h = std.num.max(std.f64.floor(sh), 1.0)
+    let base_w = std.num.min(std.num.max(std.f64.floor(cw * base_scale), 1.0), max_w)
+    let base_h = std.num.min(std.num.max(std.f64.floor(ch * base_scale), 1.0), max_h)
+    let base_x = std.f64.floor(slot_x.to_f64() + (sw - base_w) * 0.5)
+    let base_y = std.f64.floor(slot_y.to_f64() + (sh - base_h) * 0.5)
+
+    let clamped_zoom = std.f32.clamp(zoom, MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    let is_unit_zoom = std.f32.abs(clamped_zoom - 1.0) <= 1.1920929e-7f32
+
+    let out: [f32; 4] = if is_unit_zoom && pan_x == 0.0 && pan_y == 0.0 {
+        [base_x.to_f32(), base_y.to_f32(), base_w.to_f32(), base_h.to_f32()]
+    } else {
+        let z = clamped_zoom.to_f64()
+        let fit_w = (base_w * z).to_f32()
+        let fit_h = (base_h * z).to_f32()
+        let fit_x = (base_x + base_w * 0.5 - fit_w.to_f64() * 0.5 + pan_x.to_f64()).to_f32()
+        let fit_y = (base_y + base_h * 0.5 - fit_h.to_f64() * 0.5 + pan_y.to_f64()).to_f32()
+        [fit_x, fit_y, fit_w, fit_h]
+    }
+
+    for i in 0u64..4 {
+        if !std.f32.is_finite(out[i]) || std.f32.abs(out[i]) > MAX_FITTED_RECT_COORD { return .None }
+    }
+    if out[2] <= 0.0 || out[3] <= 0.0 { return .None }
+    .Some(out)
+}
+
+/// Clamps `scissor = [x, y, w, h]` against `target_size = [w, h]`, returning `.None` if empty.
+pub fn clamp_scissor(scissor: [u32; 4], target_size: [u32; 2]) -> Option<[u32; 4]> {
+    let tw = target_size[0]
+    let th = target_size[1]
+    if tw == 0 || th == 0 { return .None }
+    let x = scissor[0]
+    let y = scissor[1]
+    let w = scissor[2]
+    let h = scissor[3]
+    if x >= tw || y >= th || w == 0 || h == 0 { return .None }
+    let cw = std.num.min(w, tw - x)
+    let ch = std.num.min(h, th - y)
+    if cw == 0 || ch == 0 { return .None }
+    .Some([x, y, cw, ch])
+}
+
+/// Builds validated `ViewportDrawParams` at unit zoom and zero pan.
+pub fn build_viewport_draw_params(
+    slot_rect: [f32; 4],
+    origin: [f32; 2],
+    target_size: [u32; 2],
+    scissor: [u32; 4],
+    srgb_blend: bool,
+    opacity: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<ViewportDrawParams> {
+    if !std.f32.is_finite(origin[0]) || !std.f32.is_finite(origin[1]) || !std.f32.is_finite(opacity) {
+        return .None
+    }
+    if target_size[0] == 0 || target_size[1] == 0 { return .None }
+    let .Some(_) = clamp_scissor(scissor, target_size) else { return .None }
+    let .Some(fitted) = fit_canvas_rect_in_slot(slot_rect, canvas_width, canvas_height) else {
+        return .None
+    }
+    .Some(ViewportDrawParams {
+        rect: fitted,
+        origin,
+        size: target_size,
+        scissor,
+        srgb_blend,
+        opacity: std.f32.clamp(opacity, 0.0, 1.0),
+    })
+}
+
+/// Builds validated `ViewportDrawParams` with explicit `zoom` and `pan`.
+pub fn build_viewport_draw_params_with_zoom_and_pan(
+    slot_rect: [f32; 4],
+    origin: [f32; 2],
+    target_size: [u32; 2],
+    scissor: [u32; 4],
+    srgb_blend: bool,
+    opacity: f32,
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    pan: [f32; 2],
+) -> Option<ViewportDrawParams> {
+    if !std.f32.is_finite(origin[0]) || !std.f32.is_finite(origin[1]) || !std.f32.is_finite(opacity) {
+        return .None
+    }
+    if target_size[0] == 0 || target_size[1] == 0 { return .None }
+    let .Some(_) = clamp_scissor(scissor, target_size) else { return .None }
+    let .Some(fitted) = fit_canvas_rect_in_slot_with_zoom_and_pan(
+        slot_rect,
+        canvas_width,
+        canvas_height,
+        zoom,
+        pan,
+    ) else { return .None }
+    .Some(ViewportDrawParams {
+        rect: fitted,
+        origin,
+        size: target_size,
+        scissor,
+        srgb_blend,
+        opacity: std.f32.clamp(opacity, 0.0, 1.0),
+    })
+}
+
+/// Generates the next deterministic, collision-free page identifier (`page-<n>`).
+pub fn next_unique_page_id(existing_pages: [zonda.doc.Page]) -> str {
+    let n: u64 = std.num.max(existing_pages.len + 1, 1)
+    loop {
+        let candidate = "page-$n"
+        let exists = for p in existing_pages {
+            if p.id == candidate { break true }
+        } else {
+            false
+        }
+        if !exists { return candidate }
+        n += 1
+    }
+}
+
+/// Builds an atomic `Command::AddPage` transaction JSON string appending a new `Page`
+/// to `composition_id`. Returns `(new_page_id, tx_json)` on success.
+pub fn build_add_page_tx_json(
+    composition_id: str,
+    existing_pages: [zonda.doc.Page],
+    active_page_index: u64,
+    new_page_name: str,
+    tx_label: str,
+) -> Option<(str, str)> {
+    if existing_pages.len >= zonda.doc.MAX_STATIC_PAGES { return .None }
+    if composition_id.trim().is_empty() || new_page_name.trim().is_empty() || tx_label.trim().is_empty() {
+        return .None
+    }
+    let width = DEFAULT_NEW_PAGE_WIDTH
+    let height = DEFAULT_NEW_PAGE_HEIGHT
+    if active_page_index < existing_pages.len {
+        width = existing_pages[active_page_index].width
+        height = existing_pages[active_page_index].height
+    } else if existing_pages.len > 0 {
+        width = existing_pages[0].width
+        height = existing_pages[0].height
+    }
+    let page_id = next_unique_page_id(existing_pages)
+    let page = zonda.doc.Page {
+        id: page_id.clone(),
+        name: new_page_name.clone(),
+        width,
+        height,
+        background: zonda.doc.ColorRgba.from_u8(30u8, 32u8, 40u8, 255u8),
+        layers: [],
+    }
+    if (try page.validate_structure()) is .Err(_) { return .None }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("label", tx_label)
+    w.key("commands")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "add_page")
+    w.field_str("composition_id", composition_id)
+    w.key("page")
+    zonda.doc.write_page(page, mut w)
+    w.field_null("index")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    .Some((page_id, w.finish()))
+}
+
+/// Builds an atomic `Command::ReorderPage` transaction JSON string moving `page_id` to `to_index`.
+pub fn build_reorder_page_tx_json(
+    composition_id: str,
+    existing_pages: [zonda.doc.Page],
+    page_id: str,
+    to_index: u64,
+    tx_label: str,
+) -> Option<str> {
+    if composition_id.trim().is_empty() || tx_label.trim().is_empty() { return .None }
+    let from_opt: Option<u64> = .None
+    for i in 0..existing_pages.len {
+        if existing_pages[i].id == page_id {
+            from_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(from_index) = from_opt else { return .None }
+    if to_index >= existing_pages.len || from_index == to_index { return .None }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("label", tx_label)
+    w.key("commands")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "reorder_page")
+    w.field_str("composition_id", composition_id)
+    w.field_str("page_id", page_id)
+    w.field_u64("to_index", to_index)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    .Some(w.finish())
+}
+
+// --- Safe-zone preset resolution (matching `crates/zonda-ui/src/safe_zones.rs`) ---
+
+priv fn gcd_u32(a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x == 0 { 1u32 } else { x }
+}
+
+/// Canonical standard 90% action-safe normalized rect.
+pub fn standard_action_safe() -> [f32; 4] { [0.05, 0.05, 0.90, 0.90] }
+
+/// Canonical standard 80% title-safe normalized rect.
+pub fn standard_title_safe() -> [f32; 4] { [0.10, 0.10, 0.80, 0.80] }
+
+/// Validates that a normalized safe-zone rectangle `[x, y, width, height]` stays within `[0.0, 1.0]`.
+pub fn is_valid_safe_rect(r: [f32; 4]) -> bool {
+    for i in 0u64..4 {
+        if !std.f32.is_finite(r[i]) { return false }
+    }
+    if r[0] < 0.0 || r[1] < 0.0 || r[2] <= 0.0 || r[3] <= 0.0 { return false }
+    if r[0] + r[2] > 1.0 + RECT_EPSILON || r[1] + r[3] > 1.0 + RECT_EPSILON { return false }
+    true
+}
+
+/// Infers a canonical aspect-ratio preset (`9:16`, `4:5`, `1:1`, `16:9`, or reduced `w:h`)
+/// with standard 90% action-safe and 80% title-safe rectangles.
+pub fn infer_preset_from_dimensions(canvas_width: u32, canvas_height: u32) -> Option<ResolvedSafeZonePreset> {
+    if canvas_width == 0 || canvas_height == 0 { return .None }
+    let g = gcd_u32(canvas_width, canvas_height)
+    let rw = canvas_width / g
+    let rh = canvas_height / g
+    let aspect_ratio = "$rw:$rh"
+    .Some(ResolvedSafeZonePreset {
+        preset_id: aspect_ratio.clone(),
+        name: .None,
+        aspect_ratio,
+        width: canvas_width,
+        height: canvas_height,
+        action_safe: standard_action_safe(),
+        title_safe: standard_title_safe(),
+        from_applied_preset: false,
+    })
+}
+
+priv fn parse_safe_rect_cursor(mut cur: std.json.Cursor) -> Option<[f32; 4]> {
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let w: Option<f32> = .None
+    let h: Option<f32> = .None
+    let parsed = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("x") {
+                if x is .Some(_) { return .None }
+                x = .Some(f.value.as_f64()?.to_f32())
+            } else if f.key_eq("y") {
+                if y is .Some(_) { return .None }
+                y = .Some(f.value.as_f64()?.to_f32())
+            } else if f.key_eq("width") {
+                if w is .Some(_) { return .None }
+                w = .Some(f.value.as_f64()?.to_f32())
+            } else if f.key_eq("height") {
+                if h is .Some(_) { return .None }
+                h = .Some(f.value.as_f64()?.to_f32())
+            } else {
+                return .None
+            }
+        }
+        true
+    }
+    if !(parsed is .Ok(true)) { return .None }
+    let (.Some(xv), .Some(yv), .Some(wv), .Some(hv)) = (x, y, w, h) else { return .None }
+    let rect = [xv, yv, wv, hv]
+    if !is_valid_safe_rect(rect) { return .None }
+    .Some(rect)
+}
+
+priv fn parse_applied_preset_json(raw: str) -> Option<ResolvedSafeZonePreset> {
+    if raw.len() > 64 * 1024 { return .None }
+    let cur = std.json.Cursor.new(raw)
+    let preset_id: Option<str> = .None
+    let name: Option<str> = .None
+    let aspect_ratio: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let action_safe: Option<[f32; 4]> = .None
+    let title_safe: Option<[f32; 4]> = .None
+    let saw_plugin_id = false
+    let saw_platforms = false
+    let saw_export_defaults = false
+
+    let parsed = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("preset_id") {
+                if preset_id is .Some(_) { return .None }
+                preset_id = .Some(f.value.as_str()?)
+            } else if f.key_eq("plugin_id") {
+                if saw_plugin_id { return .None }
+                let _ = f.value.as_str()?
+                saw_plugin_id = true
+            } else if f.key_eq("name") {
+                if name is .Some(_) { return .None }
+                name = .Some(f.value.as_str()?)
+            } else if f.key_eq("aspect_ratio") {
+                if aspect_ratio is .Some(_) { return .None }
+                aspect_ratio = .Some(f.value.as_str()?)
+            } else if f.key_eq("width") {
+                if width is .Some(_) { return .None }
+                let v = f.value.as_u64()?
+                if v == 0 || v > zonda.picture.MAX_CANVAS_DIMENSION.to_u64() { return .None }
+                width = .Some(v.to_u32())
+            } else if f.key_eq("height") {
+                if height is .Some(_) { return .None }
+                let v = f.value.as_u64()?
+                if v == 0 || v > zonda.picture.MAX_CANVAS_DIMENSION.to_u64() { return .None }
+                height = .Some(v.to_u32())
+            } else if f.key_eq("platforms") {
+                if saw_platforms { return .None }
+                let count: u64 = 0
+                while f.value.next_elem()? is .Some(item) {
+                    let _ = item.as_str()?
+                    count += 1
+                    if count > 32 { return .None }
+                }
+                saw_platforms = true
+            } else if f.key_eq("export_defaults") {
+                if saw_export_defaults { return .None }
+                let _ = f.value.raw()?
+                saw_export_defaults = true
+            } else if f.key_eq("safe_zones") {
+                if action_safe is .Some(_) { return .None }
+                while f.value.next_field()? is .Some(sf) {
+                    if sf.key_eq("action_safe") {
+                        if action_safe is .Some(_) { return .None }
+                        let sc = sf.value
+                        action_safe = parse_safe_rect_cursor(mut sc)
+                    } else if sf.key_eq("title_safe") {
+                        if title_safe is .Some(_) { return .None }
+                        let sc = sf.value
+                        title_safe = parse_safe_rect_cursor(mut sc)
+                    } else {
+                        return .None
+                    }
+                }
+            } else {
+                return .None
+            }
+        }
+        true
+    }
+    if !(parsed is .Ok(true)) { return .None }
+    let .Some(pid) = preset_id else { return .None }
+    let .Some(nm) = name else { return .None }
+    let .Some(ar) = aspect_ratio else { return .None }
+    let .Some(w) = width else { return .None }
+    let .Some(h) = height else { return .None }
+    let .Some(asafe) = action_safe else { return .None }
+    let .Some(tsafe) = title_safe else { return .None }
+    if !saw_plugin_id || !saw_platforms || !saw_export_defaults { return .None }
+    if pid.trim().is_empty() || ar.trim().is_empty() || ar.len() > 32 { return .None }
+    .Some(ResolvedSafeZonePreset {
+        preset_id: pid,
+        name: .Some(nm),
+        aspect_ratio: ar,
+        width: w,
+        height: h,
+        action_safe: asafe,
+        title_safe: tsafe,
+        from_applied_preset: true,
+    })
+}
+
+/// Resolves the active safe-zone preset for `composition_id`, preferring validated
+/// `Project.ext["zonda.platform_preset.<composition_id>"]` metadata when its dimensions match
+/// the active canvas and falling back to aspect-inferred 90% / 80% safe zones otherwise.
+pub fn resolve_composition_safe_zones(
+    project: zonda.doc.Project,
+    composition_id: str,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<ResolvedSafeZonePreset> {
+    let ext_key = "$PLATFORM_PRESET_EXT_NAMESPACE.$composition_id"
+    if project.ext.get_view(ext_key) is .Some(raw) {
+        if parse_applied_preset_json(raw) is .Some(applied)
+            && applied.width == canvas_width
+            && applied.height == canvas_height {
+            return .Some(applied)
+        }
+    }
+    infer_preset_from_dimensions(canvas_width, canvas_height)
+}
+
+/// Projects a normalized safe-zone rect `[x, y, w, h]` into viewport coordinates relative to `fitted_canvas_rect`.
+pub fn project_safe_rect_to_viewport(norm: [f32; 4], fitted_canvas_rect: [f32; 4]) -> Option<[f32; 4]> {
+    if !is_valid_safe_rect(norm) { return .None }
+    for i in 0u64..4 {
+        if !std.f32.is_finite(fitted_canvas_rect[i]) { return .None }
+    }
+    if fitted_canvas_rect[2] <= 0.0 || fitted_canvas_rect[3] <= 0.0 { return .None }
+    let px = fitted_canvas_rect[0].to_f64() + norm[0].to_f64() * fitted_canvas_rect[2].to_f64()
+    let py = fitted_canvas_rect[1].to_f64() + norm[1].to_f64() * fitted_canvas_rect[3].to_f64()
+    let pw = norm[2].to_f64() * fitted_canvas_rect[2].to_f64()
+    let ph = norm[3].to_f64() * fitted_canvas_rect[3].to_f64()
+    let out = [px.to_f32(), py.to_f32(), pw.to_f32(), ph.to_f32()]
+    for i in 0u64..4 {
+        if !std.f32.is_finite(out[i]) || std.f32.abs(out[i]) > MAX_FITTED_RECT_COORD { return .None }
+    }
+    if out[2] <= 0.0 || out[3] <= 0.0 { return .None }
+    .Some(out)
+}
+
+/// Projects the fitted canvas and its action-safe / title-safe rectangles into viewport coordinates.
+pub fn compute_scaled_safe_zones(
+    slot_rect: [f32; 4],
+    canvas_width: u32,
+    canvas_height: u32,
+    zoom: f32,
+    preset: ResolvedSafeZonePreset,
+) -> Option<ScaledSafeZoneOverlay> {
+    let .Some(canvas_rect) = fit_canvas_rect_in_slot_with_zoom(slot_rect, canvas_width, canvas_height, zoom) else {
+        return .None
+    }
+    let .Some(action_safe_px) = project_safe_rect_to_viewport(preset.action_safe, canvas_rect) else {
+        return .None
+    }
+    let .Some(title_safe_px) = project_safe_rect_to_viewport(preset.title_safe, canvas_rect) else {
+        return .None
+    }
+    .Some(ScaledSafeZoneOverlay { canvas_rect, action_safe_px, title_safe_px })
+}

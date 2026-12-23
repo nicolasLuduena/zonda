@@ -1,0 +1,315 @@
+/// Daemon `POST /v1/projects/render-frame` request/response codec, RFC 4648 base64 decoder,
+/// and disk image-refresh / unusable-image resilience cache.
+///
+/// Pictures come from the daemon's `POST /v1/projects/render-frame` endpoint until R5 is wired
+/// directly into the UI.
+namespace zonda_ui.panels.canvas
+
+/// Structured target decoded from `RenderFrameResult.target`.
+@derive(Copy, Eq, Show)
+pub enum RenderTargetKind {
+    Page(u64)
+    Tick(i64)
+}
+
+/// Strict representation of `POST /v1/projects/render-frame` JSON reply (`RenderFrameResult`).
+@derive(Eq, Show)
+pub struct RenderFrameReply {
+    pub project_dir: str
+    pub deliverable_id: str
+    pub composition_id: str
+    pub target: RenderTargetKind
+    pub show_safe_zones: bool
+    pub width: u32
+    pub height: u32
+    pub relative_path: str
+    pub output_path: str
+    pub mime_type: str
+    pub png_bytes: u64
+    pub sha256: str
+    pub png_base64: Option<str>
+}
+
+/// Builds the strict JSON request body for a static page `POST /v1/projects/render-frame` call.
+pub fn build_render_frame_page_body(
+    project_dir: str,
+    deliverable_id: str,
+    page_index: u64,
+    show_safe_zones: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("deliverable_id", deliverable_id)
+    w.key("target")
+    w.begin_object()
+    w.field_str("kind", "page")
+    w.field_u64("page_index", page_index)
+    w.end_object()
+    w.field_bool("show_safe_zones", show_safe_zones)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the strict JSON request body for a timed tick `POST /v1/projects/render-frame` call.
+pub fn build_render_frame_tick_body(
+    project_dir: str,
+    deliverable_id: str,
+    ticks: i64,
+    show_safe_zones: bool,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("deliverable_id", deliverable_id)
+    w.key("target")
+    w.begin_object()
+    w.field_str("kind", "tick")
+    w.field_i64("ticks", ticks)
+    w.end_object()
+    w.field_bool("show_safe_zones", show_safe_zones)
+    w.end_object()
+    w.finish()
+}
+
+priv fn parse_render_target_cursor(mut cur: std.json.Cursor) -> Result<RenderTargetKind, str> {
+    let kind: Option<str> = .None
+    let page_index: Option<u64> = .None
+    let ticks: Option<i64> = .None
+    let ok = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("kind") {
+                if kind is .Some(_) { return .Err("duplicate target field `kind`") }
+                kind = .Some(f.value.as_str()?)
+            } else if f.key_eq("page_index") {
+                if page_index is .Some(_) { return .Err("duplicate target field `page_index`") }
+                page_index = .Some(f.value.as_u64()?)
+            } else if f.key_eq("ticks") {
+                if ticks is .Some(_) { return .Err("duplicate target field `ticks`") }
+                ticks = .Some(f.value.as_i64()?)
+            } else {
+                return .Err("unknown target field")
+            }
+        }
+        true
+    }
+    if !(ok is .Ok(true)) { return .Err("malformed render-frame target") }
+    match kind {
+        .Some("page") => {
+            if ticks is .Some(_) { return .Err("unexpected `ticks` in page target") }
+            let .Some(idx) = page_index else { return .Err("missing `page_index` in page target") }
+            .Ok(.Page(idx))
+        }
+        .Some("tick") => {
+            if page_index is .Some(_) { return .Err("unexpected `page_index` in tick target") }
+            let .Some(t) = ticks else { return .Err("missing `ticks` in tick target") }
+            .Ok(.Tick(t))
+        }
+        _ => .Err("invalid render-frame target kind"),
+    }
+}
+
+/// Strictly decodes `POST /v1/projects/render-frame` JSON reply, rejecting unknown, duplicate,
+/// or missing required fields and invalid dimensions or MIME types.
+pub fn parse_render_frame_reply(body: str) -> Result<RenderFrameReply, str> {
+    let cur = std.json.Cursor.new(body)
+    let project_dir: Option<str> = .None
+    let deliverable_id: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let target: Option<RenderTargetKind> = .None
+    let show_safe_zones: Option<bool> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let relative_path: Option<str> = .None
+    let output_path: Option<str> = .None
+    let mime_type: Option<str> = .None
+    let png_bytes: Option<u64> = .None
+    let sha256: Option<str> = .None
+    let png_base64: Option<str> = .None
+    let saw_png_base64 = false
+    let saw_diagnostics = false
+
+    let ok = try {
+        while cur.next_field()? is .Some(f) {
+            if f.key_eq("project_dir") {
+                if project_dir is .Some(_) { return .Err("duplicate field `project_dir`") }
+                project_dir = .Some(f.value.as_str()?)
+            } else if f.key_eq("deliverable_id") {
+                if deliverable_id is .Some(_) { return .Err("duplicate field `deliverable_id`") }
+                deliverable_id = .Some(f.value.as_str()?)
+            } else if f.key_eq("composition_id") {
+                if composition_id is .Some(_) { return .Err("duplicate field `composition_id`") }
+                composition_id = .Some(f.value.as_str()?)
+            } else if f.key_eq("target") {
+                if target is .Some(_) { return .Err("duplicate field `target`") }
+                let tc = f.value
+                match parse_render_target_cursor(mut tc) {
+                    .Ok(t) => target = .Some(t)
+                    .Err(e) => return .Err(e)
+                }
+            } else if f.key_eq("show_safe_zones") {
+                if show_safe_zones is .Some(_) { return .Err("duplicate field `show_safe_zones`") }
+                show_safe_zones = .Some(f.value.as_bool()?)
+            } else if f.key_eq("width") {
+                if width is .Some(_) { return .Err("duplicate field `width`") }
+                let v = f.value.as_u64()?
+                if v == 0 || v > zonda.picture.MAX_CANVAS_DIMENSION.to_u64() {
+                    return .Err("invalid render-frame width")
+                }
+                width = .Some(v.to_u32())
+            } else if f.key_eq("height") {
+                if height is .Some(_) { return .Err("duplicate field `height`") }
+                let v = f.value.as_u64()?
+                if v == 0 || v > zonda.picture.MAX_CANVAS_DIMENSION.to_u64() {
+                    return .Err("invalid render-frame height")
+                }
+                height = .Some(v.to_u32())
+            } else if f.key_eq("relative_path") {
+                if relative_path is .Some(_) { return .Err("duplicate field `relative_path`") }
+                relative_path = .Some(f.value.as_str()?)
+            } else if f.key_eq("output_path") {
+                if output_path is .Some(_) { return .Err("duplicate field `output_path`") }
+                output_path = .Some(f.value.as_str()?)
+            } else if f.key_eq("mime_type") {
+                if mime_type is .Some(_) { return .Err("duplicate field `mime_type`") }
+                mime_type = .Some(f.value.as_str()?)
+            } else if f.key_eq("png_bytes") {
+                if png_bytes is .Some(_) { return .Err("duplicate field `png_bytes`") }
+                png_bytes = .Some(f.value.as_u64()?)
+            } else if f.key_eq("sha256") {
+                if sha256 is .Some(_) { return .Err("duplicate field `sha256`") }
+                sha256 = .Some(f.value.as_str()?)
+            } else if f.key_eq("png_base64") {
+                if saw_png_base64 { return .Err("duplicate field `png_base64`") }
+                saw_png_base64 = true
+                let vk = f.value.kind()?
+                if vk is .Null {
+                    png_base64 = .None
+                } else {
+                    png_base64 = .Some(f.value.as_str()?)
+                }
+            } else if f.key_eq("diagnostics") {
+                if saw_diagnostics { return .Err("duplicate field `diagnostics`") }
+                saw_diagnostics = true
+                while f.value.next_elem()? is .Some(item) {
+                    let _ = item.raw()?
+                }
+            } else {
+                return .Err("unknown field in render-frame reply")
+            }
+        }
+        true
+    }
+    if !(ok is .Ok(true)) { return .Err("malformed render-frame JSON reply") }
+
+    let .Some(pdir) = project_dir else { return .Err("missing field `project_dir`") }
+    let .Some(did) = deliverable_id else { return .Err("missing field `deliverable_id`") }
+    let .Some(cid) = composition_id else { return .Err("missing field `composition_id`") }
+    let .Some(tgt) = target else { return .Err("missing field `target`") }
+    let .Some(sz) = show_safe_zones else { return .Err("missing field `show_safe_zones`") }
+    let .Some(w) = width else { return .Err("missing field `width`") }
+    let .Some(h) = height else { return .Err("missing field `height`") }
+    let .Some(rpath) = relative_path else { return .Err("missing field `relative_path`") }
+    let .Some(opath) = output_path else { return .Err("missing field `output_path`") }
+    let .Some(mime) = mime_type else { return .Err("missing field `mime_type`") }
+    let .Some(pbytes) = png_bytes else { return .Err("missing field `png_bytes`") }
+    let .Some(sha) = sha256 else { return .Err("missing field `sha256`") }
+
+    if mime != "image/png" { return .Err("unsupported render-frame mime_type `$mime`") }
+    if pbytes == 0 { return .Err("empty render-frame png_bytes") }
+    if sha.len() != 64 { return .Err("invalid render-frame sha256") }
+
+    .Ok(RenderFrameReply {
+        project_dir: pdir,
+        deliverable_id: did,
+        composition_id: cid,
+        target: tgt,
+        show_safe_zones: sz,
+        width: w,
+        height: h,
+        relative_path: rpath,
+        output_path: opath,
+        mime_type: mime,
+        png_bytes: pbytes,
+        sha256: sha,
+        png_base64,
+    })
+}
+
+priv fn base64_val(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' { (b - 'A').to_i32() }
+    else if b >= 'a' && b <= 'z' { (b - 'a').to_i32() + 26 }
+    else if b >= '0' && b <= '9' { (b - '0').to_i32() + 52 }
+    else if b == '+' { 62 }
+    else if b == '/' { 63 }
+    else { -1 }
+}
+
+/// Strict RFC 4648 standard base64 decoder.
+pub fn decode_base64_standard(input: str) -> Result<Vec<u8>, str> {
+    let n = input.len()
+    if n == 0 { return .Ok([]) }
+    if (n % 4) != 0 { return .Err("invalid base64 length") }
+    let out: Vec<u8> = Vec.with_capacity((n / 4) * 3)
+    let i: u64 = 0
+    while i < n {
+        let b0 = input.byte(i)
+        let b1 = input.byte(i + 1)
+        let b2 = input.byte(i + 2)
+        let b3 = input.byte(i + 3)
+        let v0 = base64_val(b0)
+        let v1 = base64_val(b1)
+        if v0 < 0 || v1 < 0 { return .Err("invalid base64 character") }
+        let is_last = i + 4 == n
+        if b2 == '=' {
+            if !is_last || b3 != '=' { return .Err("invalid base64 padding") }
+            if (v1 & 0x0F) != 0 { return .Err("non-canonical base64 padding bits") }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+        } else if b3 == '=' {
+            if !is_last { return .Err("invalid base64 padding") }
+            let v2 = base64_val(b2)
+            if v2 < 0 { return .Err("invalid base64 character") }
+            if (v2 & 0x03) != 0 { return .Err("non-canonical base64 padding bits") }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push((((v1 & 0x0F) << 4) | (v2 >> 2)).to_u8())
+        } else {
+            let v2 = base64_val(b2)
+            let v3 = base64_val(b3)
+            if v2 < 0 || v3 < 0 { return .Err("invalid base64 character") }
+            out.push(((v0 << 2) | (v1 >> 4)).to_u8())
+            out.push((((v1 & 0x0F) << 4) | (v2 >> 2)).to_u8())
+            out.push((((v2 & 0x03) << 6) | v3).to_u8())
+        }
+        i += 4
+    }
+    .Ok(move out)
+}
+
+/// Decodes and validates a rendered PNG reply into an `RgbaImageBuffer`, checking
+/// dimensions and SHA-256 integrity.
+pub fn decode_render_frame_png(reply: RenderFrameReply) -> Result<zonda.picture.RgbaImageBuffer, str> {
+    let .Some(b64) = reply.png_base64 else {
+        return .Err("render-frame reply omitted inline png_base64")
+    }
+    let bytes = match decode_base64_standard(b64) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    if bytes.len() != reply.png_bytes {
+        return .Err("render-frame png_bytes length mismatch")
+    }
+    let computed_sha = zonda.doc.sha256_bytes(bytes.view_of())
+    if computed_sha != reply.sha256 {
+        return .Err("render-frame sha256 mismatch")
+    }
+    let decoded = try zonda.picture.decode_png_bytes(bytes.view_of())
+    let buf = match move decoded {
+        .Ok(img) => img,
+        .Err(e) => return .Err("$e"),
+    }
+    if buf.width != reply.width || buf.height != reply.height {
+        return .Err("render-frame decoded dimensions mismatch")
+    }
+    .Ok(move buf)
+}
+

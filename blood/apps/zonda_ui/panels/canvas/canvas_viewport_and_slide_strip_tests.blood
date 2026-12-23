@@ -1,0 +1,617 @@
+/// Translated from `crates/zonda-ui/tests/acceptance_canvas_viewport_and_slide_strip.rs`,
+/// `crates/zonda-ui/src/viewport.rs` unit tests, built-in effects gate (#209), and
+/// `POST /v1/projects/render-frame` strict decoding tests.
+namespace zonda_ui.panels.canvas
+
+priv const CAROUSEL_JSON: str = """
+{
+  "schema_version": 1,
+  "title": "Launch Carousel",
+  "created_at": "2026-12-15T00:00:00Z",
+  "updated_at": "2026-12-15T00:00:00Z",
+  "compositions": {
+    "comp-carousel": {
+      "id": "comp-carousel",
+      "name": "Launch Deck",
+      "body": {
+        "kind": "static",
+        "pages": [
+          {"id": "page-1", "name": "Hero Slide", "width": 320, "height": 240, "background": {"r": 0.094, "g": 0.141, "b": 0.212, "a": 1.0}, "layers": []},
+          {"id": "page-2", "name": "Product Grid", "width": 320, "height": 240, "background": {"r": 0.290, "g": 0.145, "b": 0.094, "a": 1.0}, "layers": []},
+          {"id": "page-3", "name": "Call to Action", "width": 320, "height": 240, "background": {"r": 0.071, "g": 0.212, "b": 0.173, "a": 1.0}, "layers": []}
+        ]
+      }
+    }
+  },
+  "deliverables": {
+    "deliv-carousel": {
+      "id": "deliv-carousel",
+      "name": "Carousel Pack",
+      "composition_id": "comp-carousel",
+      "format": "png",
+      "width": 320,
+      "height": 240
+    }
+  }
+}
+"""
+
+priv const BUILTIN_COLOR_GRADE_WGSL: str = "\nstruct EffectUniforms {\n    control: vec4<f32>,\n    resolution: vec4<f32>,\n    p0: vec4<f32>,\n    p1: vec4<f32>,\n    p2: vec4<f32>,\n    p3: vec4<f32>,\n}\n\n@group(0) @binding(0)\nvar<uniform> params: EffectUniforms;\n\n@group(1) @binding(0)\nvar input_tex: texture_2d<f32>;\n\n@group(1) @binding(1)\nvar input_sampler: sampler;\n\nfn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {\n    let lo = c / 12.92;\n    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));\n    return select(hi, lo, c <= vec3<f32>(0.04045));\n}\n\n@fragment\nfn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let texel = textureSample(input_tex, input_sampler, uv);\n    let brightness = params.p1.x;\n    let contrast = params.p1.y;\n    let saturation = params.p1.z;\n    let tint_strength = clamp(params.p1.w, 0.0, 1.0);\n\n    var rgb = texel.rgb + vec3<f32>(brightness);\n    rgb = (rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5);\n    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));\n    rgb = mix(vec3<f32>(luma), rgb, saturation);\n    rgb = mix(rgb, rgb * params.p0.rgb, tint_strength);\n    let rgb_srgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));\n    let alpha = clamp(texel.a * params.control.y, 0.0, 1.0);\n    let out_rgb = select(srgb_to_linear(rgb_srgb), rgb_srgb, params.control.z > 0.5);\n    return vec4<f32>(out_rgb * alpha, alpha);\n}\n"
+
+priv fn make_stage_with_json(json: str, dir: str, locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let cfg = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.EditorFirst) }
+    let shell = zonda_ui.Shell.new(cfg, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let proj = zonda.doc.Project.from_json_str(json)?
+    let m = zonda_ui.Mirror {
+        project_dir: dir.clone(),
+        revision: 0,
+        can_undo: false,
+        can_redo: false,
+        project: move proj,
+        project_json: json.clone(),
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: dir.clone(), title: "Launch Carousel" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: [],
+    }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage
+}
+
+priv fn collect_all_texts(t: probe.Tree) -> str {
+    let parts: Vec<str> = []
+    for e in t.elements {
+        parts.push("${e.text ?? ""}\n${e.label ?? ""}\n${e.help ?? ""}")
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn encode_b64_for_test(bytes: [u8]) -> str {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = Vec.with_capacity(((bytes.len + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1 < bytes.len
+        let has2 = i + 2 < bytes.len
+        let b1: u32 = if has1 { bytes[i + 1].to_u32() } else { 0u32 }
+        let b2: u32 = if has2 { bytes[i + 2].to_u32() } else { 0u32 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        out.push(alphabet[((triple >> 18) & 0x3F).to_u64()])
+        out.push(alphabet[((triple >> 12) & 0x3F).to_u64()])
+        out.push(if has1 { alphabet[((triple >> 6) & 0x3F).to_u64()] } else { '=' })
+        out.push(if has2 { alphabet[(triple & 0x3F).to_u64()] } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- Pure viewport math tests (from `crates/zonda-ui/src/viewport.rs`) ---
+
+test "fit_canvas_rect preserves aspect ratio and centers" {
+    let .Some(fitted) = fit_canvas_rect_in_slot([100.0, 50.0, 800.0, 400.0], 1080u32, 1080u32) else { assert false; return }
+    assert fitted == [300.0, 50.0, 400.0, 400.0]
+
+    let .Some(tall) = fit_canvas_rect_in_slot([20.0, 40.0, 300.0, 600.0], 1920u32, 1080u32) else { assert false; return }
+    assert tall[0] == 20.0
+    assert tall[2] == 300.0
+    assert tall[3] == 168.0
+    assert tall[1] == 256.0
+}
+
+test "build_viewport_draw_params honors origin, scissor, srgb_blend, zoom, and pan" {
+    let .Some(params) = build_viewport_draw_params(
+        [120.0, 80.0, 400.0, 300.0],
+        [100.0, 60.0],
+        [440u32, 340u32],
+        [10u32, 10u32, 420u32, 320u32],
+        true,
+        0.85,
+        400u32,
+        300u32,
+    ) else { assert false; return }
+    assert params.rect == [120.0, 80.0, 400.0, 300.0]
+    assert params.origin == [100.0, 60.0]
+    assert params.size == [440u32, 340u32]
+    assert params.scissor == [10u32, 10u32, 420u32, 320u32]
+    assert params.srgb_blend
+    assert std.f32.abs(params.opacity - 0.85) < 1.0e-6
+
+    // Fully clipped scissor must return None
+    assert build_viewport_draw_params(
+        [0.0, 0.0, 200.0, 200.0],
+        [0.0, 0.0],
+        [200u32, 200u32],
+        [250u32, 0u32, 50u32, 50u32],
+        false,
+        1.0,
+        200u32,
+        200u32,
+    ) is .None
+
+    // NaN slot rect safely returns None
+    assert build_viewport_draw_params(
+        [std.f32.NAN, 0.0, 200.0, 200.0],
+        [0.0, 0.0],
+        [200u32, 200u32],
+        [0u32, 0u32, 200u32, 200u32],
+        true,
+        1.0,
+        320u32,
+        240u32,
+    ) is .None
+
+    // Zoom & pan match fit_canvas_rect_in_slot_with_zoom_and_pan bit-for-bit
+    let slot = [120.0f32, 80.0, 600.0, 400.0]
+    let zoom = 1.75f32
+    let pan = [42.5f32, -18.25]
+    let .Some(zp) = build_viewport_draw_params_with_zoom_and_pan(
+        slot, [0.0, 0.0], [1280u32, 720u32], [0u32, 0u32, 1280u32, 720u32], true, 1.0, 1080u32, 1350u32, zoom, pan
+    ) else { assert false; return }
+    let .Some(direct) = fit_canvas_rect_in_slot_with_zoom_and_pan(slot, 1080u32, 1350u32, zoom, pan) else { assert false; return }
+    assert zp.rect == direct
+
+    let unit1 = fit_canvas_rect_in_slot(slot, 1080u32, 1350u32)
+    let unit2 = fit_canvas_rect_in_slot_with_zoom_and_pan(slot, 1080u32, 1350u32, 1.0, [0.0, 0.0])
+    assert unit1 == unit2
+}
+
+test "next_unique_page_id and add/reorder page transaction builders" {
+    let proj = zonda.doc.Project.from_json_str(CAROUSEL_JSON)?
+    let .Some(resolved) = resolve_active_static_composition(proj, .Some("deliv-carousel"), .None) else { assert false; return }
+    assert resolved.id == "comp-carousel" && resolved.pages.len() == 3
+    assert next_unique_page_id(resolved.pages.view_of()) == "page-4"
+
+    let .Some((new_id, add_tx)) = build_add_page_tx_json("comp-carousel", resolved.pages.view_of(), 0, "Slide 4", "Add page") else { assert false; return }
+    assert new_id == "page-4"
+    assert add_tx.contains("\"type\":\"add_page\"")
+    assert add_tx.contains("\"composition_id\":\"comp-carousel\"")
+    assert add_tx.contains("\"id\":\"page-4\"")
+    assert add_tx.contains("\"name\":\"Slide 4\"")
+    assert add_tx.contains("\"width\":320") && add_tx.contains("\"height\":240")
+
+    let .Some(re_tx) = build_reorder_page_tx_json("comp-carousel", resolved.pages.view_of(), "page-3", 0, "Reorder page") else { assert false; return }
+    assert re_tx.contains("\"type\":\"reorder_page\"")
+    assert re_tx.contains("\"page_id\":\"page-3\"")
+    assert re_tx.contains("\"to_index\":0")
+
+    // Invalid / no-op reorders return None
+    assert build_reorder_page_tx_json("comp-carousel", resolved.pages.view_of(), "page-1", 0, "Reorder") is .None
+    assert build_reorder_page_tx_json("comp-carousel", resolved.pages.view_of(), "page-1", 99, "Reorder") is .None
+    assert build_reorder_page_tx_json("comp-carousel", resolved.pages.view_of(), "missing", 0, "Reorder") is .None
+}
+
+test "fluent slide strip and viewport keys localized in en and es" {
+    let catalog = zonda.i18n.bundled()?
+    let plain_keys = [
+        "pane-canvas-static-title",
+        "pane-canvas-static-subtitle",
+        "viewport-static-badge",
+        "viewport-gpu-aria-label",
+        "slide-strip-heading",
+        "slide-strip-add-page",
+        "slide-strip-add-page-tooltip",
+        "slide-strip-move-left",
+        "slide-strip-move-left-tooltip",
+        "slide-strip-move-right",
+        "slide-strip-move-right-tooltip",
+        "slide-strip-tx-add-page",
+        "slide-strip-tx-reorder-page",
+        "viewport-safe-zones-toggle",
+        "viewport-safe-zones-toggle-tooltip",
+        "viewport-safe-zones-toggle-aria",
+        "viewport-safe-zones-action-label",
+        "viewport-safe-zones-title-label",
+    ]
+    let en_vals: Vec<str> = []
+    for key in plain_keys {
+        let val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert !val.is_empty() && val != key
+        assert !val.contains("\u{2068}") && !val.contains("\u{2069}")
+        en_vals.push(val)
+    }
+
+    let pos_args = zonda.i18n.Args.new()
+    pos_args.number("index", 2)
+    pos_args.number("total", 4)
+    assert catalog.format_key("viewport-page-position", pos_args) == "Page 2 / 4"
+
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", 3)
+    assert catalog.format_key("slide-strip-page-count", count_args) == "3 pages"
+
+    let name_args = zonda.i18n.Args.new()
+    name_args.number("index", 4)
+    assert catalog.format_key("slide-strip-default-page-name", name_args) == "Slide 4"
+
+    catalog.set_locale("es")?
+    for i in 0..plain_keys.len() {
+        let key = plain_keys[i]
+        let es_val = catalog.format_key(key, zonda.i18n.Args.new())
+        assert !es_val.is_empty() && es_val != key
+        assert !es_val.contains("\u{2068}") && !es_val.contains("\u{2069}")
+        assert es_val != en_vals[i]
+    }
+    assert catalog.format_key("viewport-page-position", pos_args) == "Página 2 / 4"
+    assert catalog.format_key("slide-strip-page-count", count_args) == "3 páginas"
+    assert catalog.format_key("slide-strip-default-page-name", name_args) == "Diapositiva 4"
+}
+
+test "safe-zone preset resolution infers aspect ratio and validates applied preset metadata" {
+    assert infer_preset_from_dimensions(1080u32, 1920u32) is .Some(p) && p.aspect_ratio == "9:16"
+    assert infer_preset_from_dimensions(1080u32, 1350u32) is .Some(p) && p.aspect_ratio == "4:5"
+    assert infer_preset_from_dimensions(1080u32, 1080u32) is .Some(p) && p.aspect_ratio == "1:1"
+    assert infer_preset_from_dimensions(1920u32, 1080u32) is .Some(p) && p.aspect_ratio == "16:9"
+    assert infer_preset_from_dimensions(640u32, 480u32) is .Some(p) && p.aspect_ratio == "4:3"
+    assert infer_preset_from_dimensions(0u32, 100u32) is .None
+
+    let proj = zonda.doc.Project.from_json_str(CAROUSEL_JSON)?
+    let .Some(inferred) = resolve_composition_safe_zones(proj, "comp-carousel", 320u32, 240u32) else { assert false; return }
+    assert inferred.aspect_ratio == "4:3" && !inferred.from_applied_preset
+
+    // Valid applied preset matching dimensions wins over inferred aspect
+    proj.ext.insert(
+        "zonda.platform_preset.comp-carousel",
+        "{\"preset_id\":\"ig-feed\",\"plugin_id\":\"zonda.builtin\",\"name\":\"IG Feed\",\"aspect_ratio\":\"4:3 Custom\",\"width\":320,\"height\":240,\"platforms\":[\"instagram\"],\"export_defaults\":{\"format\":\"png\",\"frame_rate\":{\"num\":30,\"den\":1}},\"safe_zones\":{\"action_safe\":{\"x\":0.05,\"y\":0.05,\"width\":0.9,\"height\":0.9},\"title_safe\":{\"x\":0.1,\"y\":0.1,\"width\":0.8,\"height\":0.8}}}",
+    )
+    let .Some(applied) = resolve_composition_safe_zones(proj, "comp-carousel", 320u32, 240u32) else { assert false; return }
+    assert applied.from_applied_preset && applied.aspect_ratio == "4:3 Custom"
+
+    // Stale applied preset with mismatched dimensions falls back to inferred aspect
+    let .Some(stale_fallback) = resolve_composition_safe_zones(proj, "comp-carousel", 1080u32, 1350u32) else { assert false; return }
+    assert !stale_fallback.from_applied_preset && stale_fallback.aspect_ratio == "4:5"
+}
+
+test "built-in shader gate checks recomputed inline SHA-256 + kind and names skipped custom effects" {
+    // 1. All 6 canonical digests match with their exact ShaderKind, and fail with swapped kind
+    assert classify_builtin_digest(BUILTIN_COLOR_GRADE_SHA256, .Filter) == .Some(.ColorGrade)
+    assert classify_builtin_digest(BUILTIN_VIGNETTE_SHA256, .Filter) == .Some(.Vignette)
+    assert classify_builtin_digest(BUILTIN_CROSSFADE_SHA256, .Transition) == .Some(.Crossfade)
+    assert classify_builtin_digest(BUILTIN_WIPE_HORIZONTAL_SHA256, .Transition) == .Some(.WipeHorizontal)
+    assert classify_builtin_digest(BUILTIN_CROSSFADE_LEGACY_020_SHA256, .Transition) == .Some(.Crossfade)
+    assert classify_builtin_digest(BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256, .Transition) == .Some(.WipeHorizontal)
+    // Swapped kind must NEVER be classified as built-in
+    assert classify_builtin_digest(BUILTIN_COLOR_GRADE_SHA256, .Transition) is .None
+    assert classify_builtin_digest(BUILTIN_CROSSFADE_SHA256, .Filter) is .None
+
+    // 2. Spoofed stored sha256 or built-in id with non-builtin WGSL is rejected
+    let spoofed = zonda.doc.ShaderAsset {
+        id: "color-grade",
+        name: "Spoofed Grade",
+        kind: .Filter,
+        source: .Inline { wgsl: "@fragment fn fs_filter() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }" },
+        sha256: .Some(BUILTIN_COLOR_GRADE_SHA256),
+        params: [],
+    }
+    assert !is_builtin_shader(spoofed)
+
+    // 3. File-backed shader is NEVER built-in, even with a built-in sha256
+    let file_backed = zonda.doc.ShaderAsset {
+        id: "vignette",
+        name: "File Vignette",
+        kind: .Filter,
+        source: .AssetFile { path: "plugins/vignette.wgsl" },
+        sha256: .Some(BUILTIN_VIGNETTE_SHA256),
+        params: [],
+    }
+    assert !is_builtin_shader(file_backed)
+
+    // 4. Genuine inline built-in Color grade WGSL IS built-in (recomputed SHA-256 matches)
+    let genuine = zonda.doc.ShaderAsset {
+        id: "my-custom-id",
+        name: "Color Grade",
+        kind: .Filter,
+        source: .Inline { wgsl: BUILTIN_COLOR_GRADE_WGSL },
+        sha256: .None,
+        params: [],
+    }
+    assert is_builtin_shader(genuine)
+
+    // 5. Skipped-effects detector reports only custom/file-backed enabled filters on visible layers
+    let proj = zonda.doc.Project.from_json_str(CAROUSEL_JSON)?
+    let shape_layer = zonda.doc.Layer {
+        id: "layer-box",
+        name: "Box",
+        visible: true,
+        locked: false,
+        opacity: 1.0,
+        transform: zonda.doc.Transform2D.identity(),
+        content: .Shape(zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 100.0, height: 100.0, corner_radius: 0.0 },
+            fill: .Solid(zonda.doc.ColorRgba.from_u8(200u8, 100u8, 50u8, 255u8)),
+            stroke: .None,
+        }),
+    }
+    if proj.compositions.get_view("comp-carousel") is .Some(comp) {
+        let ps = comp.pages()
+        ps[0].layers.push(move shape_layer)
+        let cid = comp.id.clone()
+        let cname = comp.name.clone()
+        proj.compositions.insert("comp-carousel", zonda.doc.Composition { id: cid, name: cname, body: .Static { pages: move ps } })
+    }
+    let ext = zonda.doc.AppliedShaderEffectsExt.default()
+    ext.shaders.insert("my-custom-id", genuine)
+    let custom_wgsl = "\nstruct EffectUniforms {\n    control: vec4<f32>,\n    resolution: vec4<f32>,\n    p0: vec4<f32>,\n    p1: vec4<f32>,\n    p2: vec4<f32>,\n    p3: vec4<f32>,\n}\n@group(0) @binding(0) var<uniform> params: EffectUniforms;\n@group(1) @binding(0) var input_tex: texture_2d<f32>;\n@group(1) @binding(1) var input_sampler: sampler;\n@fragment\nfn fs_filter(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {\n    let texel = textureSample(input_tex, input_sampler, uv);\n    return vec4<f32>(texel.rgb * params.control.y, texel.a);\n}\n"
+    ext.shaders.insert("glitch-fx", zonda.doc.ShaderAsset {
+        id: "glitch-fx",
+        name: "VHS Glitch",
+        kind: .Filter,
+        source: .Inline { wgsl: custom_wgsl },
+        sha256: .None,
+        params: [],
+    })
+    ext.shaders.insert("file-fx", zonda.doc.ShaderAsset {
+        id: "file-fx",
+        name: "Film Grain",
+        kind: .Filter,
+        source: .AssetFile { path: "plugins/grain.wgsl" },
+        sha256: .None,
+        params: [],
+    })
+    let by_layer: Map<str, Vec<zonda.doc.ShaderFilterBinding>> = Map.new()
+    by_layer.insert("layer-box", [
+        zonda.doc.ShaderFilterBinding { id: "b1", shader_id: "my-custom-id", enabled: true, params: Map.new() },
+        zonda.doc.ShaderFilterBinding { id: "b2", shader_id: "glitch-fx", enabled: true, params: Map.new() },
+        zonda.doc.ShaderFilterBinding { id: "b3", shader_id: "file-fx", enabled: true, params: Map.new() },
+    ])
+    let by_page: Map<str, Map<str, Vec<zonda.doc.ShaderFilterBinding>>> = Map.new()
+    by_page.insert("page-1", move by_layer)
+    ext.layer_filters.insert("comp-carousel", move by_page)
+    zonda.doc.write_shader_effects_ext(mut proj, ext)?
+
+    let skipped = skipped_effect_names_for_active(proj, "comp-carousel", .Some("page-1"))
+    assert skipped == ["VHS Glitch", "Film Grain"]
+    assert format_skipped_effects_line(skipped.view_of(), "en") == "Effects not drawn: VHS Glitch, Film Grain"
+    assert format_skipped_effects_line(skipped.view_of(), "es") == "Efectos personalizados sin dibujar: VHS Glitch, Film Grain"
+    assert skipped_effect_names_for_active(proj, "comp-carousel", .Some("page-2")) == []
+}
+
+test "render-frame strict JSON decoding, base64 integrity, and keep-last-good on error" {
+    let pixels: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+    let img = zonda.picture.RgbaImageBuffer.new(2u32, 2u32, move pixels)?
+    let png = zonda.picture.encode_png_bytes(img)?
+    let sha = zonda.doc.sha256_bytes(png.view_of())
+    let b64 = encode_b64_for_test(png.view_of())
+
+    let valid_json = "{\"project_dir\":\"/p\",\"deliverable_id\":\"deliv-carousel\",\"composition_id\":\"comp-carousel\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":false,\"width\":2,\"height\":2,\"relative_path\":\".zonda/cache/qa/f.png\",\"output_path\":\"/p/.zonda/cache/qa/f.png\",\"mime_type\":\"image/png\",\"png_bytes\":${png.len()},\"sha256\":\"$sha\",\"png_base64\":\"$b64\",\"diagnostics\":[]}"
+    let parsed = parse_render_frame_reply(valid_json)
+    assert parsed is .Ok(_)
+    if parsed is .Ok(rep) {
+        let dec = decode_render_frame_png(rep)
+        assert dec is .Ok(buf) && buf.width == 2 && buf.height == 2 && buf.pixels[0] == 255u8
+    }
+
+    // Unknown field is strictly rejected
+    let unknown_field = "{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"composition_id\":\"c\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":false,\"width\":2,\"height\":2,\"relative_path\":\"a\",\"output_path\":\"b\",\"mime_type\":\"image/png\",\"png_bytes\":1,\"sha256\":\"$sha\",\"extra\":1}"
+    assert parse_render_frame_reply(unknown_field) is .Err(_)
+
+    // Non-PNG mime type is rejected
+    let wrong_mime = "{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"composition_id\":\"c\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":false,\"width\":2,\"height\":2,\"relative_path\":\"a\",\"output_path\":\"b\",\"mime_type\":\"image/jpeg\",\"png_bytes\":1,\"sha256\":\"$sha\"}"
+    assert parse_render_frame_reply(wrong_mime) is .Err(_)
+
+    // Panel keeps last good picture if a later refresh returns an error or corrupted base64
+    let stage = make_stage_with_json(CAROUSEL_JSON, "/p")?
+    let out = zonda_ui.Out.new()
+    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame", result: .Ok(valid_json) }, stage.app.desk, mut out)
+    assert stage.app.panels.canvas.frame_buffer is .Some(b) && b.width == 2 && stage.app.panels.canvas.dirty_upload
+
+    hear(mut stage.app.panels.canvas, .Answer { tag: "canvas-render-frame", result: .Err("daemon busy") }, stage.app.desk, mut out)
+    assert stage.app.panels.canvas.frame_buffer is .Some(b) && b.width == 2
+    assert stage.app.panels.canvas.frame_error is .Some(_)
+}
+
+test "headless stage: static viewport, slide strip, page switch, add/reorder, safe zones, zoom, and ES locale" {
+    let stage = make_stage_with_json(CAROUSEL_JSON, "/projects/LaunchCarousel")?
+    let tree = stage.tree()
+    assert tree.warnings == []
+
+    // Static composition hides video transport and shows canvas viewport + slide strip
+    assert tree.find("slot-video-transport") is .None
+    for key in [
+        "canvas-viewport-bar",
+        "canvas-viewport-bar-left",
+        "canvas-active-deliverable-badge",
+        "canvas-active-composition-name",
+        "canvas-viewport-bar-right",
+        "canvas-page-position-pill",
+        "canvas-dimensions-pill",
+        "btn-viewport-safe-zones",
+        "slot-canvas-viewport-surface",
+        "canvas-gpu-viewport",
+        "slot-slide-strip",
+        "slide-strip-header",
+        "slide-strip-header-left",
+        "slide-strip-page-count",
+        "slide-strip-actions",
+        "btn-slide-move-left",
+        "btn-slide-move-right",
+        "btn-slide-add-page",
+        "slide-strip-cards",
+        "slide-card-page-1",
+        "slide-card-page-2",
+        "slide-card-page-3",
+    ] {
+        assert tree.find(key) is .Some(_)
+    }
+    assert stage.get("slide-card-page-1")?.selected
+    assert !stage.get("slide-card-page-2")?.selected
+    assert !stage.get("btn-slide-move-left")?.focusable
+    assert stage.get("btn-slide-move-right")?.focusable
+    assert stage.get("canvas-gpu-viewport")?.help == .Some("Static · t = 0")
+    assert stage.get("canvas-page-position-pill")?.text == .Some("Page 1 / 3")
+    assert stage.get("canvas-dimensions-pill")?.text == .Some("320 × 240")
+    assert stage.get("slide-strip-page-count")?.text == .Some("3 pages")
+    assert tree.find("canvas-skipped-effects-strip") is .None
+
+    // Tap slide-card-page-2 -> selects page-2, updates position pill and reorder button states
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"slide-card-page-2\", \"hold\": 0.02}]")?
+    assert stage.get("slide-card-page-2")?.selected
+    assert !stage.get("slide-card-page-1")?.selected
+    assert stage.get("canvas-page-position-pill")?.text == .Some("Page 2 / 3")
+    assert stage.get("btn-slide-move-left")?.focusable
+    assert stage.get("btn-slide-move-right")?.focusable
+
+    // Tap btn-slide-add-page -> emits AddPage transaction errand for page-4
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"btn-slide-add-page\", \"hold\": 0.02}]")?
+    assert stage.app.errands.len() == 1
+    assert stage.app.errands[0].ask is .Edit { transaction, .. } && transaction.contains("\"type\":\"add_page\"") && transaction.contains("\"id\":\"page-4\"")
+
+    // Tap btn-slide-move-left -> emits ReorderPage transaction errand moving page-2 to index 0
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"btn-slide-move-left\", \"hold\": 0.02}]")?
+    assert stage.app.errands.len() == 1
+    assert stage.app.errands[0].ask is .Edit { transaction, .. } && transaction.contains("\"type\":\"reorder_page\"") && transaction.contains("\"page_id\":\"page-2\"") && transaction.contains("\"to_index\":0")
+
+    // Tap btn-viewport-safe-zones -> shows safe-zone overlay legend and dispatches render-frame
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"btn-viewport-safe-zones\", \"hold\": 0.02}]")?
+    assert stage.get("btn-viewport-safe-zones")?.selected
+    assert stage.tree().find("canvas-safe-zone-overlay") is .Some(_)
+    assert stage.tree().find("viewport-safe-zone-indicator") is .Some(_)
+    assert collect_all_texts(stage.tree()).contains("4:3 Safe Zones")
+    assert stage.app.errands.len() == 1
+    assert stage.app.errands[0].ask is .Call { route: "/v1/projects/render-frame", body: .Some(b), .. } && b.contains("\"show_safe_zones\":true")
+
+    // Zoom with Ctrl+= and reset with canvas-zoom-reset-btn
+    stage.play("[{\"t\": 0.04, \"type\": \"key\", \"name\": \"=\", \"ctrl\": true}]")?
+    assert stage.get("canvas-zoom-readout")?.text == .Some("125%")
+    assert stage.tree().find("canvas-zoom-reset-btn") is .Some(_)
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"canvas-zoom-reset-btn\", \"hold\": 0.02}]")?
+    assert stage.tree().find("canvas-zoom-readout") is .None
+
+    // Switch to Spanish -> verifies all canvas & slide strip labels localize
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"locale-btn-es\", \"hold\": 0.02}]")?
+    let es_tree = stage.tree()
+    assert es_tree.warnings == []
+    let es_all = collect_all_texts(es_tree)
+    assert es_all.contains("TIRA DE DIAPOSITIVAS")
+    assert es_all.contains("Añadir página")
+    assert es_all.contains("Estática · t = 0")
+    assert es_all.contains("Página 2 / 3")
+    assert es_all.contains("3 páginas")
+    assert es_all.contains("Zonas seguras 4:3")
+}
+
+test "skipped custom effects one-liner renders under canvas in EN and ES" {
+    let stage = make_stage_with_json(CAROUSEL_JSON, "/projects/CustomFx")?
+    stage.app.panels.canvas.skipped_effects = ["VHS Glitch", "Film Grain"]
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    assert stage.tree().warnings == []
+    assert stage.get("canvas-skipped-effects-text")?.text == .Some("Effects not drawn: VHS Glitch, Film Grain")
+
+    stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"locale-btn-es\", \"hold\": 0.02}]")?
+    assert stage.get("canvas-skipped-effects-text")?.text == .Some("Efectos personalizados sin dibujar: VHS Glitch, Film Grain")
+}
+
+priv fn live_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/debug/zondad", "../target/release/zondad", "../../target/debug/zondad", "../../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            let whole = try std.sys.Fs.resolve(near)
+            if whole is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+test "live daemon e2e: render-frame, slide strip add page, reorder page, and OOB rejection" {
+    let sample_rf = build_render_frame_page_body("/tmp/p", "deliv-carousel", 0, true)
+    assert sample_rf.contains("\"kind\":\"page\"") && sample_rf.contains("\"show_safe_zones\":true")
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        let .Some(zondad) = live_zondad_bin() else {
+            std.sys.Stdio.eprintln("skipped live canvas daemon test: set ZONDA_DAEMON_BIN")
+            return
+        }
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-live-${std.sys.Clock.now()}")
+        let runtime_dir = std.path.join(root, "runtime")
+        let config_dir = std.path.join(root, "config")
+        let projects_dir = std.path.join(root, "ZondaProjects")
+        let proj_dir = std.path.join(projects_dir, "StaticDeck")
+        std.sys.Fs.make_dir_all(proj_dir)?
+        defer {
+            let info = try zonda.client.DiscoveryInfo.read_from_dir(runtime_dir)
+            if info is .Ok(at) {
+                let cli = try zonda.client.DaemonClient.from_endpoint("127.0.0.1:${at.port}", at.token)
+                if cli is .Ok(c) { let _ = try c.shutdown() }
+            }
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        std.sys.write_text(std.path.join(proj_dir, "zonda.json"), CAROUSEL_JSON)?
+        let canonical = std.sys.Fs.resolve(proj_dir)?
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone(),
+            config_dir: config_dir.clone(),
+            projects_dir: projects_dir.clone(),
+            daemon_bin_override: .Some(zondad.clone()),
+        }
+
+        // Run real headless shell: add page (page-4) then move page-4 left into index 2
+        let script_path = std.path.join(root, "edit-pages.json")
+        let tree_path = std.path.join(root, "edit-tree.json")
+        std.sys.write_text(
+            script_path,
+            "[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-slide-add-page\", \"hold\": 0.02}, {\"t\": 0.25, \"type\": \"tap\", \"key\": \"btn-slide-move-left\", \"hold\": 0.02}]",
+        )?
+        let plan = probe.Plan.parse(["--script", script_path, "--tree", tree_path.clone(), "--fps", "120", "--at", "0.50"])?
+        let launch = zonda_ui.LaunchConfig {
+            project: .Some(canonical.clone()),
+            layout: .Some(.EditorFirst),
+            locale: .Some("en"),
+        }
+        let code = zonda_ui.run_shell(probe.Plan {
+            rest: [
+                "--runtime-dir", runtime_dir.clone(),
+                "--config-dir", config_dir.clone(),
+                "--projects-dir", projects_dir.clone(),
+                "--project", canonical.clone(),
+                "--layout", "editor-first",
+                "--locale", "en",
+            ],
+            ..plan
+        })
+        let _ = launch
+        let _ = paths
+        assert code == 0u8
+        let tree = probe.Tree.parse(std.sys.Fs.read_text(tree_path)?)?
+        assert tree.warnings == []
+        assert tree.find("slide-card-page-4") is .Some(e) && e.selected
+
+        // Verify persisted revision == 2 and exact page order ["page-1", "page-2", "page-4", "page-3"]
+        let info = zonda.client.DiscoveryInfo.read_from_dir(runtime_dir)?
+        let client = zonda.client.DaemonClient.from_endpoint("127.0.0.1:${info.port}", info.token)?
+        let mirror = zonda.client.ReadOnlyMirror.baseline(client, canonical)?
+        assert mirror.revision == 2
+        let proj = zonda.doc.Project.from_json_str(mirror.project_json)?
+        let .Some(resolved) = resolve_active_static_composition(proj, .Some("deliv-carousel"), .None) else { assert false; return }
+        let ids: Vec<str> = [p.id.clone() for p in resolved.pages]
+        assert ids == ["page-1", "page-2", "page-4", "page-3"]
+
+        // Verify POST /v1/projects/render-frame returns a strict, decodable PNG
+        let rf_body = build_render_frame_page_body(canonical, "deliv-carousel", 0, false)
+        let rf_reply_raw = client.call("/v1/projects/render-frame", .Some(rf_body))?
+        let parsed_rf = parse_render_frame_reply(rf_reply_raw)
+        assert parsed_rf is .Ok(_)
+        if parsed_rf is .Ok(rep) {
+            let dec = decode_render_frame_png(rep)
+            assert dec is .Ok(buf) && buf.width == 320 && buf.height == 240
+        }
+
+        // Verify out-of-bounds ReorderPage is rejected by zondad
+        let bad_tx = "{\"project_dir\":${zonda_ui.json_text(canonical)},\"transaction\":{\"label\":\"Invalid OOB reorder\",\"commands\":[{\"type\":\"reorder_page\",\"composition_id\":\"comp-carousel\",\"page_id\":\"page-1\",\"to_index\":99}]}}"
+        assert (try client.call("/v1/projects/tx", .Some(bad_tx))) is .Err(_)
+    }
+}

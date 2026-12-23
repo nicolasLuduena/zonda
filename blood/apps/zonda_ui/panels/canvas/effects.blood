@@ -1,0 +1,176 @@
+/// Built-in effects classifier and skipped-effects one-liner for the canvas footer.
+///
+/// A shader is built-in ONLY when its source is `inline` and the freshly computed SHA-256
+/// of that inline WGSL text (never trusting stored `sha256` or `id`) matches one of the
+/// 6 canonical digests with the exact matching `ShaderKind`. File-backed shaders are never built-in.
+/// Custom/unsupported effects remain intact in `zonda.json` (#209) and are named in one line
+/// under the canvas.
+namespace zonda_ui.panels.canvas
+
+/// Exact SHA-256 of the built-in `color-grade` (`filter`) inline WGSL shader.
+pub const BUILTIN_COLOR_GRADE_SHA256: str =
+    "79d7636d8184d2f2f934a2ed9aff75b90642d1bb9adf982ee495848d05559268"
+
+/// Exact SHA-256 of the built-in `vignette` (`filter`) inline WGSL shader.
+pub const BUILTIN_VIGNETTE_SHA256: str =
+    "1adb23626d4ceb9335a12af4e64ae32aa9feb77eccb3525d3546e7e6a7fe77d9"
+
+/// Exact SHA-256 of the current built-in `crossfade` (`transition`) inline WGSL shader.
+pub const BUILTIN_CROSSFADE_SHA256: str =
+    "3c352ee1d738cb7fb810656ecbac3a083b39440f74aaf681b43ff5ea4332f7db"
+
+/// Exact SHA-256 of the current built-in `wipe-horizontal` (`transition`) inline WGSL shader.
+pub const BUILTIN_WIPE_HORIZONTAL_SHA256: str =
+    "8babb1375d47b6289e9db2b6a3b1749908474cf4c48d30cadadf0de3a4adce11"
+
+/// Exact SHA-256 of the Zonda 0.2.0/0.3.0 `crossfade` (`transition`) inline WGSL shader.
+pub const BUILTIN_CROSSFADE_LEGACY_020_SHA256: str =
+    "bd4d7b389cf12883ade85621050eedd6afa813d3a876889fd7abd71854049e5a"
+
+/// Exact SHA-256 of the Zonda 0.2.0/0.3.0 `wipe-horizontal` (`transition`) inline WGSL shader.
+pub const BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256: str =
+    "43d441f6c23e3dc843eaca977cf783029e0b807d7d9bdcbbbab2431bc9973535"
+
+/// Canonical built-in visual effect recognized by Zonda's renderer.
+@derive(Copy, Eq, Show)
+pub enum BuiltinEffectKind {
+    ColorGrade
+    Vignette
+    Crossfade
+    WipeHorizontal
+}
+
+/// Matches a freshly computed SHA-256 hex digest and `ShaderKind` against the 6-entry built-in table.
+pub fn classify_builtin_digest(sha256: str, kind: zonda.doc.ShaderKind) -> Option<BuiltinEffectKind> {
+    match kind {
+        .Filter => {
+            if sha256 == BUILTIN_COLOR_GRADE_SHA256 {
+                .Some(.ColorGrade)
+            } else if sha256 == BUILTIN_VIGNETTE_SHA256 {
+                .Some(.Vignette)
+            } else {
+                .None
+            }
+        }
+        .Transition => {
+            if sha256 == BUILTIN_CROSSFADE_SHA256 || sha256 == BUILTIN_CROSSFADE_LEGACY_020_SHA256 {
+                .Some(.Crossfade)
+            } else if sha256 == BUILTIN_WIPE_HORIZONTAL_SHA256 || sha256 == BUILTIN_WIPE_HORIZONTAL_LEGACY_020_SHA256 {
+                .Some(.WipeHorizontal)
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `asset` is one of the 6 built-in inline WGSL shaders with matching `kind`.
+/// Never trusts `asset.sha256` or `asset.id`; file-backed shaders always return `false`.
+pub fn is_builtin_shader(asset: zonda.doc.ShaderAsset) -> bool {
+    match asset.source {
+        .AssetFile { .. } => false,
+        .Inline { wgsl } => {
+            let digest = zonda.doc.sha256_bytes(std.bytes.of_str(wgsl).view_of())
+            classify_builtin_digest(digest, asset.kind) is .Some(_)
+        }
+    }
+}
+
+priv fn push_unique_name(mut out: Vec<str>, name: str) {
+    let trimmed = name.trim()
+    if trimmed.is_empty() { return }
+    for existing in out {
+        if existing == trimmed { return }
+    }
+    out.push("${trimmed}")
+}
+
+priv fn skipped_display_name(ext: zonda.doc.AppliedShaderEffectsExt, shader_id: str) -> Option<str> {
+    match ext.shaders.get_view(shader_id) {
+        .Some(asset) => {
+            if is_builtin_shader(asset) {
+                .None
+            } else if !asset.name.trim().is_empty() {
+                .Some(asset.name.clone())
+            } else {
+                .Some(shader_id.clone())
+            }
+        }
+        .None => .Some(shader_id.clone()),
+    }
+}
+
+/// Collects the deterministic, deduplicated display names of custom/unsupported effects
+/// bound to the active static page (or active timed composition when `page_id` is `.None`).
+pub fn skipped_effect_names_for_active(
+    project: zonda.doc.Project,
+    composition_id: str,
+    page_id: Option<str>,
+) -> Vec<str> {
+    let ext_res = try zonda.doc.read_shader_effects_ext(project)
+    let .Ok(.Some(ext)) = move ext_res else { return [] }
+    let names: Vec<str> = []
+
+    match page_id {
+        .Some(pid) => {
+            // Walk visible layers on the active page in painter's order so names appear predictably.
+            let .Some(comp) = project.compositions.get_view(composition_id) else { return names }
+            let .Some(page) = comp.page(pid) else { return names }
+            let .Some(comp_pages) = ext.layer_filters.get_view(composition_id) else { return names }
+            let .Some(page_layers) = comp_pages.get_view(pid) else { return names }
+            for layer in page.layers {
+                if !layer.visible { continue }
+                let .Some(bindings) = page_layers.get_view(layer.id) else { continue }
+                for binding in bindings.view_of() {
+                    if !binding.enabled { continue }
+                    if skipped_display_name(ext, binding.shader_id) is .Some(label) {
+                        push_unique_name(mut names, label)
+                    }
+                }
+            }
+        }
+        .None => {
+            // Timed composition: inspect enabled clip filters and transitions on this composition.
+            if ext.clip_filters.get_view(composition_id) is .Some(tracks) {
+                let track_ids = tracks.keys()
+                track_ids.sort()
+                for tid in track_ids {
+                    let .Some(clips) = tracks.get_view(tid) else { continue }
+                    let clip_ids = clips.keys()
+                    clip_ids.sort()
+                    for cid in clip_ids {
+                        let .Some(bindings) = clips.get_view(cid) else { continue }
+                        for binding in bindings.view_of() {
+                            if !binding.enabled { continue }
+                            if skipped_display_name(ext, binding.shader_id) is .Some(label) {
+                                push_unique_name(mut names, label)
+                            }
+                        }
+                    }
+                }
+            }
+            if ext.transitions.get_view(composition_id) is .Some(transitions) {
+                for tr in transitions.view_of() {
+                    if !tr.enabled { continue }
+                    if skipped_display_name(ext, tr.shader_id) is .Some(label) {
+                        push_unique_name(mut names, label)
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Formats the single-line footer naming skipped custom effects in EN or ES.
+/// Returns `""` when `names` is empty.
+pub fn format_skipped_effects_line(names: [str], locale: str) -> str {
+    if names.len == 0 { return "" }
+    let copy: Vec<str> = [n.clone() for n in names]
+    let list = std.text.join(copy, ", ")
+    if locale.starts_with("es") {
+        "Efectos personalizados sin dibujar: $list"
+    } else {
+        "Effects not drawn: $list"
+    }
+}

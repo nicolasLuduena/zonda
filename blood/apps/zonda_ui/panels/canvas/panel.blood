@@ -1,20 +1,441 @@
-/// The composition that is open, drawn: page or video frame, zoom, safe zones, slide strip (U3),
-/// handles (U4), guides (U14). Drawn only while a project with a composition is open; it gets all the
-/// height that the strip, the player and the timeline leave.
-/// Not built yet (U3). README.md, "Panels", says how to fill this in.
+/// Canvas and Slide Strip panel (U3): state machine, daemon `render-frame` lifecycle,
+/// static page selection/add/reorder transactions, safe zones, zoom/pan, and skipped-effects tracking.
+///
+/// Pictures come from `POST /v1/projects/render-frame` until R5 is wired directly into the UI.
 namespace zonda_ui.panels.canvas
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_RENDER_FRAME: str = "canvas-render-frame"
+priv const TAG_ADD_PAGE: str = "canvas-add-page"
+priv const TAG_REORDER_PAGE: str = "canvas-reorder-page"
 
-@derive(Copy)
-pub enum Msg { Nothing }
+/// Identifies one requested or rendered daemon frame so stale out-of-order replies are ignored.
+@derive(Eq, Show)
+pub struct RenderRequestKey {
+    pub project_dir: str
+    pub revision: u64
+    pub deliverable_id: str
+    pub composition_id: str
+    pub page_index: u64
+    pub show_safe_zones: bool
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "canvas", "U3", desk) }
+/// Private state owned by the Canvas panel.
+pub struct State {
+    pub active_static: Option<ActiveStaticCanvas> = .None
+    pub safe_zones_enabled: bool = false
+    pub safe_zone_preset: Option<ResolvedSafeZonePreset> = .None
+    pub zoom: f32 = 1.0
+    pub pan_x: f32 = 0.0
+    pub pan_y: f32 = 0.0
+    pub pending_select_page_id: Option<str> = .None
+    pub render_in_flight: bool = false
+    pub requested_key: Option<RenderRequestKey> = .None
+    pub rendered_key: Option<RenderRequestKey> = .None
+    /// Last usable decoded RGBA picture returned by `render-frame` (kept on failed refreshes).
+    pub frame_buffer: Option<zonda.picture.RgbaImageBuffer> = .None
+    pub frame_sha256: Option<str> = .None
+    pub frame_error: Option<str> = .None
+    /// True whenever `frame_buffer` holds a newer picture awaiting GPU upload via `sync_image`.
+    pub dirty_upload: bool = false
+    /// Uploaded `ui.ImageId` for `View.image` once the window host runs `sync_image`.
+    pub uploaded_image: ui.ImageId = ui.ImageId.none()
+    /// Custom/unsupported effect names not drawn on the active page/composition (#209).
+    pub skipped_effects: Vec<str> = []
+    pub tx_in_flight: bool = false
+}
 
-/// Below the canvas, for a composition of still pages: the slide strip, 104 points high in Rust.
-pub fn view_strip(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "slide-strip", "U3", desk) }
+/// Messages produced by Canvas toolbar, viewport, and Slide Strip widgets.
+pub enum Msg {
+    SelectPage(str)
+    AddPage
+    ReorderPage(i64)
+    ToggleSafeZones
+    ZoomBy(f32)
+    PanBy(f32, f32)
+    ResetViewport
+    Nothing
+}
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+/// Resets viewport zoom and pan back to fit-to-slot (`1.0`, `[0, 0]`).
+pub fn State.reset_viewport(mut s: State) {
+    s.zoom = 1.0
+    s.pan_x = 0.0
+    s.pan_y = 0.0
+}
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+/// Returns `true` when the canvas is zoomed away from 100% or panned away from center.
+pub fn State.is_zoomed_or_panned(s: State) -> bool {
+    std.f32.abs(s.zoom - 1.0) > 0.005
+        || std.f32.abs(s.pan_x) > 0.5
+        || std.f32.abs(s.pan_y) > 0.5
+}
+
+/// Multiplies viewport zoom by `factor`, clamping to `[MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM]`
+/// and snapping near-1.0 values back to exact `1.0` (matching Rust `zoom_canvas_by`).
+pub fn State.zoom_by(mut s: State, factor: f32) {
+    if !std.f32.is_finite(factor) || factor <= 0.0 { return }
+    let next = std.f32.clamp(s.zoom * factor, MIN_VIEWPORT_ZOOM, MAX_VIEWPORT_ZOOM)
+    s.zoom = if std.f32.abs(next - 1.0) < 0.01 { 1.0 } else { next }
+}
+
+/// Offsets viewport pan by `(dx, dy)`, clamped to `[-MAX_PAN_PT, MAX_PAN_PT]`.
+pub fn State.pan_by(mut s: State, dx: f32, dy: f32) {
+    if !std.f32.is_finite(dx) || !std.f32.is_finite(dy) { return }
+    s.pan_x = std.f32.clamp(s.pan_x + dx, -MAX_PAN_PT, MAX_PAN_PT)
+    s.pan_y = std.f32.clamp(s.pan_y + dy, -MAX_PAN_PT, MAX_PAN_PT)
+}
+
+/// Returns the active static page index (`0` when no static canvas is active).
+pub fn State.active_static_page_index(s: State) -> u64 {
+    if s.active_static is .Some(a) { a.page_index } else { 0 }
+}
+
+/// Drops per-project cached canvas state when switching projects or closing a project.
+pub fn State.clear_for_project_switch(mut s: State) {
+    s.active_static = .None
+    s.safe_zone_preset = .None
+    s.reset_viewport()
+    s.pending_select_page_id = .None
+    s.render_in_flight = false
+    s.requested_key = .None
+    s.rendered_key = .None
+    s.frame_buffer = .None
+    s.frame_sha256 = .None
+    s.frame_error = .None
+    s.dirty_upload = false
+    s.skipped_effects.clear()
+    s.tx_in_flight = false
+}
+
+/// Uploads or replaces the decoded `frame_buffer` onto the `ui.Window` GPU image table when dirty.
+///
+/// Called by the window host between frames (or in tests with a real `ui.Window`); returns `true`
+/// when a new texture was uploaded or released so the caller knows to invalidate the scene.
+pub fn State.sync_image(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if s.frame_buffer is .None {
+        if !s.uploaded_image.is_none() {
+            sh.release_image(s.uploaded_image)
+            s.uploaded_image = ui.ImageId.none()
+            s.dirty_upload = false
+            return true
+        }
+        return false
+    }
+    if !s.dirty_upload { return false }
+    let .Some(buf) = s.frame_buffer else { return false }
+    let next_id = sh.replace_image(s.uploaded_image, buf.pixels.view_of(), buf.width.to_u64(), buf.height.to_u64())
+    if next_id.is_none() { return false }
+    s.uploaded_image = next_id
+    s.dirty_upload = false
+    true
+}
+
+/// Releases any uploaded GPU image handle held by this panel.
+pub fn State.release_image(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !s.uploaded_image.is_none() {
+        sh.release_image(s.uploaded_image)
+        s.uploaded_image = ui.ImageId.none()
+    }
+    s.dirty_upload = false
+}
+
+/// Resolves the active static canvas, safe-zone preset, and skipped custom effects from `desk`.
+/// Applies `pending_select_page_id` once the newly added page appears in the mirror.
+pub fn State.refresh_from_desk(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else {
+        s.active_static = .None
+        s.safe_zone_preset = .None
+        s.skipped_effects.clear()
+        return
+    }
+    let proj = m.project
+    let selected_deliv = desk.layout.selection.selected_deliverable_id.clone()
+    let selected_page = desk.page_id.clone()
+
+    if s.pending_select_page_id.clone() is .Some(pending) {
+        if resolve_active_static_composition(proj, selected_deliv, desk.composition_id) is .Some(resolved) {
+            let found = for p in resolved.pages {
+                if p.id == pending { break true }
+            } else {
+                false
+            }
+            if found {
+                selected_page = .Some(pending.clone())
+                s.pending_select_page_id = .None
+                out.ask(.SelectComposition { id: .Some(resolved.id.clone()), page_id: .Some(pending) })
+            }
+        }
+    }
+
+    let evaluated = evaluate_active_static_canvas(
+        m.project_dir,
+        proj,
+        m.revision,
+        selected_deliv,
+        desk.composition_id,
+        selected_page,
+    )
+    if move evaluated is .Some(canvas) {
+        let comp_id = canvas.composition_id.clone()
+        let page_id = canvas.page_id.clone()
+        let cw = canvas.scene.canvas_width
+        let ch = canvas.scene.canvas_height
+        s.active_static = .Some(move canvas)
+        s.safe_zone_preset = resolve_composition_safe_zones(proj, comp_id, cw, ch)
+        s.skipped_effects = skipped_effect_names_for_active(proj, comp_id, .Some(page_id))
+        return
+    }
+
+    s.active_static = .None
+    if desk.active_composition_id() is .Some(comp_id) {
+        if proj.compositions.get_view(comp_id) is .Some(comp) {
+            match comp.body {
+                .Timed { timeline } => {
+                    s.safe_zone_preset = resolve_composition_safe_zones(proj, comp_id, timeline.width, timeline.height)
+                    s.skipped_effects = skipped_effect_names_for_active(proj, comp_id, .None)
+                }
+                .Static { .. } => {
+                    s.safe_zone_preset = .None
+                    s.skipped_effects.clear()
+                }
+            }
+        } else {
+            s.safe_zone_preset = .None
+            s.skipped_effects.clear()
+        }
+    } else {
+        s.safe_zone_preset = .None
+        s.skipped_effects.clear()
+    }
+}
+
+priv fn desired_render_key(s: State, desk: zonda_ui.Desk) -> Option<RenderRequestKey> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(active) = s.active_static else { return .None }
+    let .Some(deliv_id) = resolve_render_deliverable_id(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        active.composition_id,
+    ) else { return .None }
+    .Some(RenderRequestKey {
+        project_dir: m.project_dir.clone(),
+        revision: m.revision,
+        deliverable_id: deliv_id,
+        composition_id: active.composition_id.clone(),
+        page_index: active.page_index,
+        show_safe_zones: s.safe_zones_enabled,
+    })
+}
+
+priv fn maybe_request_render_frame(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, force: bool, auto_sync: bool = false) {
+    if !desk.is_connected() { return }
+    // Skip automatic background render-frame fetches in daemon-less unit tests whose mock
+    // `Picture` omits the daemon command registry (`commands_json == ""`).
+    if auto_sync && desk.commands_json == "" { return }
+    let .Some(key) = desired_render_key(s, desk) else { return }
+    if !force {
+        if s.rendered_key == .Some(key.clone()) { return }
+        if s.render_in_flight && s.requested_key == .Some(key.clone()) { return }
+    }
+    let body = build_render_frame_page_body(key.project_dir, key.deliverable_id, key.page_index, key.show_safe_zones)
+    s.render_in_flight = true
+    s.requested_key = .Some(key)
+    out.call_project(desk, TAG_RENDER_FRAME, "/v1/projects/render-frame", .Some(body))
+}
+
+/// Handles a panel message from the Canvas toolbar, viewport, or Slide Strip.
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .SelectPage(page_id) => trigger_select_page(mut s, page_id, desk, mut out)
+        .AddPage => trigger_add_page(mut s, desk, mut out)
+        .ReorderPage(delta) => trigger_reorder_active_page(mut s, delta, desk, mut out)
+        .ToggleSafeZones => {
+            s.safe_zones_enabled = !s.safe_zones_enabled
+            s.refresh_from_desk(desk, mut out)
+            maybe_request_render_frame(mut s, desk, mut out, true)
+        }
+        .ZoomBy(factor) => s.zoom_by(factor)
+        .PanBy(dx, dy) => s.pan_by(dx, dy)
+        .ResetViewport => s.reset_viewport()
+        .Nothing => {}
+    }
+}
+
+priv fn trigger_select_page(mut s: State, page_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(resolved) = resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else { return }
+    let page_exists = for p in resolved.pages {
+        if p.id == page_id { break true }
+    } else {
+        false
+    }
+    if !page_exists { return }
+
+    s.pending_select_page_id = .None
+    s.reset_viewport()
+    out.ask(.SelectLayer(.None))
+    out.ask(.SelectComposition { id: .Some(resolved.id.clone()), page_id: .Some(page_id.clone()) })
+
+    let next_desk = desk
+    next_desk.composition_id = .Some(resolved.id)
+    next_desk.page_id = .Some(page_id.clone())
+    s.refresh_from_desk(next_desk, mut out)
+    maybe_request_render_frame(mut s, next_desk, mut out, false)
+}
+
+priv fn trigger_add_page(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(resolved) = resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else { return }
+    let active_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    let next_num = resolved.pages.len() + 1
+    let name_args = zonda.i18n.Args.new()
+    name_args.number("index", next_num.cast_signed())
+    let new_name = desk.say_with("slide-strip-default-page-name", name_args)
+    let tx_label = desk.say("slide-strip-tx-add-page")
+
+    let .Some((new_page_id, tx_json)) = build_add_page_tx_json(
+        resolved.id,
+        resolved.pages.view_of(),
+        active_idx,
+        new_name,
+        tx_label,
+    ) else { return }
+
+    s.pending_select_page_id = .Some(new_page_id)
+    s.tx_in_flight = true
+    out.ask(.Edit { tag: TAG_ADD_PAGE, transaction: tx_json })
+}
+
+priv fn trigger_reorder_active_page(mut s: State, delta: i64, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(resolved) = resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else { return }
+    if resolved.pages.is_empty() { return }
+    let active_idx = active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    let target_signed = active_idx.cast_signed() + delta
+    if target_signed < 0 || target_signed.to_u64() >= resolved.pages.len() { return }
+    let target_idx = target_signed.to_u64()
+    let page_id = resolved.pages[active_idx].id.clone()
+    let tx_label = desk.say("slide-strip-tx-reorder-page")
+    let .Some(tx_json) = build_reorder_page_tx_json(
+        resolved.id,
+        resolved.pages.view_of(),
+        page_id,
+        target_idx,
+        tx_label,
+    ) else { return }
+
+    s.tx_in_flight = true
+    out.ask(.Edit { tag: TAG_REORDER_PAGE, transaction: tx_json })
+}
+
+/// Resolves the 0-based active page index inside `pages`, falling back to `0`.
+pub fn active_page_index_in(pages: [zonda.doc.Page], page_id: Option<str>) -> u64 {
+    if page_id is .Some(pid) {
+        for i in 0..pages.len {
+            if pages[i].id == pid { return i }
+        }
+    }
+    0u64
+}
+
+/// Handles broadcasts and daemon answers delivered by the shell.
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.clear_for_project_switch()
+            s.refresh_from_desk(desk, mut out)
+            maybe_request_render_frame(mut s, desk, mut out, true, true)
+        }
+        .Connected => {
+            s.refresh_from_desk(desk, mut out)
+            maybe_request_render_frame(mut s, desk, mut out, false, true)
+        }
+        .Synced { .. } => {
+            s.refresh_from_desk(desk, mut out)
+            maybe_request_render_frame(mut s, desk, mut out, true, true)
+        }
+        .EventsMissed => {
+            s.refresh_from_desk(desk, mut out)
+            maybe_request_render_frame(mut s, desk, mut out, true, true)
+        }
+        .Disconnected => {
+            s.render_in_flight = false
+            s.tx_in_flight = false
+            s.pending_select_page_id = .None
+        }
+        .Refused { tag, .. } => {
+            if tag == TAG_RENDER_FRAME {
+                s.render_in_flight = false
+            } else if tag == TAG_ADD_PAGE || tag == TAG_REORDER_PAGE {
+                s.tx_in_flight = false
+                s.pending_select_page_id = .None
+            }
+        }
+        .Answer { tag, result } => {
+            if tag == TAG_RENDER_FRAME {
+                s.render_in_flight = false
+                match result {
+                    .Ok(body) => handle_render_frame_reply(mut s, body, desk)
+                    .Err(reason) => {
+                        // Keep the last usable picture on screen; only record the error.
+                        s.frame_error = .Some(reason.clone())
+                    }
+                }
+            } else if tag == TAG_ADD_PAGE || tag == TAG_REORDER_PAGE {
+                s.tx_in_flight = false
+                if result is .Err(_) {
+                    s.pending_select_page_id = .None
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn handle_render_frame_reply(mut s: State, body: str, desk: zonda_ui.Desk) {
+    let reply = match parse_render_frame_reply(body) {
+        .Ok(r) => r,
+        .Err(reason) => {
+            s.frame_error = .Some(reason)
+            return
+        }
+    }
+    if !desk.is_open(reply.project_dir) { return }
+    let .Some(expected) = desired_render_key(s, desk) else { return }
+    let page_match = match reply.target {
+        .Page(idx) => idx == expected.page_index,
+        .Tick(_) => false,
+    }
+    if reply.deliverable_id != expected.deliverable_id
+        || reply.composition_id != expected.composition_id
+        || !page_match
+        || reply.show_safe_zones != expected.show_safe_zones {
+        return
+    }
+    let sha = reply.sha256.clone()
+    match decode_render_frame_png(reply) {
+        .Ok(buf) => {
+            s.frame_buffer = .Some(move buf)
+            s.frame_sha256 = .Some(sha)
+            s.rendered_key = .Some(expected)
+            s.frame_error = .None
+            s.dirty_upload = true
+        }
+        .Err(reason) => {
+            // Preserve the last usable picture if the decoded PNG is unusable.
+            s.frame_error = .Some(reason)
+        }
+    }
+}
