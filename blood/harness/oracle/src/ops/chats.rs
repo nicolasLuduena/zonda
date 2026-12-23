@@ -261,9 +261,17 @@ fn run_script(
                     .ok_or_else(|| Fail::BadRequest("chats.store: no open store".to_string()))?;
                 match open.scan_threads() {
                     Ok(scan) => {
+                        let unreadable = scan
+                            .unreadable
+                            .into_iter()
+                            .map(|mut item| {
+                                item.reason = normalize_unreadable_reason(item.reason);
+                                item
+                            })
+                            .collect();
                         let reply = ScanReply {
                             threads: scan.threads,
-                            unreadable: scan.unreadable,
+                            unreadable,
                             more_unreadable: scan.more_unreadable,
                         };
                         let text = serde_json::to_string(&reply)
@@ -368,11 +376,26 @@ fn decode_hex(hex: &str) -> Result<Vec<u8>, Fail> {
         .collect()
 }
 
+fn normalize_unreadable_reason(reason: String) -> String {
+    if reason.chars().count() > 300 {
+        return reason;
+    }
+    if let Some(rest) = reason.strip_prefix("malformed JSON payload: ")
+        && !rest.is_empty()
+    {
+        return "malformed JSON payload: <foreign>".to_string();
+    }
+    if let Some(rest) = reason.strip_prefix("I/O error at ")
+        && let Some((path, tail)) = rest.split_once(": ")
+        && !tail.is_empty()
+    {
+        return format!("I/O error at {path}: <foreign>");
+    }
+    reason
+}
+
 fn temp_root() -> String {
-    let base = std::env::var("ZH_WORK")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned());
+    let base = std::env::temp_dir().to_string_lossy().into_owned();
     let nonce = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
     join_path(
         base.trim_end_matches('/'),
