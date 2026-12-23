@@ -30,6 +30,8 @@ pub const COPY_DOC_SYNC_NOTICE_KEY: str = "copy-doc-sync-notice"
 pub const COPY_DOC_RELOAD_EXTERNAL_BTN_KEY: str = "copy-doc-reload-external-btn"
 /// Element key for the localized Generate Voiceover (`audio_synth`) button in the Copy Doc editor.
 pub const COPY_DOC_GENERATE_VOICEOVER_BTN_KEY: str = "copy-doc-generate-voiceover-btn"
+/// Element key for the crash-recovery journal warning/backup status banner.
+pub const COPY_DOC_JOURNAL_BANNER_KEY: str = "copy-doc-journal-banner"
 
 /// One draft fits without scrolling, and the editor stays on screen in a small window.
 pub const RECOVERABLE_PANEL_MAX_H: f32 = 200.0
@@ -59,13 +61,6 @@ pub fn count_graphemes(text: str) -> u64 {
         count += 1u64
     }
     count
-}
-
-/// Removes the last Unicode extended grapheme cluster from `text` (for Backspace in the editor).
-pub fn pop_last_grapheme(text: str) -> str {
-    if text.is_empty() { return "" }
-    let prev = std.text.prev_grapheme(text, text.len())
-    "${text[0u64..prev]}"
 }
 
 /// Collapses newlines to spaces and caps `raw` at `max_chars` Unicode scalar values.
@@ -127,6 +122,11 @@ pub struct KeptDraft {
     /// A forced sync or crash recovery detached this text, so it stays in the recoverable panel
     /// and never silently becomes its Copy Doc's active draft again.
     pub replaced: bool
+    /// True when this entry was loaded from the on-disk crash-recovery journal (another window or
+    /// previous session), so flushing our own window's drafts preserves it from disk without duplicating it.
+    pub from_disk: bool = false
+    /// Session owner recorded in the journal entry when `from_disk` is true.
+    pub journal_session_id: str = ""
 }
 
 /// Whether this is the draft that opening the given Copy Doc shows.
@@ -291,6 +291,28 @@ pub fn CopyDocEditorState.recoverable_drafts(s: CopyDocEditorState) -> Vec<Recov
         }
     }
     out
+}
+
+/// Returns the on-disk `JournalDraft` metadata for recoverable draft `id` if it originated from the
+/// crash-recovery journal, so callers can record explicit discards before removing it.
+pub fn CopyDocEditorState.recoverable_disk_entry(s: CopyDocEditorState, id: u64) -> Option<JournalDraft> {
+    for draft in s.kept_drafts {
+        if !draft.is_reachable(s.project_dir) && draft.id == id && draft.from_disk {
+            return .Some(JournalDraft {
+                project_dir: draft.project_dir.clone()
+                project_title: draft.project_title.clone()
+                deliverable_id: draft.deliverable_id.clone()
+                copy_doc_id: draft.copy_doc_id.clone()
+                copy_doc_title: draft.copy_doc_title.clone()
+                copy_doc_path: draft.copy_doc_path.clone()
+                text: draft.text.clone()
+                seen_committed: draft.seen_committed.clone()
+                external_update: draft.external_update
+                session_id: draft.journal_session_id.clone()
+            })
+        }
+    }
+    .None
 }
 
 /// Drops a recoverable draft for good. Returns `false` when `id` is not (or no longer) one.
@@ -481,6 +503,8 @@ priv fn CopyDocEditorState.refresh_kept_drafts(mut s: CopyDocEditorState, mirror
                 external_update: draft.external_update
                 copy_doc_missing: missing
                 replaced: draft.replaced
+                from_disk: draft.from_disk
+                journal_session_id: draft.journal_session_id.clone()
             }
             next.push(move updated)
         }
@@ -827,6 +851,7 @@ pub fn CopyDocEditorState.snapshot_unsaved_drafts(s: CopyDocEditorState) -> Vec<
             text: draft.text.clone()
             seen_committed: draft.seen_committed.clone()
             external_update: draft.external_update
+            session_id: draft.journal_session_id.clone()
         })
     }
     if s.dirty {
@@ -845,6 +870,49 @@ pub fn CopyDocEditorState.snapshot_unsaved_drafts(s: CopyDocEditorState) -> Vec<
                 text: s.draft_content.clone()
                 seen_committed: s.committed_content.clone()
                 external_update: s.external_update
+                session_id: ""
+            })
+        }
+    }
+    out
+}
+
+/// Collects only drafts authored by this window/session (excluding entries loaded from disk that
+/// belong to another window or previous session) for lock-and-merge persistence without duplication.
+pub fn CopyDocEditorState.snapshot_own_unsaved_drafts(s: CopyDocEditorState) -> Vec<JournalDraft> {
+    let out: Vec<JournalDraft> = []
+    for draft in s.kept_drafts {
+        if draft.from_disk { continue }
+        out.push(JournalDraft {
+            project_dir: draft.project_dir.clone()
+            project_title: draft.project_title.clone()
+            deliverable_id: draft.deliverable_id.clone()
+            copy_doc_id: draft.copy_doc_id.clone()
+            copy_doc_title: draft.copy_doc_title.clone()
+            copy_doc_path: draft.copy_doc_path.clone()
+            text: draft.text.clone()
+            seen_committed: draft.seen_committed.clone()
+            external_update: draft.external_update
+            session_id: ""
+        })
+    }
+    if s.dirty {
+        if s.project_dir is .Some(pdir)
+            && s.active_deliverable_id is .Some(did)
+            && s.active_copy_doc_id is .Some(cid)
+            && s.active_copy_doc_path is .Some(cpath)
+        {
+            out.push(JournalDraft {
+                project_dir: pdir.clone()
+                project_title: s.project_title.clone()
+                deliverable_id: did.clone()
+                copy_doc_id: cid.clone()
+                copy_doc_title: s.active_copy_doc_title.clone()
+                copy_doc_path: cpath.clone()
+                text: s.draft_content.clone()
+                seen_committed: s.committed_content.clone()
+                external_update: s.external_update
+                session_id: ""
             })
         }
     }
@@ -875,6 +943,8 @@ pub fn CopyDocEditorState.restore_recovered_drafts(
             external_update: d.external_update
             copy_doc_missing: false
             replaced: true
+            from_disk: true
+            journal_session_id: d.session_id.clone()
         })
         added += 1u64
     }

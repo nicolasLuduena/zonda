@@ -683,33 +683,65 @@ test "a new copy doc does not take over the draft of a removed one, and path reu
     assert_only_recoverable(e2, [DS_DRAFT])
 }
 
-test "refused copy doc save emits SayRefused with keeps_draft=true" {
-    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
-    let a = project_a()?
-    let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [teaser_doc()])])?
-    desk.mirror = .Some(a)
+test "M3: real refused copy doc save after ProjectChanged reports keeps_draft=true without hand-pushing" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.sys.Clock.Live, std.sys.SystemFs } {
+        let a = project_a()?
+        let b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [teaser_doc()])])?
+        let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, false)?
+        let sh = ui.Window.headless(.Dark)
+        let orders = std.sync.Channel.new<zonda_ui.Request>(8)
+        defer { std.sync.Channel.release(move orders) }
+        let news = std.sync.Channel.new<zonda_ui.News>(8)
+        defer { std.sync.Channel.release(move news) }
 
-    let s = State {}
-    let out = zonda_ui.Out.new()
-    let cmds = ui.Cmds.new<zonda_ui.Msg>()
-    hear(mut s, .Connected, desk, mut out)
-    on(mut s, .DraftChanged("Unsaved text in A"), desk, mut out, mut cmds)
-    on(mut s, .Save, desk, mut out, mut cmds)
-    assert s.requests == [.Save]
+        // Open Project A, edit Copy Doc, click Save.
+        shell.take_in(.Connected {
+            pid: 1u32
+            port: 9999u16
+            picture: zonda_ui.Picture {
+                recent: [zonda_ui.Recent { path: DS_DIR_A, title: DS_TITLE_A }, zonda_ui.Recent { path: DS_DIR_B, title: DS_TITLE_B }]
+                mirror: .Some(a)
+                ws_live: true
+                commands_json: ""
+                enabled_commands: []
+            }
+        })
+        // Clear startup background calls (e.g., /v1/plugins) so the next order is the Save tx.
+        shell.errands.clear()
+        let cmds = ui.Cmds.new<zonda_ui.Msg>()
+        shell.on(zonda_ui.Msg.Panel(zonda_ui.PanelMsg.CopyDocs(.DraftChanged("Unsaved text in A"))), mut cmds)
+        shell.on(zonda_ui.Msg.Panel(zonda_ui.PanelMsg.CopyDocs(.Save)), mut cmds)
+        // Dispatch the Save errand to the bridge channel (recording Awaited with is_copy_doc_save=true).
+        let _ = shell.pump(orders, news, mut sh)
+        let sent = orders.try_recv()
+        let .Ok(req) = move sent else { assert false; return }
+        assert req.order is zonda_ui.Order.Edit { .. }
+        let save_req_id = req.id
 
-    // Project switched to B before Save reached daemon -> B opens, then Save returns Refused.
-    desk.mirror = .Some(b)
-    hear(mut s, .ProjectChanged, desk, mut out)
-    // Re-add Save request as if it was still in flight when ProjectChanged arrived or refused first.
-    s.requests.push(.Save)
-    let out2 = zonda_ui.Out.new()
-    hear(mut s, .Refused { tag: REQUEST, project_dir: DS_DIR_A }, desk, mut out2)
-    assert s.editor.keeps_draft_of(DS_DIR_A)
+        // Project B opens BEFORE Save is refused -> ProjectChanged clears copy_docs.requests!
+        shell.take_in(.Opened(zonda_ui.Picture {
+            recent: [zonda_ui.Recent { path: DS_DIR_B, title: DS_TITLE_B }, zonda_ui.Recent { path: DS_DIR_A, title: DS_TITLE_A }]
+            mirror: .Some(b)
+            ws_live: true
+            commands_json: ""
+            enabled_commands: []
+        }))
+        assert shell.panels.copy_docs.requests.is_empty()
+        assert shell.panels.copy_docs.editor.keeps_draft_of(DS_DIR_A)
+
+        // Now the bridge returns Refused for save_req_id — WITHOUT hand-pushing `.Save` back!
+        shell.take_in(.Done { id: save_req_id, outcome: .Refused { project_dir: DS_DIR_A } })
+        let .Some(notice) = shell.desk.notice.clone() else { assert false; return }
+        assert notice.keeps_draft
+        assert notice.refused_for == .Some(DS_DIR_A)
+        let expected = shell.desk.say_about("copy-doc-save-refused-other-project", "project", DS_TITLE_A)
+        assert notice.text == expected
+    }
 }
 
-// --- Atomic, symlink-safe crash-recovery journal tests ---
+// --- Atomic, symlink-safe, multi-window, backup-safe crash-recovery journal tests (H1, H2, M1, M2, M4) ---
 
-test "draft journal persists atomically with 0o600 permissions and rejects symlinks and traversal" {
+test "draft journal persists atomically (0o600), resolves symlinked config_dir (M1), rejects journal/lock symlinks and traversal" {
     provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
         let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-journal-${std.sys.Clock.now()}")
         std.sys.Fs.make_dir_all(root)?
@@ -727,21 +759,28 @@ test "draft journal persists atomically with 0o600 permissions and rejects symli
             seen_committed: DS_CAPTION
             external_update: false
         }]
-        let saved_path = save_draft_journal(cfg, drafts)?
-        assert (std.sys.Fs.stat(saved_path)?.mode & 0o777u16) == 0o600u16
+        let saved = save_draft_journal(cfg, drafts)?
+        assert (std.sys.Fs.stat(saved.path)?.mode & 0o777u16) == 0o600u16
         let loaded = load_draft_journal(cfg)?
-        assert loaded == drafts
+        assert loaded.drafts == drafts && loaded.skipped_entries == 0u64
 
         // Empty list clears the journal cleanly.
         let _ = save_draft_journal(cfg, [])?
-        assert load_draft_journal(cfg)?.is_empty()
+        assert load_draft_journal(cfg)?.drafts.is_empty()
 
         // Traversal and empty paths rejected.
         assert (try save_draft_journal("", drafts)).is_err()
         assert (try save_draft_journal("/tmp/../escape", drafts)).is_err()
         assert (try load_draft_journal("/tmp/../escape")).is_err()
 
-        // Symlinked journal file rejected on both load and save.
+        // M1: Symlinked config directory (common with dotfiles) resolves safely and works!
+        let sym_dir = std.path.join(root, "dotfiles_config_link")
+        std.sys.Fs.symlink(cfg, sym_dir)?
+        let sym_saved = save_draft_journal(sym_dir, drafts)?
+        assert (std.sys.Fs.lstat(sym_saved.path)?.mode & 0o777u16) == 0o600u16
+        assert load_draft_journal(sym_dir)?.drafts == drafts
+
+        // Symlinked journal file inside config dir MUST STILL be strictly rejected!
         let outside = std.path.join(root, "outside.json")
         std.sys.write_text(outside, "{\"version\":1,\"drafts\":[]}")?
         let sym_cfg = std.path.join(root, "sym_cfg")
@@ -751,17 +790,239 @@ test "draft journal persists atomically with 0o600 permissions and rejects symli
         assert (try load_draft_journal(sym_cfg)) is .Err(.SymlinkRejected { .. })
         assert (try save_draft_journal(sym_cfg, drafts)) is .Err(.SymlinkRejected { .. })
 
-        // Symlinked config directory itself rejected on both load and save.
-        let sym_dir = std.path.join(root, "sym_dir")
-        std.sys.Fs.symlink(cfg, sym_dir)?
-        assert (try load_draft_journal(sym_dir)) is .Err(.SymlinkRejected { .. })
-        assert (try save_draft_journal(sym_dir, drafts)) is .Err(.SymlinkRejected { .. })
+        // Non-regular entry (directory) at journal path is strictly rejected!
+        let dir_at_file_cfg = std.path.join(root, "dir_at_file_cfg")
+        std.sys.Fs.make_dir_all(std.path.join(dir_at_file_cfg, DRAFT_JOURNAL_FILE_NAME))?
+        assert (try load_draft_journal(dir_at_file_cfg)) is .Err(.InvalidPath { .. })
+        assert (try save_draft_journal(dir_at_file_cfg, drafts)) is .Err(.InvalidPath { .. })
 
         // Corrupt JSON rejected without panicking.
         let bad_cfg = std.path.join(root, "bad_cfg")
         std.sys.Fs.make_dir_all(bad_cfg)?
         std.sys.write_text(std.path.join(bad_cfg, DRAFT_JOURNAL_FILE_NAME), "{not valid json")?
         assert (try load_draft_journal(bad_cfg)) is .Err(.Corrupt { .. })
+    }
+}
+
+test "H1: corrupt, v2, oversized, and partial journals survive subsequent keystrokes via 0o600 backup + visible warning, and save enforces limits" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-h1-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let cases: Vec<(str, str)> = [
+            ("corrupt", "{truncated corrupt json!!!")
+            ("v2", "{\"version\":2,\"drafts\":[{\"project_dir\":\"/future\",\"text\":\"future draft\"}]}")
+            ("partial", "{\"version\":1,\"drafts\":[{\"project_dir\":\"/projects/a\",\"project_title\":\"Studio A\",\"deliverable_id\":\"deliv-1\",\"copy_doc_id\":\"copy-caption\",\"copy_doc_title\":\"Hero Caption\",\"copy_doc_path\":\"docs/caption.md\",\"text\":\"Valid survivor\",\"seen_committed\":\"\",\"external_update\":false},{\"broken\":true}]}")
+        ]
+
+        for (label, raw_payload) in cases {
+            let cfg = std.path.join(root, "cfg-$label")
+            std.sys.Fs.make_dir_all(cfg)?
+            let jpath = std.path.join(cfg, DRAFT_JOURNAL_FILE_NAME)
+            std.sys.write_text(jpath, raw_payload)?
+
+            let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { config_dir: .Some(cfg.clone()), locale: .Some("en") }, true)?
+            desk.mirror = .Some(project_a()?)
+            let s = State {}
+            let out = zonda_ui.Out.new()
+            let cmds = ui.Cmds.new<zonda_ui.Msg>()
+            s.tick_clock(123456789u64)
+
+            // 1. Load surfaces a visible warning banner and NEVER deletes the existing file.
+            assert s.load_journal_if_needed(desk)
+            assert s.journal_warning is .Some(_)
+            assert std.sys.Fs.read_text(jpath)? == raw_payload
+            if label == "partial" {
+                assert s.editor.recoverable_drafts().len() == 1u64
+                assert s.editor.recoverable_drafts()[0u64].text == "Valid survivor"
+            }
+
+            // 2. User types a subsequent keystroke and flushes -> old file moved to 0o600 .corrupt-* backup!
+            hear(mut s, .Connected, desk, mut out)
+            on(mut s, .EditorInsert(" new keystroke"), desk, mut out, mut cmds)
+            assert s.journal_dirty
+            let _ = s.flush_journal_if_dirty(desk, true)
+            assert !s.journal_dirty
+            let .Some(bpath) = s.journal_backup_path.clone() else { assert false; return }
+            assert bpath.contains(".corrupt-")
+            assert (std.sys.Fs.lstat(bpath)?.mode & 0o777u16) == 0o600u16
+            assert std.sys.Fs.read_text(bpath)? == raw_payload
+            assert s.journal_warning is .Some(w) && w.contains(bpath)
+
+            // New draft is safely stored in the fresh journal without clobbering the backup.
+            let fresh = load_draft_journal(cfg)?
+            let has_new = false
+            for d in fresh.drafts { if d.text.contains("new keystroke") { has_new = true } }
+            assert has_new
+        }
+
+        // Oversized (> 16 MiB) journal survives a subsequent keystroke via backup!
+        let big_cfg = std.path.join(root, "cfg-oversized")
+        std.sys.Fs.make_dir_all(big_cfg)?
+        let big_path = std.path.join(big_cfg, DRAFT_JOURNAL_FILE_NAME)
+        let big_chunk = "A".repeat(1024u64 * 1024u64)
+        let big_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(big_path), .CreateNew, 0o600u32)?
+        let write_big = try {
+            for _ in 0u64..17u64 { std.sys.Fs.write_all(big_fd, big_chunk)? }
+        }
+        std.sys.Fs.close_quiet(move big_fd)
+        assert write_big.is_ok()
+        assert (try load_draft_journal(big_cfg)) is .Err(.TooLarge { .. })
+
+        let big_desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { config_dir: .Some(big_cfg.clone()), locale: .Some("en") }, true)?
+        big_desk.mirror = .Some(project_a()?)
+        let big_s = State {}
+        let big_out = zonda_ui.Out.new()
+        let big_cmds = ui.Cmds.new<zonda_ui.Msg>()
+        big_s.tick_clock(987654321u64)
+        assert big_s.load_journal_if_needed(big_desk)
+        assert big_s.journal_warning is .Some(_)
+        hear(mut big_s, .Connected, big_desk, mut big_out)
+        on(mut big_s, .EditorInsert(" after oversized"), big_desk, mut big_out, mut big_cmds)
+        let _ = big_s.flush_journal_if_dirty(big_desk, true)
+        let .Some(big_backup) = big_s.journal_backup_path.clone() else { assert false; return }
+        assert std.sys.Fs.lstat(big_backup)?.len == 17u64 * 1024u64 * 1024u64
+        assert (std.sys.Fs.lstat(big_backup)?.mode & 0o777u16) == 0o600u16
+
+        // Enforce limits on save so save never writes a journal its own loader rejects!
+        let lim_cfg = std.path.join(root, "cfg-limits")
+        let too_many: Vec<JournalDraft> = []
+        for i in 0u64..(MAX_JOURNAL_DRAFTS + 1u64) {
+            too_many.push(JournalDraft {
+                project_dir: "/p", project_title: "P", deliverable_id: "d", copy_doc_id: "c-$i"
+                copy_doc_title: "C", copy_doc_path: "docs/c.md", text: "t", seen_committed: "", external_update: false
+            })
+        }
+        assert (try save_draft_journal(lim_cfg, too_many)) is .Err(.TooManyDrafts { .. })
+
+        let huge_draft: Vec<JournalDraft> = [JournalDraft {
+            project_dir: "/p", project_title: "P", deliverable_id: "d", copy_doc_id: "c"
+            copy_doc_title: "C", copy_doc_path: "docs/c.md", text: "X".repeat(MAX_JOURNAL_BYTES + 1u64)
+            seen_committed: "", external_update: false
+        }]
+        assert (try save_draft_journal(lim_cfg, huge_draft)) is .Err(.TooLarge { .. })
+    }
+}
+
+test "H2: two concurrent windows sharing config_dir preserve both drafts without erasing each other" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-h2-${std.sys.Clock.now()}")
+        let cfg = std.path.join(root, "shared-config")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let m_a = project_a()?
+        let m_b = ds_mirror(DS_DIR_B, DS_TITLE_B, [("deliv-1", [teaser_doc()])])?
+
+        let desk_a = zonda_ui.Desk.new(zonda_ui.LaunchConfig { config_dir: .Some(cfg.clone()), locale: .Some("en") }, true)?
+        desk_a.mirror = .Some(m_a)
+        let desk_b = zonda_ui.Desk.new(zonda_ui.LaunchConfig { config_dir: .Some(cfg.clone()), locale: .Some("en") }, true)?
+        desk_b.mirror = .Some(m_b)
+
+        let win_a = State { session_id: "window-a" }
+        let win_b = State { session_id: "window-b" }
+        let out_a = zonda_ui.Out.new()
+        let out_b = zonda_ui.Out.new()
+        let cmds = ui.Cmds.new<zonda_ui.Msg>()
+
+        let _ = win_a.load_journal_if_needed(desk_a)
+        let _ = win_b.load_journal_if_needed(desk_b)
+        hear(mut win_a, .Connected, desk_a, mut out_a)
+        hear(mut win_b, .Connected, desk_b, mut out_b)
+
+        // Window A types a draft in Project A and flushes.
+        on(mut win_a, .DraftChanged("Draft from Window A"), desk_a, mut out_a, mut cmds)
+        let _ = win_a.flush_journal_if_dirty(desk_a, true)
+
+        // Window B types a draft in Project B and flushes.
+        on(mut win_b, .DraftChanged("Draft from Window B"), desk_b, mut out_b, mut cmds)
+        let _ = win_b.flush_journal_if_dirty(desk_b, true)
+
+        // Window A edits again and flushes -> BOTH Window A v2 AND Window B MUST survive!
+        on(mut win_a, .DraftChanged("Draft from Window A v2"), desk_a, mut out_a, mut cmds)
+        let _ = win_a.flush_journal_if_dirty(desk_a, true)
+
+        let on_disk = load_draft_journal(cfg)?
+        assert on_disk.drafts.len() == 2u64
+        let texts: Vec<str> = [d.text.clone() for d in on_disk.drafts]
+        texts.sort()
+        assert texts == ["Draft from Window A v2", "Draft from Window B"]
+
+        // Window A reverts its draft and flushes -> Window B's draft MUST still survive!
+        on(mut win_a, .Revert, desk_a, mut out_a, mut cmds)
+        let _ = win_a.flush_journal_if_dirty(desk_a, true)
+        let after_a_revert = load_draft_journal(cfg)?
+        assert after_a_revert.drafts.len() == 1u64
+        assert after_a_revert.drafts[0u64].text == "Draft from Window B"
+    }
+}
+
+test "M1 & M2: visible warning when protection is off and automatic retry after transient write failure" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live } {
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u11-m1m2-${std.sys.Clock.now()}")
+        let cfg = std.path.join(root, "ro-config")
+        std.sys.Fs.make_dir_all(cfg)?
+        defer {
+            // Ensure directory is writable again before cleanup.
+            if (try std.sys.Fs.open(cfg, std.sys.OpenHow.Read)) is .Ok(fd) {
+                let _ = try std.sys.set_file_mode(fd, 0o700u32)
+                std.sys.Fs.close_quiet(move fd)
+            }
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        // M1: Missing config_dir surfaces COPY_DOC_JOURNAL_BANNER_KEY in the UI tree.
+        let m = project_a()?
+        let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(
+            zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?,
+            zonda_ui.WINDOW_W,
+            zonda_ui.WINDOW_H,
+        )
+        stage.app.take_in(.Connected {
+            pid: 1u32
+            port: 9999u16
+            picture: zonda_ui.Picture { recent: [], mirror: .Some(m), ws_live: true, commands_json: "", enabled_commands: [] }
+        })
+        let _ = stage.app.panels.copy_docs.load_journal_if_needed(stage.app.desk)
+        stage.scene.invalidate()
+        stage.pass(0.1)
+        stage.play("[{\"t\": 0.02, \"type\": \"tap\", \"key\": \"chat-tab-copy\", \"hold\": 0.02}]")?
+        assert stage.tree().find(COPY_DOC_JOURNAL_BANNER_KEY) is .Some(_)
+
+        // M2: Failed write keeps journal_dirty=true and retries automatically once writable again!
+        let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig { config_dir: .Some(cfg.clone()), locale: .Some("en") }, true)?
+        desk.mirror = .Some(project_a()?)
+        let s = State { session_id: "m2-session" }
+        let out = zonda_ui.Out.new()
+        let cmds = ui.Cmds.new<zonda_ui.Msg>()
+        let _ = s.load_journal_if_needed(desk)
+        hear(mut s, .Connected, desk, mut out)
+        on(mut s, .DraftChanged("Needs retry"), desk, mut out, mut cmds)
+
+        // Make config dir read-only so flush fails.
+        let ro_fd = std.sys.Fs.open(cfg, std.sys.OpenHow.Read)?
+        let ro_res = try std.sys.set_file_mode(ro_fd, 0o500u32)
+        std.sys.Fs.close_quiet(move ro_fd)
+        assert ro_res.is_ok()
+
+        let _ = s.flush_journal_if_dirty(desk, false)
+        assert s.journal_dirty
+        assert s.journal_error is .Some(_)
+        assert s.journal_warning is .Some(_)
+
+        // Restore write permission and flush WITHOUT any new edit -> succeeds cleanly!
+        let rw_fd = std.sys.Fs.open(cfg, std.sys.OpenHow.Read)?
+        let rw_res = try std.sys.set_file_mode(rw_fd, 0o700u32)
+        std.sys.Fs.close_quiet(move rw_fd)
+        assert rw_res.is_ok()
+
+        let _ = s.flush_journal_if_dirty(desk, false)
+        assert !s.journal_dirty
+        assert s.journal_error is .None
+        assert s.journal_warning is .None
+        let saved = load_draft_journal(cfg)?
+        assert saved.drafts.len() == 1u64 && saved.drafts[0u64].text == "Needs retry"
     }
 }
 

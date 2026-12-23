@@ -104,7 +104,7 @@ test "copy_doc_editor constants, CopyLimitStatusUi, and audio_synth plugins cata
     assert SocialCopyCatalog.from_plugins_json("not json").is_err()
 }
 
-test "UAX #29 grapheme counting, pop_last_grapheme, and preview snippet across Spanish and emoji" {
+test "UAX #29 grapheme counting, MultiLineEdit.backspace, and preview snippet across Spanish and emoji" {
     let spanish = "¡Diseño áéíóúñ¿¡!"
     assert count_graphemes(spanish) == 17u64
     assert spanish.len() > 17u64
@@ -115,10 +115,14 @@ test "UAX #29 grapheme counting, pop_last_grapheme, and preview snippet across S
     assert TEST_SPANISH_COPY.len() == 34u64
     assert count_graphemes("") == 0u64
 
-    assert pop_last_grapheme("abc") == "ab"
-    assert pop_last_grapheme("hi 👨‍👩‍👧‍👦") == "hi "
-    assert pop_last_grapheme("e\u{0301}") == ""
-    assert pop_last_grapheme("") == ""
+    let b1 = MultiLineEdit.new("abc")
+    assert b1.backspace(false) && b1.text() == "ab"
+    let b2 = MultiLineEdit.new("hi 👨‍👩‍👧‍👦")
+    assert b2.backspace(false) && b2.text() == "hi "
+    let b3 = MultiLineEdit.new("e\u{0301}")
+    assert b3.backspace(false) && b3.text() == ""
+    let b4 = MultiLineEdit.new("")
+    assert !b4.backspace(false) && b4.text() == ""
 
     let multiline = "Line 1\nLine 2\r\n${"á".repeat(300u64)}"
     let snippet = copy_doc_preview_snippet(multiline, MAX_COPY_DOC_PREVIEW_CHARS)
@@ -331,9 +335,9 @@ test "audio_synth panel guard blocks double-submit and ignores stale or cross-pr
     assert s.editor.error_message() is .None
 }
 
-test "Fluent i18n catalog covers all kept Copy Doc editor and voiceover keys in EN and ES" {
-    let en = zonda.i18n.bundled()?
-    let es = zonda.i18n.bundled()?
+test "Fluent i18n catalog covers all kept Copy Doc editor, counter, journal, and voiceover keys in EN and ES" {
+    let en = zonda_ui.bundled_catalog()?
+    let es = zonda_ui.bundled_catalog()?
     es.set_locale("es")?
 
     let required: Vec<str> = [
@@ -357,6 +361,11 @@ test "Fluent i18n catalog covers all kept Copy Doc editor and voiceover keys in 
         "copy-doc-recoverable-source", "copy-doc-recoverable-copy-btn",
         "copy-doc-recoverable-discard-btn", "copy-doc-recoverable-copy-failed",
         "copy-doc-save-refused-other-project",
+        "copy-doc-char-count",
+        "copy-doc-journal-unreadable-banner",
+        "copy-doc-journal-backed-up-banner",
+        "copy-doc-journal-disabled-banner",
+        "copy-doc-journal-write-failed-banner",
     ]
     for key in required {
         let en_val = en.format_key(key, zonda.i18n.Args.new())
@@ -373,9 +382,93 @@ test "Fluent i18n catalog covers all kept Copy Doc editor and voiceover keys in 
         "copy-doc-dirty-badge", "copy-doc-saved-badge",
         "copy-doc-external-update-notice", "copy-doc-reload-external-btn",
         "copy-doc-recoverable-heading", "copy-doc-recoverable-discard-btn",
+        "copy-doc-char-count",
+        "copy-doc-journal-unreadable-banner",
+        "copy-doc-journal-backed-up-banner",
+        "copy-doc-journal-disabled-banner",
+        "copy-doc-journal-write-failed-banner",
     ] {
         assert en.format_key(distinct, zonda.i18n.Args.new()) != es.format_key(distinct, zonda.i18n.Args.new())
     }
+}
+
+test "H3 mid-text editing (Home/Up/Home/type/Delete, selection, Ctrl+A replace, and tagged paste L3)" {
+    let m = sample_mirror("/zonda-tests/mid-edit", 1u64, false, [
+        ("copy-script", "Voiceover Script", "docs/script.md", .Some("en"), "Line one\nLine two\nLine three")
+        ("copy-caption", "Launch Caption", "docs/caption.md", .Some("en"), TEST_INITIAL_CAPTION_EN)
+    ])?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(
+        zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, true)?,
+        zonda_ui.WINDOW_W,
+        zonda_ui.WINDOW_H,
+    )
+    stage.app.take_in(.Connected {
+        pid: 1u32
+        port: 9999u16
+        picture: zonda_ui.Picture { recent: [], mirror: .Some(m), ws_live: true, commands_json: "", enabled_commands: ["edit.undo"] }
+    })
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+
+    // Switch to Copy Doc tab and focus editor (caret starts at end of "Line three").
+    stage.play("""
+        [
+          {"t": 0.02, "type": "tap", "key": "chat-tab-copy", "hold": 0.02},
+          {"t": 0.08, "type": "tap", "key": "copy-doc-editor-input", "hold": 0.02},
+          {"t": 0.14, "type": "key", "name": "Home"},
+          {"t": 0.18, "type": "key", "name": "Up"},
+          {"t": 0.22, "type": "key", "name": "Up"},
+          {"t": 0.26, "type": "key", "name": "Home"},
+          {"t": 0.30, "type": "type", "text": "Intro: ", "every": 0.01},
+          {"t": 0.42, "type": "key", "name": "Delete"}
+        ]
+        """)?
+    // Caret moved to line 1 start, inserted "Intro: ", then deleted 'L' -> "Intro: ine one\nLine two\nLine three"
+    assert stage.app.panels.copy_docs.editor.draft_content() == "Intro: ine one\nLine two\nLine three"
+    assert stage.tree().find(COPY_DOC_EDITOR_INPUT_KEY) is .Some(e)
+        && e.text == .Some("Intro: ine one\nLine two\nLine three")
+
+    // Ctrl+Z undoes the last edit locally inside the editor without sending a project Undo errand.
+    stage.app.errands.clear()
+    stage.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+    assert stage.app.errands.is_empty()
+    assert stage.app.panels.copy_docs.editor.draft_content() == "Intro: Line one\nLine two\nLine three"
+
+    // Ctrl+A selects all and typing replaces the entire document instead of appending!
+    stage.play("""
+        [
+          {"t": 0.02, "type": "key", "name": "a", "ctrl": true},
+          {"t": 0.06, "type": "type", "text": "Replaced whole doc!", "every": 0.008}
+        ]
+        """)?
+    assert stage.app.panels.copy_docs.editor.draft_content() == "Replaced whole doc!"
+    assert stage.tree().find(COPY_DOC_EDITOR_INPUT_KEY) is .Some(e) && e.text == .Some("Replaced whole doc!")
+
+    // Direct set_text_selection + replace_selected_text API (H3).
+    let desk = stage.app.desk
+    let out = zonda_ui.Out.new()
+    let cmds = ui.Cmds.new<zonda_ui.Msg>()
+    on(mut stage.app.panels.copy_docs, .EditorSetSelection { anchor: 9u64, caret: 14u64 }, desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .EditorReplaceSelected("entire"), desk, mut out, mut cmds)
+    assert stage.app.panels.copy_docs.editor.draft_content() == "Replaced entire doc!"
+
+    // Ctrl+A + Paste replaces entire text (recovery copy+Ctrl+A+Ctrl+V workflow!).
+    on(mut stage.app.panels.copy_docs, .EditorSelectAll, desk, mut out, mut cmds)
+    on(mut stage.app.panels.copy_docs, .PasteRequest, desk, mut out, mut cmds)
+    let .Some(pp) = stage.app.panels.copy_docs.pending_paste.clone() else { assert false; return }
+    hear(mut stage.app.panels.copy_docs, .Clipboard { tag: "copy-doc-paste-editor-${pp.seq}", text: "Recovered paste" }, desk, mut out)
+    assert stage.app.panels.copy_docs.editor.draft_content() == "Recovered paste"
+
+    // L3: Switching docs before clipboard reply arrives MUST drop stale paste and never corrupt new doc!
+    on(mut stage.app.panels.copy_docs, .PasteRequest, desk, mut out, mut cmds)
+    let .Some(stale_pp) = stage.app.panels.copy_docs.pending_paste.clone() else { assert false; return }
+    on(mut stage.app.panels.copy_docs, .SelectDoc("copy-caption"), desk, mut out, mut cmds)
+    assert stage.app.panels.copy_docs.editor.active_copy_doc_id() == .Some("copy-caption")
+    assert stage.app.panels.copy_docs.editor.draft_content() == TEST_INITIAL_CAPTION_EN
+    hear(mut stage.app.panels.copy_docs, .Clipboard { tag: "copy-doc-paste-editor-${stale_pp.seq}", text: "STALE PASTE" }, desk, mut out)
+    assert stage.app.panels.copy_docs.editor.draft_content() == TEST_INITIAL_CAPTION_EN
+    assert !stage.app.panels.copy_docs.editor.is_dirty()
 }
 
 test "stage UI: Copy Doc tab typing, live counter, preview toggle, external sync notice, and Ctrl+S" {
@@ -416,10 +509,15 @@ test "stage UI: Copy Doc tab typing, live counter, preview toggle, external sync
     assert t1.find(COPY_DOC_CHAR_COUNTER_KEY) is .Some(e) && e.text == .Some("$expected_cnt chars")
     assert t1.find(COPY_DOC_DIRTY_BADGE_KEY) is .Some(e) && e.text == .Some("Unsaved")
 
-    // Ctrl+Z inside editor input MUST NOT emit project Undo errand.
+    // Ctrl+Z inside editor input undoes locally and MUST NOT emit a project Undo errand;
+    // Ctrl+Shift+Z redoes the local edit cleanly.
     stage.app.errands.clear()
     stage.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
     assert stage.app.errands.is_empty()
+    assert stage.app.panels.copy_docs.editor.draft_content() == "$TEST_INITIAL_CAPTION_EN #zond"
+    stage.play("[{\"t\": 0.02, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true, \"shift\": true}]")?
+    assert stage.app.errands.is_empty()
+    assert stage.app.panels.copy_docs.editor.draft_content() == "$TEST_INITIAL_CAPTION_EN$TEST_TYPED_SUFFIX_EN"
 
     // External update while dirty shows COPY_DOC_SYNC_NOTICE_KEY + COPY_DOC_RELOAD_EXTERNAL_BTN_KEY and keeps local draft.
     let m_ext = sample_mirror("/zonda-tests/stage-ui", 2u64, false, [

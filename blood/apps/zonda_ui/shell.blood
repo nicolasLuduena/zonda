@@ -34,7 +34,7 @@ pub enum Msg {
 }
 
 /// A request that has no answer yet.
-priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool }
+priv struct Awaited { id: u64, from: PanelId, tag: str, edits: bool, is_copy_doc_save: bool = false }
 
 /// An ask that needs the world outside, waiting for the next `pump`.
 priv struct Errand { from: PanelId, ask: Ask }
@@ -207,8 +207,8 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
     }
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
-    s.panels.copy_docs.flush_journal_if_dirty(s.desk)
-    dialog_changed || img_changed || changed
+    let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
+    dialog_changed || img_changed || journal_changed || changed
 }
 
 /// Whether it is worth looking again soon.
@@ -265,12 +265,32 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
     false
 }
 
+/// Whether `order` is a transaction containing an `update_copy_doc` command (matching Rust
+/// `shell.rs:4541` so refused Copy Doc saves derive `keeps_draft` directly from the command).
+priv fn order_is_copy_doc_save(order: Order) -> bool {
+    let .Edit { transaction } = order else { return false }
+    let parsed = try std.json.Value.parse(transaction)
+    let .Ok(val) = move parsed else { return false }
+    let .Some(cmds) = val.get_view("commands") else { return false }
+    if !cmds.is_array() { return false }
+    for i in 0u64..cmds.len() {
+        if cmds.at_view(i) is .Some(cmd)
+            && cmd.get_view("type") is .Some(tv)
+            && tv.as_str() == .Some("update_copy_doc")
+        {
+            return true
+        }
+    }
+    false
+}
+
 priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: PanelId, tag: str, project_dir: Option<str>, edits: bool, move order: Order) {
     // A new action makes the last message old.
     if !(order is .Call { .. }) { s.desk.notice = .None }
+    let is_copy_doc_save = order_is_copy_doc_save(order)
     let id = s.next_id
     s.next_id += 1
-    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits })
+    s.awaited.push(Awaited { id, from, tag: tag.clone(), edits, is_copy_doc_save })
     let _ = orders.send(Request { id, project_dir: project_dir.clone(), order: move order })
 }
 
@@ -372,7 +392,8 @@ priv fn Shell.done(mut s: Shell, id: u64, move outcome: Outcome) {
             s.tell(.Some(asked.from), .Answer { tag: asked.tag, result: .Err(reason) })
         }
         .Refused { project_dir } => {
-            if asked.edits { s.show_refused(project_dir, false) }
+            let keeps_draft = asked.is_copy_doc_save && s.panels.copy_docs.editor.keeps_draft_of(project_dir)
+            if asked.edits { s.show_refused(project_dir, keeps_draft) }
             s.tell(.Some(asked.from), .Refused { tag: asked.tag, project_dir })
         }
     }

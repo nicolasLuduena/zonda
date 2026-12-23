@@ -1,7 +1,8 @@
 /// Copy Docs editor panel view (U11), ported from `crates/zonda-ui/src/copy_doc_editor.rs`.
 /// Omits Social Copy platform guides / limit bar and 1-click starter templates per #213 while
-/// keeping the live grapheme counter, Markdown preview toggle, voiceover synthesis button,
-/// external-update conflict banner, unsaved row marks, and recoverable-drafts panel.
+/// keeping the live Fluent grapheme counter, `kit.editor_doc` (`ui.SharedDocument`) multi-line
+/// editor, Markdown preview toggle, voiceover synthesis button, external-update conflict banner,
+/// crash-recovery journal warning banner, unsaved row marks, and recoverable-drafts panel.
 namespace zonda_ui.panels.copy_docs
 
 /// Renders the Markdown Copy Doc editor inside `slot-chat-content` when the Copy Doc tab is open.
@@ -38,6 +39,9 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         // 1. Header row: active Deliverable on the left, saved state + New on the right.
         view_header(mut v, s, active_deliverable, content_w, desk)
 
+        // Crash-recovery journal warning / backup banner (H1, M1).
+        view_journal_banner(mut v, s, desk)
+
         // Recoverable drafts panel (unsaved text from closed projects, removed docs, forced syncs,
         // or crash recovery).
         view_recoverable_drafts(mut v, s, content_w, desk)
@@ -72,14 +76,14 @@ pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
             kit.banner(mut v, "copy-doc-status-notice", .Success, notice, t)
         }
 
-        // 3. Toolbar + multi-line Markdown editor (or rendered Markdown preview) + grapheme counter
-        //    + optional Generate Voiceover button.
+        // 3. Toolbar + multi-line `kit.editor_doc` Markdown editor (or rendered Markdown preview)
+        //    + Fluent grapheme counter + optional Generate Voiceover button.
         view_editor_group(mut v, s, content_w, desk)
     }
 }
 
-/// Unsaved text of a project that is no longer open (or crash-recovered drafts).
-/// Drawn in place of the tabs' content while there is no project.
+/// Unsaved text of a project that is no longer open (or crash-recovered drafts), plus any
+/// crash-recovery journal warning banner. Drawn in place of the tabs' content without a project.
 pub fn view_drafts(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     let widths = zonda_ui.pane_widths(mut v, desk)
     let chat_w = match desk.layout.mode() {
@@ -87,7 +91,23 @@ pub fn view_drafts(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
         .EditorFirst => widths.right
     }
     let content_w = std.num.max(chat_w - 32.0, 180.0)
+    view_journal_banner(mut v, s, desk)
     view_recoverable_drafts(mut v, s, content_w, desk)
+}
+
+/// Shows a visible warning whenever crash-recovery journal protection is disabled, an unreadable
+/// journal was detected or backed up, or a journal flush failed (H1, M1).
+priv fn view_journal_banner(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let warn_opt: Option<str> = if s.journal_warning is .Some(msg) {
+        .Some(msg.clone())
+    } else if s.journal_loaded && (desk.config_dir is .None || desk.config_dir == .Some("")) {
+        .Some(desk.say("copy-doc-journal-disabled-banner"))
+    } else {
+        .None
+    }
+    if warn_opt is .Some(warn) {
+        kit.banner(mut v, COPY_DOC_JOURNAL_BANNER_KEY, .Warning, warn, desk.theme)
+    }
 }
 
 @derive(Copy, Eq)
@@ -103,17 +123,11 @@ priv fn view_compact_btn(
     selected: bool,
     t: kit.Theme,
     move msg: Msg,
-    max_w: f32 = 0.0,
+    pad_x_override: f32 = 0.0,
 ) {
     let font = kit.sans(12.0, if kind == .Quiet && !selected { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD })
-    let pad_x: f32 = if max_w > 0.0 { 7.0 } else { 12.0 }
-    let shown = if max_w > 0.0 {
-        let room = std.num.max(max_w - pad_x * 2.0, 12.0)
-        zonda_ui.cut(mut v, label, font, room)
-    } else {
-        label.clone()
-    }
-    let least = std.f32.ceil(v.measure_text(shown, font)) + pad_x * 2.0
+    let pad_x: f32 = if pad_x_override > 0.0 { pad_x_override } else { 12.0 }
+    let least = std.f32.ceil(v.measure_text(label, font)) + pad_x * 2.0
     if !enabled {
         let _ = move msg
         let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Sharp, pad: ui.Insets.xy(pad_x, 0.0) })
@@ -127,7 +141,7 @@ priv fn view_compact_btn(
                 probe.note(mut v, .Description, tooltip)
             }
             let txt_st = v.style(ui.Style { font, color: .Some(t.text_muted) })
-            zonda_ui.unbroken(mut v, "label", shown, font, txt_st)
+            zonda_ui.unbroken(mut v, "label", label, font, txt_st)
         }
         return
     }
@@ -139,8 +153,7 @@ priv fn view_compact_btn(
     let look = zonda_ui.pressable(bg, hover, t, ui.Insets.xy(pad_x, 0.0))
     if kind == .Primary { look.pressed_border = .Some(t.text_primary) }
     let flags: u8 = if selected { ui.SELECTABLE | ui.SELECTED } else { 0u8 }
-    zonda_ui.flat_button(mut v, key, shown, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, fg, move msg, flags)
-    if shown != label { probe.note(mut v, .Label, label) }
+    zonda_ui.flat_button(mut v, key, label, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 } }, look, font, fg, move msg, flags)
     if tooltip != "" {
         probe.note(mut v, .Help, tooltip)
         probe.note(mut v, .Description, tooltip)
@@ -273,6 +286,39 @@ priv fn view_copy_docs_list(
     }
 }
 
+priv fn view_toolbar_groups(
+    mut v: ui.View<Msg>,
+    save_label: str,
+    save_tooltip: str,
+    can_save: bool,
+    revert_label: str,
+    revert_tooltip: str,
+    can_revert: bool,
+    preview_label: str,
+    preview_tooltip: str,
+    preview_open: bool,
+    undo_label: str,
+    can_undo: bool,
+    redo_label: str,
+    can_redo: bool,
+    pad_x: f32,
+    t: kit.Theme,
+) {
+    v.row("copy-doc-toolbar-primary", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "copy-doc-toolbar-primary")
+        let save_kind: CompactBtnKind = if can_save { .Primary } else { .Quiet }
+        view_compact_btn(mut v, COPY_DOC_SAVE_BTN_KEY, save_label, save_tooltip, save_kind, can_save, false, t, Msg.Save, pad_x)
+        view_compact_btn(mut v, COPY_DOC_REVERT_BTN_KEY, revert_label, revert_tooltip, .Quiet, can_revert, false, t, Msg.Revert, pad_x)
+    }
+    v.row("copy-doc-toolbar-history", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        probe.name(mut v, "copy-doc-toolbar-history")
+        let preview_kind: CompactBtnKind = if preview_open { .Secondary } else { .Quiet }
+        view_compact_btn(mut v, "copy-doc-preview-toggle", preview_label, preview_tooltip, preview_kind, true, preview_open, t, Msg.TogglePreview, pad_x)
+        view_compact_btn(mut v, COPY_DOC_UNDO_BTN_KEY, undo_label, "", .Quiet, can_undo, false, t, Msg.Undo, pad_x)
+        view_compact_btn(mut v, COPY_DOC_REDO_BTN_KEY, redo_label, "", .Quiet, can_redo, false, t, Msg.Redo, pad_x)
+    }
+}
+
 priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: zonda_ui.Desk) {
     let t = desk.theme
     let has_active_doc = s.editor.active_copy_doc_id() is .Some(_)
@@ -296,43 +342,39 @@ priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: z
     v.col("copy-doc-editor-group", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
         probe.name(mut v, "copy-doc-editor-group")
 
-        // Toolbar row (fits cleanly even in the narrowest 860x560 window in Spanish).
+        // Toolbar: single row when all 5 labels fit naturally, wrapping cleanly into two rows on
+        // narrow Spanish windows (860x560) so "Descartar" and "Deshacer" never truncate to "Des…" (L4).
         let tb_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
-        let nat_save = std.f32.ceil(v.measure_text(save_label, tb_font)) + 24.0
-        let nat_rev = std.f32.ceil(v.measure_text(revert_label, tb_font)) + 24.0
-        let nat_prev = std.f32.ceil(v.measure_text(preview_label, tb_font)) + 24.0
-        let nat_undo = std.f32.ceil(v.measure_text(undo_label, tb_font)) + 24.0
-        let nat_redo = std.f32.ceil(v.measure_text(redo_label, tb_font)) + 24.0
-        let total_nat = nat_save + nat_rev + nat_prev + nat_undo + nat_redo + 24.0
-        let scale: f32 = if total_nat > content_w && total_nat > 24.0 {
-            std.num.max((content_w - 24.0) / (total_nat - 24.0), 0.35)
+        let w_save = std.f32.ceil(v.measure_text(save_label, tb_font))
+        let w_rev = std.f32.ceil(v.measure_text(revert_label, tb_font))
+        let w_prev = std.f32.ceil(v.measure_text(preview_label, tb_font))
+        let w_undo = std.f32.ceil(v.measure_text(undo_label, tb_font))
+        let w_redo = std.f32.ceil(v.measure_text(redo_label, tb_font))
+        let single_row_w = w_save + w_rev + w_prev + w_undo + w_redo + 5.0 * 24.0 + 20.0
+        let history_row_w = w_prev + w_undo + w_redo + 3.0 * 24.0 + 8.0
+
+        if single_row_w <= content_w {
+            v.row("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
+                probe.name(mut v, "copy-doc-toolbar")
+                view_toolbar_groups(
+                    mut v, save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
+                    preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
+                    12.0, t,
+                )
+            }
         } else {
-            1.0
-        }
-        let lim_save = if scale < 1.0 { std.f32.floor(nat_save * scale) } else { 0.0 }
-        let lim_rev = if scale < 1.0 { std.f32.floor(nat_rev * scale) } else { 0.0 }
-        let lim_prev = if scale < 1.0 { std.f32.floor(nat_prev * scale) } else { 0.0 }
-        let lim_undo = if scale < 1.0 { std.f32.floor(nat_undo * scale) } else { 0.0 }
-        let lim_redo = if scale < 1.0 { std.f32.floor(nat_redo * scale) } else { 0.0 }
-
-        v.row("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0 }) { mut v =>
-            probe.name(mut v, "copy-doc-toolbar")
-            v.row("copy-doc-toolbar-primary", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                probe.name(mut v, "copy-doc-toolbar-primary")
-                let save_kind: CompactBtnKind = if can_save { .Primary } else { .Quiet }
-                view_compact_btn(mut v, COPY_DOC_SAVE_BTN_KEY, save_label, save_tooltip, save_kind, can_save, false, t, Msg.Save, lim_save)
-                view_compact_btn(mut v, COPY_DOC_REVERT_BTN_KEY, revert_label, revert_tooltip, .Quiet, can_revert, false, t, Msg.Revert, lim_rev)
-            }
-            v.row("copy-doc-toolbar-history", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                probe.name(mut v, "copy-doc-toolbar-history")
-                let preview_kind: CompactBtnKind = if preview_open { .Secondary } else { .Quiet }
-                view_compact_btn(mut v, "copy-doc-preview-toggle", preview_label, preview_tooltip, preview_kind, true, preview_open, t, Msg.TogglePreview, lim_prev)
-                view_compact_btn(mut v, COPY_DOC_UNDO_BTN_KEY, undo_label, "", .Quiet, can_undo, false, t, Msg.Undo, lim_undo)
-                view_compact_btn(mut v, COPY_DOC_REDO_BTN_KEY, redo_label, "", .Quiet, can_redo, false, t, Msg.Redo, lim_redo)
+            let compact_pad: f32 = if history_row_w <= content_w { 10.0 } else { 6.0 }
+            v.col("copy-doc-toolbar", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                probe.name(mut v, "copy-doc-toolbar")
+                view_toolbar_groups(
+                    mut v, save_label, save_tooltip, can_save, revert_label, revert_tooltip, can_revert,
+                    preview_label, preview_tooltip, preview_open, undo_label, can_undo, redo_label, can_redo,
+                    compact_pad, t,
+                )
             }
         }
 
-        // Editor surface: rendered Markdown preview or multi-line editor well.
+        // Editor surface: rendered Markdown preview or multi-line `kit.editor_doc` well.
         let draft = s.editor.draft_content()
         if preview_open {
             let preview_aria = desk.say("copy-doc-preview-aria-label")
@@ -343,16 +385,14 @@ priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: z
                 kit.markdown_in(mut v, "copy-doc-markdown-preview", draft, std.num.max(content_w - 20.0, 120.0), t)
             }
         } else {
-            view_editor_textarea(mut v, draft, has_active_doc, desk)
+            view_editor_textarea(mut v, s, has_active_doc, desk)
         }
 
-        // Compact live UAX #29 grapheme counter (kept per U11; platform limit bar dropped per #213).
+        // Compact live UAX #29 grapheme counter formatted via Fluent (L5).
         let graphemes = count_graphemes(draft)
-        let counter_text = if desk.i18n.resolved_locale() == "es" {
-            "$graphemes caracteres"
-        } else {
-            "$graphemes chars"
-        }
+        let cnt_args = zonda.i18n.Args.new()
+        cnt_args.number("count", graphemes.cast_signed())
+        let counter_text = desk.say_with("copy-doc-char-count", cnt_args)
         v.row("copy-doc-counter-row", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
             probe.name(mut v, "copy-doc-counter-row")
             let cnt_font = kit.mono_tabular(10.5)
@@ -375,69 +415,96 @@ priv fn view_editor_group(mut v: ui.View<Msg>, s: State, content_w: f32, desk: z
     }
 }
 
-priv fn view_editor_textarea(mut v: ui.View<Msg>, draft: str, has_active_doc: bool, desk: zonda_ui.Desk) {
+priv fn view_editor_textarea(mut v: ui.View<Msg>, s: State, has_active_doc: bool, desk: zonda_ui.Desk) {
     let t = desk.theme
     let placeholder = desk.say("copy-doc-editor-placeholder")
     let aria_label = desk.say("copy-doc-editor-aria-label")
     let box_st = v.style(ui.Style { bg: .Some(t.bg_surface), corners: .Sharp })
+    let has_selection = s.buf.has_selection()
 
     v.col("copy-doc-editor-box", ui.Box { w: .Fill, h: .Fixed { pt: 92.0 }, style: box_st }) { mut v =>
         probe.name(mut v, "copy-doc-editor-box")
-        let input_st = v.style(ui.Style {
-            bg: .Some(t.bg_surface)
-            hover_bg: .Some(t.bg_surface)
-            pressed_bg: .Some(t.bg_surface)
-            border_w: 2.0
-            border: .Some(ui.Color.clear())
-            hover_border: .Some(if has_active_doc { t.border_strong } else { ui.Color.clear() })
-            pressed_border: .Some(if has_active_doc { t.accent_amber } else { ui.Color.clear() })
-            corners: .Sharp
-            pad: ui.Insets.xy(10.0, 8.0)
-            clip_children: true
-        })
-        v.col(COPY_DOC_EDITOR_INPUT_KEY, ui.Box { w: .Fill, h: .Fill, style: input_st }) { mut v =>
-            if has_active_doc {
-                v.on_click(Msg.Nothing)
-                v.describe(0u8, draft)
-            } else {
-                v.describe(ui.DISABLED, draft)
-            }
-            probe.name(mut v, COPY_DOC_EDITOR_INPUT_KEY)
-            probe.note(mut v, .Role, "textbox")
+        if s.buf.shared is .Some(shared_doc) && s.buf.pane is .Some(shared_pane) {
+            kit.editor_doc(
+                mut v,
+                COPY_DOC_EDITOR_INPUT_KEY,
+                placeholder,
+                shared_doc,
+                shared_pane,
+                kit.TextAreaSpec { height: 92.0, disabled: !has_active_doc, plain: true },
+                t,
+            )
             probe.note(mut v, .Label, aria_label)
-
-            v.scroll("scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                let shown = if draft == "" { placeholder.clone() } else { draft.clone() }
-                let ink = if !has_active_doc || draft == "" { t.text_muted } else { t.text_primary }
-                let txt_st = v.style(ui.Style { font: kit.sans(12.5, ui.FACE_REGULAR), color: .Some(ink) })
-                v.text_box("content", shown, .Fill, .Hug, txt_st)
-            }
         }
         if has_active_doc {
             v.on_input { move ev =>
                 match ev.kind {
-                    ui.InputKind.Down { button: .Left, clicks: _ } => ui.Reply.Take
-                    ui.InputKind.Key { key: .Enter, repeat: _ } => ui.Reply.Send(Msg.InsertNewline)
-                    ui.InputKind.Key { key: .Backspace, repeat: _ } => ui.Reply.Send(Msg.Backspace)
+                    ui.InputKind.Down { button: .Left, clicks } => ui.Reply.Send(Msg.EditorClick {
+                        x: ev.x, y: ev.y, clicks, shift: ev.mods.shift
+                    })
+                    ui.InputKind.Key { key: .Enter, repeat: _ } => ui.Reply.Send(Msg.EditorInsert("\n"))
+                    ui.InputKind.Key { key: .Backspace, repeat: _ } => ui.Reply.Send(Msg.EditorBackspace {
+                        word: ev.mods.cmd || ev.mods.ctrl || ev.mods.opt
+                    })
+                    ui.InputKind.Key { key: .Delete, repeat: _ } => ui.Reply.Send(Msg.EditorDelete {
+                        word: ev.mods.cmd || ev.mods.ctrl || ev.mods.opt
+                    })
+                    ui.InputKind.Key { key: .Left, repeat: _ } => ui.Reply.Send(Msg.EditorMoveHorizontal {
+                        dir: if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt { .WordLeft } else { .Left }
+                        mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .Right, repeat: _ } => ui.Reply.Send(Msg.EditorMoveHorizontal {
+                        dir: if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt { .WordRight } else { .Right }
+                        mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .Up, repeat: _ } => ui.Reply.Send(Msg.EditorMoveVertical {
+                        dir: .Up, lines: 1u64, mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .Down, repeat: _ } => ui.Reply.Send(Msg.EditorMoveVertical {
+                        dir: .Down, lines: 1u64, mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .PageUp, repeat: _ } => ui.Reply.Send(Msg.EditorMoveVertical {
+                        dir: .Up, lines: PAGE_MOVE_LINES, mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .PageDown, repeat: _ } => ui.Reply.Send(Msg.EditorMoveVertical {
+                        dir: .Down, lines: PAGE_MOVE_LINES, mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .Home, repeat: _ } => ui.Reply.Send(Msg.EditorMoveLineEdge {
+                        edge: if ev.mods.cmd || ev.mods.ctrl { .DocStart } else { .LineStart }
+                        mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .End, repeat: _ } => ui.Reply.Send(Msg.EditorMoveLineEdge {
+                        edge: if ev.mods.cmd || ev.mods.ctrl { .DocEnd } else { .LineEnd }
+                        mode: if ev.mods.shift { .Extend } else { .Collapse }
+                    })
+                    ui.InputKind.Key { key: .Escape, repeat: _ } => {
+                        if has_selection { ui.Reply.Send(Msg.EditorCollapseSelection) } else { ui.Reply.Pass }
+                    }
                     ui.InputKind.Key { key: .Space, repeat: _ } => {
-                        if ev.mods.cmd || ev.mods.ctrl { ui.Reply.Pass } else { ui.Reply.Send(Msg.AppendText(" ")) }
+                        if ev.mods.cmd || ev.mods.ctrl { ui.Reply.Pass } else { ui.Reply.Send(Msg.EditorInsert(" ")) }
                     }
                     ui.InputKind.Key { key: .Char { ch }, repeat: _ } => {
                         if ev.mods.cmd || ev.mods.ctrl {
-                            // Cmd+S / Ctrl+S saves; Ctrl+Z is absorbed so project undo doesn't fire;
-                            // Cmd+V / Ctrl+V pastes; overlay shortcuts pass through to the shell.
                             if (ch == 115u32 || ch == 83u32) && !ev.mods.shift && !ev.mods.opt {
                                 ui.Reply.Send(Msg.Save)
-                            } else if ch == 122u32 || ch == 90u32 {
-                                ui.Reply.Take
+                            } else if (ch == 97u32 || ch == 65u32) && !ev.mods.shift && !ev.mods.opt {
+                                ui.Reply.Send(Msg.EditorSelectAll)
+                            } else if (ch == 99u32 || ch == 67u32) && !ev.mods.shift && !ev.mods.opt {
+                                ui.Reply.Send(Msg.EditorCopy)
+                            } else if (ch == 120u32 || ch == 88u32) && !ev.mods.shift && !ev.mods.opt {
+                                ui.Reply.Send(Msg.EditorCut)
                             } else if (ch == 118u32 || ch == 86u32) && !ev.mods.shift && !ev.mods.opt {
                                 ui.Reply.Send(Msg.PasteRequest)
+                            } else if (ch == 122u32 || ch == 90u32) && !ev.mods.opt {
+                                if ev.mods.shift { ui.Reply.Send(Msg.EditorLocalRedo) } else { ui.Reply.Send(Msg.EditorLocalUndo) }
+                            } else if (ch == 121u32 || ch == 89u32) && !ev.mods.shift && !ev.mods.opt {
+                                ui.Reply.Send(Msg.EditorLocalRedo)
                             } else {
                                 ui.Reply.Pass
                             }
                         } else if ch >= 32u32 && ch != 127u32 {
                             if std.text.Char.check(ch) is .Some(_) {
-                                ui.Reply.Send(Msg.AppendText(std.text.from_scalar(ch)))
+                                ui.Reply.Send(Msg.EditorInsert(std.text.from_scalar(ch)))
                             } else {
                                 ui.Reply.Pass
                             }
@@ -449,7 +516,7 @@ priv fn view_editor_textarea(mut v: ui.View<Msg>, draft: str, has_active_doc: bo
                         if ev.mods.cmd || ev.mods.ctrl || text.is_empty() {
                             ui.Reply.Pass
                         } else {
-                            ui.Reply.Send(Msg.AppendText(text.clone()))
+                            ui.Reply.Send(Msg.EditorInsert(text.clone()))
                         }
                     }
                     _ => ui.Reply.Pass
