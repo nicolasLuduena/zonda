@@ -1,16 +1,20 @@
 /// Projects (U1): the menu at the top of the resources pane, and below it the list of deliverables.
-///
-/// The menu is done, and it is the example for every other panel: state, view, messages, what it asks
-/// of the daemon and what it hears back. The deliverables are not built yet.
+/// Ported from `crates/zonda-ui/src/deliverables.rs`, `deliverables_view.rs`, and the Projects
+/// switcher / deliverables handlers in `shell.rs`.
 namespace zonda_ui.panels.projects
 
 /// How many recent projects the menu lists.
 priv const LISTED: u64 = 6
+priv const TAG_CREATE_DELIVERABLE: str = "deliverables-create"
+priv const TAG_RENAME_DELIVERABLE: str = "deliverables-rename"
 
 /// Only what nobody else has to know. The list of projects and which one is open is in the `Desk`.
 pub struct State {
-    name: str = ""
-    folder: str = ""
+    pub name: str = ""
+    pub folder: str = ""
+    pub deliverables: DeliverablesPanelState = DeliverablesPanelState.new()
+    pub create_input: str = ""
+    pub rename_input: str = ""
 }
 
 pub fn State.new(launch: zonda_ui.LaunchConfig) -> State {
@@ -25,10 +29,17 @@ pub enum Msg {
     Open(str)
     /// One of the fields got the keyboard, or lost it.
     Typing(bool)
+    CreateInput(str)
+    CreateDeliverable(DeliverableCompositionKind)
+    SelectDeliverable(str)
+    BeginRename(str)
+    RenameInput(str)
+    ConfirmRename
+    CancelRename
     Nothing
 }
 
-pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
     match msg {
         .Name(text) => s.name = text.clone()
         .Folder(text) => s.folder = text.clone()
@@ -43,16 +54,188 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .Open(path) => out.ask(.OpenProject { path: path.clone() })
         .Typing(yes) => out.ask(.Typing(yes))
+        .CreateInput(text) => s.create_input = text.clone()
+        .CreateDeliverable(kind) => trigger_create_deliverable(mut s, kind, desk, mut out)
+        .SelectDeliverable(id) => select_deliverable(id, desk, mut out)
+        .BeginRename(id) => begin_rename_deliverable(mut s, id, mut cmds)
+        .RenameInput(text) => s.rename_input = text.clone()
+        .ConfirmRename => confirm_rename_deliverable(mut s, desk, mut out)
+        .CancelRename => cancel_rename_deliverable(mut s)
         .Nothing => {}
     }
 }
 
-pub fn hear(mut _s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     match event {
         .Picked { tag: "folder", paths } => if !paths.is_empty() { out.ask(.OpenProject { path: paths[0].clone() }) }
         // The dialog could not be shown. A project that didn't open is the frame's to report.
         .Answer { tag: "folder", result: .Err(reason) } => out.ask(.Say(desk.say_about("switcher-open-failed", "reason", reason)))
+        .Answer { tag, result: .Err(_) } if tag == TAG_CREATE_DELIVERABLE => s.deliverables.clear_pending_select()
+        .Refused { tag, .. } if tag == TAG_CREATE_DELIVERABLE => s.deliverables.clear_pending_select()
+        .ProjectChanged => {
+            s.deliverables.reset()
+            s.create_input = ""
+            s.rename_input = ""
+            reconcile_deliverables(mut s, desk, mut out)
+        }
+        .Connected | .Synced { .. } => reconcile_deliverables(mut s, desk, mut out)
+        .Disconnected => s.deliverables.clear_pending_select()
         _ => {}
+    }
+}
+
+priv fn reconcile_deliverables(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else {
+        s.deliverables.reset()
+        s.rename_input = ""
+        return
+    }
+    let was_renaming = s.deliverables.renaming_id() is .Some(_)
+    let prev_selected = desk.layout.selection.selected_deliverable_id.clone()
+    let has_pending = s.deliverables.pending_select_deliverable_id is .Some(_)
+    let stale_selected = prev_selected is .Some(cur) && !m.project.deliverables.contains(cur)
+
+    // Keep `selected_deliverable_id == .None` on plain project open/switch (so `Desk.deliverable_id()`
+    // falls back implicitly without clobbering manual `composition_id`), while still pruning any
+    // disappearing rename target.
+    if !has_pending && !stale_selected && desk.composition_id is .None {
+        if s.deliverables.renaming_id() is .Some(renaming) && !m.project.deliverables.contains(renaming) {
+            s.deliverables.cancel_rename()
+            s.rename_input = ""
+        }
+        return
+    }
+
+    let (next_selected, should_clear_canvas_selection) = if stale_selected && !has_pending && desk.composition_id is .None {
+        (s.deliverables.reconcile_with_project(m.project, prev_selected), true)
+    } else {
+        s.deliverables.reconcile_with_project_and_composition(
+            m.project,
+            prev_selected,
+            desk.composition_id,
+        )
+    }
+    if was_renaming && s.deliverables.renaming_id() is .None {
+        s.rename_input = ""
+    }
+    if next_selected != prev_selected {
+        out.ask(.SelectDeliverable(next_selected))
+        if should_clear_canvas_selection {
+            out.ask(.SelectComposition { id: .None, page_id: .None })
+            out.ask(.SelectLayer(.None))
+        }
+    }
+}
+
+priv fn select_deliverable(deliverable_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    out.ask(.SelectDeliverable(.Some(deliverable_id.clone())))
+    out.ask(.SelectComposition { id: .None, page_id: .None })
+    out.ask(.SelectLayer(.None))
+    if desk.over_canvas == .Some(.Mask) {
+        out.ask(.Close)
+    }
+}
+
+priv fn trigger_create_deliverable(
+    mut s: State,
+    kind: DeliverableCompositionKind,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let raw_input = "${s.create_input.trim()}"
+    let name = if raw_input == "" {
+        let next_idx = m.project.deliverables.len() + 1
+        let args = zonda.i18n.Args.new()
+        args.number("index", next_idx.cast_signed())
+        desk.say_with(kind.default_name_key(), args)
+    } else {
+        raw_input
+    }
+    let default_page_name = desk.say("deliverables-default-page-name")
+    let tx_label = desk.say(kind.create_tx_label_key())
+
+    let built = try build_create_deliverable_transaction(
+        m.project,
+        kind,
+        name,
+        default_page_name,
+        tx_label,
+    )
+    match move built {
+        .Ok(created) => {
+            let encoded = try created.transaction.to_json_pretty()
+            match move encoded {
+                .Ok(tx_json) => {
+                    s.create_input = ""
+                    s.deliverables.set_pending_select(created.deliverable_id)
+                    out.ask(.Edit { tag: TAG_CREATE_DELIVERABLE, transaction: move tx_json })
+                }
+                .Err(err) => {
+                    let reason = localize_deliverable_action_error(
+                        desk.i18n,
+                        DeliverableActionError.Protocol { reason: err.message() },
+                    )
+                    out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
+                }
+            }
+        }
+        .Err(err) => {
+            let reason = localize_deliverable_action_error(desk.i18n, err)
+            out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
+        }
+    }
+}
+
+priv fn begin_rename_deliverable(
+    mut s: State,
+    deliverable_id: str,
+    mut cmds: ui.Cmds<zonda_ui.Msg>,
+) {
+    s.rename_input = ""
+    s.deliverables.begin_rename(deliverable_id)
+    cmds.focus(rename_input_id(deliverable_id))
+}
+
+priv fn cancel_rename_deliverable(mut s: State) {
+    s.deliverables.cancel_rename()
+    s.rename_input = ""
+}
+
+priv fn confirm_rename_deliverable(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(deliverable_id) = s.deliverables.renaming_id() else { return }
+    let tx_label = desk.say("deliverables-tx-rename")
+
+    let built = try build_rename_deliverable_transaction(
+        m.project,
+        deliverable_id,
+        s.rename_input,
+        tx_label,
+    )
+    match move built {
+        .Ok(tx) => {
+            let encoded = try tx.to_json_pretty()
+            match move encoded {
+                .Ok(tx_json) => {
+                    s.deliverables.cancel_rename()
+                    s.rename_input = ""
+                    out.ask(.Edit { tag: TAG_RENAME_DELIVERABLE, transaction: move tx_json })
+                }
+                .Err(err) => {
+                    let reason = localize_deliverable_action_error(
+                        desk.i18n,
+                        DeliverableActionError.Protocol { reason: err.message() },
+                    )
+                    out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
+                }
+            }
+        }
+        .Err(.UnchangedName { .. }) => cancel_rename_deliverable(mut s)
+        .Err(err) => {
+            let reason = localize_deliverable_action_error(desk.i18n, err)
+            out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
+        }
     }
 }
 
@@ -129,5 +312,63 @@ pub fn shown_path(path: str, headless: bool) -> str {
     if headless && folder != "" { folder } else { path.clone() }
 }
 
-/// The body under "Deliverables". Drawn only while a project is open. Not built yet.
-pub fn view_deliverables(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "projects-deliverables", "U1", desk) }
+/// Formats an open project path for Inspector / status surfaces; in headless mode strips
+/// machine-local parent directories and returns `<folder>/zonda.json`.
+priv fn display_project_path(path: str, headless: bool) -> str {
+    if headless {
+        let folder = zonda_ui.folder_name(path)
+        if folder != "" { return "$folder/zonda.json" }
+    }
+    path.clone()
+}
+
+/// Resolves the active deliverable view item for `desk`'s active mirror.
+priv fn active_deliverable_item(desk: zonda_ui.Desk) -> Option<DeliverableListItem> {
+    let .Some(m) = desk.mirror else { return .None }
+    let .Some(resolved_id) = resolve_active_deliverable_id(m.project, desk.layout.selection.selected_deliverable_id) else {
+        return .None
+    }
+    let .Some(deliv) = m.project.deliverables.get_view(resolved_id) else { return .None }
+    let kind: DeliverableCompositionKind = if desk.is_timed(deliv.composition_id) { .Timed } else { .Static }
+    .Some(DeliverableListItem {
+        id: resolved_id.clone()
+        name: deliv.name.clone()
+        kind
+        is_active: true
+    })
+}
+
+test "display_project_path_and_active_deliverable_item" {
+    assert display_project_path("/home/alice/ZondaProjects/LaunchCampaign", true) == "LaunchCampaign/zonda.json"
+    assert display_project_path("/home/alice/ZondaProjects/LaunchCampaign/", true) == "LaunchCampaign/zonda.json"
+    assert display_project_path("/home/alice/ZondaProjects/LaunchCampaign", false) == "/home/alice/ZondaProjects/LaunchCampaign"
+    assert display_project_path("", true) == ""
+    assert shown_path("/home/alice/ZondaProjects/LaunchCampaign", true) == "LaunchCampaign"
+    assert shown_path("/home/alice/ZondaProjects/LaunchCampaign", false) == "/home/alice/ZondaProjects/LaunchCampaign"
+
+    let desk = zonda_ui.Desk.new(zonda_ui.LaunchConfig {}, true)?
+    assert active_deliverable_item(desk) is .None
+    let proj = zonda.doc.Project.new("Studio", "2026-12-16T00:00:00Z")?
+    proj.compositions.insert(
+        "comp-t",
+        zonda.doc.Composition {
+            id: "comp-t", name: "Reel"
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1920u32, height: 1080u32
+                    background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }
+                    duration: zonda.time.Ticks.from_seconds(10)?, tracks: []
+                }
+            }
+        },
+    )
+    proj.deliverables.insert(
+        "deliv-t",
+        zonda.doc.Deliverable { id: "deliv-t", name: "Hero Reel", composition_id: "comp-t", format: .Mp4, width: 1920u32, height: 1080u32, copy_docs: [] },
+    )
+    let json = proj.to_json_pretty()?
+    desk.mirror = .Some(zonda_ui.Mirror { project_dir: "/projects/Studio", revision: 0, project: move proj, project_json: move json })
+    let .Some(item) = active_deliverable_item(desk) else { assert false; return }
+    assert item.id == "deliv-t" && item.name == "Hero Reel" && item.kind == .Timed && item.is_active
+}
