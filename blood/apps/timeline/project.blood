@@ -8,6 +8,8 @@ struct Trouble { lines: Vec<str> }
 
 struct Cut {
     title: str
+    /// The id of the composition that is shown.
+    composition: str
     rate: Rate
     duration: zonda.time.Ticks
     width: u32
@@ -20,17 +22,12 @@ struct Cut {
     spans: Vec<player.Span>
     /// One line about the parts that are left out, or "".
     left_out: str
+    /// Why no clip here can be edited, or "".
+    locked: str
 }
 
-fn read_cut(folder: str) -> Cut needs { std.sys.Fs } fails { Trouble } {
-    let (dir, project) = try {
-        // The loader refuses a path with `..` in it, which is fine to type here.
-        let dir = zonda.doc.canonicalize_existing(folder)?
-        let project = zonda.doc.load_project_dir(dir)?
-        (dir, project)
-    } catch {
-        e => fail Trouble { lines: sentences(e, folder) },
-    }
+/// What the window needs of `project`, which was read from the folder `dir`.
+fn cut_of(dir: str, project: zonda.doc.Project) -> Cut needs { std.sys.Fs } fails { Trouble } {
     let .Some(id) = timed_composition(project) else { fail Trouble { lines: nothing_timed(project) } }
     let .Some(timeline) = timeline_of(project, id) else { fail Trouble { lines: nothing_timed(project) } }
     let track = if timeline.first_video_track() is .Some(i) {
@@ -39,8 +36,14 @@ fn read_cut(folder: str) -> Cut needs { std.sys.Fs } fails { Trouble } {
         zonda.doc.Track { id: "", name: "", kind: .Video, visible: true, clips: [] }
     }
     let paths = found_media(dir, project, track)
+    // The file lists clips in the order they were added.
+    let ordered = track.clips.clone()
+    ordered.sort_by(|a, b| a.timeline_in.cmp(b.timeline_in))
     let clips: Vec<Clip> = []
-    for c in track.clips {
+    for i in 0..ordered.len() {
+        let c = ordered[i]
+        let media = if project.media.get_view(c.media_id) is .Some(m) { m.duration } else { Option<zonda.time.Ticks>.None }
+        let (first, last) = reach(ordered, i, timeline.duration.value, media)
         clips.push(Clip {
             id: c.id.clone(),
             name: c.name.clone(),
@@ -48,10 +51,11 @@ fn read_cut(folder: str) -> Cut needs { std.sys.Fs } fails { Trouble } {
             length: c.duration,
             missing: !paths.contains(c.media_id),
             other_speed: !plain_speed(c.playback_rate),
+            first, last,
+            unmeasured: media is .None,
         })
     }
-    clips.sort_by(|a, b| a.start.cmp(b.start))
-    let spans = try { track.video_spans()? } catch { e => fail Trouble { lines: sentences(e, folder) } }
+    let spans = try { track.video_spans()? } catch { e => fail Trouble { lines: sentences(e, dir) } }
     let playable: Vec<player.Span> = []
     for s in spans {
         if !plain_speed(s.playback_rate) { continue }
@@ -61,6 +65,7 @@ fn read_cut(folder: str) -> Cut needs { std.sys.Fs } fails { Trouble } {
     let bg = timeline.background
     Cut {
         title: project.title.clone(),
+        locked: if project.has_shader_transitions(id) { "This timeline has transitions between its clips. Zonda can't edit those here yet." } else { "" },
         rate: Rate { num: timeline.frame_rate.num, den: timeline.frame_rate.den },
         duration: timeline.duration,
         width: timeline.width,
@@ -70,6 +75,7 @@ fn read_cut(folder: str) -> Cut needs { std.sys.Fs } fails { Trouble } {
         clips,
         track,
         spans: playable,
+        composition: id,
     }
 }
 

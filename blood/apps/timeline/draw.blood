@@ -16,6 +16,8 @@ const RED_SOFT: ui.Color = ui.Color.from_rgb(0x401A1Bu32, 1.0)
 const TEXT: ui.Color = ui.Color.from_rgb(0xF3ECEAu32, 1.0)
 const TEXT_SECOND: ui.Color = ui.Color.from_rgb(0xB5AAAAu32, 1.0)
 const TEXT_MUTED: ui.Color = ui.Color.from_rgb(0x81777Au32, 1.0)
+/// For a button that can't do anything now.
+const TEXT_FAINT: ui.Color = ui.Color.from_rgb(0x5A5254u32, 1.0)
 
 const BUTTONS_H: f32 = 26.0
 const RULER_H: f32 = 22.0
@@ -63,18 +65,13 @@ fn shortened(s: str, most: u64) -> str {
 }
 
 /// At the very end the last frame stays on screen.
-fn shown_tick(t: Timeline) -> i64 { std.num.min(t.playhead.value, std.num.max(t.duration.value - 1, 0)) }
+fn shown_tick(t: Timeline) -> i64 { std.num.min(t.peek ?? t.playhead.value, std.num.max(t.duration.value - 1, 0)) }
 
 /// The line under the tracks: the message, or else the clip under the pointer, or else the
 /// selected one, or else the aside.
 fn Timeline.note(t: Timeline) -> str {
     if t.message != "" { return t.message.clone() }
-    let shown = t.hovered
-    if shown is .None && t.selected is .Some(id) {
-        for i in 0..t.clips.len() {
-            if t.clips[i].id == id { shown = .Some(i); break }
-        }
-    }
+    let shown = if t.drag is .Some(d) { Option<u64>.Some(d.clip) } else if t.hovered is .None { t.selected_clip() } else { t.hovered }
     if shown is .Some(i) {
         let c = t.clips[i]
         let missing = if c.missing { " · media file not found" } else { "" }
@@ -98,6 +95,15 @@ impl ui.App<Msg> for Timeline {
             v.key(ui.KeyIn.End, ui.Mods {}, .GoTo(t.duration.value))
             v.key(ui.KeyIn.Left, ui.Mods {}, .Step(-1))
             v.key(ui.KeyIn.Right, ui.Mods {}, .Step(1))
+            // With Caps Lock a letter comes as a capital.
+            v.key(.Char { ch: 's' }, ui.Mods {}, .Do(.Split))
+            v.key(.Char { ch: 'S' }, ui.Mods {}, .Do(.Split))
+            v.key(.Char { ch: '[' }, ui.Mods {}, .Do(.TrimIn))
+            v.key(.Char { ch: ']' }, ui.Mods {}, .Do(.TrimOut))
+            // `ui` calls Ctrl `cmd`.
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true }, .Do(.Undo))
+            v.key(.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, .Do(.Redo))
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .GiveUp)
             t.draw_picture(mut v, std.num.max(height - DOCK_H, 0.0))
             t.draw_dock(mut v)
         }
@@ -167,23 +173,34 @@ fn Timeline.draw_dock(t: Timeline, mut v: ui.View<Msg>) {
     }
 }
 
+/// The width that all the buttons and both times need.
+const ROOMY_PT: f32 = 640.0
+
 fn Timeline.draw_buttons(t: Timeline, mut v: ui.View<Msg>, width: f32) {
     let live = t.duration.value > 0
     let font = ui.Font.aligned(11.5, ui.FACE_SEMIBOLD, .Center)
-    let button = if live {
-        v.style(ui.Style { bg: .Some(RAISED), hover_bg: .Some(HOVER), pressed_bg: .Some(LINE), color: .Some(TEXT), font })
-    } else {
-        v.style(ui.Style { bg: .Some(SURFACE), hover_bg: .Some(SURFACE), pressed_bg: .Some(SURFACE), color: .Some(TEXT_MUTED), font })
-    }
+    let on = v.style(ui.Style { bg: .Some(RAISED), hover_bg: .Some(HOVER), pressed_bg: .Some(LINE), color: .Some(TEXT), font })
+    let off = v.style(ui.Style { bg: .Some(SURFACE), hover_bg: .Some(SURFACE), pressed_bg: .Some(SURFACE), color: .Some(TEXT_FAINT), font })
+    let roomy = width >= ROOMY_PT
     v.row("buttons", ui.Box { w: .Fixed(width), h: .Fixed(BUTTONS_H), gap: 4.0, align: .Center }) { mut v =>
-        v.button_box("play", if t.playing { "Pause" } else { "Play" }, .Fixed(64.0), .Fixed(BUTTONS_H), button, .TogglePlay)
-        v.button_box("rewind", "Rewind", .Fixed(64.0), .Fixed(BUTTONS_H), button, .GoTo(0))
-        v.stack("clock", ui.Box { w: .Fixed(200.0), h: .Fixed(BUTTONS_H) }) { mut v =>
-            let _ = v.paint_text(timecode(t.playhead), text_mark(10.0, 0.0, 86.0, BUTTONS_H, 11.0, ui.FACE_MONO, TEXT))
-            let _ = v.paint_text("/ ${timecode(t.duration)}", text_mark(96.0, 0.0, 100.0, BUTTONS_H, 11.0, ui.FACE_MONO, TEXT_MUTED))
+        let playing = if live { on } else { off }
+        v.button_box("play", if t.playing { "Pause" } else { "Play" }, .Fixed(if roomy { 64.0 } else { 52.0 }), .Fixed(BUTTONS_H), playing, .TogglePlay)
+        if roomy { v.button_box("rewind", "Rewind", .Fixed(64.0), .Fixed(BUTTONS_H), playing, .GoTo(0)) }
+        v.stack("clock", ui.Box { w: .Fixed(if roomy { 200.0 } else { 92.0 }), h: .Fixed(BUTTONS_H) }) { mut v =>
+            let _ = v.paint_text(timecode(t.playhead), text_mark(if roomy { 10.0 } else { 5.0 }, 0.0, 86.0, BUTTONS_H, 11.0, ui.FACE_MONO, TEXT))
+            if roomy { let _ = v.paint_text("/ ${timecode(t.duration)}", text_mark(96.0, 0.0, 100.0, BUTTONS_H, 11.0, ui.FACE_MONO, TEXT_MUTED)) }
         }
-        // The rest of the row is for the editing buttons.
-        v.space()
+        for act in ACTS {
+            let (key, label, w): (str, str, f32) = match act {
+                .Split => ("split", "Split", 50.0)
+                .TrimIn => ("trim in", "Trim In", 58.0)
+                .TrimOut => ("trim out", "Trim Out", 64.0)
+                .Undo => ("undo", "Undo", 50.0)
+                .Redo => ("redo", "Redo", 50.0)
+            }
+            // One that can't run still takes the press, to say why.
+            v.button_box(key, label, .Fixed(w), .Fixed(BUTTONS_H), if t.can(act) { on } else { off }, .Do(act))
+        }
     }
 }
 
@@ -209,6 +226,8 @@ fn Timeline.draw_tracks(t: Timeline, mut v: ui.View<Msg>, width: f32) {
                 match e.kind {
                     .Down { button, .. } => if button == ui.Button.Left { .Send(Msg.Press(e.x)) } else { .Pass }
                     .Move => .Send(Msg.Point { at: .Lane, x: e.x })
+                    .Up { .. } => .Send(Msg.Release(e.x))
+                    .Cancel => .Send(Msg.GiveUp)
                     .Leave => .Send(Msg.Point { at: .Nothing, x: e.x })
                     .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x: e.x, dx, dy, along: e.mods.shift, precise })
                     _ => .Pass

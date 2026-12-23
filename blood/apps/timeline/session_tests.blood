@@ -1,0 +1,142 @@
+namespace timeline
+
+const TENTH: i64 = SECOND / 10
+
+/// A project in `dir` with clip `a` from 0 to 2 s and clip `b` from 4 to 6 s, both from the third second
+/// of a file of ten.
+fn write_trip(dir: str, ext: str = "{}", more: str = "") needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    std.sys.write_text("$dir/assets/a.mp4", "a")?
+    let track = track_json("v", true, "${clip_json("a", "a", 0, 20, 20)}, ${clip_json("b", "a", 40, 20, 20)}")
+    std.sys.write_text("$dir/zonda.json", "{${HEAD.replace("{}", ext)}, \"media\": {${media_json("a", 100)}}, \"compositions\": {${timed_json("main", "$track$more")}}}")?
+}
+
+/// Does what the worker does with one edit.
+fn Session.make(mut s: Session, edit: Edit) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    s.change(change_for(s.project(), "main", "v", edit)?)?
+}
+
+priv fn cut_a() -> Edit { .Split { clip: "a", at: 5 * TENTH } }
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+test "every edit is on the disk before the next, and undo and redo bring the same bytes back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let temp = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        write_trip(dir)?
+        std.sys.Clock.Test.advance(std.time.nanos(1_770_000_000_900_000_000u64))
+        let s = Session.open(dir)?
+        assert s.undo() == .Nothing && s.redo() == .Nothing && s.revision() == 0
+        let _ = s.make(.Undo) catch { e => { assert e.lines[0] == "There is nothing to undo."; .Reloaded } }
+        let outcome = s.make(cut_a())?
+        assert outcome is .Done(diff) && diff.ops.len() == 1
+        let first = text("$dir/zonda.json")?
+        // Whole seconds, as Rust writes them.
+        assert first.contains("\"updated_at\": \"2026-02-02T02:40:00Z\"") && first.contains("\"a-part-2\"")
+        assert text("$dir/.zonda/undo_history.json")?.contains("\"Split clip\"")
+        let _ = s.make(.Trim { clip: "a-part-2", side: .Start, to: 7 * TENTH })?
+        let second = text("$dir/zonda.json")?
+        assert s.revision() == 2 && s.undo() == .Ready && s.redo() == .Nothing
+        let _ = s.make(.Undo)?
+        assert text("$dir/zonda.json")? == first && s.redo() == .Ready
+        let _ = s.make(.Undo)?
+        assert s.undo() == .Nothing && s.project().updated_at == "2026-01-01T00:00:00Z"
+        let _ = s.make(.Redo)?
+        let _ = s.make(.Redo)?
+        assert text("$dir/zonda.json")? == second
+        // Another start finds the same history.
+        let again = Session.open(dir)?
+        assert again.undo() == .Ready && again.redo() == .Nothing && again.project().to_json_pretty()? == s.project().to_json_pretty()?
+    }
+}
+
+test "what another program saved is read again, and the edit that met it is not made" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let temp = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        write_trip(dir)?
+        let mine = Session.open(dir)?
+        let theirs = Session.open(dir)?
+        let _ = theirs.make(cut_a())?
+        let saved = text("$dir/zonda.json")?
+        assert mine.make(.Trim { clip: "b", side: .End, to: 50 * TENTH })? is .Reloaded
+        assert text("$dir/zonda.json")? == saved && mine.project().to_json_pretty()? == saved && mine.undo() == .Ready
+        assert mine.make(.Trim { clip: "b", side: .End, to: 50 * TENTH })? is .Done(_)
+        // Undo and redo look first too, and the history alone is enough.
+        let history = text("$dir/.zonda/undo_history.json")?
+        assert theirs.make(.Undo)? is .Reloaded
+        assert text("$dir/.zonda/undo_history.json")? == history
+        std.sys.write_text("$dir/.zonda/undo_history.json", "$history\n")?
+        assert mine.make(.Undo)? is .Reloaded
+        // A project that is gone, or damaged, is not written over.
+        std.sys.write_text("$dir/zonda.json", "{")?
+        let broken = try mine.make(.Undo)
+        assert broken is .Err(t) && t.lines[0] == "The project file zonda.json is damaged, so Zonda can't open it."
+        assert text("$dir/zonda.json")? == "{"
+        std.sys.Fs.remove_tree("$dir/zonda.json")?
+        let gone = try mine.make(.Undo)
+        assert gone is .Err(t) && t.lines[0].ends_with("is not a Zonda project.")
+    }
+}
+
+test "an edit that can't be made gets a sentence and changes no file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let temp = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        write_trip(dir)?
+        let before = text("$dir/zonda.json")?
+        let s = Session.open(dir)?
+        let bad: Vec<(Edit, str)> = [
+            (.Trim { clip: "a", side: .End, to: 45 * TENTH }, "The clip would run into the one beside it, so nothing was changed."),
+            (.Trim { clip: "b", side: .Start, to: 15 * TENTH }, "The clip's media file has nothing to show there, so nothing was changed."),
+            (.Trim { clip: "b", side: .End, to: 105 * TENTH }, "The clip can't start or end there, so nothing was changed."),
+            (.Trim { clip: "a", side: .End, to: 0 }, "That would leave nothing of the clip, so nothing was changed."),
+            (.Split { clip: "a", at: 20 * TENTH }, "The clip can't start or end there, so nothing was changed."),
+            (.Split { clip: "c", at: 0 }, "That clip isn't in the project any more, so nothing was changed."),
+        ]
+        for b in bad {
+            let got = try s.make(b.0)
+            let .Err(t) = got else { fail Trouble { lines: ["made: ${b.0}"] } }
+            assert "${b.0} ${t.lines[0]}" == "${b.0} ${b.1}"
+        }
+        assert text("$dir/zonda.json")? == before && s.revision() == 0
+    }
+}
+
+test "a timeline with transitions is shown but not edited" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let temp = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        let shader = "{\"id\": \"fade\", \"name\": \"Fade\", \"kind\": \"transition\", \"source\": {\"storage\": \"inline\", \"wgsl\": \"fn fs_transition() {}\"}}"
+        let fade = "{\"id\": \"t\", \"from_track_id\": \"v\", \"from_clip_id\": \"a\", \"to_track_id\": \"w\", \"to_clip_id\": \"c\", \"shader_id\": \"fade\"}"
+        write_trip(dir, "{\"zonda.shader_effects\": {\"schema_version\": 1, \"shaders\": {\"fade\": $shader}, \"transitions\": {\"main\": [$fade]}}}", ", ${track_json("w", true, clip_json("c", "a", 10, 20, 0))}")?
+        let s = Session.open(dir)?
+        assert cut_of(s.dir(), s.project())?.locked == "This timeline has transitions between its clips. Zonda can't edit those here yet."
+        let got = try s.make(cut_a())
+        assert got is .Err(t) && t.lines[0] == "Zonda can't change this part of the project here yet, so nothing was changed."
+    }
+}
+
+test "an undo that would touch more than this Zonda edits is known beforehand" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Test } {
+        let temp = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.path()
+        write_trip(dir)?
+        std.sys.Fs.make_dir_all("$dir/.zonda")?
+        let op = "{\"op\": \"deliverable_created\", \"deliverable\": {\"id\": \"d\", \"name\": \"D\", \"composition_id\": \"main\", \"format\": \"mp4\", \"width\": 160, \"height\": 90}}"
+        std.sys.write_text("$dir/.zonda/undo_history.json", "{\"schema_version\": 1, \"revision\": 1, \"undo_stack\": [{\"label\": \"Add MP4\", \"forward_ops\": [$op], \"previous_updated_at\": \"2026-01-01T00:00:00Z\", \"next_updated_at\": \"2026-01-01T00:00:00Z\"}], \"redo_stack\": []}")?
+        let s = Session.open(dir)?
+        assert s.undo() == .Foreign { label: "Add MP4" } && s.revision() == 1
+        let got = try s.make(.Undo)
+        assert got is .Err(t) && t.lines[0] == "Zonda can't change this part of the project here yet, so nothing was changed."
+        std.sys.write_text("$dir/.zonda/undo_history.json", "{\"schema_version\"")?
+        let broken = try Session.open(dir)
+        assert broken is .Err(t) && t.lines[0] == "The undo history of this project is damaged, so Zonda can't open it."
+    }
+}

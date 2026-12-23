@@ -1,0 +1,55 @@
+/// The thread that holds the project folder. Saving waits for the disk, and a refresh can't: so the
+/// window sends its edits here and goes on, and the answers come one for one and in order.
+namespace timeline
+
+/// `era` counts how often the folder had been read again when the user made the edit.
+struct Order { edit: Edit, era: u64 }
+
+/// The project as the window shows it, after `era` readings.
+struct Now { cut: Cut, revision: u64, undo: Past, redo: Past, era: u64 }
+
+enum News {
+    /// There is no timeline to show, at the start or since another program changed it. The thread has ended.
+    Lost(Trouble)
+    /// How the folder was found: when it was opened, or after another program changed it.
+    Found(Now)
+    /// An edit was made and saved.
+    Edited { now: Now, diff: zonda.proto.DocumentDiff }
+    Refused(Trouble)
+    /// The user hadn't seen yet that the project was another one by then.
+    Dropped
+}
+
+/// Reads the folder once, for a command that needs no window.
+fn read_cut(folder: str) -> Cut needs { std.sys.Fs } fails { Trouble } {
+    let s = Session.open(folder)?
+    cut_of(s.dir(), s.project())?
+}
+
+/// Runs until `orders` is closed, and carries out the last of them before it returns.
+fn work(folder: str, orders: std.sync.Receiver<Order>, news: std.sync.Sink<News>) needs { std.sys.Fs, std.sys.Clock } {
+    try {
+        let s = Session.open(folder)?
+        let cut = cut_of(s.dir(), s.project())?
+        let era: u64 = 0
+        let _ = news.send(.Found(s.now(cut, era)))
+        loop {
+            let order = try { orders.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+            if order.era != era { let _ = news.send(.Dropped); continue }
+            let done = try { s.change(change_for(s.project(), cut.composition, cut.track.id, order.edit)?)? }
+            match done {
+                .Err(why) => { let _ = news.send(.Refused(why.clone())); }
+                .Ok(outcome) => {
+                    cut = cut_of(s.dir(), s.project())?
+                    if outcome is .Reloaded { era += 1 }
+                    let now = s.now(cut, era)
+                    let _ = news.send(match outcome { .Done(diff) => .Edited { now, diff: diff.clone() }, .Reloaded => .Found(now) })
+                }
+            }
+        }
+    } catch { why => { let _ = news.send(.Lost(why)); } }
+}
+
+priv fn Session.now(s: Session, cut: Cut, era: u64) -> Now {
+    Now { cut: cut.clone(), revision: s.revision(), undo: s.undo(), redo: s.redo(), era }
+}

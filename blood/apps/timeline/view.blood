@@ -14,6 +14,10 @@ pub struct Wishes {
     pub seek: Option<zonda.time.Ticks> = .None
     /// The clip to select, or `.Some(.None)` to select nothing.
     pub select: Option<Option<str>> = .None
+    /// All of them, in the order they were made.
+    pub edits: Vec<Edit> = []
+    /// Show another place than the playhead's, or `.Some(.None)` to go back to that.
+    pub peek: Option<Option<Peek>> = .None
 }
 
 /// The window's size in points, and how many device pixels a point has.
@@ -29,6 +33,10 @@ enum Msg {
     Scrub(f32)
     ScrubEnd
     Press(f32)
+    Release(f32)
+    /// Escape, or the window lost the pointer.
+    GiveUp
+    Do(Act)
     Point { at: Over, x: f32 }
     Wheel { x: f32, dx: f32, dy: f32, along: bool, precise: bool }
 }
@@ -54,6 +62,8 @@ struct Drawn {
     /// Of the picture, then of the canvas.
     sizes: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
     unreadable: bool = false
+    /// The buttons that look like they do something: one bit for each of `ACTS`.
+    acts: u32 = 0u32
 }
 
 struct Label { px: i64, text: str }
@@ -65,7 +75,12 @@ pub struct Timeline {
     pub playing: bool = false
     /// The selected clip's id.
     pub selected: Option<str> = .None
-    /// A sentence for the user, such as why something failed.
+    /// Why no clip can be edited, or "".
+    pub locked: str = ""
+    /// What undo and redo would do.
+    pub undo: Past = .Nothing
+    pub redo: Past = .Nothing
+    /// A sentence for the user, such as why something failed. The next thing they do clears it.
     pub message: str = ""
     /// A sentence for when there is nothing else to say under the tracks.
     pub aside: str = ""
@@ -97,6 +112,9 @@ pub struct Timeline {
     /// The pointer's place in points while it drags along the ruler; outside the track too. Not in
     /// pixels, as the window may move to a denser display meanwhile.
     priv scrub: Option<f32> = .None
+    /// The edge being dragged, and the place whose picture is shown for it.
+    priv drag: Option<Drag> = .None
+    priv peek: Option<i64> = .None
     priv over: Over = .Nothing
     priv over_px: i64 = 0
     priv hovered: Option<u64> = .None
@@ -124,6 +142,7 @@ const GLIDE_NS: f64 = 45_000_000.0
 pub fn Timeline.set_clips(mut t: Timeline, move clips: Vec<Clip>) {
     t.clips = move clips
     t.clips_version += 1
+    t.forget_drag()
     // These point into the old clips. Until the next refresh there is nothing to hit.
     t.blocks = []
     t.hovered = .None
@@ -137,7 +156,9 @@ pub fn Timeline.take_wishes(mut t: Timeline) -> Wishes {
 
 /// The pointer shape for where the pointer is.
 pub fn Timeline.cursor(t: Timeline) -> ui.PointerCursor {
-    if t.duration.value > 0 && (t.scrub is .Some(_) || t.over == .Ruler) { .ResizeEW } else { .Default }
+    if t.duration.value <= 0 { return .Default }
+    if t.dragging() || t.scrub is .Some(_) || t.over == .Ruler { return .ResizeEW }
+    if t.over == .Lane && t.edge_at(t.over_px) is .Some(e) && t.fixed(e.0) == "" { .ResizeEW } else { .Default }
 }
 
 /// A window that is just opening or closing can report no size, or no density.
@@ -179,7 +200,14 @@ pub fn Timeline.refresh(mut t: Timeline, reported: Room, now_ns: u64) -> bool {
         t.scale = t.goal
     }
     t.settle_goal()
-    if t.scrub is .Some(x) { t.scrub_on(t.pointer_px(x), dt) } else { t.follow() }
+    if t.scrub is .Some(x) {
+        t.pull(t.pointer_px(x), dt)
+        t.seek_to(t.time_at(t.pointer_px(x)))
+    } else if t.dragging() {
+        if t.drag is .Some(d) && d.moved { t.pull(t.pointer_px(d.x), dt); t.drag_to(d.x) }
+    } else {
+        t.follow()
+    }
     t.last_playhead = t.playhead.value
     t.glide(dt)
     let changed = t.lay_out()
@@ -196,6 +224,7 @@ pub fn Timeline.refresh(mut t: Timeline, reported: Room, now_ns: u64) -> bool {
             picture: t.picture,
             sizes: t.sizes(),
             unreadable: t.unreadable,
+            acts: t.acts(),
         }
         changed = true
     }
@@ -209,7 +238,15 @@ priv fn Timeline.outdated(t: Timeline) -> bool {
     let d = t.drawn
     d.playhead != t.playhead.value || d.playing != t.playing || d.message != t.message || d.aside != t.aside
         || d.problem != t.problem || d.selected != t.selected || d.hovered != t.hovered || d.picture != t.picture
-        || d.sizes != t.sizes() || d.unreadable != t.unreadable
+        || d.sizes != t.sizes() || d.unreadable != t.unreadable || d.acts != t.acts()
+}
+
+const ACTS: [Act; 5] = [.Split, .TrimIn, .TrimOut, .Undo, .Redo]
+
+priv fn Timeline.acts(t: Timeline) -> u32 {
+    let bits = 0u32
+    for act in ACTS { bits = bits * 2u32 + (if t.can(act) { 1u32 } else { 0u32 }) }
+    bits
 }
 
 priv fn Timeline.settle_goal(mut t: Timeline) {
@@ -219,7 +256,7 @@ priv fn Timeline.settle_goal(mut t: Timeline) {
 }
 
 /// Dragging past an end of the track pulls the timeline along, faster the further out.
-priv fn Timeline.scrub_on(mut t: Timeline, px: i64, dt: u64) {
+priv fn Timeline.pull(mut t: Timeline, px: i64, dt: u64) {
     let width = t.track_px()
     let out = if px < 0 { px } else { std.num.max(px - width, 0) }
     if out != 0 && !t.fitted {
@@ -230,7 +267,6 @@ priv fn Timeline.scrub_on(mut t: Timeline, px: i64, dt: u64) {
         t.settle_goal()
         t.scale = t.goal
     }
-    t.seek_to(t.time_at(px))
 }
 
 /// The time at a pixel of the track. Past either end it is the time at that end.
@@ -318,20 +354,29 @@ priv fn Timeline.seek_to(mut t: Timeline, at: i64) {
     t.wishes.seek = .Some(t.playhead)
 }
 
-priv fn Timeline.set_playing(mut t: Timeline, on: bool) {
+fn Timeline.set_playing(mut t: Timeline, on: bool) {
     if t.playing == on { return }
     t.playing = on
     t.wishes.playing = .Some(on)
 }
 
 /// The pixel a pointer at `x` points is in.
-priv fn Timeline.pointer_px(t: Timeline, x: f32) -> i64 {
+fn Timeline.pointer_px(t: Timeline, x: f32) -> i64 {
     // No pointer is further out than this.
     let near = if x > -100_000.0 && x < 100_000.0 { x } else if x > 0.0 { 100_000.0 } else { -100_000.0 }
     (near * t.room.px_per_pt).floor().to_i64()
 }
 
 fn Timeline.update(mut t: Timeline, msg: Msg) {
+    match msg {
+        .Point { .. } => {}
+        .Wheel { .. } => {}
+        .Release(_) => {}
+        .ScrubEnd => {}
+        // An edge in the user's hand holds everything else.
+        .GiveUp => if t.dragging() { t.end_drag() }
+        _ => { if t.dragging() { return }; t.message = "" }
+    }
     match msg {
         .TogglePlay => if t.duration.value > 0 { t.set_playing(!t.playing) }
         .GoTo(at) => {
@@ -350,14 +395,14 @@ fn Timeline.update(mut t: Timeline, msg: Msg) {
             t.seek_to(t.time_at(t.pointer_px(x)))
         }
         .ScrubEnd => t.scrub = .None
-        .Press(x) => {
-            let hit = t.clip_at_px(t.pointer_px(x))
-            t.selected = if hit is .Some(i) { .Some(t.clips[i].id.clone()) } else { .None }
-            t.wishes.select = .Some(t.selected.clone())
-        }
+        .Press(x) => t.press(x)
+        .Release(x) => t.drop_edge(x)
+        .GiveUp => {}
+        .Do(act) => t.act(act)
         .Point { at, x } => {
             t.over = at
             t.over_px = t.pointer_px(x)
+            t.drag_to(x)
         }
         .Wheel { x, dx, dy, along, precise } => {
             // A notch of a wheel is a small number of points; a touchpad already sends its own.

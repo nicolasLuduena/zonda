@@ -1,0 +1,121 @@
+/// The open project folder. This file alone knows that the engine runs inside this program
+/// (docs/adr/0005): `Transaction`s go in, a diff, the revision and the project to read come out.
+namespace timeline
+
+struct Session {
+    store: zonda.engine.ProjectStore
+    /// What the folder held when it was read or written here last.
+    seen: Files
+}
+
+/// The two files an edit changes, as their hashes. A project that was never edited has no history.
+@derive(Eq)
+struct Files { project: str, history: Option<str> }
+
+enum Change { Commit(zonda.proto.Transaction), Undo, Redo }
+
+enum Outcome {
+    Done(zonda.proto.DocumentDiff)
+    /// Another program had changed the folder. It was read again, and the change was not made.
+    Reloaded
+}
+
+/// What undo or redo would do now.
+@derive(Eq, Show)
+enum Past {
+    Nothing
+    Ready
+    /// It would change something that Zonda can't change here yet.
+    Foreign { label: str }
+}
+
+fn Session.open(folder: str) -> Session needs { std.sys.Fs } fails { Trouble } {
+    // The loader refuses a path with `..` in it, which is fine to type here.
+    let dir = try { zonda.doc.canonicalize_existing(folder)? } catch { e => fail Trouble { lines: sentences(e, folder) } }
+    // Hashed first: a change between the two is then seen before the first edit.
+    let seen = try files_in(dir)
+    let store = try { zonda.engine.ProjectStore.open(dir)? } catch {
+        zonda.engine.EngineError.Doc(e) => fail Trouble { lines: sentences(e, folder) }
+        e => fail Trouble { lines: refused(e) }
+    }
+    Session { store: move store, seen: seen? }
+}
+
+fn Session.dir(s: Session) -> str { s.store.project_dir() }
+fn Session.project(s: Session) -> zonda.doc.Project { s.store.project() }
+fn Session.revision(s: Session) -> u64 { s.store.revision() }
+fn Session.undo(s: Session) -> Past { past(s.store.undo_stack()) }
+fn Session.redo(s: Session) -> Past { past(s.store.redo_stack()) }
+
+priv fn past(stack: Vec<zonda.engine.HistoryEntry>) -> Past {
+    if stack.is_empty() { return .Nothing }
+    let last = stack[stack.len() - 1]
+    if last.first_unmodelled_op() is .Some(_) { .Foreign { label: last.label.clone() } } else { .Ready }
+}
+
+/// Makes one change and saves it before it returns. When it fails, the project is as it was, here and
+/// on disk.
+fn Session.change(mut s: Session, change: Change) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let dir = s.dir()
+    if files_in(dir)? != s.seen {
+        s = Session.open(dir)?
+        return .Reloaded
+    }
+    let diff = try {
+        match change {
+            .Commit(tx) => s.store.commit(tx, now())?
+            .Undo => s.store.undo()?
+            .Redo => s.store.redo()?
+        }
+    } catch {
+        e => fail Trouble { lines: refused(e) }
+    }
+    // The change is saved by now. Files that can't be read back are read again before the next one.
+    let saved = try files_in(dir)
+    s.seen = if saved is .Ok(files) { files.clone() } else { Files { project: "", history: .None } }
+    .Done(diff)
+}
+
+/// The time as Rust writes it, in whole seconds: `2026-01-31T09:05:00Z`.
+priv fn now() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall().ns
+    std.time.format_rfc3339(std.time.Timestamp { ns: t - t % 1_000_000_000 })
+}
+
+priv fn files_in(dir: str) -> Files needs { std.sys.Fs } fails { Trouble } {
+    try {
+        let .Some(project) = hash_of(dir, zonda.doc.PROJECT_FILE_NAME)? else { fail zonda.doc.DocError.MissingProjectFile { path: dir.clone() } }
+        let internals = zonda.doc.verify_existing_child_within_root(dir, zonda.doc.INTERNALS_DIR_NAME)?
+        Files { project, history: if internals is .Some(inside) { hash_of(inside, zonda.engine.UNDO_HISTORY_FILE_NAME)? } else { .None } }
+    } catch {
+        e => fail Trouble { lines: sentences(e, dir) }
+    }
+}
+
+priv fn hash_of(dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let .Some(path) = zonda.doc.verify_existing_child_within_root(dir, name)? else { return .None }
+    .Some(std.enc.hex_32(std.crypto.sha256(zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits.default())?)))
+}
+
+/// Why the engine did not do it, for people.
+priv fn refused(e: zonda.engine.EngineError) -> Vec<str> {
+    match e {
+        .Doc(.Io { path, detail, .. }) => ["Zonda can't save to \"$path\", so nothing was changed.", "The system says: $detail."]
+        .NothingToUndo => ["There is nothing to undo."]
+        .NothingToRedo => ["There is nothing to redo."]
+        .NotFound { .. } => ["That clip isn't in the project any more, so nothing was changed."]
+        .ClipOverlap { .. } => ["The clip would run into the one beside it, so nothing was changed."]
+        .SourceBoundsOutOfRange { .. } => ["The clip's media file has nothing to show there, so nothing was changed."]
+        .InvalidTimelineEdit { .. } => ["The clip can't start or end there, so nothing was changed."]
+        .Unsupported { .. } => ["Zonda can't change this part of the project here yet, so nothing was changed."]
+        .UnsupportedHistoryVersion { .. } => ["This project's undo history was made by another version of Zonda.", "Update Zonda to open it."]
+        .CorruptHistory { .. } => damaged_history(e)
+        .InvalidHistoryUtf8 { .. } => damaged_history(e)
+        .MalformedHistoryJson { .. } => damaged_history(e)
+        _ => ["Zonda can't make this change, so nothing was changed.", "In detail: ${e.message()}."]
+    }
+}
+
+priv fn damaged_history(e: zonda.engine.EngineError) -> Vec<str> {
+    ["The undo history of this project is damaged, so Zonda can't open it.", "What is wrong in .zonda/undo_history.json: ${e.message()}."]
+}
