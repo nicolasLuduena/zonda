@@ -1,12 +1,12 @@
 /// Deciding what becomes of an MCP request: Blood answers at once, does the work in the project's
-/// queue, or passes the request on. A worker of its own reads each request, because an agent's
+/// queue or in a job beside it, or passes the request on. A worker of its own reads each request, because an agent's
 /// token has to be looked up first and the arguments may name files.
 namespace zondad
 
 const TOOL_WORKERS: u64 = 4
 
 /// An MCP request to look at. `agent` is the sender's own token, or `""` for the user's programs.
-struct ToolJob { who: u64, agent: str, request: Request }
+struct ToolJob { who: u64, agent: str, request: Request, settings: PlanSettings }
 
 /// What becomes of it.
 enum Sorted {
@@ -15,6 +15,9 @@ enum Sorted {
     Rust { project: str },
     /// For the queue of `project`, a canonical path.
     Queued { project: str, call: ToolCall },
+    /// A job of ours in `project`. It takes no turn. The caller `waits` for what it makes, or else
+    /// only gets to know the job.
+    Job { id: str, project: str, spec: MediaJobSpec, waits: bool },
 }
 
 fn work_tools(
@@ -25,8 +28,8 @@ fn work_tools(
 ) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     loop {
         let job = jobs.recv() ?? return
-        let ToolJob { who, agent, request } = move job
-        let sorted = try sort_request(request, agent, rust)
+        let ToolJob { who, agent, request, settings } = move job
+        let sorted = try sort_request(request, agent, settings, rust)
         let result = match move sorted {
             .Ok(it) => it,
             // Without an answer about the token, only the Rust daemon can tell what may be done.
@@ -37,7 +40,7 @@ fn work_tools(
     }
 }
 
-fn sort_request(request: Request, agent: str, rust: RustSide) -> Sorted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn sort_request(request: Request, agent: str, settings: PlanSettings, rust: RustSide) -> Sorted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
     // Anything but a `POST` is refused by the Rust daemon, after it looked at the token.
     if !(request.method is .Post) { return .Rust { project: "" } }
     let caller: Caller = .Owner
@@ -48,11 +51,11 @@ fn sort_request(request: Request, agent: str, rust: RustSide) -> Sorted needs { 
             .Refused { reply } => return .Answered { reply },
         }
     }
-    sort_call(request.body.view_of(), caller)
+    sort_call(request.body.view_of(), caller, settings)
 }
 
 /// `handle_mcp` of `crates/zondad/src/mcp.rs`.
-fn sort_call(body: [u8], caller: Caller) -> Sorted needs { std.sys.Fs } {
+fn sort_call(body: [u8], caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } {
     let read = try read_rpc(body)
     let rpc = match move read { .Ok(r) => r, .Err(e) => return .Answered { reply: e.to_reply() } }
     if rpc.version != "2.0" { return .Answered { reply: rpc_error(rpc.id, RPC_INVALID_REQUEST, "invalid jsonrpc version; expected \"2.0\"") } }
@@ -65,14 +68,14 @@ fn sort_call(body: [u8], caller: Caller) -> Sorted needs { std.sys.Fs } {
         "ping" => .Answered { reply: rpc_result(rpc.id, "{}") },
         "tools/list" => .Answered { reply: rpc_result(rpc.id, "{\"tools\":${as_value(zonda.data.tool_descriptors(), false)}}") },
         "tools/call" => {
-            let sorted = try sort_tool(rpc, caller)
+            let sorted = try sort_tool(rpc, caller, settings)
             match move sorted { .Ok(it) => it, .Err(Failure { message }) => .Answered { reply: tool_refusal(rpc.id, message) } }
         }
         other => .Answered { reply: rpc_error(rpc.id, RPC_UNKNOWN_METHOD, "unknown MCP method `${other}`") },
     }
 }
 
-fn sort_tool(rpc: RpcCall, caller: Caller) -> Sorted needs { std.sys.Fs } fails { Failure } {
+fn sort_tool(rpc: RpcCall, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
     let read = try read_call(rpc.params)
     let (tool, raw_args) = match move read {
         .Ok(found) => found,
@@ -85,6 +88,7 @@ fn sort_tool(rpc: RpcCall, caller: Caller) -> Sorted needs { std.sys.Fs } fails 
     let asked = args.text("project_dir")?
     match tool_home(tool, if tool == "run_media_tool" { args.text_if_any("tool_name") ?? "" } else { "" }) {
         .Nobody => .Answered { reply: rpc_error(rpc.id, RPC_INVALID_PARAMS, "unknown MCP tool `${tool}`") },
+        .Job => plan_agent_job(rpc.id, tool, args, caller, settings)?,
         .Rust => {
             // The Rust daemon judges these arguments. Which project it is only decides about turns.
             let project = match caller { .Agent { project: own } => own, .Owner => asked ?? "" }
@@ -116,11 +120,11 @@ fn canonical_if_there(path: str) -> str needs { std.sys.Fs } {
 
 /// Takes in client `i`'s request to the MCP server.
 fn Front.ask_tool(mut f: Front, i: u64, move request: Request) {
-    f.tool_jobs.push(ToolJob { who: f.name(i), agent: f.clients[i].agent.clone(), request: move request })
+    f.tool_jobs.push(ToolJob { who: f.name(i), agent: f.clients[i].agent.clone(), request: move request, settings: f.plan_settings() })
 }
 
 /// A worker has read an MCP request.
-fn Front.sorted(mut f: Front, who: u64, move request: Request, move sorted: Sorted) needs { std.sys.Net, std.sys.Poll } {
+fn Front.sorted(mut f: Front, who: u64, move request: Request, move sorted: Sorted) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let .Some(i) = f.find(who) else { return }
     f.clients[i].writes = true
     match move sorted {
@@ -131,6 +135,7 @@ fn Front.sorted(mut f: Front, who: u64, move request: Request, move sorted: Sort
             // A tool may work on another project than the one it names, or on their list.
             f.enter_rust(i, project, true)
         }
+        .Job { id, spec, waits, .. } => f.start_agent_job(i, id, spec, waits),
         .Queued { project, call } => {
             f.clients[i].request = .Some(move request)
             f.clients[i].edits = true

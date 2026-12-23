@@ -1,0 +1,243 @@
+/// What becomes of a generated asset besides being part of the project: a picture goes on a page, a
+/// video on a timeline (`import_and_commit_generated_artifact` of
+/// `crates/zondad/src/media_job.rs`). Nothing here touches the disk, and a commit that has to be
+/// tried again asks for everything anew, on the project as it is by then.
+///
+/// Another kind of job that changes a project is a variant of [[MediaUse]] and of [[Made]], and an
+/// arm in [[use_media]].
+namespace zondad
+
+/// What the asset of a job is for.
+@derive(Eq)
+pub enum MediaUse {
+    /// Only to be there (`/v1/media-jobs/start`).
+    Keep,
+    Image { placement: Option<ImageGenPlacement> },
+    Video { request: VideoGenRequest },
+}
+
+/// What a job answers with besides its asset.
+@derive(Eq, Show)
+pub enum Made { Nothing, Image(ImageGenResult), Video(VideoGenResult) }
+
+/// The same, now that the change made the project's revision `revision`.
+fn Made.at_revision(m: Made, revision: u64) -> Made {
+    let .Image(result) = m else { return m.clone() }
+    let out = result.clone()
+    out.revision = .Some(revision)
+    .Image(out)
+}
+
+/// The part of a change that depends on what the asset is for.
+struct Placing { label: str, commands: Vec<zonda.proto.Command> = [], made: Made = Made.Nothing }
+
+/// What a video file really holds.
+@derive(Copy, Eq, Show)
+struct ProbedVideo { width: u32, height: u32, duration: zonda.time.Ticks, frame_rate: zonda.time.FrameRate, has_audio: bool }
+
+/// Works out how `media`, the asset that the job `spec` made, is put to use in `project`.
+fn use_media(spec: MediaJobSpec, project: zonda.doc.Project, media: zonda.doc.SmartMedia, video: Option<ProbedVideo>, secrets: Vec<str>) -> Placing fails { JobError } {
+    let label = "Generate Smart Media `${media.id}` via `${spec.tool.id}`"
+    match spec.purpose {
+        .Keep => Placing { label },
+        .Image { placement } => {
+            let result = ImageGenResult {
+                job_id: local_job_id(spec.number), tool_id: spec.tool.id.clone(), asset_id: media.id.clone(), relative_path: media.asset_path.clone(),
+                width: media.width, height: media.height, sha256: media.sha256.clone(),
+            }
+            let .Some(target) = placement else { return Placing { label, made: .Image(result) } }
+            let (composition_id, page) = page_for_image(project, target)?
+            let layer = image_layer(page, media, target.layer_name ?? "Generated Image (${spec.tool.name})")
+            result.placed = .Some(PlacedLayer { layer_id: layer.id.clone(), deliverable_id: target.deliverable_id.clone(), page_id: page.id.clone() })
+            Placing {
+                label: "Generate & place Smart Media `${media.id}` via `${spec.tool.id}`",
+                commands: [.AddLayer { composition_id, page_id: page.id.clone(), layer }],
+                made: .Image(result),
+            }
+        }
+        .Video { request } => {
+            let .Some(found) = video else { fail invalid_job("video_gen artifact did not import as a Video Smart Media asset") }
+            let result = VideoGenResult {
+                job_id: local_job_id(spec.number), asset_id: media.id.clone(), relative_path: media.asset_path.clone(), duration: found.duration,
+                width: found.width, height: found.height, frame_rate: found.frame_rate, has_audio: found.has_audio,
+            }
+            let commands: Vec<zonda.proto.Command> = []
+            if request.deliverable_id is .Some(deliverable) {
+                let placed = place_video(project, deliverable, request, media.id, clip_name(request.prompt, secrets, media.id), found)?
+                commands = placed.commands
+                result.clip_id = .Some(placed.clip_id)
+                result.audio_clip_id = placed.audio_clip_id
+            }
+            try { result.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
+            Placing { label, commands, made: .Video(result) }
+        }
+    }
+}
+
+fn missing(kind: str, id: str) -> JobError { job_doc_error(.MissingReference { kind: kind.clone(), id: id.clone() }) }
+
+/// The composition that shows `deliverable_id`.
+fn composition_of(project: zonda.doc.Project, deliverable_id: str) -> zonda.doc.Composition fails { JobError } {
+    let .Some(deliverable) = project.deliverables.lookup(deliverable_id) else { fail missing("deliverable", deliverable_id) }
+    let .Some(composition) = project.compositions.lookup(deliverable.composition_id) else { fail missing("composition", deliverable.composition_id) }
+    composition
+}
+
+/// A name no one has: `base`, or else `base-2`, `base-3`, ….
+fn free_name(base: str, taken: Vec<str>) -> str {
+    if !taken.contains(base) { return base.clone() }
+    let n: u64 = 2
+    while taken.contains("${base}-${n}") { n += 1 }
+    "${base}-${n}"
+}
+
+// ---- Pictures ----
+
+/// The page `target` names, and its composition.
+fn page_for_image(project: zonda.doc.Project, target: ImageGenPlacement) -> (str, zonda.doc.Page) fails { JobError } {
+    let composition = composition_of(project, target.deliverable_id)?
+    match composition.body {
+        .Static { pages } => {
+            if target.page_index >= pages.len() { fail invalid_job("placement page_index is out of bounds for target Deliverable") }
+            (composition.id.clone(), pages[target.page_index].clone())
+        }
+        .Timed { .. } => fail invalid_job("image_gen placement requires a static Deliverable Composition"),
+    }
+}
+
+/// The picture in the middle of `page`, made smaller when it would not fit.
+fn image_layer(page: zonda.doc.Page, media: zonda.doc.SmartMedia, name: str) -> zonda.doc.Layer {
+    let ids: Vec<str> = []
+    for layer in page.layers { ids.push(layer.id.clone()) }
+    let scale = 1.0f32
+    if media.width > page.width || media.height > page.height {
+        scale = std.num.min<f32>(page.width.to_f32() / std.num.max<u32>(media.width, 1).to_f32(), page.height.to_f32() / std.num.max<u32>(media.height, 1).to_f32())
+    }
+    zonda.doc.Layer {
+        id: free_name("layer-${media.id}", ids), name: name.clone(), visible: true, opacity: 1.0f32,
+        transform: zonda.doc.Transform2D { x: page.width.to_f32() / 2.0f32, y: page.height.to_f32() / 2.0f32, scale_x: scale, scale_y: scale, rotation_deg: 0.0f32 },
+        content: .Image { media_id: media.id.clone() },
+    }
+}
+
+// ---- Videos ----
+
+fn timeline_in(composition: zonda.doc.Composition) -> zonda.doc.Timeline fails { JobError } {
+    match composition.body {
+        .Timed { timeline } => timeline.clone(),
+        .Static { .. } => fail invalid_job("video_gen timeline placement requires a timed Composition Deliverable"),
+    }
+}
+
+fn video_track(timeline: zonda.doc.Timeline, id: str) -> str fails { JobError } {
+    for track in timeline.tracks {
+        if track.id != id { continue }
+        if !(track.kind is .Video) { fail invalid_job("video_gen target track must have kind TrackKind::Video") }
+        return track.id.clone()
+    }
+    fail missing("track", id)
+}
+
+/// Whether a request's place on a timeline exists, before the tool runs
+/// (`validate_video_gen_placement_preflight`).
+fn check_video_place(project: zonda.doc.Project, request: VideoGenRequest) fails { JobError } {
+    let .Some(deliverable) = request.deliverable_id else {
+        if request.track_id is .Some(_) { fail invalid_job("video_gen track_id requires deliverable_id") }
+        return
+    }
+    let timeline = timeline_in(composition_of(project, deliverable)?)?
+    if request.track_id is .Some(id) { let _ = video_track(timeline, id)? }
+}
+
+struct PlacedVideo { commands: Vec<zonda.proto.Command>, clip_id: str, audio_clip_id: Option<str> }
+
+/// Puts the video `media_id` and its sound on the timeline of `deliverable_id`: on the asked track,
+/// or on the first one with room, or on a new one (`build_video_gen_placement_commands`).
+fn place_video(project: zonda.doc.Project, deliverable_id: str, request: VideoGenRequest, media_id: str, name: str, video: ProbedVideo) -> PlacedVideo fails { JobError } {
+    let composition = composition_of(project, deliverable_id)?
+    let timeline = timeline_in(composition)?
+    let audio_tracks = project.audio_tracks_for(composition.id)
+    let start = request.timeline_start ?? zonda.time.ZERO
+    let range = try { zonda.time.TimeRange.from_start_duration(start, video.duration)? } catch { e => fail job_doc_error(.Time(e)) }
+    let composition_id = composition.id.clone()
+    let commands: Vec<zonda.proto.Command> = []
+    if range.end > timeline.duration { commands.push(.UpdateTimeline { composition_id: composition_id.clone(), duration: .Some(range.end) }) }
+
+    // Tracks and clips of both kinds share their names.
+    let track_ids: Vec<str> = []
+    let clip_ids: Vec<str> = []
+    let free_video: Option<str> = .None
+    let free_audio: Option<str> = .None
+    for track in timeline.tracks {
+        track_ids.push(track.id.clone())
+        let room = true
+        for clip in track.clips {
+            clip_ids.push(clip.id.clone())
+            if (try clip.timeline_range()) is .Ok(taken) && taken.intersects(range) { room = false }
+        }
+        if room && track.kind is .Video && free_video is .None { free_video = .Some(track.id.clone()) }
+    }
+    for track in audio_tracks {
+        track_ids.push(track.id.clone())
+        let room = true
+        for clip in track.clips {
+            clip_ids.push(clip.id.clone())
+            if (try clip.timeline_range()) is .Ok(taken) && taken.intersects(range) { room = false }
+        }
+        if room && free_audio is .None { free_audio = .Some(track.id.clone()) }
+    }
+
+    let one = zonda.time.Rational.new(1, 1) ?? fail job_doc_error(.Time(.ZeroDenominator))
+    let clip = zonda.doc.Clip {
+        id: free_name("clip-${media_id}", clip_ids), name: name.clone(), media_id: media_id.clone(), timeline_in: start, duration: video.duration, source_in: zonda.time.ZERO,
+        playback_rate: one, opacity: 1.0f32,
+        transform: zonda.doc.Transform2D { x: timeline.width.to_f32() * 0.5f32, y: timeline.height.to_f32() * 0.5f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+    }
+    let clip_id = clip.id.clone()
+    // An asked track is taken even when it is full: then the change is refused.
+    if request.track_id is .Some(id) { free_video = .Some(video_track(timeline, id)?) }
+    match free_video {
+        .Some(track_id) => commands.push(.AddClip { composition_id: composition_id.clone(), track_id, clip }),
+        .None => commands.push(.AddTrack {
+            composition_id: composition_id.clone(),
+            track: zonda.doc.Track { id: numbered_name("track-video-gen", track_ids), name: "Generated Video", kind: .Video, visible: true, clips: [clip] },
+        }),
+    }
+    if !video.has_audio { return PlacedVideo { commands, clip_id, audio_clip_id: .None } }
+
+    let sound = zonda.doc.AudioClip {
+        id: free_name("aclip-${media_id}", clip_ids), name: name.clone(), media_id: media_id.clone(), timeline_in: start, duration: video.duration, source_in: zonda.time.ZERO,
+        playback_rate: one, gain: 1.0f32,
+    }
+    let audio_clip_id = sound.id.clone()
+    match free_audio {
+        .Some(track_id) => commands.push(.AddAudioClip { composition_id, track_id, clip: sound }),
+        .None => commands.push(.AddAudioTrack {
+            composition_id,
+            track: zonda.doc.AudioTrack { id: numbered_name("track-audio-gen", track_ids), name: "Generated Audio", gain: 1.0f32, clips: [sound] },
+        }),
+    }
+    PlacedVideo { commands, clip_id, audio_clip_id: .Some(audio_clip_id) }
+}
+
+/// `base-1`, or the next number that is free.
+fn numbered_name(base: str, taken: Vec<str>) -> str {
+    let n: u64 = 1
+    while taken.contains("${base}-${n}") { n += 1 }
+    "${base}-${n}"
+}
+
+/// The start of the prompt as a name for the clip, without secrets. `fallback` is used when nothing
+/// can be shown (`sanitize_generated_clip_name`).
+fn clip_name(prompt: str, secrets: Vec<str>, fallback: str) -> str {
+    if prompt.contains("$${secret:") || prompt.contains("$${env:") { return fallback.clone() }
+    let kept = ""
+    let count: u64 = 0
+    for c in zonda.secrets.redact_secrets_in_text(prompt, secrets).chars() {
+        if zonda.doc.is_control(c) { continue }
+        if count == 48 { break }
+        kept.push_char(c)
+        count += 1
+    }
+    if zonda.doc.is_blank(kept) { fallback.clone() } else { kept.trim().clone() }
+}

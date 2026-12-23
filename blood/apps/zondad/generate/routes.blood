@@ -1,0 +1,119 @@
+/// Asking for a picture or a video: two routes for the user's programs, and for agents the tools
+/// `generate_image`, `video_gen`, and `image_gen` inside `run_media_tool`. All of them start a job
+/// like any other ([[Front.start_job]]). It belongs to nobody's turn: the project can be edited
+/// while the tool runs, and only the commit at the end is an edit.
+namespace zondad
+
+pub const IMAGE_GEN_PATH: str = "/v1/media-jobs/image-gen"
+pub const VIDEO_GEN_PATH: str = "/v1/media-jobs/video-gen"
+
+/// How much longer than its tool an agent's call may take.
+const IMAGE_GRACE_MS: u64 = 30_000
+
+pub fn generate() -> Group { Group { name: "generate", paths: [IMAGE_GEN_PATH, VIDEO_GEN_PATH] } }
+
+/// Works out what a `POST` to one of the two paths asks for.
+fn plan_typed_start(path: str, body: [u8], settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    if path == IMAGE_GEN_PATH {
+        let read = try read_image_start(body)
+        return match move read {
+            .Ok(start) => plan_image(JobPlace { project_dir: start.project_dir, config_dir: start.config_dir }, start.request, settings)?,
+            .Err(e) => .Refuse(e.to_reply()),
+        }
+    }
+    let read = try read_video_start(body)
+    match move read {
+        .Ok(start) => plan_video(JobPlace { project_dir: start.project_dir, config_dir: start.config_dir }, start.request, settings)?,
+        .Err(e) => .Refuse(e.to_reply()),
+    }
+}
+
+// ---- Agents ----
+
+/// Whether `tool` is one of ours that starts a job. `media_tool` is the one inside `run_media_tool`.
+fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || (tool == "run_media_tool" && media_tool == "image_gen") }
+
+/// Plans the job that an agent's call asks for. A failure is what the agent reads.
+fn plan_agent_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let video = tool == "video_gen"
+    let allowed: Vec<str> = if video { video_request_fields() } else if tool == "run_media_tool" { ["tool_name", "args"] } else { image_request_fields() }
+    allowed.push("project_dir")
+    args.only(allowed)?
+    let project = canonical_if_there(caller.project(asked)?)
+    let fields = if tool == "run_media_tool" { args.nested()?.fields } else { args.fields.clone() }
+    if tool != "run_media_tool" { let _ = fields.remove("project_dir") }
+    let place = JobPlace { project_dir: project.clone() }
+
+    let planned = if video {
+        let request = try { read_video_request(fields)? } catch { e => fail Failure { message: "invalid video_gen arguments: ${json_detail(e)}" } }
+        try { request.validate()? } catch { e => fail Failure { message: e.message() } }
+        try plan_video(place, request, settings)
+    } else {
+        let request = try { read_image_request(fields)? } catch { e => fail Failure { message: "invalid generate_image arguments: ${json_detail(e)}" } }
+        try { request.validate()? } catch { e => fail Failure { message: e.message() } }
+        try plan_image(place, request, settings)
+    }
+    match move planned {
+        .Ok(.Start(spec)) => .Job { id: id.clone(), project, spec, waits: !video },
+        .Ok(_) => .Rust { project },
+        .Err(e) => fail Failure { message: job_refusal(e.message) },
+    }
+}
+
+fn json_detail(e: zonda.doc.DocError) -> str { match e { .MalformedJson { detail, .. } => detail.clone(), other => other.message() } }
+
+const HOST_REFUSED: str = "AgentHost rejected operation: "
+
+/// Why no job started, as an agent is told. Rust has an error of its own for a path that leads out
+/// of its folder (`map_daemon_error`).
+fn job_refusal(message: str) -> str { if message.starts_with("path traversal or symlink escape rejected: ") { message.clone() } else { "${HOST_REFUSED}${message}" } }
+
+/// An agent that waits for its picture. `who` is a client's [[Front.name]], `id` its request's.
+struct WaitingAgent { number: u64, who: u64, id: str, limit_ms: u64, until_ms: u64 }
+
+/// Starts the job that client `i` asked for over MCP. A video is worth a job id at once; for a
+/// picture the agent waits.
+fn Front.start_agent_job(mut f: Front, i: u64, id: str, planned: MediaJobSpec, waits: bool) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let spec = planned.clone()
+    spec.agent = f.clients[i].agent.clone()
+    let limit_ms = (match spec.tool.effective_backend() { .Subprocess(cfg) => cfg.timeout_ms, .HttpAsync(cfg) => cfg.timeout_ms }) + IMAGE_GRACE_MS
+    let started = try f.start_job(mut spec)
+    match started {
+        .Ok(_) if waits => f.media.waiting.push(WaitingAgent { number: spec.number, who: f.name(i), id: id.clone(), limit_ms, until_ms: f.now.ms + limit_ms }),
+        .Ok(record) => f.answer(i, tool_answer(id, as_value(job_response(record), false))),
+        .Err(e) => f.answer(i, tool_refusal(id, "${HOST_REFUSED}${e.message}")),
+    }
+}
+
+/// Tells the agent that waits for job `number` how it ended.
+fn Front.answer_waiting(mut f: Front, number: u64, outcome: JobOutcome) needs { std.sys.Net, std.sys.Poll } {
+    let waiting = std.mem.take(mut f.media.waiting)
+    for agent in move waiting {
+        if agent.number != number { f.media.waiting.push(agent); continue }
+        let reply = match outcome {
+            .Succeeded { made: .Image(result), .. } => tool_answer(agent.id, as_value(result.to_json(), false)),
+            .Succeeded { .. } => tool_refusal(agent.id, "${HOST_REFUSED}transport error: the job made no picture"),
+            .Failed { reason } => tool_refusal(agent.id, "${HOST_REFUSED}transport error: ${reason}"),
+            .Cancelled => tool_refusal(agent.id, "${HOST_REFUSED}invalid media tool request: media job was cancelled"),
+        }
+        f.answer_agent(agent, reply)
+    }
+}
+
+fn Front.answer_agent(mut f: Front, agent: WaitingAgent, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
+    // An agent that left does not stop its job.
+    let .Some(i) = f.find(agent.who) else { return }
+    f.answer(i, reply)
+    f.settle(i)
+}
+
+/// Cancels the jobs that agents have waited for too long.
+fn Front.end_waiting(mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let waiting = std.mem.take(mut f.media.waiting)
+    for agent in move waiting {
+        if f.now.ms < agent.until_ms { f.media.waiting.push(agent); continue }
+        if f.media.store.by_number(agent.number) is .Some(record) { let _ = f.cancel_job(record.project_dir, record.job_id) }
+        f.answer_agent(agent, tool_refusal(agent.id, "${HOST_REFUSED}transport error: image_gen job timed out after ${agent.limit_ms} ms"))
+    }
+}

@@ -13,7 +13,7 @@ pub const MAX_LOCAL_PROVENANCE_BYTES: u64 = 786_432
 const MAX_ASSET_TX_BYTES: u64 = MAX_TX_BYTES - 131_072
 const COMMIT_MS: u64 = 30_000
 
-struct Committed { asset_id: str, relative_path: str, revision: u64 }
+struct Committed { asset_id: str, relative_path: str, revision: u64, made: Made }
 
 /// Imports the file at `artifact` as a new asset of the job's project. `commit_lock` holds one
 /// token: a commit rewrites the whole record of provenance, so two at once would lose an entry.
@@ -34,17 +34,17 @@ fn commit_artifact(spec: MediaJobSpec, artifact: str, max_bytes: u64, secrets: V
         check_imported(spec, media, checked, max_bytes)?
         let _ = commit_lock.recv() ?? fail JobError { status: 500, message: "the daemon is stopping" }
         defer { let _ = commit_lock.send(()) }
-        send_commit(spec, media, secrets, own)?
+        send_commit(spec, media, checked.video, secrets, own)?
     }
     match accepted {
-        .Ok(.Yes { revision }) => Committed { asset_id, relative_path: media.asset_path, revision },
+        .Ok(.Yes { revision, made }) => Committed { asset_id, relative_path: media.asset_path, revision, made },
         // The asset may be part of the project by now, so its file stays.
         .Ok(.Unknown { reason }) => fail JobError { status: 502, message: reason },
         .Err(e) => { discard_job_file(created); fail e }
     }
 }
 
-struct CheckedArtifact { extension: str, sha256: str = "", width: u32 = 0, height: u32 = 0 }
+struct CheckedArtifact { extension: str, sha256: str = "", width: u32 = 0, height: u32 = 0, video: Option<ProbedVideo> = .None }
 
 /// Looks at an artifact before it touches the project's assets: a video must play, a picture must
 /// decode, and a cutout must have transparency.
@@ -54,8 +54,9 @@ fn check_artifact(kind: zonda.tools.MediaToolKind, path: str, max_bytes: u64) ->
         .VideoGen => {
             if !zonda.tools.allowed_video_output_extensions().contains(extension) { fail invalid_job("video_gen artifact extension must be one of: mp4, mov, webm") }
             let probe = try { media_import.probe_video(path)? } catch { e => fail JobError { status: 500, message: e.message() } }
-            if probe.duration <= zonda.time.ZERO && probe.frame_count == 0 { fail invalid_job("generated video reported non-positive duration") }
-            CheckedArtifact { extension }
+            let duration = video_length(probe)?
+            let has_audio = (try media_import.probe_audio(path)) is .Ok(_)
+            CheckedArtifact { extension, video: .Some(ProbedVideo { width: probe.width, height: probe.height, duration, frame_rate: probe.frame_rate, has_audio }) }
         }
         .ImageGen => {
             let limit = std.num.min<u64>(max_bytes, MAX_JOB_IMAGE_BYTES)
@@ -70,6 +71,16 @@ fn check_artifact(kind: zonda.tools.MediaToolKind, path: str, max_bytes: u64) ->
         }
         .Transcribe | .AudioSynth | .InpaintEdit => CheckedArtifact { extension },
     }
+}
+
+/// How long a video lasts. Not every file says so itself.
+fn video_length(probe: media_import.VideoProbe) -> zonda.time.Ticks fails { JobError } {
+    if probe.duration > zonda.time.ZERO { return probe.duration }
+    if probe.frame_count == 0 { fail invalid_job("generated video reported non-positive duration") }
+    let unknown = "generated video duration could not be converted to exact Ticks"
+    if probe.frame_count > std.i64.MAX.to_u64() { fail invalid_job(unknown) }
+    let length = probe.frame_rate.frame_to_ticks(probe.frame_count.to_i64()) ?? fail invalid_job(unknown)
+    if length > zonda.time.ZERO { length } else { fail invalid_job(unknown) }
 }
 
 fn check_cutout(path: str, max_bytes: u64) needs { std.sys.Fs } fails { JobError } {
@@ -122,23 +133,41 @@ fn asset_slug(tool_id: str) -> str {
 }
 
 enum Accepted {
-    Yes { revision: u64 },
+    Yes { revision: u64, made: Made },
     /// The answer got lost, and the project does not show the asset.
     Unknown { reason: str },
 }
 
+/// How often a commit is tried on a project that others keep changing.
+const MAX_COMMIT_TRIES: u64 = 5
+
 /// Fails only when the project surely did not change.
-fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, secrets: Vec<str>, own: RustSide) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
-    let read = provenance_of(load_job_project(spec.project_dir)?)?
-    let body = commit_body(spec, media, read, secrets, zonda.secrets.now_rfc3339())?
-    if body.len() > MAX_ASSET_TX_BYTES { fail invalid_job("the project's record of generated media is too large to add to") }
-    match post_change(body, own) {
-        .Done { revision, replaced } => .Yes { revision: restore_provenance(spec.project_dir, provenance_changes(read, replaced ?? read), revision, own) },
-        .Refused(e) => fail e,
-        .Lost { reason } => {
-            // It may have changed the project all the same. The project itself knows.
-            let after = load_job_project(spec.project_dir) ?? return .Unknown { reason }
-            if after.media.contains(media.id) { .Yes { revision: 0 } } else { .Unknown { reason } }
+fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<ProbedVideo>, secrets: Vec<str>, own: RustSide) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
+    let now = zonda.secrets.now_rfc3339()
+    let refused: Option<(str, JobError)> = .None
+    let tries: u64 = 0
+    loop {
+        // Where the asset goes depends on the project, which others may edit until the change is made.
+        let project = load_job_project(spec.project_dir)?
+        let read = provenance_of(project)?
+        let placing = use_media(spec, project, media, video, secrets)?
+        let body = commit_body(spec, media, read, placing, secrets, now)?
+        if body.len() > MAX_ASSET_TX_BYTES { fail invalid_job("the project's record of generated media is too large to add to") }
+        // The same change on the same project would only be refused again.
+        if refused is .Some((before, e)) && (body == before || tries == MAX_COMMIT_TRIES) { fail e }
+        let posted = if spec.agent == "" { post_change(body, own) } else { post_agent_change(body, spec.agent, own) }
+        tries += 1
+        match posted {
+            .Done { revision, replaced } => {
+                let last = restore_provenance(spec.project_dir, provenance_changes(read, replaced ?? read), revision, own)
+                return .Yes { revision: last, made: placing.made.at_revision(revision) }
+            }
+            .Refused(e) => refused = .Some((body, e)),
+            .Lost { reason } => {
+                // It may have changed the project all the same. The project itself knows.
+                let after = load_job_project(spec.project_dir) ?? return .Unknown { reason }
+                return if after.media.contains(media.id) { .Yes { revision: 0, made: placing.made } } else { .Unknown { reason } }
+            }
         }
     }
 }
@@ -152,13 +181,13 @@ enum Posted {
     Lost { reason: str },
 }
 
-/// Has the transaction in `body` carried out.
+/// Has the transaction in `body` carried out for the user.
 fn post_change(body: str, own: RustSide) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let sent = try own.post("/v1/projects/tx", body, COMMIT_MS)
     match move sent {
         .Ok((status, answer)) => {
             let c = std.json.Cursor.new(answer)
-            if status == 200 { return .Done { revision: c.u64_or("revision", 0) ?? 0, replaced: try replaced_provenance(c) } }
+            if status == 200 { return .Done { revision: c.u64_or("revision", 0) ?? 0, replaced: try { replaced_provenance(c.field("diff")?)? } } }
             let reason = c.str_or("error", "") ?? "the project change was refused"
             if status < 500 { .Refused(JobError { status, message: reason }) } else { .Lost { reason } }
         }
@@ -167,9 +196,41 @@ fn post_change(body: str, own: RustSide) -> Posted needs { std.sys.Clock, std.sy
     }
 }
 
-/// The record of provenance from before the change that `answer` tells about.
-fn replaced_provenance(answer: std.json.Cursor) -> zonda.tools.MediaProvenanceExt fails { std.json.Bad, std.Malformed, zonda.tools.ToolError } {
-    let ops = answer.field("diff")?.field("ops")?
+/// The same for an agent, with its own `token`: the Rust daemon keeps what the project was like
+/// before an agent's turn first changed it, and must see who does.
+fn post_agent_change(body: str, token: str, own: RustSide) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch_transaction\",\"arguments\":${body}}}"
+    let sent = try RustSide { port: own.port, addr: own.addr, token: token.clone() }.post(MCP_PATH, call, COMMIT_MS)
+    match move sent {
+        // The chat is over, but what it asked for is not. The job was allowed when it started.
+        .Ok((401, _)) => post_change(body, own),
+        .Ok((200, answer)) => agent_change(answer) ?? .Lost { reason: "the answer about the project change makes no sense" },
+        .Ok((status, answer)) => {
+            let reason = std.json.Cursor.new(answer).str_or("error", "") ?? "the project change was refused"
+            if status < 500 { .Refused(JobError { status, message: reason }) } else { .Lost { reason } }
+        }
+        .Err(.Unreached) => .Refused(JobError { status: 503, message: "the daemon is stopping" }),
+        .Err(.Lost) => .Lost { reason: "the daemon did not say whether the project changed" },
+    }
+}
+
+/// What `dispatch_transaction` answered.
+fn agent_change(answer: [u8]) -> Posted fails { std.json.Bad } {
+    let c = std.json.Cursor.new(answer)
+    let .Some(result) = c.opt_field("result")? else {
+        return .Refused(JobError { status: 400, message: c.field("error")?.str_or("message", "")? })
+    }
+    if result.bool_or("isError", false)? {
+        let text = result.field("content")?.index(0)?.field("text")?.as_str()?
+        return .Refused(JobError { status: 400, message: if text.starts_with(HOST_REFUSED) { "${text[HOST_REFUSED.len()..text.len()]}" } else { text } })
+    }
+    let diff = result.field("structuredContent")?
+    .Done { revision: diff.u64_or("revision", 0)?, replaced: try replaced_provenance(diff) }
+}
+
+/// The record of provenance from before the change `diff`.
+fn replaced_provenance(diff: std.json.Cursor) -> zonda.tools.MediaProvenanceExt fails { std.json.Bad, std.Malformed, zonda.tools.ToolError } {
+    let ops = diff.field("ops")?
     while ops.next_elem()? is .Some(op) {
         if op.str_or("op", "")? != "project_ext_updated" || op.str_or("namespace", "")? != zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE { continue }
         let .Some(old) = op.opt_field("old_value")? else { return zonda.tools.MediaProvenanceExt.default() }
@@ -250,16 +311,19 @@ fn record_command(record: zonda.tools.MediaProvenanceExt) -> zonda.proto.Command
     .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(record.to_json_str()) }
 }
 
-/// The transaction that adds `media` to the project and to `record`, which says how it was made.
-fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.tools.MediaProvenanceExt, secrets: Vec<str>, now: str) -> str fails { JobError } {
-    let params = sanitize_job_params(spec.params, secrets)
+/// The transaction that adds `media` to the project and to `record`, which says how it was made,
+/// and then puts it to use.
+fn commit_body(spec: MediaJobSpec, media: zonda.doc.SmartMedia, record: zonda.tools.MediaProvenanceExt, placing: Placing, secrets: Vec<str>, now: str) -> str fails { JobError } {
+    let params = sanitize_job_params(spec.recorded ?? spec.params, secrets)
     if spec.media_id is .Some(id) { params.insert(zonda.tools.MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY.clone(), std.json.Value.Str { value: id.clone() }) }
     let added = record.clone()
     added.entries.insert(media.id.clone(), zonda.tools.MediaProvenanceEntry {
         asset_id: media.id.clone(), relative_path: media.asset_path.clone(), tool_id: spec.tool.id.clone(), tool_kind: spec.tool.kind,
         backend_kind: spec.tool.backend_kind(), created_at: now.clone(), sanitized_params: params, asset_sha256: media.sha256.clone(),
     })
-    tx_body(spec.project_dir, "Generate Smart Media `${media.id}` via `${spec.tool.id}`", [.AddSmartMedia { media: media.clone() }, record_command(added)?])?
+    let commands: Vec<zonda.proto.Command> = [.AddSmartMedia { media: media.clone() }, record_command(added)?]
+    for command in placing.commands { commands.push(command.clone()) }
+    tx_body(spec.project_dir, placing.label, commands)?
 }
 
 fn tx_body(project_dir: str, label: str, move commands: Vec<zonda.proto.Command>) -> str fails { JobError } {

@@ -1,0 +1,410 @@
+// Pictures and videos from request to place, without a daemon.
+namespace zondad
+
+fn fields_of(json: str) -> Map<str, str> fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(json)
+    r.read_raw_map()?
+}
+
+/// Why a request for a picture is refused, or `""`.
+fn image_refusal(json: str) -> str {
+    let request = try { read_image_request(fields_of(json)?)? } catch { e => return "unread: ${json_detail(e)}" }
+    try { request.validate()?; "" } catch { e => e.message() }
+}
+
+fn video_refusal(json: str) -> str {
+    let request = try { read_video_request(fields_of(json)?)? } catch { e => return "unread: ${json_detail(e)}" }
+    try { request.validate()?; "" } catch { e => e.message() }
+}
+
+fn bad(name: str, why: str) -> str { "invalid protocol field `${name}`: ${why}" }
+
+test "a request for a picture is refused in the words of the Rust daemon" {
+    assert image_refusal("{\"prompt\":\"a cat\",\"aspect_ratio\":\"16:9\",\"width\":4,\"height\":4,\"seed\":18446744073709551615,\"tool_id\":null}") == ""
+    assert image_refusal("{}") == "unread: missing field `prompt`"
+    assert image_refusal("{\"prompt\":\"x\",\"reference_asset_ids\":null}").starts_with("unread: invalid type: null")
+    assert image_refusal("{\"prompt\":\"x\",\"placement\":{}}") == "unread: missing field `deliverable_id`"
+    assert image_refusal("{\"prompt\":\"x\",\"nope\":1}").starts_with("unread: unknown field `nope`")
+    assert image_refusal("{\"prompt\":\"x\",\"width\":-1,\"height\":4}").starts_with("unread: ")
+    assert image_refusal("{\"prompt\":\" \\n\"}") == bad("image_gen.prompt", "prompt cannot be empty or whitespace")
+    assert image_refusal("{\"prompt\":\"${std.text.repeat("x", 8193)}\"}") == bad("image_gen.prompt", "prompt exceeds MAX_IMAGE_GEN_PROMPT_BYTES")
+    assert image_refusal("{\"prompt\":\"a\\u0000\"}") == bad("image_gen.prompt", "prompt cannot contain NUL bytes")
+    assert image_refusal("{\"prompt\":\"x\",\"width\":4}") == bad("image_gen.dimensions", "width and height must both be provided when specifying pixel dimensions")
+    assert image_refusal("{\"prompt\":\"x\",\"width\":0,\"height\":4}") == bad("image_gen.dimensions", "width and height must be within 1..=MAX_CANVAS_DIMENSION")
+    assert image_refusal("{\"prompt\":\"x\",\"tool_id\":\"a/../b\"}") == bad("image_gen.tool_id", "tool_id cannot contain relative path segments")
+    assert image_refusal("{\"prompt\":\"x\",\"tool_id\":\"a b\"}").contains("must contain only ASCII letters")
+    for (ratio, why) in [
+        ("", "must be non-empty"), ("169", "positive integer W:H format"), ("a:9", "strictly positive ASCII integers"), ("1:2:3", "strictly positive ASCII integers"),
+        ("4294967296:1", "width numerator is out of range"), ("1:99999999999999999999", "height denominator is out of range"), ("0:9", "within 1..=MAX_CANVAS_DIMENSION"),
+    ] { assert image_refusal("{\"prompt\":\"x\",\"aspect_ratio\":\"${ratio}\"}").contains(why) }
+    assert image_refusal("{\"prompt\":\"x\",\"reference_asset_ids\":[\"a\",\"a\"]}") == bad("image_gen.reference_asset_ids", "duplicate reference asset id")
+    assert image_refusal("{\"prompt\":\"x\",\"reference_asset_ids\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}").contains("exceeds MAX_IMAGE_GEN_REFERENCE_ASSETS")
+    assert image_refusal("{\"prompt\":\"x\",\"placement\":{\"deliverable_id\":\"a..b\"}}").contains("deliverable_id cannot contain path traversal segments")
+}
+
+test "a request for a video is refused in the words of the Rust daemon" {
+    assert video_refusal("{\"prompt\":\"a cat\",\"duration_secs\":60,\"timeline_start_ticks\":0}") == ""
+    assert video_refusal("{\"prompt\":\"${std.text.repeat("x", 4097)}\"}") == bad("video_gen.prompt", "prompt exceeds MAX_VIDEO_GEN_PROMPT_BYTES (4096 bytes)")
+    for secs in ["0", "61", "-5"] { assert video_refusal("{\"prompt\":\"x\",\"duration_secs\":${secs}}") == bad("video_gen.duration_secs", "duration_secs must be within 1..=60") }
+    assert video_refusal("{\"prompt\":\"x\",\"duration_secs\":1.5}").starts_with("unread: ")
+    assert video_refusal("{\"prompt\":\"x\",\"timeline_start_ticks\":-1}") == bad("video_gen.timeline_start_ticks", "timeline_start_ticks cannot be negative")
+    assert video_refusal("{\"prompt\":\"x\",\"placement\":{}}").starts_with("unread: unknown field `placement`")
+}
+
+test "the two bodies have different shapes" {
+    let image = read_image_start(b"{\"project_dir\":\"/p\",\"request\":{\"prompt\":\"x\",\"placement\":{\"deliverable_id\":\"d\",\"page_index\":2}},\"config_dir\":\"/c\"}")?
+    assert image.project_dir == "/p" && image.config_dir == .Some("/c")
+    assert image.request.placement == .Some(ImageGenPlacement { deliverable_id: "d", page_index: 2 })
+    let video = read_video_start(b"{\"project_dir\":\"/p\",\"prompt\":\"x\",\"seed\":3}")?
+    assert video.project_dir == "/p" && video.config_dir is .None && video.request.seed == .Some(3)
+    let flat = try read_image_start(b"{\"project_dir\":\"/p\",\"prompt\":\"x\"}")
+    assert flat is .Err(_)
+    let nested = try read_video_start(b"{\"project_dir\":\"/p\",\"request\":{\"prompt\":\"x\"}}")
+    assert nested is .Err(_)
+}
+
+// ---- Where things go ----
+
+fn picture_media(id: str, width: u32, height: u32) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia { id: id.clone(), kind: .Image, storage: .CopiedAsset, asset_path: "assets/${id}.png", sha256: std.text.repeat("d", 64), size_bytes: 9, width, height }
+}
+
+/// A project with the still `still`, of one page, and the empty timeline `cut` of two seconds.
+fn stage_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Stage", "2026-01-01T00:00:00Z")?
+    let black = zonda.doc.ColorRgba.from_u8(0, 0, 0, 255)
+    p.compositions.insert("c-still", zonda.doc.Composition { id: "c-still", name: "Still", body: .Static { pages: [zonda.doc.Page { id: "page-1", name: "One", width: 100, height: 50, background: black, layers: [] }] } })
+    p.compositions.insert("c-cut", zonda.doc.Composition { id: "c-cut", name: "Cut", body: .Timed { timeline: zonda.doc.Timeline {
+        width: 100, height: 50, background: black, frame_rate: zonda.time.FrameRate.new(30, 1)?, duration: zonda.time.Ticks.from_seconds(2)?, tracks: [],
+    } } })
+    for (id, composition) in [("still", "c-still"), ("cut", "c-cut")] {
+        p.deliverables.insert(id.clone(), zonda.doc.Deliverable { id: id.clone(), name: id.clone(), composition_id: composition.clone(), format: .Png, width: 100, height: 50 })
+    }
+    p
+}
+
+fn image_spec(placement: Option<ImageGenPlacement>) -> MediaJobSpec {
+    let spec = job_spec("/p")
+    spec.number = 3
+    spec.purpose = .Image { placement: placement.clone() }
+    spec
+}
+
+fn layer_added(placing: Placing) -> zonda.doc.Layer fails { std.Malformed } {
+    for c in placing.commands { if c is .AddLayer { layer, .. } { return layer.clone() } }
+    fail std.Malformed { at: 0 }
+}
+
+test "a picture lands in the middle of its page, and shrinks when it is too large" {
+    let project = stage_project()?
+    let small = use_media(image_spec(.Some(ImageGenPlacement { deliverable_id: "still" })), project, picture_media("m", 10, 10), .None, [])?
+    let layer = layer_added(small)?
+    assert layer.id == "layer-m" && layer.name == "Generated Image (Test)" && layer.visible && !layer.locked
+    assert layer.transform.x == 50.0f32 && layer.transform.y == 25.0f32 && layer.transform.scale_x == 1.0f32
+    assert small.label == "Generate & place Smart Media `m` via `test.image`"
+    let .Image(result) = small.made else { assert false; return }
+    assert result.job_id == "media-job-local-3" && result.placed == .Some(PlacedLayer { layer_id: "layer-m", deliverable_id: "still", page_id: "page-1" })
+    assert Made.Image(result).at_revision(4) is .Image(after) && after.to_json().ends_with("\"page_id\":\"page-1\",\"revision\":4}")
+
+    let large = layer_added(use_media(image_spec(.Some(ImageGenPlacement { deliverable_id: "still", layer_name: .Some("Sky") })), project, picture_media("m", 200, 200), .None, [])?)?
+    assert large.name == "Sky" && large.transform.scale_x == 0.25f32 && large.transform.scale_y == 0.25f32
+    let taken = free_name("layer-m", ["layer-m", "layer-m-2"])
+    assert taken == "layer-m-3"
+
+    let kept = use_media(image_spec(.None), project, picture_media("m", 10, 10), .None, [])?
+    assert kept.commands.is_empty() && kept.label == "Generate Smart Media `m` via `test.image`"
+    assert kept.made is .Image(unplaced) && !unplaced.to_json().contains("layer_id")
+}
+
+test "a picture needs a page to go to" {
+    let project = stage_project()?
+    for (target, why) in [
+        (ImageGenPlacement { deliverable_id: "gone" }, "deliverable"),
+        (ImageGenPlacement { deliverable_id: "still", page_index: 1 }, "placement page_index is out of bounds for target Deliverable"),
+        (ImageGenPlacement { deliverable_id: "cut" }, "image_gen placement requires a static Deliverable Composition"),
+    ] {
+        let tried = try page_for_image(project, target)
+        assert tried is .Err(e) && e.status == 400 && e.message.contains(why)
+    }
+}
+
+fn clip_of(seconds: i64, has_audio: bool) -> ProbedVideo fails { zonda.time.TimeError } {
+    ProbedVideo { width: 64, height: 36, duration: zonda.time.Ticks.from_seconds(seconds)?, frame_rate: zonda.time.FrameRate.new(30, 1)?, has_audio }
+}
+
+fn on_cut(track: Option<str>, start: i64) -> VideoGenRequest fails { zonda.time.TimeError } {
+    VideoGenRequest { prompt: "a cat", deliverable_id: .Some("cut"), track_id: track.clone(), timeline_start: .Some(zonda.time.Ticks.from_seconds(start)?) }
+}
+
+/// Makes `commands` part of `project`, which a real project would refuse if they made no sense.
+fn carry_out(dir: str, commands: Vec<zonda.proto.Command>) needs { std.sys.Fs } fails { zonda.engine.EngineError, zonda.proto.ProtoError } {
+    let store = zonda.engine.ProjectStore.open(dir)?
+    let _ = store.commit(zonda.proto.Transaction.new("Test", commands.clone())?, "2026-01-01T00:00:00Z")?
+}
+
+test "videos share a track while there is room, and get a new one when there is not" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_place_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = std.path.join(std.sys.Fs.resolve(td.path())?, "p")
+        std.sys.Fs.make_dir_all(std.path.join(dir, "assets"))?
+        put_text(std.path.join(dir, "assets/v.mp4"), "video")?
+        let project = stage_project()?
+        project.media.insert("v", zonda.doc.SmartMedia {
+            id: "v", kind: .Video, storage: .CopiedAsset, asset_path: "assets/v.mp4", sha256: std.text.repeat("d", 64), size_bytes: 5, width: 64, height: 36, duration: .Some(zonda.time.Ticks.from_seconds(3)?),
+        })
+        let _ = zonda.doc.save_project_dir(dir, project)?
+
+        // Longer than the timeline, with sound: everything is made for it.
+        let first = place_video(project, "cut", on_cut(.None, 0)?, "v", "Cat", clip_of(3, true)?)?
+        assert first.clip_id == "clip-v" && first.audio_clip_id == .Some("aclip-v") && first.commands.len() == 3
+        assert first.commands[0] is .UpdateTimeline { duration: .Some(d), .. } && d == zonda.time.Ticks.from_seconds(3)?
+        assert first.commands[1] is .AddTrack { track, .. } && track.id == "track-video-gen-1" && track.name == "Generated Video" && track.clips[0].transform.x == 50.0f32
+        assert first.commands[2] is .AddAudioTrack { track: sound, .. } && sound.id == "track-audio-gen-1" && sound.clips[0].name == "Cat"
+        carry_out(dir, first.commands)?
+
+        // Behind the first one there is room on both tracks.
+        let after = zonda.doc.load_project_dir(dir)?
+        let second = place_video(after, "cut", on_cut(.None, 3)?, "v", "Cat", clip_of(1, true)?)?
+        assert second.clip_id == "clip-v-2" && second.audio_clip_id == .Some("aclip-v-2")
+        assert second.commands[1] is .AddClip { track_id, .. } && track_id == "track-video-gen-1"
+        assert second.commands[2] is .AddAudioClip { track_id: heard, .. } && heard == "track-audio-gen-1"
+        carry_out(dir, second.commands)?
+
+        // On top of the first one there is none. Without sound there is only one clip.
+        let full = zonda.doc.load_project_dir(dir)?
+        let third = place_video(full, "cut", on_cut(.None, 1)?, "v", "Cat", clip_of(1, false)?)?
+        assert third.audio_clip_id is .None && third.commands.len() == 1
+        assert third.commands[0] is .AddTrack { track: fresh, .. } && fresh.id == "track-video-gen-2"
+        carry_out(dir, third.commands)?
+
+        // An asked track is taken all the same, and then the project refuses.
+        let asked = place_video(full, "cut", on_cut(.Some("track-video-gen-1"), 1)?, "v", "Cat", clip_of(1, false)?)?
+        assert asked.commands[0] is .AddClip { track_id: chosen, .. } && chosen == "track-video-gen-1"
+        let refused: Option<()> = try carry_out(dir, asked.commands)
+        assert refused is .None
+    }
+}
+
+test "a video needs a timeline to go to" {
+    let project = stage_project()?
+    for (request, why) in [
+        (VideoGenRequest { prompt: "x", track_id: .Some("t") }, "video_gen track_id requires deliverable_id"),
+        (VideoGenRequest { prompt: "x", deliverable_id: .Some("still") }, "video_gen timeline placement requires a timed Composition Deliverable"),
+        (VideoGenRequest { prompt: "x", deliverable_id: .Some("cut"), track_id: .Some("t") }, "track"),
+    ] {
+        let tried = try check_video_place(project, request)
+        assert tried is .Err(e) && e.status == 400 && e.message.contains(why)
+    }
+    check_video_place(project, VideoGenRequest { prompt: "x" })?
+    check_video_place(project, on_cut(.None, 0)?)?
+}
+
+test "the name of a clip tells no secret" {
+    assert clip_name("A cat\n on a mat", [], "v") == "A cat on a mat"
+    assert clip_name(std.text.repeat("é", 60), [], "v") == std.text.repeat("é", 48)
+    assert clip_name("key $${secret:KEY}", [], "v") == "v" && clip_name("key $${env:HOME}", [], "v") == "v" && clip_name("\n\t", [], "v") == "v"
+    assert !clip_name("show ${JOB_SECRET} please", [JOB_SECRET], "v").contains(JOB_SECRET)
+}
+
+test "the tool gets text, and the project keeps numbers and no paths" {
+    let video = VideoGenRequest { prompt: "x", duration_secs: .Some(5), seed: .Some(9), reference_image_asset_id: .Some("a") }
+    assert video_params(video, false).lookup("duration_secs") == .Some(text_param("5")) && !video_params(video, false).contains("reference_image_asset_id")
+    assert video_params(video, true).lookup("seed") == .Some(number_param("9")) && video_params(video, true).lookup("reference_image_asset_id") == .Some(text_param("a"))
+    let image = image_params(ImageGenRequest { prompt: "x", width: .Some(4), height: .Some(8) })
+    assert image.lookup("width") == .Some(number_param("4")) && !image.contains("seed")
+}
+
+// ---- Planning ----
+
+fn tool_named(id: str, kind: zonda.tools.MediaToolKind) -> zonda.tools.MediaToolManifest {
+    let tool = job_tool(kind, PYTHON, ["{output_path}"])
+    tool.id = id.clone()
+    if kind is .VideoGen && tool.backend is .Some(.Subprocess(cfg)) {
+        let named = cfg.clone()
+        named.output_extension = .Some("mp4")
+        tool.backend = .Some(.Subprocess(named))
+    }
+    tool
+}
+
+fn said(plan: Result<MediaPlan, JobError>) -> str { match plan { .Err(e) => "${e.status} ${e.message}", .Ok(.Start(spec)) => spec.tool.id.clone(), .Ok(.Pass_on) => "rust", .Ok(_) => "?" } }
+
+fn image_with(tool: str) -> ImageGenRequest { ImageGenRequest { prompt: "x", tool_id: .Some(tool.clone()) } }
+fn image_like(asset: str) -> ImageGenRequest { ImageGenRequest { prompt: "x", reference_asset_ids: [asset.clone()] } }
+
+test "the tool is the asked one, or the only one, or for videos the closest one" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_plan_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "p")?
+        let config = std.path.join(td.path(), "config")
+        for dir in [config.clone(), project.clone()] { std.sys.Fs.make_dir_all(std.path.join(dir, "plugins"))? }
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(config.clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let place = JobPlace { project_dir: project.clone() }
+        let image = ImageGenRequest { prompt: "x" }
+        let video = VideoGenRequest { prompt: "x" }
+        assert said(try plan_image(place, image, settings)).starts_with("400 invalid media tool request: no image_gen media tool is configured")
+        // The built-in video tool is behind HTTP, so the Rust daemon runs it.
+        assert said(try plan_video(place, video, settings)) == "rust"
+
+        put_text(std.path.join(config, "plugins/a.json"), tool_named("a.image", .ImageGen).to_json_str())?
+        put_text(std.path.join(config, "plugins/b.json"), tool_named("b.video", .VideoGen).to_json_str())?
+        assert said(try plan_image(place, image, settings)) == "a.image"
+        assert said(try plan_video(place, video, settings)) == "b.video"
+        put_text(std.path.join(project, "plugins/c.json"), tool_named("z.video", .VideoGen).to_json_str())?
+        put_text(std.path.join(project, "plugins/d.json"), tool_named("d.image", .ImageGen).to_json_str())?
+        assert said(try plan_video(place, video, settings)) == "z.video"
+        assert said(try plan_image(place, image, settings)).contains("multiple image_gen media tools are installed")
+        assert said(try plan_image(place, image_with("d.image"), settings)) == "d.image"
+        assert said(try plan_image(place, image_with("none"), settings)) == "404 media tool `none` not found"
+        assert said(try plan_image(place, image_with("b.video"), settings)).contains("specified tool_id does not implement the image_gen capability")
+        assert said(try plan_video(place, VideoGenRequest { prompt: "x", tool_id: .Some("a.image") }, settings)).contains("does not implement kind `video_gen`")
+        assert said(try plan_image(JobPlace { project_dir: "${project}-gone" }, image, settings)) == "rust"
+    }
+}
+
+test "references are files of the project, and only their ids are kept" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_refs_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "p")?
+        for dir in ["plugins", "assets"] { std.sys.Fs.make_dir_all(std.path.join(project, dir))? }
+        put_text(std.path.join(project, "plugins/a.json"), tool_named("a.image", .ImageGen).to_json_str())?
+        put_text(std.path.join(project, "plugins/b.json"), tool_named("b.video", .VideoGen).to_json_str())?
+        put_text(std.path.join(project, "assets/here.png"), "png")?
+        let doc = zonda.doc.load_project_dir(project)?
+        for id in ["here", "gone"] { doc.media.insert(id.clone(), picture_media(id, 4, 4)) }
+        let _ = zonda.doc.save_project_dir(project, doc)?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(td.path().clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let place = JobPlace { project_dir: project.clone() }
+        let .Start(spec) = plan_image(place, image_like("here"), settings)? else { assert false; return }
+        assert spec.references == [std.path.join(project, "assets/here.png")] && spec.media_path == .Some(spec.references[0].clone())
+        let .Some(recorded) = spec.recorded else { assert false; return }
+        assert recorded.lookup("reference_asset_ids") is .Some(ids) && ids.encode() == "[\"here\"]" && !spec.params.contains("reference_asset_ids")
+        assert !said(try plan_image(place, image_like("gone"), settings)).contains("a.image")
+        assert said(try plan_image(place, image_like("never"), settings)).contains("never")
+
+        let .Start(film) = plan_video(place, VideoGenRequest { prompt: "x", end_frame_asset_id: .Some("here") }, settings)? else { assert false; return }
+        assert film.end_frame == .Some(std.path.join(project, "assets/here.png")) && film.reference_image is .None && film.media_path is .None
+    }
+}
+
+// ---- Agents ----
+
+test "an agent's words are checked before a job starts, in its own project only" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_agent_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let project = job_project(td.path(), "p")?
+        let other = job_project(td.path(), "q")?
+        let agent: Caller = .Agent { project: project.clone() }
+        assert rpc(call_text("generate_image", "{\"prompt\":\"x\",\"zz\":1}"), agent) == refusal("unexpected argument `zz`")
+        assert rpc(call_text("generate_image", "{}"), agent) == refusal("invalid generate_image arguments: missing field `prompt`")
+        assert rpc(call_text("generate_image", "{\"prompt\":\" \"}"), agent) == refusal("invalid protocol field `image_gen.prompt`: prompt cannot be empty or whitespace")
+        assert rpc(call_text("video_gen", "{}"), agent) == refusal("invalid video_gen arguments: missing field `prompt`")
+        assert rpc(call_text("run_media_tool", "{\"tool_name\":\"image_gen\",\"args\":{\"x\":1}}"), agent).contains("invalid generate_image arguments: unknown field `x`")
+        assert rpc(call_text("generate_image", "{\"prompt\":\"x\",\"project_dir\":\"${other}\"}"), agent) == refusal("MCP session token is scoped strictly to its bound Project directory")
+        // Without a folder of settings only the Rust daemon knows the tools.
+        assert rpc(call_text("generate_image", "{\"prompt\":\"x\"}"), agent) == "rust ${project}"
+        std.sys.Fs.make_dir_all(std.path.join(project, "plugins"))?
+        put_text(std.path.join(project, "plugins/a.json"), tool_named("a.image", .ImageGen).to_json_str())?
+        let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(td.path().clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
+        let sorted = sort_call(std.bytes.of_str(call_text("generate_image", "{\"prompt\":\"x\"}")), agent, settings)
+        assert sorted is .Job { spec, waits: true, project: where, .. } && where == project && spec.purpose == .Image { placement: .None }
+        let refused = sort_call(std.bytes.of_str(call_text("generate_image", "{\"prompt\":\"x\",\"tool_id\":\"none\"}")), agent, settings)
+        assert refused is .Answered { reply } && "200 ${reply.body}" == refusal("AgentHost rejected operation: media tool `none` not found")
+    }
+}
+
+/// A new front whose client 0, connected to `listener`, waits for the picture of job 1.
+fn waiting_front(listener: std.os.Fd, id: str) -> Front needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let f = job_front()?
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    f.clients.push(Client { conn: http.Conn.open(LIMITS, 0), stage: .Waiting, serial: 5, fd: std.os.into_raw(move fd) })
+    f.clients[0].conn.enter_upgraded()
+    f.start_agent_job(0, id, image_spec(.None), true)
+    f
+}
+
+/// Everything the client that connected to `listener` was sent.
+fn sent_to(listener: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    let rx = std.bytes.Bytes.new()
+    while (std.sys.Net.recv_upto(conn, mut rx, 65_536) ?? 0) > 0 {}
+    std.sys.Net.close(move conn)?
+    rx.to_str() ?? ""
+}
+
+fn any_port() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})? }
+
+test "an agent gets its picture when the job ends, or hears why there is none" {
+    provide { std.sys.Host } {
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let picture = ImageGenResult { job_id: "media-job-local-1", tool_id: "t", asset_id: "a", relative_path: "assets/a.png", width: 2, height: 2, sha256: "s", revision: .Some(3) }
+        for (outcome, words) in [
+            (JobOutcome.Succeeded { asset_id: "a", relative_path: "assets/a.png", revision: 3, made: .Image(picture) }, "\"asset_id\":\"a\""),
+            (.Failed { reason: "bad key ${JOB_SECRET}" }, "AgentHost rejected operation: transport error: bad key [REDACTED]"),
+            (.Cancelled, "AgentHost rejected operation: invalid media tool request: media job was cancelled"),
+        ] {
+            let f = waiting_front(listener, "\"q\"")?
+            assert f.media.queue.len() == 1 && f.media.waiting.len() == 1
+            f.job_ended(1, outcome)
+            assert f.media.waiting.is_empty() && !f.media.store.active_in("/p")
+            let answer = sent_to(listener)?
+            assert answer.contains(words) && answer.contains("\"id\":\"q\"") && !answer.contains(JOB_SECRET)
+        }
+    }
+}
+
+test "an agent does not wait for ever" {
+    provide { std.sys.Host } {
+        let listener = any_port()?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let f = waiting_front(listener, "7")?
+        f.end_waiting()
+        assert f.media.waiting.len() == 1
+        f.now.ms += 20_000 + IMAGE_GRACE_MS
+        f.end_waiting()
+        assert f.media.waiting.is_empty() && f.media.stops == [(0, 1)]
+        assert sent_to(listener)?.contains("transport error: image_gen job timed out after 50000 ms")
+    }
+}
+
+test "what an agent's own change came to" {
+    let done = agent_change(b"{\"id\":1,\"result\":{\"isError\":false,\"structuredContent\":{\"revision\":8,\"ops\":[]}}}")?
+    assert done is .Done { revision: 8, replaced: .None }
+    let refused = agent_change(b"{\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"AgentHost rejected operation: no such page\"}]}}")?
+    assert refused is .Refused(e) && e.message == "no such page"
+}
+
+test "a video's result is part of the answer about its job, and of nothing else" {
+    let s = JobStore.new()
+    let _ = add_job(mut s, "/p", "t0")?
+    let result = VideoGenResult { job_id: "media-job-local-1", asset_id: "a", relative_path: "assets/a.mp4", duration: zonda.time.Ticks.from_seconds(1)?, width: 4, height: 4, frame_rate: zonda.time.FrameRate.new(30, 1)?, has_audio: false }
+    result.validate()?
+    s.keep_video(1, result)
+    let record = there(s.finish(1, .Succeeded { asset_id: "a", relative_path: "assets/a.mp4" }, "t1"))?
+    assert job_response(record).contains("\"video_result\":{\"job_id\":\"media-job-local-1\"") && !job_event(record, 1).contains("video_result")
+    result.width = 0
+    assert (try result.validate()).is_err()
+}
+
+test "a picture is imported and placed in one change, or not at all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_generate_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let good = try_job(td.path(), "good", DRAW, "200 OK", "{\"revision\":7}", JOB_SECRET, .Image { placement: .Some(ImageGenPlacement { deliverable_id: "still" }) })?
+        assert good.outcome is .Succeeded { made: .Image(result), .. } && result.revision == .Some(7) && result.width == 2 && result.placed is .Some(_)
+        assert good.asked.contains("\"add_smart_media\"") && good.asked.contains("\"add_layer\"") && !good.asked.contains(JOB_SECRET)
+        // The deliverable went away while the tool ran.
+        let gone = try_job(td.path(), "gone", DRAW, "", "", JOB_SECRET, .Image { placement: .Some(ImageGenPlacement { deliverable_id: "none" }) })?
+        assert gone.outcome is .Failed { .. } && gone.assets == 0 && gone.left == 0
+        // An agent's change goes to the MCP server.
+        let agent = try_job(td.path(), "agent", DRAW, "200 OK", "{\"id\":1,\"result\":{\"isError\":false,\"structuredContent\":{\"revision\":8,\"ops\":[]}}}", JOB_SECRET, .Image { placement: .None }, "agent-token")?
+        assert agent.outcome is .Succeeded { revision: 8, .. } && agent.asked.starts_with("POST /v1/mcp ") && agent.asked.contains("Bearer agent-token")
+        let refused = try_job(td.path(), "refused", DRAW, "200 OK", "{\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"AgentHost rejected operation: no\"}]}}", JOB_SECRET, .Image { placement: .None }, "agent-token")?
+        assert refused.outcome == .Failed { reason: "no" } && refused.assets == 0
+    }
+}

@@ -1,0 +1,162 @@
+/// Works out what a request for a picture or a video comes down to, before anything runs, in the
+/// order of `start_image_gen_job_for_state` and `start_video_gen_for_state` of
+/// `crates/zondad/src/server.rs`. Like [[plan_media_start]], it leaves to the Rust daemon whatever
+/// that one runs itself: tools behind HTTP, and projects that do not open.
+namespace zondad
+
+/// Whom a request concerns, and the folder of settings it names.
+struct JobPlace { project_dir: str, config_dir: Option<str> = .None }
+
+/// Fails for a request that is ours to refuse.
+fn plan_image(place: JobPlace, request: ImageGenRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
+    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    let tool = image_tool(request.tool_id, site.tools)?
+    if !site.takes(tool) { return .Pass_on }
+
+    let references: Vec<str> = []
+    for id in request.reference_asset_ids {
+        let path = reference_path(site, id)?
+        if !registry_path_is_file(path) { fail invalid_job("reference Smart Media backing file does not exist on disk") }
+        references.push(path)
+    }
+    if request.placement is .Some(target) { let _ = page_for_image(site.project, target)? }
+    try { tool.validate_with_policy(settings.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
+
+    let params = image_params(request)
+    let recorded = params.clone()
+    if !request.reference_asset_ids.is_empty() {
+        let ids = std.buf.new<std.json.Value>()
+        for id in request.reference_asset_ids { std.buf.push(mut ids, std.json.Value.Str { value: id.clone() }) }
+        recorded.insert("reference_asset_ids", .List { items: ids })
+    }
+    let first: Option<str> = if references.is_empty() { .None } else { .Some(references[0].clone()) }
+    .Start(MediaJobSpec {
+        project_dir: site.project_dir, config_dir: site.config_dir, tool, params, recorded: .Some(recorded), media_path: first, references,
+        purpose: .Image { placement: request.placement.clone() },
+    })
+}
+
+/// The same for a video.
+fn plan_video(place: JobPlace, request: VideoGenRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
+    for path in [place.project_dir.clone(), (place.config_dir ?? place.project_dir).clone()] { try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) } }
+    try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
+    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    let tool = video_tool(request.tool_id, site.tools)?
+    if !site.takes(tool) { return .Pass_on }
+    try { zonda.tools.validate_video_gen_manifest(tool, settings.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
+
+    let reference_image = frame_path(site, request.reference_image_asset_id)?
+    let end_frame = frame_path(site, request.end_frame_asset_id)?
+    check_video_place(site.project, request)?
+    .Start(MediaJobSpec {
+        project_dir: site.project_dir, config_dir: site.config_dir, tool, params: video_params(request, false), recorded: .Some(video_params(request, true)),
+        media_path: reference_image.clone(), reference_image, end_frame, purpose: .Video { request: request.clone() },
+    })
+}
+
+/// A project that a job may run in, and the tools there are for it.
+struct JobSite { project_dir: str, config_dir: str, project: zonda.doc.Project, tools: Vec<InstalledTool> }
+
+fn open_job_site(place: JobPlace, settings: PlanSettings) -> Option<JobSite> needs { std.sys.Fs } {
+    let project_dir = real_project(place.project_dir) ?? return .None
+    let .Some(config_dir) = settings.config_dir_for(place.config_dir, place.project_dir, project_dir) else { return .None }
+    let project = zonda.doc.load_project_dir(project_dir) ?? return .None
+    let tools = installed_media_tools(config_dir, project_dir, settings.policy)
+    .Some(JobSite { project_dir, config_dir, project, tools })
+}
+
+/// Whether a job of `tool` runs here.
+fn JobSite.takes(s: JobSite, tool: zonda.tools.MediaToolManifest) -> bool { runs_here(tool, s.project) }
+
+fn tool_not_found(id: str) -> JobError { JobError { status: 404, message: "media tool `${id}` not found" } }
+
+fn named_tool(id: str, tools: Vec<InstalledTool>) -> zonda.tools.MediaToolManifest fails { JobError } {
+    for it in tools { if it.tool.id == id { return it.tool.clone() } }
+    fail tool_not_found(id)
+}
+
+fn image_tool(asked: Option<str>, tools: Vec<InstalledTool>) -> zonda.tools.MediaToolManifest fails { JobError } {
+    if asked is .Some(id) {
+        let tool = named_tool(id, tools)?
+        if !(tool.kind is .ImageGen) { fail invalid_job("specified tool_id does not implement the image_gen capability") }
+        return tool
+    }
+    let found: Option<zonda.tools.MediaToolManifest> = .None
+    for it in tools {
+        if !(it.tool.kind is .ImageGen) { continue }
+        if found is .Some(_) { fail invalid_job("multiple image_gen media tools are installed; specify an explicit tool_id") }
+        found = .Some(it.tool.clone())
+    }
+    let .Some(tool) = found else { fail invalid_job("no image_gen media tool is configured; install a declarative image_gen manifest and configure its key in Providers & Keys") }
+    tool
+}
+
+/// The asked tool, or else the one closest to the project. The built-in one, which works only with
+/// a key, comes last.
+fn video_tool(asked: Option<str>, tools: Vec<InstalledTool>) -> zonda.tools.MediaToolManifest fails { JobError } {
+    if asked is .Some(id) {
+        let tool = named_tool(id, tools)?
+        if !(tool.kind is .VideoGen) { fail invalid_job("selected Media Tool does not implement kind `video_gen`") }
+        return tool
+    }
+    let best: Option<InstalledTool> = .None
+    for it in tools {
+        if !(it.tool.kind is .VideoGen) { continue }
+        if best is .None || (best is .Some(b) && comes_before(it, b)) { best = .Some(it.clone()) }
+    }
+    let .Some(it) = best else { fail tool_not_found(zonda.tools.BUILTIN_VIDEO_GEN_STARTER_TOOL_ID) }
+    it.tool
+}
+
+fn comes_before(a: InstalledTool, b: InstalledTool) -> bool {
+    if a.rank != b.rank { return a.rank > b.rank }
+    let a_starter = a.tool.id == zonda.tools.BUILTIN_VIDEO_GEN_STARTER_TOOL_ID
+    let b_starter = b.tool.id == zonda.tools.BUILTIN_VIDEO_GEN_STARTER_TOOL_ID
+    if a_starter != b_starter { return b_starter }
+    std.text.cmp(a.tool.id, b.tool.id) is .Less
+}
+
+fn reference_path(site: JobSite, id: str) -> str needs { std.sys.Fs } fails { JobError } {
+    let .Some(media) = site.project.media.lookup(id) else { fail missing("smart_media", id) }
+    try { zonda.doc.resolve_smart_media_path(site.project_dir, media)? } catch { e => fail job_doc_error(e) }
+}
+
+/// The picture a video starts or ends with.
+fn frame_path(site: JobSite, asked: Option<str>) -> Option<str> needs { std.sys.Fs } fails { JobError } {
+    let .Some(id) = asked else { return .None }
+    if site.project.media.lookup(id) is .Some(media) && !(media.kind is .Image) { fail invalid_job("video_gen reference/end frame asset must have MediaKind::Image") }
+    let path = reference_path(site, id)?
+    if !registry_path_is_file(path) { fail invalid_job("video_gen reference/end frame file is missing on disk") }
+    .Some(path)
+}
+
+fn text_param(text: str) -> std.json.Value { std.json.Value.Str { value: text.clone() } }
+fn number_param(digits: str) -> std.json.Value { std.json.Value.Number { value: std.json.Number { text: digits.clone() } } }
+
+fn image_params(r: ImageGenRequest) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("prompt", text_param(r.prompt))
+    if r.negative_prompt is .Some(text) { out.insert("negative_prompt", text_param(text)) }
+    if r.width is .Some(w) && r.height is .Some(h) {
+        out.insert("width", number_param("${w}"))
+        out.insert("height", number_param("${h}"))
+    }
+    if r.aspect_ratio is .Some(ratio) { out.insert("aspect_ratio", text_param(ratio)) }
+    if r.seed is .Some(n) { out.insert("seed", number_param("${n}")) }
+    out
+}
+
+/// What the tool gets, where everything is text, or what the project keeps of it. That names the
+/// pictures by their ids, never by their places on this computer.
+fn video_params(r: VideoGenRequest, recorded: bool) -> Map<str, std.json.Value> {
+    let out: Map<str, std.json.Value> = Map.new()
+    out.insert("prompt", text_param(r.prompt))
+    if r.aspect_ratio is .Some(ratio) { out.insert("aspect_ratio", text_param(ratio)) }
+    if r.duration_secs is .Some(n) { out.insert("duration_secs", if recorded { number_param("${n}") } else { text_param("${n}") }) }
+    if r.seed is .Some(n) { out.insert("seed", if recorded { number_param("${n}") } else { text_param("${n}") }) }
+    if !recorded { return out }
+    if r.reference_image_asset_id is .Some(id) { out.insert("reference_image_asset_id", text_param(id)) }
+    if r.end_frame_asset_id is .Some(id) { out.insert("end_frame_asset_id", text_param(id)) }
+    out
+}

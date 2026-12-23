@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Runs local media jobs in a real Blood zondad with a real Rust zondad behind it.
 
-    live_jobs.py ZONDAD ZONDAD_RUST [PAIRS]
+    live_jobs.py ZONDAD ZONDAD_RUST [PAIRS [MOCK_ACP]]
 
 `blood test` checks the same rules against stand-ins; this shows that the two daemons agree.
+MOCK_ACP is the frozen `zonda-mock-acp-left-out`; with it, an agent makes a picture in a chat.
 Everything happens in a temporary folder with a daemon of its own, which is stopped at the end.
 """
 import base64, concurrent.futures, http.client, json, os, pathlib, secrets, socket, subprocess, sys, tempfile, threading, time
@@ -28,11 +29,11 @@ def check(ok, what, seen=""):
 
 
 class Daemon:
-    def __init__(self, port, token): self.port, self.token = port, token
+    def __init__(self, port, token, host="127.0.0.1"): self.port, self.token, self.host = port, token, host
 
     def ask(self, method, path, body=None, token=None):
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        c.request(method, path, None if body is None else json.dumps(body), {"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"})
+        c = http.client.HTTPConnection(self.host, self.port, timeout=60)
+        c.request(method, path, None if body is None else json.dumps(body), {"Host": f"127.0.0.1:{self.port}", "Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"})
         r = c.getresponse()
         text = r.read().decode()
         c.close()
@@ -111,10 +112,12 @@ def main():
             def found(path): return path.exists() and json.loads(path.read_text())
             seen = wait_for("daemon.json", 30, lambda: found(run / "daemon.json"))
             inner = found(run / "rust" / "daemon.json")
-            d, behind = Daemon(seen["port"], seen["token"]), Daemon(inner["port"], inner["token"])
+            d, behind = Daemon(seen["port"], seen["token"]), Daemon(inner["port"], inner["token"], "127.0.0.2")
             d.post("/v1/secrets/set", {"key": "JOB_KEY", "value": KEY + "\n"})
             provenance(d, root, config, pairs)
             agents(d, behind, root, config)
+            pictures(d, root, config)
+            if len(sys.argv) > 4: turns(d, root, os.path.abspath(sys.argv[4]))
             leaks(d, root, config)
         finally:
             process.terminate()
@@ -131,6 +134,13 @@ def start(d, project, config, name, prompt="p"):
     return d.post("/v1/media-jobs/start", {"project_dir": project, "config_dir": str(config), "tool_id": f"live.{name}", "params": {"prompt": prompt}})["job"]["job_id"]
 
 
+def start_in_rust(d, project, name, prompt="p"):
+    """The one way left to start a program as a job of the Rust daemon."""
+    started = d.tool("run_media_tool", {"project_dir": project, "tool_name": "start_media_job", "args": {"tool_id": f"live.{name}", "params": {"prompt": prompt}}})
+    assert isinstance(started, dict) and not started["job"]["job_id"].startswith("media-job-local-"), started
+    return started["job"]["job_id"]
+
+
 def state(d, project, job): return d.post("/v1/media-jobs/get", {"project_dir": project, "job_id": job})["job"]["state"]
 
 
@@ -143,13 +153,10 @@ def provenance(d, root, config, pairs):
     # A long record takes longer to read and send, which leaves more room for the race.
     prompt = "long prompt " * 300
     def local(_): return ended(d, project, start(d, project, config, "draw", prompt))
-    def typed(_):
-        job = d.post("/v1/media-jobs/image-gen", {"project_dir": project, "config_dir": str(config), "request": {"tool_id": "live.draw", "prompt": prompt}})["job"]["job_id"]
-        assert not job.startswith("media-job-local-")
-        return ended(d, project, job)
+    def rust(_): return ended(d, project, start_in_rust(d, project, "draw", prompt))
     with concurrent.futures.ThreadPoolExecutor(6) as ours, concurrent.futures.ThreadPoolExecutor(6) as theirs:
         # `map` starts the jobs, `list` waits for them.
-        both = ours.map(local, range(pairs)), theirs.map(typed, range(pairs))
+        both = ours.map(local, range(pairs)), theirs.map(rust, range(pairs))
         ends = [list(side) for side in both]
     made = {s["asset_id"] for side in ends for s in side if s["state"] == "succeeded"}
     check(len(made) == 2 * pairs, f"{pairs} local and {pairs} Rust jobs at once all succeeded", ends)
@@ -165,7 +172,7 @@ def provenance(d, root, config, pairs):
 
 def agents(d, behind, root, config):
     project, other = new_project(d, root, "agent"), new_project(d, root, "other")
-    theirs = d.post("/v1/media-jobs/image-gen", {"project_dir": project, "config_dir": str(config), "request": {"tool_id": "live.draw", "prompt": "p"}})["job"]["job_id"]
+    theirs = start_in_rust(d, project, "draw")
     ended(d, project, theirs)
     job = start(d, project, config, "nap")
     wait_for("progress", 30, lambda: state(d, project, job).get("progress") == 0.5)
@@ -185,9 +192,9 @@ def agents(d, behind, root, config):
 
     gone = {"project_dir": project, "confirm_title": "agent"}
     refusal = f"AgentHost rejected operation: project `{project}` is currently active and cannot be deleted: project has an active media job"
-    for form in (False, True):
-        said = d.tool("delete_project", gone, as_array=form)
-        check(said == refusal, f"delete_project waits for the job (request as array: {form})", said)
+    said = d.tool("delete_project", gone)
+    check(said == refusal, "delete_project waits for the job", said)
+    check(d.tool("delete_project", gone, as_array=True) == 400, "no request in the form of an array gets past that")
     check(d.tool("delete_project", gone, token=secrets.token_hex(32)) == 401, "delete_project tells nothing without a good token")
     said = behind.tool("delete_project", gone)
     check(isinstance(said, str) and "currently active and cannot be deleted" in said, "an agent that asks the Rust daemon itself can't delete it either", said)
@@ -200,6 +207,44 @@ def agents(d, behind, root, config):
     check(d.tool("media_job_cancel", {"project_dir": project, "job_id": job})["cancelled"] is False, "a second cancel does nothing")
     said = d.tool("delete_project", gone)
     check(isinstance(said, dict) and not os.path.exists(project), "after that the project can be deleted at once", said)
+
+
+def pictures(d, root, config):
+    project = new_project(d, root, "pictures")
+    made = d.tool("generate_image", {"project_dir": project, "tool_id": "live.draw", "prompt": "p"})
+    check(isinstance(made, dict) and made["job_id"].startswith("media-job-local-") and os.path.exists(os.path.join(project, made["relative_path"])), "generate_image answers with the picture", made)
+    typed = d.post("/v1/media-jobs/image-gen", {"project_dir": project, "config_dir": str(config), "request": {"tool_id": "live.draw", "prompt": "p"}})["job"]["job_id"]
+    check(typed.startswith("media-job-local-") and ended(d, project, typed)["state"] == "succeeded", "the route starts a job of ours too", typed)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as agent:
+        call = agent.submit(d.tool, "run_media_tool", {"project_dir": project, "tool_name": "image_gen", "args": {"tool_id": "live.nap", "prompt": "p"}})
+        def napping(): return [j["job_id"] for j in d.post("/v1/media-jobs/list", {"project_dir": project})["jobs"] if j["state"]["state"] == "running"]
+        [job] = wait_for("the nap", 30, napping)
+        edit = {"label": "Keep going", "commands": [{"type": "set_project_ext", "namespace": "live.test", "value": 1}]}
+        began = time.monotonic()
+        d.post("/v1/projects/tx", {"project_dir": project, "transaction": edit})
+        check(not call.done() and time.monotonic() - began < 20, "the project can be edited while an agent waits for its picture")
+        d.post("/v1/media-jobs/cancel", {"project_dir": project, "job_id": job})
+        said = call.result(30)
+    check(said == "AgentHost rejected operation: invalid media tool request: media job was cancelled", "and the agent hears that the job was cancelled", said)
+
+
+def turns(d, root, mock):
+    project = new_project(d, root, "turns")
+    script = root / "turn.json"
+    script.write_text(json.dumps({"steps": [{"id": "gen", "title": "Draw", "kind": "edit", "tool": "generate_image", "arguments": {"project_dir": "$CWD", "tool_id": "live.draw", "prompt": "p"}}]}))
+    chat = d.post("/v1/chats/start", {"project_dir": project, "profile": "mock", "program": mock, "args": ["--script", str(script)]})["thread"]["id"]
+    turn = d.post("/v1/chats/prompt", {"project_dir": project, "thread_id": chat, "prompt": "[mcp-script] draw"})["turn_id"]
+    def media(): return json.loads(pathlib.Path(project, "zonda.json").read_text()).get("media")
+    wait_for("the agent's picture", 60, media)
+    jobs = d.post("/v1/media-jobs/list", {"project_dir": project})["jobs"]
+    check([j["job_id"].startswith("media-job-local-") for j in jobs] == [True], "an agent of a chat gets its picture from a job of ours", jobs)
+    def undone():
+        status, answer = d.ask("POST", "/v1/chats/undo-turn", {"project_dir": project, "thread_id": chat, "turn_id": turn})
+        # 409 while the turn still runs.
+        return status != 409 and (status, answer)
+    status, answer = wait_for("the turn to end", 60, undone)
+    check(status == 200 and not media(), "undoing the turn takes the picture back", (status, answer))
 
 
 def leaks(d, root, config):
