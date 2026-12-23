@@ -1,0 +1,313 @@
+// What the other test files of this package share, and tests of what no Rust test covers.
+namespace zonda.skills
+
+/// Writes `text` to `path`, creating its folders.
+priv fn test_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Rust's `init_project_in_dir`, as far as skills look at a project. Returns the project's folder.
+priv fn test_project(dir: str, project: zonda.doc.Project) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = zonda.doc.save_project_dir(dir, project)?
+    zonda.doc.canonicalize_existing(dir)?
+}
+
+/// Applies a transaction that only sets project extension data.
+priv fn test_apply_ext(mut project: zonda.doc.Project, tx: zonda.proto.Transaction) -> bool {
+    for command in tx.commands {
+        match command {
+            .SetProjectExt { r#namespace: ns, value: .Some(text) } => project.ext.insert(ns.clone(), text.clone()),
+            .SetProjectExt { r#namespace: ns, value: .None } => { let _ = project.ext.remove(ns) },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn test_mkfifo(path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/mkfifo")
+    std.sys.arg(mut cmd, path)
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0 }
+}
+
+/// Finds the skills of a user's folder and of a project.
+priv fn test_discover(cfg: str, project_dir: str) -> SkillRegistry needs { std.sys.Fs } fails { SkillError } {
+    SkillRegistry.discover(.Some(cfg.clone()), .Some(project_dir.clone()))?
+}
+
+priv fn test_codes(found: SkillRegistry) -> Vec<SkillWarningCode> { [w.code for w in found.warnings()] }
+
+priv fn test_kind_of_parse(text: str) -> str {
+    let parsed = try MarkdownSkill.parse_str(text, .Some("file"))
+    match parsed {
+        .Ok(_) => "ok",
+        .Err(e) => e.message(),
+    }
+}
+
+test "a pipe named like a skill is skipped and never makes discovery wait" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-fifo")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/cfg"
+        test_put("$cfg/skills/good.md", "# Good\n\nBody.\n")?
+        test_mkfifo("$cfg/skills/pipe.md")?
+        test_mkfifo("$cfg/skills-state.json")?
+        let found = SkillRegistry.discover(.Some(cfg.clone()), .None)?
+        assert found.skill("good") is .Some(_)
+        assert found.skill("pipe") is .None
+        // Only the state file is worth a warning.
+        assert test_codes(found) == [SkillWarningCode.InvalidSkill]
+    }
+}
+
+test "read_bounded refuses what may have replaced the file it was asked for" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-read")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir: str = "${tmp.path()}"
+        test_put("$dir/real.md", "12345")?
+        std.sys.Fs.symlink("real.md", "$dir/link.md")?
+        test_mkfifo("$dir/pipe.md")?
+
+        assert read_bounded(std.path.OsPath.from_str("$dir/real.md"), 5)? == std.bytes.of_str("12345")
+        let over = try read_bounded(std.path.OsPath.from_str("$dir/real.md"), 4)
+        assert over is .Err(.FileTooLarge { actual: 5, max: 4 })
+        let link = try read_bounded(std.path.OsPath.from_str("$dir/link.md"), 5)
+        assert link is .Err(.Io { kind: "FilesystemLoop", .. })
+        let pipe = try read_bounded(std.path.OsPath.from_str("$dir/pipe.md"), 5)
+        assert pipe is .Err(.Io { kind: "InvalidInput", .. })
+        let folder = try read_bounded(std.path.OsPath.from_str(dir), 5)
+        assert folder is .Err(.Io { .. })
+    }
+}
+
+test "a huge file is refused by its size, before it is read" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-huge")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/cfg"
+        std.sys.Fs.make_dir_all("$cfg/skills")?
+        // 1 TiB that takes no room on the disk.
+        for path in ["$cfg/skills/huge.md", "$cfg/skills-state.json"] {
+            let cmd = std.sys.command("/usr/bin/truncate")
+            std.sys.arg(mut cmd, "--size=1T")
+            std.sys.arg(mut cmd, path)
+            let ran = std.sys.Process.run_status(cmd)?
+            assert ran.status is std.sys.Exit.Code { code: 0 }
+        }
+        let found = SkillRegistry.discover(.Some(cfg.clone()), .None)?
+        assert test_codes(found) == [SkillWarningCode.SkillTooLarge, SkillWarningCode.SkillTooLarge]
+        assert found.warnings()[0].message == "skill markdown exceeds size limit (1099511627776 bytes > 131072 bytes)"
+        assert found.warnings()[1].message == "plugin manifest exceeds maximum size (1099511627776 bytes > 262144 bytes)"
+    }
+}
+
+test "a link inside the skills folder is followed and one that leaves it is not" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-links")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = zonda.doc.canonicalize_existing("${tmp.path()}")?
+        let skills = "$root/cfg/skills"
+        test_put("$skills/notes.txt", "Body.\n")?
+        // A name that only starts like the skills folder.
+        test_put("$root/cfg/skills-old/x.md", "Body.\n")?
+        std.sys.Fs.symlink("notes.txt", "$skills/inside.md")?
+        std.sys.Fs.symlink("../skills-old/x.md", "$skills/outside.md")?
+        std.sys.Fs.symlink("nowhere.md", "$skills/dangling.md")?
+        let found = SkillRegistry.discover(.Some("$root/cfg"), .None)?
+        let inside = found.skill("inside")
+        assert inside is .Some(s) && s.path == .Some("$skills/notes.txt") && s.source == SkillSource.Global
+        assert found.skill("outside") is .None
+        assert [w.path.clone() for w in found.warnings()] == ["$skills/dangling.md", "$skills/outside.md"]
+        assert test_codes(found) == [SkillWarningCode.PathTraversal, SkillWarningCode.PathTraversal]
+    }
+}
+
+test "saving the state replaces the whole file, leaves nothing else and reads back" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-save")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/new/config"
+        assert GlobalSkillsState.load(cfg)? == GlobalSkillsState.empty()
+        let state = GlobalSkillsState.empty()
+        state.set_enabled("zeta", false)?
+        state.set_enabled("alpha", false)?
+        state.set_enabled("alpha", false)?
+        let saved = state.save(cfg)?
+        assert std.sys.Fs.read_text(saved)? == "{\n  \"schema_version\": 1,\n  \"disabled\": [\n    \"alpha\",\n    \"zeta\"\n  ]\n}\n"
+        assert GlobalSkillsState.load(cfg)? == state
+
+        state.set_enabled("zeta", true)?
+        state.set_enabled("alpha", true)?
+        let _ = state.save(cfg)?
+        assert std.sys.Fs.read_text(saved)? == "{\n  \"schema_version\": 1,\n  \"disabled\": []\n}\n"
+        assert std.sys.Fs.list(cfg)?.len() == 1
+    }
+}
+
+test "a state that isn't valid is never written" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda-skills-invalid")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let cfg = "${tmp.path()}/cfg"
+        let newer = GlobalSkillsState { schema_version: 2, disabled: SkillIds.new() }
+        let refused = try newer.save(cfg)
+        assert refused is .Err(.UnsupportedSchemaVersion { found: 2, expected: 1 })
+        let climbing = try GlobalSkillsState.empty().save("$cfg/../other")
+        assert climbing is .Err(.PathTraversal { .. })
+        assert !std.sys.Fs.exists(cfg)?
+        assert !std.sys.Fs.exists("${tmp.path()}/other")?
+    }
+}
+
+test "the state file is decoded as serde would" {
+    assert decode_state("[1,[\"b\",\"a\",\"b\"]]")?.disabled.to_vec() == ["a", "b"]
+    assert decode_state("[1]")? == GlobalSkillsState.empty()
+    assert decode_state("{\"disabled\":[],\"schema_version\":1}")? == GlobalSkillsState.empty()
+    let cases: Vec<(str, zonda.doc.JsonErrorClass)> = [
+        ("{\"schema_version\":1,\"extra\":0}", .Data),
+        ("{\"schema_version\":1,\"schema_version\":1}", .Data),
+        ("{\"disabled\":[]}", .Data),
+        ("{\"schema_version\":4294967296}", .Data),
+        ("{\"schema_version\":1.0}", .Data),
+        ("{\"schema_version\":1,\"disabled\":[1]}", .Data),
+        ("[1,[],0]", .Syntax),
+        // A number is read to its end before its type is looked at.
+        ("{\"schema_version\":1e999}", .Syntax),
+        ("{\"schema_version\":1${"0".repeat(309)}}", .Syntax),
+        ("{\"schema_version\":1,\"disabled\":1e999}", .Syntax),
+        ("[1,[01]]", .Syntax),
+        ("[1,[-01]]", .Syntax),
+        ("[1,[0 1]]", .Data),
+        ("{\"schema_version\":1", .Eof),
+        ("{\"schema_version\":1}}", .Syntax),
+    ]
+    for case in cases {
+        let decoded = try decode_state(case.0)
+        assert decoded is .Err(.MalformedJson { class, .. }) && class == case.1
+    }
+}
+
+test "each set of ids holds at most 512" {
+    let ids: Vec<str> = ["s$i" for i in 0..MAX_DISABLED_SKILLS]
+    let state = GlobalSkillsState { disabled: SkillIds.of(ids) }
+    state.validate()?
+    // One that is there already is no new entry.
+    state.set_enabled("s0", false)?
+    let more = try state.set_enabled("one-more", false)
+    assert more is .Err(.InvalidField { field: "skills_state.disabled", .. })
+
+    let project = zonda.doc.Project.new("Full", "2026-12-15T00:00:00Z")?
+    project.ext.insert(SKILLS_EXT_NAMESPACE.clone(), ProjectSkillsExt { disabled: SkillIds.of(ids) }.to_json())
+    let full = try build_set_project_skill_enabled_command(project, SkillToggle { skill_id: "one-more", enabled: false })
+    assert full is .Err(.InvalidField { field: "zonda.skills.disabled", .. })
+    let again = try build_set_project_skill_enabled_command(project, SkillToggle { skill_id: "s0", enabled: false })
+    assert again is .Ok(_)
+}
+
+test "turning a project skill on needs an entry only when the user has it off" {
+    let project = zonda.doc.Project.new("Toggle", "2026-12-15T00:00:00Z")?
+    let off = build_set_project_skill_enabled_transaction(project, SkillToggle { skill_id: "a", enabled: false })?
+    assert off.label == "Disable project skill a"
+    assert test_apply_ext(mut project, off)
+    assert project.ext.get_cloned(SKILLS_EXT_NAMESPACE) == .Some("{\"disabled\":[\"a\"]}")
+
+    let kept_on = build_set_project_skill_enabled_transaction(project, SkillToggle { skill_id: "a", enabled: true, global_disabled: true })?
+    assert kept_on.label == "Enable project skill a"
+    assert test_apply_ext(mut project, kept_on)
+    assert project.ext.get_cloned(SKILLS_EXT_NAMESPACE) == .Some("{\"disabled\":[],\"enabled\":[\"a\"]}")
+
+    // Nothing is left to say, so the key goes away.
+    let on = build_set_project_skill_enabled_transaction(project, SkillToggle { skill_id: "a", enabled: true })?
+    assert test_apply_ext(mut project, on)
+    assert project.ext.get_cloned(SKILLS_EXT_NAMESPACE) is .None
+    assert read_project_skills_ext(project)? is .None
+}
+
+test "each state can be applied without losing the other" {
+    provide { std.sys.Host } {
+        let found = SkillRegistry.discover(.None, .None)?
+        let global = GlobalSkillsState { disabled: SkillIds.of([SKILL_ID_REPURPOSER, SKILL_ID_HOOK_WRITER]) }
+        let project = ProjectSkillsExt { disabled: SkillIds.of([SKILL_ID_VISUAL_BRAND_QA]), enabled: SkillIds.of([SKILL_ID_REPURPOSER]) }
+        found.apply_project_disable_state(.Some(project))
+        found.apply_global_disable_state(global)
+        let hook = found.skill(SKILL_ID_HOOK_WRITER)
+        assert hook is .Some(s) && !s.enabled && s.disabled_by_global && s.disabled_by_project is .None
+        let repurposer = found.active_skill(SKILL_ID_REPURPOSER)
+        assert repurposer is .Some(s) && s.disabled_by_global && s.disabled_by_project == .Some(false)
+        found.apply_project_disable_state(.None)
+        assert found.active_skill(SKILL_ID_REPURPOSER) is .None
+        assert found.active_skill(SKILL_ID_VISUAL_BRAND_QA) is .Some(_)
+        found.apply_disable_state(GlobalSkillsState.empty(), .None)
+        assert found.active_skills().len() == 5
+    }
+}
+
+test "a language is looked for by tag, then by its primary part, then in English" {
+    let skill = MarkdownSkill.parse_str("---\nlocale: pt\n---\nOwn text.", .Some("s"))?
+    // A skill in one language is the same for everybody.
+    assert skill.for_locale("es").body == "Own text." && skill.for_locale("es").locale == "pt"
+    let variants: Vec<(str, LocalizedSkillVariant)> = [
+        (tag.clone(), LocalizedSkillVariant { name: tag.clone(), body: "In $tag.", raw_markdown: "In $tag." })
+        for tag in ["es", "zh-Hant-TW", "en", "es-AR"]
+    ]
+    skill.set_localized(variants)
+    skill.validate()?
+    let wanted: Vec<(str, str)> = [
+        ("es-AR", "es-AR"), ("ES_ar", "es-AR"), (" es-MX\t", "es"), ("zh-hant-tw", "zh-Hant-TW"), ("zh", "en"), ("zh-Hant", "en"), ("fr", "en"), ("", "en"),
+    ]
+    for pair in wanted { assert skill.for_locale(pair.0).locale == pair.1 }
+    let spanish = skill.with_locale("es-MX")
+    assert spanish.id == "s" && spanish.name == "es" && spanish.body == "In es." && spanish.locale == .Some("es")
+}
+
+test "built-in skills are found in the text that they carry" {
+    let skills = builtin_starter_skills()?
+    assert [s.id.clone() for s in skills] == builtin_starter_skill_ids()
+    for skill in skills {
+        let parsed = MarkdownSkill.parse_str(skill.raw_markdown, .None)?
+        assert parsed.id == skill.id && parsed.name == skill.name && parsed.body == skill.body
+    }
+}
+
+test "frontmatter is measured in bytes and in lines" {
+    let comments: str = "#\n".repeat(MAX_SKILL_FRONTMATTER_LINES)
+    assert test_kind_of_parse("---\n$comments---\nBody") == "ok"
+    assert test_kind_of_parse("---\n$comments#\n---\nBody") == "malformed skill markdown: skill frontmatter exceeds size or line bounds"
+    // `#` and the end of the line count too.
+    let comment: str = "x".repeat(MAX_SKILL_FRONTMATTER_BYTES - 2)
+    assert test_kind_of_parse("---\n#$comment\n---\nBody") == "ok"
+    assert test_kind_of_parse("---\n#x$comment\n---\nBody") == "malformed skill markdown: skill frontmatter exceeds size or line bounds"
+    assert test_kind_of_parse("---\nid: a") == "malformed skill markdown: unclosed YAML frontmatter delimiter (`---`)"
+    // Not frontmatter at all.
+    assert test_kind_of_parse("--- \nBody") == "ok"
+}
+
+test "tags may be 32 in either form" {
+    let tags: Vec<str> = ["t$i" for i in 0..MAX_SKILL_TAGS + 1]
+    for n in [MAX_SKILL_TAGS, MAX_SKILL_TAGS + 1] {
+        let want = if n > MAX_SKILL_TAGS { "invalid plugin field `skill.tags`: skill exceeds maximum allowed tag count" } else { "ok" }
+        let some: Vec<str> = [t.clone() for t in tags[..n]]
+        assert test_kind_of_parse("---\ntags: [${std.text.join(some, ", ")}]\n---\nBody") == want
+        assert test_kind_of_parse("---\ntags:\n- ${std.text.join(some, "\n- ")}\n---\nBody") == want
+    }
+    // A comma separates even inside quotes.
+    assert test_kind_of_parse("---\ntags: [\"a, b\"]\n---\nBody") == "malformed skill markdown: unclosed double-quoted frontmatter value"
+}
+
+test "invalid UTF-8 is described as Rust does" {
+    let cases: Vec<(Vec<u8>, u64, str)> = [
+        ([0x61, 0xff], 1, "invalid utf-8 sequence of 1 bytes from index 1"),
+        ([0xe2, 0x82], 0, "incomplete utf-8 byte sequence from index 0"),
+        ([0xf0, 0x9f, 0x98, 0x41], 0, "invalid utf-8 sequence of 3 bytes from index 0"),
+        ([0xed, 0xa0, 0x80], 0, "invalid utf-8 sequence of 1 bytes from index 0"),
+    ]
+    for case in cases {
+        let parsed = try MarkdownSkill.parse_bytes(case.0, .Some("x"), 100)
+        assert parsed is .Err(.InvalidUtf8 { valid_up_to, detail }) && valid_up_to == case.1 && detail == case.2
+    }
+}
