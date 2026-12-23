@@ -8,6 +8,7 @@ mod doc_captions;
 mod doc_copy;
 mod doc_layers;
 mod doc_media;
+mod doc_variables;
 mod engine;
 mod i18n;
 mod proto;
@@ -31,6 +32,7 @@ const TABLES: &[Table] = &[
     doc_copy::OPS,
     doc_layers::OPS,
     doc_media::OPS,
+    doc_variables::OPS,
     engine::OPS,
     i18n::OPS,
     proto::OPS,
