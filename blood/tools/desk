@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""desk: a private desktop for automated GUI, input, audio, sync, and portal tests."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import shlex
+import sys
+sys.dont_write_bytecode = True
+import time
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE / "desk.d"))
+
+import runtime
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    t0 = time.monotonic()
+    meta = runtime.start_desk(
+        name=args.name,
+        size=args.size,
+        scale=args.scale,
+        hz=args.hz,
+        layout=args.layout,
+        work_dir=pathlib.Path(args.dir) if args.dir else None,
+    )
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    if args.json:
+        meta["start_ms"] = round(elapsed_ms, 1)
+        print(json.dumps(meta, indent=2))
+    else:
+        print(meta["id"])
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    ok = runtime.stop_desk(args.id, keep_logs=args.keep_logs)
+    if not ok:
+        print(f"desk: unknown desk '{args.id}'", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_env(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    for k, v in sorted(meta["env"].items()):
+        print(f"export {k}={shlex.quote(v)}")
+    return 0
+
+
+def cmd_exec(args: argparse.Namespace) -> int:
+    meta = runtime.load_desk(args.id)
+    cmd = args.cmd
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("desk exec: missing command", file=sys.stderr)
+        return 2
+    return runtime.exec_in_desk(meta, cmd)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    desks = runtime.list_desks()
+    if args.id:
+        desks = [d for d in desks if d["id"] == args.id]
+    if args.json:
+        print(json.dumps(desks, indent=2))
+        return 0
+    if not desks:
+        print("no desks")
+        return 0
+    for d in desks:
+        state = "running" if d["alive"] else "stopped"
+        rss_mb = d.get("rss_kb", 0) / 1024.0
+        print(
+            f"{d['id']}  {state}  {d['size']}@{d['hz']}Hz scale={d['scale']} "
+            f"layout={d['layout']}  guard={d['guard_pid']}  rss={rss_mb:.1f}MB"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="desk", description="Private desktop test runner for Zonda.")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    p_start = sub.add_parser("start", help="Start a private desktop.")
+    p_start.add_argument("--name", help="Desk identifier (auto-generated if omitted).")
+    p_start.add_argument("--size", default="1280x800", help="Virtual screen WxH (default 1280x800).")
+    p_start.add_argument("--scale", default="1", help="Output scale factor (default 1).")
+    p_start.add_argument("--hz", type=int, default=120, help="Refresh rate in Hz: 60, 120, 165 (default 120).")
+    p_start.add_argument("--layout", default="us", help="Initial XKB layout, e.g. us, es, latam, us(intl).")
+    p_start.add_argument("--dir", help="State/log directory for this desk.")
+    p_start.add_argument("--json", action="store_true", help="Print desk metadata as JSON.")
+    p_start.set_defaults(func=cmd_start)
+
+    p_stop = sub.add_parser("stop", help="Stop a running private desktop and clean up all processes.")
+    p_stop.add_argument("id", help="Desk identifier.")
+    p_stop.add_argument("--keep-logs", action="store_true", help="Keep state/log directory after stopping.")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_env = sub.add_parser("env", help="Print shell exports for a running desk.")
+    p_env.add_argument("id", help="Desk identifier.")
+    p_env.set_defaults(func=cmd_env)
+
+    p_exec = sub.add_parser("exec", help="Run a command inside a running desk.")
+    p_exec.add_argument("id", help="Desk identifier.")
+    p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to execute.")
+    p_exec.set_defaults(func=cmd_exec)
+
+    p_status = sub.add_parser("status", help="Show active desks, PIDs, and memory usage.")
+    p_status.add_argument("id", nargs="?", help="Optional desk identifier.")
+    p_status.add_argument("--json", action="store_true", help="Print JSON.")
+    p_status.set_defaults(func=cmd_status)
+
+    return p
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(f"desk: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

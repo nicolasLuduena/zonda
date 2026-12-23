@@ -1,0 +1,58 @@
+#!/bin/bash
+# Ensures a runnable `sway` + `swaymsg` is available without installing anything system-wide.
+# Search order:
+#   1. $ZONDA_DESK_SWAY (directory containing usr/bin/sway)
+#   2. system PATH (`sway` and `swaymsg`)
+#   3. shared cache `$ZONDA_BLOOD_CACHE/desk-sway` (unpacked from pacman URLs on Arch/Omarchy)
+# Prints two lines on stdout:
+#   BIN_DIR
+#   LIB_DIR (empty when using system PATH)
+set -euo pipefail
+
+if [ -n "${ZONDA_DESK_SWAY:-}" ] && [ -x "$ZONDA_DESK_SWAY/usr/bin/sway" ]; then
+    printf '%s\n%s\n' "$ZONDA_DESK_SWAY/usr/bin" "$ZONDA_DESK_SWAY/usr/lib"
+    exit 0
+fi
+
+if command -v sway >/dev/null 2>&1 && command -v swaymsg >/dev/null 2>&1; then
+    printf '%s\n\n' "$(dirname "$(command -v sway)")"
+    exit 0
+fi
+
+CACHE=${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}
+ROOT="$CACHE/desk-sway"
+STAMP="$ROOT/.ready"
+mkdir -p "$CACHE"
+
+(
+    flock 9
+    if [ ! -f "$STAMP" ] || [ ! -x "$ROOT/usr/bin/sway" ] || [ ! -x "$ROOT/usr/bin/swaymsg" ]; then
+        command -v pacman >/dev/null 2>&1 || {
+            echo "fetch-sway: sway not in PATH and pacman unavailable; set ZONDA_DESK_SWAY" >&2
+            exit 1
+        }
+        for c in curl tar zstd; do
+            command -v "$c" >/dev/null 2>&1 || { echo "fetch-sway: missing $c" >&2; exit 1; }
+        done
+        TMP=$(mktemp -d "$CACHE/desk-sway.XXXXXX")
+        trap 'rm -rf "$TMP"' EXIT
+        PKGS=(sway)
+        for dep in wlroots0.20 libliftoff; do
+            if ! pacman -Q "$dep" >/dev/null 2>&1; then
+                PKGS+=("$dep")
+            fi
+        done
+        echo "fetch-sway: unpacking ${PKGS[*]} into $ROOT" >&2
+        URLS=$(pacman -Sp "${PKGS[@]}")
+        for url in $URLS; do
+            curl -fsSL --retry 3 "$url" | tar --zstd -xf - -C "$TMP" usr/
+        done
+        rm -rf "$ROOT"
+        mkdir -p "$ROOT"
+        mv "$TMP/usr" "$ROOT/usr"
+        LD_LIBRARY_PATH="$ROOT/usr/lib" "$ROOT/usr/bin/sway" --version >/dev/null
+        touch "$STAMP"
+    fi
+) 9>"$CACHE/desk-sway.lock"
+
+printf '%s\n%s\n' "$ROOT/usr/bin" "$ROOT/usr/lib"
