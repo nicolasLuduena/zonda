@@ -101,6 +101,10 @@ priv fn verify_existing_child_within_root(root_canonical: str, child_name: str) 
         std.sys.IoError { kind, .. } if kind is .NotFound => fail zonda.acp.AcpError.PathTraversal { path: candidate },
         e => fail io_error_from(candidate, e),
     }
+    let _ = try { std.sys.Fs.stat(canonical)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => fail zonda.acp.AcpError.PathTraversal { path: candidate },
+        e => fail io_error_from(candidate, e),
+    }
     if !path_within(canonical, root_canonical) {
         fail zonda.acp.AcpError.PathTraversal { path: candidate }
     }
@@ -125,7 +129,11 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
 
 /// Reads a file from disk while enforcing `max_bytes` prior to full allocation.
 priv fn read_bounded_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { zonda.acp.AcpError } {
-    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlock)? } catch {
+        e => fail io_error_from(path, e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch {
         e => fail io_error_from(path, e),
     }
     if !(st.kind is std.sys.FileKind.File) {
@@ -134,9 +142,19 @@ priv fn read_bounded_file(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.
     if st.len > max_bytes {
         fail zonda.acp.AcpError.FileTooLarge { actual: st.len, max: max_bytes }
     }
-    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
-        e => fail io_error_from(path, e),
+    let cap: u64 = if st.len < max_bytes { st.len } else { max_bytes }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap: u64 = if max_bytes == std.u64.MAX { max_bytes } else { max_bytes + 1 }
+    let total: u64 = 0
+    while total < read_cap {
+        let want: u64 = read_cap - total
+        let got: u64 = try { std.sys.Fs.read_at(fd, total, want, mut buf)? } catch {
+            e => fail io_error_from(path, e),
+        }
+        if got == 0 { break }
+        total += got
     }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
     if bytes.len() > max_bytes {
         fail zonda.acp.AcpError.FileTooLarge { actual: bytes.len(), max: max_bytes }
     }
@@ -264,9 +282,7 @@ pub fn ChatStore.save_thread(s: ChatStore, thread: ChatThread) -> str needs { st
     }
 
     let target: str = std.path.join(chats_dir, file_name)
-    let write: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
-    write.push_bytes(bytes)
-    try { std.sys.Fs.write_durable(target, write.view_of(), std.os.SyncMode.Stable)? } catch {
+    try { std.sys.Fs.write_durable(target, bytes, std.os.SyncMode.Stable)? } catch {
         e => fail io_error_from(target, e),
     }
     target
@@ -289,11 +305,16 @@ pub fn ChatStore.load_thread(s: ChatStore, thread_id: str) -> ChatThread needs {
     zonda.acp.validate_json_depth(bytes.view_of(), s.limits.max_depth)?
     let raw: [u8] = bytes.view_of()
     let text = try { std.text.from_utf8_slice(raw)? } catch {
-        std.Malformed { at } => {
-            let reason: str = utf8_error_reason(raw, at)
-            fail zonda.acp.AcpError.InvalidUtf8 { valid_up_to: at, reason }
+        std.Malformed { .. } => {
+            let valid: u64 = zonda.acp.utf8_valid_up_to(raw)
+            let reason: str = utf8_error_reason(raw, valid)
+            fail zonda.acp.AcpError.InvalidUtf8 { valid_up_to: valid, reason }
         },
     }
+    if zonda.acp.has_unpaired_surrogate(text) {
+        fail zonda.acp.AcpError.MalformedJson { class: "json Syntax", reason: "lone surrogate in hex escape" }
+    }
+    zonda.acp.validate_json_number_ranges(text)?
     let thread: ChatThread = try { std.json.decode<ChatThread>(text)? } catch {
         bad => fail zonda.acp.AcpError.MalformedJson {
             class: zonda.acp.classify_json_error(text, bad),
