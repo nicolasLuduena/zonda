@@ -1,0 +1,341 @@
+/// Mask Overlay Mode canvas visuals: target layer bounding frame, drawn box/brush preview
+/// regions, and compact two-row floating toolbar rendered inside `viewport-layer`.
+/// Ported from `append_inpaint_mask_overlay_children` in `crates/zonda-ui/src/inpaint_mask.rs`.
+namespace zonda_ui.panels.mask
+
+priv const TOOLBAR_MAX_W: f32 = 560.0
+priv const TOOLBAR_EST_H: f32 = 98.0
+priv const REGION_FILL_RGB: u32 = 0xEB5773u32
+priv const REGION_FILL_ALPHA: f32 = 0.32156864
+
+/// Renders the Mask Overlay Mode visual elements directly inside `viewport-layer` so their
+/// parent (`slot-canvas-viewport-surface`) and slot-local coordinates match Rust 1:1.
+pub fn view_in_viewport(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    comp_id: str,
+    page_id: str,
+    vp: zonda.canvas_math.CanvasViewportTransform,
+) {
+    if !s.overlay.is_active() { return }
+    let .Some(m) = desk.mirror else { return }
+    let project = m.project
+    let t = desk.theme
+
+    // 1. Target layer overlay bounding highlight (`inpaint-mask-overlay`).
+    let full_uv = NormalizedMaskRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 }
+    if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, full_uv) is .Some((box_rect, _rot)) {
+        let overlay_label = desk.say("inpaint-mask-overlay-title")
+        view_positioned_box(mut v, INPAINT_MASK_OVERLAY_KEY, box_rect[0], box_rect[1], box_rect[2], box_rect[3]) { mut v =>
+            v.rect(INPAINT_MASK_OVERLAY_KEY, ui.Box {
+                w: .Fixed { pt: box_rect[2] }
+                h: .Fixed { pt: box_rect[3] }
+                style: v.style(ui.Style {
+                    border_w: 2.0
+                    border: .Some(t.accent_rose)
+                    corners: .Sharp
+                })
+            })
+            probe.name(mut v, INPAINT_MASK_OVERLAY_KEY)
+            probe.note(mut v, .Label, overlay_label)
+        }
+    }
+
+    // 2. Drawn mask regions (`inpaint-mask-region-0`, `inpaint-mask-region-1`, ...).
+    let region_index: u64 = 0
+    let region_fill = ui.Color.from_rgb(REGION_FILL_RGB, REGION_FILL_ALPHA)
+
+    for rect in s.overlay.rects() {
+        if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, rect) is .Some((r, _rot)) {
+            let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
+            view_mask_region(mut v, key, r, region_fill, t.accent_rose, 0.0)
+            region_index += 1
+        }
+    }
+
+    if s.overlay.active_rect_preview() is .Some(live_rect) {
+        if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, live_rect) is .Some((r, _rot)) {
+            let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
+            view_mask_region(mut v, key, r, region_fill, t.accent_amber, 0.0)
+            region_index += 1
+        }
+    }
+
+    for stroke in s.overlay.strokes() {
+        if stroke_bounding_uv_rect(stroke.points.view_of(), stroke.radius) is .Some(uv_box) {
+            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, _rot)) {
+                let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
+                view_mask_region(mut v, key, r, region_fill, t.accent_rose, 4.0)
+                region_index += 1
+            }
+        }
+    }
+
+    if s.overlay.active_stroke_preview() is .Some(live_pts) {
+        if stroke_bounding_uv_rect(live_pts.view_of(), s.overlay.brush_radius()) is .Some(uv_box) {
+            if oriented_slot_rect_for_uv_box(s.overlay, project, comp_id, page_id, vp, uv_box) is .Some((r, _rot)) {
+                let key = "$INPAINT_MASK_REGION_PREFIX$region_index"
+                view_mask_region(mut v, key, r, region_fill, t.accent_amber, 4.0)
+            }
+        }
+    }
+
+    // 3. Compact two-row floating toolbar docked cleanly inside `vp.slot_rect` (zero horizontal
+    //    overflow warnings in both wide `editor-first` and narrow `chat-first` EN/ES layouts).
+    view_mask_toolbar(mut v, s, desk, vp)
+}
+
+priv fn view_mask_region(
+    mut v: ui.View<Msg>,
+    key: str,
+    r: [f32; 4],
+    fill: ui.Color,
+    border_color: ui.Color,
+    radius: f32,
+) {
+    view_positioned_box(mut v, key, r[0], r[1], r[2], r[3]) { mut v =>
+        v.rect(key, ui.Box {
+            w: .Fixed { pt: r[2] }
+            h: .Fixed { pt: r[3] }
+            style: v.style(ui.Style {
+                bg: .Some(fill)
+                border_w: 1.5
+                border: .Some(border_color)
+                radius
+                corners: if radius > 0.0 { .Rounded } else { .Sharp }
+            })
+        })
+        probe.name(mut v, key)
+    }
+}
+
+priv fn view_mask_toolbar(
+    mut v: ui.View<Msg>,
+    s: State,
+    desk: zonda_ui.Desk,
+    vp: zonda.canvas_math.CanvasViewportTransform,
+) {
+    let t = desk.theme
+    let slot_w = std.num.max(vp.slot_rect[2], 0.0)
+    let slot_h = std.num.max(vp.slot_rect[3], 0.0)
+    let max_bar_w = std.num.max(slot_w - 16.0, 0.0)
+    let bar_w = std.num.min(max_bar_w, TOOLBAR_MAX_W)
+    let bar_x = std.num.max((slot_w - bar_w) * 0.5, 8.0)
+    let bar_y = std.num.max(slot_h - TOOLBAR_EST_H - 8.0, 8.0)
+
+    let rect_label = desk.say("inpaint-mask-tool-rect")
+    let brush_label = desk.say("inpaint-mask-tool-brush")
+    let clear_label = desk.say("inpaint-mask-clear")
+    let erase_label = desk.say("inpaint-mask-erase")
+    let fill_label = desk.say("inpaint-mask-fill")
+    let cancel_label = desk.say("inpaint-mask-cancel")
+    let prompt_placeholder = desk.say("inpaint-mask-prompt-placeholder")
+    let hint_text = desk.say("inpaint-mask-hint")
+
+    let rect_active = s.overlay.tool() == .Rect
+    let brush_active = s.overlay.tool() == .Brush
+    let has_mask = s.overlay.has_mask()
+    let prompt_val = s.overlay.prompt()
+    let has_prompt = !prompt_val.trim().is_empty()
+
+    let toolbar_style = v.style(ui.Style {
+        bg: .Some(t.bg_surface_raised)
+        border_w: 1.0
+        border: .Some(t.border_strong)
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+
+    v.col("$INPAINT_MASK_TOOLBAR_KEY-pos", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: v.style(ui.Style { pad: ui.Insets { left: bar_x, top: bar_y } })
+    }) { mut v =>
+        v.col(INPAINT_MASK_TOOLBAR_KEY, ui.Box {
+            w: .Fixed { pt: bar_w }
+            h: .Hug
+            gap: 6.0
+            style: toolbar_style
+        }) { mut v =>
+            probe.name(mut v, INPAINT_MASK_TOOLBAR_KEY)
+
+            // Row 1: tool toggles + Clear on the left, Cancel on the right.
+            v.row("tools-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+                gap: 6.0
+            }) { mut v =>
+                v.row("tools-left", ui.Box {
+                    w: .Hug
+                    h: .Hug
+                    align: .Center
+                    gap: 6.0
+                }) { mut v =>
+                    kit.button(
+                        mut v,
+                        INPAINT_MASK_TOOL_RECT_BTN_KEY,
+                        rect_label,
+                        kit.ButtonSpec {
+                            kind: if rect_active { .Primary } else { .Quiet }
+                            size: .Sm
+                            aria_label: rect_label.clone()
+                        },
+                        t,
+                        Msg.SetTool(.Rect),
+                    )
+                    kit.button(
+                        mut v,
+                        INPAINT_MASK_TOOL_BRUSH_BTN_KEY,
+                        brush_label,
+                        kit.ButtonSpec {
+                            kind: if brush_active { .Primary } else { .Quiet }
+                            size: .Sm
+                            aria_label: brush_label.clone()
+                        },
+                        t,
+                        Msg.SetTool(.Brush),
+                    )
+                    kit.button(
+                        mut v,
+                        INPAINT_MASK_CLEAR_BTN_KEY,
+                        clear_label,
+                        kit.ButtonSpec {
+                            kind: .Quiet
+                            size: .Sm
+                            disabled: !has_mask
+                            aria_label: clear_label.clone()
+                        },
+                        t,
+                        Msg.ClearMask,
+                    )
+                }
+
+                kit.button(
+                    mut v,
+                    INPAINT_MASK_CANCEL_BTN_KEY,
+                    cancel_label,
+                    kit.ButtonSpec {
+                        kind: .Quiet
+                        size: .Sm
+                        aria_label: cancel_label.clone()
+                    },
+                    t,
+                    Msg.Cancel,
+                )
+            }
+
+            // Row 2: optional Generative Fill prompt input + Erase + Fill buttons.
+            v.row("actions-row", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                gap: 6.0
+            }) { mut v =>
+                let field_font = kit.sans(11.5, ui.FACE_REGULAR)
+                let field_st = v.style(ui.Style {
+                    font: field_font
+                    bg: .Some(t.bg_input)
+                    hover_bg: .Some(t.bg_input)
+                    pressed_bg: .Some(t.bg_input)
+                    border_w: 1.0
+                    border: .Some(t.border_subtle)
+                    hover_border: .Some(t.border_strong)
+                    pressed_border: .Some(t.accent_amber)
+                    color: .Some(if prompt_val == "" { t.text_muted } else { t.text_primary })
+                    caret_ink: .Some(t.accent_amber)
+                    radius: kit.RADIUS_SQUARE
+                    corners: .Sharp
+                    pad: ui.Insets.xy(8.0, 4.0)
+                })
+                v.field(
+                    INPAINT_MASK_PROMPT_INPUT_KEY,
+                    prompt_placeholder,
+                    prompt_val,
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+                ) { move text => Msg.PromptChanged(move text) }
+                probe.name(mut v, INPAINT_MASK_PROMPT_INPUT_KEY)
+                v.on_key(.Enter, ui.Mods {}, Msg.SubmitAuto)
+                zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+
+                kit.button(
+                    mut v,
+                    INPAINT_MASK_ERASE_BTN_KEY,
+                    erase_label,
+                    kit.ButtonSpec {
+                        kind: .Primary
+                        size: .Sm
+                        disabled: !has_mask
+                        aria_label: erase_label.clone()
+                    },
+                    t,
+                    Msg.SubmitErase,
+                )
+                kit.button(
+                    mut v,
+                    INPAINT_MASK_FILL_BTN_KEY,
+                    fill_label,
+                    kit.ButtonSpec {
+                        kind: .Quiet
+                        size: .Sm
+                        disabled: !has_mask || !has_prompt
+                        aria_label: fill_label.clone()
+                    },
+                    t,
+                    Msg.SubmitFill,
+                )
+            }
+
+            // Row 3: single-line truncated usage hint.
+            let hint_room = std.num.max(bar_w - 22.0, 40.0)
+            zonda_ui.line(mut v, "hint", hint_text, kit.sans(10.5, ui.FACE_REGULAR), t.text_muted, hint_room)
+        }
+    }
+}
+
+@inline
+priv fn view_positioned_box(
+    mut v: ui.View<Msg>,
+    key: str,
+    left: f32,
+    top: f32,
+    w: f32,
+    h: f32,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let (x_box, trail_x) = if left >= 0.0 {
+        (ui.Box { w: .Fill, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { left }, clip_children: true }) }, 0.0f32)
+    } else {
+        let right_edge = w + left
+        if right_edge >= 0.0 {
+            (ui.Box { w: .Fixed { pt: right_edge }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
+        } else {
+            (ui.Box { w: .Fixed { pt: 0.0 }, h: .Fill, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -right_edge)
+        }
+    }
+    let (y_box, trail_y) = if top >= 0.0 {
+        (ui.Box { w: .Fixed { pt: w }, h: .Fill, justify: .Start, style: v.style(ui.Style { pad: ui.Insets { top }, clip_children: true }) }, 0.0f32)
+    } else {
+        let bottom_edge = h + top
+        if bottom_edge >= 0.0 {
+            (ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: bottom_edge }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, 0.0f32)
+        } else {
+            (ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 0.0 }, justify: .End, style: v.style(ui.Style { clip_children: true }) }, -bottom_edge)
+        }
+    }
+
+    v.row("$key-x", x_box) { mut v =>
+        v.col("$key-y", y_box) { mut v =>
+            body(mut v)
+            if trail_y > 0.0 {
+                v.spacer("$key-ty", .Fixed { pt: 1.0 }, .Fixed { pt: trail_y })
+            }
+        }
+        if trail_x > 0.0 {
+            v.spacer("$key-tx", .Fixed { pt: trail_x }, .Fixed { pt: 1.0 })
+        }
+    }
+}
