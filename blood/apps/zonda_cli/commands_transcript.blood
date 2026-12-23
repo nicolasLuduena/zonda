@@ -1,0 +1,156 @@
+// Transcript cut command, ported from `TopCommand::Transcript` and the span/silence
+// argument parsers in `crates/zonda/src/main.rs`.
+namespace zonda_cli
+
+pub fn run_transcript_cut(
+    global: GlobalOpts,
+    project: str,
+    composition: str,
+    transcript: str,
+    mode: CliTranscriptCutMode,
+    words: Vec<str>,
+    silences: Vec<str>,
+    silences_over_ms: Option<i64>,
+    silences_over_ticks: Option<i64>,
+    timeline_offset_ticks: Option<i64>,
+    label: Option<str>,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let abs_project: str = absolutize_validated(project)?
+    let spans: Vec<str> = []
+    for raw in words {
+        spans.push(parse_word_span_arg(raw)?)
+    }
+    for raw in silences {
+        spans.push(parse_silence_arg(raw)?)
+    }
+    if silences_over_ms is .Some(ms_val) {
+        let min_duration: zonda.time.Ticks = try { zonda.time.Ticks.from_millis(ms_val)? } catch {
+            e => fail CliError.Time(e),
+        }
+        spans.push(make_object([
+            ("kind", json_str("silences_over")),
+            ("min_duration", "${min_duration.as_i64()}"),
+        ]))
+    }
+    if silences_over_ticks is .Some(ticks_val) {
+        let min_duration: zonda.time.Ticks = zonda.time.Ticks.new(ticks_val)
+        spans.push(make_object([
+            ("kind", json_str("silences_over")),
+            ("min_duration", "${min_duration.as_i64()}"),
+        ]))
+    }
+    let mode_str: str = match mode {
+        .DeleteSpans => "delete_spans",
+        .KeepSpans => "keep_spans",
+    }
+    let fields: Vec<(str, str)> = []
+    fields.push(("project_dir", json_str(abs_project)))
+    fields.push(("composition_id", json_str(composition)))
+    fields.push(("transcript_id", json_str(transcript)))
+    fields.push(("mode", json_str(mode_str)))
+    fields.push(("spans", make_array(spans)))
+    if timeline_offset_ticks is .Some(offset) {
+        fields.push(("timeline_offset", "${offset}"))
+    }
+    match label {
+        .Some(explicit) => fields.push(("label", json_str(explicit))),
+        .None => (),
+    }
+    let body: str = make_object(fields)
+    let session = open_session(global, .None)?
+    let resp: str = call_daemon(
+        session.client,
+        "/v1/projects/transcript/cut",
+        .Some(body),
+    )?
+    if json {
+        say_raw(pretty_newline(resp)?)
+        return ()
+    }
+    let transcript_raw: str = json_raw_field(resp, "transcript")?
+    let tid: str = json_str_field(transcript_raw, "id")?
+    let removed: u64 = json_array_len_field(resp, "removed_ranges")?
+    let remaining_words: u64 = json_u64_field(resp, "remaining_word_count")?
+    let revision: u64 = json_u64_field(resp, "revision")?
+    say("Cut transcript `$tid` ($removed range(s) removed, $remaining_words words remaining, rev $revision)")
+}
+
+priv fn split_once_sub(s: str, sub: str) -> Option<(str, str)> {
+    let idx: u64 = try { s.find(sub)? } catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(("${s[0u64..idx]}", "${s[idx + sub.len()..]}"))
+}
+
+priv fn parse_u32_or_fail(raw: str, arg: str, reason: str) -> u32 fails { CliError } {
+    let trimmed: str = raw.trim()
+    try { std.num.parse_u32(trimmed)? } catch {
+        std.Malformed { .. } => fail CliError.InvalidTranscriptCutArg { arg: arg.clone(), reason: reason.clone() },
+        std.Overflow { .. } => fail CliError.InvalidTranscriptCutArg { arg: arg.clone(), reason: reason.clone() },
+    }
+}
+
+pub fn parse_word_span_arg(raw: str) -> str fails { CliError } {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        fail CliError.InvalidTranscriptCutArg {
+            arg: raw.clone(),
+            reason: "word span cannot be empty (expected `IDX`, `START..=END`, or `START-END`)",
+        }
+    }
+    let pair_opt: Option<(str, str)> = if split_once_sub(trimmed, "..=") is .Some(pair) {
+        .Some(pair)
+    } else {
+        split_once_sub(trimmed, "-")
+    }
+    match pair_opt {
+        .Some(pair) => {
+            let start_str: str = pair.0.clone()
+            let end_str: str = pair.1.clone()
+            let start: u32 = parse_u32_or_fail(
+                start_str,
+                raw,
+                "start word index must be a non-negative u32 integer",
+            )?
+            let end: u32 = parse_u32_or_fail(
+                end_str,
+                raw,
+                "end word index must be a non-negative u32 integer",
+            )?
+            make_object([
+                ("kind", json_str("words")),
+                ("start_index", "${start}"),
+                ("end_index", "${end}"),
+            ])
+        },
+        .None => {
+            let index: u32 = parse_u32_or_fail(
+                trimmed,
+                raw,
+                "word index must be a non-negative u32 integer or `START..=END` span",
+            )?
+            make_object([
+                ("kind", json_str("words")),
+                ("start_index", "${index}"),
+                ("end_index", "${index}"),
+            ])
+        },
+    }
+}
+
+pub fn parse_silence_arg(raw: str) -> str fails { CliError } {
+    let trimmed: str = raw.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "leading") {
+        return make_object([("kind", json_str("silence"))])
+    }
+    let idx: u32 = parse_u32_or_fail(
+        trimmed,
+        raw,
+        "silence target must be `leading` or a non-negative u32 word index",
+    )?
+    make_object([
+        ("kind", json_str("silence")),
+        ("after_word_index", "${idx}"),
+    ])
+}

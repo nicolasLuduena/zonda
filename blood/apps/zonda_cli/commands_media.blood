@@ -1,0 +1,142 @@
+// Smart Media status, relink, and consolidate commands, ported from `TopCommand::Media`.
+namespace zonda_cli
+
+pub fn run_media_status(
+    global: GlobalOpts,
+    project: str,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let abs_project: str = absolutize_validated(project)?
+    let session = open_session(global, .None)?
+    let body: str = make_object([
+        ("project_dir", json_str(abs_project)),
+    ])
+    let resp: str = call_daemon(
+        session.client,
+        "/v1/projects/media/status",
+        .Some(body),
+    )?
+    if json {
+        say_raw(pretty_newline(resp)?)
+        return ()
+    }
+    let total_media: u64 = json_u64_field(resp, "total_media")?
+    let project_dir: str = json_str_field(resp, "project_dir")?
+    let items: Vec<str> = json_array_raw_field_opt(resp, "missing_media")
+    if items.is_empty() {
+        say("All $total_media smart media asset(s) resolved cleanly in $project_dir.")
+        return ()
+    }
+    say("Missing media: ${items.len()} of $total_media asset(s) missing in $project_dir:")
+    for item in items {
+        let media_id: str = json_str_field(item, "media_id")?
+        let reason: str = json_str_field(item, "reason")?
+        let expected_path: str = json_str_field(item, "expected_path")?
+        let sha: str = json_str_field(item, "last_known_sha256")?
+        let size: u64 = json_u64_field(item, "last_known_size_bytes")?
+        say("  $media_id\t${missing_reason_debug(reason)}\t$expected_path\tsha256=$sha\tsize=${size}B")
+    }
+}
+
+priv fn run_media_relink(
+    global: GlobalOpts,
+    project: str,
+    id: Option<str>,
+    path: Option<str>,
+    search_dir: Option<str>,
+    require_checksum: bool,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let abs_project: str = absolutize_validated(project)?
+    let abs_path: Option<str> = match path {
+        .Some(p) => .Some(absolutize_validated(p)?),
+        .None => .None,
+    }
+    let abs_search: Option<str> = match search_dir {
+        .Some(d) => .Some(absolutize_validated(d)?),
+        .None => .None,
+    }
+    let session = open_session(global, .None)?
+    let fields: Vec<(str, str)> = []
+    fields.push(("project_dir", json_str(abs_project)))
+    match id {
+        .Some(v) => fields.push(("media_id", json_str(v))),
+        .None => (),
+    }
+    match abs_path {
+        .Some(v) => fields.push(("candidate_path", json_str(v))),
+        .None => (),
+    }
+    match abs_search {
+        .Some(v) => fields.push(("search_dir", json_str(v))),
+        .None => (),
+    }
+    fields.push(("require_checksum_match", json_bool(require_checksum)))
+    let body: str = make_object(fields)
+    let resp: str = call_daemon(
+        session.client,
+        "/v1/projects/media/relink",
+        .Some(body),
+    )?
+    if json {
+        say_raw(pretty_newline(resp)?)
+        return ()
+    }
+    let relinked: Vec<str> = json_array_raw_field(resp, "relinked")?
+    let missing: Vec<str> = json_array_raw_field_opt(resp, "missing_media")
+    let revision: u64 = json_u64_field(resp, "revision")?
+    if relinked.is_empty() {
+        say("No media assets relinked (remaining missing: ${missing.len()}).")
+        return ()
+    }
+    for entry in relinked {
+        let media_id: str = json_str_field(entry, "media_id")?
+        let new_path: str = json_str_field(entry, "new_path")?
+        let match_kind: str = json_str_field(entry, "match_kind")?
+        say("Relinked `$media_id` -> $new_path (${match_kind_debug(match_kind)}, rev $revision)")
+    }
+    if !missing.is_empty() {
+        say("Remaining missing media: ${missing.len()}")
+    }
+}
+
+pub fn run_media_consolidate(
+    global: GlobalOpts,
+    project: str,
+    ids: Vec<str>,
+    json: bool,
+) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } fails { CliError } {
+    let abs_project: str = absolutize_validated(project)?
+    let session = open_session(global, .None)?
+    let encoded_ids: Vec<str> = []
+    for item in ids {
+        encoded_ids.push(json_str(item))
+    }
+    let body: str = make_object([
+        ("project_dir", json_str(abs_project)),
+        ("media_ids", make_array(encoded_ids)),
+    ])
+    let resp: str = call_daemon(
+        session.client,
+        "/v1/projects/media/consolidate",
+        .Some(body),
+    )?
+    if json {
+        say_raw(pretty_newline(resp)?)
+        return ()
+    }
+    let consolidated: Vec<str> = json_array_raw_field(resp, "consolidated")?
+    let already_local: u64 = json_u64_field(resp, "already_local_count")?
+    let revision: u64 = json_u64_field(resp, "revision")?
+    if consolidated.is_empty() {
+        say("All $already_local media asset(s) are already consolidated in assets/.")
+        return ()
+    }
+    for entry in consolidated {
+        let media_id: str = json_str_field(entry, "media_id")?
+        let new_path: str = json_str_field(entry, "new_path")?
+        let storage: str = json_str_field(entry, "storage")?
+        let size_bytes: u64 = json_u64_field(entry, "size_bytes")?
+        say("Consolidated `$media_id` -> $new_path (${storage_debug(storage)}, ${size_bytes}B, rev $revision)")
+    }
+}
