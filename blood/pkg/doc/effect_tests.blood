@@ -369,3 +369,139 @@ test "adversarial shader ext validation rejects bounds paths and contract violat
     }
     assert (try bad_sha.validate()) is .Err(.InvalidField { field: "shader.sha256", .. })
 }
+
+test "resolve_project_shader_path and read_bounded_wgsl_file enforce confinement and bounds" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_wgsl_shader")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let proj_dir = "$root/proj"
+        let shaders_dir = "$proj_dir/assets/shaders"
+        let plugins_dir = "$proj_dir/plugins/pack"
+        std.sys.Fs.create_dir_mode(proj_dir, 511u32)?
+        std.sys.Fs.create_dir_mode("$proj_dir/assets", 511u32)?
+        std.sys.Fs.create_dir_mode(shaders_dir, 511u32)?
+        std.sys.Fs.create_dir_mode("$proj_dir/plugins", 511u32)?
+        std.sys.Fs.create_dir_mode(plugins_dir, 511u32)?
+
+        let tint_path = "$shaders_dir/tint.wgsl"
+        let plugin_path = "$plugins_dir/glow.wgsl"
+        std.sys.Fs.write(tint_path, std.bytes.of_str(SAMPLE_FILTER_WGSL))?
+        std.sys.Fs.write(plugin_path, std.bytes.of_str(SAMPLE_TRANSITION_WGSL))?
+
+        // Valid paths inside assets/ and plugins/ resolve and read cleanly.
+        let resolved_asset = resolve_project_shader_path(proj_dir, "assets/shaders/tint.wgsl")?
+        let canonical_proj = canonicalize_existing(proj_dir)?
+        assert resolved_asset == "$canonical_proj/assets/shaders/tint.wgsl"
+        assert read_bounded_wgsl_file(resolved_asset, MAX_WGSL_SHADER_BYTES)? == SAMPLE_FILTER_WGSL
+
+        let resolved_plugin = resolve_project_shader_path(proj_dir, "plugins/pack/./glow.wgsl")?
+        assert resolved_plugin == "$canonical_proj/plugins/pack/glow.wgsl"
+        assert read_bounded_wgsl_file(resolved_plugin, MAX_WGSL_SHADER_BYTES)? == SAMPLE_TRANSITION_WGSL
+
+        // Path traversal rejected.
+        assert (try resolve_project_shader_path(proj_dir, "assets/../../etc/passwd.wgsl")) is .Err(.PathTraversal { .. })
+        assert (try resolve_project_shader_path("$proj_dir/../proj", "assets/shaders/tint.wgsl")) is .Err(.PathTraversal { .. })
+
+        // Missing file inside valid root reports Io NotFound.
+        assert (try resolve_project_shader_path(proj_dir, "assets/shaders/missing.wgsl")) is .Err(.Io { kind: "NotFound", .. })
+
+        // Non-directory project_dir reports NotADirectory.
+        assert (try resolve_project_shader_path(tint_path, "assets/shaders/tint.wgsl")) is .Err(.NotADirectory { .. })
+
+        // Directory ending in .wgsl rejected as PathTraversal.
+        std.sys.Fs.create_dir_mode("$shaders_dir/dir.wgsl", 511u32)?
+        assert (try resolve_project_shader_path(proj_dir, "assets/shaders/dir.wgsl")) is .Err(.PathTraversal { .. })
+
+        // Symlink escaping project root rejected (translated from acceptance_wgsl_shader_effects.rs:445).
+        let outside = "$root/outside.wgsl"
+        std.sys.Fs.write(outside, std.bytes.of_str(SAMPLE_FILTER_WGSL))?
+        std.sys.Fs.symlink(outside, "$shaders_dir/escape.wgsl")?
+        assert (try resolve_project_shader_path(proj_dir, "assets/shaders/escape.wgsl")) is .Err(.PathTraversal { .. })
+
+        // Symlinked plugins/ directory escaping project root rejected.
+        let outside_dir = "$root/outside_plugins"
+        std.sys.Fs.create_dir_mode(outside_dir, 511u32)?
+        std.sys.Fs.write("$outside_dir/evil.wgsl", std.bytes.of_str(SAMPLE_FILTER_WGSL))?
+        let proj_sym = "$root/proj_sym"
+        std.sys.Fs.create_dir_mode(proj_sym, 511u32)?
+        std.sys.Fs.symlink(outside_dir, "$proj_sym/plugins")?
+        assert (try resolve_project_shader_path(proj_sym, "plugins/evil.wgsl")) is .Err(.PathTraversal { .. })
+
+        // Dangling symlink rejected as PathTraversal.
+        std.sys.Fs.symlink("$root/no_such_target.wgsl", "$shaders_dir/dangling.wgsl")?
+        assert (try resolve_project_shader_path(proj_dir, "assets/shaders/dangling.wgsl")) is .Err(.PathTraversal { .. })
+
+        // Bounded WGSL reads enforce max_bytes, UTF-8, non-empty, NUL, and nesting depth.
+        let big_path = "$shaders_dir/big.wgsl"
+        std.sys.Fs.write(big_path, std.bytes.of_str("a".repeat(MAX_WGSL_SHADER_BYTES + 1)))?
+        assert (try read_bounded_wgsl_file(big_path, MAX_WGSL_SHADER_BYTES)) is .Err(.FileTooLarge { .. })
+        assert (try read_bounded_wgsl_file(tint_path, 16)) is .Err(.FileTooLarge { .. })
+
+        let bad_utf8_path = "$shaders_dir/bad_utf8.wgsl"
+        let bad_bytes: Vec<u8> = [0x66u8, 0x6eu8, 0xffu8, 0xfeu8]
+        std.sys.Fs.write(bad_utf8_path, bad_bytes)?
+        assert (try read_bounded_wgsl_file(bad_utf8_path, MAX_WGSL_SHADER_BYTES)) is .Err(.InvalidUtf8 { valid_up_to: 2, .. })
+
+        let empty_path = "$shaders_dir/empty.wgsl"
+        std.sys.Fs.write(empty_path, std.bytes.of_str("   \n\t "))?
+        assert (try read_bounded_wgsl_file(empty_path, MAX_WGSL_SHADER_BYTES)) is .Err(.InvalidField { field: "shader.wgsl", .. })
+
+        let nul_path = "$shaders_dir/nul.wgsl"
+        let nul_bytes: Vec<u8> = [0x66u8, 0x6eu8, 0x20u8, 0x00u8, 0x7bu8, 0x7du8]
+        std.sys.Fs.write(nul_path, nul_bytes)?
+        assert (try read_bounded_wgsl_file(nul_path, MAX_WGSL_SHADER_BYTES)) is .Err(.InvalidField { field: "shader.wgsl", .. })
+
+        let deep_path = "$shaders_dir/deep.wgsl"
+        std.sys.Fs.write(deep_path, std.bytes.of_str("${"(".repeat(MAX_WGSL_NESTING_DEPTH + 1)}${")".repeat(MAX_WGSL_NESTING_DEPTH + 1)}"))?
+        assert (try read_bounded_wgsl_file(deep_path, MAX_WGSL_SHADER_BYTES)) is .Err(.NestingTooDeep { max_depth: MAX_WGSL_NESTING_DEPTH })
+    }
+}
+
+test "serde externally-tagged enum map forms, Syntax/Data classes, and f32 integer rounding match Rust" {
+    // H1: externally-tagged map forms for unit enums and adjacently-tagged enum tags.
+    let ext_json = "{\"schema_version\":1,\"shaders\":{\"f1\":{\"id\":\"f1\",\"name\":\"F1\",\"kind\":{\"filter\":null},\"source\":{\"storage\":\"inline\",\"wgsl\":\"fn fs_filter() {}\"},\"params\":[{\"name\":\"amt\",\"slot\":0,\"default\":{\"type\":{\"float\":null},\"value\":0.5}}]}}}"
+    let ext = decode_shader_effects_ext_from_str(ext_json)?
+    ext.validate_structure()?
+    let .Some(asset) = ext.shaders.get_view("f1") else { assert false; return () }
+    assert asset.kind == .Filter
+
+    let var_json = "{\"id\":\"v.s\",\"value\":{\"type\":{\"scalar\":null},\"value\":0.5}}"
+    let v = decode_variable_from_str(var_json)?
+    assert v.value == .Scalar(0.5f32)
+
+    let bind_json = "{\"composition_id\":\"c1\",\"page_id\":\"p1\",\"layer_id\":\"l1\",\"property\":{\"opacity\":null},\"variable_id\":\"v.s\"}"
+    let b = decode_layer_variable_binding_from_str(bind_json)?
+    assert b.property == .Opacity
+
+    // H2: non-string/non-map enum values and extra fields in enum map fail with json Syntax.
+    for bad_kind in ["null", "1", "true", "[]", "{}", "{\"filter\":null,\"x\":1}"] {
+        let j = "{\"schema_version\":1,\"shaders\":{\"f1\":{\"id\":\"f1\",\"name\":\"F1\",\"kind\":$bad_kind,\"source\":{\"storage\":\"inline\",\"wgsl\":\"fn fs_filter() {}\"}}}}"
+        assert (try decode_shader_effects_ext_from_str(j)) is .Err(.MalformedJson { class: .Syntax, .. })
+    }
+    // Map with non-null value fails with json Data; unknown variant fails with json Data.
+    assert (try decode_shader_effects_ext_from_str("{\"schema_version\":1,\"shaders\":{\"f1\":{\"id\":\"f1\",\"name\":\"F1\",\"kind\":{\"filter\":1},\"source\":{\"storage\":\"inline\",\"wgsl\":\"fn fs_filter() {}\"}}}}")) is .Err(.MalformedJson { class: .Data, .. })
+    assert (try decode_shader_effects_ext_from_str("{\"schema_version\":1,\"shaders\":{\"f1\":{\"id\":\"f1\",\"name\":\"F1\",\"kind\":{\"bogus\":null},\"source\":{\"storage\":\"inline\",\"wgsl\":\"fn fs_filter() {}\"}}}}")) is .Err(.MalformedJson { class: .Data, .. })
+
+    // H2: over-long fixed-size vec2/vec3/vec4 arrays fail with json Syntax, while short arrays stay json Data.
+    let r_v2_long = JsonReader.new("{\"type\":\"vec2\",\"value\":[1.0,2.0,3.0]}")
+    assert (try decode_shader_param_value(mut r_v2_long)) is .Err(.MalformedJson { class: .Syntax, .. })
+    let r_v3_long = JsonReader.new("{\"type\":\"vec3\",\"value\":[1.0,2.0,3.0,4.0]}")
+    assert (try decode_shader_param_value(mut r_v3_long)) is .Err(.MalformedJson { class: .Syntax, .. })
+    let r_v4_long = JsonReader.new("{\"type\":\"vec4\",\"value\":[1.0,2.0,3.0,4.0,5.0]}")
+    assert (try decode_shader_param_value(mut r_v4_long)) is .Err(.MalformedJson { class: .Syntax, .. })
+    let r_v2_short = JsonReader.new("{\"type\":\"vec2\",\"value\":[1.0]}")
+    assert (try decode_shader_param_value(mut r_v2_short)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // H3: large integer f32 rounding avoids double-rounding via f64.
+    let pos = decode_variable_from_str("{\"id\":\"v.pos\",\"value\":{\"type\":\"scalar\",\"value\":9007199791611905}}")?
+    let neg = decode_variable_from_str("{\"id\":\"v.neg\",\"value\":{\"type\":\"scalar\",\"value\":-9007199791611905}}")?
+    let w_pos = std.json.Writer.new()
+    write_variable_value(pos.value, mut w_pos)
+    let w_neg = std.json.Writer.new()
+    write_variable_value(neg.value, mut w_neg)
+    let pos_json = w_pos.finish()
+    let neg_json = w_neg.finish()
+    assert pos_json == "{\"type\":\"scalar\",\"value\":9.0072e15}" || pos_json == "{\"type\":\"scalar\",\"value\":9.0072e+15}"
+    assert neg_json == "{\"type\":\"scalar\",\"value\":-9.0072e15}" || neg_json == "{\"type\":\"scalar\",\"value\":-9.0072e+15}"
+}

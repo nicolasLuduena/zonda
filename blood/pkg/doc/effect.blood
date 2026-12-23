@@ -92,6 +92,13 @@ pub fn parse_shader_kind(s: str) -> ShaderKind fails { DocError } {
     }
 }
 
+pub fn decode_shader_kind(mut r: JsonReader) -> ShaderKind fails { DocError } {
+    let (raw, is_map) = r.read_enum_variant_head()?
+    let k = parse_shader_kind(raw)?
+    if is_map { r.finish_enum_variant_map()? }
+    k
+}
+
 /// Source location for a runtime `.wgsl` shader asset.
 @derive(Eq, Show)
 pub enum ShaderSource {
@@ -928,6 +935,48 @@ pub fn validate_relative_shader_path(rel_path: str) fails { DocError } {
     }
 }
 
+/// Resolves a validated project-relative `.wgsl` shader path against `project_dir`, rejecting
+/// symlink escapes and verifying the canonical file remains strictly inside `<project>/assets/` or
+/// `<project>/plugins/`.
+pub fn resolve_project_shader_path(
+    project_dir: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    validate_relative_shader_path(rel_path)?
+
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let segments = asset_path_segments(rel_path)
+    let current = canonical_project.clone()
+    let allowed_root: Option<str> = .None
+    for idx in 0..segments.len() {
+        let seg = segments[idx].clone()
+        let .Some(next) = verify_existing_child_within_root(current, seg)? else {
+            fail .Io {
+                path: join_path(current, seg),
+                kind: "NotFound",
+                detail: "shader file not found",
+            }
+        }
+        if idx == 0 {
+            allowed_root = .Some(next.clone())
+        }
+        current = next
+    }
+
+    let .Some(root) = allowed_root else {
+        fail .PathTraversal { path: rel_path.clone() }
+    }
+    if !path_starts_with(current, root) || !path_is_file(current) {
+        fail .PathTraversal { path: current.clone() }
+    }
+    current
+}
+
 /// Enforces pre-parse byte-size, non-empty, NUL-byte, line-count, and delimiter-nesting bounds
 /// on untrusted WGSL text.
 pub fn validate_wgsl_text_bounds(source: str, max_bytes: u64) fails { DocError } {
@@ -971,6 +1020,29 @@ pub fn validate_wgsl_text_bounds(source: str, max_bytes: u64) fails { DocError }
     }
 }
 
+/// Reads a `.wgsl` file from disk enforcing `max_bytes` BEFORE reading its contents into memory,
+/// then verifies UTF-8 and pre-parse WGSL text bounds.
+pub fn read_bounded_wgsl_file(
+    path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    let limits = ParseLimits {
+        max_bytes,
+        max_depth: MAX_WGSL_NESTING_DEPTH,
+    }
+    let bytes = read_bounded_file(path, limits)?
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
+        },
+    }
+    validate_wgsl_text_bounds(text, max_bytes)?
+    text
+}
+
 priv fn validate_sha256_hex(digest: str, field: str) fails { DocError } {
     if digest.len() != 64 {
         fail .InvalidField {
@@ -1011,7 +1083,7 @@ priv fn read_f32_fixed2(mut r: JsonReader) -> [f32; 2] fails { DocError } {
     let a0 = r.read_f32()?
     if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 2") }
     let a1 = r.read_f32()?
-    if r.next_elem(false)? { fail malformed(.Data, "expected array of length 2") }
+    r.expect_array_end()?
     [a0, a1]
 }
 
@@ -1023,7 +1095,7 @@ priv fn read_f32_fixed3(mut r: JsonReader) -> [f32; 3] fails { DocError } {
     let a1 = r.read_f32()?
     if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 3") }
     let a2 = r.read_f32()?
-    if r.next_elem(false)? { fail malformed(.Data, "expected array of length 3") }
+    r.expect_array_end()?
     [a0, a1, a2]
 }
 
@@ -1037,7 +1109,7 @@ priv fn read_f32_fixed4(mut r: JsonReader) -> [f32; 4] fails { DocError } {
     let a2 = r.read_f32()?
     if !r.next_elem(false)? { fail malformed(.Data, "expected array of length 4") }
     let a3 = r.read_f32()?
-    if r.next_elem(false)? { fail malformed(.Data, "expected array of length 4") }
+    r.expect_array_end()?
     [a0, a1, a2, a3]
 }
 
@@ -1114,6 +1186,13 @@ priv fn check_shader_param_tag(s: str) -> str fails { DocError } {
     }
 }
 
+priv fn decode_shader_param_tag(mut r: JsonReader) -> str fails { DocError } {
+    let (raw, is_map) = r.read_enum_variant_head()?
+    let tag = check_shader_param_tag(raw)?
+    if is_map { r.finish_enum_variant_map()? }
+    tag
+}
+
 pub fn decode_shader_param_value(mut r: JsonReader) -> ShaderParamValue fails { DocError } {
     r.begin_object()?
     let tag: Option<str> = .None
@@ -1126,7 +1205,7 @@ pub fn decode_shader_param_value(mut r: JsonReader) -> ShaderParamValue fails { 
         match key {
             "type" => {
                 if tag is .Some(_) { fail malformed(.Data, "duplicate field `type`") }
-                tag = .Some(check_shader_param_tag(r.read_str()?)?)
+                tag = .Some(decode_shader_param_tag(mut r)?)
             },
             "value" => {
                 if seen_value { fail malformed(.Data, "duplicate field `value`") }
@@ -1300,7 +1379,7 @@ priv fn decode_shader_asset(mut r: JsonReader) -> ShaderAsset fails { DocError }
             },
             "kind" => {
                 if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
-                kind = .Some(parse_shader_kind(r.read_str()?)?)
+                kind = .Some(decode_shader_kind(mut r)?)
             },
             "source" => {
                 if source is .Some(_) { fail malformed(.Data, "duplicate field `source`") }
