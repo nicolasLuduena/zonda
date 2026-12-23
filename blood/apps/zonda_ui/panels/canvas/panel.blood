@@ -40,6 +40,8 @@ pub struct State {
     pub frame_buffer: Option<zonda.picture.RgbaImageBuffer> = .None
     pub frame_sha256: Option<str> = .None
     pub frame_error: Option<str> = .None
+    /// Authoritative Parley `TextOverflow` diagnostics from the last `render-frame` matching `rendered_key`.
+    pub rendered_text_overflows: Vec<LayerTextOverflow> = []
     /// Pending disk-backed `.zonda/cache/qa/` reply awaiting bounded read in `sync_image`.
     pub pending_fallback_reply: Option<(RenderRequestKey, RenderFrameReply)> = .None
     /// True whenever `frame_buffer` holds a newer picture awaiting GPU upload via `sync_image`.
@@ -98,6 +100,48 @@ pub fn State.active_static_page_index(s: State) -> u64 {
     if s.active_static is .Some(a) { a.page_index } else { 0 }
 }
 
+/// Toggles viewport safe-zone guides on/off (matching `ShellState::toggle_safe_zones`).
+pub fn State.toggle_safe_zones(mut s: State) {
+    s.safe_zones_enabled = !s.safe_zones_enabled
+}
+
+/// Computes the active composition's resolved safe-zone preset (matching
+/// `ShellState::compute_active_safe_zone_preset`).
+pub fn State.compute_active_safe_zone_preset(s: State, desk: zonda_ui.Desk) -> Option<ResolvedSafeZonePreset> {
+    let .Some(m) = desk.mirror else { return .None }
+    let proj = m.project
+    if s.active_static is .Some(active) {
+        return resolve_composition_safe_zones(
+            proj,
+            active.composition_id,
+            active.scene.canvas_width,
+            active.scene.canvas_height,
+        )
+    }
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(comp) = proj.compositions.get_view(comp_id) else { return .None }
+    match comp.body {
+        .Timed { timeline } => resolve_composition_safe_zones(proj, comp_id, timeline.width, timeline.height),
+        .Static { .. } => .None,
+    }
+}
+
+/// Refreshes the cached active safe-zone preset from `desk` (matching
+/// `ShellState::refresh_active_safe_zone_preset`).
+pub fn State.refresh_active_safe_zone_preset(mut s: State, desk: zonda_ui.Desk) {
+    s.safe_zone_preset = s.compute_active_safe_zone_preset(desk)
+}
+
+/// Returns the currently resolved safe-zone preset (matching `ShellState::active_safe_zone_preset`).
+pub fn State.active_safe_zone_preset(s: State) -> Option<ResolvedSafeZonePreset> {
+    s.safe_zone_preset.clone()
+}
+
+/// Builds the active `GuideOverlayConfig` when safe-zone guides are enabled.
+pub fn State.active_guide_overlay(s: State) -> Option<GuideOverlayConfig> {
+    build_guide_overlay_config(s.safe_zones_enabled, s.safe_zone_preset)
+}
+
 /// Drops per-project cached canvas state when switching projects or closing a project.
 pub fn State.clear_for_project_switch(mut s: State) {
     s.active_static = .None
@@ -112,6 +156,7 @@ pub fn State.clear_for_project_switch(mut s: State) {
     s.frame_buffer = .None
     s.frame_sha256 = .None
     s.frame_error = .None
+    s.rendered_text_overflows.clear()
     s.pending_fallback_reply = .None
     s.dirty_upload = false
     s.skipped_effects.clear()
@@ -126,11 +171,13 @@ pub fn State.clear_for_project_switch(mut s: State) {
 pub fn State.sync_image(mut s: State, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
     if std.mem.replace(mut s.pending_fallback_reply, .None) is .Some((expected, reply)) {
         let sha = reply.sha256.clone()
+        let ovs = reply.text_overflows.clone()
         match decode_render_frame_png_with_fallback(reply) {
             .Ok(buf) => {
                 s.frame_buffer = .Some(move buf)
                 s.frame_sha256 = .Some(sha)
                 s.rendered_key = .Some(expected)
+                s.rendered_text_overflows = move ovs
                 s.frame_error = .None
                 s.dirty_upload = true
             }
@@ -206,33 +253,28 @@ pub fn State.refresh_from_desk(mut s: State, desk: zonda_ui.Desk, mut out: zonda
     if move evaluated is .Some(canvas) {
         let comp_id = canvas.composition_id.clone()
         let page_id = canvas.page_id.clone()
-        let cw = canvas.scene.canvas_width
-        let ch = canvas.scene.canvas_height
         s.active_static = .Some(move canvas)
-        s.safe_zone_preset = resolve_composition_safe_zones(proj, comp_id, cw, ch)
+        s.refresh_active_safe_zone_preset(desk)
         s.skipped_effects = skipped_effect_names_for_active(proj, comp_id, .Some(page_id))
         return
     }
 
     s.active_static = .None
+    s.refresh_active_safe_zone_preset(desk)
     if desk.active_composition_id() is .Some(comp_id) {
         if proj.compositions.get_view(comp_id) is .Some(comp) {
             match comp.body {
-                .Timed { timeline } => {
-                    s.safe_zone_preset = resolve_composition_safe_zones(proj, comp_id, timeline.width, timeline.height)
+                .Timed { .. } => {
                     s.skipped_effects = skipped_effect_names_for_active(proj, comp_id, .None)
                 }
                 .Static { .. } => {
-                    s.safe_zone_preset = .None
                     s.skipped_effects.clear()
                 }
             }
         } else {
-            s.safe_zone_preset = .None
             s.skipped_effects.clear()
         }
     } else {
-        s.safe_zone_preset = .None
         s.skipped_effects.clear()
     }
 }
@@ -298,7 +340,7 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .AddPage => trigger_add_page(mut s, desk, mut out)
         .ReorderPage(delta) => trigger_reorder_active_page(mut s, delta, desk, mut out)
         .ToggleSafeZones => {
-            s.safe_zones_enabled = !s.safe_zones_enabled
+            s.toggle_safe_zones()
             s.refresh_from_desk(desk, mut out)
             maybe_request_render_frame(mut s, desk, mut out, true)
         }
@@ -510,11 +552,13 @@ priv fn handle_render_frame_reply(mut s: State, body: str, desk: zonda_ui.Desk) 
         return
     }
     let sha = reply.sha256.clone()
+    let ovs = reply.text_overflows.clone()
     match decode_render_frame_png(reply) {
         .Ok(buf) => {
             s.frame_buffer = .Some(move buf)
             s.frame_sha256 = .Some(sha)
             s.rendered_key = .Some(expected)
+            s.rendered_text_overflows = move ovs
             s.frame_error = .None
             s.dirty_upload = true
         }

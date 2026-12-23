@@ -1,0 +1,401 @@
+/// Translated from `crates/zonda-ui/tests/safe_zone_edge_cases.rs`.
+namespace zonda_ui.panels.canvas
+
+priv fn edge_valid_preset_json_for(width: u32, height: u32, aspect_ratio: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("preset_id", "16:9")
+    w.field_str("plugin_id", "zonda.builtin.platform-presets")
+    w.field_str("name", "Widescreen (16:9)")
+    w.field_str("aspect_ratio", aspect_ratio)
+    w.field_u64("width", width.to_u64())
+    w.field_u64("height", height.to_u64())
+    w.key("platforms")
+    w.begin_array()
+    w.str("YouTube")
+    w.end_array()
+    w.key("export_defaults")
+    w.begin_object()
+    w.field_str("format", "mp4")
+    w.key("frame_rate")
+    w.begin_object()
+    w.field_u64("num", 30)
+    w.field_u64("den", 1)
+    w.end_object()
+    w.end_object()
+    w.key("safe_zones")
+    w.begin_object()
+    w.key("action_safe")
+    w.begin_object()
+    w.field_f64("x", 0.05)
+    w.field_f64("y", 0.05)
+    w.field_f64("width", 0.90)
+    w.field_f64("height", 0.90)
+    w.end_object()
+    w.key("title_safe")
+    w.begin_object()
+    w.field_f64("x", 0.10)
+    w.field_f64("y", 0.10)
+    w.field_f64("width", 0.80)
+    w.field_f64("height", 0.80)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn edge_preset_with_custom_fields(
+    preset_id: str,
+    plugin_id: str,
+    name: str,
+    aspect_ratio: str,
+    platforms: [str],
+    fps_den: u64,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("preset_id", preset_id)
+    w.field_str("plugin_id", plugin_id)
+    w.field_str("name", name)
+    w.field_str("aspect_ratio", aspect_ratio)
+    w.field_u64("width", 1920)
+    w.field_u64("height", 1080)
+    w.key("platforms")
+    w.begin_array()
+    for p in platforms { w.str(p) }
+    w.end_array()
+    w.key("export_defaults")
+    w.begin_object()
+    w.field_str("format", "mp4")
+    w.key("frame_rate")
+    w.begin_object()
+    w.field_u64("num", 30)
+    w.field_u64("den", fps_den)
+    w.end_object()
+    w.end_object()
+    w.key("safe_zones")
+    w.begin_object()
+    w.key("action_safe")
+    w.begin_object()
+    w.field_f64("x", 0.05)
+    w.field_f64("y", 0.05)
+    w.field_f64("width", 0.90)
+    w.field_f64("height", 0.90)
+    w.end_object()
+    w.key("title_safe")
+    w.begin_object()
+    w.field_f64("x", 0.10)
+    w.field_f64("y", 0.10)
+    w.field_f64("width", 0.80)
+    w.field_f64("height", 0.80)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+test "adversarial oversized, deep, wide-array, and schema-tampered preset ext rejected without panicking" {
+    let project = zonda.doc.Project.new("Bounds Test", "2026-12-15T00:00:00Z")?
+    let ext_key = "$PLATFORM_PRESET_EXT_NAMESPACE.comp-bounds"
+
+    // 1. Oversized (> 64 KiB) ext payload must fail strictly
+    let pad = "x".repeat(70 * 1024)
+    let oversized = "{\"preset_id\":\"16:9\",\"pad\":\"$pad\"}"
+    project.ext.insert(ext_key.clone(), oversized)
+    assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.MalformedMetadata { .. })
+
+    // 2. Shallow wide array (> 4096 nodes, even under 64 KiB!) must be rejected by node budget
+    let zeros: Vec<str> = []
+    for _ in 0u64..10_000 { zeros.push("0") }
+    let wide_obj = "{\"wide\":[${std.text.join(zeros, ",")}]}"
+    assert wide_obj.len() < 64 * 1024
+    project.ext.insert(ext_key.clone(), wide_obj)
+    assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.MalformedMetadata { .. })
+
+    // 3. Deeply nested JSON (depth 65 > DEFAULT_MAX_JSON_DEPTH = 64) rejected before deserializing
+    let open_braces: Vec<str> = []
+    let close_braces: Vec<str> = []
+    for _ in 0u64..65 {
+        open_braces.push("{\"next\":")
+        close_braces.push("}")
+    }
+    let nested = "${std.text.join(open_braces, "")}1${std.text.join(close_braces, "")}"
+    project.ext.insert(ext_key.clone(), nested)
+    assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.MalformedMetadata { .. })
+
+    // 4. Unknown extra field must be rejected (matches deny_unknown_fields)
+    let base = edge_valid_preset_json_for(1920u32, 1080u32, "16:9")
+    let with_extra = "${base[..base.len() - 1]},\"unexpected\":true}"
+    project.ext.insert(ext_key.clone(), with_extra)
+    assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.MalformedMetadata { .. })
+
+    // 5. Empty platforms list and zero frame_rate denominator must be rejected
+    let empty_plats: Vec<str> = []
+    project.ext.insert(
+        ext_key.clone(),
+        edge_preset_with_custom_fields("16:9", "zonda.builtin.platform-presets", "Widescreen", "16:9", empty_plats.view_of(), 1),
+    )
+    assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.InvalidField { .. })
+
+    project.ext.insert(
+        ext_key.clone(),
+        edge_preset_with_custom_fields("16:9", "zonda.builtin.platform-presets", "Widescreen", "16:9", ["YouTube"], 0),
+    )
+    assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.InvalidField { .. })
+
+    // 6. Relative "." identifier, control characters (C0/DEL/C1), and Unicode Bidi overrides
+    for bad_id in [".", "..", "a/b", "a\tb", "bad\u{007F}", "bad\u{202E}"] {
+        project.ext.insert(
+            ext_key.clone(),
+            edge_preset_with_custom_fields(bad_id, "zonda.builtin.platform-presets", "Widescreen", "16:9", ["YouTube"], 1),
+        )
+        assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.InvalidField { .. })
+
+        project.ext.insert(
+            ext_key.clone(),
+            edge_preset_with_custom_fields("16:9", bad_id, "Widescreen", "16:9", ["YouTube"], 1),
+        )
+        assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.InvalidField { .. })
+    }
+
+    for bad_text in [
+        "16:9\tspoof",
+        "16:9\u{007F}",
+        "16:9\u{0085}",
+        "16:9\u{202E}9:61",
+        "16:9\u{2066}rtl\u{2069}",
+        "16:9\u{200E}",
+        "16:9\u{200F}",
+    ] {
+        project.ext.insert(
+            ext_key.clone(),
+            edge_preset_with_custom_fields("16:9", "zonda.builtin.platform-presets", bad_text, "16:9", ["YouTube"], 1),
+        )
+        assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.InvalidField { .. })
+
+        project.ext.insert(
+            ext_key.clone(),
+            edge_preset_with_custom_fields("16:9", "zonda.builtin.platform-presets", "Widescreen", bad_text, ["YouTube"], 1),
+        )
+        assert (try parse_applied_preset_metadata(project, "comp-bounds")) is .Err(.InvalidField { .. })
+    }
+
+    // 7. Localized HUD indicator label when preset is None must never hardcode "16:9"
+    let catalog = zonda.i18n.bundled()?
+    let en_none_label = format_safe_zone_indicator_label_with_catalog(catalog, .None)
+    assert !en_none_label.contains("16:9") && !en_none_label.is_empty()
+    catalog.set_locale("es")?
+    let es_none_label = format_safe_zone_indicator_label_with_catalog(catalog, .None)
+    assert !es_none_label.contains("16:9") && !es_none_label.is_empty()
+    assert en_none_label != es_none_label
+
+    // Safe UI resolver falls back cleanly on all invalid payloads
+    let .Some(fallback) = resolve_composition_safe_zones(project, "comp-bounds", 1920u32, 1080u32) else {
+        assert false
+        return
+    }
+    assert fallback.source == .InferredCanvasAspect
+    assert fallback.aspect_ratio == "16:9"
+}
+
+test "command palette gates safe zone toggle on active project when connected" {
+    let catalog = zonda.i18n.bundled()?
+    let no_project_registry = zonda_ui.panels.palette.CommandRegistryResponse {
+        schema_version: 1,
+        commands: [],
+        projects: [],
+        active_project: .None,
+    }
+    let no_recent: Vec<zonda_ui.Recent> = []
+    let no_snaps: Vec<zonda_ui.panels.palette.TimeTravelSnapshot> = []
+    let no_extras: Vec<zonda_ui.panels.palette.PaletteItem> = []
+
+    let no_proj_items = zonda_ui.panels.palette.build_palette_items_for_workspace(
+        catalog,
+        .Some(no_project_registry.clone()),
+        no_recent.view_of(),
+        .None,
+        no_snaps.view_of(),
+        false,
+        no_extras.view_of(),
+    )
+    let has_in_empty = for item in no_proj_items {
+        if item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID { break true }
+    } else {
+        false
+    }
+    assert !has_in_empty
+
+    let active_proj_items = zonda_ui.panels.palette.build_palette_items_for_workspace(
+        catalog,
+        .Some(no_project_registry),
+        no_recent.view_of(),
+        .Some("/tmp/zonda-demo"),
+        no_snaps.view_of(),
+        false,
+        no_extras.view_of(),
+    )
+    let found_active: Option<zonda_ui.panels.palette.PaletteItem> = for item in active_proj_items {
+        if item.id == PALETTE_CMD_TOGGLE_SAFE_ZONES_ID { break .Some(item.clone()) }
+    } else {
+        .None
+    }
+    assert found_active is .Some(i) && i.enabled && i.action == .ToggleSafeZones
+}
+
+test "stale applied preset metadata falls back after canvas resize" {
+    let project = zonda.doc.Project.new("Resize Test", "2026-12-15T00:00:00Z")?
+    let ext_key = "$PLATFORM_PRESET_EXT_NAMESPACE.comp-resize"
+    project.ext.insert(ext_key, edge_valid_preset_json_for(1080u32, 1920u32, "9:16"))
+
+    let .Some(matching) = resolve_composition_safe_zones(project, "comp-resize", 1080u32, 1920u32) else {
+        assert false
+        return
+    }
+    assert matching.source == .AppliedPreset
+    assert matching.aspect_ratio == "9:16"
+    assert matching.width == 1080u32 && matching.height == 1920u32
+
+    let .Some(resized_16_9) = resolve_composition_safe_zones(project, "comp-resize", 1920u32, 1080u32) else {
+        assert false
+        return
+    }
+    assert resized_16_9.source == .InferredCanvasAspect
+    assert resized_16_9.aspect_ratio == "16:9"
+    assert resized_16_9.width == 1920u32 && resized_16_9.height == 1080u32
+
+    let .Some(resized_square) = resolve_composition_safe_zones(project, "comp-resize", 1080u32, 1080u32) else {
+        assert false
+        return
+    }
+    assert resized_square.source == .InferredCanvasAspect
+    assert resized_square.aspect_ratio == "1:1"
+    assert resized_square.width == 1080u32 && resized_square.height == 1080u32
+}
+
+test "adversarial extreme finite zoom and rect overflow never emit non-finite f32" {
+    let slot = [0.0f32, 0.0, 400.0, 400.0]
+    let zones = SafeZoneRects.standard_90_80()
+    let .Some(expected_max) = fit_canvas_rect_in_slot_with_zoom(slot, 1080u32, 1920u32, MAX_VIEWPORT_ZOOM) else {
+        assert false
+        return
+    }
+    let .Some(expected_min) = fit_canvas_rect_in_slot_with_zoom(slot, 1080u32, 1920u32, MIN_VIEWPORT_ZOOM) else {
+        assert false
+        return
+    }
+
+    for huge_zoom in [100.0f32, 1.0e12, 1.0e35, 1.0e38, std.f32.MAX] {
+        let .Some(fit) = fit_canvas_rect_in_slot_with_zoom(slot, 1080u32, 1920u32, huge_zoom) else {
+            assert false
+            return
+        }
+        assert fit == expected_max
+        for i in 0u64..4 { assert std.f32.is_finite(fit[i]) }
+
+        let .Some(scaled) = compute_scaled_safe_zones(slot, 1080u32, 1920u32, huge_zoom, zones) else {
+            assert false
+            return
+        }
+        for i in 0u64..4 {
+            assert std.f32.is_finite(scaled.action_safe_px[i])
+            assert std.f32.is_finite(scaled.title_safe_px[i])
+        }
+
+        let .Some(params) = build_viewport_draw_params_with_zoom_and_pan(
+            slot,
+            [0.0, 0.0],
+            [400u32, 400u32],
+            [0u32, 0u32, 400u32, 400u32],
+            true,
+            1.0,
+            1080u32,
+            1920u32,
+            huge_zoom,
+            [0.0, 0.0],
+        ) else {
+            assert false
+            return
+        }
+        assert params.rect == expected_max
+        let ndc_max = (((params.rect[0].to_f64() + params.rect[2].to_f64()) / 400.0) * 2.0 - 1.0).to_f32()
+        assert std.f32.is_finite(ndc_max)
+    }
+
+    for tiny_zoom in [1.0e-30f32, 1.0e-6, 0.01] {
+        let .Some(fit) = fit_canvas_rect_in_slot_with_zoom(slot, 1080u32, 1920u32, tiny_zoom) else {
+            assert false
+            return
+        }
+        assert fit == expected_min
+    }
+
+    for huge_slot in [
+        [std.f32.MAX, 0.0, std.f32.MAX, 100.0],
+        [1.0e38f32, 0.0, 1.0e38, 100.0],
+    ] {
+        assert fit_canvas_rect_in_slot_with_zoom(huge_slot, 1080u32, 1920u32, 1.0) is .None
+        assert zones.action_safe.to_pixel_rect(huge_slot) is .None
+    }
+}
+
+test "headless video viewport safe zones have zero warnings and cap 32-byte label in chat-first and editor-first" {
+    let timed_json = """
+    {
+      "schema_version": 1,
+      "title": "Timed Safe Zone Cut",
+      "created_at": "2026-12-15T00:00:00Z",
+      "updated_at": "2026-12-15T00:00:00Z",
+      "compositions": {
+        "comp-timed": {
+          "id": "comp-timed",
+          "name": "Timed Cut",
+          "body": {
+            "kind": "timed",
+            "timeline": {
+              "width": 1920,
+              "height": 1080,
+              "background": {"r": 0.094, "g": 0.118, "b": 0.173, "a": 1.0},
+              "frame_rate": {"num": 30, "den": 1},
+              "duration": 705600000,
+              "tracks": []
+            }
+          }
+        }
+      },
+      "deliverables": {
+        "deliv-video": {
+          "id": "deliv-video",
+          "name": "Video Cut",
+          "composition_id": "comp-timed",
+          "format": "mp4",
+          "width": 1920,
+          "height": 1080
+        }
+      }
+    }
+    """
+    let modes: [(zonda.layout.WorkspaceMode, str); 3] = [
+        (.ChatFirst, "en"),
+        (.ChatFirst, "es"),
+        (.EditorFirst, "en"),
+    ]
+    for cfg_pair in modes {
+        let (mode, locale) = cfg_pair
+        let proj = zonda.doc.Project.from_json_str(timed_json)?
+        // Exercise maximum-length 32-byte aspect_ratio label in narrow chat-first panes
+        proj.ext.insert(
+            "$PLATFORM_PRESET_EXT_NAMESPACE.comp-timed",
+            edge_valid_preset_json_for(1920u32, 1080u32, "12345678901234567890123456789012"),
+        )
+        let stage = sz_stage_from_project(proj, "/projects/TimedCut", locale, mode)?
+        stage.play("[{\"t\": 0.04, \"type\": \"tap\", \"key\": \"$SAFE_ZONE_TOGGLE_BTN_KEY\", \"hold\": 0.02}]")?
+        let tree = stage.tree()
+        assert tree.warnings == []
+        assert stage.get(SAFE_ZONE_TOGGLE_BTN_KEY)?.selected
+        assert tree.find("video-hud-safe-zone-row") is .Some(_)
+        assert tree.find(SAFE_ZONE_INDICATOR_KEY) is .Some(_)
+        let label_rect = stage.get("viewport-safe-zone-preset-label")?.rect
+        assert label_rect[2] <= 200.0
+    }
+}
