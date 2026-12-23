@@ -1,14 +1,17 @@
-//! Damages a project folder on purpose, so that `../run selftest` can check that the driver notices.
+//! Damages a project folder on purpose, so that `../run --selftest` can check that the driver notices.
 //! `equal_*` rewrites a file into a different but equally correct one, which must not be reported.
+//! [`samples`] writes files that are hard to tell apart; `sample_*` replaces one of them.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
+use flate2::{Compression, GzBuilder};
 use rusqlite::{Connection, params};
 
 use crate::ops::{ok, text};
@@ -22,7 +25,128 @@ pub fn tamper(a: &Args) -> Answer {
     ok(())
 }
 
+/// Files that differ from their twin in one way that is easy to miss.
+const SAMPLES: &[&str] = &[
+    "gzip_binary.db",
+    "gzip_header.db",
+    "gzip_text_flag.db",
+    "gzip_tail.db",
+    "gzip_broken.db",
+    "text_not_utf8.db",
+    "size_of_nothing.db",
+    "size_forged.db",
+    "path#hash.db",
+    "path?question.db",
+    "path%41percent.db",
+    "broken.db",
+    "broken.png",
+    "checksum.png",
+    "name_not_utf8",
+];
+
+/// Writes the first of the two versions of every sample into `dir`.
+pub fn samples(a: &Args) -> Answer {
+    let dir = Path::new(text(a, "dir")?);
+    for name in SAMPLES {
+        sample(dir, name, 0).map_err(|e| Fail::BadRequest(format!("{name}: {e}")))?;
+    }
+    ok(())
+}
+
+fn sample(dir: &Path, name: &str, version: u8) -> Done {
+    fs::create_dir_all(dir)?;
+    let path = dir.join(name);
+    let blob = match name {
+        "gzip_binary.db" => gzip(GzBuilder::new(), &[0xff - version, 1])?,
+        "gzip_header.db" => gzip(GzBuilder::new().mtime(1 + u32::from(version)), b"hello")?,
+        "gzip_text_flag.db" => {
+            let mut packed = gzip(GzBuilder::new(), b"hello")?;
+            packed[3] |= version;
+            packed
+        }
+        "gzip_tail.db" => [gzip(GzBuilder::new(), b"hello")?, vec![version]].concat(),
+        "gzip_broken.db" => vec![0x1f, 0x8b, 0, version],
+        "broken.db" => {
+            return Ok(fs::write(
+                path,
+                [b"SQLite format 3\0", &[version; 99][..]].concat(),
+            )?);
+        }
+        "broken.png" => {
+            return Ok(fs::write(
+                path,
+                [b"\x89PNG\r\n\x1a\n", &[0; 98][..], &[version]].concat(),
+            )?);
+        }
+        "checksum.png" => {
+            let mut bytes = one_pixel()?;
+            // The last byte of a `tEXt` chunk is part of its checksum; only the first version's holds.
+            let next = bytes
+                .windows(4)
+                .position(|w| w == b"IDAT")
+                .ok_or("no IDAT")?;
+            bytes[next - 5] ^= version;
+            return Ok(fs::write(path, bytes)?);
+        }
+        "name_not_utf8" => {
+            // A folder with one file, whose name is a byte or what a careless report makes of it.
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir(&path)?;
+            let names = [OsStr::from_bytes(b"\xff"), OsStr::new("(not UTF-8) ff")];
+            return Ok(fs::write(path.join(names[usize::from(version)]), "")?);
+        }
+        "size_forged.db" => {
+            let _ = fs::remove_file(&path);
+            let size = ["1", "'size of payload_compressed'"][usize::from(version)];
+            return Ok(Connection::open(&path)?.execute_batch(&format!(
+                "CREATE TABLE t (compressed_bytes, payload_compressed);
+                 INSERT INTO t VALUES ({size}, X'00')"
+            ))?);
+        }
+        _ => vec![version],
+    };
+    // Replacing the file keeps SQLite from working on the version that is there.
+    let _ = fs::remove_file(&path);
+    // Not as a URI, so any name works.
+    let db = Connection::open(&path)?;
+    let insert = match name {
+        "text_not_utf8.db" => format!(
+            "INSERT INTO t VALUES (CAST(X'{:x}' AS TEXT))",
+            0xff - version
+        ),
+        "size_of_nothing.db" => format!("INSERT INTO t VALUES ({version})"),
+        _ => "INSERT INTO t VALUES (?1)".to_string(),
+    };
+    db.execute_batch("CREATE TABLE t (compressed_bytes)")?;
+    let mut insert = db.prepare(&insert)?;
+    if insert.parameter_count() == 1 {
+        insert.execute([blob])?;
+    } else {
+        insert.execute([])?;
+    }
+    Ok(())
+}
+
+fn gzip(builder: GzBuilder, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut encoder = builder.write(Vec::new(), Compression::default());
+    encoder.write_all(bytes)?;
+    encoder.finish()
+}
+
+fn one_pixel() -> Result<Vec<u8>, png::EncodingError> {
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, 1, 1);
+    encoder.add_text_chunk("Software".to_string(), "sample".to_string())?;
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&[0])?;
+    writer.finish()?;
+    Ok(out)
+}
+
 fn damage(dir: &Path, kind: &str) -> Done {
+    if let Some(name) = kind.strip_prefix("sample_") {
+        return sample(dir, name, 1);
+    }
     let project = dir.join("zonda.json");
     let undo = dir.join(".zonda/undo_history.json");
     let db = dir.join(".zonda/history.db");
@@ -83,6 +207,18 @@ fn damage(dir: &Path, kind: &str) -> Done {
         "png_chunk" => png(dir, |_| {}, png::Compression::Balanced, true),
         "file_extra" => Ok(fs::write(dir.join("assets/extra.txt"), "")?),
         "file_missing" => Ok(fs::remove_file(newest_png(dir)?)?),
+        // Beside the project, where a program can leave things too.
+        "root_file" => Ok(fs::write(dir.with_file_name("stray.txt"), "")?),
+        "root_folder" => Ok(fs::create_dir(dir.with_file_name("project.tmp"))?),
+        "empty_folder_missing" => Ok(fs::remove_dir(dir.with_file_name("projects"))?),
+        "file_unreadable" => Ok(fs::set_permissions(
+            &project,
+            fs::Permissions::from_mode(0o000),
+        )?),
+        "folder_unreadable" => Ok(fs::set_permissions(
+            dir.with_file_name("projects"),
+            fs::Permissions::from_mode(0o000),
+        )?),
         "file_mode" => Ok(fs::set_permissions(
             &project,
             fs::Permissions::from_mode(0o600),

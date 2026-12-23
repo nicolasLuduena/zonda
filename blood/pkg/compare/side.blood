@@ -1,15 +1,24 @@
 // One long-lived program answering requests, one JSON line each. Crashes and hangs become replies.
+//
+// This file numbers the requests, and nothing else knows the numbers. A number is never used twice in
+// the life of a program, so an answer can't stand in for another; and whatever a program says without
+// being asked is reported.
 namespace zonda.compare
 
 /// Requests sent before the driver waits for answers. Under 64 KiB always fits in an empty pipe,
 /// so neither program can block the other.
 const BATCH_REQUESTS: u64 = 256
-const BATCH_BYTES: u64 = 48_000
+const BATCH_BYTES: u64 = 60_000
+/// The most that `{"id":N,` and the end of the line add to a request.
+const AROUND_REQUEST: u64 = 28
 /// Skip what is left to ask after this many crashes or hangs: each hang costs the whole time limit.
 const MAX_RESTARTS: u64 = 5
 
 pub enum Reply {
+    /// The answer to this very request, without its number: `{"ok":1}`.
     Line(str)
+    /// The program said something else.
+    Stray(str)
     /// The program ended before it answered.
     Crashed(str)
     /// The program was still running, without an answer, when the time was up.
@@ -26,6 +35,10 @@ pub linear struct Side {
     priv timeout_ns: u64
     /// Crashes and hangs since the last `ask` or `ask_both`.
     priv restarts: u64
+    /// How many requests it got, which is the number of the next one.
+    priv asked: u64
+    /// What no single request explains, until `report` takes it.
+    priv trouble: Vec<str>
     priv child: std.sys.IoChild
     priv inbox: std.bytes.Bytes
 }
@@ -37,6 +50,8 @@ pub fn Side.start(name: str, command: Vec<str>, log: str, timeout_ns: u64) -> Si
         log: log.clone(),
         timeout_ns,
         restarts: 0,
+        asked: 0,
+        trouble: [],
         child: spawn(command, log)?,
         inbox: std.bytes.Bytes.new(),
     }
@@ -47,12 +62,33 @@ pub fn Side.stop(move side: Side) needs { std.sys.Process } {
     child.abort()
 }
 
+/// A request without its number. `args` is JSON.
+pub fn request(op: str, args: str) -> str { "\"op\":${std.json.encode(op)},\"args\":$args}" }
+
+/// Closes the input of the program and reads what it still has to say, which should be nothing.
+pub fn Side.finish(mut side: Side) needs { std.sys.Process } {
+    side.child.close_stdin()
+    while side.inbox.is_empty() {
+        let got = try { side.child.read_stdout_within(mut side.inbox, side.timeout_ns)? } catch {
+            std.sys.IoError { .. } => {
+                side.trouble.push("it did not end when there was nothing left to ask")
+                return
+            },
+        }
+        if got == 0 { return }
+    }
+    side.unasked()
+}
+
 /// Splits `requests` into batches and asks both sides at the same time.
 pub fn ask_both(mut a: Side, mut b: Side, requests: Vec<str>) -> (Vec<Reply>, Vec<Reply>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let from_a: Vec<Reply> = []
     let from_b: Vec<Reply> = []
     a.restarts = 0
     b.restarts = 0
+    let (first_a, first_b) = (a.asked, b.asked)
+    a.asked += requests.len()
+    b.asked += requests.len()
     let from: u64 = 0
     while from < requests.len() {
         if a.restarts > MAX_RESTARTS || b.restarts > MAX_RESTARTS {
@@ -64,22 +100,29 @@ pub fn ask_both(mut a: Side, mut b: Side, requests: Vec<str>) -> (Vec<Reply>, Ve
         }
         let to = batch_end(requests, from)
         // A program that ended early shows up when its answers are read.
-        a.send(requests, from, to)
-        b.send(requests, from, to)
-        a.receive(requests, from, to, mut from_a)?
-        b.receive(requests, from, to, mut from_b)?
+        a.send(requests, first_a, from, to)
+        b.send(requests, first_b, from, to)
+        a.receive(requests, first_a, from, to, mut from_a)?
+        b.receive(requests, first_b, from, to, mut from_b)?
         from = to
     }
     (from_a, from_b)
 }
 
-pub fn Side.ask(mut side: Side, request: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let requests: Vec<str> = [request.clone()]
+pub fn Side.ask(mut side: Side, op: str, args: str) -> Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let requests: Vec<str> = [request(op, args)]
     let replies: Vec<Reply> = []
     side.restarts = 0
-    side.send(requests, 0, 1)
-    side.receive(requests, 0, 1, mut replies)?
+    let first = side.asked
+    side.asked += 1
+    side.send(requests, first, 0, 1)
+    side.receive(requests, first, 0, 1, mut replies)?
     replies.pop() ?? .Skipped
+}
+
+/// Hands over what no single request explains since the last time.
+pub fn Side.report(mut side: Side, mut notes: Vec<str>) {
+    for what in std.mem.replace(mut side.trouble, []) { notes.push("${side.name}: $what") }
 }
 
 priv fn spawn(command: Vec<str>, log: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
@@ -95,18 +138,20 @@ priv fn spawn(command: Vec<str>, log: str) -> std.sys.IoChild needs { std.sys.Pr
 }
 
 priv fn batch_end(requests: Vec<str>, from: u64) -> u64 {
-    let bytes = requests[from].len() + 1
+    let bytes = requests[from].len() + AROUND_REQUEST
     let to = from + 1
-    while to < requests.len() && to - from < BATCH_REQUESTS && bytes + requests[to].len() < BATCH_BYTES {
-        bytes += requests[to].len() + 1
+    while to < requests.len() && to - from < BATCH_REQUESTS && bytes + requests[to].len() + AROUND_REQUEST < BATCH_BYTES {
+        bytes += requests[to].len() + AROUND_REQUEST
         to += 1
     }
     to
 }
 
-priv fn Side.send(mut side: Side, requests: Vec<str>, from: u64, to: u64) needs { std.sys.Clock } {
+/// `first` is the number of `requests[0]`.
+priv fn Side.send(mut side: Side, requests: Vec<str>, first: u64, from: u64, to: u64) needs { std.sys.Clock } {
     let text = std.bytes.Bytes.new()
     for i in from..to {
+        text.push_str(numbered(first + i))
         text.push_str(requests[i])
         text.push_byte('\n')
     }
@@ -124,19 +169,23 @@ priv fn Side.send(mut side: Side, requests: Vec<str>, from: u64, to: u64) needs 
     }
 }
 
-/// Reads the answers to `requests[from..to]`, restarting the program after a crash or a hang.
-priv fn Side.receive(mut side: Side, requests: Vec<str>, from: u64, to: u64, mut replies: Vec<Reply>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// How a request and its answer start.
+priv fn numbered(id: u64) -> str { "{\"id\":$id," }
+
+/// Reads the answers to `requests[from..to]`, restarting the program after a crash or a hang. A new
+/// program gets the numbers of the old one again, but only for requests that it has not seen.
+priv fn Side.receive(mut side: Side, requests: Vec<str>, first: u64, from: u64, to: u64, mut replies: Vec<Reply>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let next = from
     // Answers may sit in the program's buffer when it dies, so after a failure ask one by one to
     // find the request that caused it.
     let one_by_one = to - from == 1
     let unexplained: Option<str> = .None
     while next < to {
-        match side.read_line() {
-            .Line(line) => {
-                replies.push(.Line(line))
+        match side.read_answer_to(first + next) {
+            answer if answer is .Line(_) | .Stray(_) => {
+                replies.push(move answer)
                 next += 1
-                if one_by_one && next < to { side.send(requests, next, next + 1) }
+                if one_by_one && next < to { side.send(requests, first, next, next + 1) }
             },
             failure => {
                 side.restart()?
@@ -155,34 +204,47 @@ priv fn Side.receive(mut side: Side, requests: Vec<str>, from: u64, to: u64, mut
                     }
                 } else if next < to {
                     one_by_one = true
-                    side.send(requests, next, next + 1)
+                    side.send(requests, first, next, next + 1)
                 }
             },
         }
     }
     if unexplained is .Some(why) {
-        let _ = replies.pop() ?? Reply.Skipped
-        replies.push(.Crashed("$why; it failed only when asked together with the ${to - from - 1} cases before it"))
+        side.trouble.push("$why; that happened only when ${to - from} cases were asked together")
     }
+    if !side.inbox.is_empty() { side.unasked() }
 }
+
+/// Reports what is in the inbox although every answer has been read.
+priv fn Side.unasked(mut side: Side) {
+    let said = std.text.from_utf8_lossy(side.inbox.view_of())
+    side.trouble.push("$UNASKED: ${said[..said.floor_char_boundary(200)].trim()}")
+    side.inbox.clear()
+}
+
+const UNASKED: str = "it said something it was not asked for"
 
 pub fn Reply.why(r: Reply) -> str {
     match r {
-        .Line(line) => line.clone(),
+        .Line(line) | .Stray(line) => line.clone(),
         .Crashed(why) => "crashed: $why",
         .Hung(why) => "hung: $why",
         .Skipped => "not asked: it kept failing",
     }
 }
 
-priv fn Side.read_line(mut side: Side) -> Reply needs { std.sys.Fs } {
+priv fn Side.read_answer_to(mut side: Side, id: u64) -> Reply needs { std.sys.Fs } {
     let seen: u64 = 0
     loop {
         if std.bytes.find_byte_opt(side.inbox.view_of()[seen..], '\n') is .Some(length) {
             let end = seen + length
-            let line = std.bytes.to_str(side.inbox.view_of()[..end]) ?? "(not UTF-8)"
+            let line = std.bytes.to_str(side.inbox.view_of()[..end]) ?? ""
+            let bytes = if line.is_empty() { hex(side.inbox.view_of()[..end]) } else { "" }
             side.inbox.consume(end + 1)
-            return .Line(line)
+            let start = numbered(id)
+            // The rest of the line is an object of its own once it has a brace again.
+            if line.starts_with(start) { return .Line("{${line[start.len()..]}") }
+            return .Stray("$UNASKED: ${if bytes.is_empty() { line } else { "(not UTF-8) $bytes" }}")
         }
         seen = side.inbox.len()
         let got = try { side.child.read_stdout_within(mut side.inbox, side.timeout_ns)? } catch {
