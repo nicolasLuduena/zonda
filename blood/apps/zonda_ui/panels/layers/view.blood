@@ -1,0 +1,599 @@
+/// Left Sidebar hierarchical Layers tree view and key disambiguation.
+/// Ported from `crates/zonda-ui/src/layers_view.rs`.
+namespace zonda_ui.panels.layers
+
+/// Left inset of a row's content from the panel edge.
+priv const ROW_INSET: f32 = 2.0
+/// Width of the collapse toggle that hangs in the gutter of a page or track header.
+priv const TOGGLE_W: f32 = 20.0
+/// Gap between the gutter and a name.
+priv const NAME_GAP: f32 = 6.0
+/// Distance from the panel's left edge to the column every page, track, layer and clip name starts in.
+priv const NAME_X: f32 = ROW_INSET + TOGGLE_W + NAME_GAP
+
+/// Ensures every emitted element key within a single Layers tree render pass is unique,
+/// preserving exact canonical keys for non-colliding IDs and appending `-dup-{n}` only on collision.
+pub struct KeyDisambiguator {
+    priv used: Set<str> = Set.new()
+}
+
+pub fn KeyDisambiguator.new() -> KeyDisambiguator {
+    KeyDisambiguator { used: Set.new() }
+}
+
+pub fn KeyDisambiguator.claim(mut k: KeyDisambiguator, base: str) -> str {
+    if k.used.insert(base.clone()) {
+        return base.clone()
+    }
+    let suffix: u64 = 2
+    loop {
+        let candidate = "$base-dup-$suffix"
+        if k.used.insert(candidate.clone()) {
+            return candidate
+        }
+        suffix = saturating_add_u64(suffix, 1u64)
+    }
+}
+
+pub struct PageRenderKeys {
+    pub group: str
+    pub header: str
+    pub header_select: str
+    pub toggle: str
+    pub children: str
+    pub empty: str
+}
+
+pub fn claim_page_keys(mut keys: KeyDisambiguator, page_id: str) -> PageRenderKeys {
+    let base_group = layer_page_group_key(page_id)
+    let base_header = layer_page_header_key(page_id)
+    let base_toggle = layer_page_toggle_key(page_id)
+    PageRenderKeys {
+        group: keys.claim(base_group)
+        header: keys.claim(base_header)
+        header_select: keys.claim("$base_header-select")
+        toggle: keys.claim(base_toggle)
+        children: keys.claim("$base_group-children")
+        empty: keys.claim("$base_group-empty")
+    }
+}
+
+pub struct LayerRenderKeys {
+    pub card: str
+    pub item: str
+    pub name: str
+    pub kind: str
+    pub move_up: str
+    pub move_down: str
+    pub visibility: str
+    pub visibility_dot: str
+    pub lock: str
+    pub controls: str
+}
+
+pub fn claim_layer_keys(mut keys: KeyDisambiguator, page_id: str, layer_id: str) -> LayerRenderKeys {
+    let base_item = layer_item_key(page_id, layer_id)
+    let base_name = layer_name_key(page_id, layer_id)
+    let base_up = layer_move_up_key(page_id, layer_id)
+    let base_down = layer_move_down_key(page_id, layer_id)
+    let base_vis = layer_visibility_key(page_id, layer_id)
+    let base_lock = layer_lock_key(page_id, layer_id)
+    LayerRenderKeys {
+        card: keys.claim("$base_item-card")
+        item: keys.claim(base_item)
+        name: keys.claim(base_name)
+        kind: keys.claim("$base_item-kind")
+        move_up: keys.claim(base_up)
+        move_down: keys.claim(base_down)
+        visibility: keys.claim(base_vis)
+        visibility_dot: keys.claim("$base_vis-dot")
+        lock: keys.claim(base_lock)
+        controls: keys.claim("$base_item-controls")
+    }
+}
+
+pub struct TrackRenderKeys {
+    pub group: str
+    pub header: str
+    pub toggle: str
+    pub clips: str
+    pub empty: str
+}
+
+pub fn claim_track_keys(mut keys: KeyDisambiguator, track_id: str) -> TrackRenderKeys {
+    let base_group = layer_track_group_key(track_id)
+    let base_toggle = layer_track_toggle_key(track_id)
+    TrackRenderKeys {
+        group: keys.claim(base_group)
+        header: keys.claim("$base_group-header")
+        toggle: keys.claim(base_toggle)
+        clips: keys.claim("$base_group-clips")
+        empty: keys.claim("$base_group-empty")
+    }
+}
+
+/// Renders the interactive Left Sidebar hierarchical Layers tree panel for the active Composition
+/// (collapsible Page/Track containers, front-to-back stacking order, move up/down reorder,
+/// visibility toggle, lock toggle, and bidirectional selection sync).
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let panel_room = std.num.max<f32>(zonda_ui.pane_widths(mut v, desk).left - 24.0, 80.0)
+
+    let tree: Option<ActiveCompositionLayerTree> = if desk.mirror is .Some(m) {
+        let selected: Option<str> = if desk.layout.selection.selected_layer_id is .Some(id) { .Some(id.clone()) } else { timeline_clip_id(m.project, desk) }
+        build_active_composition_layer_tree(
+            m.project,
+            desk.layout.selection.selected_deliverable_id,
+            desk.composition_id,
+            desk.page_id,
+            selected,
+            s.panel,
+        )
+    } else {
+        .None
+    }
+
+    let .Some(tree) = move tree else {
+        let empty_hint = desk.say("layers-empty-no-composition")
+        v.col("layers-sidebar-panel", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            probe.name(mut v, "layers-sidebar-panel")
+            view_empty_line(mut v, "layers-empty-state", empty_hint, 0.0, t)
+        }
+        return
+    }
+
+    let keys = KeyDisambiguator.new()
+
+    let total_args = zonda.i18n.Args.new()
+    total_args.number("count", tree.total_layer_count.cast_signed())
+    let total_count_label = desk.say_with("layers-page-count", total_args)
+
+    v.col("layers-sidebar-panel", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+        probe.name(mut v, "layers-sidebar-panel")
+
+        // Composition header row
+        v.row("layers-composition-header", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets { right: 8.0 } }) }) { mut v =>
+            probe.name(mut v, "layers-composition-header")
+            let count_font = kit.sans(11.0, ui.FACE_MEDIUM)
+            let count_w = std.f32.ceil(v.measure_text(total_count_label, count_font))
+            let name_room = std.num.max<f32>(panel_room - 8.0 - 6.0 - count_w, 24.0)
+            zonda_ui.line(mut v, "comp-name", tree.composition_name, kit.sans(12.0, ui.FACE_SEMIBOLD), t.text_primary, name_room)
+            let count_look = v.style(ui.Style { font: count_font, color: .Some(t.text_muted) })
+            zonda_ui.unbroken(mut v, "count", total_count_label, count_font, count_look)
+        }
+
+        // Hierarchical list column
+        v.col("layers-tree-list", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            probe.name(mut v, "layers-tree-list")
+            match tree.hierarchy {
+                .Static { pages } => {
+                    if pages.is_empty() {
+                        view_empty_line(mut v, "layers-empty-state", desk.say("layers-empty-page"), 0.0, t)
+                    } else {
+                        for page in pages {
+                            view_static_page_group(mut v, desk, page, mut keys, panel_room)
+                        }
+                    }
+                }
+                .Timed { tracks } => {
+                    view_empty_line(mut v, "layers-timed-readonly-hint", desk.say("layers-timed-readonly-hint"), 0.0, t)
+                    if tracks.is_empty() {
+                        view_empty_line(mut v, "layers-empty-state", desk.say("layers-empty-timed"), 0.0, t)
+                    } else {
+                        for track in tracks {
+                            view_timed_track_group(mut v, desk, track, mut keys, panel_room)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The clip that the timeline shows as selected: the one that was clicked while it exists, else the
+/// first one.
+priv fn timeline_clip_id(project: zonda.doc.Project, desk: zonda_ui.Desk) -> Option<str> {
+    let .Some(comp_id) = desk.active_composition_id() else { return .None }
+    let .Some(sel) = zonda_ui.panels.timeline.resolve_selected_clip(project, comp_id, desk.selected_timeline_clip) else { return .None }
+    .Some(sel.clip_id)
+}
+
+/// One muted line of wrapping text: an empty tree, page or lane, or a hint. `indent` moves it to
+/// the column of the names it sits under.
+priv fn view_empty_line(mut v: ui.View<Msg>, key: str, message: str, indent: f32, t: kit.Theme) {
+    let box_st = if indent > 0.0 {
+        v.style(ui.Style { pad: ui.Insets { left: indent } })
+    } else {
+        ui.StyleId.none()
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: box_st }) { mut v =>
+        probe.name(mut v, key)
+        let text_st = v.style(ui.Style { font: kit.sans(11.5, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+        v.text_box("text", message, .Fill, .Hug, text_st)
+    }
+}
+
+priv fn view_static_page_group(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    page: LayerPageGroup,
+    mut keys: KeyDisambiguator,
+    panel_room: f32,
+) {
+    let t = desk.theme
+    let rk = claim_page_keys(mut keys, page.page_id)
+
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", page.total_layer_count.cast_signed())
+    let count_text = desk.say_with("layers-page-count", count_args)
+
+    let toggle_tip = desk.say_about(
+        if page.is_collapsed { "layers-page-expand-tooltip" } else { "layers-page-collapse-tooltip" },
+        "name",
+        page.name,
+    )
+
+    let row_fill = if page.is_active_page { t.bg_surface_raised } else { t.bg_surface }
+
+    v.col(rk.group, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        probe.name(mut v, rk.group)
+
+        // Page header row
+        v.row(rk.header, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(row_fill), pad: ui.Insets { left: ROW_INSET } }) }) { mut v =>
+            probe.name(mut v, rk.header)
+
+            // Collapse/expand toggle button
+            let toggle_glyph = if page.is_collapsed { ">" } else { "v" }
+            let toggle_look = zonda_ui.pressable(row_fill, t.bg_surface_hover, t, ui.Insets.all(0.0))
+            v.row(rk.toggle, ui.Box { w: .Fixed { pt: TOGGLE_W }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: v.style(toggle_look) }) { mut v =>
+                v.on_click(Msg.ToggleCollapsed(page.page_id.clone()))
+                probe.name(mut v, rk.toggle)
+                probe.note(mut v, .Role, "button")
+                probe.note(mut v, .Label, toggle_tip)
+                probe.note(mut v, .Help, toggle_tip)
+                probe.note(mut v, .Description, toggle_tip)
+                let glyph_font = kit.mono_tabular(11.0)
+                let glyph_st = v.style(ui.Style { font: glyph_font, color: .Some(t.text_secondary) })
+                zonda_ui.unbroken(mut v, "glyph", toggle_glyph, glyph_font, glyph_st)
+            }
+
+            // Page select header button
+            let select_look = zonda_ui.pressable(row_fill, t.bg_surface_hover, t, ui.Insets { left: NAME_GAP, right: 8.0 })
+            v.row(rk.header_select, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0, style: v.style(select_look) }) { mut v =>
+                v.on_click(Msg.SelectPage(page.page_id.clone()))
+                probe.name(mut v, rk.header_select)
+                probe.note(mut v, .Role, "button")
+                probe.note(mut v, .Label, page.name)
+                let page_flags: u8 = if page.is_active_page { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                v.describe(page_flags, "")
+                let count_font = kit.sans(11.0, ui.FACE_MEDIUM)
+                let count_w = std.f32.ceil(v.measure_text(count_text, count_font))
+                let name_room = std.num.max<f32>(panel_room - NAME_X - 8.0 - 6.0 - count_w, 20.0)
+                let name_font = kit.sans(12.0, if page.is_active_page { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+                let name_color = if page.is_active_page { t.text_primary } else { t.text_secondary }
+                zonda_ui.line(mut v, "name", page.name, name_font, name_color, name_room)
+                let count_st = v.style(ui.Style { font: count_font, color: .Some(t.text_muted) })
+                zonda_ui.unbroken(mut v, "count", count_text, count_font, count_st)
+            }
+        }
+
+        if !page.is_collapsed {
+            v.col(rk.children, ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: v.style(ui.Style { pad: ui.Insets { top: 4.0 } }) }) { mut v =>
+                probe.name(mut v, rk.children)
+                let visible_entries = page.visible_layers()
+                if visible_entries.is_empty() {
+                    view_empty_line(mut v, rk.empty, desk.say("layers-empty-page"), NAME_X, t)
+                } else {
+                    for entry in visible_entries {
+                        view_layer_entry_card(mut v, desk, entry, mut keys, panel_room)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn view_layer_entry_card(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    entry: LayerTreeEntry,
+    mut keys: KeyDisambiguator,
+    panel_room: f32,
+) {
+    let t = desk.theme
+    let rk = claim_layer_keys(mut keys, entry.page_id, entry.layer_id)
+
+    let kind_badge = desk.say(entry.kind.badge_key())
+    let kind_aria = desk.say(entry.kind.label_key())
+    let row_fill = if entry.is_selected { t.bg_surface_raised } else { t.bg_surface }
+
+    v.col(rk.card, ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { bg: .Some(row_fill), pad: ui.Insets { left: ROW_INSET } }) }) { mut v =>
+        probe.name(mut v, rk.card)
+
+        // Top selectable layer row (matching `ListRow` ControlSize::Small)
+        let item_look = zonda_ui.pressable(row_fill, t.bg_surface_hover, t, ui.Insets { left: NAME_X - ROW_INSET, right: 8.0 })
+        v.row(rk.item, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween, gap: 6.0, style: v.style(item_look) }) { mut v =>
+            v.on_click(Msg.SelectLayer { page_id: entry.page_id.clone(), layer_id: entry.layer_id.clone() })
+            probe.name(mut v, rk.item)
+            probe.note(mut v, .Role, "listitem")
+            probe.note(mut v, .Label, "${entry.name} ($kind_aria)")
+            let sel_flags: u8 = if entry.is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+            v.describe(sel_flags, "")
+
+            let kind_font = kit.sans(11.0, ui.FACE_MEDIUM)
+            let kind_w = std.f32.ceil(v.measure_text(kind_badge, kind_font))
+            let name_room = std.num.max<f32>(panel_room - NAME_X - 8.0 - 6.0 - kind_w, 20.0)
+            let name_font = kit.sans(12.0, if entry.is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+            let name_color = if !entry.visible {
+                t.text_muted
+            } else if entry.is_selected {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }
+            let shown_name = zonda_ui.cut(mut v, entry.name, name_font, name_room)
+            let name_st = v.style(ui.Style { font: name_font, color: .Some(name_color) })
+            v.text_box(rk.name, shown_name, .Fill, .Hug, name_st)
+            probe.name(mut v, rk.name)
+            if shown_name != entry.name { probe.note(mut v, .Label, entry.name) }
+
+            v.row(rk.kind, ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                probe.name(mut v, rk.kind)
+                let kind_st = v.style(ui.Style { font: kind_font, color: .Some(t.text_muted) })
+                zonda_ui.unbroken(mut v, "text", kind_badge, kind_font, kind_st)
+            }
+        }
+
+        // Controls row: Move Up, Move Down, Visibility toggle, Lock toggle
+        let target = LayerTarget {
+            composition_id: entry.composition_id.clone()
+            page_id: entry.page_id.clone()
+            layer_id: entry.layer_id.clone()
+        }
+        v.row(rk.controls, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, align: .Center, gap: 4.0, style: v.style(ui.Style { pad: ui.Insets { left: NAME_X - ROW_INSET - 8.0, right: 8.0 } }) }) { mut v =>
+            probe.name(mut v, rk.controls)
+
+            // Move Up button
+            view_reorder_button(
+                mut v,
+                ReorderButtonSpec {
+                    key: rk.move_up
+                    glyph: "↑"
+                    label: desk.say("layers-move-up-label")
+                    tooltip: desk.say_about("layers-move-up-tooltip", "name", entry.name)
+                    enabled: entry.can_move_up
+                },
+                t,
+                Msg.Reorder { target: target.clone(), direction: .Up },
+            )
+
+            // Move Down button
+            view_reorder_button(
+                mut v,
+                ReorderButtonSpec {
+                    key: rk.move_down
+                    glyph: "↓"
+                    label: desk.say("layers-move-down-label")
+                    tooltip: desk.say_about("layers-move-down-tooltip", "name", entry.name)
+                    enabled: entry.can_move_down
+                },
+                t,
+                Msg.Reorder { target: target.clone(), direction: .Down },
+            )
+
+            // Visibility toggle button
+            let vis_hidden = !entry.visible
+            let (vis_aria, vis_tip, vis_display) = if entry.visible {
+                (
+                    desk.say("layers-visibility-hide"),
+                    desk.say_about("layers-visibility-hide-tooltip", "name", entry.name),
+                    desk.say("layers-visibility-hide"),
+                )
+            } else {
+                (
+                    desk.say("layers-visibility-show"),
+                    desk.say_about("layers-visibility-show-tooltip", "name", entry.name),
+                    desk.say("layers-hidden-badge"),
+                )
+            }
+            view_toggle_action_button(
+                mut v,
+                rk.visibility,
+                .Some(rk.visibility_dot),
+                vis_aria,
+                vis_tip,
+                vis_display,
+                vis_hidden,
+                t,
+                Msg.ToggleVisibility(target.clone()),
+            )
+
+            // Lock toggle button
+            let is_locked = entry.locked
+            let (lock_aria, lock_tip, lock_display) = if entry.locked {
+                (
+                    desk.say("layers-lock-unlock"),
+                    desk.say_about("layers-lock-unlock-tooltip", "name", entry.name),
+                    desk.say("layers-locked-badge"),
+                )
+            } else {
+                (
+                    desk.say("layers-lock-lock"),
+                    desk.say_about("layers-lock-lock-tooltip", "name", entry.name),
+                    desk.say("layers-lock-lock"),
+                )
+            }
+            view_toggle_action_button(
+                mut v,
+                rk.lock,
+                .None,
+                lock_aria,
+                lock_tip,
+                lock_display,
+                is_locked,
+                t,
+                Msg.ToggleLock(target),
+            )
+        }
+    }
+}
+
+priv struct ReorderButtonSpec {
+    key: str
+    glyph: str
+    label: str
+    tooltip: str
+    enabled: bool
+}
+
+priv fn view_reorder_button(
+    mut v: ui.View<Msg>,
+    spec: ReorderButtonSpec,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let font = kit.mono_tabular(11.0)
+    let color = if spec.enabled { t.text_secondary } else { t.text_muted }
+    if spec.enabled {
+        let look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.all(0.0))
+        v.row(spec.key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+            v.on_click(move msg)
+            probe.name(mut v, spec.key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, spec.label)
+            probe.note(mut v, .Help, spec.tooltip)
+            probe.note(mut v, .Description, spec.tooltip)
+            let st = v.style(ui.Style { font, color: .Some(color) })
+            zonda_ui.unbroken(mut v, "glyph", spec.glyph, font, st)
+        }
+    } else {
+        let _ = move msg
+        v.row(spec.key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center }) { mut v =>
+            probe.name(mut v, spec.key)
+            probe.note(mut v, .Role, "button")
+            probe.note(mut v, .Label, spec.label)
+            probe.note(mut v, .Help, spec.tooltip)
+            probe.note(mut v, .Description, spec.tooltip)
+            v.describe(ui.DISABLED, "")
+            let st = v.style(ui.Style { font, color: .Some(color) })
+            zonda_ui.unbroken(mut v, "glyph", spec.glyph, font, st)
+        }
+    }
+}
+
+priv fn view_toggle_action_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    dot_key: Option<str>,
+    aria_label: str,
+    tooltip: str,
+    display_text: str,
+    active: bool,
+    t: kit.Theme,
+    move msg: Msg,
+) {
+    let font = kit.sans(11.0, ui.FACE_MEDIUM)
+    let bg = if active { t.bg_surface_raised } else { ui.Color.clear() }
+    let fg = if active { t.accent_amber } else { t.text_secondary }
+    let pad = ui.Insets.xy(12.0, 0.0)
+    let look = zonda_ui.pressable(bg, t.bg_surface_hover, t, pad)
+    let least = std.f32.ceil(v.measure_text(display_text, font)) + pad.left + pad.right
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, min_w: least, align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(move msg)
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, aria_label)
+        probe.note(mut v, .Help, tooltip)
+        probe.note(mut v, .Description, tooltip)
+        if dot_key is .Some(dk) {
+            v.rect(dk, ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } })
+            probe.name(mut v, dk)
+            v.decorative()
+        }
+        let st = v.style(ui.Style { font, color: .Some(fg) })
+        zonda_ui.unbroken(mut v, "label", display_text, font, st)
+    }
+}
+
+priv fn view_timed_track_group(
+    mut v: ui.View<Msg>,
+    desk: zonda_ui.Desk,
+    track: TimedTrackGroup,
+    mut keys: KeyDisambiguator,
+    panel_room: f32,
+) {
+    let t = desk.theme
+    let rk = claim_track_keys(mut keys, track.track_id)
+
+    let kind_label = match track.kind {
+        .Video => desk.say("timeline-track-video")
+        .Overlay => desk.say("timeline-track-overlay")
+        .Caption => desk.say("timeline-track-captions")
+    }
+
+    let toggle_tip = desk.say_about(
+        if track.is_collapsed { "layers-page-expand-tooltip" } else { "layers-page-collapse-tooltip" },
+        "name",
+        track.name,
+    )
+
+    v.col(rk.group, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        probe.name(mut v, rk.group)
+
+        // Track header row
+        v.row(rk.header, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween, gap: NAME_GAP, style: v.style(ui.Style { pad: ui.Insets { left: ROW_INSET, right: 8.0 } }) }) { mut v =>
+            probe.name(mut v, rk.header)
+
+            let toggle_glyph = if track.is_collapsed { ">" } else { "v" }
+            let toggle_look = zonda_ui.pressable(ui.Color.clear(), t.bg_surface_hover, t, ui.Insets.all(0.0))
+            v.row(rk.toggle, ui.Box { w: .Fixed { pt: TOGGLE_W }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center, style: v.style(toggle_look) }) { mut v =>
+                v.on_click(Msg.ToggleCollapsed(track.track_id.clone()))
+                probe.name(mut v, rk.toggle)
+                probe.note(mut v, .Role, "button")
+                probe.note(mut v, .Label, toggle_tip)
+                probe.note(mut v, .Help, toggle_tip)
+                probe.note(mut v, .Description, toggle_tip)
+                let glyph_font = kit.mono_tabular(11.0)
+                let glyph_st = v.style(ui.Style { font: glyph_font, color: .Some(t.text_secondary) })
+                zonda_ui.unbroken(mut v, "glyph", toggle_glyph, glyph_font, glyph_st)
+            }
+
+            let kind_font = kit.sans(11.0, ui.FACE_MEDIUM)
+            let kind_w = std.f32.ceil(v.measure_text(kind_label, kind_font))
+            let name_room = std.num.max<f32>(panel_room - NAME_X - 8.0 - NAME_GAP - kind_w, 20.0)
+            let name_color = if track.visible { t.text_primary } else { t.text_muted }
+            // As wide as there is room, so that the name starts right after the toggle.
+            let name_font = kit.sans(12.0, ui.FACE_SEMIBOLD)
+            let shown_name = zonda_ui.cut(mut v, track.name, name_font, name_room)
+            v.text_box("name", shown_name, .Fill, .Hug, v.style(ui.Style { font: name_font, color: .Some(name_color) }))
+            if shown_name != track.name { probe.note(mut v, .Label, track.name) }
+            let kind_st = v.style(ui.Style { font: kind_font, color: .Some(t.text_muted) })
+            zonda_ui.unbroken(mut v, "kind", kind_label, kind_font, kind_st)
+        }
+
+        if !track.is_collapsed {
+            v.col(rk.clips, ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets { top: 4.0 } }) }) { mut v =>
+                probe.name(mut v, rk.clips)
+                if track.clips.is_empty() {
+                    view_empty_line(mut v, rk.empty, desk.say("timeline-lane-empty"), NAME_X, t)
+                } else {
+                    for clip in track.clips {
+                        let clip_key = keys.claim(layer_clip_item_key(clip.track_id, clip.clip_id))
+                        let row_bg = if clip.is_selected { t.bg_surface_raised } else { t.bg_surface }
+                        let clip_look = zonda_ui.pressable(row_bg, t.bg_surface_hover, t, ui.Insets { left: NAME_X, right: 8.0 })
+                        v.row(clip_key, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, align: .Center, style: v.style(clip_look) }) { mut v =>
+                            v.on_click(Msg.SelectTimedClip { track_id: clip.track_id.clone(), clip_id: clip.clip_id.clone() })
+                            probe.name(mut v, clip_key)
+                            probe.note(mut v, .Role, "listitem")
+                            probe.note(mut v, .Label, clip.name)
+                            let sel_flags: u8 = if clip.is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+                            v.describe(sel_flags, "")
+                            let clip_room = std.num.max<f32>(panel_room - NAME_X - 8.0, 20.0)
+                            zonda_ui.line(mut v, "name", clip.name, kit.sans(11.0, ui.FACE_SEMIBOLD), t.text_primary, clip_room)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

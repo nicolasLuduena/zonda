@@ -1,15 +1,278 @@
-/// Layers of the page or clip that is open: reorder, rename, hide, lock.
-/// Not built yet (U2). README.md, "Panels", says how to fill this in.
+/// Layers sidebar panel (U2): state machine, container collapse/reconcile,
+/// bidirectional page/layer selection, and daemon transaction dispatch for
+/// visibility, lock, and stacking-order reorder.
+/// Ported from `crates/zonda-ui/src/shell.rs` (Layers handlers).
 namespace zonda_ui.panels.layers
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_TOGGLE_VISIBILITY: str = "layers-toggle-visibility"
+priv const TAG_TOGGLE_LOCK: str = "layers-toggle-lock"
+priv const TAG_REORDER: str = "layers-reorder"
+priv const TAG_INSERT_SHAPE: str = "layers-insert-shape"
 
-@derive(Copy)
-pub enum Msg { Nothing }
+/// Private state owned by the Layers sidebar panel.
+pub struct State {
+    pub panel: LayersPanelState = LayersPanelState.new()
+    last_deliverable_id: Option<str> = .None
+    last_composition_id: Option<str> = .None
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "layers", "U2", desk) }
+/// Messages produced by the Layers sidebar widgets.
+pub enum Msg {
+    ToggleCollapsed(str)
+    SelectPage(str)
+    SelectLayer { page_id: str, layer_id: str }
+    SelectTimedClip { track_id: str, clip_id: str }
+    ToggleVisibility(LayerTarget)
+    ToggleLock(LayerTarget)
+    Reorder { target: LayerTarget, direction: LayerReorderDirection }
+    /// Sent by the Command Palette.
+    InsertShape(QuickShapePreset)
+}
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+/// Handles a panel message from the Layers sidebar.
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .ToggleCollapsed(container_id) => {
+            let _ = s.panel.toggle_collapsed(container_id)
+        }
+        .SelectPage(page_id) => select_layer_page_from_tree(page_id, desk, mut out)
+        .SelectLayer { page_id, layer_id } => select_layer_from_tree(page_id, layer_id, desk, mut out)
+        .SelectTimedClip { track_id, clip_id } => {
+            out.ask(.SelectTimelineClip { track_id: track_id.clone(), clip_id: clip_id.clone() })
+        }
+        .ToggleVisibility(target) => trigger_toggle_layer_visibility(target, desk, mut out)
+        .ToggleLock(target) => trigger_toggle_layer_lock(target, desk, mut out)
+        .Reorder { target, direction } => trigger_reorder_layer(target, direction, desk, mut out)
+        .InsertShape(preset) => trigger_insert_quick_shape(preset, desk, mut out)
+    }
+}
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+/// Handles broadcasts and daemon answers delivered by the shell.
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.panel.reset()
+            s.last_deliverable_id = desk.deliverable_id()
+            s.last_composition_id = desk.active_composition_id()
+        }
+        .SelectionChanged => {
+            let cur_deliv = desk.deliverable_id()
+            let cur_comp = desk.active_composition_id()
+            if cur_deliv != s.last_deliverable_id || cur_comp != s.last_composition_id {
+                s.panel.reset()
+                s.last_deliverable_id = cur_deliv
+                s.last_composition_id = cur_comp
+            }
+            reconcile_panel_and_selection(mut s, desk, mut out)
+        }
+        .Connected | .Synced { .. } | .EventsMissed => {
+            let cur_deliv = desk.deliverable_id()
+            let cur_comp = desk.active_composition_id()
+            if cur_deliv != s.last_deliverable_id || cur_comp != s.last_composition_id {
+                s.panel.reset()
+                s.last_deliverable_id = cur_deliv
+                s.last_composition_id = cur_comp
+            }
+            reconcile_panel_and_selection(mut s, desk, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Switches to `page_id` on the active static composition, clearing any selected layer
+/// and dismissing any active inpaint mask overlay (matching `select_layer_page_from_tree`).
+priv fn select_layer_page_from_tree(page_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    if desk.over_canvas == .Some(.Mask) && desk.overlay is .None {
+        out.ask(.Close)
+    }
+    out.ask(.SelectLayer(.None))
+    out.ask(.SelectComposition { id: .Some(comp_id), page_id: .Some(page_id.clone()) })
+}
+
+/// Selects a static `Layer` from the tree, switching pages if necessary and enforcing
+/// visibility/lock/transform validity (matching `select_layer_from_tree` in `shell.rs`).
+priv fn select_layer_from_tree(page_id: str, layer_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return }
+    let .Static { pages } = comp.body else { return }
+
+    let current_page_id: Option<str> = if desk.page_id is .Some(pid) {
+        let exists = for p in pages { if p.id == pid { break true } } else { false }
+        if exists { .Some(pid.clone()) } else if !pages.is_empty() { .Some(pages[0].id.clone()) } else { .None }
+    } else if !pages.is_empty() {
+        .Some(pages[0].id.clone())
+    } else {
+        .None
+    }
+
+    let switching_page = current_page_id != .Some(page_id.clone())
+    if desk.over_canvas == .Some(.Mask)
+        && desk.overlay is .None
+        && (switching_page || desk.layout.selection.selected_layer_id != .Some(layer_id.clone()))
+    {
+        out.ask(.Close)
+    }
+
+    if switching_page {
+        out.ask(.SelectLayer(.None))
+        out.ask(.SelectComposition { id: .Some(comp_id.clone()), page_id: .Some(page_id.clone()) })
+    }
+
+    let target_page: Option<zonda.doc.Page> = .None
+    for p in pages {
+        if p.id == page_id {
+            target_page = .Some(p.clone())
+            break
+        }
+    }
+    let .Some(page) = target_page else { return }
+
+    let visible_and_unlocked = for l in page.layers {
+        if l.id == layer_id { break l.visible && !l.locked }
+    } else {
+        false
+    }
+    if visible_and_unlocked {
+        out.ask(.SelectLayer(select_static_layer_on_page(page, layer_id)))
+    }
+}
+
+priv fn trigger_toggle_layer_visibility(
+    target: LayerTarget,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let tx_label = desk.say("layers-tx-toggle-visibility")
+    let built = try build_toggle_layer_visibility_transaction(m.project, target, tx_label)
+    match move built {
+        .Ok(tx) => dispatch_layer_tx(TAG_TOGGLE_VISIBILITY, tx, desk, mut out)
+        .Err(err) => show_layer_action_error(err, desk, mut out)
+    }
+}
+
+priv fn trigger_toggle_layer_lock(
+    target: LayerTarget,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let tx_label = desk.say("layers-tx-toggle-lock")
+    let built = try build_toggle_layer_lock_transaction(m.project, target, tx_label)
+    match move built {
+        .Ok(tx) => dispatch_layer_tx(TAG_TOGGLE_LOCK, tx, desk, mut out)
+        .Err(err) => show_layer_action_error(err, desk, mut out)
+    }
+}
+
+priv fn trigger_reorder_layer(
+    target: LayerTarget,
+    direction: LayerReorderDirection,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let tx_label = desk.say("layers-tx-reorder")
+    let built = try build_reorder_layer_transaction(m.project, target, direction, tx_label)
+    match move built {
+        .Ok(tx) => dispatch_layer_tx(TAG_REORDER, tx, desk, mut out)
+        .Err(.LayerLocked { .. } | .ReorderOutOfBounds { .. }) => {}
+        .Err(err) => show_layer_action_error(err, desk, mut out)
+    }
+}
+
+/// Inserts a shape on the active page, or at the playhead of a timed composition (matching
+/// `trigger_insert_shape_layer`, which shows a refusal without the "edit failed" words around it).
+priv fn trigger_insert_quick_shape(
+    preset: QuickShapePreset,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let .Some(comp_id) = desk.active_composition_id() else { return }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else { return }
+    let layer_name = desk.say(preset.title_key())
+    let tx_label = desk.say("layers-tx-insert-shape")
+    let built = match comp.body {
+        .Static { pages } if !pages.is_empty() => {
+            let pid = pages[0].id.clone()
+            if desk.page_id is .Some(sel) {
+                for p in pages {
+                    if p.id == sel { pid = p.id.clone(); break }
+                }
+            }
+            try build_insert_shape_layer_transaction(m.project, comp_id, pid, preset, layer_name, tx_label)
+        }
+        _ => try build_insert_timed_shape_transaction(m.project, comp_id, preset, desk.playhead, layer_name, tx_label)
+    }
+    match move built {
+        .Ok(tx) => dispatch_layer_tx(TAG_INSERT_SHAPE, tx, desk, mut out)
+        .Err(err) => out.ask(.Say(localize_layer_tree_action_error(desk.i18n, err)))
+    }
+}
+
+priv fn dispatch_layer_tx(
+    tag: str,
+    tx: zonda.proto.Transaction,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let encoded = try tx.to_json_pretty()
+    match move encoded {
+        .Ok(tx_json) => out.ask(.Edit { tag: tag.clone(), transaction: move tx_json })
+        .Err(err) => show_layer_action_error(.Protocol { reason: err.message() }, desk, mut out)
+    }
+}
+
+priv fn show_layer_action_error(err: LayerTreeActionError, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let reason = localize_layer_tree_action_error(desk.i18n, err)
+    out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
+}
+
+priv fn reconcile_panel_and_selection(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else {
+        s.panel.reset()
+        return
+    }
+    let active_comp = desk.active_composition_id()
+    s.panel.reconcile_with_project(m.project, active_comp)
+
+    // Clear stale, hidden, or locked static layer selection (matching `CanvasManipulationState::sync_with_page`).
+    let .Some(sel_id) = desk.layout.selection.selected_layer_id else { return }
+    let .Some(comp_id) = active_comp else {
+        out.ask(.SelectLayer(.None))
+        return
+    }
+    let .Some(comp) = m.project.compositions.get_view(comp_id) else {
+        out.ask(.SelectLayer(.None))
+        return
+    }
+    let .Static { pages } = comp.body else {
+        // A timed composition has clips, not layers.
+        out.ask(.SelectLayer(.None))
+        return
+    }
+    if pages.is_empty() {
+        out.ask(.SelectLayer(.None))
+        return
+    }
+    let active_page = pages[0]
+    if desk.page_id is .Some(pid) {
+        for p in pages {
+            if p.id == pid {
+                active_page = p
+                break
+            }
+        }
+    }
+    let valid = for l in active_page.layers {
+        if l.id == sel_id { break l.visible && !l.locked }
+    } else {
+        false
+    }
+    if !valid {
+        out.ask(.SelectLayer(.None))
+    }
+}
