@@ -5,8 +5,8 @@ const RUST_PATHS: str = r"
 Blood /v1/health
 Blood /v1/shutdown
 Blood /v1/ws
-Rust /v1/commands
-Rust /v1/projects
+Blood /v1/commands
+Blood /v1/projects
 Rust /v1/projects/new
 Rust /v1/projects/open
 Rust /v1/projects/snapshot
@@ -56,10 +56,10 @@ Rust /v1/exports/start
 Rust /v1/exports/list
 Rust /v1/exports/get
 Rust /v1/exports/cancel
-Rust /v1/secrets
-Rust /v1/secrets/set
-Rust /v1/secrets/check
-Rust /v1/secrets/delete
+Blood /v1/secrets
+Blood /v1/secrets/set
+Blood /v1/secrets/check
+Blood /v1/secrets/delete
 Rust /v1/media-jobs/start
 Rust /v1/media-jobs/image-gen
 Rust /v1/media-jobs/matte-segment
@@ -100,7 +100,8 @@ test "a left-out group has words for its answer, and reads are paths of their gr
 test "a request writes unless its method or its group says otherwise" {
     assert projects().writes(.Post, "/v1/projects/tx")
     assert !projects().writes(.Post, "/v1/projects/snapshot")
-    assert !projects().writes(.Get, "/v1/projects")
+    assert !projects_list().writes(.Get, "/v1/projects")
+    assert !commands().writes(.Get, "/v1/commands")
     assert chats().writes(.Post, "/v1/chats/something-new")
 }
 
@@ -120,23 +121,61 @@ test "the event feed takes one parameter and refuses others" {
 }
 
 fn asked(method: http.Method, path: str) -> Request {
+    asked_with_query(method, path, "")
+}
+
+fn asked_with_query(method: http.Method, path: str, query: str) -> Request {
     let none = std.bytes.Bytes.new()
-    Request { method, method_text: "", target: path.clone(), path: path.clone(), query: "", headers: none, socket_key: "", body: std.bytes.Bytes.new() }
+    let target = if query == "" { path.clone() } else { "${path}?${query}" }
+    Request { method, method_text: "", target, path: path.clone(), query: query.clone(), headers: none, socket_key: "", body: std.bytes.Bytes.new() }
 }
 
 test "health names this daemon, and only a request to stop stops it" {
-    let up = Facts { pid: 41, stopping: false }
-    let health = answer("daemon", asked(.Get, "/v1/health"), up)
-    assert health.status == 200
-    assert health.body == "{\"status\":\"ok\",\"pid\":41,\"protocol_version\":1}"
-    assert !health.stops
-    assert answer("daemon", asked(.Get, "/v1/health"), Facts { stopping: true, ..up }).body.contains("shutting_down")
-    let stop = answer("daemon", asked(.Post, "/v1/shutdown"), up)
-    assert stop.body == "{\"status\":\"shutting_down\"}"
-    assert stop.stops
-    let wrong = answer("daemon", asked(.Get, "/v1/shutdown"), up)
-    assert wrong.status == 405
-    assert !wrong.stops
+    provide { std.sys.Clock.Fixed, std.sys.Fs.Empty } {
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let up = Facts { pid: 41, stopping: false }
+        let health = answer("daemon", asked(.Get, "/v1/health"), up, lock)
+        assert health.status == 200
+        assert health.body == "{\"status\":\"ok\",\"pid\":41,\"protocol_version\":1}"
+        assert !health.stops
+        assert answer("daemon", asked(.Get, "/v1/health"), Facts { pid: 41, stopping: true }, lock).body.contains("shutting_down")
+        let stop = answer("daemon", asked(.Post, "/v1/shutdown"), up, lock)
+        assert stop.body == "{\"status\":\"shutting_down\"}"
+        assert stop.stops
+        let wrong = answer("daemon", asked(.Get, "/v1/shutdown"), up, lock)
+        assert wrong.status == 405
+        assert !wrong.stops
+    }
+}
+
+test "GET /v1/projects and GET /v1/commands are owned and answered directly by Blood without Rust" {
+    provide { std.sys.Host } {
+        let lines = routes()
+        let .Some(ci) = find_route(lines, "/v1/commands") else { assert false; return }
+        let .Some(pi) = find_route(lines, "/v1/projects") else { assert false; return }
+        assert lines[ci].owner == .Blood
+        assert lines[pi].owner == .Blood
+        assert lines[ci].group.name == "commands"
+        assert lines[pi].group.name == "projects_list"
+
+        let td = std.test.TempDir.with_prefix("zondad_blood_direct_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+
+        let proj_reply = answer("projects_list", asked(.Get, "/v1/projects"), Facts { pid: 7, stopping: false, config_dir: cfg.clone() }, lock)
+        assert proj_reply.status == 200
+        assert proj_reply.body == "{\"schema_version\":1,\"projects\":[]}"
+
+        let cmd_reply = answer("commands", asked(.Get, "/v1/commands"), Facts { pid: 7, stopping: false, config_dir: cfg }, lock)
+        assert cmd_reply.status == 200
+        assert cmd_reply.body.contains("\"schema_version\":1")
+        assert cmd_reply.body.contains("\"project.create\"")
+        assert cmd_reply.body.contains("\"platform_preset.apply.9-16\"")
+        assert !cmd_reply.body.contains("\"brand_kit.apply\"")
+    }
 }
 
 test "an error has the Rust daemon's shape" {

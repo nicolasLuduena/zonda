@@ -1,0 +1,446 @@
+/// Pure Time Travel Snapshot types, validation, formatting, localization, and JSON codecs.
+/// Mirrors `crates/zonda-ui/src/time_travel.rs` and the snapshot DTOs in `crates/zonda-ui/src/daemon.rs`.
+namespace zonda_ui.panels.time_travel
+
+/// Maximum UTF-8 byte length accepted for a user-named Time Travel Snapshot label.
+pub const MAX_CHECKPOINT_LABEL_BYTES: u64 = 256
+
+/// Initial number of snapshot rows rendered in the Time Travel drawer before progressive expansion.
+pub const INITIAL_DRAWER_VISIBLE_SNAPSHOTS: u64 = 50
+
+/// Stable UI element key for the named checkpoint input field inside the Time Travel drawer.
+pub const TIME_TRAVEL_LABEL_INPUT_KEY: str = "time-travel-label-input"
+
+priv const MAX_SNAPSHOT_ID_BYTES: u64 = 128
+priv const HEADLESS_DETERMINISTIC_TIMESTAMP: str = "2026-12-15 00:00 UTC"
+
+/// Origin classification of a Time Travel Snapshot in `.zonda/history.db`.
+@derive(Copy, Eq, Hash, Show)
+pub enum TimeTravelSnapshotKind {
+    Named
+    Auto
+}
+
+/// Metadata describing one persisted Time Travel Snapshot returned by the daemon.
+@derive(Eq, Show)
+pub struct TimeTravelSnapshot {
+    pub snapshot_id: str
+    pub label: str
+    pub kind: TimeTravelSnapshotKind
+    pub created_at: str
+    pub revision: u64
+    pub uncompressed_bytes: u64
+    pub compressed_bytes: u64
+    pub payload_sha256: str
+}
+
+/// Response returned by `POST /v1/projects/snapshots/list`.
+@derive(Eq, Show)
+pub struct SnapshotListResponse {
+    pub project_dir: str
+    pub snapshots: Vec<TimeTravelSnapshot>
+}
+
+/// Response returned by `POST /v1/projects/snapshots/create`.
+@derive(Eq, Show)
+pub struct SnapshotCreateResponse {
+    pub project_dir: str
+    pub snapshot: TimeTravelSnapshot
+}
+
+/// Filter mode for the Time Travel Snapshot drawer list.
+@derive(Copy, Eq, Hash, Show)
+pub enum SnapshotFilter {
+    All
+    Named
+    Auto
+}
+
+/// Returns whether `kind` passes this filter.
+pub fn SnapshotFilter.matches(f: SnapshotFilter, kind: TimeTravelSnapshotKind) -> bool {
+    match f {
+        .All => true
+        .Named => kind == .Named
+        .Auto => kind == .Auto
+    }
+}
+
+/// Pre-formatted, localized view model for one Time Travel Snapshot row in the drawer.
+@derive(Eq, Show)
+pub struct SnapshotRowView {
+    pub snapshot_id: str
+    pub label: str
+    pub kind: TimeTravelSnapshotKind
+    pub kind_badge: str
+    pub revision_badge: str
+    pub timestamp_display: str
+    pub timestamp_exact: str
+    pub size_summary: str
+}
+
+priv fn parse_snapshot_kind_str(text: str) -> Result<TimeTravelSnapshotKind, str> {
+    match text {
+        "named" => .Ok(.Named)
+        "auto" => .Ok(.Auto)
+        _ => .Err("unknown snapshot kind: $text")
+    }
+}
+
+/// Strictly decodes a `TimeTravelSnapshot` object (`deny_unknown_fields`).
+pub fn parse_snapshot_cursor(cur: std.json.Cursor) -> Result<TimeTravelSnapshot, str> {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid snapshot JSON") }
+    if !(kind is .Object) { return .Err("snapshot must be a JSON object") }
+    let snapshot_id: Option<str> = .None
+    let label: Option<str> = .None
+    let snap_kind: Option<TimeTravelSnapshotKind> = .None
+    let created_at: Option<str> = .None
+    let revision: Option<u64> = .None
+    let uncompressed_bytes: Option<u64> = .None
+    let compressed_bytes: Option<u64> = .None
+    let payload_sha256: Option<str> = .None
+    let iter = cur
+    loop {
+        let next = try { iter.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed snapshot object") }
+        let .Some(f) = next else { break }
+        if f.key_eq("snapshot_id") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid snapshot_id") }
+            snapshot_id = .Some(v)
+        } else if f.key_eq("label") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid label") }
+            label = .Some(v)
+        } else if f.key_eq("kind") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid kind") }
+            match parse_snapshot_kind_str(v) {
+                .Ok(k) => snap_kind = .Some(k)
+                .Err(e) => return .Err(e)
+            }
+        } else if f.key_eq("created_at") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid created_at") }
+            created_at = .Some(v)
+        } else if f.key_eq("revision") {
+            let v = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err("invalid revision") }
+            revision = .Some(v)
+        } else if f.key_eq("uncompressed_bytes") {
+            let v = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err("invalid uncompressed_bytes") }
+            uncompressed_bytes = .Some(v)
+        } else if f.key_eq("compressed_bytes") {
+            let v = try { f.value.as_u64()? } catch { std.json.Bad { .. } => return .Err("invalid compressed_bytes") }
+            compressed_bytes = .Some(v)
+        } else if f.key_eq("payload_sha256") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid payload_sha256") }
+            payload_sha256 = .Some(v)
+        } else {
+            return .Err("unknown field in snapshot")
+        }
+    }
+    let .Some(id) = snapshot_id else { return .Err("snapshot missing snapshot_id") }
+    let .Some(lbl) = label else { return .Err("snapshot missing label") }
+    let .Some(sk) = snap_kind else { return .Err("snapshot missing kind") }
+    let .Some(ca) = created_at else { return .Err("snapshot missing created_at") }
+    let .Some(rev) = revision else { return .Err("snapshot missing revision") }
+    let .Some(ub) = uncompressed_bytes else { return .Err("snapshot missing uncompressed_bytes") }
+    let .Some(cb) = compressed_bytes else { return .Err("snapshot missing compressed_bytes") }
+    let .Some(sha) = payload_sha256 else { return .Err("snapshot missing payload_sha256") }
+    .Ok(TimeTravelSnapshot {
+        snapshot_id: id,
+        label: lbl,
+        kind: sk,
+        created_at: ca,
+        revision: rev,
+        uncompressed_bytes: ub,
+        compressed_bytes: cb,
+        payload_sha256: sha,
+    })
+}
+
+/// Strictly decodes `POST /v1/projects/snapshots/list` response (`deny_unknown_fields`).
+pub fn parse_snapshot_list_response(raw_json: str) -> Result<SnapshotListResponse, str> {
+    let cur = std.json.Cursor.new(raw_json)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid snapshot list JSON") }
+    if !(kind is .Object) { return .Err("snapshot list response must be a JSON object") }
+    let project_dir: Option<str> = .None
+    let snapshots: Option<Vec<TimeTravelSnapshot>> = .None
+    let iter = cur
+    loop {
+        let next = try { iter.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed snapshot list response") }
+        let .Some(f) = next else { break }
+        if f.key_eq("project_dir") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid project_dir") }
+            project_dir = .Some(v)
+        } else if f.key_eq("snapshots") {
+            let ak = try { f.value.kind()? } catch { std.json.Bad { .. } => return .Err("invalid snapshots") }
+            if !(ak is .Array) { return .Err("snapshots must be a JSON array") }
+            let list: Vec<TimeTravelSnapshot> = []
+            let aiter = f.value
+            loop {
+                let elem = try { aiter.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed snapshots array") }
+                let .Some(el) = elem else { break }
+                match parse_snapshot_cursor(el) {
+                    .Ok(snap) => list.push(move snap)
+                    .Err(e) => return .Err(e)
+                }
+            }
+            snapshots = .Some(move list)
+        } else {
+            return .Err("unknown field in snapshot list response")
+        }
+    }
+    let .Some(pd) = project_dir else { return .Err("snapshot list response missing project_dir") }
+    let .Some(snaps) = move snapshots else { return .Err("snapshot list response missing snapshots") }
+    .Ok(SnapshotListResponse { project_dir: pd, snapshots: move snaps })
+}
+
+/// Strictly decodes `POST /v1/projects/snapshots/create` response (`deny_unknown_fields`).
+pub fn parse_snapshot_create_response(raw_json: str) -> Result<SnapshotCreateResponse, str> {
+    let cur = std.json.Cursor.new(raw_json)
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid snapshot create JSON") }
+    if !(kind is .Object) { return .Err("snapshot create response must be a JSON object") }
+    let project_dir: Option<str> = .None
+    let snapshot: Option<TimeTravelSnapshot> = .None
+    let iter = cur
+    loop {
+        let next = try { iter.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed snapshot create response") }
+        let .Some(f) = next else { break }
+        if f.key_eq("project_dir") {
+            let v = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid project_dir") }
+            project_dir = .Some(v)
+        } else if f.key_eq("snapshot") {
+            match parse_snapshot_cursor(f.value) {
+                .Ok(snap) => snapshot = .Some(move snap)
+                .Err(e) => return .Err(e)
+            }
+        } else {
+            return .Err("unknown field in snapshot create response")
+        }
+    }
+    let .Some(pd) = project_dir else { return .Err("snapshot create response missing project_dir") }
+    let .Some(snap) = move snapshot else { return .Err("snapshot create response missing snapshot") }
+    .Ok(SnapshotCreateResponse { project_dir: pd, snapshot: move snap })
+}
+
+/// True when `raw` contains any Unicode `Cc` control character (`U+0000..=U+001F` or `U+007F..=U+009F`),
+/// matching Rust's `char::is_control`.
+pub fn has_control_char(raw: str) -> bool {
+    let at: u64 = 0
+    while at < raw.len() {
+        let d = std.text.decode_char(raw, at)
+        let cp: u32 = d.c
+        if cp <= 0x1Fu32 || (cp >= 0x7Fu32 && cp <= 0x9Fu32) {
+            return true
+        }
+        at += d.len
+    }
+    false
+}
+
+/// Returns the Fluent `.ftl` error key when `raw` is not a valid checkpoint label, or `.None`
+/// when valid.
+pub fn checkpoint_label_error_key(raw: str) -> Option<str> {
+    if has_control_char(raw) {
+        return .Some("time-travel-err-label-control")
+    }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Some("time-travel-err-label-empty")
+    }
+    if trimmed.len() > MAX_CHECKPOINT_LABEL_BYTES {
+        return .Some("time-travel-err-label-too-long")
+    }
+    .None
+}
+
+/// Returns the Fluent `.ftl` error key when `raw` is not a valid snapshot identifier, or `.None`
+/// when valid.
+pub fn snapshot_id_error_key(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > MAX_SNAPSHOT_ID_BYTES {
+        return .Some("time-travel-err-id-bounds")
+    }
+    if raw.contains("..") || raw.starts_with(".") {
+        return .Some("time-travel-err-id-traversal")
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok { return .Some("time-travel-err-id-charset") }
+    }
+    .None
+}
+
+/// Maps known internal client-side error sentinels into localized Fluent messages so English
+/// client validation/precondition text never leaks into non-English UI banners.
+pub fn localize_client_error_reason(catalog: zonda.i18n.Catalog, reason: str) -> str {
+    let trimmed = reason.trim()
+    let stripped = if trimmed.starts_with("mirror diff application error:") {
+        trimmed["mirror diff application error:".len()..].trim()
+    } else if trimmed.starts_with("mirror diff apply failed:") {
+        trimmed["mirror diff apply failed:".len()..].trim()
+    } else {
+        trimmed
+    }
+    let key: Option<str> = match stripped {
+        "no active project" | "no active project mirror" | "time-travel-err-no-active-project" =>
+            .Some("time-travel-err-no-active-project")
+        "skills-err-disconnected" => .Some("skills-err-disconnected")
+        "transcript-err-stale-project" => .Some("transcript-err-stale-project")
+        "transcript cut resolved to zero removable timeline ranges" | "transcript-err-no-removable-ranges" =>
+            .Some("transcript-err-no-removable-ranges")
+        "checkpoint label cannot contain control characters" | "time-travel-err-label-control" =>
+            .Some("time-travel-err-label-control")
+        "checkpoint label cannot be empty" | "time-travel-err-label-empty" =>
+            .Some("time-travel-err-label-empty")
+        "checkpoint label exceeds 256 UTF-8 bytes" | "time-travel-err-label-too-long" =>
+            .Some("time-travel-err-label-too-long")
+        "snapshot_id must be non-empty and within length bounds" | "time-travel-err-id-bounds" =>
+            .Some("time-travel-err-id-bounds")
+        "snapshot_id cannot contain path traversal segments" | "time-travel-err-id-traversal" =>
+            .Some("time-travel-err-id-traversal")
+        "snapshot_id must contain only ASCII letters, digits, '-', '_', or '.'" | "time-travel-err-id-charset" =>
+            .Some("time-travel-err-id-charset")
+        _ => .None
+    }
+    match key {
+        .Some(ftl_key) => catalog.format_key(ftl_key, zonda.i18n.Args.new())
+        .None => reason.clone()
+    }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_ascii_date(s: str) -> bool {
+    s.len() == 10
+        && is_ascii_digit(s.byte(0))
+        && is_ascii_digit(s.byte(1))
+        && is_ascii_digit(s.byte(2))
+        && is_ascii_digit(s.byte(3))
+        && s.byte(4) == '-'
+        && is_ascii_digit(s.byte(5))
+        && is_ascii_digit(s.byte(6))
+        && s.byte(7) == '-'
+        && is_ascii_digit(s.byte(8))
+        && is_ascii_digit(s.byte(9))
+}
+
+priv fn is_ascii_hms(s: str) -> bool {
+    s.len() == 8
+        && is_ascii_digit(s.byte(0))
+        && is_ascii_digit(s.byte(1))
+        && s.byte(2) == ':'
+        && is_ascii_digit(s.byte(3))
+        && is_ascii_digit(s.byte(4))
+        && s.byte(5) == ':'
+        && is_ascii_digit(s.byte(6))
+        && is_ascii_digit(s.byte(7))
+}
+
+priv fn is_ascii_tz_offset(s: str) -> bool {
+    s.len() == 6
+        && (s.byte(0) == '+' || s.byte(0) == '-')
+        && is_ascii_digit(s.byte(1))
+        && is_ascii_digit(s.byte(2))
+        && s.byte(3) == ':'
+        && is_ascii_digit(s.byte(4))
+        && is_ascii_digit(s.byte(5))
+}
+
+priv fn find_separator_t(s: str) -> Option<u64> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == 'T' { return .Some(i) }
+    }
+    for i in 0u64..s.len() {
+        if s.byte(i) == 't' { return .Some(i) }
+    }
+    .None
+}
+
+/// Formats an RFC 3339 timestamp (e.g. `"2026-12-15T14:30:45Z"` or `"2026-12-15T14:30:45-03:00"`)
+/// into a clean display string, preserving non-UTC timezone offsets verbatim.
+pub fn format_snapshot_timestamp(raw_rfc3339: str) -> str {
+    let trimmed = raw_rfc3339.trim()
+    if trimmed.is_empty() { return "--" }
+    let .Some(sep) = find_separator_t(trimmed) else { return trimmed.clone() }
+    let date_part = "${trimmed[..sep]}"
+    let rest = "${trimmed[sep + 1..]}"
+    if !is_ascii_date(date_part) { return trimmed.clone() }
+    if rest.len() < 8 { return trimmed.clone() }
+    let time_core = "${rest[..8]}"
+    if !is_ascii_hms(time_core) { return trimmed.clone() }
+    let after_hms = "${rest[8..]}"
+    let tz_part = if after_hms.starts_with(".") {
+        let after_dot = "${after_hms[1..]}"
+        let frac_len: u64 = 0
+        while frac_len < after_dot.len() && is_ascii_digit(after_dot.byte(frac_len)) {
+            frac_len += 1
+        }
+        if frac_len == 0 { return trimmed.clone() }
+        "${after_dot[frac_len..]}"
+    } else {
+        after_hms
+    }
+    match tz_part {
+        "Z" | "z" | "+00:00" | "-00:00" => "$date_part $time_core UTC"
+        _ => if is_ascii_tz_offset(tz_part) { "$date_part $time_core $tz_part" } else { trimmed.clone() }
+    }
+}
+
+/// Formats a snapshot timestamp for UI display, substituting a fixed token in headless mode so
+/// pixel goldens remain deterministic across runs while exact timestamps stay in metadata.
+pub fn display_snapshot_timestamp(raw_rfc3339: str, headless: bool) -> str {
+    if headless { HEADLESS_DETERMINISTIC_TIMESTAMP.clone() } else { format_snapshot_timestamp(raw_rfc3339) }
+}
+
+/// Formats a non-negative `f64` with one decimal place (e.g. `18.0`, `2.0`, `1.5`),
+/// matching Rust's `format!("{v:.1}")`.
+priv fn format_one_decimal(v: f64) -> str {
+    let tenths = (v * 10.0).round().to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+/// Formats uncompressed snapshot payload size using concise binary units (`B`, `KB`, `MB`).
+pub fn format_snapshot_size(uncompressed_bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    if uncompressed_bytes < kib {
+        "$uncompressed_bytes B"
+    } else if uncompressed_bytes < mib {
+        let kb = uncompressed_bytes.to_f64() / kib.to_f64()
+        "${format_one_decimal(kb)} KB"
+    } else {
+        let mb = uncompressed_bytes.to_f64() / mib.to_f64()
+        "${format_one_decimal(mb)} MB"
+    }
+}
+
+/// Builds a localized `SnapshotRowView` for one `.zonda/history.db` snapshot entry.
+pub fn build_snapshot_summary(
+    catalog: zonda.i18n.Catalog,
+    snapshot: TimeTravelSnapshot,
+    headless: bool,
+) -> SnapshotRowView {
+    let kind_key = match snapshot.kind {
+        .Named => "time-travel-kind-named"
+        .Auto => "time-travel-kind-auto"
+    }
+    let kind_badge = catalog.format_key(kind_key, zonda.i18n.Args.new())
+
+    let rev_args = zonda.i18n.Args.new()
+    rev_args.text("rev", "${snapshot.revision}")
+    let revision_badge = catalog.format_key("shell-revision-badge", rev_args)
+
+    let timestamp_exact = format_snapshot_timestamp(snapshot.created_at)
+    let timestamp_display = display_snapshot_timestamp(snapshot.created_at, headless)
+    let size_summary = format_snapshot_size(snapshot.uncompressed_bytes)
+
+    SnapshotRowView {
+        snapshot_id: snapshot.snapshot_id.clone(),
+        label: snapshot.label.clone(),
+        kind: snapshot.kind,
+        kind_badge,
+        revision_badge,
+        timestamp_display,
+        timestamp_exact,
+        size_summary,
+    }
+}

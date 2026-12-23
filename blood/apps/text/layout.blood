@@ -1,0 +1,607 @@
+/// Turns styled text into placed glyphs, with the rules of the Rust `parley` crate for the options
+/// zonda-render uses: white space is kept, a line only ends where Unicode allows it, and line boxes
+/// are whole pixels.
+namespace text
+
+/// Maximum shaped glyph count permitted for a single text layer.
+pub const MAX_TEXT_GLYPHS: u64 = 16384
+/// Maximum wrapped line count permitted for a single text layer.
+pub const MAX_TEXT_LINES: u64 = 2048
+
+/// How a stretch of text is drawn. `brush` changes nothing here: it comes back with the glyphs, so
+/// that captions can tell their words apart.
+@derive(Copy, Eq, Show)
+pub struct Look { pub size: f32, pub weight: f32, pub brush: u32 = 0 }
+
+/// Bytes `from..to` of the text, which look different from the rest.
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64, pub look: Look }
+
+pub struct Paragraph {
+    /// What an error calls it.
+    pub kind: str = "text"
+    /// The families to try, in `Fonts.families`.
+    pub families: Vec<u64>
+    pub look: Look
+    /// Where they overlap, the last one counts.
+    pub spans: Vec<Span> = []
+    /// `lang[-Script][-REGION]`, or empty.
+    pub language: str = ""
+    pub width: Option<f32> = .None
+    pub align: zonda.doc.TextAlignment = .Start
+}
+
+@derive(Copy)
+struct Glyph { id: u32, x: f32, y: f32, advance: f32 }
+
+/// Characters that were shaped together, and their glyphs in drawing order.
+@derive(Copy)
+struct Cluster {
+    /// Characters `from..to`.
+    from: u64, to: u64
+    glyphs: u64, count: u64
+    advance: f32
+    starts_atom: bool
+    may_wrap: bool
+    newline: bool
+    /// Only white space, which may stick out of the line.
+    hangs: bool
+}
+
+/// How far a line reaches above and below its baseline.
+@derive(Copy)
+struct LineBox { over: f32, under: f32 }
+
+/// Clusters `from..to` in one font, size and direction.
+@derive(Copy)
+struct Run {
+    /// In `Fonts.instances`.
+    font: u64
+    size: f32, level: u8, from: u64, to: u64, box: LineBox
+}
+
+/// Bytes `start..end` of the text, drawn as clusters `from..to`.
+@derive(Copy)
+struct Line { start: u64, end: u64, from: u64, to: u64, baseline: f32 = 0.0, offset: f32 = 0.0, advance: f32 = 0.0, hanging: f32 = 0.0 }
+
+@derive(Copy)
+struct Styled { look: Look, box: LineBox }
+
+/// A text's lines and glyphs. It names fonts by their place in `Fonts.instances`, so it is only good
+/// until the next `lay_out`.
+pub struct Layout {
+    base_level: u8
+    /// The length of the text in bytes.
+    len: u64
+    chars: Vec<Char>
+    /// By `Char.style`. The first is the paragraph's own.
+    styles: Vec<Styled> = []
+    clusters: Vec<Cluster> = []
+    glyphs: Vec<Glyph> = []
+    runs: Vec<Run> = []
+    lines: Vec<Line> = []
+    /// How many glyphs are drawn, spaces included.
+    pub glyph_count: u64 = 0
+    /// The width of the text without the white space that ends its lines, and with it.
+    pub content: f32 = 0.0, pub full: f32 = 0.0
+    /// The size of the text box, as `compute_text_layout_bounds`. `height` is before its minimum of 1.
+    pub w: f32 = 0.0, pub h: f32 = 0.0, pub height: f32 = 0.0
+}
+
+/// A stretch of one line in one font and look.
+struct PlacedRun {
+    /// In `Layout.runs`.
+    run: u64
+    brush: u32
+    glyphs: Vec<Glyph>
+}
+
+fn lay_out(mut fonts: Fonts, text: str, p: Paragraph) -> Layout needs { TextFfi } fails { TextError } {
+    if fonts.instances.len() > MAX_INSTANCES { fonts.drop_instances() }
+    let a = analyse(if text == "" { " " } else { text })
+    let l = Layout { base_level: a.base_level, len: text.len(), chars: a.chars }
+    let looks = l.resolve_looks(p)
+    // For each look, its fonts, best first.
+    let orders: Vec<Vec<u64>> = []
+    for look in looks {
+        let order: Vec<u64> = []
+        for font in fonts.query(p.families.view_of(), look.weight) { order.push(fonts.instance(font, look.weight)) }
+        if order.is_empty() { fail TextError.InvalidTextLayer { reason: "no fonts" } }
+        l.styles.push(Styled { look, box: line_box(fonts.metrics(order[0], look.size)) })
+        orders.push(move order)
+    }
+    l.shape(fonts, orders, p.language)
+    l.break_lines(p.width)
+    if text == "" { l.lines[0].to = 0 }
+    l.align(p.align, p.width)
+    let i: u64 = 0
+    for line in l.lines {
+        i += 1
+        if i > MAX_TEXT_LINES { fail too_much("${p.kind} line count exceeds maximum supported limit (${MAX_TEXT_LINES})") }
+        let c = line.from
+        while c < line.to { l.glyph_count += l.clusters[c].count; c += 1 }
+        if l.glyph_count > MAX_TEXT_GLYPHS { fail too_much("${p.kind} glyph count exceeds maximum supported limit (${MAX_TEXT_GLYPHS})") }
+    }
+    l
+}
+
+/// Gives each character its style, and returns the look of each style.
+fn Layout.resolve_looks(mut l: Layout, p: Paragraph) -> Vec<Look> {
+    let looks: Vec<Look> = [p.look]
+    if p.spans.is_empty() { return looks }
+    let each = Vec.filled<Look>(l.chars.len(), p.look)
+    for span in p.spans {
+        let i = l.char_at(span.from)
+        while i < each.len() && l.chars[i].at.to_u64() < span.to { each[i] = span.look; i += 1 }
+    }
+    let i: u64 = 0
+    while i < each.len() {
+        if each[i] != p.look {
+            if i == 0 || each[i] != each[i - 1] { looks.push(each[i]) }
+            l.chars[i].style = (looks.len() - 1).to_u32()
+        }
+        i += 1
+    }
+    looks
+}
+
+/// The first character that starts at byte `at` or later.
+fn Layout.char_at(l: Layout, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.chars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.chars[mid].at.to_u64() < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn line_box(m: Metrics) -> LineBox {
+    let ascent = std.f32.round(m.ascent)
+    let descent = std.f32.round(m.descent)
+    let height = ascent + descent + std.f32.round(m.leading)
+    let over = ascent + std.f32.floor((height - (ascent + descent)) / 2.0)
+    LineBox { over, under: height - over }
+}
+fn LineBox.hold(mut b: LineBox, other: LineBox) { b = LineBox { over: std.f32.max(b.over, other.over), under: std.f32.max(b.under, other.under) } }
+
+// Shaping.
+
+/// The first three scripts belong to whatever is around them.
+fn is_real(script: u32) -> bool { script > 2 }
+
+fn Layout.shape(mut l: Layout, fonts: Fonts, orders: Vec<Vec<u64>>, language: str) needs { TextFfi } {
+    let n = l.chars.len()
+    let codes: Vec<u32> = Vec.with_capacity<u32>(n)
+    for c in l.chars { codes.push(c.code) }
+    let tongue = if language == "" { 0 } else { HarfBuzz.language(std.bytes.of_str(language).view_of(), language.len().to_i32()) }
+    let now: Option<u32> = .None
+    for c in l.chars { if is_real(script(c)) { now = .Some(script(c)); break } }
+    let latin = tag("Latn")
+    let i: u64 = 0
+    let size = l.styles[0].look.size
+    while i < n {
+        // A segment: one direction, one script and one size.
+        let end = i
+        let level = l.chars[i].level
+        let own = script(l.chars[i])
+        if is_real(own) { now = .Some(own) }
+        // A size only counts as another when it differs from the one the last change set.
+        if i == 0 || !l.same_size(i, size) { size = l.size_of(i) }
+        while end < n && l.chars[end].level == level && l.same_size(end, size) {
+            let s = script(l.chars[end])
+            if is_real(s) && now != .Some(s) { break }
+            end += 1
+        }
+        let current = if now is .Some(s) { SCRIPT_TAGS[s.to_u64()] } else { latin }
+        let from = i
+        let font: u64 = 0
+        while i < end {
+            let next = i + 1
+            while next < end && !l.chars[next].starts_grapheme { next += 1 }
+            let best = fonts.choose(orders[l.chars[i].style.to_u64()].view_of(), l.chars[i..next])
+            if best != font && i > from {
+                l.shape_run(fonts, codes.view_of(), Run { font, size, level, from, to: i, box: LineBox { over: 0.0, under: 0.0 } }, current, tongue)
+                from = i
+            }
+            font = best
+            i = next
+        }
+        l.shape_run(fonts, codes.view_of(), Run { font, size, level, from, to: end, box: LineBox { over: 0.0, under: 0.0 } }, current, tongue)
+    }
+}
+
+fn Layout.size_of(l: Layout, char: u64) -> f32 { l.styles[l.chars[char].style.to_u64()].look.size }
+fn Layout.same_size(l: Layout, char: u64, size: f32) -> bool { std.f32.abs(l.size_of(char) - size) < std.f32.EPSILON }
+
+@derive(Copy)
+struct Coverage { have: u32, need: u32 }
+
+fn Coverage.is_full(c: Coverage) -> bool { c.have >= c.need }
+fn Coverage.beats(a: Coverage, b: Coverage) -> bool {
+    if a.is_full() || b.is_full() { a.is_full() && !b.is_full() } else { a.have * b.need > b.have * a.need }
+}
+
+/// The first font that has the whole grapheme, or else the one that has most of it.
+fn Fonts.choose(f: Fonts, order: [u64], grapheme: [Char]) -> u64 needs { TextFfi } {
+    let best = Coverage { have: 0, need: 255 }
+    let chosen: Option<u64> = .None
+    for font in order {
+        let c = f.coverage(font, grapheme)
+        if c.beats(best) {
+            chosen = .Some(font)
+            best = c
+            if c.is_full() { break }
+        }
+        else if chosen.is_none() { chosen = .Some(font) }
+    }
+    chosen.unwrap_or(order[0])
+}
+
+/// How much of `grapheme` the font has, as it is written, composed or decomposed.
+fn Fonts.coverage(f: Fonts, font: u64, grapheme: [Char]) -> Coverage needs { TextFfi } {
+    let best = Coverage { have: 0, need: 0 }
+    let emoji = false
+    let composes = false
+    for c in grapheme {
+        emoji = emoji || is_emoji(c)
+        composes = composes || tries_composed(c)
+        if !is_shaped(c.props) || (emoji && (c.code == 0xfe0e || c.code == 0xfe0f)) { continue }
+        best.need = std.num.min(best.need + 1, 255)
+        if f.has(font, c.code) { best.have = std.num.min(best.have + 1, 255) }
+    }
+    if best.is_full() { return best }
+    let a: [u32; 1] = [0u32]
+    let b: [u32; 1] = [0u32]
+    if composes && grapheme.len() == 2 && HarfBuzz.compose(f.unicode, grapheme[0].code, grapheme[1].code, mut a) != 0 {
+        let c = f.form(font, a)
+        if c.beats(best) { best = c }
+    }
+    if !best.is_full() && grapheme.len() == 1 && HarfBuzz.decompose(f.unicode, grapheme[0].code, mut a, mut b) != 0 && b[0] != 0 {
+        let c = f.form(font, [a[0], b[0]])
+        if c.beats(best) { best = c }
+    }
+    best
+}
+
+fn Fonts.form(f: Fonts, font: u64, codes: [u32]) -> Coverage needs { TextFfi } {
+    let c = Coverage { have: 0, need: codes.len().to_u32() }
+    for code in codes { if is_shaped(properties(code)) && f.has(font, code) { c.have += 1 } }
+    c
+}
+
+fn hangs(code: u32) -> bool { code == 0x20 || code == 0x3000 || code == 9 || is_newline(code) }
+fn is_newline(code: u32) -> bool { code == 10 || code == 13 || code == 0x2028 || code == 0x2029 }
+
+/// Shapes characters `run.from..run.to` with one font.
+fn Layout.shape_run(mut l: Layout, fonts: Fonts, codes: [u32], run: Run, script: u32, language: u64) needs { TextFfi } {
+    let b = fonts.buffer
+    let rtl = run.level & 1 == 1
+    HarfBuzz.clear(b)
+    HarfBuzz.set_cluster_level(b, MONOTONE_CHARACTERS)
+    HarfBuzz.add(b, codes, codes.len().to_i32(), run.from.to_u32(), (run.to - run.from).to_i32())
+    HarfBuzz.set_direction(b, if rtl { RTL } else { LTR })
+    HarfBuzz.set_script(b, script)
+    if language != 0 { HarfBuzz.set_language(b, language) }
+    HarfBuzz.shape(if fonts.instances[run.font].shape_bare { fonts.instances[run.font].bare } else { fonts.instances[run.font].handle }, b, 0, 0)
+    let len: [u32; 1] = [0u32]
+    let infos = HarfBuzz.infos(b, mut len)
+    let positions = HarfBuzz.positions(b, mut len)
+    let count = len[0].to_u64()
+
+    let scale = run.size / fonts.list[fonts.instances[run.font].font].upem
+    let first = l.clusters.len()
+    let start = run.from
+    let glyphs = l.glyphs.len()
+    let advance: f32 = 0.0
+    let i: u64 = 0
+    while i < count {
+        // Always from the first character to the last.
+        let at = (if rtl { count - 1 - i } else { i }) * 20
+        let info = std.ffi.Ptr.from_raw<GlyphInfo>(infos + at).read()
+        let p = std.ffi.Ptr.from_raw<GlyphPosition>(positions + at).read()
+        if info.cluster.to_u64() != start {
+            l.push_cluster(run.from, start, info.cluster.to_u64(), glyphs, advance, run.level)
+            start = info.cluster.to_u64()
+            glyphs = l.glyphs.len()
+            advance = 0.0
+        }
+        let g = Glyph { id: info.glyph, x: p.x_offset.to_f32() * scale, y: -p.y_offset.to_f32() * scale, advance: p.x_advance.to_f32() * scale }
+        advance += g.advance
+        l.glyphs.push(g)
+        i += 1
+    }
+    l.push_cluster(run.from, start, run.to, glyphs, advance, run.level)
+    let done = run
+    done.from = first
+    done.to = l.clusters.len()
+    done.box = line_box(fonts.metrics(run.font, run.size))
+    l.runs.push(done)
+}
+
+/// The most characters of one cluster; more become clusters without glyphs.
+const MAX_CLUSTER: u64 = 511
+
+fn Layout.push_cluster(mut l: Layout, run: u64, start: u64, end: u64, glyphs: u64, advance: f32, level: u8) {
+    let from = start
+    let count = (l.glyphs.len() - glyphs) % 256
+    let width = advance
+    if is_newline(l.chars[start].code) { count = 0; width = 0.0 }
+    // Glyphs of one cluster are drawn in the order they were shaped.
+    if level & 1 == 1 && count > 1 {
+        let a = glyphs
+        let b = glyphs + count - 1
+        while a < b {
+            let g = l.glyphs[a]
+            l.glyphs[a] = l.glyphs[b]
+            l.glyphs[b] = g
+            a += 1
+            b -= 1
+        }
+    }
+    loop {
+        let to = std.num.min(from + MAX_CLUSTER, end)
+        let all_hang = true
+        let i = from
+        while i < to { all_hang = all_hang && hangs(l.chars[i].code); i += 1 }
+        let c = l.chars[from]
+        l.clusters.push(Cluster { from, to, glyphs, count, advance: width, starts_atom: from == run || c.starts_grapheme, may_wrap: c.may_wrap, newline: is_newline(c.code), hangs: all_hang })
+        if to >= end { return }
+        from = to
+        count = 0
+        width = 0.0
+    }
+}
+
+// Lines. An atom is the clusters of one grapheme, or of several when they were shaped together.
+
+fn Layout.atom_end(l: Layout, from: u64, end: u64) -> u64 {
+    let to = from + 1
+    while to < end && !l.clusters[to].starts_atom { to += 1 }
+    to
+}
+
+fn Layout.atom_start(l: Layout, to: u64, start: u64) -> u64 {
+    let from = to - 1
+    while from > start && !l.clusters[from].starts_atom { from -= 1 }
+    from
+}
+
+/// The width of clusters `from..to`, added up from the left or from the right as Rust does.
+fn Layout.advance(l: Layout, from: u64, to: u64, backwards: bool) -> f32 {
+    let i = if backwards { to - 1 } else { from }
+    let sum = l.clusters[i].advance
+    let left = to - from - 1
+    while left > 0 {
+        i = if backwards { i - 1 } else { i + 1 }
+        sum += l.clusters[i].advance
+        left -= 1
+    }
+    sum
+}
+
+@derive(Copy)
+struct Hanging { width: f32, all: bool }
+
+/// The white space at the end of an atom.
+fn Layout.atom_hanging(l: Layout, from: u64, to: u64) -> Hanging {
+    let width: f32 = 0.0
+    let i = to
+    while i > from {
+        i -= 1
+        if !l.clusters[i].hangs { return Hanging { width, all: false } }
+        width += l.clusters[i].advance
+    }
+    Hanging { width, all: true }
+}
+
+@derive(Copy)
+struct Place { cluster: u64, x: f32 }
+
+fn Layout.break_lines(mut l: Layout, width: Option<f32>) {
+    let max = if l.len == 0 { std.f32.MAX } else { width.unwrap_or(std.f32.MAX) }
+    let total = l.clusters.len()
+    let y: f64 = 0.0
+    let first: u64 = 0
+    let at = Place { cluster: 0, x: 0.0 }
+    let saved: Option<Place> = .None
+    let r: u64 = 0
+    while at.cluster < total {
+        while l.runs[r].to <= at.cluster { r += 1 }
+        while l.runs[r].from > at.cluster { r -= 1 }
+        let head = l.clusters[at.cluster]
+        let end = l.atom_end(at.cluster, l.runs[r].to)
+        if head.newline {
+            y += l.push_line(first, end, at.x, at.x - max, y).to_f64()
+            first = end
+            at = Place { cluster: end, x: 0.0 }
+            saved = .None
+            continue
+        }
+        if head.may_wrap && at.x != 0.0 { saved = .Some(at) }
+        let next = at.x + l.advance(at.cluster, end, false)
+        let fits = next <= max
+        if !fits {
+            let hanging = l.atom_hanging(at.cluster, end)
+            fits = hanging.all || next - hanging.width <= max
+        }
+        if !fits && saved is .Some(back) {
+            y += l.push_line(first, back.cluster, back.x, std.f32.INFINITY, y).to_f64()
+            first = back.cluster
+            at = Place { cluster: first, x: 0.0 }
+            saved = .None
+            continue
+        }
+        at = Place { cluster: end, x: next }
+    }
+    y += l.push_line(first, total, at.x, at.x - max, y).to_f64()
+    l.height = y.to_f32()
+    l.h = std.f32.max(l.height, 1.0)
+}
+
+/// The first run that ends after `cluster`.
+fn Layout.run_at(l: Layout, cluster: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = l.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.runs[mid].to <= cluster { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Adds the line with clusters `from..to`, `advance` wide, at `y`, and returns its height.
+fn Layout.push_line(mut l: Layout, from: u64, to: u64, advance: f32, overflow: f32, y: f64) -> f32 {
+    let line = Line { start: l.len, end: l.len, from, to, advance }
+    let box = l.styles[0].box
+    if from < to {
+        let first = l.clusters[from].from
+        let last = l.clusters[to - 1].to
+        line.start = l.chars[first].at.to_u64()
+        line.end = if last < l.chars.len() { l.chars[last].at.to_u64() } else { std.num.max(l.len, 1) }
+        let r = l.run_at(from)
+        while r < l.runs.len() && l.runs[r].from < to { box.hold(l.runs[r].box); r += 1 }
+        if l.styles.len() > 1 { while first < last { box.hold(l.styles[l.chars[first].style.to_u64()].box); first += 1 } }
+    } else {
+        // The empty line after a last newline is as tall as the text before it.
+        box.hold(l.runs[l.runs.len() - 1].box)
+        box.hold(l.styles[l.chars[l.clusters[l.clusters.len() - 1].from].style.to_u64()].box)
+    }
+    line.hanging = l.hanging(from, to, overflow)
+    line.baseline = std.f64.round(y).to_f32() + box.over
+    l.lines.push(line)
+    box.over + box.under
+}
+
+/// The width of the white space at the end of a line that doesn't count for its alignment.
+fn Layout.hanging(l: Layout, from: u64, to: u64, overflow: f32) -> f32 {
+    if from == to { return 0.0 }
+    let width: f32 = 0.0
+    let spaces: f32 = 0.0
+    let r = l.run_at(to - 1) + 1
+    let done = false
+    while r > 0 && !done {
+        r -= 1
+        let run = l.runs[r]
+        if run.to <= from || run.level != l.base_level { break }
+        let start = std.num.max(run.from, from)
+        let end = std.num.min(run.to, to)
+        while end > start && !done {
+            let atom = l.atom_start(end, start)
+            let h = l.atom_hanging(atom, end)
+            if !l.clusters[atom].newline { spaces += h.width }
+            width += h.width
+            done = !h.all
+            end = atom
+        }
+    }
+    // Only as much hangs as sticks out, unless the line was wrapped.
+    width - (spaces - std.f32.max(std.f32.min(spaces, overflow), 0.0))
+}
+
+fn Layout.align(mut l: Layout, align: zonda.doc.TextAlignment, width: Option<f32>) {
+    for line in l.lines {
+        l.full = std.f32.max(l.full, line.advance)
+        l.content = std.f32.max(l.content, line.advance - line.hanging)
+    }
+    let room = width.unwrap_or(l.content)
+    let rtl = l.base_level & 1 == 1
+    let shift: f32 = match align {
+        .Left => 0.0,
+        .Right => 1.0,
+        .Center => 0.5,
+        .Start => if rtl { 1.0 } else { 0.0 },
+        .End => if rtl { 0.0 } else { 1.0 },
+    }
+    for line in mut l.lines {
+        line.offset = if rtl { -line.hanging } else { 0.0 }
+        let free = room - line.advance + line.hanging
+        if free > 0.0 { if shift > 0.0 { line.offset += free * shift } }
+        else if rtl { line.offset += free }
+    }
+    l.w = std.f32.max(std.f32.max(room, l.full), 1.0)
+}
+
+/// The glyphs of one line where they are drawn, from left to right.
+fn Layout.place(l: Layout, line: Line) -> Vec<PlacedRun> {
+    let out: Vec<PlacedRun> = []
+    if line.from == line.to { return out }
+    let order: Vec<u64> = []
+    let top: u8 = 0
+    let r = l.run_at(line.from)
+    while r < l.runs.len() && l.runs[r].from < line.to {
+        top = std.num.max(top, l.runs[r].level)
+        order.push(r)
+        r += 1
+    }
+    // UAX #9, L2.
+    while top > 0 {
+        let i: u64 = 0
+        while i < order.len() {
+            let end = i
+            while end < order.len() && l.runs[order[end]].level >= top { end += 1 }
+            let next = std.num.max(end, i + 1)
+            while i + 1 < end {
+                end -= 1
+                order.swap(i, end)
+                i += 1
+            }
+            i = next
+        }
+        top -= 1
+    }
+    let x: f32 = 0.0
+    for r in order {
+        let run = l.runs[r]
+        let rtl = run.level & 1 == 1
+        let left = std.num.max(run.from, line.from)
+        let right = std.num.min(run.to, line.to)
+        // Glyphs of one style.
+        let glyphs: Vec<Glyph> = []
+        let style: u32 = 0
+        let pen = x + line.offset
+        let advance: f32 = 0.0
+        while left < right {
+            let from = if rtl { l.atom_start(right, left) } else { left }
+            let to = if rtl { right } else { l.atom_end(left, right) }
+            if rtl { right = from } else { left = to }
+            let count: u64 = 0
+            let k = from
+            while k < to { count += l.clusters[k].count; k += 1 }
+            if count == 0 { continue }
+            let own = l.chars[l.clusters[from].from].style
+            if own != style {
+                if !glyphs.is_empty() {
+                    out.push(PlacedRun { run: r, brush: l.styles[style.to_u64()].look.brush, glyphs: std.mem.take(mut glyphs) })
+                    x += advance
+                    pen = x + line.offset
+                    advance = 0.0
+                }
+                style = own
+            }
+            k = 0
+            while k < to - from {
+                let c = l.clusters[if rtl { to - 1 - k } else { from + k }]
+                let g = c.glyphs
+                while g < c.glyphs + c.count {
+                    let glyph = l.glyphs[g]
+                    glyphs.push(Glyph { id: glyph.id, x: glyph.x + pen, y: glyph.y + line.baseline, advance: glyph.advance })
+                    pen += glyph.advance
+                    g += 1
+                }
+                k += 1
+            }
+            advance += l.advance(from, to, rtl)
+        }
+        if glyphs.is_empty() { continue }
+        x += advance
+        out.push(PlacedRun { run: r, brush: l.styles[style.to_u64()].look.brush, glyphs })
+    }
+    out
+}
+
+/// The bytes of the text that `run` draws, on all its lines.
+fn Layout.text_range(l: Layout, run: Run) -> Range {
+    let last = l.clusters[run.to - 1].to
+    Range { start: l.chars[l.clusters[run.from].from].at.to_u64(), end: if last < l.chars.len() { l.chars[last].at.to_u64() } else { l.len } }
+}

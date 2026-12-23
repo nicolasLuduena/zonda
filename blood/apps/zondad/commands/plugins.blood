@@ -1,0 +1,1863 @@
+/// Bounded, symlink-safe plugin discovery for `GET /v1/commands`: loads built-in Platform Presets
+/// from `zonda.data`, scans global (`<config_dir>/plugins/`) and project-local
+/// (`<project_dir>/plugins/`) `plugin.json`, `tool.json`, and `*.json` manifests for Platform
+/// Presets and Media Tools, and computes `matte_segment` presence by resolved tool ID for
+/// `layer.remove_background` gating.
+///
+/// Mirrors the Platform Preset and Media Tool discovery portions of `crates/zonda-plugin/src/registry.rs`,
+/// `manifest.rs`, `media_tool.rs`, and `media_tool_general.rs` while omitting dropped Brand Kit packs (#214).
+namespace zondad
+
+const PLUGINS_DIR_NAME: str = "plugins"
+const SKILLS_DIR_NAME: str = "skills"
+const PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
+const MEDIA_TOOL_MANIFEST_FILE_NAME: str = "tool.json"
+const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024
+const MAX_PLUGIN_MANIFEST_DEPTH: u64 = 32
+const MAX_PLUGIN_FILES: u64 = 256
+const MAX_PRESETS_PER_MANIFEST: u64 = 64
+const MAX_PLATFORMS_PER_PRESET: u64 = 32
+const RECT_EPSILON: f32 = 0.00001f32
+
+const DEFAULT_MEDIA_TOOL_TIMEOUT_MS: u64 = 300_000
+const MAX_MEDIA_TOOL_TIMEOUT_MS: u64 = 3_600_000
+const DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024
+const MAX_MEDIA_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+const MAX_MEDIA_TOOL_ARGS: u64 = 64
+const MAX_MEDIA_TOOL_ARG_BYTES: u64 = 1024
+const MAX_SUBPROCESS_ENV_ENTRIES: u64 = 32
+const MAX_SUBPROCESS_ENV_VALUE_BYTES: u64 = 4096
+const MAX_HTTP_HEADERS: u64 = 32
+const MAX_HTTP_HEADER_VALUE_BYTES: u64 = 2048
+const MAX_POLL_STATUS_VALUES: u64 = 16
+const MIN_HTTP_POLL_INTERVAL_MS: u64 = 10
+const MAX_HTTP_POLL_INTERVAL_MS: u64 = 60_000
+const MAX_HTTP_POLL_ATTEMPTS: u32 = 600
+const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+const MAX_HTTP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024
+const MAX_OUTPUT_EXT_BYTES: u64 = 16
+const MAX_JSON_PATH_BYTES: u64 = 256
+const MAX_URL_BYTES: u64 = 2048
+const MAX_SECRET_KEY_BYTES: u64 = 64
+
+const TIER_BUILTIN: u8 = 0
+const TIER_GLOBAL: u8 = 1
+const TIER_PROJECT: u8 = 2
+
+struct LoadedPresetPlugin {
+    id: str,
+    tier: u8,
+    presets: Vec<PlatformPresetSummary>,
+}
+
+struct LoadedMediaTool {
+    id: str,
+    kind: str,
+    tier: u8,
+}
+
+enum DecodedBackend {
+    Subprocess {
+        output_extension: Option<str>,
+    },
+    HttpAsync {
+        output_extension: str,
+    },
+}
+
+/// Discovers Platform Presets and `matte_segment` Media Tool presence across built-in, global,
+/// and optional project-local plugin tiers. Untrusted/malformed/oversized manifests degrade
+/// gracefully without failing `GET /v1/commands`.
+pub fn discover_command_plugins(
+    cfg_dir: str,
+    project_dir: Option<str>,
+) -> PluginCommandSnapshot needs { std.sys.Fs } {
+    let plugins_by_id: Map<str, LoadedPresetPlugin> = Map.new()
+    let tools_by_id: Map<str, LoadedMediaTool> = Map.new()
+
+    // 1. Built-in Platform Presets from `zonda.data` (lowest precedence).
+    if zonda.data.builtin("platform_presets") is .Some(raw_builtin) {
+        if parse_preset_plugin_manifest(raw_builtin, TIER_BUILTIN) is .Some(loaded) {
+            let key = loaded.id.clone()
+            plugins_by_id.insert(move key, move loaded)
+        }
+    }
+
+    // 2. Global plugins (`<cfg_dir>/plugins/`).
+    scan_plugins_parent(cfg_dir, TIER_GLOBAL, mut plugins_by_id, mut tools_by_id)
+
+    // 3. Project-local plugins (`<project_dir>/plugins/`, highest precedence).
+    if project_dir is .Some(proj_dir) {
+        scan_plugins_parent(proj_dir, TIER_PROJECT, mut plugins_by_id, mut tools_by_id)
+    }
+
+    // Rebuild resolved presets in ascending tier order so replacing a plugin never drops
+    // lower-tier presets it had shadowed.
+    let resolved: Map<str, PlatformPresetSummary> = Map.new()
+    for tier in [TIER_BUILTIN, TIER_GLOBAL, TIER_PROJECT] {
+        let plugin_ids: Vec<str> = []
+        for k in plugins_by_id.keys_view() {
+            plugin_ids.push(k.clone())
+        }
+        plugin_ids.sort_by { a, b => compare_str_lex(a, b) }
+        for pid in plugin_ids {
+            if plugins_by_id.lookup(pid) is .Some(loaded) && loaded.tier == tier {
+                for preset in loaded.presets {
+                    let key = preset.id.clone()
+                    resolved.insert(move key, preset.clone())
+                }
+            }
+        }
+    }
+
+    let presets: Vec<PlatformPresetSummary> = []
+    for k in resolved.keys_view() {
+        if resolved.lookup(k) is .Some(preset) {
+            presets.push(move preset)
+        }
+    }
+
+    let has_matte = for k in tools_by_id.keys_view() {
+        if tools_by_id.lookup(k) is .Some(tool) && tool.kind == "matte_segment" {
+            break true
+        }
+    } else {
+        false
+    }
+
+    PluginCommandSnapshot {
+        platform_presets: move presets,
+        has_matte_segment_tool: has_matte,
+    }
+}
+
+/// Scans `<parent>/plugins/` for Platform Preset and Media Tool manifests.
+priv fn scan_plugins_parent(
+    parent_dir: str,
+    tier: u8,
+    mut plugins_by_id: Map<str, LoadedPresetPlugin>,
+    mut tools_by_id: Map<str, LoadedMediaTool>,
+) needs { std.sys.Fs } {
+    let canonical_res = try zonda.doc.canonicalize_existing(parent_dir)
+    let .Ok(canonical_parent) = canonical_res else {
+        return
+    }
+    if !plugin_path_is_dir(canonical_parent) {
+        return
+    }
+    let plugins_res = try zonda.doc.verify_existing_child_within_root(canonical_parent, PLUGINS_DIR_NAME)
+    let .Ok(.Some(plugins_root)) = plugins_res else {
+        return
+    }
+    if !plugin_path_is_dir(plugins_root) {
+        return
+    }
+
+    let raw_entries = try {
+        std.sys.Fs.list(plugins_root)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let read_cap = MAX_PLUGIN_FILES * 4
+    let names: Vec<str> = []
+    for entry in raw_entries {
+        if names.len() >= read_cap {
+            break
+        }
+        names.push(entry.name.clone())
+    }
+    names.sort_by { a, b => compare_str_lex(a, b) }
+
+    let scanned: u64 = 0
+    for entry_name in names {
+        if scanned >= MAX_PLUGIN_FILES {
+            break
+        }
+        scanned += 1
+
+        let entry_path = std.path.join(plugins_root, entry_name)
+        let entry_res = try zonda.doc.canonicalize_existing(entry_path)
+        let .Ok(canonical_entry) = entry_res else {
+            continue
+        }
+        if !path_within_root(canonical_entry, plugins_root) {
+            continue
+        }
+
+        if plugin_path_is_dir(canonical_entry) {
+            if tier == TIER_PROJECT && entry_name == SKILLS_DIR_NAME {
+                continue
+            }
+            let plugin_json_res = try zonda.doc.verify_existing_child_within_root(canonical_entry, PLUGIN_MANIFEST_FILE_NAME)
+            if plugin_json_res is .Ok(.Some(manifest_path))
+                && path_within_root(manifest_path, plugins_root)
+            {
+                load_manifest_file(manifest_path, tier, mut plugins_by_id, mut tools_by_id)
+            }
+
+            let tool_json_res = try zonda.doc.verify_existing_child_within_root(canonical_entry, MEDIA_TOOL_MANIFEST_FILE_NAME)
+            if tool_json_res is .Ok(.Some(tool_path))
+                && path_within_root(tool_path, plugins_root)
+            {
+                load_media_tool_file(tool_path, tier, mut tools_by_id)
+            }
+        } else if ends_with_json_ignore_ascii_case(canonical_entry) {
+            load_manifest_file(canonical_entry, tier, mut plugins_by_id, mut tools_by_id)
+        }
+    }
+}
+
+priv fn register_media_tool(
+    mut tools_by_id: Map<str, LoadedMediaTool>,
+    id: str,
+    kind: str,
+    tier: u8,
+) {
+    let should_insert = match tools_by_id.lookup(id) {
+        .Some(existing) => tier >= existing.tier,
+        .None => true,
+    }
+    if should_insert {
+        let key = id.clone()
+        tools_by_id.insert(move key, LoadedMediaTool { id: id.clone(), kind: kind.clone(), tier })
+    }
+}
+
+/// Loads a `plugin.json` or top-level `*.json` file, matching Rust's `load_manifest_file` routing
+/// (`looks_like_media_tool_manifest` -> `MediaToolManifest`, otherwise `PluginManifest`).
+priv fn load_manifest_file(
+    path: str,
+    tier: u8,
+    mut plugins_by_id: Map<str, LoadedPresetPlugin>,
+    mut tools_by_id: Map<str, LoadedMediaTool>,
+) needs { std.sys.Fs } {
+    let .Some(text) = read_bounded_plugin_json_text(path) else {
+        return
+    }
+    if looks_like_media_tool_manifest(text) {
+        if parse_media_tool_manifest(text, tier) is .Some(tool) {
+            register_media_tool(mut tools_by_id, tool.id, tool.kind, tier)
+        }
+        return
+    }
+    if parse_preset_plugin_manifest(text, tier) is .Some(loaded) {
+        let key = loaded.id.clone()
+        plugins_by_id.insert(move key, move loaded)
+    }
+}
+
+priv fn load_media_tool_file(
+    path: str,
+    tier: u8,
+    mut tools_by_id: Map<str, LoadedMediaTool>,
+) needs { std.sys.Fs } {
+    let .Some(text) = read_bounded_plugin_json_text(path) else {
+        return
+    }
+    if parse_media_tool_manifest(text, tier) is .Some(tool) {
+        register_media_tool(mut tools_by_id, tool.id, tool.kind, tier)
+    }
+}
+
+/// Reads a bounded regular JSON file using `O_NONBLOCK | O_NOFOLLOW` + `stat_fd` regular-file
+/// validation, enforces `MAX_PLUGIN_MANIFEST_DEPTH`, and validates UTF-8.
+priv fn read_bounded_plugin_json_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes_res = try read_bounded_regular_file(path, MAX_PLUGIN_MANIFEST_BYTES)
+    let .Ok(bytes) = bytes_res else {
+        return .None
+    }
+    if (try zonda.doc.validate_json_depth(bytes, MAX_PLUGIN_MANIFEST_DEPTH)).is_err() {
+        return .None
+    }
+    let text_res = try std.text.from_utf8_slice(bytes)
+    let .Ok(text) = text_res else {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Strictly validates and skips any JSON value while rejecting lone UTF-16 surrogates and
+/// duplicate object keys at every nesting depth.
+priv fn skip_strict_json_value(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    let .Some(b) = r.peek() else {
+        fail zonda.doc.malformed(.Eof, "EOF while parsing a value")
+    }
+    match b {
+        '{' => {
+            r.begin_object()?
+            let seen: Set<str> = Set.new()
+            let first = true
+            while r.next_key(first)? is .Some(key) {
+                first = false
+                if !seen.insert(key.clone()) {
+                    fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+                }
+                skip_strict_json_value(mut r)?
+            }
+        },
+        '[' => {
+            r.begin_array()?
+            let first = true
+            while r.next_elem(first)? {
+                first = false
+                skip_strict_json_value(mut r)?
+            }
+        },
+        '"' => {
+            let _ = r.read_str()?
+        },
+        _ => r.skip_any_value()?,
+    }
+}
+
+priv fn consume_json_null(mut r: zonda.doc.JsonReader) -> bool fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        r.skip_any_value()?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn read_opt_str_field(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if consume_json_null(mut r)? {
+        .None
+    } else {
+        .Some(r.read_str()?)
+    }
+}
+
+priv fn read_str_array(mut r: zonda.doc.JsonReader, max_len: u64) -> Vec<str> fails { zonda.doc.DocError } {
+    r.begin_array()?
+    let items: Vec<str> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        if items.len() >= max_len {
+            fail zonda.doc.malformed(.Data, "array exceeds maximum allowed length")
+        }
+        items.push(r.read_str()?)
+    }
+    items
+}
+
+priv fn read_str_map(mut r: zonda.doc.JsonReader, max_entries: u64) -> Map<str, str> fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        if out.len() >= max_entries {
+            fail zonda.doc.malformed(.Data, "object exceeds maximum allowed entries")
+        }
+        let val = r.read_str()?
+        out.insert(move key, move val)
+    }
+    out
+}
+
+/// Probes whether `text` is a valid JSON object declaring top-level non-null `binary` or `backend`
+/// (matching Rust's `looks_like_media_tool_manifest` in `crates/zonda-plugin/src/registry.rs`).
+priv fn looks_like_media_tool_manifest(text: str) -> bool {
+    let res = try probe_media_tool_manifest(text)
+    match res {
+        .Ok(matched) => matched,
+        .Err(_) => false,
+    }
+}
+
+priv fn probe_media_tool_manifest(text: str) -> bool fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let has_binary = false
+    let has_backend = false
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        if key == "binary" {
+            if !consume_json_null(mut r)? {
+                skip_strict_json_value(mut r)?
+                has_binary = true
+            }
+        } else if key == "backend" {
+            if !consume_json_null(mut r)? {
+                skip_strict_json_value(mut r)?
+                has_backend = true
+            }
+        } else {
+            skip_strict_json_value(mut r)?
+        }
+    }
+    r.expect_eof()?
+    has_binary || has_backend
+}
+
+/// Parses and validates a `PluginManifest` JSON document using `zonda.doc.JsonReader`,
+/// rejecting lone UTF-16 surrogates, duplicate keys, unknown fields, and invalid preset fields.
+priv fn parse_preset_plugin_manifest(text: str, tier: u8) -> Option<LoadedPresetPlugin> {
+    let res = try decode_preset_plugin_manifest(text, tier)
+    match move res {
+        .Ok(loaded) => .Some(move loaded),
+        .Err(_) => .None,
+    }
+}
+
+priv fn decode_preset_plugin_manifest(text: str, tier: u8) -> LoadedPresetPlugin fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let description: Option<str> = .None
+    let presets: Vec<PlatformPresetSummary> = []
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "schema_version" => schema_version = .Some(r.read_u32()?),
+            "id" => id = .Some(r.read_str()?),
+            "name" => name = .Some(r.read_str()?),
+            "version" => version = .Some(r.read_str()?),
+            "description" => description = read_opt_str_field(mut r)?,
+            "platform_presets" => {
+                r.begin_array()?
+                let seen_preset_ids: Set<str> = Set.new()
+                let p_first = true
+                while r.next_elem(p_first)? {
+                    p_first = false
+                    if presets.len() >= MAX_PRESETS_PER_MANIFEST {
+                        fail zonda.doc.malformed(.Data, "too many platform presets")
+                    }
+                    let preset = decode_platform_preset(mut r)?
+                    if !seen_preset_ids.insert(preset.id.clone()) {
+                        fail zonda.doc.malformed(.Data, "duplicate platform preset id")
+                    }
+                    presets.push(move preset)
+                }
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    r.expect_eof()?
+
+    let .Some(sv) = schema_version else { fail zonda.doc.malformed(.Data, "missing schema_version") }
+    if sv != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail zonda.doc.malformed(.Data, "unsupported schema_version")
+    }
+    let .Some(pid) = id else { fail zonda.doc.malformed(.Data, "missing id") }
+    if !is_valid_plugin_identifier(pid) {
+        fail zonda.doc.malformed(.Data, "invalid plugin id")
+    }
+    let .Some(pname) = name else { fail zonda.doc.malformed(.Data, "missing name") }
+    if zonda.doc.is_blank(pname) || zonda.doc.contains_nul(pname) {
+        fail zonda.doc.malformed(.Data, "invalid plugin name")
+    }
+    let .Some(pver) = version else { fail zonda.doc.malformed(.Data, "missing version") }
+    if zonda.doc.is_blank(pver) || zonda.doc.contains_nul(pver) {
+        fail zonda.doc.malformed(.Data, "invalid plugin version")
+    }
+    if description is .Some(desc) && zonda.doc.contains_nul(desc) {
+        fail zonda.doc.malformed(.Data, "invalid plugin description")
+    }
+
+    LoadedPresetPlugin { id: pid, tier, presets: move presets }
+}
+
+priv fn decode_platform_preset(mut r: zonda.doc.JsonReader) -> PlatformPresetSummary fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let aspect_ratio: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let platforms: Option<Vec<str>> = .None
+    let has_export_defaults = false
+    let has_safe_zones = false
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "id" => id = .Some(r.read_str()?),
+            "name" => name = .Some(r.read_str()?),
+            "aspect_ratio" => aspect_ratio = .Some(r.read_str()?),
+            "width" => width = .Some(r.read_u32()?),
+            "height" => height = .Some(r.read_u32()?),
+            "platforms" => platforms = .Some(read_str_array(mut r, MAX_PLATFORMS_PER_PRESET)?),
+            "export_defaults" => {
+                decode_and_validate_export_defaults(mut r)?
+                has_export_defaults = true
+            },
+            "safe_zones" => {
+                decode_and_validate_safe_zones(mut r)?
+                has_safe_zones = true
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+
+    let .Some(pid) = id else { fail zonda.doc.malformed(.Data, "missing preset id") }
+    if !is_valid_plugin_identifier(pid) { fail zonda.doc.malformed(.Data, "invalid preset id") }
+    let .Some(pname) = name else { fail zonda.doc.malformed(.Data, "missing preset name") }
+    if zonda.doc.is_blank(pname) || zonda.doc.contains_nul(pname) {
+        fail zonda.doc.malformed(.Data, "invalid preset name")
+    }
+    let .Some(ar) = aspect_ratio else { fail zonda.doc.malformed(.Data, "missing aspect_ratio") }
+    if zonda.doc.is_blank(ar) || zonda.doc.contains_nul(ar) {
+        fail zonda.doc.malformed(.Data, "invalid aspect_ratio")
+    }
+    let .Some(w) = width else { fail zonda.doc.malformed(.Data, "missing width") }
+    let .Some(h) = height else { fail zonda.doc.malformed(.Data, "missing height") }
+    if w == 0 || h == 0 || w > zonda.doc.MAX_CANVAS_DIMENSION || h > zonda.doc.MAX_CANVAS_DIMENSION {
+        fail zonda.doc.malformed(.Data, "invalid dimensions")
+    }
+    let .Some(plats) = platforms else { fail zonda.doc.malformed(.Data, "missing platforms") }
+    if plats.len() == 0 || plats.len() > MAX_PLATFORMS_PER_PRESET {
+        fail zonda.doc.malformed(.Data, "invalid platforms count")
+    }
+    for p in plats {
+        if zonda.doc.is_blank(p) || zonda.doc.contains_nul(p) {
+            fail zonda.doc.malformed(.Data, "invalid platform label")
+        }
+    }
+    if !has_export_defaults { fail zonda.doc.malformed(.Data, "missing export_defaults") }
+    if !has_safe_zones { fail zonda.doc.malformed(.Data, "missing safe_zones") }
+
+    PlatformPresetSummary {
+        id: pid,
+        name: pname,
+        aspect_ratio: ar,
+        width: w,
+        height: h,
+        platforms: move plats,
+    }
+}
+
+priv fn decode_and_validate_export_defaults(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let format: Option<str> = .None
+    let has_fps = false
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "format" => format = .Some(r.read_str()?),
+            "frame_rate" => {
+                decode_and_validate_frame_rate(mut r)?
+                has_fps = true
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    let .Some(fmt) = format else { fail zonda.doc.malformed(.Data, "missing export_defaults.format") }
+    match fmt {
+        "png" | "jpg" | "webp" | "pdf" | "mp4" => (),
+        _ => fail zonda.doc.malformed(.Data, "invalid export_defaults.format"),
+    }
+    if !has_fps {
+        fail zonda.doc.malformed(.Data, "missing export_defaults.frame_rate")
+    }
+}
+
+priv fn decode_and_validate_frame_rate(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let num: Option<u32> = .None
+    let den: Option<u32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "num" => num = .Some(r.read_u32()?),
+            "den" => den = .Some(r.read_u32()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    let .Some(n) = num else { fail zonda.doc.malformed(.Data, "missing frame_rate.num") }
+    let .Some(d) = den else { fail zonda.doc.malformed(.Data, "missing frame_rate.den") }
+    if n == 0 || d == 0 {
+        fail zonda.doc.malformed(.Data, "frame_rate num and den must be strictly positive")
+    }
+}
+
+priv fn decode_and_validate_safe_zones(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let has_action = false
+    let has_title = false
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "action_safe" => {
+                decode_and_validate_normalized_rect(mut r)?
+                has_action = true
+            },
+            "title_safe" => {
+                decode_and_validate_normalized_rect(mut r)?
+                has_title = true
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    if !has_action || !has_title {
+        fail zonda.doc.malformed(.Data, "missing safe_zones rectangles")
+    }
+}
+
+priv fn decode_and_validate_normalized_rect(mut r: zonda.doc.JsonReader) fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let x: Option<f32> = .None
+    let y: Option<f32> = .None
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "x" => x = .Some(r.read_f32()?),
+            "y" => y = .Some(r.read_f32()?),
+            "width" => width = .Some(r.read_f32()?),
+            "height" => height = .Some(r.read_f32()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    let .Some(rx) = x else { fail zonda.doc.malformed(.Data, "missing rect.x") }
+    let .Some(ry) = y else { fail zonda.doc.malformed(.Data, "missing rect.y") }
+    let .Some(rw) = width else { fail zonda.doc.malformed(.Data, "missing rect.width") }
+    let .Some(rh) = height else { fail zonda.doc.malformed(.Data, "missing rect.height") }
+    if !zonda.doc.is_finite_f32(rx)
+        || !zonda.doc.is_finite_f32(ry)
+        || !zonda.doc.is_finite_f32(rw)
+        || !zonda.doc.is_finite_f32(rh)
+    {
+        fail zonda.doc.malformed(.Data, "non-finite normalized rect")
+    }
+    if rx < 0.0f32 || ry < 0.0f32 || rw <= 0.0f32 || rh <= 0.0f32 {
+        fail zonda.doc.malformed(.Data, "normalized rect out of bounds")
+    }
+    if rx + rw > 1.0f32 + RECT_EPSILON || ry + rh > 1.0f32 + RECT_EPSILON {
+        fail zonda.doc.malformed(.Data, "normalized rect exceeds [0.0, 1.0]")
+    }
+}
+
+/// Parses and validates a `MediaToolManifest` JSON document using `zonda.doc.JsonReader`,
+/// matching Rust's `MediaToolManifest::from_json_bytes_with_policy` under strict policy.
+priv fn parse_media_tool_manifest(text: str, tier: u8) -> Option<LoadedMediaTool> {
+    let res = try decode_media_tool_manifest(text, tier)
+    match move res {
+        .Ok(tool) => .Some(move tool),
+        .Err(_) => .None,
+    }
+}
+
+priv fn decode_media_tool_manifest(text: str, tier: u8) -> LoadedMediaTool fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(text)
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let description: Option<str> = .None
+    let kind: Option<str> = .None
+    let binary = ""
+    let args_template: Vec<str> = []
+    let timeout_ms: u64 = DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+    let max_output_bytes: u64 = DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+    let output_format = "whisper_json"
+    let default_model_path: Option<str> = .None
+    let backend: Option<DecodedBackend> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "schema_version" => schema_version = .Some(r.read_u32()?),
+            "id" => id = .Some(r.read_str()?),
+            "name" => name = .Some(r.read_str()?),
+            "version" => version = .Some(r.read_str()?),
+            "description" => description = read_opt_str_field(mut r)?,
+            "kind" => kind = .Some(r.read_str()?),
+            "binary" => binary = r.read_str()?,
+            "args_template" => args_template = read_str_array(mut r, MAX_MEDIA_TOOL_ARGS)?,
+            "timeout_ms" => timeout_ms = r.read_u64()?,
+            "max_output_bytes" => max_output_bytes = r.read_u64()?,
+            "output_format" => output_format = r.read_str()?,
+            "default_model_path" => default_model_path = read_opt_str_field(mut r)?,
+            "backend" => {
+                if !consume_json_null(mut r)? {
+                    backend = .Some(decode_media_tool_backend(mut r)?)
+                }
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    r.expect_eof()?
+
+    let .Some(sv) = schema_version else { fail zonda.doc.malformed(.Data, "missing schema_version") }
+    if sv != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail zonda.doc.malformed(.Data, "unsupported schema_version")
+    }
+    let .Some(tid) = id else { fail zonda.doc.malformed(.Data, "missing media tool id") }
+    if !is_valid_plugin_identifier(tid) {
+        fail zonda.doc.malformed(.Data, "invalid media tool id")
+    }
+    let .Some(tname) = name else { fail zonda.doc.malformed(.Data, "missing media tool name") }
+    if zonda.doc.is_blank(tname) || zonda.doc.contains_nul(tname) {
+        fail zonda.doc.malformed(.Data, "invalid media tool name")
+    }
+    let .Some(tver) = version else { fail zonda.doc.malformed(.Data, "missing media tool version") }
+    if zonda.doc.is_blank(tver) || zonda.doc.contains_nul(tver) {
+        fail zonda.doc.malformed(.Data, "invalid media tool version")
+    }
+    if description is .Some(desc) && zonda.doc.contains_nul(desc) {
+        fail zonda.doc.malformed(.Data, "invalid media tool description")
+    }
+    let .Some(tkind) = kind else { fail zonda.doc.malformed(.Data, "missing media tool kind") }
+    match tkind {
+        "transcribe" | "image_gen" | "matte_segment" | "audio_synth" | "video_gen" | "inpaint_edit" => (),
+        _ => fail zonda.doc.malformed(.Data, "invalid media tool kind"),
+    }
+    match output_format {
+        "whisper_json" | "binary_artifact" => (),
+        _ => fail zonda.doc.malformed(.Data, "invalid media tool output_format"),
+    }
+    if default_model_path is .Some(mp) {
+        if zonda.doc.is_blank(mp) || zonda.doc.contains_nul(mp) || zonda.doc.contains_control(mp) {
+            fail zonda.doc.malformed(.Data, "invalid default_model_path")
+        }
+        zonda.doc.validate_no_traversal_str(mp)?
+    }
+
+    if backend is .None {
+        if !validate_tool_binary(binary) {
+            fail zonda.doc.malformed(.Data, "invalid media tool binary")
+        }
+        if !validate_legacy_args_template(args_template) {
+            fail zonda.doc.malformed(.Data, "invalid media tool args_template")
+        }
+        if timeout_ms == 0 || timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+            fail zonda.doc.malformed(.Data, "invalid media tool timeout_ms")
+        }
+        if max_output_bytes == 0 || max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+            fail zonda.doc.malformed(.Data, "invalid media tool max_output_bytes")
+        }
+    }
+
+    // Kind-specific manifest validation matching `crates/zonda-plugin/src/media_tool.rs:211-287`.
+    match tkind {
+        "image_gen" => {
+            if output_format != "binary_artifact" {
+                fail zonda.doc.malformed(.Data, "image_gen requires binary_artifact output_format")
+            }
+            match backend {
+                .Some(.HttpAsync { output_extension }) => {
+                    if !is_supported_image_gen_extension(output_extension) {
+                        fail zonda.doc.malformed(.Data, "invalid image_gen output_extension")
+                    }
+                },
+                .Some(.Subprocess { output_extension: .Some(ext) }) => {
+                    if !is_supported_image_gen_extension(ext) {
+                        fail zonda.doc.malformed(.Data, "invalid image_gen output_extension")
+                    }
+                },
+                _ => (),
+            }
+        },
+        "audio_synth" => {
+            if output_format != "binary_artifact" {
+                fail zonda.doc.malformed(.Data, "audio_synth requires binary_artifact output_format")
+            }
+            match backend {
+                .Some(.HttpAsync { output_extension }) => {
+                    if !is_supported_audio_synth_extension(output_extension) {
+                        fail zonda.doc.malformed(.Data, "invalid audio_synth output_extension")
+                    }
+                },
+                .Some(.Subprocess { output_extension: .Some(ext) }) => {
+                    if !is_supported_audio_synth_extension(ext) {
+                        fail zonda.doc.malformed(.Data, "invalid audio_synth output_extension")
+                    }
+                },
+                .Some(.Subprocess { output_extension: .None }) => (),
+                .None => fail zonda.doc.malformed(.Data, "audio_synth requires explicit backend"),
+            }
+        },
+        "video_gen" => {
+            if output_format != "binary_artifact" {
+                fail zonda.doc.malformed(.Data, "video_gen requires binary_artifact output_format")
+            }
+        },
+        _ => (),
+    }
+
+    LoadedMediaTool { id: tid, kind: tkind, tier }
+}
+
+priv fn decode_media_tool_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend fails { zonda.doc.DocError } {
+    let raw = r.read_raw_value()?
+    let backend_type = find_backend_type(raw)?
+    let sub = zonda.doc.JsonReader.new(raw)
+    match backend_type {
+        "subprocess" => decode_subprocess_backend(mut sub)?,
+        "http_async" => decode_http_async_backend(mut sub)?,
+        _ => fail zonda.doc.malformed(.Data, "unknown backend type"),
+    }
+}
+
+priv fn find_backend_type(raw: str) -> str fails { zonda.doc.DocError } {
+    let r = zonda.doc.JsonReader.new(raw)
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let found: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        if key == "type" {
+            found = .Some(r.read_str()?)
+        } else {
+            skip_strict_json_value(mut r)?
+        }
+    }
+    r.expect_eof()?
+    let .Some(t) = found else {
+        fail zonda.doc.malformed(.Data, "missing backend.type")
+    }
+    t
+}
+
+priv fn decode_subprocess_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let binary: Option<str> = .None
+    let args_template: Option<Vec<str>> = .None
+    let env: Map<str, str> = Map.new()
+    let timeout_ms: Option<u64> = .None
+    let max_output_bytes: Option<u64> = .None
+    let output_extension: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "type" => {
+                let t = r.read_str()?
+                if t != "subprocess" { fail zonda.doc.malformed(.Data, "unexpected backend type") }
+            },
+            "binary" => binary = .Some(r.read_str()?),
+            "args_template" => args_template = .Some(read_str_array(mut r, MAX_MEDIA_TOOL_ARGS)?),
+            "env" => env = read_str_map(mut r, MAX_SUBPROCESS_ENV_ENTRIES)?,
+            "timeout_ms" => timeout_ms = .Some(r.read_u64()?),
+            "max_output_bytes" => max_output_bytes = .Some(r.read_u64()?),
+            "output_extension" => output_extension = read_opt_str_field(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    r.expect_eof()?
+
+    let .Some(bin) = binary else { fail zonda.doc.malformed(.Data, "missing backend.binary") }
+    let .Some(args) = args_template else { fail zonda.doc.malformed(.Data, "missing backend.args_template") }
+    let .Some(tms) = timeout_ms else { fail zonda.doc.malformed(.Data, "missing backend.timeout_ms") }
+    let .Some(mob) = max_output_bytes else { fail zonda.doc.malformed(.Data, "missing backend.max_output_bytes") }
+
+    if !validate_tool_binary(bin) {
+        fail zonda.doc.malformed(.Data, "invalid backend.binary")
+    }
+    if !validate_general_args_template(args) {
+        fail zonda.doc.malformed(.Data, "invalid backend.args_template")
+    }
+    if !validate_subprocess_env(env) {
+        fail zonda.doc.malformed(.Data, "invalid backend.env")
+    }
+    if tms == 0 || tms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+        fail zonda.doc.malformed(.Data, "invalid backend.timeout_ms")
+    }
+    if mob == 0 || mob > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+        fail zonda.doc.malformed(.Data, "invalid backend.max_output_bytes")
+    }
+    if output_extension is .Some(ext) && !validate_output_extension(ext) {
+        fail zonda.doc.malformed(.Data, "invalid backend.output_extension")
+    }
+
+    DecodedBackend.Subprocess { output_extension }
+}
+
+struct DecodedSubmit {
+    job_id_path: Option<str>,
+}
+
+@derive(Copy)
+struct DecodedPoll {
+    needs_job_id: bool,
+}
+
+priv fn decode_http_async_backend(mut r: zonda.doc.JsonReader) -> DecodedBackend fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let submit: Option<DecodedSubmit> = .None
+    let poll: Option<DecodedPoll> = .None
+    let output_extension: Option<str> = .None
+    let timeout_ms: Option<u64> = .None
+    let max_response_bytes: Option<u64> = .None
+    let max_download_bytes: Option<u64> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "type" => {
+                let t = r.read_str()?
+                if t != "http_async" { fail zonda.doc.malformed(.Data, "unexpected backend type") }
+            },
+            "submit" => submit = .Some(decode_http_submit_spec(mut r)?),
+            "poll" => {
+                if !consume_json_null(mut r)? {
+                    poll = .Some(decode_http_poll_spec(mut r)?)
+                }
+            },
+            "result" => output_extension = .Some(decode_http_result_spec(mut r)?),
+            "timeout_ms" => timeout_ms = .Some(r.read_u64()?),
+            "max_response_bytes" => max_response_bytes = .Some(r.read_u64()?),
+            "max_download_bytes" => max_download_bytes = .Some(r.read_u64()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    r.expect_eof()?
+
+    let .Some(sub) = submit else { fail zonda.doc.malformed(.Data, "missing backend.submit") }
+    let .Some(ext) = output_extension else { fail zonda.doc.malformed(.Data, "missing backend.result") }
+    let .Some(tms) = timeout_ms else { fail zonda.doc.malformed(.Data, "missing backend.timeout_ms") }
+    let .Some(mrb) = max_response_bytes else { fail zonda.doc.malformed(.Data, "missing backend.max_response_bytes") }
+    let .Some(mdb) = max_download_bytes else { fail zonda.doc.malformed(.Data, "missing backend.max_download_bytes") }
+
+    if poll is .Some(p) && p.needs_job_id && sub.job_id_path is .None {
+        fail zonda.doc.malformed(.Data, "submit.job_id_path required when poll references {job_id}")
+    }
+    if tms == 0 || tms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+        fail zonda.doc.malformed(.Data, "invalid backend.timeout_ms")
+    }
+    if mrb == 0 || mrb > MAX_HTTP_RESPONSE_BYTES {
+        fail zonda.doc.malformed(.Data, "invalid backend.max_response_bytes")
+    }
+    if mdb == 0 || mdb > MAX_HTTP_DOWNLOAD_BYTES {
+        fail zonda.doc.malformed(.Data, "invalid backend.max_download_bytes")
+    }
+
+    DecodedBackend.HttpAsync { output_extension: ext }
+}
+
+priv fn decode_http_submit_spec(mut r: zonda.doc.JsonReader) -> DecodedSubmit fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let url: Option<str> = .None
+    let method = "POST"
+    let headers: Map<str, str> = Map.new()
+    let job_id_path: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "url" => url = .Some(r.read_str()?),
+            "method" => method = r.read_str()?,
+            "headers" => headers = read_str_map(mut r, MAX_HTTP_HEADERS)?,
+            "body_template" => validate_body_template_reader(mut r, 0)?,
+            "job_id_path" => job_id_path = read_opt_str_field(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    let .Some(u) = url else { fail zonda.doc.malformed(.Data, "missing submit.url") }
+    if !is_valid_http_method(method) { fail zonda.doc.malformed(.Data, "invalid submit.method") }
+    if u.contains("{voice_id}") {
+        if has_braces_in_scheme_or_authority(u) {
+            fail zonda.doc.malformed(.Data, "placeholder in submit.url scheme/authority")
+        }
+        let expanded = replace_all_str(u, "{voice_id}", "voice-placeholder")
+        if !validate_http_endpoint_url_strict(expanded) {
+            fail zonda.doc.malformed(.Data, "invalid submit.url")
+        }
+    } else if !validate_http_endpoint_url_strict(u) {
+        fail zonda.doc.malformed(.Data, "invalid submit.url")
+    }
+    if !validate_http_headers(headers) {
+        fail zonda.doc.malformed(.Data, "invalid submit.headers")
+    }
+    if job_id_path is .Some(jp) && !validate_json_path(jp) {
+        fail zonda.doc.malformed(.Data, "invalid submit.job_id_path")
+    }
+    DecodedSubmit { job_id_path }
+}
+
+priv fn decode_http_poll_spec(mut r: zonda.doc.JsonReader) -> DecodedPoll fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let url_template: Option<str> = .None
+    let method = "POST"
+    let headers: Map<str, str> = Map.new()
+    let interval_ms: Option<u64> = .None
+    let max_attempts: Option<u32> = .None
+    let status_path: Option<str> = .None
+    let progress_path: Option<str> = .None
+    let succeeded_values: Option<Vec<str>> = .None
+    let failed_values: Option<Vec<str>> = .None
+    let error_path: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "url_template" => url_template = .Some(r.read_str()?),
+            "method" => method = r.read_str()?,
+            "headers" => headers = read_str_map(mut r, MAX_HTTP_HEADERS)?,
+            "interval_ms" => interval_ms = .Some(r.read_u64()?),
+            "max_attempts" => max_attempts = .Some(r.read_u32()?),
+            "status_path" => status_path = .Some(r.read_str()?),
+            "progress_path" => progress_path = read_opt_str_field(mut r)?,
+            "succeeded_values" => succeeded_values = .Some(read_str_array(mut r, MAX_POLL_STATUS_VALUES)?),
+            "failed_values" => failed_values = .Some(read_str_array(mut r, MAX_POLL_STATUS_VALUES)?),
+            "error_path" => error_path = read_opt_str_field(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    let .Some(ut) = url_template else { fail zonda.doc.malformed(.Data, "missing poll.url_template") }
+    if !is_valid_http_method(method) { fail zonda.doc.malformed(.Data, "invalid poll.method") }
+    if has_braces_in_scheme_or_authority(ut) {
+        fail zonda.doc.malformed(.Data, "placeholder in poll.url_template scheme/authority")
+    }
+    let expanded = replace_all_str(ut, "{job_id}", "job-placeholder")
+    if !validate_http_endpoint_url_strict(expanded) {
+        fail zonda.doc.malformed(.Data, "invalid poll.url_template")
+    }
+    if !validate_http_headers(headers) {
+        fail zonda.doc.malformed(.Data, "invalid poll.headers")
+    }
+    let .Some(ims) = interval_ms else { fail zonda.doc.malformed(.Data, "missing poll.interval_ms") }
+    if ims < MIN_HTTP_POLL_INTERVAL_MS || ims > MAX_HTTP_POLL_INTERVAL_MS {
+        fail zonda.doc.malformed(.Data, "invalid poll.interval_ms")
+    }
+    let .Some(ma) = max_attempts else { fail zonda.doc.malformed(.Data, "missing poll.max_attempts") }
+    if ma == 0 || ma > MAX_HTTP_POLL_ATTEMPTS {
+        fail zonda.doc.malformed(.Data, "invalid poll.max_attempts")
+    }
+    let .Some(sp) = status_path else { fail zonda.doc.malformed(.Data, "missing poll.status_path") }
+    if !validate_json_path(sp) { fail zonda.doc.malformed(.Data, "invalid poll.status_path") }
+    if progress_path is .Some(pp) && !validate_json_path(pp) {
+        fail zonda.doc.malformed(.Data, "invalid poll.progress_path")
+    }
+    if error_path is .Some(ep) && !validate_json_path(ep) {
+        fail zonda.doc.malformed(.Data, "invalid poll.error_path")
+    }
+    let .Some(sv) = succeeded_values else { fail zonda.doc.malformed(.Data, "missing poll.succeeded_values") }
+    let .Some(fv) = failed_values else { fail zonda.doc.malformed(.Data, "missing poll.failed_values") }
+    if sv.len() == 0 || sv.len() > MAX_POLL_STATUS_VALUES || fv.len() == 0 || fv.len() > MAX_POLL_STATUS_VALUES {
+        fail zonda.doc.malformed(.Data, "invalid poll status values")
+    }
+    for v in sv {
+        if zonda.doc.is_blank(v) || zonda.doc.contains_nul(v) {
+            fail zonda.doc.malformed(.Data, "invalid poll succeeded value")
+        }
+    }
+    for v in fv {
+        if zonda.doc.is_blank(v) || zonda.doc.contains_nul(v) {
+            fail zonda.doc.malformed(.Data, "invalid poll failed value")
+        }
+    }
+    DecodedPoll { needs_job_id: ut.contains("{job_id}") }
+}
+
+priv fn decode_http_result_spec(mut r: zonda.doc.JsonReader) -> str fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let seen: Set<str> = Set.new()
+    let result_url_path: Option<str> = .None
+    let result_base64_path: Option<str> = .None
+    let output_extension: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+        }
+        match key {
+            "result_url_path" => result_url_path = read_opt_str_field(mut r)?,
+            "result_base64_path" => result_base64_path = read_opt_str_field(mut r)?,
+            "output_extension" => output_extension = .Some(r.read_str()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+        }
+    }
+    if result_url_path is .None && result_base64_path is .None {
+        fail zonda.doc.malformed(.Data, "result must specify result_url_path or result_base64_path")
+    }
+    if result_url_path is .Some(up) && !validate_json_path(up) {
+        fail zonda.doc.malformed(.Data, "invalid result_url_path")
+    }
+    if result_base64_path is .Some(bp) && !validate_json_path(bp) {
+        fail zonda.doc.malformed(.Data, "invalid result_base64_path")
+    }
+    let .Some(ext) = output_extension else { fail zonda.doc.malformed(.Data, "missing result.output_extension") }
+    if !validate_output_extension(ext) {
+        fail zonda.doc.malformed(.Data, "invalid result.output_extension")
+    }
+    ext
+}
+
+priv fn validate_body_template_reader(mut r: zonda.doc.JsonReader, depth: u64) fails { zonda.doc.DocError } {
+    if depth > MAX_PLUGIN_MANIFEST_DEPTH {
+        fail zonda.doc.DocError.NestingTooDeep { max_depth: MAX_PLUGIN_MANIFEST_DEPTH }
+    }
+    let .Some(b) = r.peek() else {
+        fail zonda.doc.malformed(.Eof, "EOF while parsing body_template")
+    }
+    match b {
+        '{' => {
+            r.begin_object()?
+            let seen: Set<str> = Set.new()
+            let first = true
+            while r.next_key(first)? is .Some(key) {
+                first = false
+                if !seen.insert(key.clone()) {
+                    fail zonda.doc.malformed(.Syntax, "duplicate field `${key}`")
+                }
+                if r.peek() is .Some('"') {
+                    let s = r.read_str()?
+                    let has_ref = validate_body_string(s)?
+                    let is_param_placeholder = s.starts_with("{") && s.ends_with("}")
+                    if is_sensitive_key_name(key) && !has_ref && !is_param_placeholder {
+                        fail zonda.doc.malformed(.Data, "raw credential in body_template")
+                    }
+                } else {
+                    validate_body_template_reader(mut r, depth + 1)?
+                }
+            }
+        },
+        '[' => {
+            r.begin_array()?
+            let first = true
+            while r.next_elem(first)? {
+                first = false
+                validate_body_template_reader(mut r, depth + 1)?
+            }
+        },
+        '"' => {
+            let s = r.read_str()?
+            let _ = validate_body_string(s)?
+        },
+        _ => r.skip_any_value()?,
+    }
+}
+
+priv fn validate_body_string(s: str) -> bool fails { zonda.doc.DocError } {
+    if zonda.doc.contains_nul(s) {
+        fail zonda.doc.malformed(.Data, "body_template string contains NUL")
+    }
+    let .Some(has_ref) = validate_secret_and_env_refs(s) else {
+        fail zonda.doc.malformed(.Data, "invalid secret/env ref in body_template")
+    }
+    let rem = strip_secret_and_env_refs(s)
+    if looks_like_raw_credential_value(rem) {
+        fail zonda.doc.malformed(.Data, "raw credential in body_template")
+    }
+    has_ref
+}
+
+priv fn is_valid_http_method(m: str) -> bool {
+    m == "GET" || m == "POST" || m == "PUT"
+}
+
+/// Validates a declarative plugin or preset identifier (matching `validate_plugin_identifier` in
+/// `crates/zonda-plugin/src/manifest.rs:453-468`): rejects blank, NUL, control chars, separators,
+/// `.`, `..`, any `..` substring, and any ASCII or Unicode whitespace.
+priv fn is_valid_plugin_identifier(id: str) -> bool {
+    if zonda.doc.is_blank(id) || zonda.doc.contains_nul(id) || zonda.doc.contains_control(id) {
+        return false
+    }
+    if id.contains("/") || id.contains("\\") || id == "." || id == ".." || id.contains("..") {
+        return false
+    }
+    for cp in id.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_unicode_whitespace(s: str) -> bool {
+    for cp in s.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_tool_binary(binary: str) -> bool {
+    if zonda.doc.is_blank(binary) || zonda.doc.contains_nul(binary) || zonda.doc.contains_control(binary) {
+        return false
+    }
+    if (try zonda.doc.validate_no_traversal_str(binary)).is_err() {
+        return false
+    }
+    for i in 0..binary.len() {
+        match binary.byte(i) {
+            ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '\'' | '"' => return false,
+            _ => (),
+        }
+    }
+    if !binary.starts_with("/") && contains_unicode_whitespace(binary) {
+        return false
+    }
+    let .Some(fname) = file_name_of_path(binary) else {
+        return false
+    }
+    let lower = to_ascii_lowercase_str(fname)
+    match lower {
+        "sh"
+        | "bash"
+        | "zsh"
+        | "dash"
+        | "fish"
+        | "ksh"
+        | "csh"
+        | "tcsh"
+        | "ash"
+        | "env"
+        | "cmd"
+        | "cmd.exe"
+        | "powershell"
+        | "powershell.exe"
+        | "pwsh"
+        | "pwsh.exe" => false,
+        _ => true,
+    }
+}
+
+priv fn file_name_of_path(path: str) -> Option<str> {
+    let scan = path.len()
+    loop {
+        while scan > 0 && path.byte(scan - 1) == '/' { scan -= 1 }
+        if scan == 0 { return .None }
+        let seg_end = scan
+        while scan > 0 && path.byte(scan - 1) != '/' { scan -= 1 }
+        let name = "${path[scan..seg_end]}"
+        if name == "." { continue }
+        if name == ".." { return .None }
+        return .Some(name)
+    }
+}
+
+priv fn validate_legacy_args_template(args_template: Vec<str>) -> bool {
+    if args_template.len() == 0 || args_template.len() > MAX_MEDIA_TOOL_ARGS {
+        return false
+    }
+    let references_audio = false
+    let references_output_prefix = false
+    let references_output_path = false
+    for arg in args_template {
+        if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES || zonda.doc.contains_nul(arg) {
+            return false
+        }
+        let pos: u64 = 0
+        while pos < arg.len() {
+            let open = std.bytes.find_byte(arg, pos, arg.len(), '{')
+            if open >= arg.len() {
+                if std.bytes.find_byte(arg, pos, arg.len(), '}') < arg.len() {
+                    return false
+                }
+                break
+            }
+            if std.bytes.find_byte(arg, pos, open, '}') < open {
+                return false
+            }
+            let close = std.bytes.find_byte(arg, open + 1, arg.len(), '}')
+            if close >= arg.len() {
+                return false
+            }
+            let token = "${arg[open..close + 1]}"
+            match token {
+                "{audio_path}" => references_audio = true,
+                "{output_prefix}" => references_output_prefix = true,
+                "{output_path}" => references_output_path = true,
+                "{language}" | "{language_primary}" | "{model_path}" => (),
+                _ => return false,
+            }
+            pos = close + 1
+        }
+    }
+    if !references_audio { return false }
+    if references_output_prefix && references_output_path { return false }
+    true
+}
+
+priv fn validate_general_args_template(args_template: Vec<str>) -> bool {
+    if args_template.len() == 0 || args_template.len() > MAX_MEDIA_TOOL_ARGS {
+        return false
+    }
+    for arg in args_template {
+        if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES || zonda.doc.contains_nul(arg) {
+            return false
+        }
+        if arg.contains("$${secret:") || arg.contains("$${env:") {
+            return false
+        }
+        if validate_secret_and_env_refs(arg) is .None {
+            return false
+        }
+        let without_refs = strip_secret_and_env_refs(arg)
+        if looks_like_raw_credential_value(without_refs) {
+            return false
+        }
+        let pos: u64 = 0
+        while pos < without_refs.len() {
+            let open = std.bytes.find_byte(without_refs, pos, without_refs.len(), '{')
+            if open >= without_refs.len() {
+                if std.bytes.find_byte(without_refs, pos, without_refs.len(), '}') < without_refs.len() {
+                    return false
+                }
+                break
+            }
+            if std.bytes.find_byte(without_refs, pos, open, '}') < open {
+                return false
+            }
+            let close = std.bytes.find_byte(without_refs, open + 1, without_refs.len(), '}')
+            if close >= without_refs.len() {
+                return false
+            }
+            let name = "${without_refs[open + 1..close]}"
+            if name.len() == 0 || name.len() > 64 {
+                return false
+            }
+            for i in 0..name.len() {
+                let b = name.byte(i)
+                if !is_ascii_alnum_byte(b) && b != '_' && b != '-' {
+                    return false
+                }
+            }
+            pos = close + 1
+        }
+    }
+    true
+}
+
+priv fn validate_subprocess_env(env: Map<str, str>) -> bool {
+    if env.len() > MAX_SUBPROCESS_ENV_ENTRIES {
+        return false
+    }
+    for key in env.keys_view() {
+        let .Some(val) = env.lookup(key) else { continue }
+        if !validate_env_var_name(key) { return false }
+        if val.len() > MAX_SUBPROCESS_ENV_VALUE_BYTES || zonda.doc.contains_nul(val) {
+            return false
+        }
+        let .Some(has_ref) = validate_secret_and_env_refs(val) else { return false }
+        let rem = strip_secret_and_env_refs(val)
+        if looks_like_raw_credential_value(rem) { return false }
+        if is_sensitive_key_name(key) && !has_ref { return false }
+    }
+    true
+}
+
+priv fn validate_http_headers(headers: Map<str, str>) -> bool {
+    if headers.len() > MAX_HTTP_HEADERS {
+        return false
+    }
+    for name in headers.keys_view() {
+        let .Some(val) = headers.lookup(name) else { continue }
+        if name.len() == 0 || name.len() > 128 { return false }
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !is_ascii_alnum_byte(b) && b != '-' && b != '_' { return false }
+        }
+        let lower = to_ascii_lowercase_str(name)
+        match lower {
+            "host" | "content-length" | "transfer-encoding" | "connection" => return false,
+            _ => (),
+        }
+        if val.len() > MAX_HTTP_HEADER_VALUE_BYTES
+            || zonda.doc.contains_nul(val)
+            || val.contains("\r")
+            || val.contains("\n")
+        {
+            return false
+        }
+        let .Some(has_ref) = validate_secret_and_env_refs(val) else { return false }
+        let rem = strip_secret_and_env_refs(val)
+        if looks_like_raw_credential_value(rem) { return false }
+        if is_sensitive_key_name(name) {
+            if !has_ref { return false }
+            let trimmed = to_ascii_lowercase_str(rem.trim())
+            if trimmed != "" && trimmed != "bearer" && trimmed != "basic" && trimmed != "token" && trimmed != "key" {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn validate_output_extension(ext: str) -> bool {
+    if ext.len() == 0 || ext.len() > MAX_OUTPUT_EXT_BYTES { return false }
+    for i in 0..ext.len() {
+        if !is_ascii_alnum_byte(ext.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_supported_image_gen_extension(ext: str) -> bool {
+    let lower = to_ascii_lowercase_str(ext)
+    lower == "png" || lower == "jpg" || lower == "jpeg" || lower == "webp"
+}
+
+priv fn is_supported_audio_synth_extension(ext: str) -> bool {
+    let lower = to_ascii_lowercase_str(ext)
+    lower == "wav" || lower == "mp3" || lower == "flac" || lower == "m4a" || lower == "ogg"
+}
+
+priv fn validate_json_path(path: str) -> bool {
+    if path.len() == 0 || path.len() > MAX_JSON_PATH_BYTES || zonda.doc.contains_nul(path) {
+        return false
+    }
+    for seg in path.split(".") {
+        if seg.len() == 0 { return false }
+        for i in 0..seg.len() {
+            let b = seg.byte(i)
+            if !is_ascii_alnum_byte(b) && b != '_' && b != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn validate_secret_key_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_SECRET_KEY_BYTES { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum_byte(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn validate_env_var_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_SECRET_KEY_BYTES { return false }
+    let first = name.byte(0)
+    if !is_ascii_alpha_byte(first) && first != '_' { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !is_ascii_alnum_byte(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn validate_secret_and_env_refs(value: str) -> Option<bool> {
+    let found_ref = false
+    let pos: u64 = 0
+    while pos < value.len() {
+        let start = find_substr_from(value, pos, "$${")
+        if start >= value.len() { break }
+        let after = start + 2
+        let end = std.bytes.find_byte(value, after, value.len(), '}')
+        if end >= value.len() { return .None }
+        let inner = "${value[after..end]}"
+        if inner.starts_with("secret:") {
+            let key = "${inner[7..inner.len()]}"
+            if !validate_secret_key_name(key) { return .None }
+            found_ref = true
+        } else if inner.starts_with("env:") {
+            let env_name = "${inner[4..inner.len()]}"
+            if !validate_env_var_name(env_name) { return .None }
+            found_ref = true
+        } else {
+            return .None
+        }
+        pos = end + 1
+    }
+    .Some(found_ref)
+}
+
+priv fn strip_secret_and_env_refs(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    let pos: u64 = 0
+    while pos < value.len() {
+        let start = find_substr_from(value, pos, "$${")
+        if start >= value.len() {
+            out.push_str("${value[pos..value.len()]}")
+            break
+        }
+        if start > pos {
+            out.push_str("${value[pos..start]}")
+        }
+        let end = std.bytes.find_byte(value, start + 2, value.len(), '}')
+        if end >= value.len() {
+            break
+        }
+        pos = end + 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_sensitive_key_name(name: str) -> bool {
+    let lower = to_ascii_lowercase_str(name)
+    match lower {
+        "authorization"
+        | "proxy-authorization"
+        | "x-api-key"
+        | "api-key"
+        | "api_key"
+        | "apikey"
+        | "x-auth-token"
+        | "x-goog-api-key"
+        | "xi-api-key"
+        | "cookie" => return true,
+        _ => (),
+    }
+    lower.contains("secret")
+        || lower.contains("token")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("auth")
+        || lower.contains("credential")
+        || lower.ends_with("_key")
+        || lower.ends_with("-key")
+}
+
+priv fn looks_like_raw_credential_value(text: str) -> bool {
+    for prefix in [
+        "sk_live_",
+        "sk_test_",
+        "ghp_",
+        "github_pat_",
+        "AIza",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+        "sk-",
+        "r8_",
+    ] {
+        if text.contains(prefix) { return true }
+    }
+    let lower = to_ascii_lowercase_str(text)
+    if lower.starts_with("bearer ") {
+        let trimmed = "${lower[7..lower.len()]}".trim()
+        if trimmed != "" && !trimmed.contains("$${") { return true }
+    }
+    if lower.starts_with("basic ") {
+        let trimmed = "${lower[6..lower.len()]}".trim()
+        if trimmed != "" && !trimmed.contains("$${") { return true }
+    }
+    false
+}
+
+priv fn has_braces_in_scheme_or_authority(url: str) -> bool {
+    let sep = find_substr_from(url, 0, "://")
+    if sep >= url.len() { return false }
+    let scheme = "${url[0..sep]}"
+    let after = "${url[sep + 3..url.len()]}"
+    let auth_end = find_authority_end(after)
+    let auth = "${after[0..auth_end]}"
+    scheme.contains("{") || scheme.contains("}") || auth.contains("{") || auth.contains("}")
+}
+
+priv fn validate_http_endpoint_url_strict(url: str) -> bool {
+    if url.len() == 0 || url.len() > MAX_URL_BYTES { return false }
+    if zonda.doc.contains_control(url) || contains_unicode_whitespace(url) { return false }
+    if url.contains("$${") || url.contains("%24%7B") || url.contains("%24%7b") { return false }
+
+    let sep = find_substr_from(url, 0, "://")
+    if sep >= url.len() { return false }
+    let scheme = to_ascii_lowercase_str("${url[0..sep]}")
+    if scheme != "https" { return false }
+
+    let after = "${url[sep + 3..url.len()]}"
+    let auth_end = find_authority_end(after)
+    let auth = "${after[0..auth_end]}"
+    if auth.len() == 0 || auth.contains("@") { return false }
+
+    let .Some((host, port_opt)) = parse_authority_host_port(auth) else { return false }
+    if port_opt is .Some(port_str) {
+        let parsed: Option<u64> = try std.num.parse_u64(port_str)
+        let .Some(p) = parsed else { return false }
+        if p > 65_535 { return false }
+    }
+
+    let rest = "${after[auth_end..after.len()]}"
+    let hash_pos = std.bytes.find_byte(rest, 0, rest.len(), '#')
+    let without_frag = "${rest[0..hash_pos]}"
+    let q_pos = std.bytes.find_byte(without_frag, 0, without_frag.len(), '?')
+    if q_pos < without_frag.len() {
+        let query = "${without_frag[q_pos + 1..without_frag.len()]}"
+        if !validate_url_query_no_raw_credentials(query) { return false }
+    }
+
+    let host_lower = to_ascii_lowercase_str(host)
+    if host_lower == ""
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower == "metadata.google.internal"
+    {
+        return false
+    }
+
+    if (try std.sys.Ipv4Addr.parse_bytes(std.bytes.of_str(host_lower))) is .Ok(v4) {
+        return !is_forbidden_ipv4_strict(v4)
+    }
+    if (try std.sys.Ipv6Addr.parse_bytes(std.bytes.of_str(host_lower))) is .Ok(v6) {
+        return !is_forbidden_ipv6_strict(v6)
+    }
+
+    if host_lower.starts_with(".") || host_lower.ends_with(".") || host_lower.contains("..") {
+        return false
+    }
+    for i in 0..host_lower.len() {
+        let b = host_lower.byte(i)
+        if !is_ascii_alnum_byte(b) && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn validate_url_query_no_raw_credentials(query: str) -> bool {
+    for pair in query.split("&") {
+        if pair == "" { continue }
+        let eq = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        let key_lower = to_ascii_lowercase_str("${pair[0..eq]}")
+        let val = if eq < pair.len() { "${pair[eq + 1..pair.len()]}" } else { "" }
+        if (key_lower == "key" || is_sensitive_key_name(key_lower)) && val != "" {
+            return false
+        }
+        if looks_like_raw_credential_value(val) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_authority_host_port(auth: str) -> Option<(str, Option<str>)> {
+    if auth.starts_with("[") {
+        let close = std.bytes.find_byte(auth, 1, auth.len(), ']')
+        if close >= auth.len() { return .None }
+        let host = "${auth[1..close]}"
+        let rest = "${auth[close + 1..auth.len()]}"
+        if rest == "" {
+            return .Some((host, .None))
+        }
+        if rest.starts_with(":") {
+            let port = "${rest[1..rest.len()]}"
+            if port == "" { return .None }
+            return .Some((host, .Some(port)))
+        }
+        return .None
+    }
+    let last_colon = rfind_byte(auth, ':')
+    if last_colon < auth.len() {
+        let host = "${auth[0..last_colon]}"
+        let port = "${auth[last_colon + 1..auth.len()]}"
+        if host.contains(":") || host == "" || port == "" { return .None }
+        return .Some((host, .Some(port)))
+    }
+    .Some((auth.clone(), .None))
+}
+
+priv fn is_forbidden_ipv4_strict(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    let a = o[0]
+    let b = o[1]
+    let c = o[2]
+    let is_loopback = a == 127
+    let is_private = a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+    let is_link_local = a == 169 && b == 254
+    let is_broadcast = a == 255 && b == 255 && c == 255 && o[3] == 255
+    let is_multicast = a >= 224 && a <= 239
+    let is_doc = (a == 192 && b == 0 && c == 2)
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+    let is_cgnat = a == 100 && b >= 64 && b <= 127
+    let is_benchmark = a == 198 && (b == 18 || b == 19)
+    let is_reserved_high = a >= 240
+    a == 0
+        || is_loopback
+        || is_private
+        || is_link_local
+        || is_broadcast
+        || is_multicast
+        || is_doc
+        || is_cgnat
+        || is_benchmark
+        || is_reserved_high
+}
+
+priv fn is_forbidden_ipv6_strict(ip: std.sys.Ipv6Addr) -> bool {
+    if ip == std.sys.Ipv6Addr.LOCALHOST { return true }
+    let s0 = ((ip.hi >> 48) & 0xFFFF).to_u16()
+    let s1 = ((ip.hi >> 32) & 0xFFFF).to_u16()
+    let s2 = ((ip.hi >> 16) & 0xFFFF).to_u16()
+    let s4 = ((ip.lo >> 48) & 0xFFFF).to_u16()
+    let s5 = ((ip.lo >> 32) & 0xFFFF).to_u16()
+    if (s0 & 0xe000u16) != 0x2000u16 { return true }
+    let is_teredo = s0 == 0x2001u16 && s1 == 0x0000u16
+    let is_benchmarking = s0 == 0x2001u16 && s1 == 0x0002u16 && s2 == 0x0000u16
+    let is_orchid = s0 == 0x2001u16 && (s1 & 0xfff0u16) == 0x0010u16
+    let is_orchid_v2 = s0 == 0x2001u16 && (s1 & 0xfff0u16) == 0x0020u16
+    let is_doc_rfc3849 = s0 == 0x2001u16 && s1 == 0x0db8u16
+    let is_doc_rfc9637 = s0 == 0x3fffu16 && (s1 & 0xf000u16) == 0x0000u16
+    let is_6to4 = s0 == 0x2002u16
+    let is_isatap = (s4 & 0xfcffu16) == 0u16 && s5 == 0x5efeu16
+    is_teredo
+        || is_benchmarking
+        || is_orchid
+        || is_orchid_v2
+        || is_doc_rfc3849
+        || is_doc_rfc9637
+        || is_6to4
+        || is_isatap
+}
+
+priv fn find_authority_end(s: str) -> u64 {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' { return i }
+    }
+    s.len()
+}
+
+priv fn find_substr_from(s: str, from: u64, needle: str) -> u64 {
+    if needle.len() == 0 { return from }
+    if from >= s.len() || needle.len() > s.len() - from { return s.len() }
+    let limit = s.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let matched = for j in 0..needle.len() {
+            if s.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return i }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn rfind_byte(s: str, want: u8) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == want { return i }
+    }
+    s.len()
+}
+
+priv fn replace_all_str(s: str, from: str, to: str) -> str {
+    if from == "" { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    while pos < s.len() {
+        let idx = find_substr_from(s, pos, from)
+        if idx >= s.len() {
+            out.push_str("${s[pos..s.len()]}")
+            break
+        }
+        if idx > pos {
+            out.push_str("${s[pos..idx]}")
+        }
+        out.push_str(to)
+        pos = idx + from.len()
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_ascii_alpha_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alnum_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || is_ascii_digit_byte(b)
+}
+
+priv fn to_ascii_lowercase_str(s: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            buf.push_byte(b + 32)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn ends_with_json_ignore_ascii_case(path: str) -> bool {
+    if path.len() < 5 { return false }
+    let tail = "${path[path.len() - 5..path.len()]}"
+    tail.eq_ignore_ascii_case(".json")
+}
+
+priv fn path_within_root(path: str, root: str) -> bool {
+    if root == "" { return false }
+    let end = root.len()
+    while end > 1 && root.byte(end - 1) == '/' { end -= 1 }
+    let norm = "${root[0..end]}"
+    if norm == "/" {
+        path.starts_with("/")
+    } else if path == norm {
+        true
+    } else {
+        path.starts_with("${norm}/")
+    }
+}
+
+priv fn plugin_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}

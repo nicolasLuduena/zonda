@@ -1,0 +1,250 @@
+/// Shows what this package decides about texts, to compare it with Rust (see parity/):
+///
+///   text answer CASES OUT PICTURES [DIR]    what it decides about each case, in the form of
+///                                          parity/src/bin/oracle.rs, and the pictures' pixels
+///   text effects OUT                       made-up uses of what captions draw around letters
+///   text bench CASES NAME RUNS [DIR]       time to lay out one case, and to draw it too
+///
+/// DIR is a Project folder whose fonts are used.
+namespace text
+
+extern service Clock { fn now(kind: i32, @ptr mut at: [i64]) -> i32 = "clock_gettime" }
+
+fn now_ns() -> u64 needs { Clock } {
+    let t: [i64; 2] = [0i64, 0]
+    let _ = Clock.now(1, mut t)
+    (t[0] * 1000000000 + t[1]).to_u64()
+}
+
+fn arg(i: u64) -> str needs { std.sys.Env } { std.sys.Env.arg(i) ?? "" }
+fn say(line: str) needs { std.sys.Stdio } fails { Refused } {
+    try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => fail Refused { why: "can't write the answer" } }
+}
+
+struct Refused { why: str }
+
+fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.read(path)? } catch { _ => fail Refused { why: "can't read ${path}" } }
+}
+fn write_file(path: str, data: [u8]) needs { std.sys.Fs } fails { Refused } {
+    try { std.sys.Fs.write_atomic(path, data)? } catch { _ => fail Refused { why: "can't write ${path}" } }
+}
+fn read_case_file(path: str) -> Vec<Case> needs { std.sys.Fs } fails { Refused } {
+    let bytes = read_file(path)?
+    try { read_cases(std.text.from_utf8_slice(bytes.view_of())?)? } catch { std.Malformed { .. } => fail Refused { why: "${path} is malformed" } }
+}
+
+/// The Project in the folder that argument `at` names, if there is one.
+struct Opened { dir: str, project: zonda.doc.Project }
+fn open_project(at: u64) -> Option<Opened> needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let .Some(dir) = std.sys.Env.arg(at) else { return .None }
+    let project = try { zonda.doc.load_project_dir(dir)? } catch { e => fail Refused { why: e.message() } }
+    .Some(Opened { dir, project })
+}
+
+@overflow(wrap)
+fn fnv(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in data { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+const DIGITS: str = "0123456789abcdef"
+fn push_hex(mut out: std.bytes.Bytes, v: u64, digits: u64) {
+    let i = digits
+    while i > 0 { i -= 1; out.push_byte(DIGITS.byte((v >> (i * 4)) & 15)) }
+}
+/// A space, then the bits of `v`.
+fn push_f32(mut out: std.bytes.Bytes, v: f32) { out.push_str(" "); push_hex(mut out, v.to_bits().to_u64(), 8) }
+
+/// Everything a layout decides. Numbers are written as their bits.
+fn describe(mut out: std.bytes.Bytes, fonts: Fonts, l: Layout) {
+    let hashes: Vec<u64> = []
+    for font in fonts.list { hashes.push(fnv(font.data.view_of())) }
+    out.push_str("box")
+    push_f32(mut out, l.w)
+    push_f32(mut out, l.h)
+    for line in l.lines {
+        out.push_str("\nline ${line.start} ${line.end}")
+        push_f32(mut out, line.baseline)
+        push_f32(mut out, line.offset)
+        push_f32(mut out, line.advance)
+        push_f32(mut out, line.hanging)
+        for placed in l.place(line) {
+            let run = l.runs[placed.run]
+            out.push_str("\nrun ")
+            push_hex(mut out, hashes[fonts.instances[run.font].font], 16)
+            push_f32(mut out, run.size)
+            for g in placed.glyphs {
+                out.push_str("\ng ${g.id}")
+                push_f32(mut out, g.x)
+                push_f32(mut out, g.y)
+            }
+        }
+    }
+    out.push_str("\n")
+}
+
+fn answer() needs { TextFfi, std.sys.Env, std.sys.Fs } fails { Refused } {
+    let e = TextEngine.new()
+    let cache = FontCache.new()
+    let out = std.bytes.Bytes.new()
+    let pictures = std.bytes.Bytes.new()
+    if open_project(4)? is .Some(opened) {
+        for media in font_records(opened.project) {
+            let found = e.imported_font(mut cache, opened.dir, opened.project, media)
+            let .Some(font) = found else { fail Refused { why: "${media.id} is not a font" } }
+            let usage = match font.usage { .Used => "used", .Shadowed => "shadowed", .NotLoaded => "not-loaded" }
+            out.push_str("font ${media.id} ${usage} ${std.text.join(font.replaces, ",")} ${font.family_name}\n")
+        }
+        e.use_fonts(cache.already_loaded(opened.project), cache)
+    }
+    // Cases in a row that look the same share a picture, as they do in a renderer.
+    let last_key: Option<TextCacheKey> = .None
+    let last: Option<RasterizedText> = .None
+    for case in read_case_file(arg(1))? {
+        out.push_str("case ${case.name}\n")
+        let layer = case.layer
+        try {
+            let shaped = e.shape(layer.text, layer.style, validate_text_layer(layer)?)?
+            describe(mut out, e.fonts, shaped.layout)
+            let measured = e.measure_text(layer.text, layer.language, layer.style)?
+            out.push_str("measured")
+            for v in measured.size { push_f32(mut out, v) }
+            for v in measured.visual_bounds { push_f32(mut out, v) }
+            out.push_str("\n")
+            if measured.font_fallback is .Some(f) { out.push_str("fallback ${f.resolved}\n") }
+        } catch { error => { out.push_str("refused ${error.message()}\n"); continue } }
+        let key = TextCacheKey.from_layer(layer)
+        let same = last_key is .Some(before) && before == key
+        if !same {
+            last_key = .None
+            try { last = e.rasterize_text_layer(layer, MAX_TEXT_TEXTURE_DIMENSION)? }
+            catch { error => { out.push_str("not drawn ${error.message()}\n"); continue } }
+            last_key = .Some(key)
+        }
+        if last is .Some(p) {
+            out.push_str("picture ${p.width} ${p.height} ${p.offset_x.to_i64()} ${p.offset_y.to_i64()}\n")
+            pictures.push_bytes(p.rgba8.view_of())
+        } else { out.push_str("picture none\n") }
+    }
+    write_file(arg(2), out.view_of())?
+    write_file(arg(3), pictures.view_of())?
+    e.close()
+}
+
+/// `Random` in parity/src/lib.rs.
+@derive(Copy)
+struct Random { state: u64 }
+@overflow(wrap)
+fn Random.under(mut r: Random, n: u64) -> u64 {
+    r.state = r.state ^ (r.state >> 12)
+    r.state = r.state ^ (r.state << 25)
+    r.state = r.state ^ (r.state >> 27)
+    ((r.state * 0x2545f4914f6cdd1d) >> 33) % n
+}
+fn Random.byte(mut r: Random) -> u8 { r.under(256).to_u8() }
+fn Random.side(mut r: Random, from: i64, count: u64) -> i64 { from + r.under(count).to_i64() }
+fn Random.quarters(mut r: Random, from: i64, count: u64) -> f32 { r.side(from, count).to_f32() / 4.0 }
+
+/// The same calls with the same numbers as `effects` in parity/src/lib.rs.
+fn effects() needs { std.sys.Env, std.sys.Fs } fails { Refused } {
+    let r = Random { state: 77 }
+    let out = std.bytes.Bytes.new()
+    for round in 0..500 {
+        let w = 16 + r.under(48)
+        let h = 8 + r.under(40)
+        let rgba8: Vec<u8> = []
+        for _ in 0..w * h * 4 { let v = r.byte(); rgba8.push(if round % 3 == 0 { 0 } else { v }) }
+        let mask: Vec<u8> = []
+        for _ in 0..w * h { mask.push(if r.under(5) == 0 { r.byte() } else { 0 }) }
+        let color = [r.byte(), r.byte(), r.byte(), r.byte()]
+        let straight = zonda.doc.ColorRgba.from_u8(color[0], color[1], color[2], color[3])
+        if round % 4 < 2 {
+            let radius = r.quarters(-8, 100)
+            let x = r.side(-20, 60)
+            let y = r.side(-20, 50)
+            let right = x + r.side(-2, 60)
+            draw_rounded_rect_over(mut rgba8, w, h, [x, y, right, y + r.side(-2, 50)], radius, color)
+        } else if round % 4 == 2 {
+            let dx = r.quarters(-60, 121)
+            let dy = r.quarters(-60, 121)
+            composite_drop_shadow(mut rgba8, mask, w, h, dx, dy, r.quarters(0, 140), straight)
+        } else {
+            composite_glyph_outline(mut rgba8, mask, w, h, r.quarters(0, 40), straight)
+        }
+        out.push_bytes(rgba8.view_of())
+    }
+    write_file(arg(1), out.view_of())?
+}
+
+fn ms3(ns: u64) -> str {
+    let us = ns / 1000
+    let frac = us % 1000
+    "${us / 1000}.${if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }}${frac}"
+}
+
+fn bench() needs { TextFfi, Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Refused, TextError } {
+    let cache = FontCache.new()
+    let fonts = if open_project(4)? is .Some(opened) { cache.load(opened.dir, opened.project) } else { ProjectFonts.none() }
+    let e = TextEngine.with_project_fonts(fonts, cache)
+    let name = arg(2)
+    let runs = number(arg(3)).to_u64()
+    for case in read_case_file(arg(1))? {
+        if case.name != name { continue }
+        let layouts: Vec<u64> = []
+        let both: Vec<u64> = []
+        while both.len() < runs {
+            let start = now_ns()
+            let _ = e.shape_text_layer(case.layer)?
+            let middle = now_ns()
+            let _ = e.rasterize_text_layer(case.layer, MAX_TEXT_TEXTURE_DIMENSION)?
+            layouts.push(middle - start)
+            both.push(now_ns() - middle)
+        }
+        layouts.sort()
+        both.sort()
+        say("${name}: layout ${ms3(layouts[runs / 2])} ms, layout and picture ${ms3(both[runs / 2])} ms (medians of ${runs}; worst ${ms3(layouts[runs - 1])} and ${ms3(both[runs - 1])})")?
+    }
+    e.close()
+}
+
+pub fn main() -> u8 {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, Clock, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.FsSys, std.sys.SystemFs } {
+        try {
+            if arg(0) == "answer" { answer()?; 0 }
+            else if arg(0) == "effects" { effects()?; 0 }
+            else if arg(0) == "bench" { bench()?; 0 }
+            else { std.sys.Stdio.eprintln("usage: see the top of main.blood"); 2 }
+        } catch {
+            Refused { why } => { std.sys.Stdio.eprintln("text: ${why}"); 1 }
+            e => { std.sys.Stdio.eprintln("text: ${e.message()}"); 1 }
+        }
+    }
+}
+
+// golden.tsv holds cases and a hash of what Rust decides about each: lines, fonts, glyphs and the
+// bits of every position. `parity/run` compares many more, and the pictures.
+test "text is laid out exactly as in Rust" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, std.Unsafe, std.sys.FsSys, std.sys.SystemFs } {
+        let e = TextEngine.new()
+        let source = std.sys.Fs.read_text("apps/text/golden.tsv")?
+        let wanted: Vec<str> = []
+        for line in source.lines() { let f = line.split("\t"); wanted.push(f[8].clone()) }
+        let wrong: Vec<str> = []
+        let i: u64 = 0
+        for case in read_cases(source)? {
+            let out = std.bytes.Bytes.new()
+            let layer = case.layer
+            let shaped = e.shape(layer.text, layer.style, validate_text_layer(layer)?)?
+            describe(mut out, e.fonts, shaped.layout)
+            let hash = std.bytes.Bytes.new()
+            push_hex(mut hash, fnv(out.view_of()), 16)
+            if std.text.from_utf8_slice(hash.view_of())? != wanted[i] { wrong.push(case.name.clone()) }
+            i += 1
+        }
+        e.close()
+        assert i > 100
+        assert wrong == []
+    }
+}
