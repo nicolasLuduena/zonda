@@ -1,5 +1,5 @@
 // Generator for `bus.timeline` comparison cases: timed projects + sequences of
-// `split_clip` commits, undos, and redos exercising every error kind and edge case.
+// `split_clip` and `trim_clip` commits, undos, and redos exercising every error kind and edge case.
 namespace zonda.compare
 
 const TL_SEC: i64 = 705_600_000
@@ -12,8 +12,11 @@ priv struct LiveClip {
     clip_id: str
     start: i64
     end: i64
+    source_in: i64
     rate_num: i64
     rate_den: i64
+    /// > 0 media duration in ticks; 0 video SmartMedia with no duration; < 0 overlay image (unbounded).
+    media_dur: i64
 }
 
 priv fn audio_clip_id(composition_id: str) -> str {
@@ -56,9 +59,9 @@ priv fn generate_timeline_case(mut r: std.rand.Rng, samples: Map<str, str>) -> s
         match samples.lookup("timed_project.json") {
             .Some(sample) => {
                 let clips: Vec<LiveClip> = [
-                    LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-1", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
-                    LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-2", start: 1_058_400_000, end: 1_764_000_000, rate_num: 2, rate_den: 1 },
-                    LiveClip { composition_id: "comp-main", track_id: "track-ov1", clip_id: "clip-logo", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
+                    LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-1", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: 4 * TL_SEC },
+                    LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-2", start: 1_058_400_000, end: 1_764_000_000, source_in: 352_800_000, rate_num: 2, rate_den: 1, media_dur: 0 },
+                    LiveClip { composition_id: "comp-main", track_id: "track-ov1", clip_id: "clip-logo", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: -1 },
                 ]
                 (sample, move clips)
             },
@@ -69,6 +72,7 @@ priv fn generate_timeline_case(mut r: std.rand.Rng, samples: Map<str, str>) -> s
     } else {
         build_timeline_project(mut r, true)
     }
+    let tl_dur: i64 = if mode < 30 { 3 * TL_SEC } else { 4 * TL_SEC }
 
     let step_count = r.below(7) + 2
     let steps: Vec<str> = []
@@ -79,51 +83,56 @@ priv fn generate_timeline_case(mut r: std.rand.Rng, samples: Map<str, str>) -> s
     for step_idx in 0..step_count {
         let ts = "2026-01-01T00:00:${two_digits(step_idx + 1)}Z"
         let roll = r.below(1000)
-        if roll < 420 {
-            // Valid single or compound split_clip commit.
-            let (tx_json, new_clips, used) = make_valid_split_tx(mut r, live, next_id, step_idx)
+        if roll < 380 {
+            // Valid single or compound split_clip/trim_clip commits.
+            let (tx_json, new_clips, used) = make_valid_edit_tx(mut r, live, next_id, step_idx, tl_dur)
             next_id += used
             live = move new_clips
             depth += 1
             redo_depth = 0
             steps.push("{\"commit\":${std.json.encode(tx_json)},\"at\":\"$ts\"}")
-        } else if roll < 590 {
+        } else if roll < 530 {
             // Undo (hits both valid undo and NothingToUndo).
             if depth > 0 {
                 depth -= 1
                 redo_depth += 1
             }
             steps.push("\"undo\"")
-        } else if roll < 720 {
+        } else if roll < 650 {
             // Redo (hits both valid redo and NothingToRedo).
             if redo_depth > 0 {
                 redo_depth -= 1
                 depth += 1
             }
             steps.push("\"redo\"")
-        } else if roll < 775 {
+        } else if roll < 700 {
             // NotFound (missing composition, track, or clip).
             let tx = make_not_found_tx(mut r, live, next_id)
             next_id += 1
             steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
-        } else if roll < 825 {
+        } else if roll < 745 {
             // DuplicateId (existing video/overlay/audio clip or compound collision).
             let tx = make_duplicate_id_tx(mut r, live, next_id)
             next_id += 1
             steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
-        } else if roll < 880 {
-            // InvalidTimelineEdit (out-of-range split_at, fractional rate alignment, static comp).
+        } else if roll < 800 {
+            // InvalidTimelineEdit (bad split, out-of-range trim, static comp, fractional alignment).
             let tx = make_invalid_edit_tx(mut r, live, next_id)
             next_id += 1
             steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
-        } else if roll < 920 {
-            // SourceBoundsOutOfRange (right half has zero source ticks under slow-mo rational rate).
+        } else if roll < 845 {
+            // SourceBoundsOutOfRange (zero source tail split, trim past media duration or no media duration).
             let tx = make_source_bounds_tx(mut r, live, next_id)
             next_id += 1
             steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
-        } else if roll < 935 {
+        } else if roll < 910 {
+            // ClipOverlap (trim extending into a neighbouring clip by one or more ticks).
+            let tx = make_trim_overlap_tx(mut r, live, next_id)
+            next_id += 1
+            steps.push("{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}")
+        } else if roll < 925 {
             // Doc.InvalidField (blank or NUL timestamp).
-            let (tx_json, _, used) = make_valid_split_tx(mut r, live, next_id, step_idx)
+            let (tx_json, _, used) = make_valid_edit_tx(mut r, live, next_id, step_idx, tl_dur)
             next_id += used
             let bad_ts = if r.below(2) == 0 { "" } else { "   " }
             steps.push("{\"commit\":${std.json.encode(tx_json)},\"at\":\"$bad_ts\"}")
@@ -165,12 +174,12 @@ priv fn build_rational_project(mut r: std.rand.Rng) -> (str, Vec<LiveClip>) {
     let audio_tracks = "\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Audio Bed\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}],\"comp-alt\":[{\"id\":\"track-alt-a1\",\"name\":\"Alt Bed\",\"gain\":0.5,\"muted\":true,\"clips\":[{\"id\":\"clip-alt-a\",\"name\":\"Alt Audio\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]"
     let proj = "{\"schema_version\":1,\"title\":\"Rational Timeline ${r.below(100)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$media},\"compositions\":{$comp_main,$comp_static,$comp_alt},\"audio_tracks\":{$audio_tracks},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1},\"zonda.test\":{\"tiny\":1e-7,\"one\":1.0}}}"
     let clips: Vec<LiveClip> = [
-        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-r1", start: 0, end: dur_a, rate_num: rn, rate_den: rd },
-        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-tail", start: dur_a + 100, end: dur_a + 100 + dur_tail, rate_num: rn, rate_den: rd },
-        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-nodur", start: TL_SEC, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 },
-        LiveClip { composition_id: "comp-main", track_id: "track-hidden", clip_id: "clip-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
-        LiveClip { composition_id: "comp-alt", track_id: "track-alt", clip_id: "clip-alt", start: 0, end: 2 * TL_SEC, rate_num: rn, rate_den: rd },
-        LiveClip { composition_id: "comp-alt", track_id: "track-alt-hidden", clip_id: "clip-alt-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 },
+        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-r1", start: 0, end: dur_a, source_in: 10, rate_num: rn, rate_den: rd, media_dur: 10 * TL_SEC },
+        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-tail", start: dur_a + 100, end: dur_a + 100 + dur_tail, source_in: 0, rate_num: rn, rate_den: rd, media_dur: 10 * TL_SEC },
+        LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-nodur", start: TL_SEC, end: 2 * TL_SEC, source_in: 500, rate_num: 1, rate_den: 1, media_dur: 0 },
+        LiveClip { composition_id: "comp-main", track_id: "track-hidden", clip_id: "clip-hidden", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: 10 * TL_SEC },
+        LiveClip { composition_id: "comp-alt", track_id: "track-alt", clip_id: "clip-alt", start: 0, end: 2 * TL_SEC, source_in: 10, rate_num: rn, rate_den: rd, media_dur: 10 * TL_SEC },
+        LiveClip { composition_id: "comp-alt", track_id: "track-alt-hidden", clip_id: "clip-alt-hidden", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: 10 * TL_SEC },
     ]
     (proj, move clips)
 }
@@ -201,79 +210,51 @@ priv fn build_timeline_project(mut r: std.rand.Rng, include_slow: bool) -> (str,
     let audio_tracks = "\"comp-main\":[{\"id\":\"track-a1\",\"name\":\"Bed\",\"gain\":0.75,\"muted\":false,\"clips\":[{\"id\":\"clip-a1\",\"name\":\"Intro Bed\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}],\"comp-alt\":[{\"id\":\"track-alt-a1\",\"name\":\"Alt Bed\",\"gain\":0.5,\"muted\":true,\"clips\":[{\"id\":\"clip-alt-a\",\"name\":\"Alt Audio\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":$TL_SEC,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]"
     let proj = "{\"schema_version\":1,\"title\":\"Cut Lab ${r.below(1000)}\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{$media},\"compositions\":{$comp_main,$comp_static,$comp_alt},\"audio_tracks\":{$audio_tracks},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1}}}"
     let live: Vec<LiveClip> = Vec.with_capacity(8)
-    live.push(LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-1", start: 0, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 })
+    live.push(LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-1", start: 0, end: 2 * TL_SEC, source_in: 1000, rate_num: 1, rate_den: 1, media_dur: 6 * TL_SEC })
     if include_slow {
-        live.push(LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-slow", start: 2 * TL_SEC, end: 2 * TL_SEC + 5, rate_num: 1, rate_den: 3 })
-        live.push(LiveClip { composition_id: "comp-main", track_id: "track-v2", clip_id: "clip-half", start: 0, end: 3, rate_num: 1, rate_den: 2 })
+        live.push(LiveClip { composition_id: "comp-main", track_id: "track-v1", clip_id: "clip-slow", start: 2 * TL_SEC, end: 2 * TL_SEC + 5, source_in: 0, rate_num: 1, rate_den: 3, media_dur: 6 * TL_SEC })
+        live.push(LiveClip { composition_id: "comp-main", track_id: "track-v2", clip_id: "clip-half", start: 0, end: 3, source_in: 0, rate_num: 1, rate_den: 2, media_dur: 6 * TL_SEC })
     }
-    live.push(LiveClip { composition_id: "comp-main", track_id: "track-hidden", clip_id: "clip-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 })
-    live.push(LiveClip { composition_id: "comp-main", track_id: "track-ov1", clip_id: "clip-ov", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 })
-    live.push(LiveClip { composition_id: "comp-alt", track_id: "track-alt", clip_id: "clip-alt", start: 0, end: 2 * TL_SEC, rate_num: 1, rate_den: 1 })
-    live.push(LiveClip { composition_id: "comp-alt", track_id: "track-alt-hidden", clip_id: "clip-alt-hidden", start: 0, end: TL_SEC, rate_num: 1, rate_den: 1 })
+    live.push(LiveClip { composition_id: "comp-main", track_id: "track-hidden", clip_id: "clip-hidden", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: 6 * TL_SEC })
+    live.push(LiveClip { composition_id: "comp-main", track_id: "track-ov1", clip_id: "clip-ov", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: -1 })
+    live.push(LiveClip { composition_id: "comp-alt", track_id: "track-alt", clip_id: "clip-alt", start: 0, end: 2 * TL_SEC, source_in: 2000, rate_num: 1, rate_den: 1, media_dur: 6 * TL_SEC })
+    live.push(LiveClip { composition_id: "comp-alt", track_id: "track-alt-hidden", clip_id: "clip-alt-hidden", start: 0, end: TL_SEC, source_in: 0, rate_num: 1, rate_den: 1, media_dur: 6 * TL_SEC })
     (proj, move live)
 }
 
-priv fn make_valid_split_tx(
+priv fn make_valid_edit_tx(
     mut r: std.rand.Rng,
     live: Vec<LiveClip>,
     base_id: u64,
     step_idx: u64,
+    tl_dur: i64,
 ) -> (str, Vec<LiveClip>, u64) {
     let working = live.clone()
     let cmd_count: u64 = if r.below(4) == 0 { 2 } else { 1 }
     let cmds: Vec<str> = []
     let used: u64 = 0
     for _ in 0..cmd_count {
-        let splittable: Vec<u64> = []
-        for i in 0..working.len() {
-            let c = working[i]
-            let span = c.end - c.start
-            // Ensure both left and right halves align to rate_den and yield >= 1 source tick.
-            if span >= c.rate_den * 2 {
-                splittable.push(i)
-            }
+        let split_res: Option<(str, Vec<LiveClip>)> = if r.below(100) < 45 {
+            make_split_cmd(mut r, working, base_id + used)
+        } else {
+            .None
         }
-        if splittable.is_empty() { break }
-        let idx = splittable[r.below(splittable.len())]
-        let target = working[idx].clone()
-        let comp = target.composition_id.clone()
-        let span = target.end - target.start
-        let max_units = span / target.rate_den - 1
-        let units = (r.below(max_units.to_u64()) + 1).to_i64()
-        let split_at = target.start + units * target.rate_den
-        let new_id = pick_split_new_id(mut r, working, comp, "split-${base_id + used}")
-        used += 1
-        let name_field = match r.below(4) {
-            0 => "",
-            1 => ",\"new_clip_name\":null",
-            2 => ",\"new_clip_name\":\"Part ${base_id + used}\"",
-            _ => ",\"new_clip_name\":\"Corte ñ 🎬\"",
+        match split_res {
+            .Some((cmd, next_working)) => {
+                cmds.push(cmd)
+                working = move next_working
+                used += 1
+            },
+            .None => {
+                match make_trim_cmd(mut r, working, tl_dur) {
+                    .Some((cmd, next_working)) => {
+                        cmds.push(cmd)
+                        working = move next_working
+                    },
+                    .None => {},
+                }
+            },
         }
-        cmds.push("{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"$new_id\"$name_field}")
-        let left = LiveClip {
-            composition_id: target.composition_id.clone(),
-            track_id: target.track_id.clone(),
-            clip_id: target.clip_id.clone(),
-            start: target.start,
-            end: split_at,
-            rate_num: target.rate_num,
-            rate_den: target.rate_den,
-        }
-        let right = LiveClip {
-            composition_id: target.composition_id.clone(),
-            track_id: target.track_id.clone(),
-            clip_id: move new_id,
-            start: split_at,
-            end: target.end,
-            rate_num: target.rate_num,
-            rate_den: target.rate_den,
-        }
-        let next_working: Vec<LiveClip> = Vec.with_capacity(working.len() + 1)
-        for j in 0..idx { next_working.push(working[j].clone()) }
-        next_working.push(move left)
-        next_working.push(move right)
-        for j in idx + 1..working.len() { next_working.push(working[j].clone()) }
-        working = move next_working
     }
     if cmds.is_empty() {
         // Fallback: split the first clip at one unit past its start.
@@ -282,10 +263,168 @@ priv fn make_valid_split_tx(
         let split_at = fb.start + fb.rate_den
         let cmd = "{\"type\":\"split_clip\",\"composition_id\":\"${fb.composition_id}\",\"track_id\":\"${fb.track_id}\",\"clip_id\":\"${fb.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"$fallback_id\"}"
         used += 1
-        return ("{\"label\":\"Split $step_idx\",\"commands\":[$cmd]}", live.clone(), used)
+        return ("{\"label\":\"Edit $step_idx\",\"commands\":[$cmd]}", live.clone(), used)
     }
-    let tx = "{\"label\":\"Split step $step_idx\",\"commands\":[${std.text.join(cmds, ",")}]}"
+    let tx = "{\"label\":\"Edit step $step_idx\",\"commands\":[${std.text.join(cmds, ",")}]}"
     (tx, move working, used)
+}
+
+priv fn make_split_cmd(
+    mut r: std.rand.Rng,
+    live: Vec<LiveClip>,
+    id_num: u64,
+) -> Option<(str, Vec<LiveClip>)> {
+    let splittable: Vec<u64> = []
+    for i in 0..live.len() {
+        let c = live[i]
+        let span = c.end - c.start
+        // Ensure both left and right halves align to rate_den and yield >= 1 source tick.
+        if span >= c.rate_den * 2 {
+            splittable.push(i)
+        }
+    }
+    if splittable.is_empty() { return .None }
+    let idx = splittable[r.below(splittable.len())]
+    let target = live[idx].clone()
+    let comp = target.composition_id.clone()
+    let span = target.end - target.start
+    let max_units = span / target.rate_den - 1
+    let units = (r.below(max_units.to_u64()) + 1).to_i64()
+    let split_at = target.start + units * target.rate_den
+    let new_id = pick_split_new_id(mut r, live, comp, "split-$id_num")
+    let name_field = match r.below(4) {
+        0 => "",
+        1 => ",\"new_clip_name\":null",
+        2 => ",\"new_clip_name\":\"Part $id_num\"",
+        _ => ",\"new_clip_name\":\"Corte ñ 🎬\"",
+    }
+    let cmd = "{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"$new_id\"$name_field}"
+    let source_advance = units * target.rate_num
+    let left = LiveClip {
+        composition_id: target.composition_id.clone(),
+        track_id: target.track_id.clone(),
+        clip_id: target.clip_id.clone(),
+        start: target.start,
+        end: split_at,
+        source_in: target.source_in,
+        rate_num: target.rate_num,
+        rate_den: target.rate_den,
+        media_dur: target.media_dur,
+    }
+    let right = LiveClip {
+        composition_id: target.composition_id.clone(),
+        track_id: target.track_id.clone(),
+        clip_id: move new_id,
+        start: split_at,
+        end: target.end,
+        source_in: target.source_in + source_advance,
+        rate_num: target.rate_num,
+        rate_den: target.rate_den,
+        media_dur: target.media_dur,
+    }
+    let next_working: Vec<LiveClip> = Vec.with_capacity(live.len() + 1)
+    for j in 0..idx { next_working.push(live[j].clone()) }
+    next_working.push(move left)
+    next_working.push(move right)
+    for j in idx + 1..live.len() { next_working.push(live[j].clone()) }
+    .Some((cmd, move next_working))
+}
+
+priv fn make_trim_cmd(
+    mut r: std.rand.Rng,
+    live: Vec<LiveClip>,
+    tl_dur: i64,
+) -> Option<(str, Vec<LiveClip>)> {
+    let candidates: Vec<u64> = []
+    for i in 0..live.len() {
+        let c = live[i]
+        if c.media_dur != 0 && c.rate_num > 0 && c.rate_den > 0 {
+            candidates.push(i)
+        }
+    }
+    if candidates.is_empty() { return .None }
+    let idx = candidates[r.below(candidates.len())]
+    let target = live[idx].clone()
+
+    let free_start: i64 = 0
+    let free_end: i64 = tl_dur
+    for i in 0..live.len() {
+        if i == idx { continue }
+        let c = live[i]
+        if c.composition_id != target.composition_id || c.track_id != target.track_id { continue }
+        if c.end <= target.start && c.end > free_start { free_start = c.end }
+        if c.start >= target.end && c.start < free_end { free_end = c.start }
+    }
+    let rn = target.rate_num
+    let rd = target.rate_den
+    let min_dur = (rd + rn - 1) / rn
+    let span = target.end - target.start
+    if span < min_dur || free_end - free_start < min_dur { return .None }
+
+    let source_in_new: i64 = 0
+    let dur_cap: i64 = 0
+    if target.media_dur > 0 {
+        let min_scaled_src = (min_dur * rn + rd - 1) / rd
+        let max_source_in = target.media_dur - min_scaled_src
+        if max_source_in < 0 { return .None }
+        let choice = r.below(4)
+        if choice == 0 {
+            source_in_new = 0
+        } else if choice == 1 {
+            source_in_new = target.source_in
+        } else {
+            source_in_new = r.below((max_source_in + 1).to_u64()).to_i64()
+        }
+        if source_in_new > max_source_in { source_in_new = max_source_in }
+        let budget = target.media_dur - source_in_new
+        dur_cap = (budget * rd) / rn
+    } else if target.media_dur < 0 {
+        source_in_new = if r.below(2) == 0 { 0 } else { r.below(1000).to_i64() }
+        dur_cap = free_end - free_start
+    } else {
+        return .None
+    }
+
+    let max_tl_dur = free_end - free_start
+    let max_dur = if dur_cap < max_tl_dur { dur_cap } else { max_tl_dur }
+    if max_dur < min_dur { return .None }
+    let mode = r.below(4)
+    let new_start: i64 = 0
+    let new_dur: i64 = 0
+    if mode == 0 {
+        let inner_cap = if max_dur < span { max_dur } else { span }
+        if inner_cap < min_dur { return .None }
+        new_dur = min_dur + r.below((inner_cap - min_dur + 1).to_u64()).to_i64()
+        let max_offset = span - new_dur
+        new_start = target.start + r.below((max_offset + 1).to_u64()).to_i64()
+    } else if mode == 1 {
+        new_dur = min_dur + r.below((max_dur - min_dur + 1).to_u64()).to_i64()
+        new_start = free_start
+    } else if mode == 2 {
+        new_dur = min_dur + r.below((max_dur - min_dur + 1).to_u64()).to_i64()
+        new_start = free_end - new_dur
+    } else {
+        new_dur = min_dur + r.below((max_dur - min_dur + 1).to_u64()).to_i64()
+        let slack = free_end - free_start - new_dur
+        new_start = free_start + r.below((slack + 1).to_u64()).to_i64()
+    }
+    let cmd = "{\"type\":\"trim_clip\",\"composition_id\":\"${target.composition_id}\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"timeline_in\":$new_start,\"duration\":$new_dur,\"source_in\":$source_in_new}"
+    let updated = LiveClip {
+        composition_id: target.composition_id.clone(),
+        track_id: target.track_id.clone(),
+        clip_id: target.clip_id.clone(),
+        start: new_start,
+        end: new_start + new_dur,
+        source_in: source_in_new,
+        rate_num: target.rate_num,
+        rate_den: target.rate_den,
+        media_dur: target.media_dur,
+    }
+    let next_working: Vec<LiveClip> = Vec.with_capacity(live.len())
+    for j in 0..live.len() {
+        if j == idx { next_working.push(updated.clone()) } else { next_working.push(live[j].clone()) }
+    }
+    .Some((cmd, move next_working))
 }
 
 priv fn make_not_found_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64) -> str {
@@ -295,6 +434,9 @@ priv fn make_not_found_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64)
         1 => ("comp-main", "track-missing", "clip-1"),
         2 => (target.composition_id.clone(), target.track_id.clone(), "clip-missing"),
         _ => ("comp-alt", "track-missing", "clip-alt"),
+    }
+    if r.below(2) == 0 {
+        return "{\"label\":\"NotFound $id_num\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":100,\"source_in\":0}]}"
     }
     "{\"label\":\"NotFound $id_num\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":100,\"new_clip_id\":\"nf-$id_num\"}]}"
 }
@@ -345,12 +487,12 @@ priv fn make_invalid_edit_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u
     let comp = target.composition_id.clone()
     let track = target.track_id.clone()
     let clip = target.clip_id.clone()
-    match r.below(5) {
+    match r.below(7) {
         0 => "{\"label\":\"Split at start\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.start},\"new_clip_id\":\"ie-$id_num\"}]}",
         1 => "{\"label\":\"Split at end\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.end},\"new_clip_id\":\"ie-$id_num\"}]}",
         2 => "{\"label\":\"Split past end\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.end + 100},\"new_clip_id\":\"ie-$id_num\"}]}",
         3 => "{\"label\":\"Split static comp\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"comp-static\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"split_at\":100,\"new_clip_id\":\"ie-$id_num\"}]}",
-        _ => {
+        4 => {
             // Unaligned fractional split on a clip with rate_den > 1 if present.
             for c in live {
                 if c.rate_den > 1 && c.end - c.start > 1 {
@@ -360,23 +502,115 @@ priv fn make_invalid_edit_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u
             }
             "{\"label\":\"Split at start\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":${target.start},\"new_clip_id\":\"ie-$id_num\"}]}"
         },
+        5 => "{\"label\":\"Trim past timeline duration\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":9999999999,\"duration\":100,\"source_in\":0}]}",
+        _ => "{\"label\":\"Trim static comp\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"comp-static\",\"track_id\":\"track-v1\",\"clip_id\":\"clip-1\",\"timeline_in\":0,\"duration\":100,\"source_in\":0}]}",
     }
 }
 
+priv fn make_trim_overlap_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64) -> str {
+    let candidates: Vec<u64> = []
+    for i in 0..live.len() {
+        let target = live[i]
+        if target.media_dur == 0 { continue }
+        let has_next = false
+        for j in 0..live.len() {
+            if i == j { continue }
+            let other = live[j]
+            if other.composition_id == target.composition_id && other.track_id == target.track_id && other.start >= target.end {
+                has_next = true
+            }
+        }
+        if has_next { candidates.push(i) }
+    }
+    if candidates.is_empty() {
+        return make_invalid_edit_tx(mut r, live, id_num)
+    }
+    let idx = candidates[r.below(candidates.len())]
+    let target = live[idx]
+    let next_start: i64 = -1
+    let next_duration: i64 = 0
+    for j in 0..live.len() {
+        if j == idx { continue }
+        let other = live[j]
+        if other.composition_id != target.composition_id || other.track_id != target.track_id { continue }
+        if other.start >= target.end && (next_start < 0 || other.start < next_start) {
+            next_start = other.start
+            next_duration = other.end - other.start
+        }
+    }
+    if next_start < 0 {
+        return make_invalid_edit_tx(mut r, live, id_num)
+    }
+    let rn = target.rate_num
+    let rd = target.rate_den
+    let min_dur = (rd + rn - 1) / rn
+    let extra_cap = if next_duration < 5 { next_duration } else { 5 }
+    let delta = if r.below(2) == 0 {
+        1
+    } else {
+        1 + r.below(extra_cap.to_u64()).to_i64()
+    }
+    let new_end = next_start + delta
+    let max_by_media = if target.media_dur > 0 {
+        (target.media_dur * rd) / rn
+    } else {
+        new_end
+    }
+    let max_span = new_end - target.start
+    let allowed_cap = if max_by_media < max_span { max_by_media } else { max_span }
+    let allowed = if allowed_cap < new_end { allowed_cap } else { new_end }
+    if allowed < min_dur {
+        return make_invalid_edit_tx(mut r, live, id_num)
+    }
+    let new_dur = if r.below(4) == 0 {
+        min_dur
+    } else {
+        min_dur + r.below((allowed - min_dur + 1).to_u64()).to_i64()
+    }
+    let new_start = new_end - new_dur
+    "{\"label\":\"Trim overlap $id_num\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"${target.composition_id}\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"timeline_in\":$new_start,\"duration\":$new_dur,\"source_in\":0}]}"
+}
+
 priv fn make_source_bounds_tx(mut r: std.rand.Rng, live: Vec<LiveClip>, id_num: u64) -> str {
-    // Look for a slow-mo clip (rate_num < rate_den) where splitting leaves a right half with
-    // floor(right_dur * rate_num / rate_den) == 0.
-    for c in live {
-        if c.rate_num < c.rate_den {
-            let span = c.end - c.start
-            let rem = span % c.rate_den
-            if rem > 0 && span > rem && (rem * c.rate_num) < c.rate_den {
-                let split_at = c.end - rem
-                return "{\"label\":\"Zero source tail\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"${c.composition_id}\",\"track_id\":\"${c.track_id}\",\"clip_id\":\"${c.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"sb-$id_num\"}]}"
+    if r.below(100) < 40 {
+        // Look for a slow-mo clip (rate_num < rate_den) where splitting leaves a right half with
+        // floor(right_dur * rate_num / rate_den) == 0.
+        for c in live {
+            if c.rate_num < c.rate_den {
+                let span = c.end - c.start
+                let rem = span % c.rate_den
+                if rem > 0 && span > rem && (rem * c.rate_num) < c.rate_den {
+                    let split_at = c.end - rem
+                    return "{\"label\":\"Zero source tail\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"${c.composition_id}\",\"track_id\":\"${c.track_id}\",\"clip_id\":\"${c.clip_id}\",\"split_at\":$split_at,\"new_clip_id\":\"sb-$id_num\"}]}"
+                }
             }
         }
     }
-    // Fallback if this project has no fractional tail clip: trigger an invalid edit cleanly.
+    // Trim source bounds: either a video clip with no declared media duration, or source_in at
+    // the media ceiling so source_out strictly exceeds media_duration.
+    let nodur: Vec<u64> = []
+    let withdur: Vec<u64> = []
+    for i in 0..live.len() {
+        if live[i].media_dur == 0 {
+            nodur.push(i)
+        } else if live[i].media_dur > 0 {
+            withdur.push(i)
+        }
+    }
+    let use_nodur = r.below(2) == 0
+    let pool = if use_nodur && !nodur.is_empty() {
+        nodur
+    } else if !withdur.is_empty() {
+        withdur
+    } else {
+        nodur
+    }
+    if !pool.is_empty() {
+        let target = live[pool[r.below(pool.len())]]
+        let min_dur = (target.rate_den + target.rate_num - 1) / target.rate_num
+        let src = if target.media_dur > 0 { target.media_dur } else { 0 }
+        return "{\"label\":\"Trim source bounds $id_num\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"${target.composition_id}\",\"track_id\":\"${target.track_id}\",\"clip_id\":\"${target.clip_id}\",\"timeline_in\":${target.start},\"duration\":$min_dur,\"source_in\":$src}]}"
+    }
     make_invalid_edit_tx(mut r, live, id_num)
 }
 
@@ -385,31 +619,36 @@ priv fn make_proto_error_step(mut r: std.rand.Rng, live: Vec<LiveClip>, ts: str)
     let comp = target.composition_id.clone()
     let track = target.track_id.clone()
     let clip = target.clip_id.clone()
-    let valid_cmd = "{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}"
+    let valid_split_cmd = "{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}"
+    let valid_trim_cmd = "{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":10,\"source_in\":0}"
+    let valid_cmd = if r.below(2) == 0 { valid_trim_cmd.clone() } else { valid_split_cmd.clone() }
     let roll = r.below(200)
     if roll < 25 {
         // Proto.EmptyTransaction
         "{\"commit\":${std.json.encode("{\"label\":\"Empty\",\"commands\":[]}")},\"at\":\"$ts\"}"
     } else if roll < 55 {
-        // Proto.InvalidField (negative split_at or same clip_id)
-        let tx = if r.below(2) == 0 {
-            "{\"label\":\"Neg tick\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":-1,\"new_clip_id\":\"p-new\"}]}"
-        } else {
-            "{\"label\":\"Same id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"$clip\"}]}"
+        // Proto.InvalidField (negative split_at/same id, negative timeline_in, zero/negative duration/source_in)
+        let tx = match r.below(5) {
+            0 => "{\"label\":\"Neg tick\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":-1,\"new_clip_id\":\"p-new\"}]}",
+            1 => "{\"label\":\"Same id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"$clip\"}]}",
+            2 => "{\"label\":\"Trim neg start\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":-1,\"duration\":10,\"source_in\":0}]}",
+            3 => "{\"label\":\"Trim zero dur\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":0,\"source_in\":0}]}",
+            _ => "{\"label\":\"Trim neg source\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":10,\"source_in\":-1}]}",
         }
         "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
     } else if roll < 90 {
         // Proto.Doc.InvalidField (blank label, traversal id, blank new_clip_name)
-        let tx = match r.below(3) {
+        let tx = match r.below(4) {
             0 => "{\"label\":\"   \",\"commands\":[$valid_cmd]}",
             1 => "{\"label\":\"Bad id\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"../up\"}]}",
+            2 => "{\"label\":\"Bad trim id\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"../up\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":10,\"source_in\":0}]}",
             _ => "{\"label\":\"Bad name\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"new_clip_name\":\"  \"}]}",
         }
         "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
     } else if roll < 155 {
-        // Proto.MalformedJson: Data (float split_at, unknown field, duplicate transaction/command
-        // fields), Syntax (lone UTF-16 surrogates in labels and split_clip fields, bad JSON), Eof.
-        let tx = match r.below(20) {
+        // Proto.MalformedJson: Data (float ticks, unknown/duplicate/missing fields),
+        // Syntax (lone UTF-16 surrogates in labels and split_clip fields, bad JSON), Eof.
+        let tx = match r.below(24) {
             0 => "{\"label\":\"Float\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":0.5,\"new_clip_id\":\"p-new\"}]}",
             1 => "{\"label\":\"Extra\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\",\"extra\":1}]}",
             2 => "{\"label\":\"Dup\",\"label\":\"Dup2\",\"commands\":[$valid_cmd]}",
@@ -429,7 +668,11 @@ priv fn make_proto_error_step(mut r: std.rand.Rng, live: Vec<LiveClip>, ts: str)
             16 => "{\"label\":\"Bad clip id surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"a\\ud83cxyz\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
             17 => "{\"label\":\"Bad comp surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"a\\ud83cxyz\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
             18 => "{\"label\":\"Bad track surrogate\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"$comp\",\"track_id\":\"a\\udc00xyz\",\"clip_id\":\"$clip\",\"split_at\":10,\"new_clip_id\":\"p-new\"}]}",
-            _ => "{\"label\":\"a\\udc00xyz\",\"commands\":[$valid_cmd]}",
+            19 => "{\"label\":\"a\\udc00xyz\",\"commands\":[$valid_cmd]}",
+            20 => "{\"label\":\"Trim float\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":1.5,\"duration\":10,\"source_in\":0}]}",
+            21 => "{\"label\":\"Trim extra\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":10,\"source_in\":0,\"extra\":1}]}",
+            22 => "{\"label\":\"Trim dup\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":10,\"duration\":11,\"source_in\":0}]}",
+            _ => "{\"label\":\"Trim missing\",\"commands\":[{\"type\":\"trim_clip\",\"composition_id\":\"$comp\",\"track_id\":\"$track\",\"clip_id\":\"$clip\",\"timeline_in\":0,\"duration\":10}]}",
         }
         "{\"commit\":${std.json.encode(tx)},\"at\":\"$ts\"}"
     } else if roll < 175 {

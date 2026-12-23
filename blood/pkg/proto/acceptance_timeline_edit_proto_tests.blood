@@ -1,4 +1,4 @@
-// Translated from `crates/zonda-proto/tests/acceptance_timeline_edit_proto.rs` (:29 and :139, split parts)
+// Translated from `crates/zonda-proto/tests/acceptance_timeline_edit_proto.rs` (:29 and :139, split and trim parts)
 // plus unit tests for `ProtoParseLimits`, `DocumentDiff`, and error classification.
 namespace zonda.proto
 
@@ -173,6 +173,227 @@ test "acceptance: adversarial split_clip commands reject floats, negative ticks,
     let three_cmds = "{\"label\":\"Many\",\"commands\":[$valid_json,$valid_json,$valid_json]}"
     let big_bytes_limits = ProtoParseLimits { max_bytes: 4096, max_depth: 16, max_commands: 2 }
     assert (try Transaction.from_json_bytes_with_limits(three_cmds, big_bytes_limits)) is .Err(.TooManyCommands { actual: 3, max: 2 })
+}
+
+test "acceptance: trim_clip command and ClipTrimmed diff roundtrip with exact ticks" {
+    let f10 = zonda.time.Ticks.new(235_200_000)
+    let f15 = zonda.time.Ticks.new(352_800_000)
+    let f20 = zonda.time.Ticks.new(470_400_000)
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+
+    let tx = Transaction.new(
+        "Trim clip sequence",
+        [
+            Command.TrimClip {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-right",
+                timeline_in: f15,
+                duration: f15,
+                source_in: f15,
+            },
+        ],
+    )?
+    let rendered = tx.to_json_pretty()?
+    assert rendered.ends_with("\n")
+    assert rendered.contains("\"type\": \"trim_clip\"")
+    assert rendered.contains("\"timeline_in\": 352800000")
+    assert rendered.contains("\"duration\": 352800000")
+    assert rendered.contains("\"source_in\": 352800000")
+    // Wire field order matches serde's tagged enum serialization.
+    let type_at = rendered.find("\"type\"")?
+    let timeline_at = rendered.find("\"timeline_in\"")?
+    assert type_at < timeline_at
+    let parsed = Transaction.from_json_str(rendered)?
+    assert parsed == tx
+    assert parsed.to_json_pretty()? == rendered
+
+    // Field order in JSON input is irrelevant; all fields are mandatory.
+    let reordered = "{\"type\":\"trim_clip\",\"source_in\":10,\"duration\":20,\"timeline_in\":5,\"clip_id\":\"clip-right\",\"track_id\":\"track-v1\",\"composition_id\":\"comp-video\"}"
+    let parsed_cmd = Command.from_json_str(reordered)?
+    assert parsed_cmd == Command.TrimClip {
+        composition_id: "comp-video",
+        track_id: "track-v1",
+        clip_id: "clip-right",
+        timeline_in: zonda.time.Ticks.new(5),
+        duration: zonda.time.Ticks.new(20),
+        source_in: zonda.time.Ticks.new(10),
+    }
+
+    let diff = DocumentDiff {
+        base_revision: 0,
+        revision: 1,
+        kind: .Commit,
+        label: "Timeline edit diffs",
+        ops: [
+            DiffOp.ClipSplit {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-main",
+                clip_index: 0,
+                old_duration: one_sec,
+                left_duration: f10,
+                right_clip: sample_clip("clip-right", f10, f20, f10)?,
+            },
+            DiffOp.ClipTrimmed {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-right",
+                old_timeline_in: f10,
+                old_duration: f20,
+                old_source_in: f10,
+                new_timeline_in: f15,
+                new_duration: f15,
+                new_source_in: f15,
+            },
+        ],
+    }
+    let diff_json = diff.to_json_pretty()?
+    assert diff_json.contains("\"op\": \"clip_trimmed\"")
+    assert diff_json.contains("\"old_timeline_in\": 235200000")
+    assert diff_json.contains("\"new_source_in\": 352800000")
+    let diff_parsed = DocumentDiff.from_json_str(diff_json)?
+    assert diff_parsed == diff
+    assert diff_parsed.to_json_pretty()? == diff_json
+
+    // Undo diff carries the inverse ClipTrimmed (old and new swapped) and roundtrips.
+    let inverse_diff = DocumentDiff {
+        base_revision: 1,
+        revision: 2,
+        kind: .Undo,
+        label: "Timeline edit diffs",
+        ops: [
+            DiffOp.ClipTrimmed {
+                composition_id: "comp-video",
+                track_id: "track-v1",
+                clip_id: "clip-right",
+                old_timeline_in: f15,
+                old_duration: f15,
+                old_source_in: f15,
+                new_timeline_in: f10,
+                new_duration: f20,
+                new_source_in: f10,
+            },
+        ],
+    }
+    let inverse_json = inverse_diff.to_json_pretty()?
+    let inverse_parsed = DocumentDiff.from_json_str(inverse_json)?
+    assert inverse_parsed == inverse_diff
+    assert inverse_parsed.to_json_pretty()? == inverse_json
+}
+
+test "acceptance: adversarial trim_clip commands reject floats, negative ticks, bad ids, unknown fields, and bounds" {
+    // 1. Raw floating-point timestamps must never be accepted in JSON.
+    let float_payload = "{\"type\":\"trim_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"timeline_in\":1.5,\"duration\":100,\"source_in\":0}"
+    let float_res = try Command.from_json_str(float_payload)
+    assert float_res is .Err(.MalformedJson { class: .Data, .. })
+
+    let float_dur = "{\"type\":\"trim_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"timeline_in\":0,\"duration\":1.5,\"source_in\":0}"
+    assert (try Command.from_json_str(float_dur)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // 2. Negative start, zero/negative duration, negative source_in, i64 overflow, and bad id.
+    let invalid_commands = [
+        Command.TrimClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            timeline_in: zonda.time.Ticks.new(-1),
+            duration: zonda.time.Ticks.new(100),
+            source_in: zonda.time.ZERO,
+        },
+        Command.TrimClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.ZERO,
+            source_in: zonda.time.ZERO,
+        },
+        Command.TrimClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.new(-10),
+            source_in: zonda.time.ZERO,
+        },
+        Command.TrimClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.new(100),
+            source_in: zonda.time.Ticks.new(-1),
+        },
+        Command.TrimClip {
+            composition_id: "c1",
+            track_id: "t1",
+            clip_id: "k1",
+            timeline_in: zonda.time.Ticks.new(std.i64.MAX),
+            duration: zonda.time.Ticks.new(1),
+            source_in: zonda.time.ZERO,
+        },
+        Command.TrimClip {
+            composition_id: "../escape",
+            track_id: "t1",
+            clip_id: "k1",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.new(100),
+            source_in: zonda.time.ZERO,
+        },
+    ]
+    for cmd in invalid_commands {
+        assert (try cmd.validate()) is .Err(_)
+    }
+    let neg_cmd = Command.TrimClip {
+        composition_id: "c1",
+        track_id: "t1",
+        clip_id: "k1",
+        timeline_in: zonda.time.Ticks.new(-1),
+        duration: zonda.time.Ticks.new(100),
+        source_in: zonda.time.ZERO,
+    }
+    let neg_bounds = try neg_cmd.validate()
+    assert neg_bounds is .Err(.InvalidField { field: "command", .. })
+
+    // 3. Unknown fields, duplicate fields, and missing required fields rejected at parse time.
+    let unknown_field = "{\"type\":\"trim_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"timeline_in\":0,\"duration\":10,\"source_in\":0,\"extra\":true}"
+    assert (try Command.from_json_str(unknown_field)) is .Err(.MalformedJson { class: .Data, .. })
+
+    let dup_field = "{\"type\":\"trim_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"timeline_in\":0,\"timeline_in\":1,\"duration\":10,\"source_in\":0}"
+    assert (try Command.from_json_str(dup_field)) is .Err(.MalformedJson { class: .Data, .. })
+
+    let missing_field = "{\"type\":\"trim_clip\",\"composition_id\":\"c1\",\"track_id\":\"t1\",\"clip_id\":\"k1\",\"timeline_in\":0,\"duration\":10}"
+    assert (try Command.from_json_str(missing_field)) is .Err(.MalformedJson { class: .Data, .. })
+
+    // 4. ClipTrimmed static diff validation checks both old and new clip bounds.
+    let bad_old = zonda.proto.DiffOp.ClipTrimmed {
+        composition_id: "c1",
+        track_id: "t1",
+        clip_id: "k1",
+        old_timeline_in: zonda.time.Ticks.new(-1),
+        old_duration: zonda.time.Ticks.new(10),
+        old_source_in: zonda.time.ZERO,
+        new_timeline_in: zonda.time.ZERO,
+        new_duration: zonda.time.Ticks.new(10),
+        new_source_in: zonda.time.ZERO,
+    }
+    let bad_old_res = try bad_old.validate()
+    assert bad_old_res is .Err(.InvalidField { field: "diff.old_clip", .. })
+
+    let bad_new = zonda.proto.DiffOp.ClipTrimmed {
+        composition_id: "c1",
+        track_id: "t1",
+        clip_id: "k1",
+        old_timeline_in: zonda.time.ZERO,
+        old_duration: zonda.time.Ticks.new(10),
+        old_source_in: zonda.time.ZERO,
+        new_timeline_in: zonda.time.ZERO,
+        new_duration: zonda.time.ZERO,
+        new_source_in: zonda.time.ZERO,
+    }
+    let bad_new_res = try bad_new.validate()
+    assert bad_new_res is .Err(.InvalidField { field: "diff.new_clip", .. })
 }
 
 test "decode_diff_op rejects unknown ops while decode_diff_op_or_raw preserves them verbatim" {

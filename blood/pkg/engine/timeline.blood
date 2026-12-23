@@ -256,6 +256,112 @@ pub fn check_track_overlap(
     }
 }
 
+/// Applies `Command.TrimClip` against `project`, returning `(forward_op, inverse_op)`.
+/// The inverse is a `ClipTrimmed` with old and new timing swapped.
+/// Enforces D3 refusals for compositions with shader transitions and clips on caption tracks.
+pub fn apply_trim_clip(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    timeline_in: zonda.time.Ticks,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
+    if project.has_shader_transitions(composition_id) {
+        fail .Unsupported {
+            reason: "cannot edit composition `$composition_id`: compositions with shader transitions are not yet supported",
+        }
+    }
+    let new_range = try {
+        zonda.time.TimeRange.from_start_duration(timeline_in, duration)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    if timeline_in < zonda.time.ZERO || duration <= zonda.time.ZERO {
+        fail .InvalidTimelineEdit {
+            reason: "trim requires non-negative timeline_in and strictly positive duration",
+        }
+    }
+    let timeline = find_timeline(project, composition_id)?
+    if new_range.end > timeline.duration {
+        fail .InvalidTimelineEdit {
+            reason: "trimmed clip interval exceeds timeline duration",
+        }
+    }
+    let track_idx = find_track_index(timeline, track_id)?
+    let track = timeline.tracks[track_idx].clone()
+    if track.kind is .Caption {
+        fail .Unsupported {
+            reason: "cannot edit clip on caption track `$track_id`: caption track edits are not yet supported",
+        }
+    }
+    let clip_idx = find_clip_index(track, clip_id)?
+    let original = track.clips[clip_idx].clone()
+    let old_timeline_in = original.timeline_in
+    let old_duration = original.duration
+    let old_source_in = original.source_in
+    let media_id = original.media_id.clone()
+    let playback_rate = original.playback_rate
+    validate_clip_source_bounds(
+        SourceBoundsCheck {
+            clip_id: clip_id.clone(),
+            track_kind: track.kind,
+            media_id,
+            duration,
+            source_in,
+            playback_rate,
+            require_video_duration: true,
+        },
+        project.media,
+    )?
+    check_track_overlap(track, clip_id, new_range)?
+    let updated_clip = zonda.doc.Clip {
+        id: original.id,
+        name: original.name,
+        media_id: original.media_id,
+        timeline_in,
+        duration,
+        source_in,
+        playback_rate: original.playback_rate,
+        opacity: original.opacity,
+        transform: original.transform,
+    }
+    let updated_clips = replace_clip_at(track.clips, clip_idx, move updated_clip)
+    let updated_track = zonda.doc.Track {
+        id: track.id,
+        name: track.name,
+        kind: track.kind,
+        visible: track.visible,
+        clips: move updated_clips,
+    }
+    let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+    replace_timeline(mut project, composition_id, move updated_timeline)?
+    let fwd = zonda.proto.DiffOp.ClipTrimmed {
+        composition_id: composition_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+        old_timeline_in,
+        old_duration,
+        old_source_in,
+        new_timeline_in: timeline_in,
+        new_duration: duration,
+        new_source_in: source_in,
+    }
+    let inv = zonda.proto.DiffOp.ClipTrimmed {
+        composition_id: composition_id.clone(),
+        track_id: track_id.clone(),
+        clip_id: clip_id.clone(),
+        old_timeline_in: timeline_in,
+        old_duration: duration,
+        old_source_in: source_in,
+        new_timeline_in: old_timeline_in,
+        new_duration: old_duration,
+        new_source_in: old_source_in,
+    }
+    (move fwd, move inv)
+}
+
 /// Applies `Command.SplitClip` against `project`, returning `(forward_op, inverse_op)`.
 /// Enforces D3 refusals for compositions with shader transitions and clips on caption tracks.
 pub fn apply_split_clip(
@@ -505,6 +611,76 @@ pub fn replay_clip_split_reverted(
     }
     let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
     replace_timeline(mut project, composition_id, move updated_timeline)?
+}
+
+pub fn replay_clip_trimmed(
+    mut project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    old_timeline_in: zonda.time.Ticks,
+    old_duration: zonda.time.Ticks,
+    old_source_in: zonda.time.Ticks,
+    new_timeline_in: zonda.time.Ticks,
+    new_duration: zonda.time.Ticks,
+    new_source_in: zonda.time.Ticks,
+) fails { EngineError } {
+    let timeline = try {
+        find_timeline(project, composition_id)?
+    } catch {
+        _ => fail .CorruptHistory { reason: "cannot replay ClipTrimmed: timed composition not found" },
+    }
+    let track_idx = try {
+        find_track_index(timeline, track_id)?
+    } catch {
+        _ => fail .CorruptHistory { reason: "cannot replay ClipTrimmed: track not found" },
+    }
+    let track = timeline.tracks[track_idx].clone()
+    let clip_idx = try {
+        find_clip_index(track, clip_id)?
+    } catch {
+        _ => fail .CorruptHistory { reason: "cannot replay ClipTrimmed: clip not found" },
+    }
+    let clip = track.clips[clip_idx].clone()
+    if clip.timeline_in != old_timeline_in
+        || clip.duration != old_duration
+        || clip.source_in != old_source_in
+    {
+        fail .CorruptHistory { reason: "clip timing diverged from undo history" }
+    }
+    let updated_clip = zonda.doc.Clip {
+        id: clip.id,
+        name: clip.name,
+        media_id: clip.media_id,
+        timeline_in: new_timeline_in,
+        duration: new_duration,
+        source_in: new_source_in,
+        playback_rate: clip.playback_rate,
+        opacity: clip.opacity,
+        transform: clip.transform,
+    }
+    let updated_clips = replace_clip_at(track.clips, clip_idx, move updated_clip)
+    let updated_track = zonda.doc.Track {
+        id: track.id,
+        name: track.name,
+        kind: track.kind,
+        visible: track.visible,
+        clips: move updated_clips,
+    }
+    let updated_timeline = replace_track_at(timeline, track_idx, move updated_track)
+    replace_timeline(mut project, composition_id, move updated_timeline)?
+}
+
+priv fn replace_clip_at(
+    clips: Vec<zonda.doc.Clip>,
+    idx: u64,
+    move updated_clip: zonda.doc.Clip,
+) -> Vec<zonda.doc.Clip> {
+    let out: Vec<zonda.doc.Clip> = Vec.with_capacity(clips.len())
+    for i in 0..idx { out.push(clips[i].clone()) }
+    out.push(move updated_clip)
+    for i in idx + 1..clips.len() { out.push(clips[i].clone()) }
+    out
 }
 
 priv fn replace_and_insert_clip(

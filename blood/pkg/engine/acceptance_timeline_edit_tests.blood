@@ -1,6 +1,6 @@
 // Translated acceptance & edge-case tests for `zonda.engine`:
-// - `crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs` (:179, split cases of :371)
-// - `crates/zonda-engine/tests/timeline_edit_edge_cases.rs` (split parts of :49)
+// - `crates/zonda-engine/tests/acceptance_timeline_edit_transactions.rs` (:179, split cases of :371, trim parts of :238 and :371)
+// - `crates/zonda-engine/tests/timeline_edit_edge_cases.rs` (split and trim parts of :49, overlay trim of :329)
 // - D3 refusal rules (shader transitions, caption tracks, unmodelled undo/redo history entries)
 // - History entry inverse omission, timestamp restoration, RevisionOverflow, CorruptHistory, and eviction.
 namespace zonda.engine
@@ -359,6 +359,359 @@ test "acceptance: invalid split_clip edits reject atomically with zero partial m
     assert bus.project().to_json_pretty()? == initial_json
 }
 
+test "acceptance: trim_clip compound transaction undo and redo restore byte-identical project" {
+    let project = seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let f10 = zonda.time.Ticks.new(235_200_000)
+    let f15 = zonda.time.Ticks.new(352_800_000)
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let original_right_duration = one_sec.checked_sub(f10)?
+    let trimmed_duration = one_sec.checked_sub(f15)?
+
+    let tx = zonda.proto.Transaction.new(
+        "Compound split and trim",
+        [
+            zonda.proto.Command.SplitClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                split_at: f10,
+                new_clip_id: "clip-a-right",
+                new_clip_name: .None,
+            },
+            zonda.proto.Command.TrimClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a-right",
+                timeline_in: f15,
+                duration: trimmed_duration,
+                source_in: f15,
+            },
+        ],
+    )?
+    let diff = bus.commit(tx, "2026-12-15T12:01:00Z")?
+    assert diff.revision == 1
+    assert diff.kind == .Commit
+    assert diff.ops.len() == 2
+    let after_json = bus.project().to_json_pretty()?
+    assert after_json != initial_json
+
+    let tl = find_timeline(bus.project(), "comp-timed")?
+    let track_idx = find_track_index(tl, "track-v1")?
+    let track = tl.tracks[track_idx]
+    assert track.clips.len() == 3
+    let right_clip = track.clips[1]
+    assert right_clip.id == "clip-a-right"
+    assert right_clip.timeline_in == f15
+    assert right_clip.duration == trimmed_duration
+    assert right_clip.source_in == f15
+
+    let .Some((active_clip, source_time)) = video_eval_at(bus.project(), "comp-timed", f15)? else {
+        assert false
+        return ()
+    }
+    assert active_clip == "clip-a-right"
+    assert source_time == f15
+    let later_tick = f15.checked_add(zonda.time.Ticks.new(70_560_000))?
+    let .Some((active_later, source_later)) = video_eval_at(bus.project(), "comp-timed", later_tick)? else {
+        assert false
+        return ()
+    }
+    assert active_later == "clip-a-right"
+    assert source_later == f15.checked_add(zonda.time.Ticks.new(70_560_000))?
+
+    // Both ClipSplit and ClipTrimmed have deterministic derived inverses, so inverse_ops is omitted.
+    let stack = bus.undo_stack()
+    assert stack.len() == 1
+    assert stack[0].inverse_ops.is_empty()
+    let stack_json = history_stack_to_json_pretty(stack)?
+    assert !stack_json.contains("\"inverse_ops\"")
+    assert stack_json.contains("\"op\": \"clip_trimmed\"")
+
+    // Undo restores byte-identical project and updated_at, with ClipTrimmed swapped old/new.
+    let undo_diff = bus.undo()?
+    assert undo_diff.kind == .Undo
+    assert undo_diff.base_revision == 1
+    assert undo_diff.revision == 2
+    assert undo_diff.ops.len() == 2
+    match undo_diff.ops[0].clone() {
+        .ClipTrimmed {
+            composition_id,
+            track_id,
+            clip_id,
+            old_timeline_in,
+            old_duration,
+            old_source_in,
+            new_timeline_in,
+            new_duration,
+            new_source_in,
+        } => {
+            assert composition_id == "comp-timed"
+            assert track_id == "track-v1"
+            assert clip_id == "clip-a-right"
+            assert old_timeline_in == f15
+            assert old_duration == trimmed_duration
+            assert old_source_in == f15
+            assert new_timeline_in == f10
+            assert new_duration == original_right_duration
+            assert new_source_in == f10
+        },
+        _ => assert false,
+    }
+    assert undo_diff.ops[1] is .ClipSplitReverted { .. }
+    assert bus.project().to_json_pretty()? == initial_json
+    assert bus.project().updated_at == "2026-12-15T12:00:00Z"
+
+    // Redo restores byte-identical post-edit project and timestamp.
+    let redo_diff = bus.redo()?
+    assert redo_diff.kind == .Redo
+    assert redo_diff.base_revision == 2
+    assert redo_diff.revision == 3
+    assert redo_diff.ops.len() == 2
+    assert redo_diff.ops[1] is .ClipTrimmed { .. }
+    assert bus.project().to_json_pretty()? == after_json
+    assert bus.project().updated_at == "2026-12-15T12:01:00Z"
+}
+
+test "acceptance: invalid trim_clip edits reject atomically and enforce overlap/source/timeline bounds" {
+    let project = seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let three_secs = zonda.time.Ticks.from_seconds(3)?
+
+    // 1. Compound tx where command 1 is valid SplitClip and command 2's trim exceeds media duration.
+    let tx_src_overflow = zonda.proto.Transaction.new(
+        "Atomic rollback on trim source overflow",
+        [
+            zonda.proto.Command.SplitClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-a",
+                split_at: half_sec,
+                new_clip_id: "clip-a-2",
+                new_clip_name: .None,
+            },
+            zonda.proto.Command.TrimClip {
+                composition_id: "comp-timed",
+                track_id: "track-v1",
+                clip_id: "clip-b",
+                timeline_in: one_sec,
+                duration: one_sec,
+                source_in: zonda.time.Ticks.new(1),
+            },
+        ],
+    )?
+    let err_src = try bus.commit(tx_src_overflow, "2026-12-15T12:05:00Z")
+    assert err_src is .Err(.SourceBoundsOutOfRange { clip_id: "clip-b", .. })
+    assert bus.revision() == 0
+    assert bus.undo_len() == 0
+    assert bus.project().to_json_pretty()? == initial_json
+
+    // 2. One-tick overlap on trim is rejected with ClipOverlap naming the conflicting clip.
+    let tx_trim_overlap = zonda.proto.Transaction.single(
+        "Trim overlap",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            timeline_in: zonda.time.ZERO,
+            duration: one_sec.checked_add(zonda.time.Ticks.new(1))?,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    let err_overlap = try bus.commit(tx_trim_overlap, "2026-12-15T12:05:02Z")
+    assert err_overlap is .Err(.ClipOverlap {
+        track_id: "track-v1",
+        clip_id: "clip-a",
+        conflicting_clip_id: "clip-b",
+    })
+
+    // 3. Trimmed clip interval past timeline duration -> InvalidTimelineEdit.
+    let tx_trim_oob = zonda.proto.Transaction.single(
+        "Trim past timeline duration",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            timeline_in: three_secs,
+            duration: one_sec,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(tx_trim_oob, "2026-12-15T12:05:03Z")) is .Err(.InvalidTimelineEdit { .. })
+
+    // 4. Trim targeting a static composition -> InvalidTimelineEdit.
+    let tx_trim_static = zonda.proto.Transaction.single(
+        "Trim static comp",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-static",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            timeline_in: zonda.time.ZERO,
+            duration: half_sec,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(tx_trim_static, "2026-12-15T12:05:04Z")) is .Err(.InvalidTimelineEdit { .. })
+
+    // 5. Missing composition, track, clip -> NotFound.
+    let tx_no_comp = zonda.proto.Transaction.single(
+        "Trim missing comp",
+        zonda.proto.Command.TrimClip {
+            composition_id: "no-comp",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            timeline_in: zonda.time.ZERO,
+            duration: half_sec,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(tx_no_comp, "2026-12-15T12:05:05Z")) is .Err(.NotFound { kind: "composition", .. })
+
+    let tx_no_track = zonda.proto.Transaction.single(
+        "Trim missing track",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "no-track",
+            clip_id: "clip-a",
+            timeline_in: zonda.time.ZERO,
+            duration: half_sec,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(tx_no_track, "2026-12-15T12:05:06Z")) is .Err(.NotFound { kind: "track", .. })
+
+    let tx_no_clip = zonda.proto.Transaction.single(
+        "Trim missing clip",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "no-clip",
+            timeline_in: zonda.time.ZERO,
+            duration: half_sec,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(tx_no_clip, "2026-12-15T12:05:07Z")) is .Err(.NotFound { kind: "clip", .. })
+
+    // Zero partial mutation after all failed commits.
+    assert bus.revision() == 0
+    assert bus.undo_len() == 0
+    assert bus.project().to_json_pretty()? == initial_json
+
+    // 6. Trim on video SmartMedia lacking duration -> SourceBoundsOutOfRange, project unchanged.
+    let p_nodur = zonda.doc.Project.new("No Duration", "2026-12-15T12:00:00Z")?
+    p_nodur.media.insert("media-nodur", make_video_media("media-nodur", .None))
+    p_nodur.compositions.insert(
+        "comp",
+        zonda.doc.Composition {
+            id: "comp",
+            name: "Main",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                    duration: three_secs,
+                    tracks: [
+                        zonda.doc.Track {
+                            id: "track-v1",
+                            name: "V1",
+                            kind: .Video,
+                            visible: true,
+                            clips: [
+                                zonda.doc.Clip {
+                                    id: "c1",
+                                    name: "C1",
+                                    media_id: "media-nodur",
+                                    timeline_in: zonda.time.ZERO,
+                                    duration: one_sec,
+                                    source_in: zonda.time.ZERO,
+                                    playback_rate: zonda.time.Rational.new(1, 1)?,
+                                    opacity: 1.0f32,
+                                    transform: default_transform(),
+                                },
+                            ],
+                        },
+                    ],
+                },
+            },
+        },
+    )
+    let nodur_before = p_nodur.to_json_pretty()?
+    let bus_nodur = CommandBus.new(move p_nodur)?
+    let tx_nodur = zonda.proto.Transaction.single(
+        "Trim video without media duration",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp",
+            track_id: "track-v1",
+            clip_id: "c1",
+            timeline_in: zonda.time.ZERO,
+            duration: half_sec,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    let nodur_err = try bus_nodur.commit(tx_nodur, "2026-12-15T12:05:08Z")
+    assert nodur_err is .Err(.SourceBoundsOutOfRange { clip_id: "c1", .. })
+    assert bus_nodur.project().to_json_pretty()? == nodur_before
+}
+
+test "edge case: overlay clip trim succeeds and undo/redo restore byte-identical project" {
+    let project = seed_timed_project()?
+    let initial_json = project.to_json_pretty()?
+    let bus = CommandBus.new(move project)?
+    let one_sec = zonda.time.Ticks.from_seconds(1)?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+
+    let tx = zonda.proto.Transaction.single(
+        "Trim overlay clip",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "track-ov1",
+            clip_id: "clip-ov",
+            timeline_in: one_sec,
+            duration: one_sec,
+            source_in: zonda.time.Ticks.new(250),
+        },
+    )?
+    let diff = bus.commit(tx, "2026-12-15T12:01:02Z")?
+    match diff.ops[0].clone() {
+        .ClipTrimmed {
+            old_timeline_in,
+            old_duration,
+            old_source_in,
+            new_timeline_in,
+            new_duration,
+            new_source_in,
+            ..
+        } => {
+            assert old_timeline_in == half_sec
+            assert old_duration == half_sec
+            assert old_source_in == zonda.time.ZERO
+            assert new_timeline_in == one_sec
+            assert new_duration == one_sec
+            assert new_source_in == zonda.time.Ticks.new(250)
+        },
+        _ => assert false,
+    }
+    let edited_json = bus.project().to_json_pretty()?
+    let tl = find_timeline(bus.project(), "comp-timed")?
+    let track_idx = find_track_index(tl, "track-ov1")?
+    let clip = tl.tracks[track_idx].clips[0]
+    assert clip.timeline_in == one_sec
+    assert clip.duration == one_sec
+    assert clip.source_in == zonda.time.Ticks.new(250)
+
+    let _ = bus.undo()?
+    assert bus.project().to_json_pretty()? == initial_json
+    let _ = bus.redo()?
+    assert bus.project().to_json_pretty()? == edited_json
+}
+
 test "edge case: rational playback_rate enforces exact split alignment and source bounds" {
     let project = zonda.doc.Project.new("Rational Edge", "2026-12-15T12:00:00Z")?
     let media_dur = zonda.time.Ticks.new(100)
@@ -370,13 +723,13 @@ test "edge case: rational playback_rate enforces exact split alignment and sourc
         name: "Slow Mo",
         media_id: "v1",
         timeline_in: zonda.time.ZERO,
-        duration: zonda.time.Ticks.new(300), // 300 * (1/3) = 100 == media_dur
+        duration: zonda.time.Ticks.new(240), // 240 * (1/3) = 80 <= 100
         source_in: zonda.time.ZERO,
         playback_rate: zonda.time.Rational.new(1, 3)?,
         opacity: 1.0f32,
         transform: default_transform(),
     }
-    assert clip.source_out()? == zonda.time.Ticks.new(100)
+    assert clip.source_out()? == zonda.time.Ticks.new(80)
 
     project.compositions.insert(
         "comp",
@@ -405,6 +758,33 @@ test "edge case: rational playback_rate enforces exact split alignment and sourc
     )
 
     let bus = CommandBus.new(move project)?
+
+    // Exact rational ceiling: 300 * (1/3) = 100 == media_dur -> OK.
+    let tx_exact = zonda.proto.Transaction.single(
+        "Trim to exact media duration",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp",
+            track_id: "t1",
+            clip_id: "c1",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.new(300),
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    let _ = bus.commit(tx_exact, "2026-12-15T12:01:00Z")?
+    // 301 * (1/3) = 100.333... > 100 even though floor(301/3) == 100 -> REJECTED!
+    let tx_overflow = zonda.proto.Transaction.single(
+        "Trim past exact rational media duration",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp",
+            track_id: "t1",
+            clip_id: "c1",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.new(301),
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus.commit(tx_overflow, "2026-12-15T12:01:01Z")) is .Err(.SourceBoundsOutOfRange { .. })
 
     // Split at non-multiple of 3 (100 * 1/3 is fractional) -> rejected for exact tick continuity.
     let tx_bad_split = zonda.proto.Transaction.single(
@@ -522,7 +902,22 @@ test "D3 refusals: shader transitions, caption tracks, and unmodelled undo/redo 
     assert bus_shader.revision() == 0
     assert bus_shader.project().to_json_pretty()? == shader_before
 
-    // 2. Split on a caption track refused with Unsupported.
+    let tx_trim_shader = zonda.proto.Transaction.single(
+        "Trim under shader transition",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "track-v1",
+            clip_id: "clip-a",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.from_millis(500)?,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus_shader.commit(tx_trim_shader, "2026-12-15T12:01:01Z")) is .Err(.Unsupported { .. })
+    assert bus_shader.revision() == 0
+    assert bus_shader.project().to_json_pretty()? == shader_before
+
+    // 2. Split or trim on a caption track refused with Unsupported.
     let proj_cap = seed_timed_project()?
     proj_cap.transcripts.insert("tr-1", "{\"id\":\"tr-1\"}")
     let tl_cap = find_timeline(proj_cap, "comp-timed")?
@@ -560,6 +955,21 @@ test "D3 refusals: shader transitions, caption tracks, and unmodelled undo/redo 
         },
     )?
     assert (try bus_cap.commit(tx_cap, "2026-12-15T12:01:00Z")) is .Err(.Unsupported { .. })
+    assert bus_cap.revision() == 0
+    assert bus_cap.project().to_json_pretty()? == cap_before
+
+    let tx_trim_cap = zonda.proto.Transaction.single(
+        "Trim caption clip",
+        zonda.proto.Command.TrimClip {
+            composition_id: "comp-timed",
+            track_id: "track-cap1",
+            clip_id: "clip-cap",
+            timeline_in: zonda.time.ZERO,
+            duration: zonda.time.Ticks.from_millis(500)?,
+            source_in: zonda.time.ZERO,
+        },
+    )?
+    assert (try bus_cap.commit(tx_trim_cap, "2026-12-15T12:01:01Z")) is .Err(.Unsupported { .. })
     assert bus_cap.revision() == 0
     assert bus_cap.project().to_json_pretty()? == cap_before
 
@@ -615,6 +1025,40 @@ test "D3 refusals: shader transitions, caption tracks, and unmodelled undo/redo 
     let _ = bus_raw.undo()?
     assert bus_raw.project().to_json_pretty()? == raw_before
     assert (try bus_raw.undo()) is .Err(.Unsupported { .. })
+}
+
+test "edge case: replaying divergent ClipTrimmed history entry fails with CorruptHistory unchanged" {
+    let project = seed_timed_project()?
+    let before = project.to_json_pretty()?
+    let half_sec = zonda.time.Ticks.from_millis(500)?
+    let bad_op = zonda.proto.DiffOp.ClipTrimmed {
+        composition_id: "comp-timed",
+        track_id: "track-v1",
+        clip_id: "clip-a",
+        old_timeline_in: zonda.time.ZERO,
+        old_duration: half_sec, // actual clip-a duration is 1s
+        old_source_in: zonda.time.ZERO,
+        new_timeline_in: zonda.time.ZERO,
+        new_duration: half_sec,
+        new_source_in: zonda.time.ZERO,
+    }
+    let entry = HistoryEntry {
+        label: "Divergent trim",
+        forward_ops: [bad_op],
+        inverse_ops: [],
+        previous_updated_at: "2026-12-15T11:59:00Z",
+        next_updated_at: "2026-12-15T12:00:00Z",
+    }
+    let bus = CommandBus.from_parts(move project, 1, [move entry], [])?
+    let err = try bus.undo()
+    match err {
+        .Err(.CorruptHistory { reason }) => assert reason.contains("clip timing diverged from undo history"),
+        _ => assert false,
+    }
+    assert bus.revision() == 1
+    assert bus.undo_len() == 1
+    assert bus.redo_len() == 0
+    assert bus.project().to_json_pretty()? == before
 }
 
 test "NothingToUndo, NothingToRedo, RevisionOverflow, and CorruptHistory invariants" {
