@@ -1,0 +1,578 @@
+/// Translated `acceptance_providers_and_media_jobs` tests, widget-tree security assertions
+/// (verifying raw secrets NEVER appear in probe tree JSON), and live `zondad` roundtrip tests.
+namespace zonda_ui.panels.providers
+
+priv const RAW_UI_SECRET: str = "sk-ui-topsecret-never-leak-7777"
+
+priv const SAMPLE_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Providers Test Project","created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:00Z",
+     "compositions":{
+       "comp-still":{"id":"comp-still","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}}},
+     "deliverables":{
+       "a-poster":{"id":"a-poster","name":"Hero Poster","composition_id":"comp-still","format":"png","width":1080,"height":1350}}}
+    """
+
+priv const SAMPLE_DIR: str = "/projects/ProvidersTest"
+
+priv fn sample_media_job(job_id: str, state: MediaJobState, project_dir: str = "/tmp/zonda-proj") -> MediaJobRecord {
+    MediaJobRecord {
+        job_id: job_id.clone()
+        project_dir: project_dir.clone()
+        tool_id: "user.cloud.image"
+        tool_kind: "image_gen"
+        backend_kind: "http_async"
+        state: state.clone()
+        created_at: "2026-12-20T00:00:00Z"
+        updated_at: "2026-12-20T00:00:01Z"
+    }
+}
+
+priv fn open_stage_with_project(locale: str = "en") -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()) }
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror {
+        project_dir: SAMPLE_DIR
+        revision: 1
+        can_undo: true
+        project: zonda.doc.Project.from_json_str(SAMPLE_PROJECT_JSON)?
+        project_json: SAMPLE_PROJECT_JSON
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: SAMPLE_DIR, title: "Providers Test Project" }]
+        mirror: .Some(move m)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: ["edit.undo"]
+    }
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn assert_no_secret_leak(haystack: str) {
+    assert !haystack.contains(RAW_UI_SECRET)
+    assert !haystack.contains("sk-ui")
+    assert !haystack.contains("topsecret")
+    assert !haystack.contains("never-leak")
+    assert !haystack.contains("7777")
+}
+
+priv fn has_bidi_isolate(text: str) -> bool {
+    for c in text.chars() {
+        if c == 0x2068u32 || c == 0x2069u32 { return true }
+    }
+    false
+}
+
+test "fluent_i18n_localizes_all_providers_and_media_jobs_copy_in_en_and_es" {
+    let en_cat = zonda.i18n.bundled()?
+    let es_cat = zonda.i18n.bundled()?
+    es_cat.set_locale("es")?
+
+    let required_keys: Vec<str> = [
+        "providers-open-button"
+        "providers-drawer-title"
+        "providers-drawer-close"
+        "providers-keys-heading"
+        "providers-keys-empty"
+        "providers-key-name-label"
+        "providers-key-value-label"
+        "providers-key-save-button"
+        "providers-key-delete-button"
+        "providers-key-present-badge"
+        "providers-key-invalid-name"
+        "providers-key-empty-value"
+        "media-jobs-heading"
+        "media-jobs-empty"
+        media_job_state_key(.Queued)
+        media_job_state_key(.Running { progress: 0.5 })
+        media_job_state_key(.Succeeded { asset_id: "a1", relative_path: "assets/a1.png" })
+        media_job_state_key(.Failed { reason: "err" })
+        media_job_state_key(.Cancelled)
+        "media-job-cancel-button"
+    ]
+
+    for key in required_keys {
+        let en = en_cat.format_key(key, zonda.i18n.Args.new())
+        let es = es_cat.format_key(key, zonda.i18n.Args.new())
+        assert !en.trim().is_empty() && en != key
+        assert !es.trim().is_empty() && es != key
+        assert !has_bidi_isolate(en) && !has_bidi_isolate(es)
+        assert en != es
+    }
+
+    let key_args = zonda.i18n.Args.new()
+    key_args.text("key", "OPENAI_API_KEY")
+    let en_saved = en_cat.format_key("providers-key-saved-notice", key_args)
+    let es_saved = es_cat.format_key("providers-key-saved-notice", key_args)
+    assert en_saved.contains("OPENAI_API_KEY") && es_saved.contains("OPENAI_API_KEY") && en_saved != es_saved
+
+    let en_deleted = en_cat.format_key("providers-key-deleted-notice", key_args)
+    let es_deleted = es_cat.format_key("providers-key-deleted-notice", key_args)
+    assert en_deleted.contains("OPENAI_API_KEY") && es_deleted.contains("OPENAI_API_KEY") && en_deleted != es_deleted
+
+    let pct_args = zonda.i18n.Args.new()
+    pct_args.number("percent", 75)
+    let en_pct = en_cat.format_key("media-job-progress-percent", pct_args)
+    let es_pct = es_cat.format_key("media-job-progress-percent", pct_args)
+    assert en_pct.contains("75") && es_pct.contains("75")
+
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", 2)
+    let en_active = en_cat.format_key("media-job-active-indicator", count_args)
+    let es_active = es_cat.format_key("media-job-active-indicator", count_args)
+    assert en_active.contains("2") && es_active.contains("2") && en_active != es_active
+}
+
+test "providers_drawer_and_media_jobs_state_enforce_masking_redaction_and_monotonic_jobs" {
+    // 1. Drawer starts closed so idle desktop snapshots stay untouched.
+    let drawer = ProvidersDrawerState.new()
+    assert !drawer.is_open()
+    assert drawer.secrets().is_empty()
+    assert mask_secret_display(0u64) == ""
+    assert mask_secret_display(16u64) == MASKED_SECRET_DISPLAY
+
+    drawer.open()
+    assert drawer.is_open()
+
+    // 2. Typing a raw secret keeps display strictly masked and Show strictly redacted.
+    drawer.set_key_input("OPENAI_API_KEY")
+    drawer.set_value_input(RAW_UI_SECRET)
+    assert drawer.key_input() == "OPENAI_API_KEY"
+
+    let masked = drawer.masked_value_display()
+    assert !masked.is_empty() && masked == MASKED_SECRET_DISPLAY
+    assert_no_secret_leak(masked)
+
+    let drawer_dbg = std.text.show(drawer)
+    assert_no_secret_leak(drawer_dbg)
+    assert drawer_dbg.contains("[REDACTED]")
+
+    // 3. take_pending_secret extracts validated (key, SecretInput) and clears internal buffers.
+    let taken = drawer.take_pending_secret()
+    assert taken is .Ok(_)
+    if move taken is .Ok((key, secret_input)) {
+        assert key == "OPENAI_API_KEY"
+        assert secret_input.as_str() == RAW_UI_SECRET
+        assert drawer.key_input().is_empty()
+        assert drawer.masked_value_display().is_empty()
+
+        let input_dbg = std.text.show(secret_input)
+        assert_no_secret_leak(input_dbg)
+        assert input_dbg.contains("[REDACTED]")
+    }
+
+    // 4. Closing drawer clears any unsent raw secret input buffer immediately.
+    drawer.set_key_input("TEMP_KEY")
+    drawer.set_value_input(RAW_UI_SECRET)
+    drawer.close()
+    assert !drawer.is_open()
+    assert drawer.masked_value_display().is_empty()
+    assert drawer.toggle()
+    assert drawer.is_open()
+
+    // 5. Invalid key names and empty/NUL values rejected with Fluent error keys and clear value_input.
+    let long_key = "A".repeat(65u64)
+    let bad_keys: Vec<str> = ["", "   ", "../evil", "bad/key", "bad key", "key:colon", long_key]
+    for bad_key in bad_keys {
+        drawer.set_key_input(bad_key)
+        drawer.set_value_input("raw-secret-must-not-linger")
+        assert drawer.take_pending_secret() == .Err("providers-key-invalid-name")
+        assert drawer.masked_value_display().is_empty()
+    }
+    drawer.set_key_input("VALID_KEY")
+    drawer.set_value_input("   ")
+    assert drawer.take_pending_secret() == .Err("providers-key-empty-value")
+    assert drawer.masked_value_display().is_empty()
+
+    // Metadata list tracking + status/error feedback + sanitize_key_segment.
+    drawer.set_secrets([SecretMetadata {
+        key: "OPENAI_API_KEY", present: true, masked_preview: MASKED_SECRET_DISPLAY, updated_at: "2026-12-20T00:00:00Z"
+    }])
+    assert drawer.secrets().any(|m| m.key == "OPENAI_API_KEY" && m.present)
+    assert !drawer.secrets().any(|m| m.key == "OTHER_KEY" && m.present)
+    drawer.set_status_message(.Some("Saved"))
+    assert drawer.status_message() == .Some("Saved")
+    drawer.set_error_message(.Some("Failed"))
+    assert drawer.error_message() == .Some("Failed")
+
+    assert sanitize_key_segment("OPENAI_API_KEY") == "openai_api_key"
+    assert sanitize_key_segment("9:16") == "9-16"
+    assert sanitize_key_segment("Zonda.Brand..Studio/Ember") == "zonda.brand.studio-ember"
+    assert sanitize_key_segment("...") == "pack"
+
+    // 6. MediaJobsState: hidden by default, monotonic progress, absorbing terminals, bounded.
+    let jobs = MediaJobsState.new()
+    assert !jobs.has_active_jobs() && jobs.active_jobs().is_empty()
+
+    assert media_job_progress_percent(.Queued) == 0u8
+    assert media_job_progress_percent(.Running { progress: 0.42 }) == 42u8
+    assert media_job_progress_percent(.Running { progress: 1.5 }) == 100u8
+    assert media_job_progress_percent(.Running { progress: -0.2 }) == 0u8
+    assert media_job_progress_percent(.Running { progress: 0.0 / 0.0 }) == 0u8
+    assert media_job_progress_percent(.Succeeded { asset_id: "a1", relative_path: "assets/a1.png" }) == 100u8
+    assert media_job_progress_percent(.Failed { reason: "boom" }) == 0u8
+    assert media_job_progress_percent(.Cancelled) == 0u8
+
+    jobs.upsert_job(sample_media_job("mjob-1", .Queued))
+    assert jobs.has_active_jobs() && jobs.active_jobs().len() == 1u64
+
+    jobs.upsert_job(sample_media_job("mjob-1", .Running { progress: 0.5 }))
+    assert jobs.jobs()[0].state == .Running { progress: 0.5 }
+
+    // Out-of-order lower progress or Queued must not regress active Running job.
+    jobs.upsert_job(sample_media_job("mjob-1", .Queued))
+    jobs.upsert_job(sample_media_job("mjob-1", .Running { progress: 0.2 }))
+    assert jobs.jobs()[0].state == .Running { progress: 0.5 }
+
+    // Terminal Succeeded is strictly absorbing.
+    jobs.upsert_job(sample_media_job("mjob-1", .Succeeded { asset_id: "media-1", relative_path: "assets/media-1.png" }))
+    assert !jobs.has_active_jobs()
+    jobs.upsert_job(sample_media_job("mjob-1", .Running { progress: 0.9 }))
+    assert jobs.jobs()[0].state is .Succeeded { .. }
+
+    // Bounded capacity at MAX_TRACKED_MEDIA_JOBS.
+    for i in 0u64..(MAX_TRACKED_MEDIA_JOBS + 16u64) {
+        jobs.upsert_job(sample_media_job("bulk-mjob-$i", .Cancelled))
+    }
+    assert jobs.jobs().len() <= MAX_TRACKED_MEDIA_JOBS
+
+    jobs.replace_jobs([sample_media_job("mjob-x", .Queued)])
+    assert jobs.has_active_jobs()
+    jobs.clear_for_project_switch()
+    assert jobs.jobs().is_empty() && !jobs.has_active_jobs()
+}
+
+test "providers drawer widget tree NEVER leaks secret value in probe JSON and clears draft on save/close" {
+    let s = open_stage_with_project("en")?
+
+    // Idle: no providers drawer, no media-job-status-chip.
+    assert s.tree().find("providers-drawer") is .None
+    assert s.tree().find("media-job-status-chip") is .None
+
+    // Open Providers drawer via Ctrl+Shift+K.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    assert s.app.desk.overlay == .Some(.Providers)
+    let open_tree = s.tree()
+    assert open_tree.warnings == []
+    for key in [
+        "providers-drawer-backdrop"
+        "providers-drawer"
+        "providers-drawer-header"
+        "btn-providers-drawer-close"
+        "providers-drawer-scroll"
+        "providers-drawer-body"
+        "providers-secret-name-input"
+        "providers-secret-value-input"
+        "btn-providers-secret-save"
+        "providers-media-jobs-section"
+    ] {
+        assert open_tree.find(key) is .Some(_)
+    }
+    assert s.get("providers-drawer")?.role == "dialog"
+    assert s.get("providers-secret-value-input")?.role == "textbox"
+
+    // Type key name and raw secret into inputs.
+    s.play("[{\"key\": \"providers-secret-name-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"OPENAI_API_KEY\", \"every\": 0.01}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.key_input() == "OPENAI_API_KEY"
+    assert s.app.panels.providers.drawer.has_value_input()
+
+    // CRITICAL SECURITY CHECK: raw secret MUST NEVER appear anywhere in probe tree JSON!
+    let typed_tree = s.tree()
+    assert typed_tree.warnings == []
+    let typed_json = typed_tree.json()
+    assert_no_secret_leak(typed_json)
+    assert typed_json.contains(MASKED_SECRET_DISPLAY)
+
+    // Ctrl+Z inside secret field must NOT trigger project undo.
+    s.app.errands.clear()
+    s.play("[{\"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+    assert s.app.errands.is_empty()
+
+    // Backspace + retype works without leaking.
+    s.play("[{\"type\": \"key\", \"name\": \"Backspace\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"7\"}]")?
+    assert_no_secret_leak(s.tree().json())
+
+    // Save clears both draft inputs immediately and dispatches POST /v1/secrets/set.
+    s.play("[{\"key\": \"btn-providers-secret-save\"}]")?
+    assert s.app.panels.providers.drawer.key_input() == ""
+    assert !s.app.panels.providers.drawer.has_value_input()
+    assert s.app.errands.len() == 1u64
+    assert s.app.errands[0].ask is .Call { route: "/v1/secrets/set", .. }
+    assert_no_secret_leak(s.tree().json())
+
+    // Simulate daemon SecretSaved response and verify masked row + status banner.
+    let saved_json = """
+        {"secret":{"key":"OPENAI_API_KEY","present":true,"masked_preview":"••••••••","updated_at":"2026-12-20T00:00:00Z"},
+         "secrets":[{"key":"OPENAI_API_KEY","present":true,"masked_preview":"••••••••","updated_at":"2026-12-20T00:00:00Z"}]}
+        """
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.providers, .Answer { tag: TAG_SET_SECRET, result: .Ok(saved_json) }, s.app.desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.1)
+    let saved_tree = s.tree()
+    assert saved_tree.warnings == []
+    assert saved_tree.find("providers-status-banner") is .Some(_)
+    assert saved_tree.find("providers-secrets-list") is .Some(_)
+    assert saved_tree.find("providers-secret-row-openai_api_key") is .Some(_)
+    assert saved_tree.find("btn-providers-secret-del-openai_api_key") is .Some(_)
+    let saved_tree_json = saved_tree.json()
+    assert_no_secret_leak(saved_tree_json)
+    assert saved_tree_json.contains("OPENAI_API_KEY")
+    assert saved_tree_json.contains(MASKED_SECRET_DISPLAY)
+
+    // Delete button dispatches POST /v1/secrets/delete.
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-providers-secret-del-openai_api_key\"}]")?
+    assert s.app.errands.len() == 1u64
+    assert s.app.errands[0].ask is .Call { route: "/v1/secrets/delete", .. }
+
+    // Validation error banner never leaks raw secret and immediately wipes value_input.
+    s.play("[{\"key\": \"providers-secret-name-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"bad key!\", \"every\": 0.01}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    s.play("[{\"key\": \"btn-providers-secret-save\"}]")?
+    assert !s.app.panels.providers.drawer.has_value_input()
+    let err_tree = s.tree()
+    assert err_tree.find("providers-error-banner") is .Some(_)
+    assert_no_secret_leak(err_tree.json())
+
+    // Closing via Escape clears unsent secret buffer.
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.has_value_input()
+    s.play("[{\"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert s.app.desk.overlay is .None
+    assert !s.app.panels.providers.drawer.has_value_input()
+
+    // Reopen, type secret, then switch overlay via Ctrl+E -> secret buffer is cleared immediately.
+    s.play("[{\"type\": \"key\", \"name\": \"k\", \"ctrl\": true, \"shift\": true}]")?
+    s.play("[{\"key\": \"providers-secret-value-input\"}, {\"t\": 0.05, \"type\": \"type\", \"text\": \"$RAW_UI_SECRET\", \"every\": 0.01}]")?
+    assert s.app.panels.providers.drawer.has_value_input()
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}]")?
+    assert s.app.desk.overlay == .Some(.Export)
+    assert !s.app.panels.providers.drawer.has_value_input()
+}
+
+test "media jobs top chip, cards, cancel edit call, localization, and project switch isolation" {
+    let s = open_stage_with_project("en")?
+    assert s.tree().find("media-job-status-chip") is .None
+
+    // Live WS event for active project shows top chip and job card.
+    let job_running = """
+        {"job_id":"mjob-1","project_dir":"$SAMPLE_DIR","tool_id":"user.cloud.image","tool_kind":"image_gen",
+         "backend_kind":"http_async","state":{"state":"running","progress":0.42},
+         "created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:01Z"}
+        """
+    s.app.take_in(.Live(.MediaJobEvent { project_dir: SAMPLE_DIR, sequence: 1u64, job_json: job_running.clone() }))
+    // Foreign project job must be ignored.
+    let foreign_job = """
+        {"job_id":"mjob-foreign","project_dir":"/projects/Other","tool_id":"user.cloud.image","tool_kind":"image_gen",
+         "backend_kind":"http_async","state":{"state":"queued"},
+         "created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:01Z"}
+        """
+    s.app.take_in(.Live(.MediaJobEvent { project_dir: "/projects/Other", sequence: 2u64, job_json: foreign_job }))
+    s.scene.invalidate()
+    s.pass(0.1)
+
+    assert s.get("media-job-status-chip")?.label == .Some("Media Jobs (1)")
+    assert s.app.panels.providers.jobs.jobs().len() == 1u64
+
+    // Clicking the top-bar chip opens the Providers drawer.
+    s.play("[{\"key\": \"media-job-status-chip\"}]")?
+    assert s.app.desk.overlay == .Some(.Providers)
+    let drawer_tree = s.tree()
+    assert drawer_tree.warnings == []
+    assert drawer_tree.find("providers-media-jobs-list") is .Some(_)
+    assert drawer_tree.find("media-job-row-mjob-1") is .Some(_)
+    assert drawer_tree.find("btn-media-job-cancel-mjob-1") is .Some(_)
+    assert drawer_tree.find("media-job-bar-mjob-1") is .Some(_)
+    assert drawer_tree.json().contains("42%")
+
+    // Switch to Spanish -> chip and drawer copy update immediately.
+    s.app.take_in(.Live(.MediaJobEvent { project_dir: SAMPLE_DIR, sequence: 3u64, job_json: job_running }))
+    s.app.desk.i18n.set_locale("es")?
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.get("media-job-status-chip")?.label == .Some("Trabajos Multimedia (1)")
+    assert s.get("btn-media-job-cancel-mjob-1")?.label == .Some("Cancelar trabajo")
+
+    // Clicking cancel dispatches a mutating project-scoped call (edits: true).
+    s.app.errands.clear()
+    s.play("[{\"key\": \"btn-media-job-cancel-mjob-1\"}]")?
+    assert s.app.errands.len() == 1u64
+    assert s.app.errands[0].ask is .Call { route: "/v1/media-jobs/cancel", project_dir: .Some(_), edits: true, .. }
+
+    // Terminal job hides top chip and cancel button.
+    let job_done = """
+        {"job_id":"mjob-1","project_dir":"$SAMPLE_DIR","tool_id":"user.cloud.image","tool_kind":"image_gen",
+         "backend_kind":"http_async","state":{"state":"succeeded","asset_id":"a1","relative_path":"assets/a1.png"},
+         "created_at":"2026-12-20T00:00:00Z","updated_at":"2026-12-20T00:00:05Z"}
+        """
+    s.app.take_in(.Live(.MediaJobEvent { project_dir: SAMPLE_DIR, sequence: 4u64, job_json: job_done }))
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert s.tree().find("media-job-status-chip") is .None
+    assert s.tree().find("btn-media-job-cancel-mjob-1") is .None
+    assert s.tree().find("media-job-row-mjob-1") is .Some(_)
+
+    // Disconnecting clears media jobs.
+    s.app.take_in(.Disconnected { reason: "lost" })
+    assert s.app.panels.providers.jobs.jobs().is_empty()
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct TestSecretPresenceEnvelope {
+    key: str
+    present: bool
+}
+
+priv fn check_secret_body_for_test(key: str, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    delete_secret_body(key, config_dir)?
+}
+
+priv fn decode_check_secret_for_test(text: str) -> bool fails { zonda.client.ClientError } {
+    let env = try { std.json.decode<TestSecretPresenceEnvelope>(text)? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid check secret response" }
+    }
+    env.present
+}
+
+priv fn find_zondad_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("ZONDA_DAEMON_BIN") is .Some(bin) && bin != "" { return .Some(bin.clone()) }
+    for near in ["../target/debug/zondad", "../target/release/zondad", "../../target/debug/zondad", "../../target/release/zondad"] {
+        if std.sys.Fs.exists(near) ?? false {
+            let full = try std.sys.Fs.resolve(near)
+            if full is .Ok(path) { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
+test "daemon_bridge_persists_secrets_with_0600_masked_responses_and_rejects_traversal" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
+        std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+    } {
+        // 1. Traversal rejection before hitting network.
+        assert (try secrets_list_route(.Some("../escape"))) is .Err(_)
+        assert (try set_secret_body("OPENAI_API_KEY", SecretInput.new(RAW_UI_SECRET), .Some("../escape"))) is .Err(_)
+        assert (try check_secret_body_for_test("OPENAI_API_KEY", .Some("../escape"))) is .Err(_)
+        assert (try delete_secret_body("OPENAI_API_KEY", .Some("../escape"))) is .Err(_)
+        assert (try media_jobs_list_body("../escape")) is .Err(_)
+        assert (try media_job_cancel_body("../escape", "job-1")) is .Err(_)
+
+        let .Some(zondad) = find_zondad_bin() else {
+            std.sys.Stdio.eprintln("skipped live providers daemon test, no zondad: set ZONDA_DAEMON_BIN")
+            return
+        }
+
+        let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u21-providers-${std.sys.Clock.now()}")
+        let runtime_dir = std.path.join(root, "rt")
+        let config_dir = std.path.join(root, "cfg")
+        let projects_dir = std.path.join(root, "projects")
+        let proj_dir = std.path.join(projects_dir, "ui-providers-proj")
+        std.sys.Fs.make_dir_all(config_dir)?
+        std.sys.Fs.make_dir_all(proj_dir)?
+        std.sys.write_text(
+            std.path.join(proj_dir, "zonda.json")
+            zonda.doc.Project.new("UI Providers Test", "2026-12-20T00:00:00Z")?.to_json_pretty()?
+        )?
+
+        let paths = zonda.client.DaemonPaths {
+            runtime_dir: runtime_dir.clone()
+            config_dir: config_dir.clone()
+            projects_dir: projects_dir.clone()
+            daemon_bin_override: .Some(zondad.clone())
+        }
+        let client = zonda.client.DaemonClient.connect_or_spawn(paths)?
+        defer {
+            let _ = try client.shutdown()
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+
+        // 2. Direct daemon roundtrip for secrets & media jobs.
+        let cfg: Option<str> = .Some(config_dir.clone())
+        let list0 = decode_secrets_list(client.call(secrets_list_route(cfg)?)?)?
+        assert list0.is_empty()
+
+        // Invalid secret key fails cleanly.
+        let bad_set = try client.call("/v1/secrets/set", .Some(set_secret_body("../bad", SecretInput.new(RAW_UI_SECRET), cfg)?))
+        assert bad_set is .Err(_)
+
+        // Valid SetSecret saves to <config_dir>/secrets.json (0600) and never leaks raw secret.
+        let set_raw = client.call("/v1/secrets/set", .Some(set_secret_body("OPENAI_API_KEY", SecretInput.new(RAW_UI_SECRET), cfg)?))?
+        assert_no_secret_leak(set_raw)
+        let (meta, list1) = decode_set_secret_response(set_raw)?
+        assert meta.key == "OPENAI_API_KEY" && meta.present && list1.len() == 1u64
+        assert_no_secret_leak(list1[0].masked_preview)
+
+        let secrets_file = std.path.join(config_dir, "secrets.json")
+        assert std.sys.Fs.exists(secrets_file)?
+        assert (std.sys.Fs.stat(secrets_file)?.mode & 0o777) == 0o600
+
+        // Raw secret must NEVER enter <project_dir>.
+        let zonda_json = std.sys.Fs.read_text(std.path.join(proj_dir, "zonda.json"))?
+        assert_no_secret_leak(zonda_json)
+        assert !(std.sys.Fs.exists(std.path.join(proj_dir, "secrets.json"))?)
+
+        // CheckSecret present / absent.
+        let present = decode_check_secret_for_test(client.call("/v1/secrets/check", .Some(check_secret_body_for_test("OPENAI_API_KEY", cfg)?))?)?
+        assert present
+        let missing = decode_check_secret_for_test(client.call("/v1/secrets/check", .Some(check_secret_body_for_test("MISSING_KEY", cfg)?))?)?
+        assert !missing
+
+        // DeleteSecret removes key.
+        let del_raw = client.call("/v1/secrets/delete", .Some(delete_secret_body("OPENAI_API_KEY", cfg)?))?
+        assert_no_secret_leak(del_raw)
+        let (del_key, deleted, list2) = decode_delete_secret_response(del_raw)?
+        assert del_key == "OPENAI_API_KEY" && deleted && list2.is_empty()
+        let present_after = decode_check_secret_for_test(client.call("/v1/secrets/check", .Some(check_secret_body_for_test("OPENAI_API_KEY", cfg)?))?)?
+        assert !present_after
+
+        // Media jobs list empty and cancelling nonexistent job fails.
+        let (_, jobs0) = decode_media_jobs_list(client.call("/v1/media-jobs/list", .Some(media_jobs_list_body(proj_dir)?))?)?
+        assert jobs0.is_empty()
+        let cancel_err = try client.call("/v1/media-jobs/cancel", .Some(media_job_cancel_body(proj_dir, "nonexistent-job")?))
+        assert cancel_err is .Err(_)
+
+        // 3. Full headless zonda_ui end-to-end flow: type & save secret, verify zero raw secret in tree JSON!
+        let script = """
+            [
+              {"t": 0.10, "type": "key", "name": "k", "ctrl": true, "shift": true},
+              {"t": 0.25, "type": "tap", "key": "providers-secret-name-input", "hold": 0.02},
+              {"t": 0.35, "type": "type", "text": "ANTHROPIC_API_KEY", "every": 0.005},
+              {"t": 0.55, "type": "tap", "key": "providers-secret-value-input", "hold": 0.02},
+              {"t": 0.65, "type": "type", "text": "$RAW_UI_SECRET", "every": 0.005},
+              {"t": 0.95, "type": "tap", "key": "btn-providers-secret-save", "hold": 0.02}
+            ]
+            """
+        let script_path = std.path.join(root, "e2e-script.json")
+        let tree_path = std.path.join(root, "e2e-tree.json")
+        std.sys.write_text(script_path, script)?
+        let args: Vec<str> = [
+            "--tree", tree_path.clone()
+            "--tree-at", "0.90,1.20"
+            "--at", "1.25"
+            "--fps", "120"
+            "--script", script_path
+            "--runtime-dir", runtime_dir
+            "--config-dir", config_dir
+            "--projects-dir", projects_dir
+            "--project", proj_dir
+            "--locale", "en"
+        ]
+        let status = zonda_ui.run_shell(probe.Plan.parse(args)?)
+        assert status == 0u8
+
+        let before_save_json = std.sys.Fs.read_text(std.path.join(root, "e2e-tree.0.json"))?
+        let after_save_json = std.sys.Fs.read_text(std.path.join(root, "e2e-tree.1.json"))?
+        assert_no_secret_leak(before_save_json)
+        assert_no_secret_leak(after_save_json)
+        assert before_save_json.contains(MASKED_SECRET_DISPLAY)
+        assert after_save_json.contains("providers-secret-row-anthropic_api_key")
+        assert after_save_json.contains("providers-status-banner")
+    }
+}

@@ -1,0 +1,588 @@
+/// Providers drawer state, masked secret input handling, bounded monotonic Media Jobs state,
+/// and strict JSON wire codecs for `/v1/secrets/*` and `/v1/media-jobs/*`.
+namespace zonda_ui.panels.providers
+
+/// Canonical masked display string shown whenever a secret is present or being entered.
+pub const MASKED_SECRET_DISPLAY: str = "••••••••"
+
+/// Maximum tracked Media Jobs retained in the UI state per open project.
+pub const MAX_TRACKED_MEDIA_JOBS: u64 = 64u64
+
+priv const MAX_SECRET_KEY_BYTES: u64 = 64u64
+
+/// Returns an empty string when `char_len == 0` or `MASKED_SECRET_DISPLAY` otherwise,
+/// never reflecting secret length or characters in visible UI text.
+pub fn mask_secret_display(char_len: u64) -> str {
+    if char_len == 0u64 { "" } else { MASKED_SECRET_DISPLAY }
+}
+
+/// Validates a user secret key name: 1..=64 ASCII letters, digits, underscores, or hyphens.
+pub fn is_valid_secret_key(key: str) -> bool {
+    if key.is_empty() || key.len() > MAX_SECRET_KEY_BYTES { return false }
+    for i in 0u64..key.len() {
+        let b = key.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8)
+            || b == 95u8
+            || b == 45u8
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn has_nul_byte(text: str) -> bool {
+    for i in 0u64..text.len() {
+        if text.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+/// Sanitizes an arbitrary identifier into a deterministic lowercase widget key segment,
+/// matching `crate::brand_presets::sanitize_key_segment` in Rust.
+pub fn sanitize_key_segment(raw: str) -> str {
+    let out = ""
+    let prev_dot = false
+    for c in raw.chars() {
+        let lower: u32 = if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+        let is_ok = (lower >= 97u32 && lower <= 122u32)
+            || (lower >= 48u32 && lower <= 57u32)
+            || lower == 95u32
+            || lower == 45u32
+        if is_ok {
+            out.push_char(std.text.Char(lower))
+            prev_dot = false
+        } else if lower == 46u32 {
+            if !prev_dot {
+                out.push(".")
+                prev_dot = true
+            }
+        } else {
+            out.push("-")
+            prev_dot = false
+        }
+    }
+    let start: u64 = 0u64
+    let end: u64 = out.len()
+    while start < end && out.byte(start) == 46u8 { start += 1u64 }
+    while end > start && out.byte(end - 1u64) == 46u8 { end -= 1u64 }
+    if start == end { "pack" } else { "${out[start..end]}" }
+}
+
+/// Redacted wrapper for a raw secret value submitted to `zondad`.
+/// Its `Show` implementation NEVER reveals the underlying bytes.
+pub struct SecretInput {
+    priv value: str
+}
+
+pub fn SecretInput.new(value: str) -> SecretInput {
+    SecretInput { value: value.clone() }
+}
+
+pub fn SecretInput.as_str(x: SecretInput) -> str { x.value.clone() }
+
+impl std.Show for SecretInput {
+    fn show(_x: SecretInput, mut s: str) {
+        s.push("SecretInput([REDACTED])")
+    }
+}
+
+impl std.Eq for SecretInput {
+    fn eq(a: SecretInput, b: SecretInput) -> bool {
+        zonda.client.tokens_equal_ct(a.value, b.value)
+    }
+}
+
+/// Masked metadata describing a stored user secret returned by `zondad`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SecretMetadata {
+    pub key: str
+    pub present: bool
+    pub masked_preview: str
+    pub updated_at: str
+}
+
+/// Lifecycle state of a tracked asynchronous Media Job streamed by `zondad`.
+@derive(Eq, Show)
+pub enum MediaJobState {
+    Queued
+    Running { progress: f32 }
+    Succeeded { asset_id: str, relative_path: str }
+    Failed { reason: str }
+    Cancelled
+}
+
+pub fn MediaJobState.is_terminal(s: MediaJobState) -> bool {
+    s is .Succeeded { .. } | .Failed { .. } | .Cancelled
+}
+
+/// Returns the Fluent `.ftl` key for a `MediaJobState` status badge.
+pub fn media_job_state_key(state: MediaJobState) -> str {
+    match state {
+        .Queued => "media-job-state-queued"
+        .Running { .. } => "media-job-state-running"
+        .Succeeded { .. } => "media-job-state-succeeded"
+        .Failed { .. } => "media-job-state-failed"
+        .Cancelled => "media-job-state-cancelled"
+    }
+}
+
+/// Computes a clamped integer percentage (`0..=100`) for a `MediaJobState`.
+pub fn media_job_progress_percent(state: MediaJobState) -> u8 {
+    match state {
+        .Queued | .Failed { .. } | .Cancelled => 0u8
+        .Succeeded { .. } => 100u8
+        .Running { progress } => {
+            if !std.f32.is_finite(progress) || progress <= 0.0 { return 0u8 }
+            let clamped = if progress > 1.0 { 1.0 } else { progress }
+            let pct = (clamped * 100.0).round().to_u64()
+            let bounded = if pct > 100u64 { 100u64 } else { pct }
+            bounded.to_u8()
+        }
+    }
+}
+
+/// Wire snapshot of a tracked asynchronous Media Job streamed by `zondad`.
+@derive(Eq, Show)
+pub struct MediaJobRecord {
+    pub job_id: str
+    pub project_dir: str
+    pub tool_id: str
+    pub tool_kind: str
+    pub backend_kind: str
+    pub state: MediaJobState
+    pub created_at: str
+    pub updated_at: str
+}
+
+/// UI state for the masked Providers / Keys settings drawer.
+/// Raw secret input is redacted from `Show`, never rendered unmasked, and cleared immediately on
+/// submit, validation failure, disconnect, or close.
+pub struct ProvidersDrawerState {
+    open: bool = false
+    secrets: Vec<SecretMetadata> = []
+    key_input: str = ""
+    priv value_input: str = ""
+    status_message: Option<str> = .None
+    error_message: Option<str> = .None
+}
+
+impl std.Show for ProvidersDrawerState {
+    fn show(d: ProvidersDrawerState, mut s: str) {
+        let masked_val = if d.value_input.is_empty() { "" } else { "[REDACTED]" }
+        s.push("ProvidersDrawerState { open: ${d.open}, secrets: ${std.text.show(d.secrets)}, key_input: ${std.json.encode(d.key_input)}, value_input: ${std.json.encode(masked_val)}, status_message: ${std.text.show(d.status_message)}, error_message: ${std.text.show(d.error_message)} }")
+    }
+}
+
+pub fn ProvidersDrawerState.new() -> ProvidersDrawerState { ProvidersDrawerState {} }
+
+pub fn ProvidersDrawerState.is_open(d: ProvidersDrawerState) -> bool { d.open }
+
+pub fn ProvidersDrawerState.open(mut d: ProvidersDrawerState) { d.open = true }
+
+/// Closes the drawer and clears any unsent raw secret input buffer immediately.
+pub fn ProvidersDrawerState.close(mut d: ProvidersDrawerState) {
+    d.open = false
+    d.set_value_input("")
+}
+
+/// Toggles drawer visibility and returns the new `is_open` state.
+pub fn ProvidersDrawerState.toggle(mut d: ProvidersDrawerState) -> bool {
+    if d.open { d.close() } else { d.open() }
+    d.open
+}
+
+pub fn ProvidersDrawerState.secrets(d: ProvidersDrawerState) -> Vec<SecretMetadata> { d.secrets.clone() }
+
+pub fn ProvidersDrawerState.set_secrets(mut d: ProvidersDrawerState, move secrets: Vec<SecretMetadata>) {
+    d.secrets = move secrets
+}
+
+pub fn ProvidersDrawerState.key_input(d: ProvidersDrawerState) -> str { d.key_input.clone() }
+
+pub fn ProvidersDrawerState.set_key_input(mut d: ProvidersDrawerState, key: str) {
+    d.key_input = key.clone()
+}
+
+pub fn ProvidersDrawerState.set_value_input(mut d: ProvidersDrawerState, value: str) {
+    d.value_input = value.clone()
+}
+
+pub fn ProvidersDrawerState.append_value_input(mut d: ProvidersDrawerState, chunk: str) {
+    d.value_input.push(chunk)
+}
+
+pub fn ProvidersDrawerState.backspace_value_input(mut d: ProvidersDrawerState) {
+    if d.value_input.is_empty() { return }
+    let prev = ui.doc.boundary(d.value_input, d.value_input.len() - 1u64, .Before)
+    d.value_input = "${d.value_input[0u64..prev]}"
+}
+
+pub fn ProvidersDrawerState.clear_value_input(mut d: ProvidersDrawerState) {
+    d.set_value_input("")
+}
+
+pub fn ProvidersDrawerState.has_value_input(d: ProvidersDrawerState) -> bool {
+    !d.value_input.is_empty()
+}
+
+/// Returns a strictly masked display representation of the current value input buffer.
+pub fn ProvidersDrawerState.masked_value_display(d: ProvidersDrawerState) -> str {
+    mask_secret_display(d.value_input.len())
+}
+
+/// Validates the pending secret name and value, returning `(key, SecretInput)` and clearing
+/// internal input buffers on success (and always clearing the secret value buffer on error),
+/// or returning a Fluent `.ftl` error key on failure.
+pub fn ProvidersDrawerState.take_pending_secret(mut d: ProvidersDrawerState) -> Result<(str, SecretInput), str> {
+    let key = "${d.key_input.trim()}"
+    if !is_valid_secret_key(key) {
+        d.value_input = ""
+        return .Err("providers-key-invalid-name")
+    }
+    if d.value_input.trim().is_empty() || has_nul_byte(d.value_input) {
+        d.value_input = ""
+        return .Err("providers-key-empty-value")
+    }
+    let raw_value = std.mem.replace(mut d.value_input, "")
+    d.key_input = ""
+    .Ok((move key, SecretInput.new(raw_value)))
+}
+
+pub fn ProvidersDrawerState.status_message(d: ProvidersDrawerState) -> Option<str> { d.status_message.clone() }
+
+pub fn ProvidersDrawerState.set_status_message(mut d: ProvidersDrawerState, move message: Option<str>) {
+    d.status_message = move message
+}
+
+pub fn ProvidersDrawerState.error_message(d: ProvidersDrawerState) -> Option<str> { d.error_message.clone() }
+
+pub fn ProvidersDrawerState.set_error_message(mut d: ProvidersDrawerState, move message: Option<str>) {
+    d.error_message = move message
+}
+
+/// Bounded, monotonic per-project tracked Media Jobs UI state.
+@derive(Show)
+pub struct MediaJobsState {
+    jobs: Vec<MediaJobRecord> = []
+}
+
+pub fn MediaJobsState.new() -> MediaJobsState { MediaJobsState {} }
+
+pub fn MediaJobsState.jobs(m: MediaJobsState) -> Vec<MediaJobRecord> { m.jobs.clone() }
+
+pub fn MediaJobsState.active_jobs(m: MediaJobsState) -> Vec<MediaJobRecord> {
+    [j.clone() for j in m.jobs if !j.state.is_terminal()]
+}
+
+pub fn MediaJobsState.has_active_jobs(m: MediaJobsState) -> bool {
+    for j in m.jobs {
+        if !j.state.is_terminal() { return true }
+    }
+    false
+}
+
+/// Inserts or updates a tracked Media Job while preserving monotonic progress and absorbing
+/// terminal states (`Succeeded` / `Failed` / `Cancelled`) within `MAX_TRACKED_MEDIA_JOBS`.
+pub fn MediaJobsState.upsert_job(mut m: MediaJobsState, move incoming: MediaJobRecord) {
+    for i in 0u64..m.jobs.len() {
+        if m.jobs[i].job_id != incoming.job_id { continue }
+        if m.jobs[i].state.is_terminal() { return }
+        if m.jobs[i].state is .Running { progress: prev } {
+            match incoming.state {
+                .Queued => return
+                .Running { progress: next } if next < prev => return
+                _ => {}
+            }
+        }
+        m.jobs[i] = move incoming
+        return
+    }
+
+    if m.jobs.len() >= MAX_TRACKED_MEDIA_JOBS {
+        let evict: Option<u64> = .None
+        let idx = m.jobs.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            if m.jobs[idx].state.is_terminal() {
+                evict = .Some(idx)
+                break
+            }
+        }
+        match evict {
+            .Some(at) => { let _ = m.jobs.try_remove(at) }
+            .None => { let _ = m.jobs.try_remove(m.jobs.len() - 1u64) }
+        }
+    }
+
+    let next: Vec<MediaJobRecord> = Vec.with_capacity(m.jobs.len() + 1u64)
+    next.push(move incoming)
+    for one in move std.mem.replace(mut m.jobs, []) { next.push(move one) }
+    m.jobs = move next
+}
+
+pub fn MediaJobsState.replace_jobs(mut m: MediaJobsState, move jobs: Vec<MediaJobRecord>) {
+    let kept: Vec<MediaJobRecord> = Vec.with_capacity(std.num.min(jobs.len(), MAX_TRACKED_MEDIA_JOBS))
+    for i in 0u64..std.num.min(jobs.len(), MAX_TRACKED_MEDIA_JOBS) {
+        kept.push(jobs[i].clone())
+    }
+    m.jobs = move kept
+}
+
+pub fn MediaJobsState.clear_for_project_switch(mut m: MediaJobsState) {
+    m.jobs.clear()
+}
+
+// --- Daemon route/body builders & strict JSON codecs ---
+
+/// Builds `GET /v1/secrets` (with optional `config_dir` query parameter after traversal check).
+pub fn secrets_list_route(config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    match config_dir {
+        .Some(dir) => {
+            zonda.client.validate_no_traversal(dir)?
+            zonda.client.build_query_route("/v1/secrets", [("config_dir", dir.clone())])?
+        }
+        .None => "/v1/secrets"
+    }
+}
+
+/// Builds the JSON request body for `POST /v1/secrets/set`.
+pub fn set_secret_body(key: str, value: SecretInput, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let cfg = config_dir_field(config_dir)?
+    "{\"key\":${zonda_ui.json_text(key)},\"value\":${zonda_ui.json_text(value.as_str())}$cfg}"
+}
+
+/// Builds the JSON request body for `POST /v1/secrets/delete`.
+pub fn delete_secret_body(key: str, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let cfg = config_dir_field(config_dir)?
+    "{\"key\":${zonda_ui.json_text(key)}$cfg}"
+}
+
+/// Builds the JSON request body for `POST /v1/media-jobs/list`.
+pub fn media_jobs_list_body(project_dir: str) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)}}"
+}
+
+/// Builds the JSON request body for `POST /v1/media-jobs/cancel`.
+pub fn media_job_cancel_body(project_dir: str, job_id: str) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"job_id\":${zonda_ui.json_text(job_id)}}"
+}
+
+priv fn config_dir_field(config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    match config_dir {
+        .Some(dir) => {
+            zonda.client.validate_no_traversal(dir)?
+            ",\"config_dir\":${zonda_ui.json_text(dir)}"
+        }
+        .None => ""
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SecretsListEnvelope {
+    secrets: Vec<SecretMetadata>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SetSecretEnvelope {
+    secret: SecretMetadata
+    secrets: Vec<SecretMetadata>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeleteSecretEnvelope {
+    key: str
+    deleted: bool
+    secrets: Vec<SecretMetadata>
+}
+
+pub fn decode_secrets_list(text: str) -> Vec<SecretMetadata> fails { zonda.client.ClientError } {
+    let env = try { std.json.decode<SecretsListEnvelope>(text)? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid secrets list response" }
+    }
+    move env.secrets
+}
+
+pub fn decode_set_secret_response(text: str) -> (SecretMetadata, Vec<SecretMetadata>) fails { zonda.client.ClientError } {
+    let env = try { std.json.decode<SetSecretEnvelope>(text)? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid set secret response" }
+    }
+    (move env.secret, move env.secrets)
+}
+
+pub fn decode_delete_secret_response(text: str) -> (str, bool, Vec<SecretMetadata>) fails { zonda.client.ClientError } {
+    let env = try { std.json.decode<DeleteSecretEnvelope>(text)? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid delete secret response" }
+    }
+    (move env.key, env.deleted, move env.secrets)
+}
+
+/// Decodes a `MediaJobRecord` JSON object (from WS `media_job_event` or HTTP envelopes).
+pub fn decode_media_job(text: str) -> MediaJobRecord fails { zonda.client.ClientError } {
+    try { read_media_job(std.json.Cursor.new(text))? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid media job record" }
+        err => fail err
+    }
+}
+
+/// Decodes `POST /v1/media-jobs/list` response: `(project_dir, jobs)`.
+pub fn decode_media_jobs_list(text: str) -> (str, Vec<MediaJobRecord>) fails { zonda.client.ClientError } {
+    try { read_media_jobs_list(std.json.Cursor.new(text))? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid media jobs list response" }
+        err => fail err
+    }
+}
+
+/// Decodes `POST /v1/media-jobs/cancel` response and returns the updated `MediaJobRecord`.
+pub fn decode_media_job_cancel(text: str) -> MediaJobRecord fails { zonda.client.ClientError } {
+    try { read_media_job_cancel(std.json.Cursor.new(text))? } catch {
+        std.json.Bad { .. } => fail zonda.client.ClientError.MalformedJson { detail: "invalid media job cancel response" }
+        err => fail err
+    }
+}
+
+priv fn read_media_jobs_list(cur: std.json.Cursor) -> (str, Vec<MediaJobRecord>) fails { std.json.Bad, zonda.client.ClientError } {
+    let project_dir: Option<str> = .None
+    let jobs: Option<Vec<MediaJobRecord>> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") {
+            project_dir = .Some(f.value.as_str()?)
+        } else if f.key_eq("jobs") {
+            let arr = f.value
+            let list: Vec<MediaJobRecord> = []
+            while arr.next_elem()? is .Some(item) { list.push(read_media_job(item)?) }
+            jobs = .Some(move list)
+        } else {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field in media jobs list" }
+        }
+    }
+    let .Some(pd) = project_dir else { fail zonda.client.ClientError.MalformedJson { detail: "media jobs list missing project_dir" } }
+    let .Some(list) = move jobs else { fail zonda.client.ClientError.MalformedJson { detail: "media jobs list missing jobs" } }
+    (move pd, move list)
+}
+
+priv fn read_media_job_cancel(cur: std.json.Cursor) -> MediaJobRecord fails { std.json.Bad, zonda.client.ClientError } {
+    let has_pd = false
+    let has_id = false
+    let has_cancelled = false
+    let job: Option<MediaJobRecord> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") {
+            let _ = f.value.as_str()?
+            has_pd = true
+        } else if f.key_eq("job_id") {
+            let _ = f.value.as_str()?
+            has_id = true
+        } else if f.key_eq("cancelled") {
+            let _ = f.value.as_bool()?
+            has_cancelled = true
+        } else if f.key_eq("job") {
+            job = .Some(read_media_job(f.value)?)
+        } else {
+            fail zonda.client.ClientError.MalformedJson { detail: "unknown field in media job cancel response" }
+        }
+    }
+    if !has_pd || !has_id || !has_cancelled {
+        fail zonda.client.ClientError.MalformedJson { detail: "media job cancel response missing required fields" }
+    }
+    let .Some(rec) = move job else { fail zonda.client.ClientError.MalformedJson { detail: "media job cancel response missing job" } }
+    move rec
+}
+
+priv fn read_media_job(cur: std.json.Cursor) -> MediaJobRecord fails { std.json.Bad, zonda.client.ClientError } {
+    let job_id: Option<str> = .None
+    let project_dir: Option<str> = .None
+    let tool_id: Option<str> = .None
+    let tool_kind: Option<str> = .None
+    let backend_kind: Option<str> = .None
+    let state: Option<MediaJobState> = .None
+    let created_at: Option<str> = .None
+    let updated_at: Option<str> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("job_id") { job_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("project_dir") { project_dir = .Some(f.value.as_str()?) }
+        else if f.key_eq("tool_id") { tool_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("tool_kind") { tool_kind = .Some(f.value.as_str()?) }
+        else if f.key_eq("backend_kind") { backend_kind = .Some(f.value.as_str()?) }
+        else if f.key_eq("state") { state = .Some(read_media_job_state(f.value)?) }
+        else if f.key_eq("created_at") { created_at = .Some(f.value.as_str()?) }
+        else if f.key_eq("updated_at") { updated_at = .Some(f.value.as_str()?) }
+        else { fail zonda.client.ClientError.MalformedJson { detail: "unknown field in media job record" } }
+    }
+    let .Some(jid) = job_id else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing job_id" } }
+    let .Some(pd) = project_dir else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing project_dir" } }
+    let .Some(tid) = tool_id else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing tool_id" } }
+    let .Some(tk) = tool_kind else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing tool_kind" } }
+    let .Some(bk) = backend_kind else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing backend_kind" } }
+    let .Some(st) = state else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing state" } }
+    let .Some(ca) = created_at else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing created_at" } }
+    let .Some(ua) = updated_at else { fail zonda.client.ClientError.MalformedJson { detail: "media job missing updated_at" } }
+    MediaJobRecord {
+        job_id: move jid, project_dir: move pd, tool_id: move tid, tool_kind: move tk
+        backend_kind: move bk, state: move st, created_at: move ca, updated_at: move ua
+    }
+}
+
+priv fn read_media_job_state(cur: std.json.Cursor) -> MediaJobState fails { std.json.Bad, zonda.client.ClientError } {
+    let tag: Option<str> = .None
+    let progress: Option<f64> = .None
+    let asset_id: Option<str> = .None
+    let relative_path: Option<str> = .None
+    let reason: Option<str> = .None
+    let iter = cur
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("state") { tag = .Some(f.value.as_str()?) }
+        else if f.key_eq("progress") { progress = .Some(f.value.as_f64()?) }
+        else if f.key_eq("asset_id") { asset_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("relative_path") { relative_path = .Some(f.value.as_str()?) }
+        else if f.key_eq("reason") { reason = .Some(f.value.as_str()?) }
+        else { fail zonda.client.ClientError.MalformedJson { detail: "unknown field in media job state" } }
+    }
+    let .Some(kind) = tag else { fail zonda.client.ClientError.MalformedJson { detail: "media job state missing tag" } }
+    match kind {
+        "queued" => {
+            if progress is .Some(_) || asset_id is .Some(_) || relative_path is .Some(_) || reason is .Some(_) {
+                fail zonda.client.ClientError.MalformedJson { detail: "unexpected field on queued media job state" }
+            }
+            MediaJobState.Queued
+        }
+        "running" => {
+            if asset_id is .Some(_) || relative_path is .Some(_) || reason is .Some(_) {
+                fail zonda.client.ClientError.MalformedJson { detail: "unexpected field on running media job state" }
+            }
+            let .Some(p) = progress else { fail zonda.client.ClientError.MalformedJson { detail: "running media job missing progress" } }
+            MediaJobState.Running { progress: p.to_f32() }
+        }
+        "succeeded" => {
+            if progress is .Some(_) || reason is .Some(_) {
+                fail zonda.client.ClientError.MalformedJson { detail: "unexpected field on succeeded media job state" }
+            }
+            let .Some(aid) = asset_id else { fail zonda.client.ClientError.MalformedJson { detail: "succeeded media job missing asset_id" } }
+            let .Some(rp) = relative_path else { fail zonda.client.ClientError.MalformedJson { detail: "succeeded media job missing relative_path" } }
+            MediaJobState.Succeeded { asset_id: move aid, relative_path: move rp }
+        }
+        "failed" => {
+            if progress is .Some(_) || asset_id is .Some(_) || relative_path is .Some(_) {
+                fail zonda.client.ClientError.MalformedJson { detail: "unexpected field on failed media job state" }
+            }
+            let .Some(r) = reason else { fail zonda.client.ClientError.MalformedJson { detail: "failed media job missing reason" } }
+            MediaJobState.Failed { reason: move r }
+        }
+        "cancelled" => {
+            if progress is .Some(_) || asset_id is .Some(_) || relative_path is .Some(_) || reason is .Some(_) {
+                fail zonda.client.ClientError.MalformedJson { detail: "unexpected field on cancelled media job state" }
+            }
+            MediaJobState.Cancelled
+        }
+        _ => fail zonda.client.ClientError.MalformedJson { detail: "unknown media job state: $kind" }
+    }
+}

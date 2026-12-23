@@ -1,22 +1,317 @@
-/// The providers drawer: keys and media jobs.
-/// Not built yet (U21). README.md, "Panels", says how to fill this in.
+/// The providers drawer: masked API keys (`/v1/secrets/*`) and live Media Jobs (`/v1/media-jobs/*`).
+/// External MCP management UI (#210) is intentionally excluded.
 namespace zonda_ui.panels.providers
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_LIST_SECRETS: str = "providers-list-secrets"
+priv const TAG_SET_SECRET: str = "providers-set-secret"
+priv const TAG_DELETE_SECRET: str = "providers-delete-secret"
+priv const TAG_LIST_JOBS: str = "providers-list-media-jobs"
+priv const TAG_CANCEL_JOB: str = "providers-cancel-media-job"
 
-@derive(Copy)
-pub enum Msg { Close }
-
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    zonda_ui.stub_drawer(mut v, "providers-drawer", "U21", desk, Msg.Close)
+pub struct State {
+    drawer: ProvidersDrawerState = ProvidersDrawerState.new()
+    jobs: MediaJobsState = MediaJobsState.new()
+    /// Pending secret keys queued for SetSecret (FIFO), so we know which key succeeded when Answer arrives.
+    pending_set_keys: Vec<str> = []
+    /// Pending secret keys queued for DeleteSecret (FIFO).
+    pending_delete_keys: Vec<str> = []
 }
 
-/// The chip in the top bar while media jobs run. U21.
-pub fn view_chip(mut _v: ui.View<Msg>, _s: State, _desk: zonda_ui.Desk) {}
-
-pub fn on(mut _s: State, msg: Msg, _desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
-    match msg { .Close => out.ask(.Close) }
+impl std.Show for State {
+    fn show(s: State, mut out: str) {
+        out.push("State { drawer: ${std.text.show(s.drawer)}, jobs: ${std.text.show(s.jobs)} }")
+    }
 }
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+pub enum Msg {
+    Close
+    ToggleDrawer
+    SwitchOverlay(zonda_ui.Overlay)
+    KeyInput(str)
+    SecretAppend(str)
+    SecretBackspace
+    SecretClear
+    SaveSecret
+    DeleteSecret(str)
+    CancelJob(str)
+    Nothing
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Close => {
+            s.drawer.close()
+            out.ask(.Close)
+        }
+        .ToggleDrawer => {
+            let currently_open = desk.overlay == .Some(.Providers)
+            if s.drawer.is_open() != currently_open {
+                if currently_open { s.drawer.open() } else { s.drawer.close() }
+            }
+            if s.drawer.toggle() {
+                s.drawer.set_status_message(.None)
+                s.drawer.set_error_message(.None)
+                out.ask(.Show(.Providers))
+                if desk.is_connected() {
+                    request_secrets(desk, mut out)
+                    request_media_jobs(desk, mut out)
+                }
+            } else {
+                out.ask(.Close)
+            }
+        }
+        .SwitchOverlay(target) => {
+            s.drawer.close()
+            out.ask(.Show(target))
+        }
+        .KeyInput(text) => s.drawer.set_key_input(text)
+        .SecretAppend(chunk) => s.drawer.append_value_input(chunk)
+        .SecretBackspace => s.drawer.backspace_value_input()
+        .SecretClear => s.drawer.clear_value_input()
+        .SaveSecret => trigger_save_secret(mut s, desk, mut out)
+        .DeleteSecret(key) => trigger_delete_secret(mut s, key, desk, mut out)
+        .CancelJob(job_id) => trigger_cancel_job(mut s, job_id, desk, mut out)
+        .Nothing => {}
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .Connected => {
+            if desk.overlay == .Some(.Providers) {
+                request_secrets(desk, mut out)
+                request_media_jobs(desk, mut out)
+            }
+        }
+        .Disconnected => {
+            s.drawer.clear_value_input()
+            s.jobs.clear_for_project_switch()
+            s.pending_set_keys.clear()
+            s.pending_delete_keys.clear()
+        }
+        .ProjectChanged => {
+            s.jobs.clear_for_project_switch()
+            if desk.is_connected() && desk.overlay == .Some(.Providers) {
+                request_media_jobs(desk, mut out)
+            }
+        }
+        .EventsMissed => {
+            if desk.is_connected() && desk.overlay == .Some(.Providers) {
+                request_secrets(desk, mut out)
+                request_media_jobs(desk, mut out)
+            }
+        }
+        .Live { event: .MediaJobEvent { project_dir, job_json, .. } } => {
+            if !desk.is_open(project_dir) { return }
+            let parsed = try decode_media_job(job_json)
+            if move parsed is .Ok(job) && desk.is_open(job.project_dir) {
+                s.jobs.upsert_job(move job)
+            }
+        }
+        .Answer { tag, result } => handle_answer(mut s, tag, result, desk)
+        .Refused { .. } => {}
+        _ => {}
+    }
+}
+
+priv fn request_secrets(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let built = try secrets_list_route(desk.launch.config_dir)
+    if move built is .Ok(route) {
+        out.call(TAG_LIST_SECRETS, route)
+    }
+}
+
+priv fn request_media_jobs(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(dir) = desk.project_dir() else { return }
+    let built = try media_jobs_list_body(dir)
+    if move built is .Ok(body) {
+        out.call_project(desk, TAG_LIST_JOBS, "/v1/media-jobs/list", .Some(move body))
+    }
+}
+
+priv fn trigger_save_secret(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match s.drawer.take_pending_secret() {
+        .Ok((key, value)) => {
+            s.drawer.set_error_message(.None)
+            let built = try set_secret_body(key, value, desk.launch.config_dir)
+            match move built {
+                .Ok(body) => {
+                    s.pending_set_keys.push(key.clone())
+                    out.call(TAG_SET_SECRET, "/v1/secrets/set", .Some(move body))
+                }
+                .Err(err) => {
+                    s.drawer.set_status_message(.None)
+                    s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", err.message())))
+                }
+            }
+        }
+        .Err(err_key) => {
+            s.drawer.set_status_message(.None)
+            s.drawer.set_error_message(.Some(desk.say(err_key)))
+        }
+    }
+}
+
+priv fn trigger_delete_secret(mut s: State, key: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.drawer.set_error_message(.None)
+    let built = try delete_secret_body(key, desk.launch.config_dir)
+    match move built {
+        .Ok(body) => {
+            s.pending_delete_keys.push(key.clone())
+            out.call(TAG_DELETE_SECRET, "/v1/secrets/delete", .Some(move body))
+        }
+        .Err(err) => {
+            s.drawer.set_status_message(.None)
+            s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", err.message())))
+        }
+    }
+}
+
+priv fn trigger_cancel_job(mut s: State, job_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    s.drawer.set_error_message(.None)
+    let .Some(dir) = desk.project_dir() else {
+        let msg = desk.say_about("media-jobs-action-failed", "reason", desk.say("time-travel-err-no-active-project"))
+        s.drawer.set_status_message(.None)
+        s.drawer.set_error_message(.Some(move msg))
+        return
+    }
+    let built = try media_job_cancel_body(dir, job_id)
+    match move built {
+        .Ok(body) => out.call_project_edit(desk, TAG_CANCEL_JOB, "/v1/media-jobs/cancel", .Some(move body))
+        .Err(err) => {
+            s.drawer.set_status_message(.None)
+            s.drawer.set_error_message(.Some(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+        }
+    }
+}
+
+priv fn handle_answer(mut s: State, tag: str, result: Result<str, str>, desk: zonda_ui.Desk) {
+    if tag == TAG_LIST_SECRETS {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_secrets_list(body)
+                match move decoded {
+                    .Ok(secrets) => s.drawer.set_secrets(move secrets)
+                    .Err(err) => {
+                        s.drawer.set_status_message(.None)
+                        s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", err.message())))
+                    }
+                }
+            }
+            .Err(reason) => {
+                s.drawer.set_status_message(.None)
+                s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", reason)))
+            }
+        }
+        return
+    }
+
+    if tag == TAG_SET_SECRET {
+        let pending_key = s.pending_set_keys.try_remove(0u64)
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_set_secret_response(body)
+                match move decoded {
+                    .Ok((meta, secrets)) => {
+                        s.drawer.set_secrets(move secrets)
+                        s.drawer.set_error_message(.None)
+                        let shown = pending_key ?? meta.key
+                        s.drawer.set_status_message(.Some(desk.say_about("providers-key-saved-notice", "key", shown)))
+                    }
+                    .Err(err) => {
+                        s.drawer.set_status_message(.None)
+                        s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", err.message())))
+                    }
+                }
+            }
+            .Err(reason) => {
+                s.drawer.set_status_message(.None)
+                s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", reason)))
+            }
+        }
+        return
+    }
+
+    if tag == TAG_DELETE_SECRET {
+        let pending_key = s.pending_delete_keys.try_remove(0u64)
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_delete_secret_response(body)
+                match move decoded {
+                    .Ok((resp_key, _, secrets)) => {
+                        s.drawer.set_secrets(move secrets)
+                        s.drawer.set_error_message(.None)
+                        let shown = pending_key ?? resp_key
+                        s.drawer.set_status_message(.Some(desk.say_about("providers-key-deleted-notice", "key", shown)))
+                    }
+                    .Err(err) => {
+                        s.drawer.set_status_message(.None)
+                        s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", err.message())))
+                    }
+                }
+            }
+            .Err(reason) => {
+                s.drawer.set_status_message(.None)
+                s.drawer.set_error_message(.Some(desk.say_about("providers-secrets-failed", "reason", reason)))
+            }
+        }
+        return
+    }
+
+    if tag == TAG_LIST_JOBS {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_media_jobs_list(body)
+                match move decoded {
+                    .Ok((resp_dir, jobs)) => {
+                        if !desk.is_open(resp_dir) { return }
+                        let has_foreign = for j in jobs {
+                            if !desk.is_open(j.project_dir) { break true }
+                        } else {
+                            false
+                        }
+                        if !has_foreign { s.jobs.replace_jobs(move jobs) }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.Providers) {
+                            s.drawer.set_status_message(.None)
+                            s.drawer.set_error_message(.Some(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.Providers) {
+                    s.drawer.set_status_message(.None)
+                    s.drawer.set_error_message(.Some(desk.say_about("media-jobs-action-failed", "reason", reason)))
+                }
+            }
+        }
+        return
+    }
+
+    if tag == TAG_CANCEL_JOB {
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_media_job_cancel(body)
+                match move decoded {
+                    .Ok(job) => {
+                        if desk.is_open(job.project_dir) { s.jobs.upsert_job(move job) }
+                    }
+                    .Err(err) => {
+                        if desk.overlay == .Some(.Providers) {
+                            s.drawer.set_status_message(.None)
+                            s.drawer.set_error_message(.Some(desk.say_about("media-jobs-action-failed", "reason", err.message())))
+                        }
+                    }
+                }
+            }
+            .Err(reason) => {
+                if desk.overlay == .Some(.Providers) {
+                    s.drawer.set_status_message(.None)
+                    s.drawer.set_error_message(.Some(desk.say_about("media-jobs-action-failed", "reason", reason)))
+                }
+            }
+        }
+    }
+}
