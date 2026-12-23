@@ -27,7 +27,182 @@ pub struct State {
     /// Mirrors `ShellState::has_configured_video_gen_trigger()` when enabled by the host.
     pub video_gen_trigger_enabled: bool = false
     pub last_error: Option<str> = .None
+    /// Content-addressed media cache key per active timeline clip.
+    pub strip_clip_keys: Map<str, TimelineCacheContentKey> = Map.new()
+    /// Bounded decoded clip strip pixel cache.
+    pub strip_pixels: TimelinePixelCache = TimelinePixelCache.new()
+    /// Uploaded GPU image per content key.
+    pub strip_images: Map<TimelineCacheContentKey, ui.ImageId> = Map.new()
+    /// Cooperative background cache queue and statistics.
+    pub strip_worker: TimelineCacheWorker = TimelineCacheWorker.new()
+    /// Content keys currently queued or being decoded.
+    pub strip_in_flight: Set<TimelineCacheContentKey> = Set.new()
+    /// Keys whose decoded pixels wait for GPU upload in `pump_strip_cache`.
+    pub strip_upload_pending: Vec<TimelineCacheContentKey> = []
+    /// Last synchronized `(project_dir, composition_id, revision)` stamp.
+    pub strip_sync_stamp: str = ""
 }
+
+/// Recomputes the active Composition cache plan when the mirror, Composition, or revision changes.
+pub fn State.refresh_timeline_media_cache_plan(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(m) = desk.mirror else {
+        if !s.strip_clip_keys.is_empty() {
+            s.strip_clip_keys = Map.new()
+            s.strip_sync_stamp = ""
+        }
+        return
+    }
+    let comp_id = desk.active_composition_id() ?? ""
+    let stamp = "${m.project_dir}\n${m.revision}\n${comp_id}"
+    if stamp == s.strip_sync_stamp { return }
+    s.strip_sync_stamp = stamp
+    if comp_id == "" {
+        s.strip_clip_keys = Map.new()
+        return
+    }
+    let plan = collect_composition_cache_plan(m.project_dir, m.project, comp_id)
+    s.sync_timeline_media_cache(plan)
+}
+
+/// Submits missing cache jobs and records the active clip-to-content-key map (matching Rust
+/// `ShellState::sync_timeline_media_cache`).
+pub fn State.sync_timeline_media_cache(mut s: State, move plan: CompositionCachePlan) {
+    s.strip_clip_keys = move plan.clip_keys
+    let missing: Vec<TimelineCacheJob> = []
+    for job in move plan.jobs {
+        if s.strip_pixels.contains(job.key) || s.strip_in_flight.contains(job.key) {
+            continue
+        }
+        s.strip_in_flight.insert(job.key.clone())
+        missing.push(move job)
+    }
+    if !missing.is_empty() {
+        s.strip_worker.submit_jobs(move missing)
+    }
+}
+
+priv fn active_strip_keys(s: State) -> Set<TimelineCacheContentKey> {
+    let active: Set<TimelineCacheContentKey> = Set.new()
+    for clip_id in s.strip_clip_keys.keys_view() {
+        if s.strip_clip_keys.get_view(clip_id) is .Some(key) {
+            active.insert(key.to_owned())
+        }
+    }
+    active
+}
+
+priv fn State.release_evicted_strip_images(
+    mut s: State,
+    mut sh: ui.Window,
+    evicted: Vec<TimelineCacheContentKey>,
+) needs { ui.WindowHost } {
+    for key in evicted {
+        if s.strip_images.remove(key.clone()) is .Some(id) && !id.is_none() {
+            sh.release_image(id)
+        }
+    }
+}
+
+/// Drains completed cache results, inserts bounded pixels, and uploads new textures to the window.
+pub fn State.drain_timeline_cache_results(
+    mut s: State,
+    mut sh: ui.Window,
+) -> bool needs { ui.WindowHost } {
+    let results = s.strip_worker.drain_results()
+    let changed = false
+    for result in move results {
+        let key = result.key.clone()
+        let _ = s.strip_in_flight.remove(key.clone())
+        if !result.failed && result.width > 0u32 && result.height > 0u32 {
+            s.strip_pixels.insert(
+                key.clone(),
+                CachedStripPixels {
+                    width: result.width,
+                    height: result.height,
+                    rgba: result.rgba,
+                },
+            )
+            s.strip_upload_pending.push(key.clone())
+            if s.strip_pixels.len() > MAX_IN_MEMORY_TIMELINE_PIXELS {
+                let active = active_strip_keys(s)
+                let evicted = s.strip_pixels.enforce_cap(active, MAX_IN_MEMORY_TIMELINE_PIXELS)
+                s.release_evicted_strip_images(mut sh, evicted)
+            }
+            changed = true
+        }
+    }
+
+    let pending_uploads = std.mem.replace(mut s.strip_upload_pending, [])
+    for key in pending_uploads {
+        if s.strip_images.lookup(key.clone()) is .Some(existing) && !existing.is_none() {
+            continue
+        }
+        let .Some(pix) = s.strip_pixels.get_view(key.clone()) else { continue }
+        let expected_bytes = pix.width.to_u64() * pix.height.to_u64() * 4u64
+        if pix.rgba.len() != expected_bytes { continue }
+        let next_id = sh.replace_image(
+            ui.ImageId.none(),
+            pix.rgba.view_of(),
+            pix.width.to_u64(),
+            pix.height.to_u64(),
+        )
+        if next_id.is_none() {
+            s.strip_upload_pending.push(key.clone())
+            continue
+        }
+        s.strip_images.insert(key.clone(), next_id)
+        changed = true
+    }
+    changed
+}
+
+/// Processes queued clip cache jobs, drains results, uploads new textures, and enforces the
+/// bounded in-memory pixel cache limit. Called by `Shell.pump_end` between frames.
+pub fn State.pump_strip_cache(
+    mut s: State,
+    mut sh: ui.Window,
+    desk: zonda_ui.Desk,
+) -> bool needs { ui.WindowHost, std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+    s.refresh_timeline_media_cache_plan(desk)
+    let changed = false
+    if TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 {
+        let _ = s.strip_worker.wait_until_idle(5000u64)
+    }
+    if s.drain_timeline_cache_results(mut sh) {
+        changed = true
+    }
+    if s.strip_pixels.len() > MAX_IN_MEMORY_TIMELINE_PIXELS {
+        let active = active_strip_keys(s)
+        let evicted = s.strip_pixels.enforce_cap(active, MAX_IN_MEMORY_TIMELINE_PIXELS)
+        if !evicted.is_empty() {
+            s.release_evicted_strip_images(mut sh, evicted)
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Whether the panel still has queued cache work or textures to upload.
+pub fn State.has_pending_strip_cache(s: State) -> bool {
+    TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 || !s.strip_upload_pending.is_empty()
+}
+
+/// Releases every uploaded strip GPU texture and clears the in-memory pixel cache.
+pub fn State.release_strip_images(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    let keys: Vec<TimelineCacheContentKey> = []
+    for k in s.strip_images.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in keys {
+        if s.strip_images.remove(k) is .Some(id) && !id.is_none() {
+            sh.release_image(id)
+        }
+    }
+    let _ = s.strip_pixels.clear()
+    s.strip_upload_pending.clear()
+    s.strip_worker.stop()
+}
+
 
 impl std.Show for State {
     fn show(s: State, mut out: str) {
@@ -187,6 +362,7 @@ priv fn is_timeline_tx_tag(tag: str) -> bool {
 }
 
 priv fn reconcile_with_desk(mut s: State, desk: zonda_ui.Desk, reset_playhead: bool) {
+    s.refresh_timeline_media_cache_plan(desk)
     let .Some(m) = desk.mirror else {
         s.active_composition_id = .None
         s.selected_clip = .None
