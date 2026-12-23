@@ -1,0 +1,1055 @@
+// Built-in WGSL shader effect options, pack entry schema, and pure `zonda.proto.Command` builders,
+// ported from `crates/zonda-plugin/src/shader_pack.rs` (built-in effects only; custom shader packs
+// dropped per #209).
+namespace zonda.presets
+
+/// Standard manifest filename inside a WGSL Shader Pack subdirectory (`<plugins>/<pack>/shaders.json`).
+pub const SHADER_PACK_MANIFEST_FILE_NAME: str = "shaders.json"
+
+/// Maximum number of shader definitions allowed inside a single `shaders.json` pack manifest.
+pub const MAX_SHADERS_PER_MANIFEST: u64 = 64
+
+/// Maximum UTF-8 byte length allowed for a shader pack or shader entry description.
+pub const MAX_SHADER_DESCRIPTION_BYTES: u64 = 2_048
+
+priv const MAX_WGSL_FILE_NAME_BYTES: u64 = 256
+
+/// Target selector when applying a built-in `.wgsl` filter shader onto a static Page Layer or
+/// timed Track Clip via pure `zonda.proto.Command`s.
+@derive(Eq, Show)
+pub enum ShaderFilterTarget {
+    /// Applies the filter to a visible/existing Layer on a static Composition Page.
+    PageLayer {
+        composition_id: str
+        page_id: str
+        layer_id: str
+    }
+    /// Applies the filter to an existing Clip on a timed Composition Track.
+    TrackClip {
+        composition_id: str
+        track_id: str
+        clip_id: str
+    }
+}
+
+/// Options when applying a built-in `.wgsl` filter shader via `PluginRegistry`.
+@derive(Eq, Show)
+pub struct ApplyShaderFilterOptions {
+    pub target: ShaderFilterTarget
+    /// Optional explicit filter binding ID (defaults to `filter-{shader_id}`).
+    pub binding_id: Option<str> = .None
+    /// Optional typed uniform parameter overrides validated against the shader's schema.
+    pub params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+}
+
+pub fn ApplyShaderFilterOptions.validate(opt: ApplyShaderFilterOptions) fails { PluginError } {
+    match opt.target {
+        .PageLayer { composition_id, page_id, layer_id } => {
+            try { zonda.doc.validate_identifier(composition_id, "apply_shader_filter.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(page_id, "apply_shader_filter.page_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(layer_id, "apply_shader_filter.layer_id")? } catch { e => fail .Doc(e) }
+        },
+        .TrackClip { composition_id, track_id, clip_id } => {
+            try { zonda.doc.validate_identifier(composition_id, "apply_shader_filter.composition_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(track_id, "apply_shader_filter.track_id")? } catch { e => fail .Doc(e) }
+            try { zonda.doc.validate_identifier(clip_id, "apply_shader_filter.clip_id")? } catch { e => fail .Doc(e) }
+        },
+    }
+    if opt.binding_id is .Some(bid) {
+        try { zonda.doc.validate_identifier(bid, "apply_shader_filter.binding_id")? } catch { e => fail .Doc(e) }
+    }
+    if opt.params.len() > zonda.doc.MAX_SHADER_PARAMS {
+        fail .InvalidField {
+            field: "apply_shader_filter.params",
+            reason: "too many shader parameter overrides",
+        }
+    }
+}
+
+/// Options when applying a built-in `.wgsl` clip-to-clip transition via `PluginRegistry`.
+@derive(Eq, Show)
+pub struct ApplyClipTransitionOptions {
+    pub composition_id: str
+    pub from_track_id: str
+    pub from_clip_id: str
+    pub to_track_id: str
+    pub to_clip_id: str
+    /// Optional explicit transition binding ID (defaults to `transition-{from_clip_id}-{to_clip_id}`).
+    pub transition_id: Option<str> = .None
+    pub params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+}
+
+pub fn ApplyClipTransitionOptions.validate(opt: ApplyClipTransitionOptions) fails { PluginError } {
+    try { zonda.doc.validate_identifier(opt.composition_id, "apply_clip_transition.composition_id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(opt.from_track_id, "apply_clip_transition.from_track_id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(opt.from_clip_id, "apply_clip_transition.from_clip_id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(opt.to_track_id, "apply_clip_transition.to_track_id")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_identifier(opt.to_clip_id, "apply_clip_transition.to_clip_id")? } catch { e => fail .Doc(e) }
+    if opt.transition_id is .Some(tid) {
+        try { zonda.doc.validate_identifier(tid, "apply_clip_transition.transition_id")? } catch { e => fail .Doc(e) }
+    }
+    if opt.params.len() > zonda.doc.MAX_SHADER_PARAMS {
+        fail .InvalidField {
+            field: "apply_clip_transition.params",
+            reason: "too many shader parameter overrides",
+        }
+    }
+}
+
+/// Declarative entry inside a `shaders.json` pack manifest.
+@derive(Eq, Show)
+pub struct ShaderPackEntry {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub kind: zonda.doc.ShaderKind
+    pub wgsl_file: Option<str> = .None
+    pub wgsl_inline: Option<str> = .None
+    pub params: Vec<zonda.doc.ShaderParamSpec> = []
+}
+
+pub fn ShaderPackEntry.validate(entry: ShaderPackEntry) fails { PluginError } {
+    validate_plugin_identifier(entry.id, "shader_pack.shader.id")?
+    try { zonda.doc.validate_label(entry.name, "shader_pack.shader.name")? } catch { e => fail .Doc(e) }
+    match entry.kind {
+        .Filter | .Transition => {},
+    }
+    if entry.description is .Some(desc) {
+        if desc.len() > MAX_SHADER_DESCRIPTION_BYTES {
+            fail .InvalidField {
+                field: "shader_pack.shader.description",
+                reason: "description exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(desc) {
+            fail .InvalidField {
+                field: "shader_pack.shader.description",
+                reason: "description cannot contain NUL bytes",
+            }
+        }
+    }
+    match (entry.wgsl_file, entry.wgsl_inline) {
+        (.Some(file_rel), .None) => {
+            validate_pack_wgsl_rel_path(file_rel)?
+        },
+        (.None, .Some(_)) => {},
+        (.Some(_), .Some(_)) => {
+            fail .InvalidField {
+                field: "shader_pack.shader",
+                reason: "specify either `wgsl_file` or `wgsl_inline`, not both",
+            }
+        },
+        (.None, .None) => {
+            fail .InvalidField {
+                field: "shader_pack.shader",
+                reason: "shader entry must specify `wgsl_file` or `wgsl_inline`",
+            }
+        },
+    }
+    if entry.params.len() > zonda.doc.MAX_SHADER_PARAMS {
+        fail .InvalidField {
+            field: "shader_pack.shader.params",
+            reason: "shader entry exceeds maximum allowed parameters",
+        }
+    }
+    let dummy_asset = zonda.doc.ShaderAsset {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        kind: entry.kind,
+        source: .Inline { wgsl: "// placeholder" },
+        sha256: .None,
+        params: entry.params.clone(),
+    }
+    try { dummy_asset.validate()? } catch { e => fail .Doc(e) }
+}
+
+/// Declarative WGSL Shader Pack manifest (`shaders.json`).
+@derive(Eq, Show)
+pub struct ShaderPackManifest {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub shaders: Vec<ShaderPackEntry>
+}
+
+pub fn ShaderPackManifest.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: PluginParseLimits,
+) -> ShaderPackManifest fails { PluginError } {
+    let text = check_manifest_bytes(bytes, limits)?
+    let r = zonda.doc.JsonReader.new(text)
+    let manifest = decode_shader_pack_manifest(mut r)?
+    try { r.expect_eof()? } catch { e => fail map_reader_err(e) }
+    manifest.validate()?
+    manifest
+}
+
+pub fn ShaderPackManifest.validate(m: ShaderPackManifest) fails { PluginError } {
+    if m.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: m.schema_version,
+            expected: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        }
+    }
+    validate_plugin_identifier(m.id, "shader_pack.id")?
+    try { zonda.doc.validate_label(m.name, "shader_pack.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(m.version, "shader_pack.version")? } catch { e => fail .Doc(e) }
+    if m.description is .Some(desc) {
+        if desc.len() > MAX_SHADER_DESCRIPTION_BYTES {
+            fail .InvalidField {
+                field: "shader_pack.description",
+                reason: "description exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(desc) {
+            fail .InvalidField {
+                field: "shader_pack.description",
+                reason: "description cannot contain NUL bytes",
+            }
+        }
+    }
+    if m.shaders.is_empty() {
+        fail .InvalidField {
+            field: "shader_pack.shaders",
+            reason: "shader pack manifest must define at least one shader",
+        }
+    }
+    if m.shaders.len() > MAX_SHADERS_PER_MANIFEST {
+        fail .InvalidField {
+            field: "shader_pack.shaders",
+            reason: "shader pack manifest exceeds maximum allowed shaders",
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for entry in m.shaders {
+        entry.validate()?
+        if !seen.insert(entry.id.clone()) {
+            fail .InvalidField {
+                field: "shader_pack.shaders",
+                reason: "duplicate shader id within shader pack manifest",
+            }
+        }
+    }
+}
+
+/// Validates that `source` obeys pre-parse WGSL bounds and matches one of the 6 exact built-in
+/// `(sha256, kind)` entries (4 current + 2 Zonda 0.2.0/0.3.0 legacy transitions).
+/// Returns the lowercase 64-character SHA-256 hex digest on success.
+pub fn validate_builtin_wgsl_source(
+    source: str,
+    expected_kind: zonda.doc.ShaderKind,
+    max_bytes: u64,
+) -> str fails { PluginError } {
+    let effective_max = if max_bytes < zonda.doc.MAX_WGSL_SHADER_BYTES {
+        max_bytes
+    } else {
+        zonda.doc.MAX_WGSL_SHADER_BYTES
+    }
+    try {
+        zonda.doc.validate_wgsl_text_bounds(source, effective_max)?
+    } catch {
+        zonda.doc.DocError.FileTooLarge { actual, max } => fail .ShaderTooLarge { actual, max },
+        other => fail .InvalidShader { reason: other.message() },
+    }
+    let digest = zonda.doc.sha256_bytes(source)
+    match zonda.doc.classify_builtin_digest(digest, expected_kind) {
+        .Some(_) => digest,
+        .None => fail .InvalidShader {
+            reason: "WGSL source does not match a built-in ${expected_kind.as_str()} shader digest",
+        },
+    }
+}
+
+/// Builds pure `zonda.proto.Command`s applying a validated built-in `.wgsl` filter shader onto a
+/// static Page Layer or timed Track Clip without mutating `project` directly.
+pub fn build_apply_shader_filter_commands(
+    entry: ShaderPackEntry,
+    wgsl_source: str,
+    sha256: str,
+    project: zonda.doc.Project,
+    options: ApplyShaderFilterOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    options.validate()?
+    if !(entry.kind is .Filter) {
+        fail .InvalidField {
+            field: "shader_id",
+            reason: "apply filter requires a shader with kind `filter`",
+        }
+    }
+    let _ = validate_builtin_wgsl_source(wgsl_source, .Filter, zonda.doc.MAX_WGSL_SHADER_BYTES)?
+
+    let existing_ext = try { zonda.doc.read_shader_effects_ext(project)? } catch { e => fail .Doc(e) }
+    let ext_state = match existing_ext {
+        .Some(s) => s,
+        .None => zonda.doc.AppliedShaderEffectsExt.default(),
+    }
+
+    let asset = zonda.doc.ShaderAsset {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        kind: .Filter,
+        source: .Inline { wgsl: wgsl_source.clone() },
+        sha256: .Some(sha256.clone()),
+        params: entry.params.clone(),
+    }
+    try { asset.validate()? } catch { e => fail .Doc(e) }
+    let _ = try { asset.resolve_uniform_params(options.params)? } catch { e => fail .Doc(e) }
+    ext_state.shaders.insert(asset.id.clone(), move asset)
+
+    let binding_id = match options.binding_id {
+        .Some(bid) => bid.clone(),
+        .None => "filter-${entry.id}",
+    }
+    let binding = zonda.doc.ShaderFilterBinding {
+        id: move binding_id,
+        shader_id: entry.id.clone(),
+        enabled: true,
+        params: options.params.clone(),
+    }
+
+    match options.target {
+        .PageLayer { composition_id, page_id, layer_id } => {
+            let .Some(comp) = project.compositions.get_view(composition_id) else {
+                fail .Doc(.MissingReference { kind: "composition", id: composition_id.clone() })
+            }
+            let pages = match comp.body {
+                .Static { pages } => pages,
+                .Timed { .. } => fail .InvalidField {
+                    field: "apply_shader_filter.target",
+                    reason: "page_layer target requires a static composition",
+                },
+            }
+            let found_page: Option<u64> = .None
+            for i in 0..pages.len() {
+                if pages[i].id == page_id {
+                    found_page = .Some(i)
+                    break
+                }
+            }
+            let .Some(page_idx) = found_page else {
+                fail .Doc(.MissingReference { kind: "page", id: page_id.clone() })
+            }
+            let has_layer = for l in pages[page_idx].layers {
+                if l.id == layer_id { break true }
+            } else {
+                false
+            }
+            if !has_layer {
+                fail .Doc(.MissingReference { kind: "layer", id: layer_id.clone() })
+            }
+            let pages_map = ext_state.layer_filters.remove(composition_id) ?? Map.new()
+            let layers_map = pages_map.remove(page_id) ?? Map.new()
+            let chain = layers_map.remove(layer_id) ?? []
+            upsert_filter_binding(mut chain, move binding)?
+            layers_map.insert(layer_id.clone(), move chain)
+            pages_map.insert(page_id.clone(), move layers_map)
+            ext_state.layer_filters.insert(composition_id.clone(), move pages_map)
+        },
+        .TrackClip { composition_id, track_id, clip_id } => {
+            let .Some(comp) = project.compositions.get_view(composition_id) else {
+                fail .Doc(.MissingReference { kind: "composition", id: composition_id.clone() })
+            }
+            let timeline = match comp.body {
+                .Timed { timeline } => timeline,
+                .Static { .. } => fail .InvalidField {
+                    field: "apply_shader_filter.target",
+                    reason: "track_clip target requires a timed composition",
+                },
+            }
+            let found_track: Option<u64> = .None
+            for i in 0..timeline.tracks.len() {
+                if timeline.tracks[i].id == track_id {
+                    found_track = .Some(i)
+                    break
+                }
+            }
+            let .Some(track_idx) = found_track else {
+                fail .Doc(.MissingReference { kind: "track", id: track_id.clone() })
+            }
+            let has_clip = for c in timeline.tracks[track_idx].clips {
+                if c.id == clip_id { break true }
+            } else {
+                false
+            }
+            if !has_clip {
+                fail .Doc(.MissingReference { kind: "clip", id: clip_id.clone() })
+            }
+            let tracks_map = ext_state.clip_filters.remove(composition_id) ?? Map.new()
+            let clips_map = tracks_map.remove(track_id) ?? Map.new()
+            let chain = clips_map.remove(clip_id) ?? []
+            upsert_filter_binding(mut chain, move binding)?
+            clips_map.insert(clip_id.clone(), move chain)
+            tracks_map.insert(track_id.clone(), move clips_map)
+            ext_state.clip_filters.insert(composition_id.clone(), move tracks_map)
+        },
+    }
+
+    try { ext_state.validate_structure()? } catch { e => fail .Doc(e) }
+    build_set_shader_effects_command(ext_state)?
+}
+
+/// Builds pure `zonda.proto.Command`s applying a validated built-in `.wgsl` clip-to-clip transition
+/// between two overlapping visual clips without mutating `project` directly.
+pub fn build_apply_clip_transition_commands(
+    entry: ShaderPackEntry,
+    wgsl_source: str,
+    sha256: str,
+    project: zonda.doc.Project,
+    options: ApplyClipTransitionOptions,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    options.validate()?
+    if !(entry.kind is .Transition) {
+        fail .InvalidField {
+            field: "shader_id",
+            reason: "apply transition requires a shader with kind `transition`",
+        }
+    }
+    let _ = validate_builtin_wgsl_source(wgsl_source, .Transition, zonda.doc.MAX_WGSL_SHADER_BYTES)?
+
+    let .Some(comp) = project.compositions.get_view(options.composition_id) else {
+        fail .Doc(.MissingReference { kind: "composition", id: options.composition_id.clone() })
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "apply_clip_transition.composition_id",
+            reason: "clip transitions require a timed composition",
+        },
+    }
+
+    let from_track_idx = find_track_idx(timeline.tracks, options.from_track_id)?
+    let to_track_idx = find_track_idx(timeline.tracks, options.to_track_id)?
+
+    check_visual_transition_track(timeline.tracks[from_track_idx].kind)?
+    check_visual_transition_track(timeline.tracks[to_track_idx].kind)?
+
+    let from_clip_idx = find_clip_idx(timeline.tracks[from_track_idx].clips, options.from_clip_id)?
+    let to_clip_idx = find_clip_idx(timeline.tracks[to_track_idx].clips, options.to_clip_id)?
+
+    let new_overlap = try {
+        zonda.doc.ClipTransitionBinding.overlap_range(
+            timeline.tracks[from_track_idx].clips[from_clip_idx],
+            timeline.tracks[to_track_idx].clips[to_clip_idx],
+        )?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    let existing_ext = try { zonda.doc.read_shader_effects_ext(project)? } catch { e => fail .Doc(e) }
+    let ext_state = match existing_ext {
+        .Some(s) => s,
+        .None => zonda.doc.AppliedShaderEffectsExt.default(),
+    }
+
+    let asset = zonda.doc.ShaderAsset {
+        id: entry.id.clone(),
+        name: entry.name.clone(),
+        kind: .Transition,
+        source: .Inline { wgsl: wgsl_source.clone() },
+        sha256: .Some(sha256.clone()),
+        params: entry.params.clone(),
+    }
+    try { asset.validate()? } catch { e => fail .Doc(e) }
+    let _ = try { asset.resolve_uniform_params(options.params)? } catch { e => fail .Doc(e) }
+    ext_state.shaders.insert(asset.id.clone(), move asset)
+
+    let transition_id = match options.transition_id {
+        .Some(tid) => tid.clone(),
+        .None => "transition-${options.from_clip_id}-${options.to_clip_id}",
+    }
+    let binding = zonda.doc.ClipTransitionBinding {
+        id: move transition_id,
+        from_track_id: options.from_track_id.clone(),
+        from_clip_id: options.from_clip_id.clone(),
+        to_track_id: options.to_track_id.clone(),
+        to_clip_id: options.to_clip_id.clone(),
+        shader_id: entry.id.clone(),
+        enabled: true,
+        params: options.params.clone(),
+    }
+    try { binding.validate_structure()? } catch { e => fail .Doc(e) }
+
+    let list = ext_state.transitions.remove(options.composition_id) ?? []
+
+    // Ensure the new/updated transition does not conflict with any other active overlapping
+    // transition sharing either endpoint clip.
+    for existing in list.view_of() {
+        if existing.id == binding.id || !existing.enabled {
+            continue
+        }
+        let shares_endpoint = (existing.from_track_id == binding.from_track_id
+            && existing.from_clip_id == binding.from_clip_id)
+            || (existing.from_track_id == binding.to_track_id
+                && existing.from_clip_id == binding.to_clip_id)
+            || (existing.to_track_id == binding.from_track_id
+                && existing.to_clip_id == binding.from_clip_id)
+            || (existing.to_track_id == binding.to_track_id
+                && existing.to_clip_id == binding.to_clip_id)
+        if !shares_endpoint {
+            continue
+        }
+        let ef_opt = find_clip_opt(timeline.tracks, existing.from_track_id, existing.from_clip_id)
+        let et_opt = find_clip_opt(timeline.tracks, existing.to_track_id, existing.to_clip_id)
+        if ef_opt is .Some((eft, efc)) && et_opt is .Some((ett, etc)) {
+            let ov_res = try zonda.doc.ClipTransitionBinding.overlap_range(
+                timeline.tracks[eft].clips[efc],
+                timeline.tracks[ett].clips[etc],
+            )
+            if ov_res is .Ok(existing_overlap) && existing_overlap.intersects(new_overlap) {
+                fail .Doc(.InvalidField {
+                    field: "ext.zonda.shader_effects.transitions",
+                    reason: "conflicting overlapping transitions reference the same clip",
+                })
+            }
+        }
+    }
+
+    let replaced = for i in 0..list.len() {
+        if list[i].id == binding.id {
+            list[i] = binding.clone()
+            break true
+        }
+    } else {
+        false
+    }
+    if !replaced {
+        list.push(move binding)
+    }
+    ext_state.transitions.insert(options.composition_id.clone(), move list)
+
+    try { ext_state.validate_structure()? } catch { e => fail .Doc(e) }
+    build_set_shader_effects_command(ext_state)?
+}
+
+/// Wraps shader effect commands in an atomic validated `zonda.proto.Transaction`.
+pub fn build_shader_effects_transaction(
+    label: str,
+    move commands: Vec<zonda.proto.Command>,
+) -> zonda.proto.Transaction fails { PluginError } {
+    try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail .Proto(e) }
+}
+
+priv fn upsert_filter_binding(
+    mut chain: Vec<zonda.doc.ShaderFilterBinding>,
+    move binding: zonda.doc.ShaderFilterBinding,
+) fails { PluginError } {
+    for i in 0..chain.len() {
+        if chain[i].id == binding.id {
+            chain[i] = move binding
+            return ()
+        }
+    }
+    if chain.len() >= zonda.doc.MAX_FILTERS_PER_TARGET {
+        fail .InvalidField {
+            field: "shader_filter",
+            reason: "target exceeds maximum allowed chained shader filters",
+        }
+    }
+    chain.push(move binding)
+}
+
+priv fn build_set_shader_effects_command(
+    ext_state: zonda.doc.AppliedShaderEffectsExt,
+) -> Vec<zonda.proto.Command> fails { PluginError } {
+    // Matches Rust's `serde_json::to_string(ext_state)` (f32 formatting) followed by
+    // `serde_json::from_str::<serde_json::Value>(&ext_json)` (canonical sorted keys).
+    let w = std.json.Writer.new()
+    zonda.doc.write_shader_effects_ext_json(ext_state, mut w)
+    let ext_json = w.finish()
+    let r = zonda.doc.JsonReader.new(ext_json)
+    let ext_value = try { r.read_canonical_value()? } catch { e => fail map_reader_err(e) }
+    let cmd = zonda.proto.Command.SetProjectExt {
+        r#namespace: zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(),
+        value: .Some(move ext_value),
+    }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    [move cmd]
+}
+
+priv fn find_track_idx(tracks: Vec<zonda.doc.Track>, track_id: str) -> u64 fails { PluginError } {
+    for i in 0..tracks.len() {
+        if tracks[i].id == track_id { return i }
+    }
+    fail .Doc(.MissingReference { kind: "track", id: track_id.clone() })
+}
+
+priv fn find_clip_idx(clips: Vec<zonda.doc.Clip>, clip_id: str) -> u64 fails { PluginError } {
+    for i in 0..clips.len() {
+        if clips[i].id == clip_id { return i }
+    }
+    fail .Doc(.MissingReference { kind: "clip", id: clip_id.clone() })
+}
+
+priv fn find_clip_opt(tracks: Vec<zonda.doc.Track>, track_id: str, clip_id: str) -> Option<(u64, u64)> {
+    for ti in 0..tracks.len() {
+        if tracks[ti].id == track_id {
+            for ci in 0..tracks[ti].clips.len() {
+                if tracks[ti].clips[ci].id == clip_id {
+                    return .Some((ti, ci))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn check_visual_transition_track(kind: zonda.doc.TrackKind) fails { PluginError } {
+    match kind {
+        .Video | .Overlay => {},
+        .Caption => fail .InvalidField {
+            field: "apply_clip_transition",
+            reason: "clip transitions require video or overlay tracks",
+        },
+    }
+}
+
+priv fn validate_pack_wgsl_rel_path(rel: str) fails { PluginError } {
+    if rel.is_empty()
+        || rel.len() > MAX_WGSL_FILE_NAME_BYTES
+        || zonda.doc.contains_nul(rel)
+        || rel.contains("\\")
+        || rel.starts_with("/")
+    {
+        fail .PathTraversal { path: rel.clone() }
+    }
+    if !rel.ends_with(".wgsl") {
+        fail .InvalidField {
+            field: "shader_pack.shader.wgsl_file",
+            reason: "wgsl_file must end with `.wgsl`",
+        }
+    }
+    let normal_count: u64 = 0
+    let saw_first_raw = false
+    let n = rel.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && rel.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && rel.byte(i) != '/' { i += 1 }
+        let seg = "${rel[start..i]}"
+        if !saw_first_raw {
+            saw_first_raw = true
+            if seg == "." { fail .PathTraversal { path: rel.clone() } }
+        }
+        if seg == ".." { fail .PathTraversal { path: rel.clone() } }
+        if seg == "." { continue }
+        if zonda.doc.is_blank(seg) || zonda.doc.contains_control(seg) {
+            fail .PathTraversal { path: rel.clone() }
+        }
+        normal_count += 1
+    }
+    if normal_count == 0 {
+        fail .PathTraversal { path: rel.clone() }
+    }
+}
+
+// --- JSON decoding and encoding ---
+
+priv fn read_u8_plugin(mut r: zonda.doc.JsonReader) -> u8 fails { PluginError } {
+    let v = try { r.read_u64()? } catch { e => fail map_reader_err(e) }
+    if v > 255u64 { fail plugin_malformed(.Data, "u8 out of range") }
+    v.to_u8()
+}
+
+priv fn read_opt_f32_plugin(mut r: zonda.doc.JsonReader) -> Option<f32> fails { PluginError } {
+    if r.peek() is .Some('n') {
+        try { r.skip_any_value()? } catch { e => fail map_reader_err(e) }
+        return .None
+    }
+    .Some(try { r.read_f32()? } catch { e => fail map_reader_err(e) })
+}
+
+priv fn decode_shader_param_spec_plugin(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.doc.ShaderParamSpec fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let name: Option<str> = .None
+    let slot: Option<u8> = .None
+    let seen_component = false
+    let component: u8 = 0u8
+    let default_val: Option<zonda.doc.ShaderParamValue> = .None
+    let seen_min = false
+    let min_val: Option<f32> = .None
+    let seen_max = false
+    let max_val: Option<f32> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "slot" => {
+                if slot is .Some(_) { fail plugin_malformed(.Data, "duplicate field `slot`") }
+                slot = .Some(read_u8_plugin(mut r)?)
+            },
+            "component" => {
+                if seen_component { fail plugin_malformed(.Data, "duplicate field `component`") }
+                seen_component = true
+                component = read_u8_plugin(mut r)?
+            },
+            "default" => {
+                if default_val is .Some(_) { fail plugin_malformed(.Data, "duplicate field `default`") }
+                default_val = .Some(try { zonda.doc.decode_shader_param_value(mut r)? } catch { e => fail map_reader_err(e) })
+            },
+            "min" => {
+                if seen_min { fail plugin_malformed(.Data, "duplicate field `min`") }
+                seen_min = true
+                min_val = read_opt_f32_plugin(mut r)?
+            },
+            "max" => {
+                if seen_max { fail plugin_malformed(.Data, "duplicate field `max`") }
+                seen_max = true
+                max_val = read_opt_f32_plugin(mut r)?
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(sv) = slot else { fail plugin_malformed(.Data, "missing field `slot`") }
+    let .Some(dv) = default_val else { fail plugin_malformed(.Data, "missing field `default`") }
+    zonda.doc.ShaderParamSpec {
+        name: move nv,
+        slot: sv,
+        component,
+        default: dv,
+        min: min_val,
+        max: max_val,
+    }
+}
+
+pub fn decode_shader_pack_entry(mut r: zonda.doc.JsonReader) -> ShaderPackEntry fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let seen_desc = false
+    let description: Option<str> = .None
+    let kind: Option<zonda.doc.ShaderKind> = .None
+    let seen_file = false
+    let wgsl_file: Option<str> = .None
+    let seen_inline = false
+    let wgsl_inline: Option<str> = .None
+    let seen_params = false
+    let params: Vec<zonda.doc.ShaderParamSpec> = []
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `id`") }
+                id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "description" => {
+                if seen_desc { fail plugin_malformed(.Data, "duplicate field `description`") }
+                seen_desc = true
+                description = read_opt_str_plugin(mut r)?
+            },
+            "kind" => {
+                if kind is .Some(_) { fail plugin_malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(try { zonda.doc.decode_shader_kind(mut r)? } catch { e => fail map_reader_err(e) })
+            },
+            "wgsl_file" => {
+                if seen_file { fail plugin_malformed(.Data, "duplicate field `wgsl_file`") }
+                seen_file = true
+                wgsl_file = read_opt_str_plugin(mut r)?
+            },
+            "wgsl_inline" => {
+                if seen_inline { fail plugin_malformed(.Data, "duplicate field `wgsl_inline`") }
+                seen_inline = true
+                wgsl_inline = read_opt_str_plugin(mut r)?
+            },
+            "params" => {
+                if seen_params { fail plugin_malformed(.Data, "duplicate field `params`") }
+                seen_params = true
+                try { r.begin_array()? } catch { e => fail map_reader_err(e) }
+                let first_p = true
+                loop {
+                    let more = try { r.next_elem(first_p)? } catch { e => fail map_reader_err(e) }
+                    if !more { break }
+                    first_p = false
+                    params.push(decode_shader_param_spec_plugin(mut r)?)
+                }
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail plugin_malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(kv) = kind else { fail plugin_malformed(.Data, "missing field `kind`") }
+    ShaderPackEntry {
+        id: move idv,
+        name: move nv,
+        description: move description,
+        kind: kv,
+        wgsl_file: move wgsl_file,
+        wgsl_inline: move wgsl_inline,
+        params: move params,
+    }
+}
+
+pub fn decode_shader_pack_manifest(mut r: zonda.doc.JsonReader) -> ShaderPackManifest fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let seen_desc = false
+    let description: Option<str> = .None
+    let shaders: Option<Vec<ShaderPackEntry>> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) { fail plugin_malformed(.Data, "duplicate field `schema_version`") }
+                schema_version = .Some(try { r.read_u32()? } catch { e => fail map_reader_err(e) })
+            },
+            "id" => {
+                if id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `id`") }
+                id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "name" => {
+                if name is .Some(_) { fail plugin_malformed(.Data, "duplicate field `name`") }
+                name = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "version" => {
+                if version is .Some(_) { fail plugin_malformed(.Data, "duplicate field `version`") }
+                version = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "description" => {
+                if seen_desc { fail plugin_malformed(.Data, "duplicate field `description`") }
+                seen_desc = true
+                description = read_opt_str_plugin(mut r)?
+            },
+            "shaders" => {
+                if shaders is .Some(_) { fail plugin_malformed(.Data, "duplicate field `shaders`") }
+                try { r.begin_array()? } catch { e => fail map_reader_err(e) }
+                let list: Vec<ShaderPackEntry> = []
+                let first_s = true
+                loop {
+                    let more = try { r.next_elem(first_s)? } catch { e => fail map_reader_err(e) }
+                    if !more { break }
+                    first_s = false
+                    list.push(decode_shader_pack_entry(mut r)?)
+                }
+                shaders = .Some(move list)
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail plugin_malformed(.Data, "missing field `schema_version`") }
+    let .Some(idv) = id else { fail plugin_malformed(.Data, "missing field `id`") }
+    let .Some(nv) = name else { fail plugin_malformed(.Data, "missing field `name`") }
+    let .Some(vv) = version else { fail plugin_malformed(.Data, "missing field `version`") }
+    let .Some(shv) = shaders else { fail plugin_malformed(.Data, "missing field `shaders`") }
+    ShaderPackManifest {
+        schema_version: sv,
+        id: move idv,
+        name: move nv,
+        version: move vv,
+        description: move description,
+        shaders: move shv,
+    }
+}
+
+priv fn read_shader_params_map_plugin(
+    mut r: zonda.doc.JsonReader,
+) -> Map<str, zonda.doc.ShaderParamValue> fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let out: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        let val = try { zonda.doc.decode_shader_param_value(mut r)? } catch { e => fail map_reader_err(e) }
+        out.insert(move key, val)
+    }
+    out
+}
+
+pub fn decode_shader_filter_target(mut r: zonda.doc.JsonReader) -> ShaderFilterTarget fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let target_kind: Option<str> = .None
+    let composition_id: Option<str> = .None
+    let page_id: Option<str> = .None
+    let layer_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let clip_id: Option<str> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "target_kind" => {
+                if target_kind is .Some(_) { fail plugin_malformed(.Data, "duplicate field `target_kind`") }
+                target_kind = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "composition_id" => {
+                if composition_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "page_id" => {
+                if page_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `page_id`") }
+                page_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "layer_id" => {
+                if layer_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `layer_id`") }
+                layer_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "track_id" => {
+                if track_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `track_id`") }
+                track_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "clip_id" => {
+                if clip_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `clip_id`") }
+                clip_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tk) = target_kind else { fail plugin_malformed(.Data, "missing field `target_kind`") }
+    match tk {
+        "page_layer" => {
+            if track_id is .Some(_) { fail plugin_malformed(.Data, "unknown field `track_id`") }
+            if clip_id is .Some(_) { fail plugin_malformed(.Data, "unknown field `clip_id`") }
+            let .Some(cid) = composition_id else { fail plugin_malformed(.Data, "missing field `composition_id`") }
+            let .Some(pid) = page_id else { fail plugin_malformed(.Data, "missing field `page_id`") }
+            let .Some(lid) = layer_id else { fail plugin_malformed(.Data, "missing field `layer_id`") }
+            .PageLayer { composition_id: move cid, page_id: move pid, layer_id: move lid }
+        },
+        "track_clip" => {
+            if page_id is .Some(_) { fail plugin_malformed(.Data, "unknown field `page_id`") }
+            if layer_id is .Some(_) { fail plugin_malformed(.Data, "unknown field `layer_id`") }
+            let .Some(cid) = composition_id else { fail plugin_malformed(.Data, "missing field `composition_id`") }
+            let .Some(tid) = track_id else { fail plugin_malformed(.Data, "missing field `track_id`") }
+            let .Some(clid) = clip_id else { fail plugin_malformed(.Data, "missing field `clip_id`") }
+            .TrackClip { composition_id: move cid, track_id: move tid, clip_id: move clid }
+        },
+        _ => fail plugin_malformed(.Data, "unknown ShaderFilterTarget variant `$tk`"),
+    }
+}
+
+pub fn decode_apply_shader_filter_options(
+    mut r: zonda.doc.JsonReader,
+) -> ApplyShaderFilterOptions fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let target: Option<ShaderFilterTarget> = .None
+    let seen_bid = false
+    let binding_id: Option<str> = .None
+    let seen_params = false
+    let params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "target" => {
+                if target is .Some(_) { fail plugin_malformed(.Data, "duplicate field `target`") }
+                target = .Some(decode_shader_filter_target(mut r)?)
+            },
+            "binding_id" => {
+                if seen_bid { fail plugin_malformed(.Data, "duplicate field `binding_id`") }
+                seen_bid = true
+                binding_id = read_opt_str_plugin(mut r)?
+            },
+            "params" => {
+                if seen_params { fail plugin_malformed(.Data, "duplicate field `params`") }
+                seen_params = true
+                params = read_shader_params_map_plugin(mut r)?
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(tv) = target else { fail plugin_malformed(.Data, "missing field `target`") }
+    ApplyShaderFilterOptions {
+        target: move tv,
+        binding_id: move binding_id,
+        params: move params,
+    }
+}
+
+pub fn decode_apply_clip_transition_options(
+    mut r: zonda.doc.JsonReader,
+) -> ApplyClipTransitionOptions fails { PluginError } {
+    try { r.begin_object()? } catch { e => fail map_reader_err(e) }
+    let composition_id: Option<str> = .None
+    let from_track_id: Option<str> = .None
+    let from_clip_id: Option<str> = .None
+    let to_track_id: Option<str> = .None
+    let to_clip_id: Option<str> = .None
+    let seen_tid = false
+    let transition_id: Option<str> = .None
+    let seen_params = false
+    let params: Map<str, zonda.doc.ShaderParamValue> = Map.new()
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { e => fail map_reader_err(e) }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "composition_id" => {
+                if composition_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `composition_id`") }
+                composition_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "from_track_id" => {
+                if from_track_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `from_track_id`") }
+                from_track_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "from_clip_id" => {
+                if from_clip_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `from_clip_id`") }
+                from_clip_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "to_track_id" => {
+                if to_track_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `to_track_id`") }
+                to_track_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "to_clip_id" => {
+                if to_clip_id is .Some(_) { fail plugin_malformed(.Data, "duplicate field `to_clip_id`") }
+                to_clip_id = .Some(try { r.read_str()? } catch { e => fail map_reader_err(e) })
+            },
+            "transition_id" => {
+                if seen_tid { fail plugin_malformed(.Data, "duplicate field `transition_id`") }
+                seen_tid = true
+                transition_id = read_opt_str_plugin(mut r)?
+            },
+            "params" => {
+                if seen_params { fail plugin_malformed(.Data, "duplicate field `params`") }
+                seen_params = true
+                params = read_shader_params_map_plugin(mut r)?
+            },
+            _ => fail plugin_malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cid) = composition_id else { fail plugin_malformed(.Data, "missing field `composition_id`") }
+    let .Some(ftid) = from_track_id else { fail plugin_malformed(.Data, "missing field `from_track_id`") }
+    let .Some(fcid) = from_clip_id else { fail plugin_malformed(.Data, "missing field `from_clip_id`") }
+    let .Some(ttid) = to_track_id else { fail plugin_malformed(.Data, "missing field `to_track_id`") }
+    let .Some(tcid) = to_clip_id else { fail plugin_malformed(.Data, "missing field `to_clip_id`") }
+    ApplyClipTransitionOptions {
+        composition_id: move cid,
+        from_track_id: move ftid,
+        from_clip_id: move fcid,
+        to_track_id: move ttid,
+        to_clip_id: move tcid,
+        transition_id: move transition_id,
+        params: move params,
+    }
+}

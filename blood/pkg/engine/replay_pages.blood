@@ -1,11 +1,333 @@
-// Replay stub for compositions, pages, deliverables, title, and project ext diffs (Wave 3 E1).
+// Replay execution for Wave 3 E1 diffs: compositions, pages, deliverables, project title, and project ext,
+// ported from `crates/zonda-engine/src/bus.rs`.
 namespace zonda.engine
 
+/// Replays one E1 `DiffOp` against `project`, validating history consistency verbatim against Rust.
 pub fn replay_pages_op(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     op: zonda.proto.DiffOp,
 ) fails { EngineError } {
-    fail .Unsupported {
-        reason: "replay for pages diff operation `${op.op_tag()}` is not yet implemented",
+    try { op.validate()? } catch { e => fail .Proto(e) }
+
+    match op {
+        .CompositionCreated { composition } => {
+            if project.compositions.contains(composition.id) {
+                fail .CorruptHistory {
+                    reason: "cannot replay CompositionCreated: composition id already exists",
+                }
+            }
+            try {
+                composition.validate_with_transcripts(project.media, project.transcripts)?
+            } catch {
+                e => fail .Doc(e),
+            }
+            project.compositions.insert(composition.id.clone(), composition.clone())
+        },
+
+        .CompositionRemoved { composition_id } => {
+            if has_deliverable_referencing_composition(project, composition_id) {
+                fail .CorruptHistory {
+                    reason: "cannot replay CompositionRemoved while still referenced by a Deliverable",
+                }
+            }
+            if project.compositions.remove(composition_id) is .None {
+                fail .CorruptHistory {
+                    reason: "cannot replay CompositionRemoved: composition not found",
+                }
+            }
+            let _ = project.audio_tracks.remove(composition_id)
+            let _ = project.timed_shapes.remove(composition_id)
+            prune_variable_bindings_for_composition(mut project, composition_id)
+        },
+
+        .DeliverableCreated { deliverable } => {
+            if project.deliverables.contains(deliverable.id) {
+                fail .CorruptHistory {
+                    reason: "cannot replay DeliverableCreated: deliverable id already exists",
+                }
+            }
+            try { deliverable.validate(project.compositions)? } catch { e => fail .Doc(e) }
+            project.deliverables.insert(deliverable.id.clone(), deliverable.clone())
+        },
+
+        .DeliverableRemoved { deliverable_id } => {
+            if project.deliverables.remove(deliverable_id) is .None {
+                fail .CorruptHistory {
+                    reason: "cannot replay DeliverableRemoved: deliverable not found",
+                }
+            }
+        },
+
+        .DeliverableRenamed { deliverable_id, old_name, new_name } => {
+            let .Some(existing) = project.deliverables.lookup(deliverable_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay DeliverableRenamed: deliverable not found",
+                }
+            }
+            if existing.name != old_name {
+                fail .CorruptHistory {
+                    reason: "deliverable name diverged from undo history",
+                }
+            }
+            let updated = zonda.doc.Deliverable {
+                id: existing.id,
+                name: new_name.clone(),
+                composition_id: existing.composition_id,
+                format: existing.format,
+                width: existing.width,
+                height: existing.height,
+                copy_docs: existing.copy_docs,
+            }
+            project.deliverables.insert(deliverable_id.clone(), move updated)
+        },
+
+        .PageRenamed { composition_id, page_id, old_name, new_name } => {
+            let pages = try {
+                find_static_pages(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageRenamed: composition or page not found",
+                },
+            }
+            let idx = try {
+                find_page_index(pages, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageRenamed: composition or page not found",
+                },
+            }
+            if pages[idx].name != old_name {
+                fail .CorruptHistory {
+                    reason: "page name diverged from undo history",
+                }
+            }
+            pages[idx].name = new_name.clone()
+            replace_static_pages(mut project, composition_id, move pages)?
+        },
+
+        .PageAdded { composition_id, index, page } => {
+            try { page.validate(project.media)? } catch { e => fail .Doc(e) }
+            let pages = try {
+                find_static_pages(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageAdded: static composition not found",
+                },
+            }
+            if pages.len() >= zonda.doc.MAX_STATIC_PAGES {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageAdded: exceeds MAX_STATIC_PAGES",
+                }
+            }
+            if index > pages.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageAdded: insertion index out of bounds",
+                }
+            }
+            for existing in pages {
+                if existing.id == page.id {
+                    fail .CorruptHistory {
+                        reason: "cannot replay PageAdded: page id already exists",
+                    }
+                }
+            }
+            try {
+                pages.insert(index, page.clone())?
+            } catch {
+                std.NotFound { .. } => fail .CorruptHistory {
+                    reason: "cannot replay PageAdded: insertion index out of bounds",
+                },
+            }
+            replace_static_pages(mut project, composition_id, move pages)?
+        },
+
+        .PageRemoved { composition_id, index, page_id } => {
+            let pages = try {
+                find_static_pages(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageRemoved: static composition not found",
+                },
+            }
+            if pages.len() <= 1 {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageRemoved: static composition must retain at least one page",
+                }
+            }
+            if index >= pages.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageRemoved: index out of bounds",
+                }
+            }
+            if pages[index].id != page_id {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageRemoved: page id at index diverged",
+                }
+            }
+            let _ = try {
+                pages.remove(index)?
+            } catch {
+                std.NotFound { .. } => fail .CorruptHistory {
+                    reason: "cannot replay PageRemoved: index out of bounds",
+                },
+            }
+            replace_static_pages(mut project, composition_id, move pages)?
+            prune_variable_bindings_for_page(mut project, composition_id, page_id)
+        },
+
+        .PageReordered { composition_id, page_id, from_index, to_index } => {
+            let pages = try {
+                find_static_pages(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageReordered: static composition not found",
+                },
+            }
+            if from_index >= pages.len() || to_index >= pages.len() {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageReordered: index out of bounds",
+                }
+            }
+            if pages[from_index].id != page_id {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageReordered: page id at source index diverged",
+                }
+            }
+            try {
+                let moved = pages.remove(from_index)?
+                pages.insert(to_index, move moved)?
+            } catch {
+                std.NotFound { .. } => fail .CorruptHistory {
+                    reason: "cannot replay PageReordered: index out of bounds",
+                },
+            }
+            replace_static_pages(mut project, composition_id, move pages)?
+        },
+
+        .CompositionResized { composition_id, old_dimensions, new_dimensions } => {
+            let .Some(comp) = project.compositions.lookup(composition_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay CompositionResized: composition not found",
+                }
+            }
+            let updated_body = match (move comp.body, old_dimensions, new_dimensions) {
+                (
+                    .Static { pages },
+                    .Static { pages: old_pages },
+                    .Static { pages: new_pages },
+                ) => {
+                    if pages.len() != old_pages.len() || pages.len() != new_pages.len() {
+                        fail .CorruptHistory {
+                            reason: "composition page count diverged from undo history",
+                        }
+                    }
+                    for i in 0..pages.len() {
+                        if pages[i].id != old_pages[i].page_id
+                            || pages[i].id != new_pages[i].page_id
+                            || pages[i].width != old_pages[i].width
+                            || pages[i].height != old_pages[i].height
+                        {
+                            fail .CorruptHistory {
+                                reason: "composition page dimensions diverged from undo history",
+                            }
+                        }
+                    }
+                    for i in 0..pages.len() {
+                        pages[i].width = new_pages[i].width
+                        pages[i].height = new_pages[i].height
+                    }
+                    zonda.doc.CompositionKind.Static { pages: move pages }
+                },
+                (
+                    .Timed { timeline },
+                    .Timed { width: old_w, height: old_h },
+                    .Timed { width: new_w, height: new_h },
+                ) => {
+                    if timeline.width != old_w || timeline.height != old_h {
+                        fail .CorruptHistory {
+                            reason: "timeline dimensions diverged from undo history",
+                        }
+                    }
+                    timeline.width = new_w
+                    timeline.height = new_h
+                    zonda.doc.CompositionKind.Timed { timeline: move timeline }
+                },
+                _ => fail .CorruptHistory {
+                    reason: "composition kind diverged from undo history",
+                },
+            }
+            let updated_comp = zonda.doc.Composition {
+                id: comp.id,
+                name: comp.name,
+                body: move updated_body,
+            }
+            project.compositions.insert(composition_id.clone(), move updated_comp)
+        },
+
+        .ProjectExtUpdated { r#namespace: ns, old_value, new_value } => {
+            if project.ext.lookup(ns) != old_value {
+                fail .CorruptHistory {
+                    reason: "project ext entry diverged from undo history",
+                }
+            }
+            match new_value {
+                .Some(val) => project.ext.insert(ns.clone(), val.clone()),
+                .None => {
+                    let _ = project.ext.remove(ns)
+                },
+            }
+        },
+
+        .PageBackgroundUpdated { composition_id, page_id, old_background, new_background } => {
+            let pages = try {
+                find_static_pages(project, composition_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageBackgroundUpdated: composition or page not found",
+                },
+            }
+            let idx = try {
+                find_page_index(pages, page_id)?
+            } catch {
+                _ => fail .CorruptHistory {
+                    reason: "cannot replay PageBackgroundUpdated: composition or page not found",
+                },
+            }
+            if pages[idx].background != old_background {
+                fail .CorruptHistory {
+                    reason: "cannot replay PageBackgroundUpdated: background diverged",
+                }
+            }
+            pages[idx].background = new_background
+            replace_static_pages(mut project, composition_id, move pages)?
+        },
+
+        .ProjectTitleUpdated { old_title, new_title } => {
+            if project.title != old_title {
+                fail .CorruptHistory {
+                    reason: "cannot replay ProjectTitleUpdated: title diverged",
+                }
+            }
+            project.title = new_title.clone()
+        },
+
+        .DeliverableUpdated { deliverable_id, old_deliverable, new_deliverable } => {
+            try { new_deliverable.validate(project.compositions)? } catch { e => fail .Doc(e) }
+            let .Some(existing) = project.deliverables.lookup(deliverable_id) else {
+                fail .CorruptHistory {
+                    reason: "cannot replay DeliverableUpdated: deliverable not found",
+                }
+            }
+            if existing != old_deliverable {
+                fail .CorruptHistory {
+                    reason: "cannot replay DeliverableUpdated: current deliverable state diverged",
+                }
+            }
+            project.deliverables.insert(deliverable_id.clone(), new_deliverable.clone())
+        },
+
+        other => fail .Unsupported {
+            reason: "replay for pages diff operation `${other.op_tag()}` is not yet implemented",
+        },
     }
 }

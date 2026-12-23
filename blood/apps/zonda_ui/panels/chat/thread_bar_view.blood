@@ -1,0 +1,173 @@
+/// Persisted `.zonda/chats/` thread switcher bar and unreadable-chat notice banner (U10).
+/// Ported from `crates/zonda-ui/src/chat_view.rs` (`view_thread_bar`, `partition_thread_rows`,
+/// `view_thread_chip`, `unreadable_chats_notice`).
+namespace zonda_ui.panels.chat
+
+pub const MAX_INLINE_THREAD_CHIPS: u64 = 6
+pub const MAX_THREADS_PER_OVERFLOW_ROW: u64 = 3
+pub const MAX_NAMED_UNREADABLE_CHATS: u64 = 3
+
+/// Formats the localized warning banner naming up to `MAX_NAMED_UNREADABLE_CHATS` unreadable
+/// chat files and reporting the total unreadable count.
+pub fn unreadable_chats_notice(desk: zonda_ui.Desk, chat: ChatPaneState) -> str {
+    let count = pane_unreadable_chat_count(chat)
+    let unreadable = pane_unreadable_chats(chat)
+    let names: Vec<str> = []
+    let take_n = std.num.min(unreadable.len, MAX_NAMED_UNREADABLE_CHATS)
+    for i in 0..take_n {
+        names.push(unreadable[i].id.clone())
+    }
+    if count > names.len() {
+        names.push("…")
+    }
+    let args = zonda.i18n.Args.new()
+    args.number("count", count.cast_signed())
+    args.text("names", std.text.join(names, ", "))
+    desk.say_with("chat-unreadable-notice", args)
+}
+
+/// Partitions `threads` into display rows: a single inline row up to `MAX_INLINE_THREAD_CHIPS`,
+/// otherwise overflow rows of at most `MAX_THREADS_PER_OVERFLOW_ROW` items each.
+/// Returns `(start, end)` half-open index ranges into `threads`.
+pub fn partition_thread_row_ranges(len: u64) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    if len == 0u64 { return rows }
+    if len <= MAX_INLINE_THREAD_CHIPS {
+        rows.push((0u64, len))
+        return rows
+    }
+    let start: u64 = 0u64
+    while start < len {
+        let end = std.num.min(start + MAX_THREADS_PER_OVERFLOW_ROW, len)
+        rows.push((start, end))
+        start = end
+    }
+    rows
+}
+
+/// Convenience wrapper matching Rust's `partition_thread_rows` for tests.
+priv fn partition_thread_rows(threads: [zonda.chats.ChatThreadSummary]) -> Vec<Vec<zonda.chats.ChatThreadSummary>> {
+    let ranges = partition_thread_row_ranges(threads.len)
+    let out: Vec<Vec<zonda.chats.ChatThreadSummary>> = Vec.with_capacity(ranges.len())
+    for (start, end) in ranges {
+        let chunk: Vec<zonda.chats.ChatThreadSummary> = Vec.with_capacity(end - start)
+        for i in start..end {
+            chunk.push(threads[i].clone())
+        }
+        out.push(move chunk)
+    }
+    out
+}
+
+/// Thread switcher: one flat row of threads with "new thread" at its end. Absent until a first
+/// thread exists, since sending the first prompt creates it.
+pub fn view_thread_bar(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk, avail_w: f32) {
+    let threads = pane_threads(s.pane)
+    if threads.len == 0u64 { return }
+
+    let t = desk.theme
+    let active_id: Option<str> = match s.pane.active_thread_val {
+        .Some(th) => .Some(th.id.clone()),
+        .None => .None,
+    }
+    let heading = desk.say("chat-threads-heading")
+    let new_label = desk.say("chat-new-thread")
+    let new_tooltip = desk.say("chat-new-thread-tooltip")
+    let untitled = desk.say("chat-thread-untitled")
+
+    let new_font = kit.sans(11.5, ui.FACE_MEDIUM)
+    let new_btn_w = std.f32.ceil(v.measure_text(new_label, new_font)) + 16.0
+    let chips_room = std.num.max<f32>(80.0, avail_w - new_btn_w - 8.0)
+
+    v.col("chat-thread-bar", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        probe.name(mut v, "chat-thread-bar")
+        probe.note(mut v, .Label, heading)
+        v.row("bar-row", ui.Box { w: .Fill, h: .Hug, align: .Start, justify: .SpaceBetween, gap: 8.0 }) { mut v =>
+            let used_thread_keys: Set<str> = Set.new()
+            let ranges = partition_thread_row_ranges(threads.len)
+            if ranges.len() == 1u64 {
+                let (start, end) = ranges[0]
+                let chip_count = std.num.max<u64>(1u64, end - start)
+                let per_chip_max = std.num.min<f32>(200.0, std.num.max<f32>(40.0, chips_room / chip_count.to_f32()))
+                v.row("chat-thread-chips", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    probe.name(mut v, "chat-thread-chips")
+                    for idx in start..end {
+                        let summary = threads[idx]
+                        let safe_id = disambiguate_element_key(mut used_thread_keys, summary.id, idx)
+                        let has_pending_perm = pane_thread_has_pending_permission(s.pane, summary.id)
+                        view_thread_chip(mut v, t, active_id, untitled, summary, safe_id, has_pending_perm, per_chip_max)
+                    }
+                }
+            } else {
+                let per_chip_max = std.num.min<f32>(200.0, std.num.max<f32>(40.0, chips_room / MAX_THREADS_PER_OVERFLOW_ROW.to_f32()))
+                v.scroll("chat-thread-chips", ui.Box { w: .Fill, h: .Hug, max_h: 84.0 }) { mut v =>
+                    probe.name(mut v, "chat-thread-chips")
+                    let global_idx: u64 = 0u64
+                    for row_idx in 0u64..ranges.len() {
+                        let (start, end) = ranges[row_idx]
+                        v.row("chat-thread-chips-row-${row_idx}", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                            probe.name(mut v, "chat-thread-chips-row-${row_idx}")
+                            for idx in start..end {
+                                let summary = threads[idx]
+                                let safe_id = disambiguate_element_key(mut used_thread_keys, summary.id, global_idx)
+                                global_idx += 1u64
+                                let has_pending_perm = pane_thread_has_pending_permission(s.pane, summary.id)
+                                view_thread_chip(mut v, t, active_id, untitled, summary, safe_id, has_pending_perm, per_chip_max)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let new_look = zonda_ui.pressable(t.bg_canvas, t.bg_surface_hover, t, ui.Insets.xy(8.0, 0.0))
+            v.row("chat-new-thread-btn", ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, min_w: new_btn_w, align: .Center, justify: .Center, style: v.style(new_look) }) { mut v =>
+                v.on_click(Msg.NewThread)
+                probe.name(mut v, "chat-new-thread-btn")
+                probe.note(mut v, .Role, "button")
+                probe.note(mut v, .Label, new_label)
+                probe.note(mut v, .Help, new_tooltip)
+                let lbl_st = v.style(ui.Style { font: new_font, color: .Some(t.text_secondary) })
+                zonda_ui.unbroken(mut v, "label", new_label, new_font, lbl_st)
+            }
+        }
+        zonda_ui.hairline(mut v, "line", t)
+    }
+}
+
+priv fn thread_display_text(summary: zonda.chats.ChatThreadSummary, untitled: str) -> str {
+    let raw = match summary.title {
+        .Some(title) if !zonda.doc.is_blank(title) => title.clone(),
+        _ => summary.id.clone(),
+    }
+    if raw.is_empty() { untitled.clone() } else { raw }
+}
+
+priv fn view_thread_chip(
+    mut v: ui.View<Msg>,
+    t: kit.Theme,
+    active_id: Option<str>,
+    untitled: str,
+    summary: zonda.chats.ChatThreadSummary,
+    safe_id: str,
+    has_pending_permission: bool,
+    max_chip_w: f32,
+) {
+    let is_selected = active_id == .Some(summary.id.clone())
+    let display_text = thread_display_text(summary, untitled)
+    let key = "chat-thread-item-${safe_id}"
+    let bg = if is_selected { t.bg_surface_raised } else { t.bg_canvas }
+    let font = kit.sans(11.5, if is_selected || has_pending_permission { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+    let ink = if is_selected || has_pending_permission { t.accent_amber } else { t.text_secondary }
+    let look = zonda_ui.pressable(bg, t.bg_surface_hover, t, ui.Insets.xy(8.0, 0.0))
+    let text_room = std.num.max<f32>(20.0, max_chip_w - 16.0)
+    let flags: u8 = if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+
+    v.row(key, ui.Box { w: .Hug, h: .Fixed { pt: 24.0 }, max_w: max_chip_w, align: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(Msg.SelectThread(summary.id.clone()))
+        probe.name(mut v, key)
+        probe.note(mut v, .Role, "button")
+        probe.note(mut v, .Label, display_text)
+        v.describe(flags, "")
+        zonda_ui.line(mut v, "label", display_text, font, ink, text_room)
+    }
+}

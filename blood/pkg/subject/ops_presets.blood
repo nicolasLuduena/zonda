@@ -1,0 +1,325 @@
+// `zonda.presets` harness operations (`presets.manifest`, `presets.apply_preset`,
+// `presets.apply_filter`, `presets.apply_transition`).
+namespace zonda.subject
+
+priv fn run_presets(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    match op {
+        "presets.manifest" => run_presets_manifest(a)?,
+        "presets.apply_preset" => run_presets_apply_preset(a)?,
+        "presets.apply_filter" => run_presets_apply_filter(a)?,
+        "presets.apply_transition" => run_presets_apply_transition(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn plugin_fail(e: zonda.presets.PluginError) -> Fail {
+    let foreign: Option<Foreign> = match (e.foreign_class(), e.foreign_text()) {
+        (.Some(class), .Some(text)) => .Some(Foreign { class, text }),
+        _ => .None,
+    }
+    Fail.Domain(Problem { kind: e.kind(), message: e.message(), foreign })
+}
+
+priv fn run_presets_manifest(a: std.json.Value) -> str fails { Fail } {
+    let raw = bytes_arg(a)?
+    let limits = zonda.presets.PluginParseLimits.default()
+    if a.get_view("max_bytes") is .Some(v) {
+        let .Some(n) = v.as_u64() else { fail Fail.BadRequest("bad max_bytes") }
+        limits.max_bytes = n
+    }
+    if a.get_view("max_depth") is .Some(v) {
+        let .Some(n) = v.as_u64() else { fail Fail.BadRequest("bad max_depth") }
+        limits.max_depth = n
+    }
+    let res = try zonda.presets.PluginManifest.from_json_bytes_with_limits(raw.view_of(), limits)
+    match res {
+        .Ok(m) => m.to_json_compact(),
+        .Err(e) => fail plugin_fail(e),
+    }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PresetExtraManifestArg {
+    tier: str
+    rel_path: str
+    text: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ApplyPresetOpArgs {
+    preset_id: str
+    composition_id: str
+    extra_manifests: Vec<PresetExtraManifestArg> = []
+    max_files: Option<u64> = .None
+    bad_dir: Option<str> = .None
+    read_ext_raw: Option<str> = .None
+}
+
+priv fn presets_temp_root() -> str needs { std.sys.Fs } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("presets-op")
+    "/tmp/zonda-presets-op-$pid-$nonce"
+}
+
+priv fn presets_remove_temp(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn presets_parent_dir(path: str) -> Option<str> {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            if i == 0u64 { return .Some("/") }
+            return .Some("${path[0..i]}")
+        }
+    }
+    .None
+}
+
+priv fn write_transaction_compact(tx: zonda.proto.Transaction, mut w: std.json.Writer) fails { Fail } {
+    w.begin_object()
+    w.field_str("label", tx.label)
+    w.key("commands")
+    w.begin_array()
+    for cmd in tx.commands {
+        let res = try zonda.proto.write_command(cmd, mut w)
+        if res is .Err(e) {
+            fail plugin_fail(zonda.presets.PluginError.Proto(e))
+        }
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn run_presets_apply_preset(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let args = try {
+        std.json.decode<ApplyPresetOpArgs>(std.json.encode(a))?
+    } catch {
+        std.json.Bad { .. } => fail Fail.BadRequest("presets.apply_preset arguments"),
+    }
+
+    if args.read_ext_raw is .Some(ext_raw) {
+        let proj = try {
+            zonda.doc.Project.new("Ext Check", "2026-12-15T00:00:00Z")?
+        } catch {
+            e => fail Fail.BadRequest("project init: ${e.message()}"),
+        }
+        let key_res = try zonda.presets.composition_preset_ext_key(args.composition_id)
+        let key = match key_res {
+            .Ok(k) => k,
+            .Err(e) => fail plugin_fail(e),
+        }
+        let r = zonda.doc.JsonReader.new(ext_raw)
+        let canon_res = try {
+            let c = r.read_canonical_value()?
+            r.expect_eof()?
+            c
+        }
+        let canonical = match canon_res {
+            .Ok(c) => c,
+            .Err(e) => fail plugin_fail(zonda.presets.map_reader_err(e)),
+        }
+        proj.ext.insert(move key, move canonical)
+        let read_res = try zonda.presets.read_applied_platform_preset(proj, args.composition_id)
+        return match read_res {
+            .Ok(.Some(meta)) => {
+                let w = std.json.Writer.new()
+                zonda.presets.write_applied_platform_preset_metadata(meta, mut w)
+                w.finish()
+            },
+            .Ok(.None) => "null",
+            .Err(e) => fail plugin_fail(e),
+        }
+    }
+
+    let limits = zonda.presets.PluginParseLimits.default()
+    if args.max_files is .Some(mf) {
+        limits.max_files = mf
+    }
+
+    let registry: zonda.presets.PluginRegistry = if args.bad_dir is .Some(bad_dir) {
+        let res = try zonda.presets.PluginRegistry.discover_with_limits(.None, .Some(bad_dir.clone()), limits)
+        match res {
+            .Ok(reg) => reg,
+            .Err(e) => fail plugin_fail(e),
+        }
+    } else if args.extra_manifests.is_empty() {
+        let res = try zonda.presets.PluginRegistry.builtin()
+        match res {
+            .Ok(reg) => reg,
+            .Err(e) => fail plugin_fail(e),
+        }
+    } else {
+        let root = presets_temp_root()
+        defer { let _ = presets_remove_temp(root) }
+        let global_dir = std.path.join(root, "global")
+        let project_dir = std.path.join(root, "project")
+        for item in args.extra_manifests {
+            let base = if item.tier == "global" {
+                std.path.join(global_dir, zonda.presets.PLUGINS_DIR_NAME)
+            } else if item.tier == "project" {
+                std.path.join(project_dir, zonda.presets.PLUGINS_DIR_NAME)
+            } else {
+                fail Fail.BadRequest("unknown tier `${item.tier}`")
+            }
+            let target = std.path.join(base, item.rel_path)
+            if presets_parent_dir(target) is .Some(parent) {
+                let mk = try std.sys.Fs.make_dir_all(parent)
+                if mk is .Err(e) { fail Fail.BadRequest("mkdir: ${e.kind.message()}") }
+            }
+            let wr = try std.sys.Fs.write(target, std.bytes.of_str(item.text))
+            if wr is .Err(e) { fail Fail.BadRequest("write: ${e.kind.message()}") }
+        }
+        let res = try zonda.presets.PluginRegistry.discover_with_limits(
+            .Some(global_dir),
+            .Some(project_dir),
+            limits,
+        )
+        match res {
+            .Ok(reg) => reg,
+            .Err(e) => fail plugin_fail(e),
+        }
+    }
+
+    let tx_res = try registry.build_apply_platform_preset_transaction(args.preset_id, args.composition_id)
+    let tx = match tx_res {
+        .Ok(t) => t,
+        .Err(e) => fail plugin_fail(e),
+    }
+
+    let proj = try {
+        zonda.doc.Project.new("Preset Roundtrip", "2026-12-15T00:00:00Z")?
+    } catch {
+        e => fail Fail.BadRequest("project init: ${e.message()}"),
+    }
+    if tx.commands.len() > 1u64 {
+        if tx.commands[1] is zonda.proto.Command.SetProjectExt { r#namespace: ns, value: .Some(val) } {
+            proj.ext.insert(ns.clone(), val.clone())
+        }
+    }
+    let applied_res = try zonda.presets.read_applied_platform_preset(proj, args.composition_id)
+    let applied = match applied_res {
+        .Ok(ap) => ap,
+        .Err(e) => fail plugin_fail(e),
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("tx")
+    write_transaction_compact(tx, mut w)?
+    w.key("applied")
+    match applied {
+        .Some(meta) => zonda.presets.write_applied_platform_preset_metadata(meta, mut w),
+        .None => w.null(),
+    }
+    w.key("preset_ids")
+    w.begin_array()
+    for rp in registry.platform_presets() {
+        w.str(rp.preset.id)
+    }
+    w.end_array()
+    w.key("warnings")
+    w.begin_array()
+    for warn in registry.warnings() {
+        w.begin_object()
+        w.field_str("source", warn.source.as_str())
+        w.field_str("code", warn.code.as_str())
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn load_presets_project_with_ext(a: std.json.Value) -> zonda.doc.Project fails { Fail } {
+    let project_str = text_arg(a, "project")?
+    let project = try {
+        zonda.doc.Project.from_json_str(project_str)?
+    } catch {
+        e => fail Fail.BadRequest("bad project fixture: ${e.message()}"),
+    }
+    if a.get_view("ext_raw") is .Some(v) {
+        let .Some(ext_str) = v.as_str() else { fail Fail.BadRequest("bad ext_raw") }
+        let r = zonda.doc.JsonReader.new(ext_str)
+        let canon = try {
+            let c = r.read_canonical_value()?
+            r.expect_eof()?
+            c
+        } catch {
+            e => fail Fail.BadRequest("bad ext_raw json: ${e.message()}"),
+        }
+        project.ext.insert(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE.clone(), move canon)
+    }
+    project
+}
+
+priv fn run_presets_apply_filter(a: std.json.Value) -> str fails { Fail } {
+    let shader_id = text_arg(a, "shader_id")?
+    let project = load_presets_project_with_ext(a)?
+    let options_str = text_arg(a, "options")?
+
+    let opt_res = try {
+        let r = zonda.doc.JsonReader.new(options_str)
+        let opts = zonda.presets.decode_apply_shader_filter_options(mut r)?
+        try { r.expect_eof()? } catch { e => fail zonda.presets.map_reader_err(e) }
+        opts
+    }
+    let options = match opt_res {
+        .Ok(o) => o,
+        .Err(e) => fail plugin_fail(e),
+    }
+
+    let reg_res = try zonda.presets.PluginRegistry.builtin()
+    let registry = match reg_res {
+        .Ok(reg) => reg,
+        .Err(e) => fail plugin_fail(e),
+    }
+
+    let tx_res = try registry.build_apply_shader_filter_transaction(shader_id, project, options)
+    let tx = match tx_res {
+        .Ok(t) => t,
+        .Err(e) => fail plugin_fail(e),
+    }
+    let w = std.json.Writer.new()
+    write_transaction_compact(tx, mut w)?
+    w.finish()
+}
+
+priv fn run_presets_apply_transition(a: std.json.Value) -> str fails { Fail } {
+    let shader_id = text_arg(a, "shader_id")?
+    let project = load_presets_project_with_ext(a)?
+    let options_str = text_arg(a, "options")?
+
+    let opt_res = try {
+        let r = zonda.doc.JsonReader.new(options_str)
+        let opts = zonda.presets.decode_apply_clip_transition_options(mut r)?
+        try { r.expect_eof()? } catch { e => fail zonda.presets.map_reader_err(e) }
+        opts
+    }
+    let options = match opt_res {
+        .Ok(o) => o,
+        .Err(e) => fail plugin_fail(e),
+    }
+
+    let reg_res = try zonda.presets.PluginRegistry.builtin()
+    let registry = match reg_res {
+        .Ok(reg) => reg,
+        .Err(e) => fail plugin_fail(e),
+    }
+
+    let tx_res = try registry.build_apply_clip_transition_transaction(shader_id, project, options)
+    let tx = match tx_res {
+        .Ok(t) => t,
+        .Err(e) => fail plugin_fail(e),
+    }
+    let w = std.json.Writer.new()
+    write_transaction_compact(tx, mut w)?
+    w.finish()
+}

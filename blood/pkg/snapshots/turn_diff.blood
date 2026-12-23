@@ -1,0 +1,618 @@
+namespace zonda.snapshots;
+
+/// Validates a `SnapshotId` so it is non-empty, within 64 bytes, begins with an ASCII
+/// alphanumeric character, and contains only ASCII letters, digits, `-`, or `_`.
+/// Exact port of `crates/zonda-proto/src/turn_diff.rs::validate_snapshot_id`.
+pub fn validate_snapshot_id(snapshot_id: str) -> str fails { SnapshotError } {
+    if snapshot_id.is_empty() {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id cannot be empty",
+        }
+    }
+    if snapshot_id.len() > MAX_SNAPSHOT_ID_BYTES {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id exceeds maximum length (64 bytes)",
+        }
+    }
+    if contains_nul(snapshot_id) {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id cannot contain NUL bytes",
+        }
+    }
+    if snapshot_id.contains("/") || snapshot_id.contains("\\") || snapshot_id.contains("..") {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id cannot contain path separators or traversal segments",
+        }
+    }
+    let first = snapshot_id.byte(0)
+    if !is_ascii_alnum(first) {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id must start with an ASCII letter or digit",
+        }
+    }
+    let i: u64 = 1
+    let n = snapshot_id.len()
+    while i < n {
+        let b = snapshot_id.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 && b != 95u8 {
+            fail SnapshotError.ProtoInvalidField {
+                field: "snapshot_id",
+                reason: "snapshot_id may contain only ASCII letters, digits, '-' and '_'",
+            }
+        }
+        i += 1
+    }
+    snapshot_id.clone()
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Sorted sets of added, modified, and removed identifiers for one domain entity kind
+/// in a `TurnDiffSummary`.
+@derive(std.Eq, std.Show)
+pub struct EntityDiffIds {
+    pub added: Vec<str>,
+    pub modified: Vec<str>,
+    pub removed: Vec<str>,
+}
+
+pub fn EntityDiffIds.empty() -> EntityDiffIds {
+    EntityDiffIds { added: [], modified: [], removed: [] }
+}
+
+pub fn EntityDiffIds.is_empty(d: EntityDiffIds) -> bool {
+    d.added.is_empty() && d.modified.is_empty() && d.removed.is_empty()
+}
+
+pub fn EntityDiffIds.total_count(d: EntityDiffIds) -> u64 {
+    let sum = d.added.len()
+    let sum2 = if d.modified.len() > std.u64.MAX - sum { std.u64.MAX } else { sum + d.modified.len() }
+    if d.removed.len() > std.u64.MAX - sum2 { std.u64.MAX } else { sum2 + d.removed.len() }
+}
+
+priv fn write_str_array(mut w: std.json.Writer, items: Vec<str>) {
+    w.begin_array()
+    for s in items {
+        w.str(s)
+    }
+    w.end_array()
+}
+
+priv fn write_entity_diff(mut w: std.json.Writer, d: EntityDiffIds) {
+    w.begin_object()
+    if !d.added.is_empty() {
+        w.key("added")
+        write_str_array(mut w, d.added)
+    }
+    if !d.modified.is_empty() {
+        w.key("modified")
+        write_str_array(mut w, d.modified)
+    }
+    if !d.removed.is_empty() {
+        w.key("removed")
+        write_str_array(mut w, d.removed)
+    }
+    w.end_object()
+}
+
+/// Deterministic structural summary of what changed between pre-turn and post-turn snapshots
+/// across Deliverables, Layers, Clips, Variables, and Copy Docs.
+@derive(std.Eq, std.Show)
+pub struct TurnDiffSummary {
+    pub deliverables: EntityDiffIds,
+    pub layers: EntityDiffIds,
+    pub clips: EntityDiffIds,
+    pub variables: EntityDiffIds,
+    pub copy_docs: EntityDiffIds,
+}
+
+pub fn TurnDiffSummary.empty() -> TurnDiffSummary {
+    TurnDiffSummary {
+        deliverables: EntityDiffIds.empty(),
+        layers: EntityDiffIds.empty(),
+        clips: EntityDiffIds.empty(),
+        variables: EntityDiffIds.empty(),
+        copy_docs: EntityDiffIds.empty(),
+    }
+}
+
+pub fn TurnDiffSummary.is_empty(s: TurnDiffSummary) -> bool {
+    s.deliverables.is_empty()
+        && s.layers.is_empty()
+        && s.clips.is_empty()
+        && s.variables.is_empty()
+        && s.copy_docs.is_empty()
+}
+
+pub fn TurnDiffSummary.total_changes(s: TurnDiffSummary) -> u64 {
+    let n = s.deliverables.total_count()
+    let n2 = sat_add(n, s.layers.total_count())
+    let n3 = sat_add(n2, s.clips.total_count())
+    let n4 = sat_add(n3, s.variables.total_count())
+    sat_add(n4, s.copy_docs.total_count())
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Encodes `TurnDiffSummary` to compact JSON matching Rust's `#[serde(skip_serializing_if)]`.
+pub fn TurnDiffSummary.to_json(s: TurnDiffSummary) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !s.deliverables.is_empty() {
+        w.key("deliverables")
+        write_entity_diff(mut w, s.deliverables)
+    }
+    if !s.layers.is_empty() {
+        w.key("layers")
+        write_entity_diff(mut w, s.layers)
+    }
+    if !s.clips.is_empty() {
+        w.key("clips")
+        write_entity_diff(mut w, s.clips)
+    }
+    if !s.variables.is_empty() {
+        w.key("variables")
+        write_entity_diff(mut w, s.variables)
+    }
+    if !s.copy_docs.is_empty() {
+        w.key("copy_docs")
+        write_entity_diff(mut w, s.copy_docs)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Links a mutating AI agent turn to its immutable pre-turn and post-turn snapshots and revision span.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TurnSnapshotLink {
+    pub pre_snapshot_id: str,
+    pub post_snapshot_id: str,
+    pub pre_revision: u64,
+    pub post_revision: u64,
+}
+
+/// Validates both snapshot identifiers and ensures this link represents a forward mutation.
+/// Exact port of `TurnSnapshotLink::validate`.
+pub fn TurnSnapshotLink.validate(link: TurnSnapshotLink) fails { SnapshotError } {
+    let _ = validate_snapshot_id(link.pre_snapshot_id)?
+    let _ = validate_snapshot_id(link.post_snapshot_id)?
+    if link.pre_snapshot_id == link.post_snapshot_id {
+        fail SnapshotError.ProtoInvalidField {
+            field: "post_snapshot_id",
+            reason: "pre_snapshot_id and post_snapshot_id must be distinct",
+        }
+    }
+    if link.post_revision <= link.pre_revision {
+        fail SnapshotError.ProtoInvalidField {
+            field: "post_revision",
+            reason: "post_revision must be strictly greater than pre_revision",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value-based structural diff over parsed `ValidatedProject` (M4)
+// ---------------------------------------------------------------------------
+
+/// Normalizes IEEE-754 `-0.0f32` to `+0.0f32` so value equality matches Rust's `PartialEq` (`-0.0 == 0.0`).
+priv fn norm_f32(x: f32) -> f32 {
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+priv fn norm_color(c: zonda.doc.ColorRgba) -> zonda.doc.ColorRgba {
+    zonda.doc.ColorRgba {
+        r: norm_f32(c.r),
+        g: norm_f32(c.g),
+        b: norm_f32(c.b),
+        a: norm_f32(c.a),
+    }
+}
+
+priv fn norm_transform(t: zonda.doc.Transform2D) -> zonda.doc.Transform2D {
+    zonda.doc.Transform2D {
+        x: norm_f32(t.x),
+        y: norm_f32(t.y),
+        scale_x: norm_f32(t.scale_x),
+        scale_y: norm_f32(t.scale_y),
+        rotation_deg: norm_f32(t.rotation_deg),
+    }
+}
+
+priv fn norm_fill(f: zonda.doc.ShapeFill) -> zonda.doc.ShapeFill {
+    match f {
+        .None => .None,
+        .Solid(c) => .Solid(norm_color(c)),
+        .LinearGradient { angle_deg, stops } => {
+            let nstops: Vec<zonda.doc.GradientStop> = []
+            for s in stops {
+                nstops.push(zonda.doc.GradientStop {
+                    offset: norm_f32(s.offset),
+                    color: norm_color(s.color),
+                })
+            }
+            .LinearGradient { angle_deg: norm_f32(angle_deg), stops: move nstops }
+        },
+    }
+}
+
+priv fn norm_geometry(g: zonda.doc.ShapeGeometry) -> zonda.doc.ShapeGeometry {
+    match g {
+        .Rect { width, height, corner_radius } => .Rect {
+            width: norm_f32(width),
+            height: norm_f32(height),
+            corner_radius: norm_f32(corner_radius),
+        },
+        .Ellipse { width, height } => .Ellipse {
+            width: norm_f32(width),
+            height: norm_f32(height),
+        },
+        .Line { x2, y2 } => .Line {
+            x2: norm_f32(x2),
+            y2: norm_f32(y2),
+        },
+    }
+}
+
+priv fn norm_layer(l: zonda.doc.Layer) -> zonda.doc.Layer {
+    let content = match l.content {
+        .Image { media_id } => zonda.doc.LayerKind.Image { media_id: media_id.clone() },
+        .Text { text, language, style } => zonda.doc.LayerKind.Text {
+            text: text.clone(),
+            language: language.clone(),
+            style: zonda.doc.TextStyle {
+                font_family: style.font_family.clone(),
+                font_size: norm_f32(style.font_size),
+                font_weight: style.font_weight,
+                color: norm_color(style.color),
+                alignment: style.alignment,
+                max_width: match style.max_width {
+                    .Some(mw) => .Some(norm_f32(mw)),
+                    .None => .None,
+                },
+            },
+        },
+        .Shape(sh) => zonda.doc.LayerKind.Shape(zonda.doc.ShapeLayer {
+            geometry: norm_geometry(sh.geometry),
+            fill: norm_fill(sh.fill),
+            stroke: match sh.stroke {
+                .Some(st) => .Some(zonda.doc.ShapeStroke {
+                    color: norm_color(st.color),
+                    width: norm_f32(st.width),
+                }),
+                .None => .None,
+            },
+        }),
+    }
+    zonda.doc.Layer {
+        id: l.id.clone(),
+        name: l.name.clone(),
+        visible: l.visible,
+        locked: l.locked,
+        opacity: norm_f32(l.opacity),
+        transform: norm_transform(l.transform),
+        content: move content,
+    }
+}
+
+priv fn norm_clip(c: zonda.doc.Clip) -> zonda.doc.Clip {
+    zonda.doc.Clip {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        media_id: c.media_id.clone(),
+        timeline_in: c.timeline_in,
+        duration: c.duration,
+        source_in: c.source_in,
+        playback_rate: c.playback_rate,
+        opacity: norm_f32(c.opacity),
+        transform: norm_transform(c.transform),
+    }
+}
+
+priv fn norm_audio_clip(c: zonda.doc.AudioClip) -> zonda.doc.AudioClip {
+    zonda.doc.AudioClip {
+        id: c.id.clone(),
+        name: c.name.clone(),
+        media_id: c.media_id.clone(),
+        timeline_in: c.timeline_in,
+        duration: c.duration,
+        source_in: c.source_in,
+        playback_rate: c.playback_rate,
+        gain: norm_f32(c.gain),
+        muted: c.muted,
+    }
+}
+
+priv fn norm_variable(v: zonda.doc.Variable) -> zonda.doc.Variable {
+    let val = match v.value {
+        .Color(c) => zonda.doc.VariableValue.Color(norm_color(c)),
+        .Scalar(f) => zonda.doc.VariableValue.Scalar(norm_f32(f)),
+        .String(s) => zonda.doc.VariableValue.String(s.clone()),
+        .Font(f) => zonda.doc.VariableValue.Font(f.clone()),
+    }
+    zonda.doc.Variable {
+        id: v.id.clone(),
+        name: v.name.clone(),
+        value: move val,
+        ext: v.ext.clone(),
+    }
+}
+
+@derive(std.Eq)
+priv enum ClipEntry {
+    Timeline(zonda.doc.Clip),
+    Audio(zonda.doc.AudioClip),
+}
+
+@derive(std.Eq)
+priv struct LayerOcc {
+    layer: zonda.doc.Layer,
+    bindings: Vec<(str, str)>,
+}
+
+priv fn diff_generic_maps<V: std.Eq>(before: Map<str, V>, after: Map<str, V>) -> EntityDiffIds {
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    let removed: Vec<str> = []
+
+    for k in zonda.doc.sorted_keys(before) {
+        let .Some(bval) = before.get_view(k) else { continue }
+        match after.get_view(k) {
+            .Some(aval) => {
+                if bval != aval {
+                    modified.push(k.clone())
+                }
+            }
+            .None => removed.push(k.clone()),
+        }
+    }
+    for k in zonda.doc.sorted_keys(after) {
+        if !before.contains(k) {
+            added.push(k.clone())
+        }
+    }
+    EntityDiffIds { added, modified, removed }
+}
+
+priv fn sorted_bindings_vec(m: Map<str, str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in zonda.doc.sorted_keys(m) {
+        if m.get_view(k) is .Some(v) {
+            out.push((k.clone(), v.to_owned()))
+        }
+    }
+    out
+}
+
+priv fn collect_layers_typed(vp: ValidatedProject) -> Map<str, Vec<(str, LayerOcc)>> {
+    let bindings_by_target: Map<str, Map<str, str>> = Map.new()
+    for b in vp.project.variable_bindings {
+        let tkey = "${b.composition_id}\u{0}${b.page_id}\u{0}${b.layer_id}"
+        let cur: Map<str, str> = match bindings_by_target.remove(tkey) {
+            .Some(m) => m,
+            .None => Map.new(),
+        }
+        cur.insert(b.property.as_str(), b.variable_id.as_str())
+        bindings_by_target.insert(tkey, cur)
+    }
+
+    let by_layer: Map<str, Map<str, LayerOcc>> = Map.new()
+    for comp_id in zonda.doc.sorted_keys(vp.project.compositions) {
+        let .Some(comp) = vp.project.compositions.get_view(comp_id) else { continue }
+        let pages = match comp.body {
+            .Static { pages } => pages,
+            .Timed { .. } => continue,
+        }
+        for page in pages {
+            for layer in page.layers {
+                let tkey = "${comp_id}\u{0}${page.id}\u{0}${layer.id}"
+                let bvec: Vec<(str, str)> = match bindings_by_target.get_view(tkey) {
+                    .Some(bm) => sorted_bindings_vec(bm),
+                    .None => [],
+                }
+                let occ = LayerOcc {
+                    layer: norm_layer(layer),
+                    bindings: move bvec,
+                }
+                let occ_key = "${comp_id}\u{0}${page.id}"
+                let cur: Map<str, LayerOcc> = match by_layer.remove(layer.id) {
+                    .Some(m) => m,
+                    .None => Map.new(),
+                }
+                cur.insert(occ_key, move occ)
+                by_layer.insert(layer.id.clone(), move cur)
+            }
+        }
+    }
+
+    let out: Map<str, Vec<(str, LayerOcc)>> = Map.new()
+    for lid in zonda.doc.sorted_keys(by_layer) {
+        let .Some(occ_map) = by_layer.remove(lid) else { continue }
+        let pairs: Vec<(str, LayerOcc)> = []
+        for ok in zonda.doc.sorted_keys(occ_map) {
+            if occ_map.remove(ok) is .Some(ov) {
+                pairs.push((ok.clone(), move ov))
+            }
+        }
+        out.insert(lid.clone(), move pairs)
+    }
+    out
+}
+
+/// Identifies surviving layers whose relative z-order on the same `(composition_id, page_id)`
+/// changed (matching `turn_diff.rs::collect_reordered_layer_ids`).
+priv fn collect_reordered_layer_ids_typed(
+    before: zonda.doc.Project,
+    after: zonda.doc.Project,
+) -> Vec<str> {
+    let reordered: Set<str> = Set.new()
+    for comp_id in zonda.doc.sorted_keys(before.compositions) {
+        let .Some(b_comp) = before.compositions.get_view(comp_id) else { continue }
+        let .Some(a_comp) = after.compositions.get_view(comp_id) else { continue }
+        let b_pages = match b_comp.body {
+            .Static { pages } => pages,
+            .Timed { .. } => continue,
+        }
+        let a_pages = match a_comp.body {
+            .Static { pages } => pages,
+            .Timed { .. } => continue,
+        }
+        for b_page in b_pages {
+            let found_after: Option<zonda.doc.Page> = .None
+            for ap in a_pages {
+                if ap.id == b_page.id {
+                    found_after = .Some(ap.clone())
+                    break
+                }
+            }
+            let .Some(a_page) = found_after else { continue }
+
+            let b_ids_set: Set<str> = Set.new()
+            for bl in b_page.layers { let _ = b_ids_set.insert(bl.id.clone()) }
+            let a_ids_set: Set<str> = Set.new()
+            for al in a_page.layers { let _ = a_ids_set.insert(al.id.clone()) }
+
+            let surv_b: Vec<str> = []
+            for bl in b_page.layers {
+                if a_ids_set.contains(bl.id) { surv_b.push(bl.id.clone()) }
+            }
+            let surv_a: Vec<str> = []
+            for al in a_page.layers {
+                if b_ids_set.contains(al.id) { surv_a.push(al.id.clone()) }
+            }
+
+            let n = if surv_b.len() < surv_a.len() { surv_b.len() } else { surv_a.len() }
+            for i in 0..n {
+                if surv_b[i] != surv_a[i] {
+                    let _ = reordered.insert(surv_b[i].clone())
+                    let _ = reordered.insert(surv_a[i].clone())
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for item in reordered.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn collect_clips_typed(project: zonda.doc.Project) -> Map<str, Vec<(str, ClipEntry)>> {
+    let by_clip: Map<str, Map<str, ClipEntry>> = Map.new()
+    for comp_id in zonda.doc.sorted_keys(project.compositions) {
+        let .Some(comp) = project.compositions.get_view(comp_id) else { continue }
+        let timeline = match comp.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => continue,
+        }
+        for track in timeline.tracks {
+            for clip in track.clips {
+                let occ_key = "${comp_id}\u{0}${track.id}"
+                let cur: Map<str, ClipEntry> = match by_clip.remove(clip.id) {
+                    .Some(m) => m,
+                    .None => Map.new(),
+                }
+                cur.insert(occ_key, ClipEntry.Timeline(norm_clip(clip)))
+                by_clip.insert(clip.id.clone(), move cur)
+            }
+        }
+    }
+    for comp_id in zonda.doc.sorted_keys(project.audio_tracks) {
+        let .Some(tracks) = project.audio_tracks.get_view(comp_id) else { continue }
+        for track in tracks.view_of() {
+            for clip in track.clips {
+                let occ_key = "${comp_id}\u{0}${track.id}"
+                let cur: Map<str, ClipEntry> = match by_clip.remove(clip.id) {
+                    .Some(m) => m,
+                    .None => Map.new(),
+                }
+                cur.insert(occ_key, ClipEntry.Audio(norm_audio_clip(clip)))
+                by_clip.insert(clip.id.clone(), move cur)
+            }
+        }
+    }
+
+    let out: Map<str, Vec<(str, ClipEntry)>> = Map.new()
+    for cid in zonda.doc.sorted_keys(by_clip) {
+        let .Some(occ_map) = by_clip.remove(cid) else { continue }
+        let pairs: Vec<(str, ClipEntry)> = []
+        for ok in zonda.doc.sorted_keys(occ_map) {
+            if occ_map.remove(ok) is .Some(ov) {
+                pairs.push((ok.clone(), move ov))
+            }
+        }
+        out.insert(cid.clone(), move pairs)
+    }
+    out
+}
+
+priv fn normalize_variables_map(vars: Map<str, zonda.doc.Variable>) -> Map<str, zonda.doc.Variable> {
+    let out: Map<str, zonda.doc.Variable> = Map.new()
+    for k in zonda.doc.sorted_keys(vars) {
+        if vars.get_view(k) is .Some(v) {
+            out.insert(k.clone(), norm_variable(v))
+        }
+    }
+    out
+}
+
+/// Computes a deterministic `TurnDiffSummary` comparing parsed/validated `ValidatedProject` values
+/// across Deliverables, Layers (including variable bindings & z-order), timed/audio Clips,
+/// Variables, and Copy Docs — independent of JSON formatting or float spelling (`1` vs `1.0`,
+/// `-0.0` vs `0.0`, omitted vs `copy_docs: []`).
+/// Exact port of `crates/zonda-proto/src/turn_diff.rs::compute_turn_diff_summary`.
+pub fn compute_turn_diff_summary(
+    before: ValidatedProject,
+    before_copy_docs: Map<str, str>,
+    after: ValidatedProject,
+    after_copy_docs: Map<str, str>,
+) -> TurnDiffSummary {
+    let deliverables = diff_generic_maps(before.project.deliverables, after.project.deliverables)
+    let layers = diff_generic_maps(collect_layers_typed(before), collect_layers_typed(after))
+    let reordered = collect_reordered_layer_ids_typed(before.project, after.project)
+    if !reordered.is_empty() {
+        let merged: Set<str> = Set.new()
+        for m in layers.modified { let _ = merged.insert(m.clone()) }
+        for r in reordered { let _ = merged.insert(r.clone()) }
+        let sorted_mod: Vec<str> = []
+        for item in merged.items_view() { sorted_mod.push(item.clone()) }
+        sorted_mod.sort()
+        layers.modified = sorted_mod
+    }
+    let clips = diff_generic_maps(collect_clips_typed(before.project), collect_clips_typed(after.project))
+    let variables = diff_generic_maps(normalize_variables_map(before.project.variables), normalize_variables_map(after.project.variables))
+    let copy_docs = diff_generic_maps(before_copy_docs, after_copy_docs)
+
+    TurnDiffSummary {
+        deliverables,
+        layers,
+        clips,
+        variables,
+        copy_docs,
+    }
+}
+
+/// Parses and validates both projects via `parse_and_validate_project` (matching Rust
+/// `Project::from_json_str`) and computes the value-level `TurnDiffSummary`.
+pub fn compute_turn_diff_summary_json(
+    before_project_json: str,
+    before_copy_docs: Map<str, str>,
+    after_project_json: str,
+    after_copy_docs: Map<str, str>,
+) -> TurnDiffSummary fails { SnapshotError } {
+    let b_bytes: [u8] = before_project_json
+    let a_bytes: [u8] = after_project_json
+    let before = parse_and_validate_project(b_bytes, ParseLimits.default())?
+    let after = parse_and_validate_project(a_bytes, ParseLimits.default())?
+    compute_turn_diff_summary(before, before_copy_docs, after, after_copy_docs)
+}

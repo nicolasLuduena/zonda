@@ -1,0 +1,293 @@
+namespace zonda.snapshots;
+
+/// Converts `zonda.snapshots.ParseLimits` to `zonda.doc.ParseLimits`.
+pub fn to_doc_limits(limits: ParseLimits) -> zonda.doc.ParseLimits {
+    zonda.doc.ParseLimits {
+        max_bytes: limits.max_bytes,
+        max_depth: limits.max_depth,
+    }
+}
+
+/// Unicode General_Category=Control (Cc): U+0000..=U+001F and U+007F..=U+009F.
+pub fn is_control_char(cp: u32) -> bool {
+    zonda.doc.is_control(cp)
+}
+
+/// Returns true if `s` contains a NUL byte (`\0`).
+pub fn contains_nul(s: str) -> bool {
+    zonda.doc.contains_nul(s)
+}
+
+/// Returns true if any Unicode scalar value in `s` is a control character (`char::is_control`).
+pub fn has_control_char(s: str) -> bool {
+    zonda.doc.contains_control(s)
+}
+
+/// Returns true if any Unicode scalar value in `s` is Unicode whitespace (`char::is_whitespace`).
+pub fn has_unicode_whitespace(s: str) -> bool {
+    for cp in s.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) { return true }
+    }
+    false
+}
+
+/// Returns true if `s` is ASCII hexadecimal of exact length 64.
+pub fn is_valid_sha256_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9')
+            || (b >= 'a' && b <= 'f')
+            || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Computes lowercase 64-character SHA-256 hex digest of `data` (matching `zonda_doc::sha256_bytes`).
+pub fn sha256_hex(data: [u8]) -> str {
+    let h: [u8; 32] = std.crypto.sha256(data)
+    let v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 {
+        v.push(h[i])
+    }
+    std.text.to_hex(v)
+}
+
+/// Validates a domain identifier (delegates to `zonda.doc.validate_identifier`, using Unicode `is_blank`).
+pub fn validate_identifier(id: str, field: str) fails { SnapshotError } {
+    try {
+        zonda.doc.validate_identifier(id, field)?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+}
+
+/// Validates a display label (delegates to `zonda.doc.validate_label`, using Unicode `is_blank`).
+pub fn validate_label(name: str, field: str) fails { SnapshotError } {
+    try {
+        zonda.doc.validate_label(name, field)?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+}
+
+/// Validates a Time Travel Snapshot label (matching `snapshots.rs::validate_snapshot_label`).
+pub fn validate_snapshot_label(label: str) fails { SnapshotError } {
+    validate_label(label, "snapshot.label")?
+    if label.len() > MAX_SNAPSHOT_LABEL_BYTES {
+        fail SnapshotError.Doc(zonda.doc.DocError.InvalidField {
+            field: "snapshot.label",
+            reason: "snapshot label exceeds maximum allowed length (256 bytes)",
+        })
+    }
+    if zonda.doc.contains_control(label) {
+        fail SnapshotError.Doc(zonda.doc.DocError.InvalidField {
+            field: "snapshot.label",
+            reason: "snapshot label cannot contain control characters",
+        })
+    }
+}
+
+/// Validates a Time Travel Snapshot timestamp using Unicode whitespace rules
+/// (matching `snapshots.rs::validate_snapshot_timestamp`).
+pub fn validate_snapshot_timestamp(timestamp: str) fails { SnapshotError } {
+    if zonda.doc.is_blank(timestamp) || zonda.doc.contains_nul(timestamp) || zonda.doc.contains_control(timestamp) {
+        fail SnapshotError.Doc(zonda.doc.DocError.InvalidField {
+            field: "snapshot.created_at",
+            reason: "snapshot timestamp cannot be empty or contain control characters",
+        })
+    }
+}
+
+/// Validates a project-relative POSIX Copy Doc path strictly under `docs/` ending with `.md`.
+/// Delegates to `zonda.doc.validate_copy_doc_path` (which checks Unicode `is_blank`).
+pub fn validate_copy_doc_path(rel_path: str) -> str fails { SnapshotError } {
+    try {
+        zonda.doc.validate_copy_doc_path(rel_path)?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+}
+
+/// Validates Markdown Copy Doc content bounds and rejects NUL bytes.
+/// Delegates to `zonda.doc.validate_copy_doc_content`.
+pub fn validate_copy_doc_content(content: str) fails { SnapshotError } {
+    try {
+        zonda.doc.validate_copy_doc_content(content)?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+}
+
+/// Pure non-recursive byte scanner enforcing JSON container (`{` / `[`) nesting depth.
+pub fn check_json_depth(bytes: [u8], max_depth: u64) -> bool {
+    zonda.doc.check_json_depth(bytes, max_depth)
+}
+
+/// Validates JSON container nesting depth prior to decoding.
+pub fn validate_json_depth(bytes: [u8], max_depth: u64) fails { SnapshotError } {
+    try {
+        zonda.doc.validate_json_depth(bytes, max_depth)?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+}
+
+/// Computes Rust's `Utf8Error::valid_up_to()` byte offset from a `std.Malformed { at }` hint.
+priv fn utf8_valid_up_to(bytes: [u8], bad_at: u64) -> u64 {
+    let i = if bad_at > 4 { bad_at - 4 } else { 0 }
+    while i < bad_at && i < bytes.len && (bytes[i] & 0xC0) == 0x80 { i += 1 }
+    while i < bytes.len {
+        let step = try std.bytes.utf8_step(bytes, i)
+        match step {
+            .Ok(width) => {
+                if width == 0 { return i }
+                i += width
+            },
+            .Err(_) => return i,
+        }
+    }
+    i
+}
+
+/// Decodes UTF-8 bytes to `str`, mapping invalid UTF-8 to `DocError.InvalidUtf8` with exact `valid_up_to`.
+pub fn decode_utf8_bytes(bytes: [u8]) -> str fails { SnapshotError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail SnapshotError.Doc(zonda.doc.DocError.InvalidUtf8 {
+                valid_up_to: valid,
+                detail: "invalid utf-8 sequence at byte ${valid}",
+            })
+        }
+    }
+}
+
+/// Parses, strictly validates, and returns a `zonda.doc.TranscriptDocument` + its canonical pretty JSON text.
+pub fn parse_and_validate_transcript_bytes(
+    bytes: [u8],
+    limits: ParseLimits,
+) -> (str, zonda.doc.TranscriptDocument) fails { SnapshotError } {
+    let doc = try {
+        zonda.doc.TranscriptDocument.from_json_bytes_with_limits(bytes, to_doc_limits(limits))?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+    let canonical = try {
+        doc.to_json_pretty()?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+    (canonical, move doc)
+}
+
+/// Fully validated `zonda.doc.Project` plus its canonical pretty JSON representation.
+pub struct ValidatedProject {
+    pub project: zonda.doc.Project,
+    pub canonical_json: str,
+}
+
+/// Returns all attached Copy Doc paths across every Deliverable in `vp`.
+pub fn ValidatedProject.attached_copy_doc_paths(vp: ValidatedProject) -> Vec<str> {
+    let paths: Vec<str> = []
+    for dk in zonda.doc.sorted_keys(vp.project.deliverables) {
+        let .Some(deliv) = vp.project.deliverables.get_view(dk) else { continue }
+        for cd in deliv.copy_docs {
+            paths.push(cd.path.clone())
+        }
+    }
+    paths
+}
+
+/// Parses and strictly validates a `Project` JSON payload via `zonda.doc.Project.from_json_bytes_with_limits`
+/// and produces canonical `to_json_pretty()` text.
+pub fn parse_and_validate_project(
+    bytes: [u8],
+    limits: ParseLimits,
+) -> ValidatedProject fails { SnapshotError } {
+    let project = try {
+        zonda.doc.Project.from_json_bytes_with_limits(bytes, to_doc_limits(limits))?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+    let canonical_json = try {
+        project.to_json_pretty()?
+    } catch {
+        de => fail SnapshotError.Doc(de)
+    }
+    ValidatedProject {
+        project: move project,
+        canonical_json: move canonical_json,
+    }
+}
+
+/// Validates Copy Doc map bounds, paths, contents, and that every attached `deliverable.copy_docs`
+/// path in `vp` is present in `copy_docs`. Matches `bus.rs::validate_copy_docs_consistency`.
+pub fn validate_copy_docs_consistency(
+    vp: ValidatedProject,
+    copy_docs: Map<str, str>,
+) fails { SnapshotError } {
+    if copy_docs.len() > MAX_COPY_DOCS_PER_PROJECT {
+        fail SnapshotError.Doc(zonda.doc.DocError.InvalidField {
+            field: "copy_docs",
+            reason: "project exceeds maximum allowed Copy Docs (256)",
+        })
+    }
+    for path in copy_docs.keys_view() {
+        let .Some(content) = copy_docs.get_view(path) else { continue }
+        let normalized = validate_copy_doc_path(path)?
+        if normalized != path {
+            fail SnapshotError.Doc(zonda.doc.DocError.InvalidField {
+                field: "copy_docs",
+                reason: "Copy Doc path must be normalized POSIX `docs/.../*.md`",
+            })
+        }
+        validate_copy_doc_content(content)?
+    }
+    for attached in vp.attached_copy_doc_paths() {
+        if !copy_docs.contains(attached) {
+            fail SnapshotError.CorruptHistory {
+                reason: "copy_docs state is missing an attached CopyDoc path from project",
+            }
+        }
+    }
+}
+
+/// Validates transcript documents against `vp.project.transcripts` (matching
+/// `bus.rs::validate_transcript_docs_consistency`) and returns canonicalized JSON strings.
+pub fn validate_and_canonicalize_transcript_docs(
+    vp: ValidatedProject,
+    transcript_docs: Map<str, str>,
+    limits: ParseLimits,
+) -> Map<str, str> fails { SnapshotError } {
+    let tr_limits = ParseLimits {
+        max_bytes: if limits.max_bytes < MAX_TRANSCRIPT_BYTES { limits.max_bytes } else { MAX_TRANSCRIPT_BYTES },
+        max_depth: limits.max_depth,
+    }
+    let canonical_map: Map<str, str> = Map.new()
+    for tid in zonda.doc.sorted_keys(transcript_docs) {
+        let .Some(tr_json) = transcript_docs.get_view(tid) else { continue }
+        let raw: [u8] = tr_json
+        let (canonical, parsed) = parse_and_validate_transcript_bytes(raw, tr_limits)?
+        if parsed.id != tid {
+            fail SnapshotError.CorruptHistory {
+                reason: "loaded transcript document key does not match TranscriptDocument.id",
+            }
+        }
+        if vp.project.transcripts.get_view(tid) is .Some(asset) {
+            if parsed.language != asset.language
+                || parsed.words.len() != asset.word_count.to_u64()
+                || parsed.duration() != asset.duration
+            {
+                fail SnapshotError.CorruptHistory {
+                    reason: "loaded transcript document diverged from registered TranscriptAsset",
+                }
+            }
+        }
+        canonical_map.insert(tid.clone(), canonical)
+    }
+    canonical_map
+}
