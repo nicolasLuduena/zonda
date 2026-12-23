@@ -43,7 +43,6 @@ fn mask_settings(root: str) -> PlanSettings { PlanSettings { folders: PluginFold
 fn asked_for(project: str, path: str, tail: str) -> str needs { std.sys.Fs } {
     let body = if path == MATTE_PATH { "{\"project_dir\":\"${project}\"${tail}}" } else { "{\"project_dir\":\"${project}\",\"request\":{${tail}}}" }
     match plan_media_call(path, std.bytes.of_str(body), mask_settings(std.path.parent(project) ?? "")) {
-        .Pass_on => "rust",
         .Refuse(reply) => "${reply.status} ${reply.body}",
         .Start(spec) => spec.tool.id.clone(),
         _ => "?",
@@ -82,8 +81,7 @@ test "a cutout or an edit is refused in the words of the Rust daemon" {
             let answer = asked_for(p, path, tail)
             assert answer.starts_with(status) && answer.contains(why)
         }
-        // A project that does not open is for the Rust daemon to word.
-        assert asked_for("${p}-gone", MATTE_PATH, ",\"asset_id\":\"photo\"") == "rust" && asked_for("${p}-gone", INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}") == "rust"
+        for (path, tail) in [(MATTE_PATH, ",\"asset_id\":\"photo\""), (INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}")] { assert asked_for("${p}-gone", path, tail).contains("I/O error at ${p}-gone") }
         for id in ["a.matte", "b.matte", "a.inpaint"] { std.sys.Fs.remove(std.path.join(p, "plugins/${id}.json"))? }
         assert asked_for(p, MATTE_PATH, ",\"asset_id\":\"photo\"").contains("no matte_segment media tool is configured")
         assert asked_for(p, INPAINT_PATH, "\"asset_id\":\"photo\",${ALL}").contains("no inpaint_edit media tool plugin is registered")
@@ -208,7 +206,7 @@ test "the new picture takes the old one's place, or goes right above it, or nowh
 
     let cut = put_to_use(cutout(.AddLayerAbove), project)?
     assert layer_added(cut)?.id == "pic-cutout" && cut.commands[0] is .AddLayer { index: .Some(1), .. }
-    assert cut.made.at_revision(9) is .Matte(result) && result.revision == .Some(9) && result.job_id == "media-job-local-3" && result.created_layer_id == .Some("pic-cutout") && result.target_layer_id == .Some("pic")
+    assert cut.made.at_revision(9) is .Matte(result) && result.revision == .Some(9) && result.job_id == "media-job-3" && result.created_layer_id == .Some("pic-cutout") && result.target_layer_id == .Some("pic")
     let replaced = put_to_use(cutout(.ReplaceLayerAsset), project)?
     assert replaced.commands.len() == 1 && replaced.made is .Matte(other) && other.created_layer_id is .None
 }
@@ -283,7 +281,7 @@ test "an edit gets a copy of the picture and its mask, and leaves only the new a
         let td = std.test.TempDir.with_prefix("zondad_mask_run_")?
         defer std.test.TempDir.close_quiet(move td)
         let good = try_edit(std.path.join(td.path(), "good"), "${EDIT}open(out, 'wb').write(open(source, 'rb').read())\n", "200 OK", "{\"revision\":7}")?
-        assert good.outcome is .Succeeded { revision: 7, .. }
+        assert good.outcome is .Succeeded { .. }
         assert good.assets == 2 && good.left == 0
         for part in ["\"add_smart_media\"", "\"update_layer\"", "\"source_asset_id\":\"photo\"", "\"mask_kind\":\"normalized_rects\"", "\"apply_mode\":\"replace_layer_asset\""] { assert good.asked.contains(part) }
         assert !good.asked.contains("mask_path") && !good.asked.contains("inpaint_masks")
@@ -319,7 +317,7 @@ test "a job that is cancelled while its mask is drawn leaves nothing" {
         let turns = std.sync.Channel.new<()>(1)
         defer { std.sync.Channel.release(move turns) }
         measure_inpaint(mut spec, mask_settings(td.path()), turns)?
-        let nowhere = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
+        let nowhere = OwnDoor { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
         for calls in 1..5u64 {
             let left = std.Vec.zeroed_atomic_u64(1)
             let cells = left.view_of()
@@ -382,7 +380,7 @@ test "agents hear what is wrong in the words of the Rust daemon" {
         // A cutout is waited for, an edit is not.
         assert called_by(p, "matte_segment", "{\"layer_id\":\"pic\"}") is .Job { waits: true, project: where, .. } && where == p
         assert called_by(p, "inpaint_edit", "{\"layer_id\":\"pic\",${ALL}}") is .Job { waits: false, .. }
-        assert tool_home("run_media_tool", "matte_segment") == .Rust && tool_home("matte_segment", "") == .Job && tool_home("inpaint_edit", "") == .Job
+        assert tool_home("run_media_tool", "matte_segment") == .Turn && tool_home("matte_segment", "") == .Job && tool_home("inpaint_edit", "") == .Job
     }
 }
 
@@ -390,9 +388,9 @@ test "an agent waits for its cutout as long as it takes" {
     provide { std.sys.Host } {
         let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
-        let result = zonda.mask.MatteSegmentResult { job_id: "media-job-local-1", tool_id: "t", source_asset_id: "photo", output_asset_id: "a", relative_path: "assets/a.png", width: 2, height: 2, sha256: std.text.repeat("d", 64), apply_mode: .ImportOnly, revision: .Some(3) }
+        let result = zonda.mask.MatteSegmentResult { job_id: "media-job-1", tool_id: "t", source_asset_id: "photo", output_asset_id: "a", relative_path: "assets/a.png", width: 2, height: 2, sha256: std.text.repeat("d", 64), apply_mode: .ImportOnly, revision: .Some(3) }
         for (outcome, words) in [
-            (JobOutcome.Succeeded { asset_id: "a", relative_path: "assets/a.png", revision: 3, made: .Matte(result) }, "\"output_asset_id\":\"a\""),
+            (JobOutcome.Succeeded { asset_id: "a", relative_path: "assets/a.png", made: .Matte(result) }, "\"output_asset_id\":\"a\""),
             (.Failed { reason: "no" }, "AgentHost rejected operation: transport error: no"),
             (.Cancelled, "AgentHost rejected operation: transport error: media job was cancelled"),
         ] {

@@ -1,24 +1,21 @@
-/// The daemon's one event loop. It owns every socket: clients, the requests passed on to the Rust
-/// daemon, and the event feeds. No connection has a thread; what may wait for the disk goes to a
-/// worker, and its result comes back through `done`.
+/// The daemon's one event loop. It owns every client's socket. No connection has a thread; what may
+/// wait for the disk goes to a worker, and its result comes back through `done`.
 ///
 /// A connection carries one request and is closed after the answer, which is how Zonda's own
-/// clients use the Rust daemon.
+/// clients use it.
 namespace zondad
 
-/// How often the loop looks at deadlines and at the Rust daemon when nothing else happens.
+/// How often the loop looks at deadlines when nothing else happens.
 const TICK_MS: u64 = 250
 /// How often it checks that `daemon.json` is still its own.
 const WATCH_MS: u64 = 500
 /// How long clients get to read their last answer once the daemon stops.
 const FAREWELL_MS: u64 = 2_000
-/// Bytes waiting for one client before we stop reading what the Rust daemon sends it.
+/// Bytes waiting for one client before we stop reading what it sends.
 const HIGH_WATER: u64 = 262_144
 const READ_SIZE: u64 = 65_536
 /// Room for a request head. Paths travel in the query, and one can be 4 KiB before it is encoded.
 const MAX_HEAD: u64 = 65_536
-/// Maximum buffered upstream HTTP response size when scrubbing `/v1/chats/get` or `/v1/chats/list`.
-const MAX_SCRUB_RESPONSE_BYTES: u64 = 33_554_432
 const LIMITS: http.Config = http.Config { max_body: MAX_BODY }
 
 /// What an event from the poller is about: the kind in the top byte, then the slot's `serial`,
@@ -27,8 +24,6 @@ const KIND_LISTENER: u64 = 1
 const KIND_SIGNAL: u64 = 2
 const KIND_WAKE: u64 = 3
 const KIND_CLIENT: u64 = 4
-const KIND_UPSTREAM: u64 = 5
-const KIND_FEED: u64 = 6
 
 fn token(kind: u64, serial: u32, slot: u64) -> std.sys.Token { std.sys.Token { raw: (kind << 56) | ((serial & 0xff_ffff).to_u64() << 32) | slot } }
 
@@ -135,7 +130,6 @@ enum Job {
     /// Drop what the plugin cache has of a project that is gone.
     Forget_plugins { project: str },
     Plan_media { who: u64, path: str, body: std.bytes.Bytes, settings: PlanSettings },
-    Plan_voice { who: u64, body: std.bytes.Bytes, folders: PluginFolders, default_config_dir: Option<str>, policy: zonda.tools.HttpEndpointPolicy },
 }
 /// Dedicated secret-refresh job routed to its own unstarvable worker channel.
 struct SecretRefreshJob {
@@ -147,11 +141,8 @@ enum Done {
     Answered { who: u64, reply: Reply, refreshes_secrets: bool = false, eager_secrets: Vec<str> = [] },
     Secrets { gen: u64, outcome: zonda.redact.SecretLoadOutcome },
     Media_planned { who: u64, plan: MediaPlan },
-    Voice_planned { who: u64, plan: VoicePlan },
     Job_progress { number: u64, value: f32 },
     Job_ended { number: u64, caller: u64 = 0, outcome: JobOutcome, voice_outcome: Option<VoiceOutcome> = .None },
-    /// The Rust daemon is about to notice a change of Blood's.
-    Expect { project: str, revision: u64 },
     Edited { done: EditDone },
     /// A request to the MCP server was read.
     Sorted { who: u64, request: Request, sorted: Sorted },
@@ -166,8 +157,6 @@ enum Done {
     ChatEvent { project: str, event: str },
     /// A chat's turn began (1) or is over (-1).
     ChatTurn { project: str, change: i64 },
-    /// An agent's tool call is over. The client may be gone.
-    Tooled { who: u64, reply: Reply },
     /// Every chat is closed, for good.
     ChatsEnded,
 }
@@ -179,28 +168,12 @@ enum Stage {
     Free,
     /// The request is still arriving.
     Asking,
-    /// It waits for a worker, for its turn to write, or for an event feed.
+    /// It waits for a worker, or for its turn to work on a project.
     Waiting,
-    /// The Rust daemon has it.
-    Passed,
-    /// The client left while the Rust daemon was writing for it. The slot keeps the project's
-    /// turn until the Rust daemon is done.
-    Abandoned,
     /// It is a WebSocket that gets events.
     Listening,
     /// The answer is going out.
     Leaving,
-}
-
-/// The connection to the Rust daemon that carries one client's request.
-struct Upstream {
-    fd: i32 = -1,
-    connected: bool = false,
-    watching: u8 = 0,
-    tx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    rx: std.bytes.Bytes = std.bytes.Bytes.new(),
-    sent: u64 = 0,
-    answered: bool = false,
 }
 
 struct Client {
@@ -213,32 +186,14 @@ struct Client {
     request: Option<Request> = .None,
     /// An agent's own token, if that is what the request came with.
     agent: str = "",
-    /// The project whose queue this request is in, or `""`.
-    project: str = "",
-    /// Whether it holds a turn everywhere, and whether it may write.
-    everywhere: bool = false,
-    writes: bool = false,
-    /// How many projects the Rust daemon must look at before it gets this request.
-    handovers: u64 = 0,
-    /// Whether Blood may answer it: it is one of [[edits]], or calls one of Blood's tools.
-    edits: bool = false,
+    /// How large a body it may send.
+    limit: u64 = MAX_BODY,
     /// The tool it calls, until an edit worker gets it.
     tool: Option<ToolCall> = .None,
+    /// The JSON-RPC id of a call that the loop itself answers, or `""` ([[tool_shaped]]).
+    call_id: str = "",
     /// Whether a task that works on chats has it (`chats/host.blood`).
     chats: bool = false,
-    /// Whether finishing this request should refresh `Front.secret_cache` from disk.
-    refreshes_secrets: bool = false,
-    /// Whether the upstream HTTP response body must be buffered and scrubbed before returning.
-    scrub_response: bool = false,
-    /// Path of the request whose upstream HTTP response is being scrubbed.
-    scrub_path: str = "",
-    /// The project whose jobs are added to the Rust daemon's list, or `""`.
-    media_project: str = "",
-    /// What an MCP request has to do with our jobs, and what the Rust daemon is asked if it may
-    /// not delete the project.
-    mcp: McpCall = McpCall.Other,
-    mcp_instead: str = "",
-    up: Upstream = Upstream {},
     /// While `Listening`: its feed, and the next event it gets.
     feed: u64 = 0,
     at: u64 = 0,
@@ -256,15 +211,9 @@ struct Front {
     agents_dir: Option<str>,
     /// Cached scrubbable user secrets from `<config_dir>/secrets.json` for live WS and HTTP redaction.
     secret_cache: SecretCache,
-    /// The Rust daemon's port and token.
-    port: u16,
-    /// Where it listens.
-    rust: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0),
-    token: str,
     projects_dir: Option<str> = .None,
     clients: Vec<Client>,
     feeds: Vec<Feed>,
-    turns: Turns,
     edits: Edits = Edits {},
     exports: ExportJobs = ExportJobs.new(),
     /// Work the main loop gives to the general fast workers after this round.
@@ -289,16 +238,20 @@ struct Front {
     stopping: bool,
 }
 
-/// Collects the one request a connection carries.
-struct Taker { request: Option<Request> }
+/// Collects the one request a connection carries, with a body of at most `limit` bytes.
+struct Taker { request: Option<Request>, limit: u64 }
 
 impl http.Handler for Taker {
-    fn check_head(mut _t: Taker, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
-        if head.content_length <= MAX_BODY { return true }
+    fn check_head(mut t: Taker, head: http.RequestHead, _rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        if head.content_length <= t.limit { return true }
         Reply.too_large().write(date, mut tx)
         false
     }
-    fn handle(mut t: Taker, wire: http.WireRequest, rx: [u8], _date: [u8], _close: bool, mut _tx: std.bytes.Bytes) { t.request = .Some(Request.take(rx, wire)) }
+    fn handle(mut t: Taker, wire: http.WireRequest, rx: [u8], _date: [u8], _close: bool, mut _tx: std.bytes.Bytes) {
+        let request = Request.take(rx, wire)
+        request.limit = t.limit
+        t.request = .Some(move request)
+    }
 }
 
 /// One non-blocking read of at most `max` bytes onto the end of `into`.
@@ -315,21 +268,6 @@ fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> http.Flow needs { st
 }
 
 fn sockets() -> http.SocketTransport { http.SocketTransport { listener: -1 } }
-
-/// Starts a connection to the Rust daemon: its descriptor, and whether it is already up.
-fn dial(addr: std.sys.SocketAddr) -> Option<(i32, bool)> needs { std.sys.Net } {
-    let started = std.sys.Net.connect_start(addr) ?? return .None
-    match move started {
-        .Connected { fd } => .Some((std.os.into_raw(move fd), true)),
-        .InProgress { fd } => .Some((std.os.into_raw(move fd), false)),
-    }
-}
-
-fn dialled(fd: i32) -> bool needs { std.sys.Net } {
-    let socket = std.os.from_raw(fd)
-    defer { let _ = std.os.into_raw(move socket) }
-    try { std.sys.Net.connect_finish(socket)?; true } catch { std.sys.IoError { .. } => false }
-}
 
 /// Makes the poller report `want` for `fd`, which it now reports `have` for.
 fn watch(mut p: std.sys.Poller, fd: i32, t: std.sys.Token, have: u8, want: u8) needs { std.sys.Poll } {
@@ -398,23 +336,16 @@ fn Front.welcome(mut f: Front, fd: i32) needs { std.sys.Poll } {
 fn Front.rewatch(mut f: Front, i: u64) needs { std.sys.Poll } {
     let pending = f.clients[i].conn.tx.len() - f.clients[i].conn.sent
     let want = match f.clients[i].stage {
-        .Free | .Abandoned => return,
+        .Free => return,
         .Asking | .Leaving => match http.interest(f.clients[i].conn) { .Read => READ, .Write => WRITE, .Nothing => 0u8 },
         // A client that leaves is noticed by reading. One that sends events' pings without
         // reading the answers is not read until it does.
         .Listening => if pending == 0 { READ } else if pending < HIGH_WATER { READ | WRITE } else { WRITE },
-        .Waiting | .Passed => if pending == 0 { READ } else { READ | WRITE },
+        .Waiting => if pending == 0 { READ } else { READ | WRITE },
     }
     let t = token(KIND_CLIENT, f.clients[i].serial, i)
     watch(mut f.poller, f.clients[i].fd, t, f.clients[i].watching, want)
     f.clients[i].watching = want
-    if f.clients[i].up.fd >= 0 {
-        let up = f.clients[i].up.sent < f.clients[i].up.tx.len() || !f.clients[i].up.connected
-        let want_up = (if up { WRITE } else { 0 }) | (if pending < HIGH_WATER && f.clients[i].up.connected { READ } else { 0 })
-        let tu = token(KIND_UPSTREAM, f.clients[i].serial, i)
-        watch(mut f.poller, f.clients[i].up.fd, tu, f.clients[i].up.watching, want_up)
-        f.clients[i].up.watching = want_up
-    }
 }
 
 fn Front.client_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
@@ -438,7 +369,7 @@ fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
             }
             f.advance(i)
         }
-        .Waiting | .Passed | .Listening => {
+        .Waiting | .Listening => {
             let heard = std.bytes.Bytes.new()
             match receive(fd, mut heard, READ_SIZE) {
                 .Moved { .. } => if f.clients[i].stage is .Listening { f.hear(i, heard.view_of()) },
@@ -446,7 +377,7 @@ fn Front.read_client(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
                 .Ended | .Failed => f.lost(i),
             }
         }
-        .Free | .Abandoned => (),
+        .Free => (),
     }
 }
 
@@ -459,13 +390,19 @@ fn Front.advance(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
             match checked {
                 .Ok(.Owner) => (),
                 .Ok(.Agent { token }) => f.clients[i].agent = token,
+                .Ok(.Worker { agent }) => {
+                    f.clients[i].agent = agent
+                    f.clients[i].limit = MAX_WORKER_BODY
+                    let conn = std.mem.replace(mut f.clients[i].conn, http.Conn.open(LIMITS, f.now.ms))
+                    f.clients[i].conn = conn.with_limits(http.ConnLimits { max_head: MAX_HEAD, max_headers: 100, max_body: MAX_WORKER_BODY })
+                }
                 .Err(refusal) => { f.answer(i, Reply.error(refusal.status, refusal.message)); return }
             }
         }
     }
-    let taker = Taker { request: .None }
+    let taker = Taker { request: .None, limit: f.clients[i].limit }
     http.received_with(mut f.clients[i].conn, mut taker, LIMITS, f.now)
-    let Taker { request } = move taker
+    let Taker { request, .. } = move taker
     match move request {
         .Some(request) => f.dispatch(i, move request),
         .None => {
@@ -481,9 +418,12 @@ fn Front.advance(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-/// Sends `reply` to client `i` as its answer.
+/// Sends `reply` to client `i` as its answer, in the form of a tool's when it called one.
 fn Front.answer(mut f: Front, i: u64, reply: Reply) needs { std.sys.Net, std.sys.Poll } {
-    if f.clients[i].conn.tx.len() == 0 { reply.write(f.now.date, mut f.clients[i].conn.tx) }
+    if f.clients[i].conn.tx.len() == 0 {
+        let call = f.clients[i].call_id.clone()
+        if call == "" { reply.write(f.now.date, mut f.clients[i].conn.tx) } else { tool_shaped(call, reply).write(f.now.date, mut f.clients[i].conn.tx) }
+    }
     if reply.stops { f.stopping = true }
     f.leave(i)
 }
@@ -517,7 +457,7 @@ fn Front.flush(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 /// frees the slot once it is over, and tells the poller what to wait for.
 fn Front.settle(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     match f.clients[i].stage {
-        .Free | .Abandoned => return,
+        .Free => return,
         .Asking | .Leaving => match f.clients[i].conn.phase() {
             .Closed => { f.free(i); return }
             .Closing { .. } => if !f.clients[i].shut {
@@ -533,7 +473,6 @@ fn Front.settle(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 
 fn Front.free(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     hang_up(mut f.poller, f.clients[i].fd)
-    hang_up(mut f.poller, f.clients[i].up.fd)
     f.clients[i] = Client { serial: f.clients[i].serial, conn: http.Conn.open(LIMITS, 0) }
 }
 
@@ -541,20 +480,7 @@ fn Front.free(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     match f.clients[i].stage {
         .Listening => { f.unsubscribe(i); f.free(i) }
-        .Waiting => { f.tell_chats_it_left(i); f.unsubscribe(i); f.end_turn(i); f.free(i) }
-        .Passed => {
-            // The Rust daemon stops its work when a client leaves, so it is told that ours did.
-            // If it was writing, the project's turn lasts until it confirms by closing its side.
-            let busy = (f.clients[i].project != "" || f.clients[i].everywhere) && f.clients[i].up.connected && f.clients[i].up.sent == f.clients[i].up.tx.len()
-            if !busy { f.end_turn(i); f.free(i); return }
-            f.tell_chats_it_left(i)
-            hang_up(mut f.poller, f.clients[i].fd)
-            f.clients[i].fd = -1
-            f.clients[i].stage = .Abandoned
-            sockets().shutdown_write(f.clients[i].up.fd)
-            watch(mut f.poller, f.clients[i].up.fd, token(KIND_UPSTREAM, f.clients[i].serial, i), f.clients[i].up.watching, READ)
-            f.clients[i].up.watching = READ
-        }
+        .Waiting => { f.tell_chats_it_left(i); f.unsubscribe(i); f.free(i) }
         _ => (),
     }
 }
@@ -566,36 +492,6 @@ fn Front.tell_chats_it_left(mut f: Front, i: u64) { if f.clients[i].chats { f.ch
 fn Front.enqueue_secret_refresh(mut f: Front) {
     let gen = f.secret_cache.next_refresh_gen()
     f.secret_jobs.push(SecretRefreshJob { gen, config_dir: f.config_dir.clone() })
-}
-
-/// Whether an upstream `.Rust` HTTP response for `path` must be buffered and scrubbed against
-/// `all_known_secrets()` (covering both 2xx JSON payloads and error responses).
-pub fn should_scrub_chat_response(path: str) -> bool {
-    path == "/v1/chats/get"
-        || path == "/v1/chats/list"
-        || path == "/v1/chats/config"
-        || path == "/v1/chats/prompt"
-        || path == "/v1/chats/permission"
-        || path == "/v1/chats/cancel"
-}
-
-/// Returns the union of current cached store secrets, all retired secrets observed during this
-/// daemon's lifetime, and every active turn redactor's secrets across all live feeds, so both WS
-/// events and HTTP chat responses stay scrubbed even after secrets are deleted or rotated.
-fn Front.all_known_secrets(f: Front) -> Vec<str> {
-    let combined = f.secret_cache.all_secrets()
-    for feed in f.feeds {
-        if feed.stage is .Free { continue }
-        let keys = feed.redactors.keys_view()
-        for j in 0..keys.len {
-            if feed.redactors.lookup(keys[j]) is .Some(redactor) {
-                for s in redactor.active_secrets() {
-                    if !s.is_empty() { combined.push(s.clone()) }
-                }
-            }
-        }
-    }
-    zonda.redact.normalize_secret_list(combined)
 }
 
 fn Front.facts(f: Front) -> Facts {
@@ -622,13 +518,11 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
         .Left_out => f.answer(i, Reply.error(501, "${f.lines[n].group.feature} is not supported in this version")),
         .Blood => {
             if group == "events" { f.subscribe(i, move request); return }
-            if group == "local_media_jobs" || group == "generate" || group == "mask_jobs" { f.ask_media_jobs(i, move request); return }
-            if group == "voice" { f.ask_voice_synth(i, move request); return }
+            if group == "local_media_jobs" || group == "generate" || group == "mask_jobs" || group == "voice" { f.ask_media_jobs(i, move request); return }
             if group == "mcp" { f.ask_tool(i, move request); return }
             if group == "edits" || group == "render" || group == "media" || group == "transcripts" || group == "styles"
                 || (group == "skills" && request.path == "/v1/skills/toggle") {
-                let writes = f.lines[n].group.writes(request.method, request.path)
-                f.edit(i, move request, writes)
+                f.edit(i, move request)
                 return
             }
             // Reloading plugins or skills for a project settles the folder its later jobs use.
@@ -651,33 +545,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 .AgentInstall => f.agent_install_jobs.push(move job),
             }
         }
-        .Rust => f.to_rust(i, move request),
     }
-}
-
-/// Sends client `i`'s request to the Rust daemon when its turn comes.
-fn Front.to_rust(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
-    let path = request.path.clone()
-    let project = named_project(request)
-    // Reading takes a turn too: the Rust daemon looks at all of a project's files when it
-    // does, and must not find Blood halfway through a change.
-    f.clients[i].writes = match find_route(f.lines, path) { .Some(n) => f.lines[n].group.writes(request.method, path), .None => true }
-    f.clients[i].everywhere = project == "" && f.clients[i].writes
-    f.clients[i].refreshes_secrets = path == "/v1/secrets/set" || path == "/v1/secrets/delete"
-    f.clients[i].scrub_response = should_scrub_chat_response(path) || f.clients[i].media_project != ""
-    f.clients[i].scrub_path = if f.clients[i].scrub_response { path.clone() } else { "" }
-    if path == "/v1/chats/start" || f.clients[i].scrub_response {
-        f.enqueue_secret_refresh()
-    }
-    if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
-    f.clients[i].request = .Some(move request)
-    if project == "" { f.place(i, "") } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
-}
-
-/// The same for a request that waited for a worker's answer.
-fn Front.to_rust_waiting(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
-    f.to_rust(i, move request)
 }
 
 /// A worker finished something for a client, who may be gone by now.
@@ -719,16 +587,10 @@ fn Front.finished(
             f.media_planned(i, plan)
             f.settle(i)
         }
-        .Voice_planned { who, plan } => {
-            let .Some(i) = f.find(who) else { return }
-            f.voice_planned(i, plan)
-            f.settle(i)
-        }
         .Job_progress { number, value } => f.job_progressed(number, value),
         .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
-        .Expect { project, revision } => f.expect_notice(project, revision),
         .Edited { done: ended } => f.edited(move ended),
-        .Sorted { who, request, sorted } => f.sorted(who, move request, move sorted),
+        .Sorted { who, request, sorted } => f.sorted(who, move request, move sorted, cancel),
         .ExportStart { who, plan } => f.export_started(who, move plan, cancel),
         .ExportList { who, project_dir } => f.export_list(who, project_dir),
         .ExportGet { who, project_dir, job_id } => f.export_get(who, project_dir, job_id),
@@ -740,189 +602,12 @@ fn Front.finished(
         .ExportFinished { project_dir, job_id, outcome } => {
             f.export_finished(project_dir, job_id, move outcome, cancel)
         }
-        .ChatEvent { project, event } => f.show_chat_event(project, event),
+        .ChatEvent { project, event } => f.show_event(project, event),
         .ChatTurn { project, change } => {
             let n = (f.chat_turns.remove(project) ?? 0) + change
             if n != 0 { f.chat_turns.insert(project, n) }
         }
-        .Tooled { who, reply } => {
-            let .Some(i) = f.find(who) else { return }
-            if f.clients[i].mcp is .Delete { project_dir } && tool_succeeded(reply) { f.forget_project(project_dir) }
-            f.end_turn(i)
-            if f.clients[i].stage is .Abandoned { f.free(i); return }
-            f.clients[i].up = Upstream {}
-            f.answer(i, f.minded(i, move reply))
-            f.settle(i)
-        }
         .ChatsEnded => f.chats_ended = true,
-    }
-}
-
-/// Ends client `i`'s place in its project's queue and starts whoever it held up.
-fn Front.end_turn(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    let everywhere = f.clients[i].everywhere
-    if f.clients[i].edits || (f.clients[i].project == "" && !everywhere) { return }
-    f.note_rust_done(i)
-    f.clients[i].everywhere = false
-    let project = std.mem.replace(mut f.clients[i].project, "")
-    f.start(if everywhere { f.turns.leave_everywhere(f.name(i)) } else { f.turns.leave(project, f.name(i)) })
-}
-
-/// Sends client `i`'s request to the Rust daemon, on a connection of its own.
-fn Front.pass_on(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    f.guard_delete(i)
-    let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
-    if request.path == MCP_PATH && !is_plain_tool_call(f.clients[i].agent, request.body.view_of()) {
-        // The task has the connection; to us it is one that is up and has sent everything.
-        f.clients[i].up = Upstream { connected: true }
-        f.clients[i].stage = .Passed
-        f.clients[i].chats = true
-        f.chat_jobs.push(.Tool { who: f.name(i), token: f.clients[i].agent.clone(), request: move request })
-        return
-    }
-    let .Some((fd, connected)) = dial(f.rust) else { f.unreachable(i); return }
-    let tx = std.bytes.Bytes.new()
-    tx.push_str("${request.method_text} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAuthorization: Bearer ${f.token}\r\nConnection: close\r\nContent-Length: ${request.body.len()}\r\n")
-    tx.push_bytes(request.headers.view_of())
-    tx.push_str("\r\n")
-    tx.push_bytes(request.body.view_of())
-    f.clients[i].up = Upstream { fd, connected, tx: move tx }
-    f.clients[i].stage = .Passed
-    if connected { f.send_upstream(i) }
-}
-
-fn Front.unreachable(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    f.end_turn(i)
-    f.answer(i, Reply.error(502, "the Rust daemon did not answer"))
-}
-
-fn Front.send_upstream(mut f: Front, i: u64) needs { std.sys.Net } {
-    while f.clients[i].up.sent < f.clients[i].up.tx.len() {
-        match sockets().write(f.clients[i].up.fd, f.clients[i].up.tx, f.clients[i].up.sent) {
-            .Moved { n } => f.clients[i].up.sent += n,
-            // An answer that comes before the whole request is sent is read all the same.
-            _ => return,
-        }
-    }
-}
-
-fn Front.upstream_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    if !f.clients[i].up.connected {
-        if !dialled(f.clients[i].up.fd) {
-            f.close_upstream(i)
-            f.unreachable(i)
-            f.settle(i)
-            return
-        }
-        f.clients[i].up.connected = true
-    }
-    if e.writable { f.send_upstream(i) }
-    if e.readable || e.hangup || e.error { f.read_upstream(i) }
-    if !(f.clients[i].stage is .Free) { f.settle(i) }
-}
-
-fn Front.close_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    hang_up(mut f.poller, f.clients[i].up.fd)
-    f.clients[i].up = Upstream {}
-}
-
-/// Moves the Rust daemon's answer to client `i` as it arrives, byte for byte,
-/// or buffers and scrubs `/v1/chats/get` and `/v1/chats/list` responses before forwarding.
-fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    if f.clients[i].stage is .Abandoned { f.await_abandoned(i); return }
-    if f.clients[i].scrub_response { f.read_upstream_buffered(i); return }
-    while f.clients[i].conn.tx.len() - f.clients[i].conn.sent < HIGH_WATER {
-        // Drop what is sent, or a long answer to a slow client would pile up whole.
-        if f.clients[i].conn.sent > HIGH_WATER {
-            f.clients[i].conn.tx.consume(f.clients[i].conn.sent)
-            f.clients[i].conn.sent = 0
-        }
-        match receive(f.clients[i].up.fd, mut f.clients[i].conn.tx, READ_SIZE) {
-            .Moved { .. } => {
-                f.clients[i].up.answered = true
-                f.flush(i)
-                if !(f.clients[i].stage is .Passed) { return }
-            }
-            .Blocked => return,
-            .Ended | .Failed => {
-                let answered = f.clients[i].up.answered
-                let refresh = f.clients[i].refreshes_secrets
-                f.clients[i].refreshes_secrets = false
-                f.close_upstream(i)
-                if refresh {
-                    f.enqueue_secret_refresh()
-                }
-                if !answered { f.unreachable(i); return }
-                f.end_turn(i)
-                f.leave(i)
-                return
-            }
-        }
-    }
-}
-
-/// Buffers a full upstream HTTP response for `/v1/chats/get` or `/v1/chats/list`, scrubs all
-/// known user secrets (including active mid-turn secrets) from the JSON body, rewrites
-/// `Content-Length`, and sends the redacted response to client `i`.
-fn Front.read_upstream_buffered(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    loop {
-        match receive(f.clients[i].up.fd, mut f.clients[i].up.rx, READ_SIZE) {
-            .Moved { .. } => {
-                f.clients[i].up.answered = true
-                if f.clients[i].up.rx.len() > MAX_SCRUB_RESPONSE_BYTES {
-                    f.clients[i].scrub_response = false
-                    f.clients[i].scrub_path = ""
-                    f.close_upstream(i)
-                    f.end_turn(i)
-                    f.answer(i, Reply.error(502, "upstream chat response exceeded maximum scrub buffer size"))
-                    return
-                }
-            }
-            .Blocked => return,
-            .Ended | .Failed => {
-                let answered = f.clients[i].up.answered
-                let path = f.clients[i].scrub_path.clone()
-                let raw = std.mem.replace(mut f.clients[i].up.rx, std.bytes.Bytes.new())
-                f.clients[i].scrub_response = false
-                f.clients[i].scrub_path = ""
-                f.close_upstream(i)
-                if !answered { f.unreachable(i); return }
-                if f.clients[i].media_project != "" {
-                    merge_job_lists(raw.view_of(), f.media.store.list(f.clients[i].media_project), f.now.date, mut f.clients[i].conn.tx)
-                    f.end_turn(i)
-                    f.leave(i)
-                    return
-                }
-                if f.clients[i].mcp.changes_answer() {
-                    f.answer_mcp(i, raw.view_of())
-                    f.end_turn(i)
-                    f.leave(i)
-                    return
-                }
-                let secrets = f.all_known_secrets()
-                if secrets.is_empty() {
-                    f.clients[i].conn.tx.push_bytes(raw.view_of())
-                } else {
-                    let scrubbed = scrub_http_chat_response(raw.view_of(), path, secrets)
-                    f.clients[i].conn.tx.push_bytes(scrubbed)
-                }
-                f.end_turn(i)
-                f.leave(i)
-                return
-            }
-        }
-    }
-}
-
-/// Waits for the Rust daemon to be done with a client that left.
-fn Front.await_abandoned(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    let unread = std.bytes.Bytes.new()
-    loop {
-        match receive(f.clients[i].up.fd, mut unread, READ_SIZE) {
-            .Moved { .. } => unread.clear(),
-            .Blocked => return,
-            .Ended | .Failed => { f.end_turn(i); f.free(i); return }
-        }
     }
 }
 
@@ -930,7 +615,6 @@ fn Front.await_abandoned(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll
 
 /// Ends requests and answers that take too long.
 fn Front.tick(mut f: Front) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    f.release_overdue()
     f.end_waiting()
     for i in 0..f.clients.len() {
         if !(f.clients[i].stage is .Asking) && !(f.clients[i].stage is .Leaving) { continue }

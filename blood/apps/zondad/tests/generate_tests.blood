@@ -103,7 +103,7 @@ test "a picture lands in the middle of its page, and shrinks when it is too larg
     assert layer.transform.x == 50.0f32 && layer.transform.y == 25.0f32 && layer.transform.scale_x == 1.0f32
     assert small.label == "Generate & place Smart Media `m` via `test.image`"
     let .Image(result) = small.made else { assert false; return }
-    assert result.job_id == "media-job-local-3" && result.placed == .Some(PlacedLayer { layer_id: "layer-m", deliverable_id: "still", page_id: "page-1" })
+    assert result.job_id == "media-job-3" && result.placed == .Some(PlacedLayer { layer_id: "layer-m", deliverable_id: "still", page_id: "page-1" })
     assert Made.Image(result).at_revision(4) is .Image(after) && after.to_json().ends_with("\"page_id\":\"page-1\",\"revision\":4}")
 
     let large = layer_added(use_media(image_spec(.Some(ImageGenPlacement { deliverable_id: "still", layer_name: .Some("Sky") })), project, picture_media("m", 200, 200), .None, [])?)?
@@ -228,7 +228,7 @@ fn tool_named(id: str, kind: zonda.tools.MediaToolKind) -> zonda.tools.MediaTool
     tool
 }
 
-fn said(plan: Result<MediaPlan, JobError>) -> str { match plan { .Err(e) => "${e.status} ${e.message}", .Ok(.Start(spec)) => spec.tool.id.clone(), .Ok(.Pass_on) => "rust", .Ok(_) => "?" } }
+fn said(plan: Result<MediaPlan, JobError>) -> str { match plan { .Err(e) => "${e.status} ${e.message}", .Ok(.Start(spec)) => spec.tool.id.clone(), .Ok(_) => "?" } }
 
 fn image_with(tool: str) -> ImageGenRequest { ImageGenRequest { prompt: "x", tool_id: .Some(tool.clone()) } }
 fn image_like(asset: str) -> ImageGenRequest { ImageGenRequest { prompt: "x", reference_asset_ids: [asset.clone()] } }
@@ -245,8 +245,8 @@ test "the tool is the asked one, or the only one, or for videos the closest one"
         let image = ImageGenRequest { prompt: "x" }
         let video = VideoGenRequest { prompt: "x" }
         assert said(try plan_image(place, image, settings)).starts_with("400 invalid media tool request: no image_gen media tool is configured")
-        // The built-in video tool is behind HTTP, so the Rust daemon runs it.
-        assert said(try plan_video(place, video, settings)) == "rust"
+        // One for videos is built in.
+        assert said(try plan_video(place, video, settings)) == zonda.tools.builtin_video_gen_starter_manifest()?.id
 
         put_text(std.path.join(config, "plugins/a.json"), tool_named("a.image", .ImageGen).to_json_str())?
         put_text(std.path.join(config, "plugins/b.json"), tool_named("b.video", .VideoGen).to_json_str())?
@@ -260,7 +260,7 @@ test "the tool is the asked one, or the only one, or for videos the closest one"
         assert said(try plan_image(place, image_with("none"), settings)) == "404 media tool `none` not found"
         assert said(try plan_image(place, image_with("b.video"), settings)).contains("specified tool_id does not implement the image_gen capability")
         assert said(try plan_video(place, VideoGenRequest { prompt: "x", tool_id: .Some("a.image") }, settings)).contains("does not implement kind `video_gen`")
-        assert said(try plan_image(JobPlace { project_dir: "${project}-gone" }, image, settings)) == "rust"
+        assert said(try plan_image(JobPlace { project_dir: "${project}-gone" }, image, settings)).starts_with("404 I/O error at ${project}-gone")
     }
 }
 
@@ -305,8 +305,7 @@ test "an agent's words are checked before a job starts, in its own project only"
         assert rpc(call_text("video_gen", "{}"), agent) == refusal("invalid video_gen arguments: missing field `prompt`")
         assert rpc(call_text("run_media_tool", "{\"tool_name\":\"image_gen\",\"args\":{\"x\":1}}"), agent).contains("invalid generate_image arguments: unknown field `x`")
         assert rpc(call_text("generate_image", "{\"prompt\":\"x\",\"project_dir\":\"${other}\"}"), agent) == refusal("MCP session token is scoped strictly to its bound Project directory")
-        // Without a folder of settings only the Rust daemon knows the tools.
-        assert rpc(call_text("generate_image", "{\"prompt\":\"x\"}"), agent) == "rust ${project}"
+        assert rpc(call_text("generate_image", "{\"prompt\":\"x\"}"), agent).contains("AgentHost rejected operation: ")
         std.sys.Fs.make_dir_all(std.path.join(project, "plugins"))?
         put_text(std.path.join(project, "plugins/a.json"), tool_named("a.image", .ImageGen).to_json_str())?
         let settings = PlanSettings { folders: PluginFolders {}, default_config_dir: .Some(td.path().clone()), policy: zonda.tools.HttpEndpointPolicy.strict() }
@@ -344,9 +343,9 @@ test "an agent gets its picture when the job ends, or hears why there is none" {
     provide { std.sys.Host } {
         let listener = any_port()?
         defer { std.sys.Net.close(move listener) ?? () }
-        let picture = ImageGenResult { job_id: "media-job-local-1", tool_id: "t", asset_id: "a", relative_path: "assets/a.png", width: 2, height: 2, sha256: "s", revision: .Some(3) }
+        let picture = ImageGenResult { job_id: "media-job-1", tool_id: "t", asset_id: "a", relative_path: "assets/a.png", width: 2, height: 2, sha256: "s", revision: .Some(3) }
         for (outcome, words) in [
-            (JobOutcome.Succeeded { asset_id: "a", relative_path: "assets/a.png", revision: 3, made: .Image(picture) }, "\"asset_id\":\"a\""),
+            (JobOutcome.Succeeded { asset_id: "a", relative_path: "assets/a.png", made: .Image(picture) }, "\"asset_id\":\"a\""),
             (.Failed { reason: "bad key ${JOB_SECRET}" }, "AgentHost rejected operation: transport error: bad key [REDACTED]"),
             (.Cancelled, "AgentHost rejected operation: invalid media tool request: media job was cancelled"),
         ] {
@@ -374,21 +373,14 @@ test "an agent does not wait for ever" {
     }
 }
 
-test "what an agent's own change came to" {
-    let done = agent_change(b"{\"id\":1,\"result\":{\"isError\":false,\"structuredContent\":{\"revision\":8,\"ops\":[]}}}")?
-    assert done is .Done { revision: 8, replaced: .None }
-    let refused = agent_change(b"{\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"AgentHost rejected operation: no such page\"}]}}")?
-    assert refused is .Refused(e) && e.message == "no such page"
-}
-
 test "a video's result is part of the answer about its job, and of nothing else" {
     let s = JobStore.new()
     let _ = add_job(mut s, "/p", "t0")?
-    let result = VideoGenResult { job_id: "media-job-local-1", asset_id: "a", relative_path: "assets/a.mp4", duration: zonda.time.Ticks.from_seconds(1)?, width: 4, height: 4, frame_rate: zonda.time.FrameRate.new(30, 1)?, has_audio: false }
+    let result = VideoGenResult { job_id: "media-job-1", asset_id: "a", relative_path: "assets/a.mp4", duration: zonda.time.Ticks.from_seconds(1)?, width: 4, height: 4, frame_rate: zonda.time.FrameRate.new(30, 1)?, has_audio: false }
     result.validate()?
     s.keep_video(1, result)
     let record = there(s.finish(1, .Succeeded { asset_id: "a", relative_path: "assets/a.mp4" }, "t1"))?
-    assert job_response(record).contains("\"video_result\":{\"job_id\":\"media-job-local-1\"") && !job_event(record, 1).contains("video_result")
+    assert job_response(record).contains("\"video_result\":{\"job_id\":\"media-job-1\"") && !job_event(record, 1).contains("video_result")
     result.width = 0
     assert (try result.validate()).is_err()
 }
@@ -403,10 +395,11 @@ test "a picture is imported and placed in one change, or not at all" {
         // The deliverable went away while the tool ran.
         let gone = try_job(td.path(), "gone", DRAW, "", "", JOB_SECRET, .Image { placement: .Some(ImageGenPlacement { deliverable_id: "none" }) })?
         assert gone.outcome is .Failed { .. } && gone.assets == 0 && gone.left == 0
-        // An agent's change goes to the MCP server.
-        let agent = try_job(td.path(), "agent", DRAW, "200 OK", "{\"id\":1,\"result\":{\"isError\":false,\"structuredContent\":{\"revision\":8,\"ops\":[]}}}", JOB_SECRET, .Image { placement: .None }, "agent-token")?
-        assert agent.outcome is .Succeeded { revision: 8, .. } && agent.asked.starts_with("POST /v1/mcp ") && agent.asked.contains("Bearer agent-token")
-        let refused = try_job(td.path(), "refused", DRAW, "200 OK", "{\"id\":1,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"AgentHost rejected operation: no\"}]}}", JOB_SECRET, .Image { placement: .None }, "agent-token")?
+        // The change that an agent's job makes is that agent's.
+        let agent = try_job(td.path(), "agent", DRAW, "200 OK", "{\"revision\":8}", JOB_SECRET, .Image { placement: .None }, "agent-token")?
+        assert agent.outcome is .Succeeded { .. } && agent.asked.starts_with("POST /v1/projects/tx ") && agent.asked.contains("\r\nzonda-agent: agent-token\r\n")
+        assert !good.asked.contains("zonda-agent")
+        let refused = try_job(td.path(), "refused", DRAW, "400 Bad Request", "{\"error\":\"no\"}", JOB_SECRET, .Image { placement: .None }, "agent-token")?
         assert refused.outcome == .Failed { reason: "no" } && refused.assets == 0
     }
 }

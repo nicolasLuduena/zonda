@@ -80,9 +80,9 @@ fn list_projects_result(facts: Facts) -> str needs { std.sys.Fs } fails { EditEr
 
 /// `create_project_tool`: creates strictly inside the daemon's default Projects root, registers it
 /// and opens its session. Answers what changed in the project list.
-fn create_project_result(facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>, rust: RustSide, name: str) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn Desk.create_project_result(mut d: Desk, facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>, name: str) -> (str, Change) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let config = effective_config(facts)?
-    // The registry is read and checked before any file is made, as the Rust daemon does.
+    // The registry is read and checked before any file is made.
     let _ = load_project_registry(config)?
     let .Some(root) = facts.projects_dir else { fail EditError.Registry(.MissingHomeDir) }
     let now = zonda.secrets.now_rfc3339()
@@ -91,8 +91,9 @@ fn create_project_result(facts: Facts, lock: view std.sync.Shared<std.sync.Mutex
     let title = s.store.project().title
     let revision = s.store.revision()
     list_opened(lock, config, made, title)?
-    rust.touch(made) ?? ()
     let text = "{\"project_dir\":${quoted(made)},\"revision\":${revision},\"title\":${quoted(title)}}"
+    d.project = made.clone()
+    d.session = .Some(move s)
     (text, Change.project_events(made, [PROJECTS_LIST_UPDATED]))
 }
 
@@ -101,11 +102,11 @@ enum ProjectOpen { Plain, Switch }
 
 /// `open_project_tool` and `switch_project_tool`: opens and registers an existing Project and, for
 /// a switch, asks every UI to move to it.
-fn Desk.open_project_result(mut d: Desk, target: str, check: bool, how: ProjectOpen, facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn Desk.open_project_result(mut d: Desk, target: str, how: ProjectOpen, facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> (str, Change) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let config = effective_config(facts)?
     let _ = load_project_registry(config)?
     let canonical = validate_existing_project_dir_no_symlinks(target)?
-    d.open(canonical, check)?
+    d.open(canonical)?
     let .Some(s) = d.session else { fail not_open() }
     let project = s.store.project()
     let title = project.title.clone()
@@ -125,49 +126,16 @@ fn Desk.open_project_result(mut d: Desk, target: str, check: bool, how: ProjectO
     (text, Change.project_events(d.project, events))
 }
 
-/// Whether the Rust daemon has any finished or running export jobs, read from its answer.
-@derive(std.Json)
-struct ListedExportProgress { state: str }
-@derive(std.Json)
-struct ListedExportJob { progress: ListedExportProgress }
-@derive(std.Json)
-struct ListedExports { jobs: Vec<ListedExportJob> }
-
-fn has_active_export(answer: [u8]) -> bool {
-    let text = std.text.from_utf8_slice(answer) ?? return true
-    let listed = std.json.decode<ListedExports>(text) ?? return true
-    for job in listed.jobs {
-        match job.progress.state { "completed" | "failed" | "cancelled" => (), _ => return true }
-    }
-    false
-}
-
-/// Whether `canonical` has an active export job in the Rust daemon.
-fn has_active_export_job(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let list_body = "{\"project_dir\":${quoted(canonical)}}"
-    let (export_status, export_body) = rust.ask("/v1/exports/list", list_body)?
-    if export_status != 200 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
-    has_active_export(export_body)
-}
-
-/// Whether `canonical` has a running or queued media job in the Rust daemon.
-fn has_active_media_job(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let list_body = "{\"project_dir\":${quoted(canonical)}}"
-    let (job_status, job_body) = rust.ask("/v1/media-jobs/list", list_body)?
-    if job_status != 200 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
-    has_running_job(job_body)
-}
-
 /// Whether any live or connecting filtered WebSocket feed follows `canonical` (`Front.feeds`).
 fn has_active_ws_subscriber(ws_subscribers: Vec<str>, canonical: str) -> bool {
     ws_subscribers.contains(canonical)
 }
 
-/// Why nobody may delete `canonical` now, or `None`: the work both daemons do in it, in the order
+/// Why nobody may delete `canonical` now, or `None`: the work done in it, in the order
 /// of `delete_project_tool`. A chat is looked for before this, by [[begin_delete]].
-fn work_in_project(facts: Facts, rust: RustSide, chats: std.sync.Mutex<Chats>, canonical: str) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
-    if facts.has_export || has_active_export_job(rust, canonical)? { return .Some("project has an active export job") }
-    if facts.has_media_job || has_active_media_job(rust, canonical)? { return .Some("project has an active media job") }
+fn work_in_project(facts: Facts, chats: std.sync.Mutex<Chats>, canonical: str) -> Option<str> {
+    if facts.has_export { return .Some("project has an active export job") }
+    if facts.has_media_job { return .Some("project has an active media job") }
     let token = chats.with { mut c => c.has_active_mcp_token(canonical) }
     if token { return .Some("project has an active MCP session token") }
     if has_active_ws_subscriber(facts.ws_subscribers, canonical) { return .Some("project is currently open in a connected WebSocket client session") }
@@ -183,9 +151,9 @@ fn Desk.delete_project_result(
     chats: std.sync.Mutex<Chats>,
     target: str,
     confirm_title: str,
-) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
+) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { EditError } {
     let canonical = validate_existing_project_dir_no_symlinks(target)?
-    if canonical != d.project { fail EditError.NotOurs { reason: "the project moved while the request waited" } }
+    if canonical != d.project { fail EditError.Busy { reason: "the project moved while the request waited" } }
     let config = effective_config(facts)?
     let registry = load_project_registry(config)?
     let .Some(entry) = registry_find_by_path(registry, canonical) else {
@@ -196,7 +164,7 @@ fn Desk.delete_project_result(
     }
     if begin_delete(chats, canonical) is .Some(reason) { fail project_in_use(canonical, reason) }
     let moved = try {
-        if work_in_project(facts, d.rust, chats, canonical)? is .Some(reason) { fail project_in_use(canonical, reason) }
+        if work_in_project(facts, chats, canonical) is .Some(reason) { fail project_in_use(canonical, reason) }
         trash_registered_project(config, canonical, confirm_title, lock)?
     }
     end_delete(chats, canonical, moved is .Ok(_))

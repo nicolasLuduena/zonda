@@ -1,8 +1,6 @@
 /// What a request for a job may contain, checked before anything runs.
 namespace zondad
 
-const MAX_JOB_REQUEST_DEPTH: u64 = 64
-
 /// Placeholders only the daemon fills in. A caller who could set one would choose the files a
 /// program reads and writes.
 pub fn is_reserved_job_param(key: str) -> bool {
@@ -22,79 +20,42 @@ pub struct MediaJobStartRequest {
     pub config_dir: Option<str> = .None,
 }
 
-/// Reads the body of `/start`. It takes only what the Rust daemon takes; who gets a failure
-/// passes the request on there, so the reason does not matter.
-pub fn decode_job_start(body: [u8]) -> MediaJobStartRequest fails { zonda.doc.DocError } {
-    let r = job_reader(body)?
-    let project_dir: Option<str> = .None
-    let tool_id: Option<str> = .None
-    let out = MediaJobStartRequest { project_dir: "", tool_id: "", params: Map.new() }
-    let seen: Vec<str> = []
-    r.begin_object()?
-    while r.next_key(seen.is_empty())? is .Some(key) {
-        if seen.contains(key) { fail zonda.doc.malformed(.Data, "duplicate field `${key}`") }
-        match key {
-            "project_dir" => project_dir = .Some(r.read_str()?),
-            "tool_id" => tool_id = .Some(r.read_str()?),
-            "params" => {
-                r.begin_object()?
-                let first = true
-                while r.next_key(first)? is .Some(name) {
-                    first = false
-                    let raw = r.read_canonical_value()?
-                    let value = std.json.Value.parse(raw) ?? fail zonda.doc.malformed(.Syntax, "invalid value")
-                    out.params.insert(name, value)
-                }
-            }
-            "media_id" => out.media_id = read_optional_str(mut r)?,
-            "config_dir" => out.config_dir = read_optional_str(mut r)?,
-            _ => fail zonda.doc.malformed(.Data, "unknown field `${key}`"),
+/// Reads the body of `/start`.
+pub fn decode_job_start(body: [u8]) -> MediaJobStartRequest fails { EditError } {
+    let text = bounded_text(body)?
+    try {
+        let fields = raw_fields(text, ["project_dir", "tool_id", "params", "media_id", "config_dir"], ["project_dir", "tool_id"])?
+        MediaJobStartRequest {
+            project_dir: text_field(fields, "project_dir")?, tool_id: text_field(fields, "tool_id")?, params: read_job_params(fields.get_cloned("params") ?? "{}")?,
+            media_id: text_field_if_any(fields, "media_id")?, config_dir: text_field_if_any(fields, "config_dir")?,
         }
-        seen.push(key)
+    } catch { e => fail bad_json(e) }
+}
+
+/// The parameters for a tool, from a JSON object.
+fn read_job_params(raw: str) -> Map<str, std.json.Value> fails { zonda.doc.DocError } {
+    if !raw.starts_with("{") { fail malformed_body("invalid type: ${serde_kind(raw)}, expected a map") }
+    let out: Map<str, std.json.Value> = Map.new()
+    let r = zonda.doc.JsonReader.new(raw)
+    r.begin_object()?
+    let first = true
+    while r.next_key(first)? is .Some(name) {
+        first = false
+        let value = std.json.Value.parse(r.read_canonical_value()?) ?? fail zonda.doc.malformed(.Syntax, "invalid value")
+        out.insert(name, value)
     }
-    r.expect_eof()?
-    let .Some(dir) = project_dir else { fail zonda.doc.malformed(.Data, "missing field `project_dir`") }
-    let .Some(id) = tool_id else { fail zonda.doc.malformed(.Data, "missing field `tool_id`") }
-    out.project_dir = dir
-    out.tool_id = id
     out
 }
 
 /// Reads a body of whole strings: `project_dir` for `/list`, also `job_id` for `/get` and `/cancel`.
-pub fn decode_job_ref(body: [u8], with_id: bool) -> (str, str) fails { zonda.doc.DocError } {
-    let r = job_reader(body)?
-    let project_dir: Option<str> = .None
-    let job_id: Option<str> = .None
-    let first = true
-    r.begin_object()?
-    while r.next_key(first)? is .Some(key) {
-        first = false
-        if key == "project_dir" && project_dir is .None {
-            project_dir = .Some(r.read_str()?)
-        } else if with_id && key == "job_id" && job_id is .None {
-            job_id = .Some(r.read_str()?)
-        } else {
-            fail zonda.doc.malformed(.Data, "unknown field `${key}`")
-        }
-    }
-    r.expect_eof()?
-    let .Some(dir) = project_dir else { fail zonda.doc.malformed(.Data, "missing field `project_dir`") }
-    if with_id && job_id is .None { fail zonda.doc.malformed(.Data, "missing field `job_id`") }
-    (dir, job_id ?? "")
+pub fn decode_job_ref(body: [u8], with_id: bool) -> (str, str) fails { EditError } {
+    let names: Vec<str> = if with_id { ["project_dir", "job_id"] } else { ["project_dir"] }
+    let read = read_edit_body(body, names, [])?
+    (read.texts.get_cloned("project_dir") ?? "", read.texts.get_cloned("job_id") ?? "")
 }
 
-fn job_reader(body: [u8]) -> zonda.doc.JsonReader fails { zonda.doc.DocError } {
-    if !zonda.doc.check_json_depth(body, MAX_JOB_REQUEST_DEPTH) { fail .NestingTooDeep { max_depth: MAX_JOB_REQUEST_DEPTH } }
-    let text = std.text.from_utf8_slice(body) ?? fail zonda.doc.malformed(.Syntax, "invalid UTF-8")
-    zonda.doc.JsonReader.new(text)
-}
-
-fn read_optional_str(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
-    if r.peek() is .Some('n') { let _ = r.read_canonical_value()?; return .None }
-    .Some(r.read_str()?)
-}
-
-/// Checks a request for `tool` before anything runs, in the Rust daemon's order.
+/// Checks a request for `tool` before anything runs, in the order of
+/// `validate_generic_start_request` of `crates/zondad/src/media_job.rs`.
 pub fn validate_generic_start(tool: zonda.tools.MediaToolManifest, params: Map<str, std.json.Value>, policy: zonda.tools.HttpEndpointPolicy) fails { JobError } {
     if tool.kind is .AudioSynth {
         fail invalid_job("AudioSynth Media Tools must be invoked via /v1/media-tools/audio-synth (or MCP audio_synth)")

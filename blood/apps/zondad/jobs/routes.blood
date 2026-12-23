@@ -1,17 +1,13 @@
 /// Media jobs as the event loop sees them: it keeps the records, answers the routes and sends the
-/// events. Jobs of the Rust daemon show up in the same lists.
+/// events.
 namespace zondad
 
 pub fn local_media_jobs() -> Group {
     Group {
         name: "local_media_jobs",
         paths: [MEDIA_START_PATH, MEDIA_LIST_PATH, MEDIA_GET_PATH, MEDIA_CANCEL_PATH],
-        reads: [MEDIA_LIST_PATH, MEDIA_GET_PATH],
     }
 }
-
-/// How long an event about a finished job waits for the project's `diff` to pass first.
-const DIFF_WAIT_MS: u64 = 1_000
 
 /// The loop's side of the jobs.
 struct MediaJobs {
@@ -24,16 +20,12 @@ struct MediaJobs {
     waiting: Vec<WaitingAgent> = [],
 }
 
-/// An event that waits in a [[Feed]] until the project's revision `after` went by, or `until_ms`.
-struct HeldEvent { project: str, after: u64, until_ms: u64, text: str }
-
 /// Hands a request about jobs to a worker that reads the disk for it.
 fn Front.ask_media_jobs(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
-    if !(request.method is .Post) { f.to_rust(i, move request); return }
+    if !(request.method is .Post) { f.answer(i, Reply.only_allows("POST")); return }
     let body = std.bytes.Bytes.new()
     body.push_bytes(request.body.view_of())
     f.jobs.push(Job.Plan_media { who: f.name(i), path: request.path.clone(), body, settings: f.plan_settings() })
-    f.clients[i].request = .Some(move request)
 }
 
 fn Front.plan_settings(f: Front) -> PlanSettings { PlanSettings { folders: f.media.folders.clone(), default_config_dir: f.default_config_dir.clone(), policy: f.http_policy, full: f.media.store.occupied().len() == MAX_ACTIVE_MEDIA_JOBS } }
@@ -44,90 +36,70 @@ fn Front.start_job(mut f: Front, mut spec: MediaJobSpec) -> MediaJobRecord needs
     if f.deleting(spec.project_dir) { fail JobError { status: 409, message: "project `${spec.project_dir}` is being deleted" } }
     f.media.folders.remember(spec.project_dir, spec.config_dir)
     let record = f.media.store.add(mut spec, zonda.secrets.now_rfc3339())?
-    f.follow_job(record.project_dir)
     f.media.queue.push(spec.clone())
-    f.tell_job(record, 0)
+    f.tell_job(record)
     record
 }
 
 /// Carries out what client `i` asked about jobs.
 fn Front.media_planned(mut f: Front, i: u64, plan: MediaPlan) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     match plan {
-        .Pass_on => f.to_rust_waiting(i),
         .Refuse(reply) => f.answer(i, reply),
         .Start(planned) => {
             let spec = planned.clone()
+            // Who asks for a voice waits for the audio ([[Front.job_ended]]).
+            if spec.voice is .Some(_) { spec.caller = f.name(i) }
             let started = try f.start_job(mut spec)
             match started {
+                .Ok(_) if spec.caller != 0 => (),
                 .Ok(record) => f.answer(i, Reply { status: 200, body: job_response(record) }),
                 .Err(e) => f.answer(i, Reply.error(e.status, e.message)),
             }
         }
-        .List { project } => {
-            // The answer of the Rust daemon is completed with our jobs on its way back.
-            if !f.media.store.list(project).is_empty() {
-                f.clients[i].media_project = project.clone()
-                f.clients[i].scrub_response = true
-                f.clients[i].scrub_path = MEDIA_LIST_PATH
-            }
-            f.to_rust_waiting(i)
-        }
+        .List { project } => f.answer(i, Reply { status: 200, body: job_list_response(project, f.media.store.list(project)) }),
         .Get { project, job_id } => match f.media.store.get(project, job_id) {
             .Some(record) => f.answer(i, Reply { status: 200, body: job_response(record) }),
-            .None => f.to_rust_waiting(i),
+            .None => f.answer(i, job_not_found(job_id)),
         },
         .Cancel { project, job_id } => match f.cancel_job(project, job_id) {
             .Some(c) => f.answer(i, Reply { status: 200, body: job_cancel_response(c.record, c.cancelled) }),
-            .None => f.to_rust_waiting(i),
+            .None => f.answer(i, job_not_found(job_id)),
         },
     }
 }
 
-/// Cancels one of our jobs and tells its followers, or answers `None` when it is not ours.
+fn job_not_found(job_id: str) -> Reply { Reply.error(404, "media job `${job_id}` not found") }
+
+/// Cancels a job and tells the followers of its project, or answers `None` when there is none.
 fn Front.cancel_job(mut f: Front, project: str, job_id: str) -> Option<Cancelling> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     let .Some(c) = f.media.store.cancel(project, job_id, zonda.secrets.now_rfc3339()) else { return .None }
     if c.cancelled { f.media.stops.push((c.slot, c.number)) }
-    if c.changed { f.tell_job(c.record, 0) }
+    if c.changed { f.tell_job(c.record) }
     .Some(c)
 }
 
-/// Follows `project` while a job is active there. The Rust daemon knows nothing of our jobs, but it
-/// does not let anyone delete a project that a client follows, even when the request did not come
-/// through us ([[Front.guard_delete]]). Without a connection the job runs all the same.
-fn Front.follow_job(mut f: Front, project: str) needs { std.sys.Net, std.sys.Poll } { let _ = f.open_feed(.Some(project.clone())) }
-
-/// Whether feed `k` stays open without anyone listening.
-fn Front.job_needs_feed(f: Front, k: u64) -> bool { match f.feeds[k].project { .Some(p) => f.media.store.active_in(p), .None => false } }
-
-/// Closes the feeds that only a job kept open.
-fn Front.close_idle_feeds(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
-    for k in 0..f.feeds.len() {
-        if !(f.feeds[k].stage is .Free) && f.feeds[k].followers.is_empty() && !f.job_needs_feed(k) { f.close_feed(k) }
-    }
-}
-
 fn Front.job_progressed(mut f: Front, number: u64, value: f32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    if f.media.store.progress(number, value, zonda.secrets.now_rfc3339()) is .Some(record) { f.tell_job(record, 0) }
+    if f.media.store.progress(number, value, zonda.secrets.now_rfc3339()) is .Some(record) { f.tell_job(record) }
 }
 
 fn Front.job_ended(mut f: Front, number: u64, outcome: JobOutcome, caller: u64 = 0, voice_outcome: Option<VoiceOutcome> = .None) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let revision: u64 = 0
     // The worker knew the secrets of its folder. We also know the ones that were deleted since.
-    let told: JobOutcome = match outcome { .Failed { reason } => .Failed { reason: zonda.secrets.redact_secrets_in_text(reason, secret_forms(f.all_known_secrets())) }, _ => outcome.clone() }
+    let told: JobOutcome = match outcome { .Failed { reason } => .Failed { reason: zonda.secrets.redact_secrets_in_text(reason, secret_forms(f.secret_cache.all_secrets())) }, _ => outcome.clone() }
     let state: MediaJobState = match told {
-        .Succeeded { asset_id, relative_path, revision: after, made } => {
-            revision = after
+        .Succeeded { asset_id, relative_path, made, .. } => {
             if made is .Video(result) { f.media.store.keep_video(number, result) }
             .Succeeded { asset_id: asset_id.clone(), relative_path: relative_path.clone() }
         }
         .Failed { reason } => .Failed { reason: reason.clone() },
         .Cancelled => .Cancelled,
     }
-    if f.media.store.finish(number, state, zonda.secrets.now_rfc3339()) is .Some(record) { f.tell_job(record, revision) }
+    if f.media.store.finish(number, state, zonda.secrets.now_rfc3339()) is .Some(record) { f.tell_job(record) }
     if caller != 0 && f.find(caller) is .Some(i) {
         let reply = match voice_outcome {
+            // An agent hears only of the audio, not of the change that brought it into the project.
+            .Some(.Ok { json }) if f.clients[i].call_id != "" => Reply { status: 200, body: member_of(json, "result") },
             .Some(.Ok { json }) => Reply { status: 200, body: json.clone() },
-            .Some(.Err { status, message }) => Reply.error(status, zonda.secrets.redact_secrets_in_text(message, secret_forms(f.all_known_secrets()))),
+            .Some(.Err { status, message }) => Reply.error(status, zonda.secrets.redact_secrets_in_text(message, secret_forms(f.secret_cache.all_secrets()))),
             .None => Reply.error(500, "audio_synth job terminated without returning a result"),
         }
         f.answer(i, reply)
@@ -135,87 +107,31 @@ fn Front.job_ended(mut f: Front, number: u64, outcome: JobOutcome, caller: u64 =
     }
     // Whoever is told that the job ended finds it ended.
     f.answer_waiting(number, told)
-    f.close_idle_feeds()
+}
+
+/// The JSON of the member `name` of the object `json`.
+fn member_of(json: str, name: str) -> str {
+    let found: Option<str> = try { std.text.from_utf8_slice(std.json.Cursor.new(std.bytes.of_str(json)).field(name)?.raw()?)? }
+    found ?? "null"
 }
 
 /// Stops every job. The workers let go of their programs before the daemon ends.
 fn Front.stop_media_jobs(mut f: Front) { for job in f.media.store.occupied() { f.media.stops.push(job) } }
 
-/// Sends an event about a job to everyone who follows its project. The project's change is news
-/// before the job that made it, so an event with a revision waits for that to pass.
-fn Front.tell_job(mut f: Front, record: MediaJobRecord, after: u64) needs { std.sys.Net, std.sys.Poll } {
+/// Sends an event about a job to everyone who follows its project.
+fn Front.tell_job(mut f: Front, record: MediaJobRecord) needs { std.sys.Net, std.sys.Poll } {
     f.media.sequence += 1
-    let text = job_event(record, f.media.sequence)
-    for k in 0..f.feeds.len() {
-        if !(f.feeds[k].stage is .Live) || !follows(f.feeds[k].project, record.project_dir) { continue }
-        f.feeds[k].held.push(HeldEvent { project: record.project_dir.clone(), after, until_ms: f.now.ms + DIFF_WAIT_MS, text: text.clone() })
-        f.feeds[k].release_held(f.now.ms)
-        f.pump_followers(k)
-    }
+    f.show_event(record.project_dir, job_event(record, f.media.sequence))
 }
 
-fn follows(feed: Option<str>, project: str) -> bool { match feed { .Some(p) => p == project, .None => true } }
-
-/// Moves held events into the feed, oldest first, up to one that still has to wait.
-fn Feed.release_held(mut d: Feed, now_ms: u64) {
-    let rest: Vec<HeldEvent> = []
-    let held = std.mem.take(mut d.held)
-    for event in move held {
-        let passed = (d.seen.lookup(event.project) ?? 0) >= event.after || now_ms >= event.until_ms
-        if passed && rest.is_empty() { d.ring.push(text_frame(event.text)) } else { rest.push(event) }
-    }
-    d.held = rest
-}
-
-/// Sends events that waited long enough. The diff may have passed before the feed was opened.
-fn Front.release_overdue(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
-    for k in 0..f.feeds.len() {
-        if f.feeds[k].held.is_empty() { continue }
-        f.feeds[k].release_held(f.now.ms)
-        f.pump_followers(k)
-    }
-}
-
-fn Front.pump_followers(mut f: Front, k: u64) needs { std.sys.Net, std.sys.Poll } {
-    let followers = f.feeds[k].followers.clone()
-    for i in followers {
-        if f.clients[i].stage is .Listening { f.pump(i); f.settle(i) }
-        // The feed goes with its last follower.
-        if f.feeds[k].stage is .Free { return }
-    }
-    f.forget_seen(k)
-}
-
-/// Adds our jobs to the Rust daemon's answer to `/list`, newest first. An answer that is no list
-/// goes on as it came.
-fn merge_job_lists(answer: [u8], ours: Vec<MediaJobRecord>, date: [u8], mut tx: std.bytes.Bytes) {
-    let merged: Option<str> = try merged_job_list(answer, ours)
-    match merged {
-        .Some(body) => Reply { status: 200, body }.write(date, mut tx),
-        .None => tx.push_bytes(answer),
-    }
-}
-
-fn merged_job_list(answer: [u8], ours: Vec<MediaJobRecord>) -> str fails { std.json.Bad, std.Malformed } {
-    merge_jobs(std.json.Cursor.new(ok_body(answer)?), ours)?
-}
-
-/// The Rust daemon's `{project_dir, jobs}` with our jobs in their places.
-fn merge_jobs(list: std.json.Cursor, ours: Vec<MediaJobRecord>) -> str fails { std.json.Bad, std.Malformed } {
-    let project = list.field("project_dir")?.as_str()?
-    let theirs = list.field("jobs")?
+/// The answer to `/list`: the jobs of `project`, newest first.
+fn job_list_response(project: str, jobs: Vec<MediaJobRecord>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("project_dir", project)
     w.key("jobs")
     w.begin_array()
-    let i: u64 = 0
-    while theirs.next_elem()? is .Some(job) {
-        let made = job.field("created_at")?.as_str()?
-        while i < ours.len() && !(std.text.cmp(ours[i].created_at, made) is .Less) { ours[i].write(mut w); i += 1 }
-        w.raw(std.text.from_utf8_slice(job.raw()?)?)?
-    }
-    while i < ours.len() { ours[i].write(mut w); i += 1 }
+    for job in jobs { job.write(mut w) }
     w.end_array()
     w.end_object()
     w.finish()

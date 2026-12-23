@@ -31,17 +31,19 @@ fn plan_typed_start(path: str, body: [u8], settings: PlanSettings) -> MediaPlan 
 // ---- Agents ----
 
 /// Whether `tool` is one of ours that starts a job. `media_tool` is the one inside `run_media_tool`.
-fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || (tool == "run_media_tool" && media_tool == "image_gen") || tool == MATTE_TOOL || tool == INPAINT_TOOL }
+fn starts_job(tool: str, media_tool: str) -> bool { tool == "generate_image" || tool == "video_gen" || (tool == "run_media_tool" && (media_tool == "image_gen" || media_tool == "start_media_job")) || tool == MATTE_TOOL || tool == INPAINT_TOOL || tool == VOICE_TOOL }
 
 /// Plans the job that an agent's call asks for. A failure is what the agent reads.
 fn plan_agent_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
     if tool == MATTE_TOOL || tool == INPAINT_TOOL { return plan_agent_mask_job(id, tool, args, caller, settings)? }
+    if tool == VOICE_TOOL { return plan_agent_voice_job(id, args, caller, settings)? }
     let asked = args.text("project_dir")?
     let video = tool == "video_gen"
     let allowed: Vec<str> = if video { video_request_fields() } else if tool == "run_media_tool" { ["tool_name", "args"] } else { image_request_fields() }
     allowed.push("project_dir")
     args.only(allowed)?
     let project = canonical_if_there(caller.project(asked)?)
+    if tool == "run_media_tool" && args.needed("tool_name")? == "start_media_job" { return plan_agent_start(id, args.nested()?, project, settings)? }
     let fields = if tool == "run_media_tool" { args.nested()?.fields } else { args.fields.clone() }
     if tool != "run_media_tool" { let _ = fields.remove("project_dir") }
     let place = JobPlace { project_dir: project.clone() }
@@ -57,7 +59,23 @@ fn plan_agent_job(id: str, tool: str, args: ToolArgs, caller: Caller, settings: 
     }
     match move planned {
         .Ok(.Start(spec)) => .Job { id: id.clone(), project, spec, waits: !video },
-        .Ok(_) => .Rust { project },
+        .Ok(_) => fail Failure { message: "no job was planned" },
+        .Err(e) => fail Failure { message: job_refusal(e.message) },
+    }
+}
+
+/// The same for `start_media_job`, which starts any media tool. The agent gets to know the job, whose
+/// change is part of no turn.
+fn plan_agent_start(id: str, args: ToolArgs, project: str, settings: PlanSettings) -> Sorted needs { std.sys.Fs } fails { Failure } {
+    let _ = try { open_job_project(project)? } catch { e => fail Failure { message: job_refusal(e.message) } }
+    let .Some(tool_id) = args.text_if_any("tool_id") else { fail Failure { message: "${HOST_REFUSED}start_media_job requires string `args.tool_id`" } }
+    let raw = args.fields.get_cloned("params") ?? "null"
+    if raw != "null" && !raw.starts_with("{") { fail Failure { message: "${HOST_REFUSED}start_media_job `args.params` must be a JSON object" } }
+    let params = try { read_job_params(if raw == "null" { "{}" } else { raw })? } catch { e => fail Failure { message: "${HOST_REFUSED}${e.message()}" } }
+    let planned = try plan_media_start(MediaJobStartRequest { project_dir: project.clone(), tool_id, params, media_id: args.text_if_any("media_id") }, settings)
+    match move planned {
+        .Ok(.Start(spec)) => .Asked { id: id.clone(), work: .Jobs { plan: .Start(spec) } },
+        .Ok(_) => fail Failure { message: "no job was planned" },
         .Err(e) => fail Failure { message: job_refusal(e.message) },
     }
 }
@@ -82,8 +100,11 @@ fn Front.start_agent_job(mut f: Front, i: u64, id: str, planned: MediaJobSpec, w
     let limit_ms = (match spec.tool.effective_backend() { .Subprocess(cfg) => cfg.timeout_ms, .HttpAsync(cfg) => cfg.timeout_ms }) + IMAGE_GRACE_MS
     let matte = spec.purpose is .Matte { .. }
     let until_ms = if matte { std.u64.MAX } else { f.now.ms + limit_ms }
+    if spec.voice is .Some(_) { spec.caller = f.name(i) }
     let started = try f.start_job(mut spec)
     match started {
+        // [[Front.job_ended]] answers the caller.
+        .Ok(_) if spec.caller != 0 => f.clients[i].call_id = id.clone(),
         .Ok(_) if waits => f.media.waiting.push(WaitingAgent { number: spec.number, who: f.name(i), id: id.clone(), matte, limit_ms, until_ms }),
         .Ok(record) => f.answer(i, tool_answer(id, as_value(job_response(record), false))),
         .Err(e) => f.answer(i, tool_refusal(id, "${HOST_REFUSED}${e.message}")),

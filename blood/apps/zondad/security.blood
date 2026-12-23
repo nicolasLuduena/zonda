@@ -5,17 +5,19 @@ namespace zondad
 
 /// The only path an agent's session token opens.
 pub const MCP_PATH: str = "/v1/mcp"
+/// Names the agent for whom one of our workers asks. Nobody else is listened to about that.
+const AGENT_HEADER: str = "zonda-agent"
 
 /// What the daemon compares a request against. It keeps digests, never the tokens.
 pub struct Gate {
     priv port: u16,
     priv token_sha256: [u8; 32],
-    /// The Rust daemon's own token, which opens nothing here.
-    priv inner_sha256: [u8; 32],
+    /// The token of our own job workers, which nobody else is told.
+    priv worker_sha256: [u8; 32],
 }
 
-pub fn Gate.new(port: u16, token: str, inner: str) -> Gate {
-    Gate { port, token_sha256: std.crypto.sha256(std.bytes.of_str(token)), inner_sha256: std.crypto.sha256(std.bytes.of_str(inner)) }
+pub fn Gate.new(port: u16, token: str, worker: str) -> Gate {
+    Gate { port, token_sha256: std.crypto.sha256(std.bytes.of_str(token)), worker_sha256: std.crypto.sha256(std.bytes.of_str(worker)) }
 }
 
 /// A request turned away: the status and the text of its `error`.
@@ -27,6 +29,9 @@ pub struct Refusal { status: u16, message: str }
 pub enum Sender {
     /// The holder of `daemon.json`'s token.
     Owner,
+    /// One of our own job workers (`jobs/door.blood`), for the agent with that token or for the
+    /// user (`""`).
+    Worker { agent: str },
     /// Someone with another well-formed token on [[MCP_PATH]]. Whether an agent has it is looked up
     /// later ([[Chats.caller]]).
     Agent { token: str },
@@ -60,11 +65,15 @@ fn Gate.check_token(g: Gate, head: [u8]) -> Sender fails { Refusal } {
     // Digests have one length, so the comparison says nothing about how long the real token is.
     let digest = std.crypto.sha256(std.bytes.of_str(token))
     if std.crypto.ct_eq(digest, g.token_sha256) { return .Owner }
-    if path_of(head) == MCP_PATH && is_token(token) && !std.crypto.ct_eq(digest, g.inner_sha256) { return .Agent { token: "${token}" } }
+    if std.crypto.ct_eq(digest, g.worker_sha256) {
+        let whose = values(head, AGENT_HEADER)
+        return .Worker { agent: if whose.is_empty() { "" } else { visible(whose[0]) ?? "" } }
+    }
+    if path_of(head) == MCP_PATH && is_token(token) { return .Agent { token: "${token}" } }
     fail refused(401, "invalid bearer token")
 }
 
-/// Whether `token` has the form of the tokens both daemons make: 64 lowercase hex digits.
+/// Whether `token` has the form of the tokens the daemon makes: 64 lowercase hex digits.
 pub fn is_token(token: str) -> bool { token.len() == 64 && std.enc.is_lower_hex(token) }
 
 fn refused(status: u16, message: str) -> Refusal { Refusal { status, message: message.clone() } }

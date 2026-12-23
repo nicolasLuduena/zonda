@@ -1,7 +1,6 @@
 /// Works out what a request for a cutout or for an edit inside a mask comes down to, before
 /// anything runs, in the order of `start_matte_segment_job_for_state` and
-/// `start_inpaint_job_for_state` of `crates/zondad/src/server.rs`. Tools behind HTTP, and projects
-/// that do not open, are left to the Rust daemon ([[open_job_site]]).
+/// `start_inpaint_job_for_state` of `crates/zondad/src/server.rs`.
 namespace zondad
 
 /// How many uploaded masks are decoded at once. Each may take [[zonda.mask.MAX_IMAGE_DECODE_ALLOC_BYTES]].
@@ -51,13 +50,12 @@ fn tool_of_kind(asked: Option<str>, tools: Vec<InstalledTool>, kind: zonda.tools
     tool
 }
 
-/// Fails for a request that is ours to refuse.
+/// Plans a job that cuts out a picture.
 fn plan_matte(place: JobPlace, request: zonda.mask.MatteSegmentRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
     try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message() } }
-    for path in [place.project_dir.clone(), (place.config_dir ?? place.project_dir).clone()] { try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail job_doc_error(e) } }
-    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    place.check()?
+    let site = open_job_site(place, settings)?
     let tool = tool_of_kind(request.tool_id, site.tools, .MatteSegment, "selected media tool does not support matte_segment", "no matte_segment media tool is configured")?
-    if !site.takes(tool) { return .Pass_on }
     let (source_asset_id, source, layer_target) = try { zonda.mask.resolve_matte_segment_target(site.project_dir, site.project, request)? } catch { e => fail job_mask_error(e) }
     try { tool.validate_with_policy(settings.policy)? } catch { e => fail JobError { status: 400, message: e.message() } }
 
@@ -72,7 +70,7 @@ fn plan_matte(place: JobPlace, request: zonda.mask.MatteSegmentRequest, settings
     params.insert("hint_json", text_param(hint))
     .Start(MediaJobSpec {
         project_dir: site.project_dir, config_dir: site.config_dir, tool, params, recorded: .Some(recorded), media_id: .Some(source_asset_id.clone()), media_path: .Some(source),
-        purpose: .Matte { plan: zonda.mask.MatteSegmentJobPlan { source_asset_id, apply_mode: request.apply_mode, layer_target } },
+        policy: settings.policy, purpose: .Matte { plan: zonda.mask.MatteSegmentJobPlan { source_asset_id, apply_mode: request.apply_mode, layer_target } },
     })
 }
 
@@ -80,9 +78,8 @@ fn plan_matte(place: JobPlace, request: zonda.mask.MatteSegmentRequest, settings
 fn plan_inpaint(place: JobPlace, request: zonda.mask.InpaintEditRequest, settings: PlanSettings) -> MediaPlan needs { std.sys.Fs } fails { JobError } {
     // For agents even a path that leads out of its folder is only one more bad request here.
     try { request.validate()? } catch { e => fail JobError { status: 400, message: e.message(), to_agent: "${HOST_REFUSED}${e.message()}" } }
-    let .Some(site) = open_job_site(place, settings) else { return .Pass_on }
+    let site = open_job_site(place, settings)?
     let tool = tool_of_kind(request.tool_id, site.tools, .InpaintEdit, "selected media tool is not an inpaint_edit tool", "no inpaint_edit media tool plugin is registered")?
-    if !site.takes(tool) { return .Pass_on }
     let target = try { zonda.mask.resolve_inpaint_target_metadata(site.project_dir, site.project, request)? } catch { e => fail job_mask_error(e) }
 
     let mode = request.effective_mode()
@@ -97,7 +94,7 @@ fn plan_inpaint(place: JobPlace, request: zonda.mask.InpaintEditRequest, setting
     params.insert(zonda.mask.PARAM_SEED.clone(), if request.seed is .Some(n) { number_param("${n}") } else { std.json.Value.Null })
     .Start(MediaJobSpec {
         project_dir: site.project_dir, config_dir: site.config_dir, tool, params, recorded: .Some(recorded), media_id: .Some(target.source_asset_id), media_path: .Some(target.source_image_path),
-        purpose: .Inpaint { job: InpaintJob { mode, apply_mode: request.apply_mode, mask: request.mask.clone(), layer: target.layer_target } },
+        policy: settings.policy, purpose: .Inpaint { job: InpaintJob { mode, apply_mode: request.apply_mode, mask: request.mask.clone(), layer: target.layer_target } },
     })
 }
 

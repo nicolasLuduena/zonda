@@ -13,7 +13,6 @@ pub struct VoiceSynthJobSpec {
 pub struct AudioSynthCommitted {
     pub asset_id: str
     pub relative_path: str
-    pub revision: u64
     pub response_json: str
 }
 
@@ -56,7 +55,7 @@ pub fn import_and_commit_audio_synth_artifact(
     voice: VoiceSynthJobSpec,
     artifact: str,
     redactions: Vec<str>,
-    own: RustSide,
+    own: OwnDoor,
     commit_lock: std.sync.Channel<()>,
 ) -> AudioSynthCommitted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { VoiceError } {
     let ext = match file_extension(artifact) {
@@ -134,18 +133,12 @@ pub fn import_and_commit_audio_synth_artifact(
         }
     }
 
-    let committed = send_voice_tx(built.body, own)
+    let committed = send_voice_tx(built.body, spec.agent, own)
     let tx_out = match committed {
-        .Done { outcome, replaced } => VoiceTxOutcome {
-            base_revision: outcome.base_revision,
-            revision: restore_provenance(
-                spec.project_dir,
-                provenance_changes(built.read, replaced ?? built.read),
-                outcome.revision,
-                own,
-            ),
-            diff_raw_json: outcome.diff_raw_json,
-        },
+        .Done { outcome, replaced } => {
+            restore_provenance(spec.project_dir, provenance_changes(built.read, replaced ?? built.read), own)
+            outcome
+        }
         .Refused(err) => {
             discard_job_file(created)
             fail err
@@ -153,7 +146,7 @@ pub fn import_and_commit_audio_synth_artifact(
         .Lost { reason } => recover_lost_voice_commit(spec, imported, built.entry, reason, own)?,
     }
 
-    let job_id = "${LOCAL_JOB_ID_PREFIX}${spec.number}"
+    let job_id = job_id_of(spec.number)
     let result = AudioSynthResult {
         job_id,
         tool_id: spec.tool.id.clone(),
@@ -178,7 +171,6 @@ pub fn import_and_commit_audio_synth_artifact(
     AudioSynthCommitted {
         asset_id: imported.id,
         relative_path: imported.asset_path,
-        revision: tx_out.revision,
         response_json,
     }
 }
@@ -335,11 +327,6 @@ fn build_voice_commit_payload(
         w.finish()
     } catch { pe => fail .Proto(pe) }
 
-    if body.len() > MAX_ASSET_TX_BYTES {
-        fail .InvalidMediaToolRequest {
-            reason: "the project's record of generated media is too large to add to",
-        }
-    }
     VoiceProvenanceBuild { body, placement: placement_meta, read, entry }
 }
 
@@ -350,7 +337,7 @@ fn recover_lost_voice_commit(
     imported: zonda.doc.SmartMedia,
     entry: zonda.tools.MediaProvenanceEntry,
     reason: str,
-    own: RustSide,
+    own: OwnDoor,
 ) -> VoiceTxOutcome needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { VoiceError } {
     let loaded = try zonda.doc.load_project_dir(spec.project_dir)
     let after = match loaded {
@@ -368,22 +355,15 @@ fn recover_lost_voice_commit(
         .Ok(record) => record ?? zonda.tools.MediaProvenanceExt.default(),
         .Err(_) => zonda.tools.MediaProvenanceExt.default(),
     }
-    let final_revision: u64 = if current.entries.lookup(imported.id) == .Some(entry.clone()) {
-        revision
-    } else {
-        restore_provenance(
-            spec.project_dir,
-            [ProvenanceChange { asset_id: imported.id.clone(), entry: .Some(entry.clone()) }],
-            revision,
-            own,
-        )
+    if current.entries.lookup(imported.id) != .Some(entry.clone()) {
+        restore_provenance(spec.project_dir, [ProvenanceChange { asset_id: imported.id.clone(), entry: .Some(entry.clone()) }], own)
     }
-    let base_revision = if final_revision > 0 { final_revision - 1 } else { 0 }
+    let base_revision = if revision > 0 { revision - 1 } else { 0 }
     let label = "Synthesize voiceover `${imported.id}` via `${spec.tool.id}`"
     VoiceTxOutcome {
         base_revision,
-        revision: final_revision,
-        diff_raw_json: voice_lost_diff_json(label, final_revision),
+        revision,
+        diff_raw_json: voice_lost_diff_json(label, revision),
     }
 }
 
@@ -402,12 +382,14 @@ fn voice_lost_diff_json(label: str, revision: u64) -> str {
     w.finish()
 }
 
-/// Has the atomic voiceover transaction carried out through our own `/v1/projects/tx`.
+/// Has the atomic voiceover transaction carried out through our own `/v1/projects/tx`, for the
+/// agent with the token `agent` unless that is `""`.
 fn send_voice_tx(
     body: str,
-    own: RustSide,
+    agent: str,
+    own: OwnDoor,
 ) -> VoiceTxReply needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let sent = try own.post("/v1/projects/tx", body, COMMIT_MS)
+    let sent = try own.post("/v1/projects/tx", body, COMMIT_MS, agent)
     match move sent {
         .Ok((status, answer)) => {
             if status == 200 {

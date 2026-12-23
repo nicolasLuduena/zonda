@@ -126,11 +126,8 @@ priv fn post_request(path: str, json_body: str) -> Request {
     body.push_str(json_body)
     Request {
         method: .Post,
-        method_text: "POST",
-        target: path.clone(),
         path: path.clone(),
         query: "",
-        headers: std.bytes.Bytes.new(),
         socket_key: "",
         body: move body,
     }
@@ -546,11 +543,8 @@ test "answer_chat_settings enforces methods deny_unknown_fields and project path
         // Wrong HTTP method -> 405
         let get_req = Request {
             method: .Get,
-            method_text: "GET",
-            target: "/v1/chats/agent-status",
             path: "/v1/chats/agent-status",
             query: "",
-            headers: std.bytes.Bytes.new(),
             socket_key: "",
             body: std.bytes.Bytes.new(),
         }
@@ -790,133 +784,7 @@ test "installing opencode uses its platform binary and reaches ready" {
     }
 }
 
-test "scrub_ws_event_payload scrubs split secrets across WS frames plus permission and config frames" {
-    let secret = "ws-secret-token-987654"
-    let secrets: Vec<str> = [secret.clone()]
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
-
-    // 1. Secret split across two consecutive WS `agent_event` `message_chunk` frames
-    let f1 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"Hello ws-secret-\"}}"
-    let f2 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"message_chunk\",\"text\":\"token-987654!\"}}"
-    let f3 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":3,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}"
-
-    let out1 = scrub_ws_event_payload(move std.bytes.of_str(f1), secrets, mut redactors)
-    let out2 = scrub_ws_event_payload(move std.bytes.of_str(f2), secrets, mut redactors)
-    let out3 = scrub_ws_event_payload(move std.bytes.of_str(f3), secrets, mut redactors)
-
-    assert redactors.len() == 0
-    let combined = ""
-    for batch in [out1, out2, out3] {
-        for frame in batch {
-            let text = std.text.from_utf8_slice(frame)?
-            assert !text.contains(secret)
-            combined.push(text)
-        }
-    }
-    assert combined.contains("Hello ")
-    assert combined.contains("[REDACTED]!")
-
-    // 2. Permission request WS frame preserves request_id/option_id and redacts metadata
-    let perm_frame = "{\"type\":\"permission_request\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"request\":{\"request_id\":\"req-ws-secret-token-987654\",\"tool_call_id\":\"tc-ws-secret-token-987654\",\"title\":\"Run ws-secret-token-987654\",\"options\":[{\"option_id\":\"opt-ws-secret-token-987654\",\"name\":\"Allow ws-secret-token-987654\",\"kind\":\"allow_once\"}]}}"
-    let perm_out = scrub_ws_event_payload(move std.bytes.of_str(perm_frame), secrets, mut redactors)
-    assert perm_out.len() == 1
-    let perm_text = std.text.from_utf8_slice(perm_out[0])?
-    assert perm_text.contains("\"request_id\":\"req-ws-secret-token-987654\"")
-    assert perm_text.contains("\"option_id\":\"opt-ws-secret-token-987654\"")
-    assert perm_text.contains("\"tool_call_id\":\"tc-[REDACTED]\"")
-    assert perm_text.contains("\"title\":\"Run [REDACTED]\"")
-    assert perm_text.contains("\"name\":\"Allow [REDACTED]\"")
-
-    // 3. ChatSessionConfigUpdated WS frame redacts session_config fields
-    let cfg_frame = "{\"type\":\"chat_session_config_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"session_config\":{\"options\":[{\"id\":\"model\",\"name\":\"Model ws-secret-token-987654\",\"category\":\"model\",\"mechanism\":\"config_option\",\"current_value\":\"v1\",\"options\":[{\"value\":\"v1\",\"name\":\"Choice ws-secret-token-987654\"}]}]},\"preferences\":{\"fallback_permission_policy\":\"ask\"},\"prompt_capabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true}}"
-    let cfg_out = scrub_ws_event_payload(move std.bytes.of_str(cfg_frame), secrets, mut redactors)
-    assert cfg_out.len() == 1
-    let cfg_text = std.text.from_utf8_slice(cfg_out[0])?
-    assert !cfg_text.contains(secret)
-    assert cfg_text.contains("[REDACTED]")
-
-    // 4. Secret rotation mid-stream preserves buffered partial text and scrubs BOTH old & new secrets
-    let rot_redactors: Map<str, ChatStreamRedactor> = Map.new()
-    let s1 = "rot-old-secret-1111"
-    let s2 = "rot-new-secret-2222"
-    let r1 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t2\",\"turn_id\":\"turn2\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"Start rot-old-\"}}"
-    let r2 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t2\",\"turn_id\":\"turn2\",\"sequence\":2,\"event\":{\"event\":\"message_chunk\",\"text\":\"secret-1111 and rot-new-\"}}"
-    let r3 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t2\",\"turn_id\":\"turn2\",\"sequence\":3,\"event\":{\"event\":\"message_chunk\",\"text\":\"secret-2222 end.\"}}"
-    let r4 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t2\",\"turn_id\":\"turn2\",\"sequence\":4,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}"
-
-    let b1 = scrub_ws_event_payload(move std.bytes.of_str(r1), [s1.clone()], mut rot_redactors)
-    // Rotate active secret list from [s1] to [s2] mid-turn!
-    let b2 = scrub_ws_event_payload(move std.bytes.of_str(r2), [s2.clone()], mut rot_redactors)
-    let b3 = scrub_ws_event_payload(move std.bytes.of_str(r3), [s2.clone()], mut rot_redactors)
-    let b4 = scrub_ws_event_payload(move std.bytes.of_str(r4), [s2.clone()], mut rot_redactors)
-
-    let rot_text = ""
-    for batch in [b1, b2, b3, b4] {
-        for frame in batch {
-            let txt = std.text.from_utf8_slice(frame)?
-            assert !txt.contains(s1)
-            assert !txt.contains(s2)
-            let v = std.json.Value.parse(txt)?
-            if v.get_view("event") is .Some(ev) && ev.get_view("text") is .Some(tv) {
-                if tv.as_str() is .Some(chunk) { rot_text.push(chunk) }
-            }
-        }
-    }
-    assert rot_text == "Start [REDACTED] and [REDACTED] end."
-}
-
 // ---- Round-1 Security Review Regression Tests (H1-H3, M1-M5, L3) ----
-
-test "H1: WS scrubber emits strictly monotonic gap-free sequence numbers through turn_completed" {
-    let secret = "secret-token-9999"
-    let secrets: Vec<str> = [secret.clone()]
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
-
-    // Chunk 1: fully held back ("s") -> must emit empty "" at seq 1 (no gap!)
-    // Chunk 2: still fully held back ("ecret-tok") -> must emit empty "" at seq 2 (no gap!)
-    // Chunk 3: completes secret + trailing first letter "s" -> emits "[REDACTED] ok " at seq 3
-    // Chunk 4: thought_chunk with trailing first letter "s" -> emits "think " at seq 4
-    // Chunk 5: turn_completed -> flushes msg tail (seq 5), thought tail (seq 6), turn_completed (seq 7)!
-    let inputs: Vec<str> = [
-        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"s\"}}",
-        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"message_chunk\",\"text\":\"ecret-tok\"}}",
-        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":3,\"event\":{\"event\":\"message_chunk\",\"text\":\"en-9999 ok s\"}}",
-        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":4,\"event\":{\"event\":\"thought_chunk\",\"text\":\"think s\"}}",
-        "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":5,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}",
-    ]
-
-    let seqs: Vec<u64> = []
-    let events: Vec<str> = []
-    let msg_text = ""
-    let thought_text = ""
-    for raw in inputs {
-        let batch = scrub_ws_event_payload(move std.bytes.of_str(raw), secrets, mut redactors)
-        assert !batch.is_empty()
-        for frame in batch {
-            let txt = std.text.from_utf8_slice(frame)?
-            assert !txt.contains(secret)
-            let v = std.json.Value.parse(txt)?
-            let .Some(sv) = v.get_view("sequence") else { assert false; return }
-            let .Some(seq) = sv.as_u64() else { assert false; return }
-            seqs.push(seq)
-            let .Some(ev) = v.get_view("event") else { assert false; return }
-            let .Some(kind_v) = ev.get_view("event") else { assert false; return }
-            let .Some(kind) = kind_v.as_str() else { assert false; return }
-            events.push(kind.clone())
-            if kind == "message_chunk" {
-                if ev.get_view("text") is .Some(tv) && tv.as_str() is .Some(s) { msg_text.push(s) }
-            } else if kind == "thought_chunk" {
-                if ev.get_view("text") is .Some(tv) && tv.as_str() is .Some(s) { thought_text.push(s) }
-            }
-        }
-    }
-
-    assert redactors.len() == 0
-    assert seqs == [1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]
-    assert events[events.len() - 1] == "turn_completed"
-    assert msg_text == "[REDACTED] ok s"
-    assert thought_text == "think s"
-}
 
 test "H2: slow agent-status calls never starve /v1/health Resolve or RefreshSecrets" {
     provide { Machine, std.tasks.PoolTasks } {
@@ -977,7 +845,7 @@ done
                     defer { std.sync.Shared.release_mutex<u8>(move lk) }
                     let pc = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
                     defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                    work(jobs, done, install_lock, lk, mask_turns, pc, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, waker)
+                    work(jobs, done, install_lock, lk, mask_turns, pc, waker)
                 })
             }
             for _ in 0..AGENT_STATUS_WORKERS {
@@ -986,7 +854,7 @@ done
                     defer { std.sync.Shared.release_mutex<u8>(move lk) }
                     let pc = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
                     defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                    work(agent_status_jobs, done, install_lock, lk, mask_turns, pc, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, waker)
+                    work(agent_status_jobs, done, install_lock, lk, mask_turns, pc, waker)
                 })
             }
             workers.push_linear(fork {
@@ -994,7 +862,7 @@ done
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
                 let pc = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                work(agent_install_jobs, done, install_lock, lk, mask_turns, pc, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, waker)
+                work(agent_install_jobs, done, install_lock, lk, mask_turns, pc, waker)
             })
             workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
 
@@ -1011,11 +879,8 @@ done
             // While all 8 slow agent-status calls are blocked, submit /v1/health, Resolve, and RefreshSecrets
             let health_req = Request {
                 method: .Get,
-                method_text: "GET",
-                target: "/v1/health",
                 path: "/v1/health",
                 query: "",
-                headers: std.bytes.Bytes.new(),
                 socket_key: "",
                 body: std.bytes.Bytes.new(),
             }
@@ -1081,25 +946,16 @@ done
     }
 }
 
-test "H3: proxy scrubs /v1/chats/get and /v1/chats/list HTTP responses including chunked encoding and step offsets" {
+test "H3: the answers of /v1/chats/get and /v1/chats/list are scrubbed, and step offsets stay right" {
     let secret = "persisted-secret-xyz99"
     let secrets: Vec<str> = [secret.clone()]
 
     // 1. /v1/chats/get response with completed turn + running turn with partial secret + step offset
     let get_body = "{\"project_dir\":\"/p\",\"thread\":{\"schema_version\":1,\"id\":\"t1\",\"project_dir\":\"/p\",\"profile\":\"mock\",\"title\":\"Chat persisted-secret-xyz99\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"turns\":[{\"turn_id\":\"turn1\",\"turn_index\":0,\"prompt\":\"keep prompt\",\"assistant_text\":\"use persisted-secret-xyz99 ok\",\"thought_text\":\"think persisted-secret-xyz99\",\"error\":\"err persisted-secret-xyz99\",\"status\":\"completed\",\"started_at\":\"2026-01-01T00:00:00Z\",\"steps\":[{\"tool_call_id\":\"tc-persisted-secret-xyz99\",\"title\":\"run persisted-secret-xyz99\",\"kind\":\"exec persisted-secret-xyz99\",\"status\":\"completed\",\"raw_input\":{\"k\":\"persisted-secret-xyz99\"},\"raw_output\":{\"o\":\"persisted-secret-xyz99\"},\"text_offset\":10}]},{\"turn_id\":\"turn2\",\"turn_index\":1,\"prompt\":\"run\",\"assistant_text\":\"live persisted-sec\",\"thought_text\":\"t persisted-sec\",\"status\":\"running\",\"started_at\":\"2026-01-01T00:00:00Z\",\"steps\":[{\"tool_call_id\":\"tc2\",\"title\":\"cmd persisted-sec\",\"status\":\"in_progress\",\"text_offset\":18}]}]},\"live_sequence\":2}"
-    let raw_get = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${get_body.len()}\r\nConnection: close\r\n\r\n$get_body"
-
-    let scrubbed_get = scrub_http_chat_response(std.bytes.of_str(raw_get), "/v1/chats/get", secrets)
-    let get_text = std.text.from_utf8_slice(scrubbed_get)?
+    let get_text = std.text.from_utf8_lossy(scrub_chat_http_body("/v1/chats/get", std.bytes.of_str(get_body), secrets))
     assert !get_text.contains(secret)
     assert !get_text.contains("persisted-sec")
-    let sep = std.bytes.find(scrubbed_get, 0, scrubbed_get.len(), b"\r\n\r\n")
-    assert sep < scrubbed_get.len()
-    let head_str = std.text.from_utf8_slice(scrubbed_get[0..sep])?
-    let body_bytes = scrubbed_get[(sep + 4)..scrubbed_get.len()]
-    assert head_str.contains("Content-Length: ${body_bytes.len()}")
-    let body_str = std.text.from_utf8_slice(body_bytes)?
-    let parsed_get = std.json.Value.parse(body_str)?
+    let parsed_get = std.json.Value.parse(get_text)?
     let .Some(thread_v) = parsed_get.get_view("thread") else { assert false; return }
     assert thread_v.get_view("title") is .Some(tv) && tv.as_str() == .Some("Chat [REDACTED]")
     let .Some(turns_v) = thread_v.get_view("turns") else { assert false; return }
@@ -1116,136 +972,37 @@ test "H3: proxy scrubs /v1/chats/get and /v1/chats/list HTTP responses including
     let .Some(step1) = s1.at_view(0) else { assert false; return }
     assert step1.get_view("text_offset") is .Some(ov1) && ov1.as_u64() == .Some(5u64)
 
-    // 2. /v1/chats/list response with Transfer-Encoding: chunked
+    // 2. /v1/chats/list
     let list_body = "{\"project_dir\":\"/p\",\"threads\":[{\"id\":\"t1\",\"profile\":\"mock\",\"title\":\"List persisted-secret-xyz99\",\"turn_count\":1,\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\"}],\"unreadable\":[{\"id\":\"bad\",\"reason\":\"failed persisted-secret-xyz99\"}],\"more_unreadable\":0}"
-    let chunk1 = "${list_body[0..32]}"
-    let chunk2 = "${list_body[32..list_body.len()]}"
-    let chunk2_hex = ""
-    let n = chunk2.len()
-    let hex_chars = "0123456789abcdef"
-    let rev_hex: Vec<u8> = []
-    while n > 0 {
-        rev_hex.push(hex_chars.byte(n % 16))
-        n = n / 16
-    }
-    let idx = rev_hex.len()
-    while idx > 0 {
-        idx -= 1
-        let ch_b = std.bytes.Bytes.new()
-        ch_b.push_byte(rev_hex[idx])
-        chunk2_hex.push(ch_b.into_str_lossy())
-    }
-    let raw_list = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n$chunk1\r\n$chunk2_hex\r\n$chunk2\r\n0\r\n\r\n"
-
-    let scrubbed_list = scrub_http_chat_response(std.bytes.of_str(raw_list), "/v1/chats/list", secrets)
-    let list_sep = std.bytes.find(scrubbed_list, 0, scrubbed_list.len(), b"\r\n\r\n")
-    assert list_sep < scrubbed_list.len()
-    let list_head = std.text.from_utf8_slice(scrubbed_list[0..list_sep])?
-    let list_out_body = std.text.from_utf8_slice(scrubbed_list[(list_sep + 4)..scrubbed_list.len()])?
-    assert !list_head.contains("Transfer-Encoding")
-    assert list_head.contains("Content-Length: ${list_out_body.len()}")
+    let list_out_body = std.text.from_utf8_lossy(scrub_chat_http_body("/v1/chats/list", std.bytes.of_str(list_body), secrets))
     assert !list_out_body.contains(secret)
     assert list_out_body.contains("List [REDACTED]")
     assert list_out_body.contains("failed [REDACTED]")
 }
 
-test "M1: permission and config WS events union turn active secrets after secret deletion or rotation" {
-    let s_old = "midturn-deleted-secret-42"
-    let s_new = "midturn-rotated-secret-99"
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
-
-    // Start turn with s_old active
-    let start_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"Working...\"}}"
-    let _ = scrub_ws_event_payload(move std.bytes.of_str(start_ev), [s_old.clone()], mut redactors)
-    assert redactors.len() == 1
-
-    // User DELETES s_old mid-turn -> current store secret list is now EMPTY []!
-    let perm_ev = "{\"type\":\"permission_request\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"request\":{\"request_id\":\"req-1\",\"tool_call_id\":\"tc-midturn-deleted-secret-42\",\"title\":\"Deploy midturn-deleted-secret-42\",\"options\":[{\"option_id\":\"opt-1\",\"name\":\"Allow midturn-deleted-secret-42\",\"kind\":\"allow_once\"}]}}"
-    let perm_out = scrub_ws_event_payload(move std.bytes.of_str(perm_ev), [], mut redactors)
-    assert perm_out.len() == 1
-    let perm_txt = std.text.from_utf8_slice(perm_out[0])?
-    assert !perm_txt.contains(s_old)
-    assert perm_txt.contains("\"request_id\":\"req-1\"")
-    assert perm_txt.contains("\"title\":\"Deploy [REDACTED]\"")
-    assert perm_txt.contains("\"name\":\"Allow [REDACTED]\"")
-
-    // User ROTATES store to [s_new] mid-turn -> config event (no turn_id!) must scrub BOTH s_old and s_new!
-    let cfg_ev = "{\"type\":\"chat_session_config_updated\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"session_config\":{\"options\":[{\"id\":\"model\",\"name\":\"Old midturn-deleted-secret-42 New midturn-rotated-secret-99\",\"category\":\"model\",\"mechanism\":\"config_option\",\"current_value\":\"v1\",\"options\":[{\"value\":\"v1\",\"name\":\"Choice\"}]}]},\"preferences\":{\"fallback_permission_policy\":\"ask\"},\"prompt_capabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false}}"
-    let cfg_out = scrub_ws_event_payload(move std.bytes.of_str(cfg_ev), [s_new.clone()], mut redactors)
-    assert cfg_out.len() == 1
-    let cfg_txt = std.text.from_utf8_slice(cfg_out[0])?
-    assert !cfg_txt.contains(s_old)
-    assert !cfg_txt.contains(s_new)
-    assert cfg_txt.contains("Old [REDACTED] New [REDACTED]")
-}
-
 test "M2: streaming tool outputs and titles hold back 19-of-20 partial secrets until completion or turn end" {
-    let secret = "super-secret-token-9"
-    assert secret.len() == 20
-    let partial = "super-secret-token-"
-    assert partial.len() == 19
-    let secrets: Vec<str> = [secret.clone()]
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
+    let redactor = ChatStreamRedactor.new(["super-secret-token-9"])
 
-    // 1. In-progress ToolCallUpdate containing 19 of 20 chars MUST hold back the partial secret
-    let u1 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"title\":\"Cmd KEY=super-secret-token-\",\"status\":\"in_progress\",\"raw_output\":{\"out\":\"KEY=super-secret-token-\"}}}"
-    let out1 = scrub_ws_event_payload(move std.bytes.of_str(u1), secrets, mut redactors)
-    assert out1.len() == 1
-    let txt1 = std.text.from_utf8_slice(out1[0])?
-    assert !txt1.contains(partial)
-    assert txt1.contains("\"title\":\"Cmd KEY=\"")
-    assert txt1.contains("\"out\":\"KEY=\"")
+    // 1. A tool that still runs has shown 19 of the 20 characters: they are held back.
+    let half = std.json.Value.parse("{\"out\":\"KEY=super-secret-token-\"}")?
+    let first = redactor.process(.ToolCallUpdate(zonda.acp.ToolCallUpdate { tool_call_id: "tc1", title: .Some("Cmd KEY=super-secret-token-"), status: .Some(.InProgress), raw_output: .Some(half.clone()) }))
+    assert first == [.ToolCallUpdate(zonda.acp.ToolCallUpdate { tool_call_id: "tc1", title: .Some("Cmd KEY="), status: .Some(.InProgress), raw_output: .Some(std.json.Value.parse("{\"out\":\"KEY=\"}")?) })]
 
-    // 2. Completing update with full 20-char secret redacts cleanly
-    let u2 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"status\":\"completed\",\"raw_output\":{\"out\":\"KEY=super-secret-token-9\"}}}"
-    let out2 = scrub_ws_event_payload(move std.bytes.of_str(u2), secrets, mut redactors)
-    assert out2.len() == 1
-    let txt2 = std.text.from_utf8_slice(out2[0])?
-    assert !txt2.contains(secret)
-    assert txt2.contains("\"out\":\"KEY=[REDACTED]\"")
+    // 2. Its end brings the whole secret, which is taken out, with the title that was held back.
+    let whole = std.json.Value.parse("{\"out\":\"KEY=super-secret-token-9\"}")?
+    let second = redactor.process(.ToolCallUpdate(zonda.acp.ToolCallUpdate { tool_call_id: "tc1", status: .Some(.Completed), raw_output: .Some(whole) }))
+    assert second.len() == 1
+    let .ToolCallUpdate(ended) = second[0] else { assert false; return }
+    assert ended.raw_output == .Some(std.json.Value.parse("{\"out\":\"KEY=[REDACTED]\"}")?)
 
-    // 3. In-progress partial that never completes into a secret flushes cleanly at turn_completed with monotonic sequence
-    let u3 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":3,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc2\",\"status\":\"in_progress\",\"raw_output\":{\"out\":\"KEY=super-secret-token-\"}}}"
-    let out3 = scrub_ws_event_payload(move std.bytes.of_str(u3), secrets, mut redactors)
-    assert out3.len() == 1
-    assert !(std.text.from_utf8_slice(out3[0])?.contains(partial))
-
-    let done_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":4,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}"
-    let out4 = scrub_ws_event_payload(move std.bytes.of_str(done_ev), secrets, mut redactors)
-    assert out4.len() == 2
-    let flushed_v = std.json.Value.parse(std.text.from_utf8_slice(out4[0])?)?
-    let term_v = std.json.Value.parse(std.text.from_utf8_slice(out4[1])?)?
-    assert flushed_v.get_view("sequence") is .Some(sv0) && sv0.as_u64() == .Some(4u64)
-    assert term_v.get_view("sequence") is .Some(sv1) && sv1.as_u64() == .Some(5u64)
-}
-
-test "M3: WS scrubber fails closed on 130-level nested JSON and wire drift including JSON-escaped secrets" {
-    let secret = "deep-nested-secret-777"
-    let esc_secret = "esc\"slash\\secret"
-    let secrets: Vec<str> = [secret.clone(), esc_secret]
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
-
-    // 130-level nested JSON (exceeds std.json.Value parser depth 126)
-    let deep = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"raw_output\":"
-    for _ in 0..130u64 { deep.push("{\"x\":") }
-    deep.push("\"raw=deep-nested-secret-777 esc=esc\\\"slash\\\\secret\"")
-    for _ in 0..130u64 { deep.push("}") }
-    deep.push("}}")
-
-    let out = scrub_ws_event_payload(move std.bytes.of_str(deep), secrets, mut redactors)
-    assert out.len() == 1
-    let out_txt = std.text.from_utf8_slice(out[0])?
-    assert !out_txt.contains(secret)
-    assert !out_txt.contains("esc\\\"slash\\\\secret")
-    assert out_txt.contains("raw=[REDACTED] esc=[REDACTED]")
-
-    // Wire drift (unknown event variant) also fails closed
-    let drift = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"future_event\",\"payload\":\"deep-nested-secret-777\"}}"
-    let drift_out = scrub_ws_event_payload(move std.bytes.of_str(drift), secrets, mut redactors)
-    assert drift_out.len() == 1
-    let drift_txt = std.text.from_utf8_slice(drift_out[0])?
-    assert !drift_txt.contains(secret)
-    assert drift_txt.contains("[REDACTED]")
+    // 3. One that never becomes a secret is shown at the end of the turn, before that end.
+    let third = redactor.process(.ToolCallUpdate(zonda.acp.ToolCallUpdate { tool_call_id: "tc2", status: .Some(.InProgress), raw_output: .Some(half.clone()) }))
+    let .ToolCallUpdate(held) = third[0] else { assert false; return }
+    assert held.raw_output == .Some(std.json.Value.parse("{\"out\":\"KEY=\"}")?)
+    let last = redactor.process(.TurnCompleted { stop_reason: .EndTurn })
+    assert last.len() == 2 && last[1] is .TurnCompleted { .. }
+    let .ToolCallUpdate(shown) = last[0] else { assert false; return }
+    assert shown.tool_call_id == "tc2" && shown.raw_output == .Some(half)
 }
 
 test "M4: SecretCache monotonic generation rejects stale refreshes and preserves last good secrets on transient error" {
@@ -1454,15 +1211,6 @@ test "M5: resolve_chat_attachments, build_prompt_blocks, and try_cautious_auto_a
     }
 }
 
-test "L3: ws_event_type pre-check extracts non-chat types quickly and fails closed on malformed frames" {
-    assert ws_event_type(b"{\"type\":\"diff\",\"project_dir\":\"/p\",\"revision\":42,\"ops\":[]}") == .Some("diff")
-    assert ws_event_type(b"{\"type\":\"agent_event\",\"sequence\":1}") == .Some("agent_event")
-    assert ws_event_type(b"{\"type\":\"permission_request\"}") == .Some("permission_request")
-    assert ws_event_type(b"{\"type\":\"chat_session_config_updated\"}") == .Some("chat_session_config_updated")
-    assert ws_event_type(b"not-valid-json") == .None
-    assert ws_event_type(b"{}") == .None
-}
-
 // ---- Round-2 Security Recheck Regression Tests (N1-N4 + 4-byte tool partial hold) ----
 
 test "N1: concurrent load_project_dir on fresh project without .zonda succeeds without EEXIST failures" {
@@ -1498,117 +1246,24 @@ test "N1: concurrent load_project_dir on fresh project without .zonda succeeds w
     }
 }
 
-test "N2: retired secrets remain scrubbed in /v1/chats/get and WS after turn_completed when deleted mid-turn" {
-    let secret = "midturn-deleted-lifetime-9988"
-    let rotated = "midturn-rotated-lifetime-7766"
-    let cache = SecretCache.new([secret.clone()])
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
-
-    // 1. Turn starts while `secret` is active.
-    let c1 = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"Token is midturn-deleted-lifetime-9988\"}}"
-    let _ = scrub_ws_event_payload(move std.bytes.of_str(c1), cache.all_secrets(), mut redactors)
-    assert redactors.len() == 1
-
-    // 2. Secret is rotated and then deleted mid-turn -> current store secrets becomes empty!
-    let g1 = cache.next_refresh_gen()
-    assert cache.apply(g1, .Loaded { secrets: [rotated.clone()] })
-    let g2 = cache.next_refresh_gen()
-    assert cache.apply(g2, .Loaded { secrets: [] })
-    assert cache.secrets.is_empty()
-    assert cache.retired.contains(secret)
-    assert cache.retired.contains(rotated)
-
-    // 3. Turn finishes -> `redactors` drops the turn's ChatStreamRedactor cleanly.
-    let done_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"turn_completed\",\"stop_reason\":\"end_turn\"}}"
-    let _ = scrub_ws_event_payload(move std.bytes.of_str(done_ev), cache.all_secrets(), mut redactors)
-    assert redactors.len() == 0
-
-    // 4. AFTER turn_completed (redactors empty, store secrets empty), /v1/chats/get STILL redacts both!
-    let get_body = "{\"project_dir\":\"/p\",\"thread\":{\"schema_version\":1,\"id\":\"t1\",\"project_dir\":\"/p\",\"profile\":\"mock\",\"title\":\"Chat midturn-deleted-lifetime-9988\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"turns\":[{\"turn_id\":\"turn1\",\"turn_index\":0,\"prompt\":\"p\",\"assistant_text\":\"leaked midturn-deleted-lifetime-9988 and midturn-rotated-lifetime-7766\",\"status\":\"completed\",\"started_at\":\"2026-01-01T00:00:00Z\",\"steps\":[]}]}}"
-    let raw_get = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${get_body.len()}\r\nConnection: close\r\n\r\n$get_body"
-    let scrubbed = scrub_http_chat_response(std.bytes.of_str(raw_get), "/v1/chats/get", cache.all_secrets())
-    let scrubbed_txt = std.text.from_utf8_slice(scrubbed)?
-    assert !scrubbed_txt.contains(secret)
-    assert !scrubbed_txt.contains(rotated)
-    assert scrubbed_txt.contains("leaked [REDACTED] and [REDACTED]")
-
-    // 5. Subsequent WS event on a brand new turn also redacts the retired secret.
-    let ws_after = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t2\",\"turn_id\":\"turn2\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"old midturn-deleted-lifetime-9988\"}}"
-    let ws_frames = scrub_ws_event_payload(move std.bytes.of_str(ws_after), cache.all_secrets(), mut redactors)
-    let ws_txt = std.text.from_utf8_slice(ws_frames[0])?
-    assert !ws_txt.contains(secret)
-    assert ws_txt.contains("[REDACTED]")
-}
-
-test "N3: /v1/chats/config, prompt, permission, and cancel scrub both 2xx JSON and error responses" {
+test "N3: the answers of config, prompt, permission and cancel are scrubbed, and so are errors" {
     let secret = "n3-http-secret-554433"
-    let secrets: Vec<str> = [secret.clone()]
-
-    // Routing predicate covers all 6 proxied chat HTTP endpoints.
-    for p in [
-        "/v1/chats/get",
-        "/v1/chats/list",
-        "/v1/chats/config",
-        "/v1/chats/prompt",
-        "/v1/chats/permission",
-        "/v1/chats/cancel",
+    for (path, body, left) in [
+        ("/v1/chats/config", "{\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"session_config\":{\"options\":[{\"id\":\"model\",\"name\":\"Model n3-http-secret-554433\",\"description\":\"desc n3-http-secret-554433\",\"category\":\"model\",\"mechanism\":\"config_option\",\"current_value\":\"val-n3-http-secret-554433\",\"options\":[{\"value\":\"val-n3-http-secret-554433\",\"name\":\"Choice n3-http-secret-554433\"}]}]},\"preferences\":{\"model_id\":\"val-n3-http-secret-554433\",\"fallback_permission_policy\":\"ask\"}}", "Model [REDACTED]"),
+        ("/v1/chats/prompt", "{\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn-n3-http-secret-554433\",\"turn_index\":0}", "turn-[REDACTED]"),
+        ("/v1/chats/permission", "{\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"request_id\":\"req-n3-http-secret-554433\",\"answered\":true}", "req-[REDACTED]"),
+        ("/v1/chats/cancel", "{\"project_dir\":\"/p\",\"thread_id\":\"t-n3-http-secret-554433\",\"cancelled\":true}", "t-[REDACTED]"),
     ] {
-        assert should_scrub_chat_response(p)
-    }
-    assert !should_scrub_chat_response("/v1/health")
-
-    // 1. /v1/chats/config 200 OK JSON + 500 JSON error + 500 plain-text stderr error
-    let cfg_ok_body = "{\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"session_config\":{\"options\":[{\"id\":\"model\",\"name\":\"Model n3-http-secret-554433\",\"description\":\"desc n3-http-secret-554433\",\"category\":\"model\",\"mechanism\":\"config_option\",\"current_value\":\"val-n3-http-secret-554433\",\"options\":[{\"value\":\"val-n3-http-secret-554433\",\"name\":\"Choice n3-http-secret-554433\"}]}]},\"preferences\":{\"model_id\":\"val-n3-http-secret-554433\",\"fallback_permission_policy\":\"ask\"},\"prompt_capabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":false}}"
-    let cfg_ok_raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${cfg_ok_body.len()}\r\n\r\n$cfg_ok_body"
-    let cfg_ok_out = std.text.from_utf8_slice(scrub_http_chat_response(std.bytes.of_str(cfg_ok_raw), "/v1/chats/config", secrets))?
-    assert !cfg_ok_out.contains(secret)
-    assert cfg_ok_out.contains("Model [REDACTED]")
-    assert cfg_ok_out.contains("\"category\":\"model\"")
-
-    // 2. /v1/chats/prompt 200 OK JSON + 500 error containing agent stderr secret
-    let prompt_ok_body = "{\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn-n3-http-secret-554433\",\"turn_index\":0}"
-    let prompt_ok_raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${prompt_ok_body.len()}\r\n\r\n$prompt_ok_body"
-    let prompt_ok_out = std.text.from_utf8_slice(scrub_http_chat_response(std.bytes.of_str(prompt_ok_raw), "/v1/chats/prompt", secrets))?
-    assert !prompt_ok_out.contains(secret)
-    assert prompt_ok_out.contains("turn-[REDACTED]")
-
-    // 3. /v1/chats/permission 200 OK JSON + 400/404 error
-    let perm_ok_body = "{\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"request_id\":\"req-n3-http-secret-554433\",\"answered\":true}"
-    let perm_ok_raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${perm_ok_body.len()}\r\n\r\n$perm_ok_body"
-    let perm_ok_out = std.text.from_utf8_slice(scrub_http_chat_response(std.bytes.of_str(perm_ok_raw), "/v1/chats/permission", secrets))?
-    assert !perm_ok_out.contains(secret)
-    assert perm_ok_out.contains("req-[REDACTED]")
-
-    // 4. /v1/chats/cancel 200 OK JSON + 500 error
-    let cancel_ok_body = "{\"project_dir\":\"/p\",\"thread_id\":\"t-n3-http-secret-554433\",\"cancelled\":true}"
-    let cancel_ok_raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${cancel_ok_body.len()}\r\n\r\n$cancel_ok_body"
-    let cancel_ok_out = std.text.from_utf8_slice(scrub_http_chat_response(std.bytes.of_str(cancel_ok_raw), "/v1/chats/cancel", secrets))?
-    assert !cancel_ok_out.contains(secret)
-    assert cancel_ok_out.contains("t-[REDACTED]")
-
-    // Error responses (both JSON `{"error": ...}` and plain-text stderr) across all 4 routes!
-    for route in ["/v1/chats/config", "/v1/chats/prompt", "/v1/chats/permission", "/v1/chats/cancel"] {
-        let err_json = "{\"error\":\"agent exited: stderr=Bearer n3-http-secret-554433\"}"
-        let err_raw = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: ${err_json.len()}\r\n\r\n$err_json"
-        let err_scrubbed = scrub_http_chat_response(std.bytes.of_str(err_raw), route, secrets)
-        let sep = std.bytes.find(err_scrubbed, 0, err_scrubbed.len(), b"\r\n\r\n")
-        assert sep < err_scrubbed.len()
-        let head = std.text.from_utf8_slice(err_scrubbed[0..sep])?
-        let body = std.text.from_utf8_slice(err_scrubbed[(sep + 4)..err_scrubbed.len()])?
-        assert head.starts_with("HTTP/1.1 500 Internal Server Error")
-        assert head.contains("Content-Length: ${body.len()}")
-        assert !body.contains(secret)
-        assert body.contains("Bearer [REDACTED]")
-
-        let plain_err = "agent stderr leaked n3-http-secret-554433"
-        let plain_raw = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: ${plain_err.len()}\r\n\r\n$plain_err"
-        let plain_out = std.text.from_utf8_slice(scrub_http_chat_response(std.bytes.of_str(plain_raw), route, secrets))?
-        assert !plain_out.contains(secret)
-        assert plain_out.contains("[REDACTED]")
+        for n in 0..3u64 {
+            let raw = if n == 0 { "${body}" } else if n == 1 { "{\"error\":\"agent exited: stderr=Bearer n3-http-secret-554433\"}" } else { "agent stderr leaked n3-http-secret-554433" }
+            let kept = if n == 0 { "${left}" } else if n == 1 { "Bearer [REDACTED]" } else { "[REDACTED]" }
+            let clean = std.text.from_utf8_lossy(scrub_chat_http_body(path, std.bytes.of_str(raw), [secret.clone()]))
+            assert !clean.contains(secret) && clean.contains(kept)
+        }
     }
 }
 
-test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshSecrets and redact chat WS and HTTP" {
+test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshSecrets" {
     provide { Machine, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.new_in("/tmp", "zonda-n4-")?
         defer std.test.TempDir.close_quiet(move tmp)
@@ -1644,30 +1299,25 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
             poller,
             listener: -1,
             accepting: false,
-            gate: Gate.new(0, "tok", "inner"),
+            gate: Gate.new(0, "tok", "own"),
             lines,
             pid: 77,
             config_dir: .Some(cfg_dir.clone()),
             default_config_dir: .Some(cfg_dir.clone()),
             agents_dir: .None,
             secret_cache: SecretCache.new([]),
-            port: 0,
-            token: "inner",
             clients: [],
             feeds: [],
-            turns: Turns.new(),
             jobs: [],
             now: http.Now { ms: 0, date: [0u8; 37] },
             stopping: false,
         }
-        assert f.all_known_secrets().is_empty()
+        assert f.secret_cache.all_secrets().is_empty()
 
         let secret = "n4-blood-secret-live-8899"
         let set_ok = false
         let set_enqueued: u64 = 0
         let set_cached = false
-        let ws_txt = ""
-        let http_txt = ""
         let del_ok = false
         let del_enqueued: u64 = 0
         let del_active_empty = false
@@ -1679,7 +1329,7 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
                 defer { std.sync.Shared.release_mutex<u8>(move lk) }
                 let pc = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
                 defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
-                work(jobs, done, install_lock, lk, mask_turns, pc, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, waker)
+                work(jobs, done, install_lock, lk, mask_turns, pc, waker)
             })
             workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
 
@@ -1715,20 +1365,7 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
             }
             set_cached = f.secret_cache.secrets.contains(secret)
 
-            // 2. Subsequent WS event and HTTP /v1/chats/prompt are redacted!
-            let redactors: Map<str, ChatStreamRedactor> = Map.new()
-            let ws_in = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"message_chunk\",\"text\":\"key=$secret\"}}"
-            let ws_out = scrub_ws_event_payload(move std.bytes.of_str(ws_in), f.all_known_secrets(), mut redactors)
-            if !ws_out.is_empty() {
-                ws_txt = std.text.from_utf8_slice(ws_out[0]) ?? ""
-            }
-
-            let http_err = "{\"error\":\"failed with $secret\"}"
-            let http_raw = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: ${http_err.len()}\r\n\r\n$http_err"
-            let http_out = scrub_http_chat_response(std.bytes.of_str(http_raw), "/v1/chats/prompt", f.all_known_secrets())
-            http_txt = std.text.from_utf8_slice(http_out) ?? ""
-
-            // 3. Delete secret via Blood /v1/secrets/delete also triggers RefreshSecrets, and N2 keeps it retired!
+            // 2. Delete secret via Blood /v1/secrets/delete also triggers RefreshSecrets, and N2 keeps it retired!
             let del_req = post_request("/v1/secrets/delete", "{\"key\":\"N4_API_KEY\"}")
             let _ = jobs.send(Job.Answer { who: 2, group: "secrets", request: move del_req, facts })
             if (try done.recv()) is .Ok(ans_del) {
@@ -1746,7 +1383,7 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
                 f.finished(move del_sec_done, cancel)
             }
             del_active_empty = f.secret_cache.secrets.is_empty()
-            del_still_known = f.all_known_secrets().contains(secret)
+            del_still_known = f.secret_cache.all_secrets().contains(secret)
 
             std.sync.Channel.close(jobs)
             std.sync.Channel.close(secret_jobs)
@@ -1755,10 +1392,6 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
         assert set_ok
         assert set_enqueued == 1
         assert set_cached
-        assert !ws_txt.contains(secret)
-        assert ws_txt.contains("key=[REDACTED]")
-        assert !http_txt.contains(secret)
-        assert http_txt.contains("[REDACTED]")
         assert del_ok
         assert del_enqueued == 1
         assert del_active_empty
@@ -1767,19 +1400,12 @@ test "N4: Blood-answered /v1/secrets/set and /v1/secrets/delete trigger RefreshS
 }
 
 test "L: streaming tool partial hold uses 4-byte threshold so normal words are not truncated" {
-    let secrets: Vec<str> = ["hf_token_987654321"]
-    let redactors: Map<str, ChatStreamRedactor> = Map.new()
-
-    // Single-letter suffix "h" (1 byte < 4) in "Search" must NOT be truncated to "Searc".
-    let safe_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":1,\"event\":{\"event\":\"tool_call\",\"tool_call_id\":\"tc1\",\"title\":\"Search\",\"status\":\"in_progress\"}}"
-    let safe_out = scrub_ws_event_payload(move std.bytes.of_str(safe_ev), secrets, mut redactors)
-    let safe_txt = std.text.from_utf8_slice(safe_out[0])?
-    assert safe_txt.contains("\"title\":\"Search\"")
-
-    // A >= 4-byte prefix "hf_t" of "hf_token_987654321" IS still held back.
-    let partial_ev = "{\"type\":\"agent_event\",\"project_dir\":\"/p\",\"thread_id\":\"t1\",\"turn_id\":\"turn1\",\"sequence\":2,\"event\":{\"event\":\"tool_call_update\",\"tool_call_id\":\"tc1\",\"title\":\"Run hf_t\",\"status\":\"in_progress\"}}"
-    let partial_out = scrub_ws_event_payload(move std.bytes.of_str(partial_ev), secrets, mut redactors)
-    let partial_txt = std.text.from_utf8_slice(partial_out[0])?
-    assert !partial_txt.contains("hf_t")
-    assert partial_txt.contains("\"title\":\"Run \"")
+    let redactor = ChatStreamRedactor.new(["hf_token_987654321"])
+    // The one letter "h" at the end of "Search" stays, and the four of "hf_t" are held back.
+    for (title, shown) in [("Search", "Search"), ("Run hf_t", "Run ")] {
+        let step = zonda.acp.ToolCallStep { tool_call_id: "tc1", title: title.clone(), status: .InProgress }
+        let out = redactor.process(.ToolCall(step))
+        let .ToolCall(seen) = out[0] else { assert false; return }
+        assert seen.title == shown
+    }
 }

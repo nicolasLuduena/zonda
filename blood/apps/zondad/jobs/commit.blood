@@ -1,24 +1,16 @@
 /// Brings a finished artifact into its project: copies it into `assets/`, and records it together
 /// with where it came from. The transaction goes through our own front door, so that it takes its
-/// turn with every other edit of either daemon and clients get its `diff` event as usual.
+/// turn with every other edit and clients get its `diff` event as usual.
 namespace zondad
 
-/// The largest transaction either daemon reads.
-const MAX_TX_BYTES: u64 = 1_048_576
-/// Beyond this much recorded provenance our transactions could come to exceed [[MAX_TX_BYTES]].
-/// The Rust daemon does not send its own through a request, so such a project's jobs run there.
-pub const MAX_LOCAL_PROVENANCE_BYTES: u64 = 786_432
-/// The largest change that adds an asset. What it leaves free is for provenance that others record
-/// at the same moment and [[restore_provenance]] has to put back.
-const MAX_ASSET_TX_BYTES: u64 = MAX_TX_BYTES - 131_072
 const COMMIT_MS: u64 = 30_000
 
-struct Committed { asset_id: str, relative_path: str, revision: u64, made: Made }
+struct Committed { asset_id: str, relative_path: str, made: Made }
 
 /// Imports the file at `artifact` as a new asset of the job's project. `commit_lock` holds one
 /// token: a commit rewrites the whole record of provenance, so two at once would lose an entry.
-/// That keeps our own commits apart; [[restore_provenance]] deals with those of the Rust daemon.
-fn commit_artifact(spec: MediaJobSpec, artifact: str, max_bytes: u64, secrets: Vec<str>, own: RustSide, commit_lock: std.sync.Channel<()>) -> Committed needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { JobError } {
+/// That keeps our own commits apart; [[restore_provenance]] deals with the edits of others.
+fn commit_artifact(spec: MediaJobSpec, artifact: str, max_bytes: u64, secrets: Vec<str>, own: OwnDoor, commit_lock: std.sync.Channel<()>) -> Committed needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, media_import.MediaImportFfi } fails { JobError } {
     let checked = check_artifact(spec.tool.kind, artifact, max_bytes)?
     let before = load_job_project(spec.project_dir)?
     let asset_id = new_asset_id(spec.tool.id, before.media)
@@ -37,7 +29,7 @@ fn commit_artifact(spec: MediaJobSpec, artifact: str, max_bytes: u64, secrets: V
         send_commit(spec, media, checked.video, secrets, own)?
     }
     match accepted {
-        .Ok(.Yes { revision, made }) => Committed { asset_id, relative_path: media.asset_path, revision, made },
+        .Ok(.Yes { made }) => Committed { asset_id, relative_path: media.asset_path, made },
         // The asset may be part of the project by now, so its file stays.
         .Ok(.Unknown { reason }) => fail JobError { status: 502, message: reason },
         .Err(e) => { discard_job_file(created); fail e }
@@ -142,7 +134,7 @@ fn asset_slug(tool_id: str) -> str {
 }
 
 enum Accepted {
-    Yes { revision: u64, made: Made },
+    Yes { made: Made },
     /// The answer got lost, and the project does not show the asset.
     Unknown { reason: str },
 }
@@ -151,7 +143,7 @@ enum Accepted {
 const MAX_COMMIT_TRIES: u64 = 5
 
 /// Fails only when the project surely did not change.
-fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<ProbedVideo>, secrets: Vec<str>, own: RustSide) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
+fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<ProbedVideo>, secrets: Vec<str>, own: OwnDoor) -> Accepted needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { JobError } {
     let now = zonda.secrets.now_rfc3339()
     let refused: Option<(str, JobError)> = .None
     let tries: u64 = 0
@@ -161,21 +153,20 @@ fn send_commit(spec: MediaJobSpec, media: zonda.doc.SmartMedia, video: Option<Pr
         let read = provenance_of(project)?
         let placing = use_media(spec, project, media, video, secrets)?
         let body = commit_body(spec, media, read, placing, secrets, now)?
-        if body.len() > MAX_ASSET_TX_BYTES { fail invalid_job("the project's record of generated media is too large to add to") }
         // The same change on the same project would only be refused again.
         if refused is .Some((before, e)) && (body == before || tries == MAX_COMMIT_TRIES) { fail e }
-        let posted = if spec.agent == "" { post_change(body, own) } else { post_agent_change(body, spec.agent, own) }
+        let posted = post_change(body, spec.agent, own)
         tries += 1
         match posted {
             .Done { revision, replaced } => {
-                let last = restore_provenance(spec.project_dir, provenance_changes(read, replaced ?? read), revision, own)
-                return .Yes { revision: last, made: placing.made.at_revision(revision) }
+                restore_provenance(spec.project_dir, provenance_changes(read, replaced ?? read), own)
+                return .Yes { made: placing.made.at_revision(revision) }
             }
             .Refused(e) => refused = .Some((body, e)),
             .Lost { reason } => {
                 // It may have changed the project all the same. The project itself knows.
                 let after = load_job_project(spec.project_dir) ?? return .Unknown { reason }
-                return if after.media.contains(media.id) { .Yes { revision: 0, made: placing.made } } else { .Unknown { reason } }
+                return if after.media.contains(media.id) { .Yes { made: placing.made } } else { .Unknown { reason } }
             }
         }
     }
@@ -190,9 +181,11 @@ enum Posted {
     Lost { reason: str },
 }
 
-/// Has the transaction in `body` carried out for the user.
-fn post_change(body: str, own: RustSide) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let sent = try own.post("/v1/projects/tx", body, COMMIT_MS)
+/// Has the transaction in `body` carried out for the user, or for the agent with the token `agent`,
+/// so that the change is part of its turn in the chat. When that chat is over, the change is still
+/// made: the job was allowed when it started.
+fn post_change(body: str, agent: str, own: OwnDoor) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let sent = try own.post("/v1/projects/tx", body, COMMIT_MS, agent)
     match move sent {
         .Ok((status, answer)) => {
             let c = std.json.Cursor.new(answer)
@@ -203,37 +196,6 @@ fn post_change(body: str, own: RustSide) -> Posted needs { std.sys.Clock, std.sy
         .Err(.Unreached) => .Refused(JobError { status: 503, message: "the daemon is stopping" }),
         .Err(.Lost) => .Lost { reason: "the daemon did not say whether the project changed" },
     }
-}
-
-/// The same for an agent, with its own `token`, so that the change is part of its turn in the chat.
-fn post_agent_change(body: str, token: str, own: RustSide) -> Posted needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
-    let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch_transaction\",\"arguments\":${body}}}"
-    let sent = try RustSide { port: own.port, addr: own.addr, token: token.clone() }.post(MCP_PATH, call, COMMIT_MS)
-    match move sent {
-        // The chat is over, but what it asked for is not. The job was allowed when it started.
-        .Ok((401, _)) => post_change(body, own),
-        .Ok((200, answer)) => agent_change(answer) ?? .Lost { reason: "the answer about the project change makes no sense" },
-        .Ok((status, answer)) => {
-            let reason = std.json.Cursor.new(answer).str_or("error", "") ?? "the project change was refused"
-            if status < 500 { .Refused(JobError { status, message: reason }) } else { .Lost { reason } }
-        }
-        .Err(.Unreached) => .Refused(JobError { status: 503, message: "the daemon is stopping" }),
-        .Err(.Lost) => .Lost { reason: "the daemon did not say whether the project changed" },
-    }
-}
-
-/// What `dispatch_transaction` answered.
-fn agent_change(answer: [u8]) -> Posted fails { std.json.Bad } {
-    let c = std.json.Cursor.new(answer)
-    let .Some(result) = c.opt_field("result")? else {
-        return .Refused(JobError { status: 400, message: c.field("error")?.str_or("message", "")? })
-    }
-    if result.bool_or("isError", false)? {
-        let text = result.field("content")?.index(0)?.field("text")?.as_str()?
-        return .Refused(JobError { status: 400, message: if text.starts_with(HOST_REFUSED) { "${text[HOST_REFUSED.len()..text.len()]}" } else { text } })
-    }
-    let diff = result.field("structuredContent")?
-    .Done { revision: diff.u64_or("revision", 0)?, replaced: try replaced_provenance(diff) }
 }
 
 /// The record of provenance from before the change `diff`.
@@ -280,34 +242,31 @@ const MAX_RESTORES: u64 = 500
 const MAX_FAILED_RESTORES: u64 = 100
 const RESTORE_PAUSE_MS: i64 = 10
 
-/// The Rust daemon can only replace the record of provenance as a whole, and its own jobs may add
-/// to it between our reading and our replacing it. Its answer shows the record we replaced, so
-/// `missed`, the changes we did not know of, are made again on top of what the project holds now.
-/// That can miss something in turn, so it goes on until nothing was. Answers the last revision.
-fn restore_provenance(project_dir: str, missed: Vec<ProvenanceChange>, revision: u64, own: RustSide) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+/// A change can only replace the record of provenance as a whole, and someone may edit it, or undo
+/// an edit of it, between our reading and our replacing it. The answer shows the record we
+/// replaced, so `missed`, the changes we did not know of, are made again on top of what the project
+/// holds now. That can miss something in turn, so it goes on until nothing was.
+fn restore_provenance(project_dir: str, missed: Vec<ProvenanceChange>, own: OwnDoor) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let left = missed.clone()
-    let last = revision
     let failed: u64 = 0
     for _ in 0..MAX_RESTORES {
-        if left.is_empty() { return last }
+        if left.is_empty() { return }
         let tried = try {
             let project = load_job_project(project_dir)?
             let read = provenance_of(project)?
             let record = with_changes(read, left, project)
-            if record == read { return last }
+            if record == read { return }
             let body = tx_body(project_dir, "Keep the record of generated media", [record_command(record)?])?
-            (post_change(body, own), read)
+            (post_change(body, "", own), read)
         }
-        if tried is .Ok((.Done { revision: now, replaced }, read)) {
-            last = now
+        if tried is .Ok((.Done { replaced, .. }, read)) {
             left = provenance_changes(read, replaced ?? read)
         } else {
             failed += 1
-            if failed == MAX_FAILED_RESTORES { return last }
+            if failed == MAX_FAILED_RESTORES { return }
             std.sys.Clock.sleep(std.time.millis(RESTORE_PAUSE_MS))
         }
     }
-    last
 }
 
 fn provenance_of(project: zonda.doc.Project) -> zonda.tools.MediaProvenanceExt fails { JobError } {

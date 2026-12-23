@@ -1,7 +1,7 @@
-// Our jobs and the Rust daemon's record provenance in the same project at the same time.
+// Jobs record provenance while others change the same record at the same time.
 namespace zondad
 
-/// One change to the project as the Rust daemon makes it: alone, on what the disk holds.
+/// One change to the project, made alone and on what the disk holds.
 fn commit_alone(project: str, turn: std.sync.Channel<()>, tx: |zonda.engine.ProjectStore| -> zonda.proto.Transaction) -> str needs { std.sys.Fs } {
     let _ = turn.recv() ?? return ""
     defer { let _ = turn.send(()) }
@@ -13,23 +13,23 @@ fn commit_alone(project: str, turn: std.sync.Channel<()>, tx: |zonda.engine.Proj
     made ?? ""
 }
 
-/// What the end of a job of the Rust daemon does: a new asset and its provenance.
-fn rust_job_ends(project: str, turn: std.sync.Channel<()>, picture: zonda.doc.SmartMedia, id: str) -> bool needs { std.sys.Fs } {
+/// An edit of somebody else: a new asset and its provenance.
+fn other_edit(project: str, turn: std.sync.Channel<()>, picture: zonda.doc.SmartMedia, id: str) -> bool needs { std.sys.Fs } {
     commit_alone(project, turn, |store: zonda.engine.ProjectStore| {
         let media = picture.clone()
         media.id = id.clone()
         let record = provenance_of(store.project()) ?? zonda.tools.MediaProvenanceExt.default()
         record.entries.insert(id.clone(), zonda.tools.MediaProvenanceEntry {
-            asset_id: id.clone(), relative_path: media.asset_path.clone(), tool_id: "rust.tool", tool_kind: .ImageGen, backend_kind: .HttpAsync,
+            asset_id: id.clone(), relative_path: media.asset_path.clone(), tool_id: "other.tool", tool_kind: .ImageGen, backend_kind: .HttpAsync,
             created_at: "2026-01-01T00:00:00Z", sanitized_params: Map.new(), asset_sha256: media.sha256.clone(),
         })
-        zonda.proto.Transaction { label: "Rust job", commands: [.AddSmartMedia { media }, .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(record.to_json_str()) }] }
+        zonda.proto.Transaction { label: "Other edit", commands: [.AddSmartMedia { media }, .SetProjectExt { r#namespace: zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE, value: .Some(record.to_json_str()) }] }
     }) != ""
 }
 
 /// Stands in for our front door until it is asked for `/stop`. Before it carries out a change of
-/// ours, one of its own jobs ends, `intrusions` times: the change was made for a record that is
-/// out of date by then. Answers how many changes of ours it made.
+/// ours, somebody else makes one, `intrusions` times: ours was made for a record that is out of
+/// date by then. Answers how many changes of ours it made.
 fn serve_changes(listener: std.os.Fd, project: str, turn: std.sync.Channel<()>, picture: zonda.doc.SmartMedia, intrusions: u64) -> u64 needs { std.sys.Fs, std.sys.Net } {
     let served: u64 = 0
     loop {
@@ -43,7 +43,7 @@ fn serve_changes(listener: std.os.Fd, project: str, turn: std.sync.Channel<()>, 
             if start < rx.len() && (try std.json.Cursor.new(rx.view_range(start, rx.len())).raw()).is_ok() { break }
         }
         if std.bytes.starts_with(rx.view_of(), b"POST /stop") || start >= rx.len() { let _ = try std.sys.Net.close(move conn); return served }
-        if served < intrusions { let _ = rust_job_ends(project, turn, picture, "rust-between-${served}") }
+        if served < intrusions { let _ = other_edit(project, turn, picture, "between-${served}") }
         served += 1
         let tx: Option<zonda.proto.Transaction> = try { zonda.proto.Transaction.from_json_bytes(std.json.Cursor.new(rx.view_range(start, rx.len())).field("transaction")?.raw()?)? }
         let answer = match tx { .Some(tx) => commit_alone(project, turn, |_store: zonda.engine.ProjectStore| tx.clone()), .None => "" }
@@ -52,7 +52,7 @@ fn serve_changes(listener: std.os.Fd, project: str, turn: std.sync.Channel<()>, 
     }
 }
 
-test "no provenance is lost while jobs of both daemons end at once" {
+test "no provenance is lost while jobs end and others edit at once" {
     provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
         let td = std.test.TempDir.with_prefix("zondad_job_race_")?
         defer std.test.TempDir.close_quiet(move td)
@@ -76,7 +76,7 @@ test "no provenance is lost while jobs of both daemons end at once" {
         let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.ListenOptions {})?
         defer { std.sys.Net.close(move listener) ?? () }
         let port = std.sys.Net.local_port(listener)?
-        let own = RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }
+        let own = OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }
         let ended = std.sync.Atomic.new<u64>(0)
         let served = scope {
             let server = fork { serve_changes(listener, project, turn, picture, 10) }
@@ -89,7 +89,7 @@ test "no provenance is lost while jobs of both daemons end at once" {
                             tool.backend = .Some(.Subprocess(zonda.tools.SubprocessBackendConfig { binary: PYTHON, args_template: [program.clone(), "{output_path}"], env: Map.new(), timeout_ms: 20_000, max_output_bytes: 100_000, output_extension: .Some("png") }))
                             let spec = MediaJobSpec { project_dir: project.clone(), config_dir: config.clone(), tool, params: Map.new() }
                             run_media_job(spec, own, lock, || false, |_v: f32| ()) is .Succeeded { .. }
-                        } else { rust_job_ends(project, turn, picture, "rust-${side}-${n}") }
+                        } else { other_edit(project, turn, picture, "other-${side}-${n}") }
                         if good { let _ = ended.fetch_add(1, .AcqRel) }
                     }
                 })

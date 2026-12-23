@@ -1,4 +1,4 @@
-// Jobs from request to record, with a stand-in for the Rust daemon where one is needed.
+// Jobs from request to record, with a stand-in for our own front door where one is needed.
 namespace zondad
 
 fn job_tool(kind: zonda.tools.MediaToolKind, binary: str, args: Vec<str>) -> zonda.tools.MediaToolManifest {
@@ -33,12 +33,12 @@ test "only so many jobs run at once, and a cancelled one counts until its worker
         numbers.push(spec.number)
     }
     assert (try add_job(mut s, "/q", "t0")) is .Err(JobError { status: 409, .. })
-    let c = there(s.cancel("/p3", "media-job-local-4", "t1"))?
+    let c = there(s.cancel("/p3", "media-job-4", "t1"))?
     assert c.cancelled && c.changed && c.slot == 3 && c.number == 4
     assert (try add_job(mut s, "/q", "t1")).is_err()
     // The record already said it ended, so its end is no news.
     assert s.finish(numbers[3], .Cancelled, "t2") is .None
-    assert add_job(mut s, "/q", "t3")?.job_id == "media-job-local-9"
+    assert add_job(mut s, "/q", "t3")?.job_id == "media-job-9"
     assert s.occupied().len() == MAX_ACTIVE_MEDIA_JOBS
 }
 
@@ -153,45 +153,6 @@ test "what the project remembers of a job holds no secret" {
     }
 }
 
-test "our jobs join the Rust daemon's list, newest first, and anything else passes as it came" {
-    let s = JobStore.new()
-    for at in ["2026-01-02", "2026-01-04"] { let _ = add_job(mut s, "/p", at)? }
-    let body = "{\"project_dir\":\"/p\",\"jobs\":[{\"job_id\":\"media-job-2\",\"created_at\":\"2026-01-03\"},{\"job_id\":\"media-job-1\",\"created_at\":\"2026-01-01\"}]}"
-    let merged = merged_job_list(std.bytes.of_str("HTTP/1.1 200 OK\r\nA: b\r\n\r\n${body}"), s.list("/p"))?
-    let order: Vec<str> = []
-    let jobs = std.json.Cursor.new(std.bytes.of_str(merged)).field("jobs")?
-    while jobs.next_elem()? is .Some(job) { order.push(job.str_or("job_id", "")?) }
-    assert order == ["media-job-local-2", "media-job-2", "media-job-local-1", "media-job-1"]
-    for other in ["HTTP/1.1 404 Not Found\r\n\r\n{}", "HTTP/1.1 200 OK\r\n\r\nnonsense", "HTTP/1.1 200 OK"] {
-        let tx = std.bytes.Bytes.new()
-        merge_job_lists(std.bytes.of_str(other), s.list("/p"), b"", mut tx)
-        assert std.text.from_utf8_slice(tx.view_of())? == other
-    }
-}
-
-fn held_event(after: u64, text: str) -> HeldEvent { HeldEvent { project: "/p", after, until_ms: 1_000, text: text.clone() } }
-
-test "a finished job is news only after the project's change, and later news waits behind it" {
-    let d = Feed {}
-    d.held.push(held_event(0, "running"))
-    d.held.push(held_event(7, "succeeded"))
-    d.held.push(held_event(0, "next"))
-    d.release_held(10)
-    assert d.ring.end() == 1 && d.held.len() == 2
-    d.seen.insert("/p", 6)
-    d.release_held(10)
-    assert d.ring.end() == 1
-    d.seen.insert("/p", 7)
-    d.release_held(10)
-    assert d.ring.end() == 3 && d.held.is_empty()
-    // The change may have passed before anyone listened.
-    d.held.push(held_event(9, "late"))
-    d.release_held(999)
-    assert d.ring.end() == 3
-    d.release_held(1_000)
-    assert d.ring.end() == 4
-}
-
 test "cancel flags reach the slot they are for" {
     let cancels = std.Vec.zeroed_atomic_u64(MAX_ACTIVE_MEDIA_JOBS)
     cancel_media_jobs(cancels, [(2, 40)])
@@ -204,7 +165,7 @@ fn plan_start(project: str, tool: str, extra: str, folders: PluginFolders) -> Me
     plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"${tool}\"${extra}}"), PlanSettings { folders: folders.clone(), policy: zonda.tools.HttpEndpointPolicy.strict() })
 }
 
-test "only a tool that runs here is ours" {
+test "a start names a tool that there is, and inputs that it may have" {
     provide { std.sys.Host } {
         let td = std.test.TempDir.with_prefix("zondad_job_plan_")?
         defer std.test.TempDir.close_quiet(move td)
@@ -216,8 +177,8 @@ test "only a tool that runs here is ours" {
         let folders = PluginFolders {}
         let named = ",\"config_dir\":\"${config}\""
         assert plan_start(project, "test.image", named, folders) is .Start(_)
-        assert plan_start(project, "test.unknown", named, folders) is .Pass_on
-        assert plan_start(project, "test.image", "", folders) is .Pass_on
+        assert plan_start(project, "test.unknown", named, folders) is .Refuse(Reply { status: 404, .. })
+        assert plan_start(project, "test.image", "", folders) is .Refuse(Reply { status: 400, .. })
         assert plan_start(project, "test.image", "${named},\"params\":{\"output_path\":\"/x\"}", folders) is .Refuse(Reply { status: 400, .. })
         assert plan_start(project, "test.image", "${named},\"media_id\":\"none\"", folders) is .Refuse(_)
         // A tool that names an address on this computer exists only where the policy allows it.
@@ -226,15 +187,15 @@ test "only a tool that runs here is ours" {
         assert find_media_tool("test.http", config, project, loopback) is .Some(_)
         let start_http = std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"test.http\"${named}}")
         assert plan_media_call(MEDIA_START_PATH, start_http, PlanSettings { folders: folders.clone(), policy: loopback }) is .Start(MediaJobSpec { policy, .. }) && policy.allows_loopback_for_tests()
-        assert plan_media_call(MEDIA_START_PATH, start_http, PlanSettings { folders: folders.clone(), policy: zonda.tools.HttpEndpointPolicy.strict() }) is .Pass_on
+        assert plan_media_call(MEDIA_START_PATH, start_http, PlanSettings { folders: folders.clone(), policy: zonda.tools.HttpEndpointPolicy.strict() }) is .Refuse(Reply { status: 404, .. })
         folders.remember(project, config)
         assert plan_start(project, "test.image", "", folders) is .Start(_)
-        assert plan_media_call(MEDIA_LIST_PATH, std.bytes.of_str("{\"project_dir\":\"${project}/../p\"}"), PlanSettings { folders: folders.clone(), policy: zonda.tools.HttpEndpointPolicy.strict() }) is .Pass_on
+        assert plan_media_call(MEDIA_LIST_PATH, std.bytes.of_str("{\"project_dir\":\"${project}/../p\"}"), PlanSettings { folders: folders.clone(), policy: zonda.tools.HttpEndpointPolicy.strict() }) is .Refuse(Reply { status: 400, .. })
         assert plan_media_call(MEDIA_GET_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"job_id\":\"j\"}"), PlanSettings { folders: folders.clone(), policy: zonda.tools.HttpEndpointPolicy.strict() }) is .Get { .. }
     }
 }
 
-/// Answers one request like the Rust daemon and hands back what was asked.
+/// Answers one request and hands back what was asked.
 fn stand_in(listener: std.os.Fd, status: str, body: str) -> str needs { std.sys.Net } {
     let conn = std.sys.Net.accept(listener) ?? return ""
     let rx = std.bytes.Bytes.new()
@@ -264,7 +225,7 @@ fn run_with_stand_in(spec: MediaJobSpec, status: str, body: str, stopped: || -> 
     let expects = status != ""
     scope {
         let server = fork { if expects { stand_in(listener, status, body) } else { "" } }
-        let outcome = run_media_job(spec, RustSide { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, stopped, |_v: f32| ())
+        let outcome = run_media_job(spec, OwnDoor { port, addr: std.sys.SocketAddr.localhost(port), token: std.text.repeat("ab", 32) }, lock, stopped, |_v: f32| ())
         (outcome, std.tasks.Task.join_ok(move server))
     }
 }
@@ -302,8 +263,8 @@ test "a finished job is an asset of its project, and its record tells no secret"
         let td = std.test.TempDir.with_prefix("zondad_job_good_")?
         defer std.test.TempDir.close_quiet(move td)
         let t = try_job(td.path(), "good", DRAW, "200 OK", "{\"revision\":7}")?
-        let .Succeeded { asset_id, relative_path, revision, made: .Nothing } = t.outcome else { assert false; return }
-        assert asset_id.starts_with("gen-test-image-1-") && relative_path == "assets/${asset_id}.png" && revision == 7
+        let .Succeeded { asset_id, relative_path, made: .Nothing } = t.outcome else { assert false; return }
+        assert asset_id.starts_with("gen-test-image-1-") && relative_path == "assets/${asset_id}.png"
         assert std.sys.Fs.exists(std.path.join(t.project, relative_path))?
         assert t.asked.starts_with("POST /v1/projects/tx ") && t.asked.contains("\"add_smart_media\"") && t.asked.contains(asset_id)
         assert !t.asked.contains(JOB_SECRET) && t.asked.contains("[REDACTED]")
