@@ -1,0 +1,99 @@
+/// Export validation and MCP helper functions ported from
+/// `crates/zondad/src/mcp_media_export.rs` and `crates/zondad/src/export.rs`.
+namespace zondad
+
+/// `parse_export_format` from `mcp_media_export.rs`: trims and lowercases ASCII, and rejects
+/// dropped feature #212 (PDF export) with its exact message.
+priv fn parse_export_format(raw: str) -> zonda.doc.ExportFormat fails { ExportFailure } {
+    let trimmed = "${raw.trim()}"
+    let name = std.text.ascii_lower_str(trimmed)
+    match name {
+        "png" => .Png,
+        "jpg" => .Jpg,
+        "webp" => .Webp,
+        "mp4" => .Mp4,
+        "pdf" => fail ExportFailure.UnsupportedPdf,
+        _ => fail ExportFailure.InvalidExportRequest {
+            reason: "unsupported export format (expected png, jpg, webp, pdf, or mp4)",
+        },
+    }
+}
+
+/// `parse_export_format` for the strict JSON `ExportStartRequest` wire enum (exact lowercase
+/// variant names, matching serde's derived enum deserializer).
+pub fn parse_export_format_wire(raw: str) -> zonda.doc.ExportFormat fails { ExportFailure } {
+    match raw {
+        "png" => .Png,
+        "jpg" => .Jpg,
+        "webp" => .Webp,
+        "mp4" => .Mp4,
+        "pdf" => fail ExportFailure.UnsupportedPdf,
+        _ => fail ExportFailure.MalformedJson {
+            detail: "unknown variant `${raw}`, expected one of `png`, `jpg`, `webp`, `pdf`, `mp4`",
+        },
+    }
+}
+
+/// `validate_export_output_name` of `mcp_media_export.rs`.
+priv fn validate_export_output_name(raw: str) fails { ExportFailure } {
+    if zonda.doc.is_blank(raw) || raw.len() > MAX_EXPORT_OUTPUT_NAME_BYTES {
+        fail ExportFailure.InvalidExportRequest {
+            reason: "output_name cannot be empty, whitespace, or exceed maximum allowed byte length",
+        }
+    }
+    try {
+        zonda.doc.validate_no_traversal_str(raw)?
+    } catch {
+        _ => fail ExportFailure.InvalidExportRequest {
+            reason: "output_name must be a safe relative path within exports/",
+        },
+    }
+    if zonda.doc.contains_nul(raw) || raw.contains("\\") || raw.starts_with("/") {
+        fail ExportFailure.InvalidExportRequest {
+            reason: "output_name must be a safe relative path within exports/",
+        }
+    }
+    for segment in raw.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with(".") {
+            fail ExportFailure.InvalidExportRequest {
+                reason: "output_name contains a forbidden path segment",
+            }
+        }
+    }
+}
+
+/// `validate_export_job_id` of `mcp_media_export.rs` and `validate_job_id` of `export.rs`.
+pub fn validate_export_job_id(job_id: str) fails { ExportFailure } {
+    let trimmed = "${job_id.trim()}"
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_EXPORT_JOB_ID_BYTES
+        || zonda.doc.contains_nul(trimmed)
+        || trimmed.contains("/")
+        || trimmed.contains("\\")
+        || trimmed.contains("..")
+    {
+        fail ExportFailure.InvalidExportRequest { reason: "invalid export job_id" }
+    }
+}
+
+/// Validates the MCP `export_start` arguments and builds an export plan for an already-open
+/// project (`export_start_tool` of `mcp_media_export.rs`).
+priv fn export_start_tool(
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    format: Option<str>,
+    output_name: Option<str>,
+) -> ExportStartPlan needs { std.sys.Fs } fails { ExportFailure } {
+    try {
+        zonda.doc.validate_identifier(deliverable_id, "deliverable_id")?
+    } catch { e => fail ExportFailure.Doc(e) }
+    let parsed: Option<zonda.doc.ExportFormat> = match format {
+        .Some(raw) => .Some(parse_export_format(raw)?),
+        .None => .None,
+    }
+    if output_name is .Some(raw) {
+        validate_export_output_name(raw)?
+    }
+    build_export_plan_for(canonical_dir, project, deliverable_id, parsed, output_name)?
+}

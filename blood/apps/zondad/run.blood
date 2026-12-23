@@ -7,7 +7,12 @@ const AGENT_STATUS_WORKERS: u64 = 3
 /// Runs the daemon until it is asked to stop. Answers `false` when it stops because the Rust
 /// daemon ended by itself: what that one held in memory is gone, so clients must start afresh, as
 /// they do when the Rust version ends. `own` is how our workers reach us.
-fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery, own: RustSide) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.tasks.Tasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi, text.TextFfi } fails { Failure } {
+fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery, own: RustSide) -> bool needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks,
+    media_import.MediaImportFfi, zonda.https_client.HttpsFfi,
+    export.ExportFastFfi, frames.FramesFfi, mix.MixFfi, encode.EncodeFfi, render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe
+} fails { Failure } {
     let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
     defer { std.sys.Waker.release(move waker) }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut f.poller, fd.raw_fd(), token(KIND_SIGNAL, 0, 0), 0, READ) }
@@ -39,6 +44,10 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Channel.release(move edit_jobs) }
     let tool_jobs = std.sync.Channel.new<ToolJob>(0)
     defer { std.sync.Channel.release(move tool_jobs) }
+    let export_jobs = std.sync.Channel.new<ExportRun>(0)
+    defer { std.sync.Channel.release(move export_jobs) }
+    let export_cancel = std.sync.Shared.new_atomic<u8>(0u8)
+    defer { std.sync.Shared.release_atomic<u8>(move export_cancel) }
     let registry_lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move registry_lock) }
     let rust = RustSide { port: f.port, addr: f.rust, token: f.token.clone() }
@@ -75,11 +84,13 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
-        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, tool_jobs, media_queue, cancels, done)
+        workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, tool_jobs, media_queue, cancels, export_jobs, export_cancel, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         std.sync.Channel.close(tool_jobs)
         std.sync.Channel.close(edit_jobs)
+        std.sync.Channel.close(export_jobs)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
         std.sync.Channel.close(agent_install_jobs)
@@ -105,20 +116,25 @@ fn work(
             // A folder that is not there yet goes by the name it was given.
             .Resolve { who, path } => Done.Resolved { who, path: if std.sys.Fs.exists(path) ?? false { std.sys.Fs.resolve(path) ?? path } else { path } },
             .Answer { who, group, request, facts } => {
-                let mutates_secrets = group == "secrets"
-                    && (request.path == "/v1/secrets/set" || request.path == "/v1/secrets/delete")
-                let cfg_dir = facts.chat_config_dir.clone()
-                let reply = answer(group, request, facts, install_lock, secrets_lock)
-                let refreshes_secrets = mutates_secrets && reply.status >= 200u16 && reply.status < 300u16
-                let eager_secrets: Vec<str> = if refreshes_secrets {
-                    match resolve_user_secrets_checked(cfg_dir) {
-                        .Loaded { secrets } => secrets,
-                        .TransientError { .. } => [],
-                    }
+                if group == "exports" {
+                    let _ = facts
+                    export_request_done(who, request)
                 } else {
-                    []
+                    let mutates_secrets = group == "secrets"
+                        && (request.path == "/v1/secrets/set" || request.path == "/v1/secrets/delete")
+                    let cfg_dir = facts.chat_config_dir.clone()
+                    let reply = answer(group, request, facts, install_lock, secrets_lock)
+                    let refreshes_secrets = mutates_secrets && reply.status >= 200u16 && reply.status < 300u16
+                    let eager_secrets: Vec<str> = if refreshes_secrets {
+                        match resolve_user_secrets_checked(cfg_dir) {
+                            .Loaded { secrets } => secrets,
+                            .TransientError { .. } => [],
+                        }
+                    } else {
+                        []
+                    }
+                    Done.Answered { who, reply, refreshes_secrets, eager_secrets }
                 }
-                Done.Answered { who, reply, refreshes_secrets, eager_secrets }
             },
             .Plan_media { who, path, body, settings } => Done.Media_planned { who, plan: measured_plan(plan_media_call(path, body.view_of(), settings), settings, mask_turns) },
             .Plan_voice { who, body, folders, default_config_dir, policy } => Done.Voice_planned { who, plan: plan_voice_call(body.view_of(), folders, default_config_dir, policy) },
@@ -156,6 +172,8 @@ fn Front.turn(
     tool_jobs: std.sync.Channel<ToolJob>,
     media_queue: std.sync.Channel<MediaJobSpec>,
     cancels: Vec<std.sync.Atomic<u64>>,
+    export_jobs: std.sync.Channel<ExportRun>,
+    export_cancel: std.sync.Shared<std.sync.Atomic<u8>>,
     done: std.sync.Channel<Done>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -173,7 +191,7 @@ fn Front.turn(
         // Before the events, because a worker announces some of them ([[Front.expect_notice]]).
         loop {
             let .Ok(result) = done.try_recv() else { break }
-            f.finished(move result)
+            f.finished(move result, export_cancel)
         }
         for e in events { f.react(e, signals) }
         f.send_late()
@@ -192,6 +210,7 @@ fn Front.turn(
         let given_media = std.mem.take(mut f.media.queue)
         for job in move given_media { let _ = media_queue.send(move job) }
         cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
+        f.flush_export_jobs(export_jobs)
 
         if f.now.ms >= next_tick || f.stopping {
             next_tick = f.now.ms + TICK_MS
@@ -212,6 +231,7 @@ fn Front.turn(
         }
 
         if !f.stopping { continue }
+        if !f.exports.stopped { f.stop_exports(export_cancel) }
         if last_call is .None {
             last_call = .Some(f.now.ms + CHILD_STOP_MS)
             f.say_goodbye()
@@ -259,6 +279,7 @@ fn Front.hang_up_all(mut f: Front) needs { std.sys.Net, std.sys.Poll } { for i i
 fn Front.busy(f: Front) -> bool {
     // Blood finishes what it has begun even when the client is gone.
     if f.edits.open > 0 { return true }
+    if f.exports.worker_busy { return true }
     for c in f.clients {
         if c.stage is .Passed || (c.stage is .Leaving && c.conn.sent < c.conn.tx.len()) { return true }
     }

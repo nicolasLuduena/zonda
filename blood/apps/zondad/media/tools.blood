@@ -1,12 +1,7 @@
 /// MCP Smart Media tool helpers (`import_media_tool`, `media_status_tool`, `relink_media_tool`,
-/// `consolidate_media_tool`) and export validation/status helpers exported for S7/MCP wiring,
-/// ported from `crates/zondad/src/mcp_media_export.rs`.
-///
-/// PDF export format is intentionally omitted in Phase 2 (#212).
+/// `consolidate_media_tool`) and what checks the arguments of the export tools, ported from
+/// `crates/zondad/src/mcp_media_export.rs`.
 namespace zondad
-
-pub const MAX_EXPORT_OUTPUT_NAME_BYTES: u64 = 256
-pub const MAX_EXPORT_JOB_ID_BYTES: u64 = 128
 
 /// Result returned by an MCP media tool helper: structured JSON payload, optional committed
 /// WebSocket diff event, and optional pre-turn auto-snapshot ID captured before mutation.
@@ -15,68 +10,6 @@ pub struct MediaToolOutcome {
     pub json: str,
     pub change: Option<Change> = .None,
     pub pre_snapshot_id: Option<str> = .None,
-}
-
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? ""
-}
-
-/// Parses a supported Phase 2 export format case-insensitively (`png`, `jpg`, `webp`, `mp4`).
-/// PDF export is intentionally left out in Phase 2 (#212).
-pub fn parse_export_format(raw: str) -> zonda.doc.ExportFormat fails { EditError } {
-    match ascii_lower_str(raw.trim()) {
-        "png" => .Png,
-        "jpg" => .Jpg,
-        "webp" => .Webp,
-        "mp4" => .Mp4,
-        _ => fail EditError.Refused {
-            status: 400,
-            message: "invalid export request: unsupported export format (expected png, jpg, webp, or mp4)",
-        },
-    }
-}
-
-/// Validates a relative export output filename inside `<project>/exports/`.
-pub fn validate_export_output_name(raw: str) fails { EditError } {
-    if zonda.doc.is_blank(raw) || raw.len() > MAX_EXPORT_OUTPUT_NAME_BYTES {
-        fail EditError.Refused {
-            status: 400,
-            message: "invalid export request: output_name cannot be empty, whitespace, or exceed maximum allowed byte length",
-        }
-    }
-    let bad_rel = EditError.Refused {
-        status: 400,
-        message: "invalid export request: output_name must be a safe relative path within exports/",
-    }
-    if (try zonda.doc.validate_no_traversal_str(raw)) is .Err(_) { fail bad_rel }
-    if zonda.doc.contains_nul(raw) || raw.contains("\\") || raw.starts_with("/") { fail bad_rel }
-    for segment in raw.split("/") {
-        if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with(".") {
-            fail EditError.Refused {
-                status: 400,
-                message: "invalid export request: output_name contains forbidden path segment",
-            }
-        }
-    }
-}
-
-/// Validates an Export Job identifier against empty/oversized/path-separator inputs.
-pub fn validate_export_job_id(job_id: str) fails { EditError } {
-    let trimmed = job_id.trim()
-    if trimmed.is_empty()
-        || trimmed.len() > MAX_EXPORT_JOB_ID_BYTES
-        || zonda.doc.contains_nul(trimmed)
-        || trimmed.contains("/")
-        || trimmed.contains("\\")
-        || trimmed.contains("..")
-    {
-        fail EditError.Refused { status: 400, message: "invalid export request: invalid export job_id" }
-    }
 }
 
 /// Commits `tx` against `s`, optionally capturing an automatic pre-turn Time Travel Snapshot
@@ -396,7 +329,7 @@ pub fn export_status_tool(
 ) -> (str, Option<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
     d.open(canonical_dir, check)?
     if job_id is .Some(id) {
-        validate_export_job_id(id)?
+        try { validate_export_job_id(id)? } catch { e => fail e.to_edit_error() }
         return (d.project.clone(), .Some(id.clone()))
     }
     (d.project.clone(), .None)
@@ -408,9 +341,11 @@ pub fn validate_export_start_args(
     format: str,
     output_name: Option<str>,
 ) -> zonda.doc.ExportFormat fails { EditError } {
-    let parsed = parse_export_format(format)?
-    if output_name is .Some(name) { validate_export_output_name(name)? }
-    parsed
+    try {
+        let parsed = parse_export_format(format)?
+        if output_name is .Some(name) { validate_export_output_name(name)? }
+        parsed
+    } catch { e => fail e.to_edit_error() }
 }
 
 /// Calls the media and export tools from an MCP request (`import_media`, `media_status`,
