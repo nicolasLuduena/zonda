@@ -10,6 +10,9 @@ enum EditWork {
     /// A client's request. `turn` is its turn in the project's queue; `check` says that the Rust
     /// daemon has had a turn since Blood last looked at the project.
     Answer { who: u64, turn: u64, request: Request, facts: Facts, check: bool },
+    /// A synchronous media-tool transcription. It holds the project session while its external
+    /// Whisper subprocess runs, then commits the caption track atomically.
+    Transcribe { who: u64, turn: u64, request: Request, facts: Facts, check: bool },
     /// Let the Rust daemon take in what Blood wrote, before it gets its next request.
     HandOver,
 }
@@ -42,7 +45,7 @@ fn work_edits(
     registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     rust: RustSide,
     waker: std.sys.Waker,
-) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } {
     loop {
         let job = jobs.recv() ?? return
         let EditJob { project, session, work } = move job
@@ -50,6 +53,15 @@ fn work_edits(
         let result = match move work {
             .Answer { who, turn, request, facts, check } => {
                 let answered = try desk.answer(request, facts, check, registry_lock)
+                let news = desk.news
+                match move answered {
+                    .Ok((reply, change)) => EditResult.Answered { who, turn, reply, change, news },
+                    .Err(.NotOurs { .. }) => EditResult.NotOurs { who, turn, request: move request, news },
+                    .Err(e) => EditResult.Answered { who, turn, reply: e.to_reply(), change: .None, news },
+                }
+            }
+            .Transcribe { who, turn, request, facts, check } => {
+                let answered = try transcribe_request(mut desk, request.body.view_of(), facts, check)
                 let news = desk.news
                 match move answered {
                     .Ok((reply, change)) => EditResult.Answered { who, turn, reply, change, news },
@@ -192,6 +204,7 @@ fn Desk.answer(
             d.open(asked.text("project_dir"), check)?
             d.change(.Restore { id: snapshot_before_turn(d.project, thread, turn)? })?
         }
+        "/v1/projects/transcript/cut" => transcript_cut(mut d, body, check)?,
         other => fail EditError.NotOurs { reason: "no answer for `${other}`" },
     }
 }
@@ -200,6 +213,22 @@ fn not_open() -> EditError { EditError.NotOurs { reason: "the project is not ope
 
 /// The ways to change a project.
 enum ChangeWork { Commit { tx: zonda.proto.Transaction }, Undo, Redo, Restore { id: str } }
+
+/// Commits `tx` against the open project session, keeping or dropping the cached session like
+/// [[Desk.change]] does.
+fn Desk.commit_tx(mut d: Desk, tx: zonda.proto.Transaction) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+    let made = try {
+        try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail engine_failure(move e) }
+    }
+    let kept = try s.wrote()
+    d.news.wrote = kept is .Err(_) || s.seen != before
+    if kept is .Ok(_) && (made is .Ok(_) || !d.news.wrote) { d.session = .Some(move s) }
+    let diff = made?
+    kept?
+    diff
+}
 
 /// Changes the open project on disk and in memory, or neither.
 fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {

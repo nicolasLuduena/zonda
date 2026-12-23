@@ -1,0 +1,237 @@
+/// Source/model path validation, Whisper Media Tool discovery, and default identifier generation
+/// for the transcript routes, ported from `crates/zondad/src/mcp_media_export.rs` and
+/// `crates/zonda-plugin/src/registry.rs`.
+namespace zondad
+
+const TRANSCRIPT_PLUGIN_MANIFEST_FILE_NAME: str = "plugin.json"
+const TRANSCRIPT_PLUGINS_DIR_NAME: str = "plugins"
+const TRANSCRIPT_SKILLS_DIR_NAME: str = "skills"
+const TRANSCRIPT_MAX_PLUGIN_FILES: u64 = 256
+
+fn tool_path_within(path: str, root: str) -> bool {
+    if root == "/" { return path.starts_with("/") }
+    path == root || (path.starts_with(root) && path.len() > root.len() && path.byte(root.len()) == '/')
+}
+
+/// Reads a regular, non-symlink file up to `max` bytes without blocking on FIFOs.
+fn read_regular_bounded(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let .Some((fd, stat)) = zonda.doc.open_regular_file(path)? else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    if stat.len > max { return .None }
+    let cap = if stat.len < max { stat.len } else { max }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let limit = if max == std.u64.MAX { max } else { max + 1 }
+    let total: u64 = 0
+    while total < limit {
+        let got = try {
+            std.sys.Fs.read_some_max(fd, mut buf, limit - total)?
+        } catch {
+            err => fail zonda.doc.DocError.Io { path: path.clone(), kind: "Other", detail: err.kind.message() },
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > max { return .None }
+    .Some(move bytes)
+}
+
+fn transcript_http_policy() -> zonda.tools.HttpEndpointPolicy needs { std.sys.Env } {
+    if (std.sys.Env.var("ZT_LOOPBACK") ?? "") == "1" {
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    } else {
+        zonda.tools.HttpEndpointPolicy.strict()
+    }
+}
+
+/// The candidate Media Tool manifest files under `<parent>/plugins`, in Rust registry order.
+fn transcript_tool_manifest_paths(parent: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let root_res = try zonda.doc.canonicalize_existing(parent)
+    let root = match root_res {
+        .Ok(r) => r,
+        .Err(_) => return out,
+    }
+    let plugins_res = try zonda.doc.verify_existing_child_within_root(root, TRANSCRIPT_PLUGINS_DIR_NAME)
+    let .Ok(.Some(plugins)) = plugins_res else { return out }
+    let entries_res = try std.sys.Fs.list(plugins)
+    let entries = match entries_res {
+        .Ok(list) => list,
+        .Err(_) => return out,
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if names.len() >= TRANSCRIPT_MAX_PLUGIN_FILES * 4 { break }
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for i in 0..std.num.min<u64>(names.len(), TRANSCRIPT_MAX_PLUGIN_FILES) {
+        let entry_path = std.path.join(plugins, names[i])
+        let canon_res = try zonda.doc.canonicalize_existing(entry_path)
+        let entry = match canon_res {
+            .Ok(e) => e,
+            .Err(_) => continue,
+        }
+        if !tool_path_within(entry, plugins) { continue }
+        let stat_res = try std.sys.Fs.stat(entry)
+        let stat = match stat_res {
+            .Ok(s) => s,
+            .Err(_) => continue,
+        }
+        if stat.kind is .Dir {
+            if names[i] == TRANSCRIPT_SKILLS_DIR_NAME { continue }
+            for file_name in [TRANSCRIPT_PLUGIN_MANIFEST_FILE_NAME, zonda.tools.MEDIA_TOOL_MANIFEST_FILE_NAME] {
+                let child_res = try zonda.doc.verify_existing_child_within_root(entry, file_name)
+                match child_res {
+                    .Ok(.Some(child_path)) => if tool_path_within(child_path, plugins) { out.push(child_path) },
+                    _ => (),
+                }
+            }
+        } else if std.text.ascii_lower_str(entry).ends_with(".json") {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// Finds a Media Tool by id among built-in, global (`<config_dir>/plugins`) and project
+/// (`<project_dir>/plugins`) manifests, with later tiers overriding earlier ones.
+pub fn find_transcript_tool(tool_id: str, config_dir: str, project_dir: str) -> Option<zonda.tools.MediaToolManifest> needs { std.sys.Fs, std.sys.Env } {
+    let policy = transcript_http_policy()
+    let limits = zonda.tools.PluginParseLimits.default()
+    let found: Option<zonda.tools.MediaToolManifest> = .None
+    let whisper = zonda.tools.builtin_whisper_media_tool_manifest()
+    if whisper.id == tool_id { found = .Some(whisper) }
+    let starter_res = try zonda.tools.builtin_video_gen_starter_manifest()
+    match starter_res {
+        .Ok(starter) => if starter.id == tool_id { found = .Some(starter) },
+        .Err(_) => (),
+    }
+    for parent in [config_dir.clone(), project_dir.clone()] {
+        for path in transcript_tool_manifest_paths(parent) {
+            let read = try read_regular_bounded(path, zonda.tools.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES)
+            let bytes = match read {
+                .Ok(.Some(b)) => b,
+                _ => continue,
+            }
+            let parsed = try zonda.tools.MediaToolManifest.from_json_bytes_with_policy(bytes, limits, policy)
+            let .Ok(tool) = parsed else { continue }
+            if tool.id == tool_id { found = .Some(tool) }
+        }
+    }
+    found
+}
+
+/// Validates `model_path` without requiring the file to exist yet, matching
+/// `validate_model_path` in `crates/zondad/src/mcp_media_export.rs`.
+pub fn validate_transcript_model_path(raw: Option<str>) -> Option<str> needs { std.sys.Fs } fails { EditError } {
+    let .Some(path) = raw else { return .None }
+    if zonda.doc.is_blank(path) || zonda.doc.contains_nul(path) {
+        fail transcript_invalid_media("model_path must be a non-empty valid path")
+    }
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail EditError.Doc(e) }
+    if !path.starts_with("/") {
+        fail transcript_invalid_media("model_path must be an absolute path")
+    }
+    let stat_res = try std.sys.Fs.stat(path)
+    let stat = match stat_res {
+        .Ok(s) => s,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Some(path.clone()),
+        .Err(err) => fail EditError.Refused {
+            status: 500,
+            message: "I/O error at ${path}: ${err.kind.message()}",
+        },
+    }
+    if stat.kind is .Symlink {
+        fail EditError.Doc(.PathTraversal { path: path.clone() })
+    }
+    if !(stat.kind is .File) {
+        fail transcript_invalid_media("model_path must refer to a regular file")
+    }
+    let real = try zonda.doc.canonicalize_existing(path)
+    let canonical = match real {
+        .Ok(p) => p,
+        .Err(e) => fail EditError.Doc(e),
+    }
+    .Some(canonical)
+}
+
+/// Validates an explicit `source_path` before extraction, matching `transcribe_media_response`.
+pub fn validate_transcript_source_path(raw: str) -> str needs { std.sys.Fs } fails { EditError } {
+    if zonda.doc.is_blank(raw) || zonda.doc.contains_nul(raw) {
+        fail transcript_invalid_media("source_path must be a non-empty valid path")
+    }
+    try { zonda.doc.validate_no_traversal_str(raw)? } catch { e => fail EditError.Doc(e) }
+    if !raw.starts_with("/") {
+        fail transcript_invalid_media("source_path must be an absolute path")
+    }
+    let stat_res = try std.sys.Fs.stat(raw)
+    let stat = match stat_res {
+        .Ok(s) => s,
+        .Err(err) => fail EditError.Refused {
+            status: if err.kind is .NotFound { 404 } else { 500 },
+            message: "I/O error at ${raw}: ${err.kind.message()}",
+        },
+    }
+    if stat.kind is .Symlink {
+        fail EditError.Doc(.PathTraversal { path: raw.clone() })
+    }
+    if !(stat.kind is .File) {
+        fail EditError.Refused { status: 400, message: "expected a regular file at ${raw}" }
+    }
+    let real = try zonda.doc.canonicalize_existing(raw)
+    match real {
+        .Ok(p) => p,
+        .Err(e) => fail EditError.Doc(e),
+    }
+}
+
+/// Checks exactly one of `media_id` or `source_path`, returning the validated source path.
+pub fn validate_transcript_selectors(media_id: Option<str>, source_path: Option<str>) -> Option<str> needs { std.sys.Fs } fails { EditError } {
+    match (media_id, source_path) {
+        (.None, .None) => fail transcript_invalid_media("either media_id or source_path must be provided"),
+        (.Some(_), .Some(_)) => fail transcript_invalid_media("provide either media_id or source_path, not both"),
+        (.Some(mid), .None) => {
+            try { zonda.doc.validate_identifier(mid, "media_id")? } catch { e => fail EditError.Doc(e) }
+            .None
+        },
+        (.None, .Some(raw)) => .Some(validate_transcript_source_path(raw)?),
+    }
+}
+
+/// Generates `tr-<language>-<8 hex>` (or `tr-<8 hex>` when the slug is empty), matching
+/// `generate_default_transcript_id` in `crates/zondad/src/server.rs`.
+pub fn generate_default_transcript_id(language: str) -> str needs { std.sys.Random } {
+    let suffix: u64 = match (try std.sys.Random.bytes(4u64)) {
+        .Ok(bytes) if bytes.len() >= 4 => {
+            bytes[0].to_u64()
+                | (bytes[1].to_u64() << 8)
+                | (bytes[2].to_u64() << 16)
+                | (bytes[3].to_u64() << 24)
+        },
+        _ => 0u64,
+    }
+    let hex_chars = "0123456789abcdef"
+    let hex = std.bytes.Bytes.with_capacity(8)
+    for i in 0..8u64 {
+        let shift = (7 - i) * 4
+        let nibble = (suffix >> shift) & 0x0f
+        hex.push_byte(hex_chars.byte(nibble))
+    }
+    let hex_str = std.text.from_utf8_lossy(hex.view_of())
+    let slug = std.bytes.Bytes.with_capacity(16)
+    let count: u64 = 0
+    for cp in language.chars() {
+        if count >= 16 { break }
+        if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') || (cp >= '0' && cp <= '9') || cp == '-' {
+            slug.push_byte(cp.to_u8())
+            count += 1
+        }
+    }
+    let slug_str = std.text.from_utf8_lossy(slug.view_of())
+    if slug_str.is_empty() {
+        "tr-${hex_str}"
+    } else {
+        "tr-${slug_str}-${hex_str}"
+    }
+}
