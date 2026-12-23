@@ -1,0 +1,320 @@
+/// Project lifecycle tools for agents: `crates/zondad/src/mcp_projects.rs`. Projects are only
+/// created under the daemon's Projects root and only moved, never removed, when deleted: into
+/// `<config_dir>/trash/...`, after strict path checks and while nothing is working in them.
+namespace zondad
+
+const TRASH_DIR_NAME: str = "trash"
+const MAX_TRASH_SLUG_CHARS: u64 = 48
+const PROJECTS_LIST_UPDATED: str = "{\"type\":\"projects_list_updated\"}"
+const SWITCH_PROJECT_MESSAGE: str = "Requested the Zonda UI to switch to this Project. The current chat thread remains bound to its original Project and is not rebound mid-flight; start or continue chat in the switched Project in the Zonda UI to receive a fresh project-scoped MCP token."
+
+fn invalid_lifecycle(reason: str) -> EditError {
+    EditError.Refused { status: 400, message: "project lifecycle request rejected: ${reason}" }
+}
+
+fn project_in_use(project: str, reason: str) -> EditError {
+    EditError.Refused { status: 400, message: "project `${project}` is currently active and cannot be deleted: ${reason}" }
+}
+
+fn io_edit_error(path: str, kind: std.sys.IoKind) -> EditError {
+    let name = match kind { .NotFound => "NotFound", .Exists => "AlreadyExists", .NotDir => "NotADirectory", _ => "Other" }
+    EditError.Doc(.Io { path: path.clone(), kind: name, detail: os_error(kind) })
+}
+
+/// `validate_existing_project_dir_no_symlinks`: the canonical folder of an existing Project, or
+/// the reason it is not one. Traversal, links standing in for the folder or `zonda.json`, a
+/// non-folder, and a missing project file are all refused.
+fn validate_existing_project_dir_no_symlinks(raw_path: str) -> str needs { std.sys.Fs } fails { EditError } {
+    if zonda.doc.is_blank(raw_path) || zonda.doc.contains_nul(raw_path) {
+        fail invalid_lifecycle("project_dir must be a non-empty valid path")
+    }
+    try { zonda.doc.validate_no_traversal_str(raw_path)? } catch { e => fail EditError.Doc(e) }
+    let normalized = tidy(raw_path)
+    let kind = try { std.sys.Fs.stat(normalized)?.kind } catch { err => fail io_edit_error(normalized, err.kind) }
+    match kind {
+        .Symlink => fail EditError.Doc(.PathTraversal { path: normalized }),
+        .Dir => (),
+        _ => fail EditError.Doc(.NotADirectory { path: normalized }),
+    }
+    let canonical = try { zonda.doc.canonicalize_existing(normalized)? } catch { e => fail EditError.Doc(e) }
+    let canonical_kind = try { std.sys.Fs.stat(canonical)?.kind } catch { err => fail io_edit_error(canonical, err.kind) }
+    if !(canonical_kind is .Dir) { fail EditError.Doc(.NotADirectory { path: canonical }) }
+
+    let raw_project_file = std.path.join(canonical, zonda.doc.PROJECT_FILE_NAME)
+    let file_kind = try { std.sys.Fs.stat(raw_project_file)?.kind } catch {
+        err => if err.kind is .NotFound {
+            fail EditError.Doc(.MissingProjectFile { path: raw_project_file })
+        } else {
+            fail io_edit_error(raw_project_file, err.kind)
+        },
+    }
+    if file_kind is .Symlink { fail EditError.Doc(.PathTraversal { path: raw_project_file }) }
+    let checked = try { zonda.doc.verify_existing_child_within_root(canonical, zonda.doc.PROJECT_FILE_NAME)? } catch { e => fail EditError.Doc(e) }
+    let .Some(checked_json) = checked else { fail EditError.Doc(.MissingProjectFile { path: raw_project_file }) }
+    if !registry_path_is_file(checked_json) { fail EditError.Doc(.MissingProjectFile { path: checked_json }) }
+    canonical
+}
+
+fn load_project_registry(config: str) -> ProjectRegistry needs { std.sys.Fs } fails { EditError } {
+    try { ProjectRegistry.load(config)? } catch { e => fail EditError.Registry(e) }
+}
+
+fn save_project_registry(reg: ProjectRegistry, config: str) needs { std.sys.Fs } fails { EditError } {
+    let _ = try { registry_save(reg, config)? } catch { e => fail EditError.Registry(e) }
+}
+
+fn effective_config(facts: Facts) -> str fails { EditError } {
+    try { resolve_effective_config_dir(facts.config_dir, .None)? } catch { e => fail EditError.Registry(e) }
+}
+
+/// `list_projects_tool`: metadata only from `ProjectRegistry`, newest first.
+fn list_projects_result(facts: Facts) -> str needs { std.sys.Fs } fails { EditError } {
+    let config = effective_config(facts)?
+    let registry = load_project_registry(config)?
+    let projects: Vec<str> = []
+    for entry in registry.projects {
+        projects.push("{\"last_opened\":${quoted(entry.last_opened)},\"project_dir\":${quoted(entry.path)},\"title\":${quoted(entry.title)}}")
+    }
+    "{\"projects\":[${std.text.join(projects, ",")}]}"
+}
+
+/// `create_project_tool`: creates strictly inside the daemon's default Projects root, registers it
+/// and opens its session. Answers what changed in the project list.
+fn create_project_result(facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>, rust: RustSide, name: str) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let config = effective_config(facts)?
+    // The registry is read and checked before any file is made, as the Rust daemon does.
+    let _ = load_project_registry(config)?
+    let .Some(root) = facts.projects_dir else { fail EditError.Registry(.MissingHomeDir) }
+    let now = zonda.secrets.now_rfc3339()
+    let made = init_project_in(root, name, now)?
+    let s = Session.open(made)?
+    let title = s.store.project().title
+    let revision = s.store.revision()
+    list_opened(lock, config, made, title)?
+    rust.touch(made) ?? ()
+    let text = "{\"project_dir\":${quoted(made)},\"revision\":${revision},\"title\":${quoted(title)}}"
+    (text, Change.project_events(made, [PROJECTS_LIST_UPDATED]))
+}
+
+@derive(Eq, Show, Copy)
+enum ProjectOpen { Plain, Switch }
+
+/// `open_project_tool` and `switch_project_tool`: opens and registers an existing Project and, for
+/// a switch, asks every UI to move to it.
+fn Desk.open_project_result(mut d: Desk, target: str, check: bool, how: ProjectOpen, facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let config = effective_config(facts)?
+    let _ = load_project_registry(config)?
+    let canonical = validate_existing_project_dir_no_symlinks(target)?
+    d.open(canonical, check)?
+    let .Some(s) = d.session else { fail not_open() }
+    let project = s.store.project()
+    let title = project.title.clone()
+    let revision = s.store.revision()
+    let _ = missing_media(d.project, project)?
+    list_opened(lock, config, d.project, title)?
+    let events: Vec<str> = if how is .Switch {
+        ["{\"type\":\"switch_project_requested\",\"project_dir\":${quoted(d.project)}}", PROJECTS_LIST_UPDATED]
+    } else {
+        [PROJECTS_LIST_UPDATED]
+    }
+    let text = if how is .Switch {
+        "{\"message\":${quoted(SWITCH_PROJECT_MESSAGE)},\"project_dir\":${quoted(d.project)},\"revision\":${revision},\"switched\":true,\"title\":${quoted(title)}}"
+    } else {
+        "{\"project_dir\":${quoted(d.project)},\"revision\":${revision},\"title\":${quoted(title)}}"
+    }
+    (text, Change.project_events(d.project, events))
+}
+
+/// Whether the Rust daemon has any finished or running export jobs, read from its answer.
+@derive(std.Json)
+struct ListedExportProgress { state: str }
+@derive(std.Json)
+struct ListedExportJob { progress: ListedExportProgress }
+@derive(std.Json)
+struct ListedExports { jobs: Vec<ListedExportJob> }
+
+fn has_active_export(answer: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(answer) ?? return true
+    let listed = std.json.decode<ListedExports>(text) ?? return true
+    for job in listed.jobs {
+        match job.progress.state { "completed" | "failed" | "cancelled" => (), _ => return true }
+    }
+    false
+}
+
+/// Whether `canonical` has an active export job in the Rust daemon.
+fn has_active_export_job(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let list_body = "{\"project_dir\":${quoted(canonical)}}"
+    let (export_status, export_body) = rust.ask("/v1/exports/list", list_body)?
+    if export_status != 200 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
+    has_active_export(export_body)
+}
+
+/// Whether `canonical` has a running or queued media job in the Rust daemon.
+fn has_active_media_job(rust: RustSide, canonical: str) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let list_body = "{\"project_dir\":${quoted(canonical)}}"
+    let (job_status, job_body) = rust.ask("/v1/media-jobs/list", list_body)?
+    if job_status != 200 { fail EditError.NotOurs { reason: "the Rust daemon cannot open the project" } }
+    has_running_job(job_body)
+}
+
+/// Whether any live or connecting filtered WebSocket feed follows `canonical` (`Front.feeds`).
+fn has_active_ws_subscriber(ws_subscribers: Vec<str>, canonical: str) -> bool {
+    ws_subscribers.contains(canonical)
+}
+
+/// Why nobody may delete `canonical` now, or `None`: the work both daemons do in it, in the order
+/// of `delete_project_tool`. A chat is looked for before this, by [[begin_delete]].
+fn work_in_project(facts: Facts, rust: RustSide, chats: std.sync.Mutex<Chats>, canonical: str) -> Option<str> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
+    if facts.has_export || has_active_export_job(rust, canonical)? { return .Some("project has an active export job") }
+    if facts.has_media_job || has_active_media_job(rust, canonical)? { return .Some("project has an active media job") }
+    let token = chats.with { mut c => c.has_active_mcp_token(canonical) }
+    if token { return .Some("project has an active MCP session token") }
+    if has_active_ws_subscriber(facts.ws_subscribers, canonical) { return .Some("project is currently open in a connected WebSocket client session") }
+    .None
+}
+
+/// `delete_project_tool`: checks the registry entry and exact title, active work, then moves the
+/// Project into the trash and removes it from the registry.
+fn Desk.delete_project_result(
+    d: Desk,
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    chats: std.sync.Mutex<Chats>,
+    target: str,
+    confirm_title: str,
+) -> (str, Change) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
+    let canonical = validate_existing_project_dir_no_symlinks(target)?
+    if canonical != d.project { fail EditError.NotOurs { reason: "the project moved while the request waited" } }
+    let config = effective_config(facts)?
+    let registry = load_project_registry(config)?
+    let .Some(entry) = registry_find_by_path(registry, canonical) else {
+        fail invalid_lifecycle("project `${canonical}` is not registered in ProjectRegistry")
+    }
+    if confirm_title != entry.title {
+        fail invalid_lifecycle("confirm_title does not exactly match the registered Project title")
+    }
+    if begin_delete(chats, canonical) is .Some(reason) { fail project_in_use(canonical, reason) }
+    let moved = try {
+        if work_in_project(facts, d.rust, chats, canonical)? is .Some(reason) { fail project_in_use(canonical, reason) }
+        trash_registered_project(config, canonical, confirm_title, lock)?
+    }
+    end_delete(chats, canonical, moved is .Ok(_))
+    let (title, trashed_to) = moved?
+    let text = "{\"project_dir\":${quoted(canonical)},\"title\":${quoted(title)},\"trashed_to\":${quoted(trashed_to)}}"
+    (text, Change.project_deleted(canonical, [PROJECTS_LIST_UPDATED]))
+}
+
+/// Moves a checked, idle, registered Project into `<config>/trash/...` and updates the registry,
+/// all while holding the registry lock so no other Blood request loses a registry change.
+fn trash_registered_project(
+    config: str,
+    canonical_target: str,
+    confirm_title: str,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> (str, str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { EditError } {
+    let saved = std.sync.Shared.with_mutex<u8, Result<(str, str), EditError>>(
+        lock,
+        |mut _guard: u8| -> Result<(str, str), EditError> {
+            try {
+                let registry = load_project_registry(config)?
+                let .Some(entry) = registry_find_by_path(registry, canonical_target) else {
+                    fail invalid_lifecycle("project `${canonical_target}` is not registered in ProjectRegistry")
+                }
+                if confirm_title != entry.title {
+                    fail invalid_lifecycle("confirm_title does not exactly match the registered Project title")
+                }
+                let trash = ensure_checked_trash_dir(config)?
+                if is_within(trash, canonical_target) || is_within(canonical_target, trash) {
+                    fail invalid_lifecycle("project directory overlaps daemon trash directory")
+                }
+                let dest = allocate_trash_destination(trash, entry.title)?
+                try { std.sys.Fs.rename(canonical_target, dest)? } catch { err => fail io_edit_error(canonical_target, err.kind) }
+                let kept = registry
+                let _ = registry_remove_project(mut kept, canonical_target)
+                save_project_registry(kept, config)?
+                let trashed_to = zonda.doc.canonicalize_existing(dest) ?? dest.clone()
+                (entry.title, trashed_to)
+            }
+        },
+    )
+    match saved {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+}
+
+fn ensure_checked_trash_dir(cfg_dir: str) -> str needs { std.sys.Fs } fails { EditError } {
+    try { zonda.doc.validate_no_traversal_str(cfg_dir)? } catch { e => fail EditError.Doc(e) }
+    try { std.sys.Fs.make_dir_all(cfg_dir)? } catch { err => fail io_edit_error(cfg_dir, err.kind) }
+    let canonical_cfg = try { zonda.doc.canonicalize_existing(cfg_dir)? } catch { e => fail EditError.Doc(e) }
+    let cfg_kind = try { std.sys.Fs.stat(canonical_cfg)?.kind } catch { err => fail io_edit_error(canonical_cfg, err.kind) }
+    if !(cfg_kind is .Dir) { fail EditError.Doc(.NotADirectory { path: canonical_cfg }) }
+    let raw_trash = std.path.join(canonical_cfg, TRASH_DIR_NAME)
+    let existing = try std.sys.Fs.stat(raw_trash)
+    match existing {
+        .Ok(st) => match st.kind {
+            .Symlink => fail EditError.Doc(.PathTraversal { path: raw_trash }),
+            .Dir => (),
+            _ => fail EditError.Doc(.NotADirectory { path: raw_trash }),
+        },
+        .Err(err) if err.kind is .NotFound => {
+            try { std.sys.Fs.create_dir(raw_trash)? } catch { e => fail io_edit_error(raw_trash, e.kind) }
+        }
+        .Err(err) => fail io_edit_error(raw_trash, err.kind),
+    }
+    let checked = try { zonda.doc.verify_existing_child_within_root(canonical_cfg, TRASH_DIR_NAME)? } catch { e => fail EditError.Doc(e) }
+    let .Some(trash) = checked else {
+        fail EditError.Doc(.Io { path: raw_trash.clone(), kind: "NotFound", detail: "trash directory vanished during validation" })
+    }
+    if !registry_path_is_dir(trash) { fail EditError.Doc(.NotADirectory { path: trash }) }
+    trash
+}
+
+/// `sanitize_trash_slug`: a bounded, lowercase ASCII folder name from a Project title.
+fn sanitize_trash_slug(title: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(MAX_TRASH_SLUG_CHARS)
+    let prev_dash = false
+    for i in 0..title.len() {
+        if out.len() >= MAX_TRASH_SLUG_CHARS { break }
+        let b = title.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum {
+            let lower = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+            out.push_byte(lower)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let raw = out.to_str() ?? ""
+    let end = raw.len()
+    while end > 0 && raw.byte(end - 1) == '-' { end -= 1 }
+    if end == 0 { "project" } else { "${raw[0..end]}" }
+}
+
+/// `compact_timestamp_for_filename`: only the ASCII letters and digits of an RFC-3339 time.
+fn compact_timestamp_for_filename(rfc3339: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(rfc3339.len())
+    for i in 0..rfc3339.len() {
+        let b = rfc3339.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { out.push_byte(b) }
+    }
+    let text = out.to_str() ?? ""
+    if text == "" { "0" } else { text }
+}
+
+/// `allocate_trash_destination`: a name for the trashed folder that nothing has yet.
+fn allocate_trash_destination(canonical_trash: str, title: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { EditError } {
+    let slug = sanitize_trash_slug(title)
+    let stamp = compact_timestamp_for_filename(zonda.secrets.now_rfc3339())
+    let pid = std.sys.Process.pid()
+    for seq in 0..64u64 {
+        let folder = "${slug}-${stamp}-${pid}-${seq}"
+        let candidate = std.path.join(canonical_trash, folder)
+        let there = try { let _ = std.sys.Fs.stat(candidate)?; true } catch { std.sys.IoError { .. } => false }
+        if !there { return candidate }
+    }
+    fail invalid_lifecycle("unable to allocate unique destination inside daemon trash directory")
+}

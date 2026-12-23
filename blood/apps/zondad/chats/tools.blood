@@ -54,17 +54,15 @@ fn ChatDesk.use_tool(d: ChatDesk, who: u64, token: str, request: Request) needs 
             .Err(.Body { message }) => malformed(message).to_reply(),
             .Err(.Params { message }) => tool_reply(request.body.view_of(), "\"error\":{\"code\":-32602,\"message\":${quoted(message)}}"),
             .Err(.Tool { message }) => refused_tool(request.body.view_of(), message),
-            .Ok(call) => match d.in_use(call) {
-                .Some(message) => refused_tool(request.body.view_of(), message),
-                .None => {
-                    let counts = room != 0 && call.has_id && changes_turn(call.name)
-                    let turn = if counts { d.note_before(room, project, is_slow_tool(call.name)) } else { "" }
-                    let answer = d.forward(who, request, std.bytes.of_str(call.body))
-                    // Before the agent hears of it, so that the turn cannot end first.
-                    if turn != "" { d.note_changes(room, project, turn) }
-                    answer
-                }
-            },
+            .Ok(call) if call.name == DELETE_TOOL && call.target != "" => d.delete_project(who, request, call),
+            .Ok(call) => {
+                let counts = room != 0 && call.has_id && changes_turn(call.name)
+                let turn = if counts { d.note_before(room, project, is_slow_tool(call.name)) } else { "" }
+                let answer = d.forward(who, request, std.bytes.of_str(call.body))
+                // Before the agent hears of it, so that the turn cannot end first.
+                if turn != "" { d.note_changes(room, project, turn) }
+                answer
+            }
         }
     }
     d.report(.Tooled { who, reply })
@@ -144,14 +142,27 @@ fn with_field(object: std.json.Value, name: str, value: std.json.Value) -> std.j
     made.finish()
 }
 
-/// Why the project a call is to delete has to stay: a chat is at work in it. Everything else that
-/// speaks against it the Rust daemon knows.
-fn ChatDesk.in_use(d: ChatDesk, call: RustCall) -> Option<str> needs { std.sys.Fs } {
-    if call.name != DELETE_TOOL || call.target == "" { return .None }
-    let project = std.sys.Fs.resolve(call.target) ?? return .None
-    let why = d.chats.with { mut c => c.uses(project) }
-    let .Some(reason) = why else { return .None }
-    .Some(zonda.acp.AcpError.HostRejected { reason: "project `${project}` is currently active and cannot be deleted: ${reason}" }.message())
+/// Has the Rust daemon delete a project, unless a chat is at work in it. Everything else that
+/// speaks against it the Rust daemon and [[Front.guard_delete]] know.
+fn ChatDesk.delete_project(d: ChatDesk, who: u64, request: Request, call: RustCall) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let project = std.sys.Fs.resolve(call.target) ?? return d.forward(who, request, std.bytes.of_str(call.body))
+    let why = begin_delete(d.chats, project)
+    if why is .None {
+        let token = d.chats.with { mut c => c.has_active_mcp_token(project) }
+        if token { end_delete(d.chats, project, false); why = .Some("project has an active MCP session token") }
+    }
+    if why is .Some(reason) {
+        return refused_tool(request.body.view_of(), zonda.acp.AcpError.HostRejected { reason: "project `${project}` is currently active and cannot be deleted: ${reason}" }.message())
+    }
+    let answer = d.forward(who, request, std.bytes.of_str(call.body))
+    end_delete(d.chats, project, tool_succeeded(answer))
+    answer
+}
+
+/// Whether the tool that `reply` is about did what it was asked.
+fn tool_succeeded(reply: Reply) -> bool {
+    if reply.status != 200 { return false }
+    try { !std.json.Cursor.new(std.bytes.of_str(reply.body)).field("result")?.bool_or("isError", true)? } catch { std.json.Bad { .. } => false }
 }
 
 fn refused_tool(body: [u8], message: str) -> Reply {

@@ -13,9 +13,11 @@ fn Desk.use_tool(
     call: ToolCall,
     check: bool,
     facts: Facts,
+    registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let made = try d.tool_result(call, check, facts, cache)
+    chats: std.sync.Mutex<Chats>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
+    let made = try d.tool_result(call, check, facts, registry_lock, cache, chats)
     match move made {
         .Ok((text, change)) => (tool_answer(call.id, as_value(text, true)), change),
         .Err(.NotOurs { reason }) => fail EditError.NotOurs { reason: reason.clone() },
@@ -53,8 +55,11 @@ fn Desk.tool_result(
     call: ToolCall,
     check: bool,
     facts: Facts,
+    registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    chats: std.sync.Mutex<Chats>,
+) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
+    // These do not need the project to be open. One of them is about to move it.
     match call.work {
         .List_plugins { kind } => {
             let project: Option<str> = if call.project == "" { .None } else { .Some(call.project.clone()) }
@@ -74,6 +79,25 @@ fn Desk.tool_result(
             d.rust.mirror_plugin_reload(canonical, cfg_dir)
             return (plugins_response_json(registry), .None)
         },
+        .List_projects => return (list_projects_result(facts)?, .None),
+        .Create_project { name } => {
+            let (text, change) = create_project_result(facts, registry_lock, d.rust, name)?
+            return (text, .Some(change))
+        }
+        .Open_project { target } => {
+            let (text, change) = d.open_project_result(target, check, .Plain, facts, registry_lock)?
+            return (text, .Some(change))
+        }
+        .Switch_project { target } => {
+            let (text, change) = d.open_project_result(target, check, .Switch, facts, registry_lock)?
+            return (text, .Some(change))
+        }
+        .Delete_project { target, confirm_title } => {
+            // Nobody may write through the old path once the folder has moved.
+            d.session = .None
+            let (text, change) = d.delete_project_result(facts, registry_lock, chats, target, confirm_title)?
+            return (text, .Some(change))
+        }
         _ => (),
     }
     d.open(call.project, check)?

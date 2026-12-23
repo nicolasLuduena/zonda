@@ -51,6 +51,11 @@ enum ToolWork {
         transition_id: Option<str>,
         params: Map<str, zonda.doc.ShaderParamValue>,
     },
+    List_projects,
+    Create_project { name: str },
+    Open_project { target: str },
+    Switch_project { target: str },
+    Delete_project { target: str, confirm_title: str },
 }
 
 /// Whether it can change the project's document, which is then part of the turn it is used in.
@@ -60,8 +65,8 @@ fn ToolWork.edits(w: ToolWork) -> bool {
         || w is .Apply_shader_filter { .. } || w is .Apply_clip_transition { .. }
 }
 
-/// Whether it can change anything in the project's folder.
-fn ToolWork.writes(w: ToolWork) -> bool { w.edits() || w is .Create_snapshot { .. } }
+/// Whether it can change anything in the project's folder, or the list of projects.
+fn ToolWork.writes(w: ToolWork) -> bool { w.edits() || w is .Create_snapshot { .. } || lists_project_tool(w) }
 
 /// The arguments of a call: the JSON of each by its name.
 struct ToolArgs { fields: Map<str, str> }
@@ -168,8 +173,11 @@ fn tool_shader_params(raw: str, what: str) -> Map<str, zonda.doc.ShaderParamValu
     out
 }
 
-/// Reads a call of one of Blood's tools that works on a project. `None` when `tool` is not one.
+/// Reads a call of one of Blood's tools that works on a project or their list. `None` when `tool`
+/// is not one.
 fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolCall> needs { std.sys.Fs } fails { Failure } {
+    let room: u64 = match caller { .Agent { room: its, .. } => its, .Owner => 0 }
+    if read_project_tool(tool, args, caller)? is .Some((project, work)) { return .Some(ToolCall { id: id.clone(), project, work, room }) }
     let asked = args.text("project_dir")?
     let own: Vec<str> = match tool {
         "inspect_project" | "undo" | "redo" | "list_snapshots" => [],
@@ -276,7 +284,36 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
             }
         }
     }
-    .Some(ToolCall { id: id.clone(), project, work, room: match caller { .Agent { room, .. } => room, .Owner => 0 } })
+    .Some(ToolCall { id: id.clone(), project, work, room })
+}
+
+/// The same for the tools that make, open and delete projects: the project each of them works on,
+/// or `""`, and its work.
+fn read_project_tool(tool: str, args: ToolArgs, caller: Caller) -> Option<(str, ToolWork)> needs { std.sys.Fs } fails { Failure } {
+    let asked = args.text("project_dir")?
+    let own: Vec<str> = match tool {
+        "create_project" => ["name"],
+        "list_projects" | "open_project" | "switch_project" => ["project_dir"],
+        "delete_project" => ["project_dir", "confirm_title"],
+        _ => return .None,
+    }
+    args.only(own)?
+    if tool == "list_projects" { let _ = caller.project_if_any(asked)?; return .Some(("", .List_projects)) }
+    if tool == "create_project" { return .Some(("", .Create_project { name: args.needed("name")? })) }
+    let target = args.needed("project_dir")?
+    let work: ToolWork = match tool {
+        "open_project" => .Open_project { target: target.clone() },
+        "switch_project" => .Switch_project { target: target.clone() },
+        _ => {
+            let confirm_title = args.needed("confirm_title")?
+            if caller is .Agent { project: bound, .. } {
+                let canonical = try { validate_existing_project_dir_no_symlinks(target)? } catch { e => fail Failure { message: tool_error(e) } }
+                if canonical == bound { fail Failure { message: "cannot delete the MCP session token's own bound Project" } }
+            }
+            .Delete_project { target: target.clone(), confirm_title }
+        }
+    }
+    .Some((target, work))
 }
 
 fn identifier(id: str, field: str) fails { Failure } {

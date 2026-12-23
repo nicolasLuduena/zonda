@@ -93,11 +93,13 @@ linear struct Chats {
     /// Every secret of the user this daemon has seen, removed ones too.
     secrets: Vec<str>,
     rooms_so_far: u64,
+    /// The projects somebody is deleting: no chat of theirs begins anything.
+    deleting: Vec<str>,
     closed: bool,
 }
 
 fn Chats.new() -> Chats {
-    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], files: [], asking: [], left: [], secrets: [], rooms_so_far: 0, closed: false }
+    Chats { rooms: [], bells: Vec.new_linear<Bell>(), seats: [], files: [], asking: [], left: [], secrets: [], rooms_so_far: 0, deleting: [], closed: false }
 }
 
 fn Chats.release(move c: Chats) {
@@ -148,11 +150,14 @@ fn Chats.detach(mut c: Chats, i: u64, with_profile: bool) {
     c.rooms[heir].profile = profile
 }
 
+fn being_deleted(project: str) -> zonda.acp.AcpError { .HostRejected { reason: "project `${project}` is being deleted" } }
+
 enum Entry { In { room: u64 }, Wait, Refused { error: zonda.acp.AcpError } }
 
 /// Lets one request at a time prepare a turn (`asker` is its client) or change settings ([[NO_CLIENT]]).
 fn Chats.enter(mut c: Chats, project: str, thread: str, asker: u64) -> Entry {
     if c.closed || (asker != NO_CLIENT && c.left.contains(asker)) { return .Refused { error: .SessionClosed } }
+    if c.deleting.contains(project) { return .Refused { error: being_deleted(project) } }
     let i = c.room_for(project, thread)
     if c.rooms[i].closing { return .Refused { error: .SessionClosed } }
     if c.rooms[i].entered || c.rooms[i].leaving { return .Wait }
@@ -491,9 +496,47 @@ fn Chats.seat_of(c: Chats, token: str) -> Option<(u64, str, str)> {
     found
 }
 
-/// Why a project cannot be deleted while its chats run.
-fn Chats.uses(c: Chats, project: str) -> Option<str> {
-    for r in c.rooms { if r.project == project && (r.keeper || r.entered || r.live is .Some(_)) { return .Some("project has an active chat turn or ACP session") } }
-    for s in c.seats { if s.project == project { return .Some("project has an active MCP session token") } }
-    .None
+/// Whether an agent may use a token for `project`.
+fn Chats.has_active_mcp_token(c: Chats, project: str) -> bool {
+    for s in c.seats { if s.project == project { return true } }
+    false
+}
+
+// ---- Deleting projects ----
+
+/// Whether an agent runs in one of the project's chats, also one that waits for the next prompt,
+/// or somebody prepares a turn.
+fn Chats.has_active_session_or_turn(c: Chats, project: str) -> bool {
+    for r in c.rooms { if r.project == project && (r.keeper || r.entered || r.live is .Some(_)) { return true } }
+    false
+}
+
+/// Whether somebody reads or writes a chat file of `project`.
+fn Chats.holds_files_of(c: Chats, project: str) -> bool {
+    let start = file_name(project, "")
+    for f in c.files { if f.starts_with(start) { return true } }
+    false
+}
+
+/// Keeps the chats of `project` from beginning any work until [[end_delete]]. Answers why the
+/// project has to stay, or `None` when it may go.
+fn begin_delete(chats: std.sync.Mutex<Chats>, project: str) -> Option<str> needs { std.sys.Clock } {
+    let used = chats.with { mut c => if c.has_active_session_or_turn(project) { true } else { c.deleting.push(project.clone()); false } }
+    if used { return .Some("project has an active chat turn or ACP session") }
+    // Whoever has a chat file now is done in a moment, and nobody writes one after that.
+    loop {
+        let held = chats.with { mut c => c.holds_files_of(project) }
+        if !held { return .None }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+}
+
+/// Ends what [[begin_delete]] began. When the project is gone, so are its chats.
+fn end_delete(chats: std.sync.Mutex<Chats>, project: str, gone: bool) {
+    chats.with { mut c => c.deleted(project, gone) }
+}
+
+fn Chats.deleted(mut c: Chats, project: str, gone: bool) {
+    for i in 0..c.deleting.len() { if c.deleting[i] == project { let _ = c.deleting.remove(i) ?? return; break } }
+    if gone { c.rooms.retain(|r| r.project != project) }
 }
