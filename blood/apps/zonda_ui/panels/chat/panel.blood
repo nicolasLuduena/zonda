@@ -88,6 +88,59 @@ priv fn request_thread(desk: zonda_ui.Desk, mut out: zonda_ui.Out, thread_id: st
     out.call_project(desk, TAG_GET, "/v1/chats/get", .Some(move body))
 }
 
+priv fn refresh_tag_for(thread_id: str) -> str {
+    "${TAG_REFRESH}:${thread_id}"
+}
+
+priv fn refresh_tag_thread_id(tag: str) -> Option<str> {
+    let prefix = "${TAG_REFRESH}:"
+    if tag.starts_with(prefix) {
+        return .Some("${tag[prefix.len()..]}")
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn mix_str_hash(seed: u64, text: str) -> u64 {
+    let h: u64 = seed
+    let data: [u8] = text
+    for i in 0..data.len {
+        h = (h ^ data[i].to_u64()) * 0x1000_0000_01B3u64
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn thread_id_entropy(s: State, desk: zonda_ui.Desk) -> (u64, u64) {
+    let (daemon_pid, daemon_port): (u64, u64) = match desk.status {
+        .Connected { pid, port } => (pid.to_u64(), port.to_u64()),
+        _ => (0u64, 0u64),
+    }
+    let entropy: u64 = 0xCBF2_9CE4_8422_2325u64
+    entropy = entropy ^ (daemon_port * 0x9E37_79B9_7F4A_7C15u64)
+    entropy = entropy ^ (pane_revision(s.pane) * 0xBF58_476D_1CE4_E5B9u64)
+    if desk.mirror is .Some(m) {
+        entropy = mix_str_hash(entropy, m.project_dir)
+        entropy = entropy ^ (m.revision * 0x94D0_49BB_1331_11EBu64)
+    }
+    let existing = pane_threads(s.pane)
+    entropy = entropy ^ (existing.len * 0x517C_C1B7_2722_0A95u64)
+    for t in existing {
+        entropy = mix_str_hash(entropy, t.id)
+        entropy = mix_str_hash(entropy, t.updated_at)
+    }
+    if entropy == 0u64 {
+        entropy = 0x9E37_79B9_7F4A_7C15u64
+    }
+    let pid_mix = if daemon_pid != 0u64 {
+        daemon_pid
+    } else {
+        let fallback = daemon_port ^ pane_revision(s.pane) ^ 1u64
+        if fallback == 0u64 { 1u64 } else { fallback }
+    }
+    (entropy, pid_mix)
+}
+
 /// Reads the thread on screen from the daemon again, deduplicating in-flight refreshes.
 priv fn request_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
@@ -96,15 +149,17 @@ priv fn request_refresh(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out
     let thread_id = active.id.clone()
     s.refresh_pending = .Some(thread_id.clone())
     let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}}"
-    out.call_project(desk, TAG_REFRESH, "/v1/chats/get", .Some(move body))
+    out.call_project(desk, refresh_tag_for(thread_id), "/v1/chats/get", .Some(move body))
 }
 
 /// Asks the daemon to cancel the running turn on the active thread (mutating non-`/tx` POST).
 priv fn request_cancel(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
     let .Some(dir) = desk.project_dir() else { return }
     let .Some(active) = s.pane.active_thread() else { return }
+    let thread_id = active.id.clone()
     s.pane.set_cancel_requested(true)
-    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(active.id)}}"
+    s.pane.clear_permissions(thread_id, .None)
+    let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"thread_id\":${zonda_ui.json_text(thread_id)}}"
     out.call_project_edit(desk, TAG_CANCEL, "/v1/chats/cancel", .Some(move body))
 }
 
@@ -129,7 +184,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .NewThread => {
             s.pane.clear_active_thread()
             s.pane.set_preferred_thread_id(.None)
-            let _ = s.pane.ensure_preferred_thread_id()
+            let (entropy, pid_mix) = thread_id_entropy(s, desk)
+            let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
         }
         .RefreshList => request_list(desk, mut out)
         .ToggleStep(tool_call_id) => { let _ = s.pane.toggle_step_expanded(tool_call_id) }
@@ -172,7 +228,8 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         .SyncThreadProfile(profile) => s.pane.sync_active_thread_profile(profile)
         .SubmitPrompt(text) => {
             if !s.pane.can_submit_prompt(text) { return }
-            let _ = s.pane.ensure_preferred_thread_id()
+            let (entropy, pid_mix) = thread_id_entropy(s, desk)
+            let _ = s.pane.ensure_preferred_thread_id(entropy, pid_mix)
         }
         .PreviewResult(res) => {
             if res.failed {
@@ -210,7 +267,13 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             handle_answer(mut s, tag, result, desk, mut out)
         }
         .Refused { tag, .. } => {
-            if tag == TAG_REFRESH { s.refresh_pending = .None }
+            if refresh_tag_thread_id(tag) is .Some(refreshed_id) {
+                if s.refresh_pending == .Some(refreshed_id) {
+                    s.refresh_pending = .None
+                }
+            } else if tag == TAG_CANCEL {
+                s.pane.set_cancel_requested(false)
+            }
         }
         _ => {}
     }
@@ -298,29 +361,46 @@ priv fn handle_answer(
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
-                if move decoded is .Ok(snap) {
-                    s.pane.list_thread(snap.thread)
-                    s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence)
-                    mark_pending_previews(mut s, desk)
+                match move decoded {
+                    .Ok(snap) => {
+                        s.pane.list_thread(snap.thread)
+                        s.pane.apply_thread_snapshot(move snap.thread, snap.live_sequence)
+                        mark_pending_previews(mut s, desk)
+                    }
+                    .Err(bad) => {
+                        let reason = "invalid chat thread JSON (expected ${bad.expected})"
+                        s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                    }
                 }
             }
             .Err(reason) => s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason))),
         }
         return
     }
-    if tag == TAG_REFRESH {
-        let pending = std.mem.replace(mut s.refresh_pending, .None)
+    if refresh_tag_thread_id(tag) is .Some(refreshed_id) {
+        if s.refresh_pending == .Some(refreshed_id.clone()) {
+            s.refresh_pending = .None
+        }
         match result {
             .Ok(body) => {
                 let decoded = try decode_chat_thread_response(body)
-                if move decoded is .Ok(snap) {
-                    if s.pane.refresh_active_thread(move snap) {
-                        mark_pending_previews(mut s, desk)
+                match move decoded {
+                    .Ok(snap) => {
+                        if snap.thread.id == refreshed_id && s.pane.refresh_active_thread(move snap) {
+                            mark_pending_previews(mut s, desk)
+                        }
+                    }
+                    .Err(bad) => {
+                        let is_open = s.pane.active_thread() is .Some(a) && a.id == refreshed_id
+                        if is_open {
+                            let reason = "invalid chat thread JSON (expected ${bad.expected})"
+                            s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                        }
                     }
                 }
             }
             .Err(reason) => {
-                let is_open = s.pane.active_thread() is .Some(a) && pending == .Some(a.id.clone())
+                let is_open = s.pane.active_thread() is .Some(a) && a.id == refreshed_id
                 if is_open {
                     s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
                 }
@@ -329,14 +409,27 @@ priv fn handle_answer(
         return
     }
     if tag == TAG_CANCEL {
-        if result is .Ok(body) {
-            let decoded = try decode_chat_cancel_response(body)
-            if decoded is .Ok(resp) {
-                if !resp.cancelled && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
-                    // Nothing was running, whatever the pane shows.
-                    s.pane.set_cancel_requested(false)
-                    request_refresh(mut s, desk, mut out)
+        match result {
+            .Ok(body) => {
+                let decoded = try decode_chat_cancel_response(body)
+                match decoded {
+                    .Ok(resp) => {
+                        if !resp.cancelled && s.pane.active_thread() is .Some(active) && active.id == resp.thread_id {
+                            // Nothing was running, whatever the pane shows.
+                            s.pane.set_cancel_requested(false)
+                            request_refresh(mut s, desk, mut out)
+                        }
+                    }
+                    .Err(bad) => {
+                        s.pane.set_cancel_requested(false)
+                        let reason = "invalid chat cancel JSON (expected ${bad.expected})"
+                        s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
+                    }
                 }
+            }
+            .Err(reason) => {
+                s.pane.set_cancel_requested(false)
+                s.pane.set_chat_error(.Some(desk.say_about("chat-action-failed", "reason", reason)))
             }
         }
         return

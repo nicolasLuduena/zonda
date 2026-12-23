@@ -203,33 +203,6 @@ priv fn io_err(path: str, e: std.sys.IoError) -> ChatPreviewError {
     ChatPreviewError.Io { path: path.clone(), reason: std.sys.IoKind.message(kind) }
 }
 
-priv fn verify_existing_child_within_root(
-    root_canonical: str,
-    child_name: str,
-) -> Option<str> needs { std.sys.Fs } fails { ChatPreviewError } {
-    let candidate = std.path.join(root_canonical, child_name)
-    let found = try {
-        let _ = std.sys.Fs.stat(candidate)?
-        true
-    } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => false,
-        e => fail io_err(candidate, e),
-    }
-    if !found { return .None }
-    let canonical = try { std.sys.Fs.resolve(candidate)? } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => fail ChatPreviewError.Doc(.PathTraversal { path: candidate }),
-        e => fail io_err(candidate, e),
-    }
-    let _ = try { std.sys.Fs.stat(canonical)? } catch {
-        std.sys.IoError { kind, .. } if kind is .NotFound => fail ChatPreviewError.Doc(.PathTraversal { path: candidate }),
-        e => fail io_err(candidate, e),
-    }
-    if !path_within(canonical, root_canonical) {
-        fail ChatPreviewError.Doc(.PathTraversal { path: candidate })
-    }
-    .Some(canonical)
-}
-
 /// Validates and canonicalizes an inline `render_frame` preview path, enforcing strict
 /// containment inside `<canonical_project_dir>/.zonda/cache/` (rejecting traversal segments,
 /// symlink escapes, paths outside `.zonda/cache/`, directories, and non-`.png` files).
@@ -250,7 +223,12 @@ priv fn resolve_safe_preview_path(
         fail ChatPreviewError.InvalidPath { reason: "project directory is not a directory" }
     }
 
-    let .Some(internals) = verify_existing_child_within_root(canonical_project, ".zonda")? else {
+    let internals_opt = try {
+        zonda.doc.verify_existing_child_within_root(canonical_project, ".zonda")?
+    } catch {
+        e => fail ChatPreviewError.Doc(e),
+    }
+    let .Some(internals) = internals_opt else {
         fail ChatPreviewError.InvalidPath { reason: "project `.zonda` directory does not exist" }
     }
     let int_st = try { std.sys.Fs.stat(internals)? } catch {
@@ -260,7 +238,12 @@ priv fn resolve_safe_preview_path(
         fail ChatPreviewError.InvalidPath { reason: "project `.zonda` entry is not a directory" }
     }
 
-    let .Some(canonical_cache) = verify_existing_child_within_root(internals, CACHE_DIR_NAME)? else {
+    let cache_opt = try {
+        zonda.doc.verify_existing_child_within_root(internals, CACHE_DIR_NAME)?
+    } catch {
+        e => fail ChatPreviewError.Doc(e),
+    }
+    let .Some(canonical_cache) = cache_opt else {
         fail ChatPreviewError.InvalidPath { reason: "project `.zonda/cache` directory does not exist" }
     }
     let cache_st = try { std.sys.Fs.stat(canonical_cache)? } catch {
@@ -320,9 +303,10 @@ priv fn resolve_safe_preview_path(
     }
 
     // Reject intra-cache symlinks at any intermediate directory component inside `.zonda/cache/`.
-    let cache_prefix = "${canonical_cache}/"
-    if candidate_path.starts_with(cache_prefix) {
-        let rest = "${candidate_path[cache_prefix.len()..]}"
+    let normalized_candidate = std.path.normalize(candidate_path)
+    let cache_prefix = if canonical_cache == "/" { "/" } else { "${canonical_cache}/" }
+    if normalized_candidate.starts_with(cache_prefix) {
+        let rest = "${normalized_candidate[cache_prefix.len()..]}"
         let cur = canonical_cache.clone()
         for part in rest.split("/") {
             if part.is_empty() || part == "." { continue }

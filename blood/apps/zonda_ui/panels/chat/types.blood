@@ -628,9 +628,8 @@ priv fn BoundedPayloadWriter.new(limit: u64) -> BoundedPayloadWriter {
     }
 }
 
-priv fn BoundedPayloadWriter.write_str(mut w: BoundedPayloadWriter, s: str) -> bool {
+priv fn BoundedPayloadWriter.write_bytes(mut w: BoundedPayloadWriter, data: [u8]) -> bool {
     if w.truncated { return false }
-    let data: [u8] = s
     let remaining = if w.limit >= w.buf.len() { w.limit - w.buf.len() } else { 0u64 }
     if data.len <= remaining {
         w.buf.push_bytes(data)
@@ -642,6 +641,60 @@ priv fn BoundedPayloadWriter.write_str(mut w: BoundedPayloadWriter, s: str) -> b
         w.truncated = true
         false
     }
+}
+
+priv fn BoundedPayloadWriter.write_str(mut w: BoundedPayloadWriter, s: str) -> bool {
+    let data: [u8] = s
+    w.write_bytes(data)
+}
+
+priv fn BoundedPayloadWriter.write_byte(mut w: BoundedPayloadWriter, b: u8) -> bool {
+    if w.truncated { return false }
+    if w.buf.len() >= w.limit {
+        w.truncated = true
+        return false
+    }
+    w.buf.push_byte(b)
+    true
+}
+
+priv fn hex_lower_digit(nibble: u8) -> u8 {
+    if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) }
+}
+
+/// Streams a JSON-escaped string directly into `w` without allocating an intermediate full copy,
+/// terminating as soon as `w.truncated` flips `true`.
+priv fn BoundedPayloadWriter.write_json_string(mut w: BoundedPayloadWriter, s: str) -> bool {
+    if !w.write_byte('"') { return false }
+    let data: [u8] = s
+    let i: u64 = 0
+    while i < data.len {
+        if w.truncated { return false }
+        let b = data[i]
+        if b == '"' {
+            if !w.write_str("\\\"") { return false }
+        } else if b == '\\' {
+            if !w.write_str("\\\\") { return false }
+        } else if b == 0x08u8 {
+            if !w.write_str("\\b") { return false }
+        } else if b == 0x0Cu8 {
+            if !w.write_str("\\f") { return false }
+        } else if b == 0x0Au8 {
+            if !w.write_str("\\n") { return false }
+        } else if b == 0x0Du8 {
+            if !w.write_str("\\r") { return false }
+        } else if b == 0x09u8 {
+            if !w.write_str("\\t") { return false }
+        } else if b < 0x20u8 {
+            if !w.write_str("\\u00") { return false }
+            if !w.write_byte(hex_lower_digit((b >> 4u8) & 0x0Fu8)) { return false }
+            if !w.write_byte(hex_lower_digit(b & 0x0Fu8)) { return false }
+        } else {
+            if !w.write_byte(b) { return false }
+        }
+        i += 1
+    }
+    w.write_byte('"')
 }
 
 priv fn BoundedPayloadWriter.write_indent(mut w: BoundedPayloadWriter, level: u64) -> bool {
@@ -665,7 +718,7 @@ priv fn write_pretty_json(mut w: BoundedPayloadWriter, v: std.json.Value, indent
         .Null => { let _ = w.write_str("null") }
         .Bool { value } => { let _ = w.write_str(if value { "true" } else { "false" }) }
         .Number { .. } => { let _ = w.write_str(zonda.acp.encode_json_value_canonical(v)) }
-        .Str { value } => { let _ = w.write_str(std.json.encode(value)) }
+        .Str { value } => { let _ = w.write_json_string(value) }
         .List { items } => {
             if items.len() == 0 {
                 let _ = w.write_str("[]")
@@ -704,7 +757,7 @@ priv fn write_pretty_json(mut w: BoundedPayloadWriter, v: std.json.Value, indent
                 if !w.write_indent(indent + 1) { return }
                 let key = sorted_keys[i]
                 let idx = last_idx.lookup(key) ?? 0
-                if !w.write_str(std.json.encode(key)) { return }
+                if !w.write_json_string(key) { return }
                 if !w.write_str(": ") { return }
                 write_pretty_json(mut w, values.get(idx), indent + 1)
                 if w.truncated { return }

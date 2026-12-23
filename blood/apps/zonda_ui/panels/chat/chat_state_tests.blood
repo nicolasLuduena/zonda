@@ -418,6 +418,32 @@ test "bounded payload formatter stops early on large unicode payload and matches
 
     let small = std.json.Value.parse("{\"b\":[\"ok\"],\"a\":1}")?
     assert format_step_payload(small) == "{\n  \"a\": 1,\n  \"b\": [\n    \"ok\"\n  ]\n}"
+
+    // Escaping parity for control chars, quotes, backslashes, and multibyte UTF-8 in keys and values.
+    let esc_raw = "{\"a\\\"b\\\\c\":\"line1\\nline2\\t\\r\\b\\f\\u0000\\u001f🚀\"}"
+    let esc_val = std.json.Value.parse(esc_raw)?
+    let esc_fmt = format_step_payload(esc_val)
+    assert esc_fmt == "{\n  \"a\\\"b\\\\c\": \"line1\\nline2\\t\\r\\b\\f\\u0000\\u001f🚀\"\n}"
+
+    // Huge single string (200 KiB) streams directly into BoundedPayloadWriter within the 5,120-byte budget.
+    let huge_blob = "a\"b\\c\n".repeat(34_134u64) // ~204,804 bytes (> 200 KiB)
+    assert huge_blob.len() > 200_000u64
+    let huge_str_val = std.json.Value.Str { value: huge_blob.clone() }
+    let huge_str_fmt = format_step_payload(huge_str_val)
+    assert huge_str_fmt.len() <= MAX_FORMATTED_PAYLOAD_BYTES
+    assert huge_str_fmt.ends_with("\n…")
+    assert huge_str_fmt.starts_with("\"a\\\"b\\\\c\\n")
+
+    // Headless sanitization with a huge single string also stays bounded within MAX_FORMATTED_PAYLOAD_BYTES.
+    let huge_headless = format_step_payload_sanitized(
+        std.json.Value.Str { value: "/tmp/.tmpEphemeral/Proj/${huge_blob}" },
+        .Some("/tmp/.tmpEphemeral/Proj"),
+        true,
+    )
+    assert huge_headless.len() <= MAX_FORMATTED_PAYLOAD_BYTES
+    assert huge_headless.ends_with("\n…")
+    assert huge_headless.contains("<project>/")
+    assert !huge_headless.contains(".tmpEphemeral")
 }
 
 priv fn make_test_step(id: str) -> zonda.chats.ToolCallRecord {
@@ -545,12 +571,22 @@ test "resolve_safe_preview_path and PNG IHDR bounds enforce containment and safe
         std.sys.Fs.make_dir_all(fake_dir_png)?
         let escape_link = std.path.join(qa_dir, "escape_symlink.png")
         std.sys.Fs.symlink(outside_png, escape_link)?
+        let intra_file_link = std.path.join(qa_dir, "intra_file_link.png")
+        std.sys.Fs.symlink(valid_png, intra_file_link)?
+        let cache_dir = std.path.join(project_dir, ".zonda/cache")
+        let sub_link = std.path.join(cache_dir, "sub_link")
+        std.sys.Fs.symlink(qa_dir, sub_link)?
+
+        let canonical_proj = std.sys.Fs.resolve(project_dir)?
+        let canonical_valid = std.sys.Fs.resolve(valid_png)?
 
         let ok_ref = RenderFramePreviewRef {
             relative_path: .Some(".zonda/cache/qa/valid.png"),
             mime_type: .Some("image/png"),
         }
-        assert resolve_safe_preview_path(project_dir, ok_ref)? == std.sys.Fs.resolve(valid_png)?
+        assert resolve_safe_preview_path(project_dir, ok_ref)? == canonical_valid
+        // Project dir with trailing slash still resolves valid previews cleanly.
+        assert resolve_safe_preview_path("${project_dir}/", ok_ref)? == canonical_valid
 
         // Relative output_path must be rejected as InvalidPath.
         let rel_out = RenderFramePreviewRef {
@@ -559,6 +595,34 @@ test "resolve_safe_preview_path and PNG IHDR bounds enforce containment and safe
         }
         let r1 = try resolve_safe_preview_path(project_dir, rel_out)
         assert r1 is .Err(.InvalidPath { .. })
+
+        // Intra-cache file symlink and directory symlinks (plain, `.` segment, leading `./`, `//`, output_path).
+        let intra_symlink_refs: Vec<RenderFramePreviewRef> = [
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/intra_file_link.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/./cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some("./.zonda/cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda//cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/./sub_link//valid.png") },
+            RenderFramePreviewRef { output_path: .Some("${canonical_proj}/.zonda/./cache//sub_link/valid.png") },
+        ]
+        for sym_ref in intra_symlink_refs {
+            let res = try resolve_safe_preview_path(project_dir, sym_ref)
+            assert res is .Err(.InvalidPath { .. })
+            let res_trailing_proj = try resolve_safe_preview_path("${project_dir}/", sym_ref)
+            assert res_trailing_proj is .Err(.InvalidPath { .. })
+        }
+
+        // Trailing slashes on file paths (both real and via symlink) must be rejected.
+        let trailing_refs: Vec<RenderFramePreviewRef> = [
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/sub_link/valid.png/") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/valid.png/") },
+            RenderFramePreviewRef { output_path: .Some("${canonical_proj}/.zonda/cache/sub_link/valid.png/") },
+        ]
+        for tr_ref in trailing_refs {
+            let res = try resolve_safe_preview_path(project_dir, tr_ref)
+            assert res.is_err()
+        }
 
         // Traversal, outside cache, non-PNG, dir masquerading as PNG, symlink escape all rejected.
         let bad_refs: Vec<RenderFramePreviewRef> = [
@@ -735,11 +799,34 @@ test "session config helpers, staged attachments, legacy serde, opencode profile
     assert !pane_thread_has_pending_permission(bg, "thread-other")
     assert pane_next_pending_permission(bg) is .Some(np) && np.thread_id == "thread-bg"
 
-    // Thread ID allocation produces valid thread IDs
+    // Thread ID allocation produces valid thread IDs and avoids colliding with existing threads
+    let collided0 = allocate_thread_id(0u64, 42u64, 1234u64)
+    let collided1 = allocate_thread_id(1u64, 42u64, 1234u64)
+    bg.set_threads([
+        zonda.chats.ChatThreadSummary {
+            id: collided0.clone(),
+            profile: .Mock,
+            title: .Some("Persisted 0"),
+            turn_count: 1u64,
+            created_at: "2026-12-16T00:00:00Z",
+            updated_at: "2026-12-16T00:00:00Z",
+        },
+        zonda.chats.ChatThreadSummary {
+            id: collided1.clone(),
+            profile: .Mock,
+            title: .Some("Persisted 1"),
+            turn_count: 1u64,
+            created_at: "2026-12-16T00:00:01Z",
+            updated_at: "2026-12-16T00:00:01Z",
+        },
+    ])
     let tid = bg.ensure_preferred_thread_id(42u64, 1234u64)
     assert tid.starts_with("chat-")
     assert tid.len() == 21u64
     assert zonda.chats.validate_thread_id(tid)? == tid
+    assert tid != collided0
+    assert tid != collided1
+    assert tid == allocate_thread_id(2u64, 42u64, 1234u64)
 }
 
 test "streaming reducer, dedup, step toggles, preview job collection, and turn transitions" {
