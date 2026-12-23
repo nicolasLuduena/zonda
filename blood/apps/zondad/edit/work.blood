@@ -1,0 +1,294 @@
+/// What the edit workers do. A project's [[Session]] travels with its job to the worker and back,
+/// and the event loop gives out one job per project at a time, so sessions need no locks.
+namespace zondad
+
+/// One job for one project. `project` is its canonical folder, or `""` for a request that names
+/// none yet.
+struct EditJob { project: str, session: Option<Session>, work: EditWork }
+
+enum EditWork {
+    /// A client's request. `turn` is its turn in the project's queue; `check` says that the Rust
+    /// daemon has had a turn since Blood last looked at the project.
+    Answer { who: u64, turn: u64, request: Request, facts: Facts, check: bool },
+    /// Let the Rust daemon take in what Blood wrote, before it gets its next request.
+    HandOver,
+}
+
+/// What comes back. The session does too.
+struct EditDone { project: str, session: Option<Session>, result: EditResult }
+
+enum EditResult {
+    Answered { who: u64, turn: u64, reply: Reply, change: Option<Change>, news: News },
+    /// The request as it was, for the Rust daemon.
+    NotOurs { who: u64, turn: u64, request: Request, news: News },
+    HandedOver,
+}
+
+/// What a worker learned about the project besides the answer.
+@derive(Eq, Show, Copy)
+struct News {
+    /// The Rust daemon has it open and does nothing in it by itself.
+    quiet: bool = false,
+    /// The files were not as Blood had left them, so it read them again.
+    reread: bool = false,
+    /// Blood may have changed the files.
+    wrote: bool = false,
+}
+
+/// One edit worker, doing one job after another.
+fn work_edits(
+    jobs: std.sync.Channel<EditJob>,
+    done: std.sync.Channel<Done>,
+    registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    rust: RustSide,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    loop {
+        let job = jobs.recv() ?? return
+        let EditJob { project, session, work } = move job
+        let desk = Desk { project: project.clone(), session: move session, rust: rust.clone(), news: News {} }
+        let result = match move work {
+            .Answer { who, turn, request, facts, check } => {
+                let answered = try desk.answer(request, facts, check, registry_lock)
+                let news = desk.news
+                match move answered {
+                    .Ok((reply, change)) => EditResult.Answered { who, turn, reply, change, news },
+                    .Err(.NotOurs { .. }) => EditResult.NotOurs { who, turn, request: move request, news },
+                    .Err(e) => EditResult.Answered { who, turn, reply: e.to_reply(), change: .None, news },
+                }
+            }
+            .HandOver => {
+                if desk.is_as_blood_left_it() {
+                    // Its notice of our own change is not news for anyone. The loop hears this
+                    // before the notice can arrive.
+                    let _ = done.send(Done.Expect { project: project.clone(), revision: desk.revision() })
+                    waker.wake()
+                }
+                desk.rust.touch(project) ?? ()
+                EditResult.HandedOver
+            }
+        }
+        let Desk { session: kept, .. } = move desk
+        let _ = done.send(Done.Edited { done: EditDone { project, session: move kept, result: move result } })
+        waker.wake()
+    }
+}
+
+/// A worker's view of the project it works on.
+struct Desk { project: str, session: Option<Session>, rust: RustSide, news: News }
+
+fn Desk.revision(d: Desk) -> u64 { if d.session is .Some(s) { s.store.revision() } else { 0 } }
+
+fn Desk.is_as_blood_left_it(d: Desk) -> bool needs { std.sys.Fs } {
+    let .Some(s) = d.session else { return false }
+    let now = project_hashes(d.project) ?? return false
+    now == s.seen
+}
+
+/// Opens the project at `path`, or makes sure that the open one is what is on disk
+/// (`get_or_open_session` and `reload_session_and_notify`). A change that Blood did not make is
+/// announced by the Rust daemon, which knows whether it was its own.
+fn Desk.open(mut d: Desk, path: str, check: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let real = try {
+        zonda.doc.validate_no_traversal_str(path)?
+        zonda.doc.canonicalize_existing(path)?
+    } catch { e => fail EditError.Doc(e) }
+    if real != d.project { fail EditError.NotOurs { reason: "the project moved while the request waited" } }
+    if check {
+        if d.rust.is_busy(d.project)? { fail EditError.NotOurs { reason: "the Rust daemon is at work in the project" } }
+        d.news.quiet = true
+    }
+    // Somebody may be writing the files right now. Each round reads them again.
+    for _ in 0..5u64 {
+        let before = project_hashes(d.project)?
+        if d.session is .Some(s) && s.seen == before { return }
+        d.rust.touch(d.project)?
+        d.session = .None
+        let fresh = Session.open(d.project)?
+        if fresh.seen != before { continue }
+        d.session = .Some(move fresh)
+        d.news.reread = true
+        return
+    }
+    fail EditError.NotOurs { reason: "the project keeps changing" }
+}
+
+fn Desk.answer(
+    mut d: Desk,
+    request: Request,
+    facts: Facts,
+    check: bool,
+    registry_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let body = request.body.view_of()
+    match request.path {
+        "/v1/projects/new" => (new_project(body, facts, registry_lock, d.rust)?, .None),
+        "/v1/projects/open" => {
+            let asked = read_edit_body(body, ["path"], ["config_dir"])?
+            // The list of projects is read first, so that a damaged one stops the request early.
+            let config = try { resolve_effective_config_dir(facts.config_dir, asked.texts.get_cloned("config_dir"))? } catch { e => fail EditError.Registry(e) }
+            let _ = try { ProjectRegistry.load(config)? } catch { e => fail EditError.Registry(e) }
+            d.open(existing_project(asked.text("path"))?, check)?
+            let .Some(s) = d.session else { fail not_open() }
+            let project = s.store.project()
+            let missing = missing_media(d.project, project)?
+            list_opened(registry_lock, config, d.project, project.title)?
+            (info_reply(d.project, project, s.store.revision(), missing)?, .None)
+        }
+        "/v1/projects/snapshot" => {
+            let path = if request.method is .Get { asked_project(request.query)? } else { read_edit_body(body, ["project_dir"], [])?.text("project_dir") }
+            d.open(path, check)?
+            let .Some(s) = d.session else { fail not_open() }
+            let missing = missing_media(d.project, s.store.project())?
+            (state_reply(d.project, s, missing)?, .None)
+        }
+        "/v1/projects/transcript/doc" => {
+            let asked = read_edit_body(body, ["project_dir", "transcript_id"], [])?
+            let id = asked.text("transcript_id")
+            try { zonda.doc.validate_identifier(id, "transcript_id")? } catch { e => fail EditError.Doc(e) }
+            d.open(asked.text("project_dir"), check)?
+            let .Some(s) = d.session else { fail not_open() }
+            (transcript_reply(d.project, id, s.transcripts.get_cloned(id)), .None)
+        }
+        "/v1/projects/snapshots/list" => {
+            d.open(read_edit_body(body, ["project_dir"], [])?.text("project_dir"), check)?
+            let listed = try { zonda.snapshots.list_snapshots(d.project)? } catch { e => fail EditError.Snapshot(e) }
+            let texts: Vec<str> = []
+            for one in listed { texts.push(one.to_json()) }
+            (Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"snapshots\":[${std.text.join(texts, ",")}]}" }, .None)
+        }
+        "/v1/projects/snapshots/create" => {
+            let asked = read_edit_body(body, ["project_dir", "label"], [])?
+            d.open(asked.text("project_dir"), check)?
+            let .Some(s) = d.session else { fail not_open() }
+            let taken = s.snapshot(asked.text("label"), .Named, zonda.secrets.now_rfc3339())?
+            (Reply { status: 200, body: "{\"project_dir\":${quoted(d.project)},\"snapshot\":${taken.to_json()}}" }, .None)
+        }
+        "/v1/projects/tx" => {
+            let asked = read_edit_body(body, ["project_dir", TRANSACTION], [])?
+            let .Some(tx) = asked.transaction else { fail EditError.Refused { status: 400, message: "malformed JSON payload: missing field `transaction`" } }
+            d.open(asked.text("project_dir"), check)?
+            d.change(.Commit { tx: tx.clone() })?
+        }
+        "/v1/projects/undo" => {
+            d.open(read_edit_body(body, ["project_dir"], [])?.text("project_dir"), check)?
+            d.change(.Undo)?
+        }
+        "/v1/projects/redo" => {
+            d.open(read_edit_body(body, ["project_dir"], [])?.text("project_dir"), check)?
+            d.change(.Redo)?
+        }
+        "/v1/projects/snapshots/restore" => {
+            let asked = read_edit_body(body, ["project_dir", "snapshot_id"], [])?
+            d.open(asked.text("project_dir"), check)?
+            d.change(.Restore { id: asked.text("snapshot_id") })?
+        }
+        "/v1/chats/undo-turn" => {
+            let asked = read_edit_body(body, ["project_dir", "thread_id", "turn_id"], [])?
+            let thread = asked.text("thread_id")
+            let turn = asked.text("turn_id")
+            let _ = try { zonda.chats.validate_thread_id(thread)? } catch { e => fail EditError.Chat(e) }
+            try { zonda.doc.validate_identifier(turn, "turn_id")? } catch { e => fail EditError.Doc(e) }
+            d.open(asked.text("project_dir"), check)?
+            d.change(.Restore { id: snapshot_before_turn(d.project, thread, turn)? })?
+        }
+        other => fail EditError.NotOurs { reason: "no answer for `${other}`" },
+    }
+}
+
+fn not_open() -> EditError { EditError.NotOurs { reason: "the project is not open" } }
+
+/// The ways to change a project.
+enum ChangeWork { Commit { tx: zonda.proto.Transaction }, Undo, Redo, Restore { id: str } }
+
+/// Changes the open project on disk and in memory, or neither.
+fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+    let made = try {
+        match work {
+            .Commit { tx } => try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail engine_failure(move e) },
+            .Undo => try { s.store.undo()? } catch { e => fail engine_failure(move e) },
+            .Redo => try { s.store.redo()? } catch { e => fail engine_failure(move e) },
+            .Restore { id } => s.restore(id)?,
+        }
+    }
+    let kept = try s.wrote()
+    // Without knowing what is on disk now, the next request reads it all again.
+    d.news.wrote = kept is .Err(_) || s.seen != before
+    if kept is .Ok(_) && (made is .Ok(_) || !d.news.wrote) { d.session = .Some(move s) }
+    let diff = made?
+    kept?
+    let (reply, change) = Change.of(d.project, diff)?
+    (reply, .Some(change))
+}
+
+/// The snapshot taken before turn `turn` of chat `thread` (`handle_chat_undo_turn`).
+fn snapshot_before_turn(project: str, thread: str, turn: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let chat = try { zonda.chats.ChatStore.new(project)?.load_thread(thread)? } catch { e => fail EditError.Chat(e) }
+    for t in chat.turns {
+        if t.turn_id != turn { continue }
+        let .Some(link) = t.snapshot_link else {
+            fail EditError.Chat(.HostRejected { reason: "chat turn `${turn}` has no pre-turn snapshot link to undo" })
+        }
+        let checked = zonda.snapshots.TurnSnapshotLink {
+            pre_snapshot_id: link.pre_snapshot_id.clone(), post_snapshot_id: link.post_snapshot_id.clone(),
+            pre_revision: link.pre_revision, post_revision: link.post_revision,
+        }
+        try { checked.validate()? } catch { e => fail EditError.Snapshot(e) }
+        return checked.pre_snapshot_id
+    }
+    fail EditError.Chat(.HostNotFound { reason: "chat turn `${turn}` not found in thread `${thread}`" })
+}
+
+fn missing_media(folder: str, project: zonda.doc.Project) -> Vec<zonda.doc.MissingMedia> needs { std.sys.Fs } fails { EditError } {
+    try { zonda.doc.inspect_missing_media(folder, project)? } catch { e => fail EditError.Doc(e) }
+}
+
+/// The project a `GET` names.
+fn asked_project(query: str) -> str fails { EditError } {
+    let asked = try { only_parameter(query, "project")? } catch {
+        Failure { message } => fail EditError.Refused { status: 400, message: "Failed to deserialize query string: ${message}" },
+    }
+    let .Some(path) = asked else { fail EditError.Refused { status: 400, message: "Failed to deserialize query string: missing field `project`" } }
+    path
+}
+
+/// Puts a project at the front of the list of recent ones.
+fn list_opened(lock: view std.sync.Shared<std.sync.Mutex<u8>>, config: str, project: str, title: str) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let now = zonda.secrets.now_rfc3339()
+    let saved = std.sync.Shared.with_mutex<u8, Result<str, RegistryError>>(
+        lock,
+        |mut _guard: u8| -> Result<str, RegistryError> {
+            try {
+                let list = ProjectRegistry.load(config)?
+                registry_record_opened(mut list, project, title, now)
+                registry_save(list, config)?
+            }
+        },
+    )
+    if saved is .Err(e) { fail EditError.Registry(e) }
+}
+
+/// `create_project_in_state` of `crates/zondad/src/mcp_projects.rs`.
+fn new_project(
+    body: [u8],
+    facts: Facts,
+    lock: view std.sync.Shared<std.sync.Mutex<u8>>,
+    rust: RustSide,
+) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let asked = read_edit_body(body, ["name"], ["dir", "config_dir", "projects_dir"])?
+    let name = asked.text("name")
+    let config = try { resolve_effective_config_dir(facts.config_dir, asked.texts.get_cloned("config_dir"))? } catch { e => fail EditError.Registry(e) }
+    let _ = try { ProjectRegistry.load(config)? } catch { e => fail EditError.Registry(e) }
+    let now = zonda.secrets.now_rfc3339()
+    let made = if asked.texts.get_cloned("dir") is .Some(folder) { init_project(folder, name, now)? } else {
+        let root = asked.texts.get_cloned("projects_dir") ?? facts.projects_dir.clone() ?? fail EditError.Registry(.MissingHomeDir)
+        init_project_in(root, name, now)?
+    }
+    list_opened(lock, config, made, name)?
+    let s = Session.open(made)?
+    // From now on somebody watches the project, so a change from outside will be announced.
+    rust.touch(made) ?? ()
+    info_reply(made, s.store.project(), s.store.revision(), [])?
+}
