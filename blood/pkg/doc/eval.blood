@@ -1,0 +1,92 @@
+// Which moment of which media a timed composition shows, ported from
+// `crates/zonda-doc/src/eval.rs` (`eval_timed_clip_visual_source`), and the same as a list of spans.
+namespace zonda.doc
+
+/// The place in its media that a clip shows when the timeline is at `t`, inside the clip or not.
+pub fn Clip.source_time(c: Clip, t: zonda.time.Ticks) -> zonda.time.Ticks fails { DocError } {
+    try {
+        c.source_in.checked_add(t.checked_sub(c.timeline_in)?.checked_mul_rational(c.playback_rate)?)?
+    } catch {
+        te => fail .Time(te),
+    }
+}
+
+/// What a track of video shows at one tick.
+@derive(Eq, Show)
+pub struct VideoSource {
+    pub clip_id: str
+    pub media_id: str
+    pub source_time: zonda.time.Ticks
+}
+
+/// The clip that is on at `t`, or `.None` in a gap. It doesn't ask whether the track is visible.
+pub fn Track.video_at(track: Track, t: zonda.time.Ticks) -> Option<VideoSource> fails { DocError } {
+    for c in track.clips {
+        if c.timeline_range()?.contains(t) {
+            return .Some(VideoSource { clip_id: c.id.clone(), media_id: c.media_id.clone(), source_time: c.source_time(t)? })
+        }
+    }
+    .None
+}
+
+/// A stretch of one media file on the timeline: one clip, or several that carry straight on.
+@derive(Eq, Show)
+pub struct VideoSpan {
+    pub media_id: str
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub source_in: zonda.time.Ticks
+    pub playback_rate: zonda.time.Rational
+}
+
+/// A valid track's clips as spans, in the order they play. Neighbours that go on in the same file
+/// where the one before stops become one, so a cut that changes nothing changes nothing here either.
+pub fn Track.video_spans(track: Track) -> Vec<VideoSpan> fails { DocError } {
+    let out: Vec<VideoSpan> = []
+    for c in track.clips {
+        let _ = c.timeline_range()?
+        out.push(VideoSpan {
+            media_id: c.media_id.clone(),
+            timeline_in: c.timeline_in,
+            duration: c.duration,
+            source_in: c.source_in,
+            playback_rate: c.playback_rate,
+        })
+    }
+    // The file lists clips in the order they were added.
+    out.sort_by(|a, b| a.timeline_in.cmp(b.timeline_in))
+    let joined: Vec<VideoSpan> = []
+    for s in out {
+        if joined.len() > 0 {
+            let last = joined[joined.len() - 1]
+            if last.goes_on_in(s) {
+                let whole = try { last.duration.checked_add(s.duration)? } catch { te => fail .Time(te) }
+                joined[joined.len() - 1].duration = whole
+                continue
+            }
+        }
+        joined.push(s.clone())
+    }
+    joined
+}
+
+/// At another speed the source time is rounded from each clip's own start, so those stay apart.
+priv fn VideoSpan.goes_on_in(s: VideoSpan, next: VideoSpan) -> bool {
+    let plain = s.playback_rate.num() == s.playback_rate.den() && next.playback_rate.num() == next.playback_rate.den()
+    plain && s.media_id == next.media_id
+        && next.timeline_in.value - s.timeline_in.value == s.duration.value
+        && next.source_in.value - s.source_in.value == s.duration.value
+}
+
+/// The first visible video track, the one at the bottom of the picture. An empty one counts only when
+/// there is no other.
+pub fn Timeline.first_video_track(tl: Timeline) -> Option<u64> {
+    let empty: Option<u64> = .None
+    for i in 0..tl.tracks.len() {
+        let track = tl.tracks[i]
+        if !track.visible || track.kind != .Video { continue }
+        if !track.clips.is_empty() { return .Some(i) }
+        if empty is .None { empty = .Some(i) }
+    }
+    empty
+}

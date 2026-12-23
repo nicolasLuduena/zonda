@@ -41,7 +41,20 @@ enum Over { Nothing, Ruler, Lane }
 struct Laid { scale: Scale, room: Room, duration: i64, rate: Rate, clips: u64 }
 
 /// What the rest of the drawing depends on.
-struct Drawn { playhead: i64 = -1, playing: bool = false, message: str = "", selected: Option<str> = .None, hovered: Option<u64> = .None }
+@derive(Eq)
+struct Drawn {
+    playhead: i64 = -1
+    playing: bool = false
+    message: str = ""
+    aside: str = ""
+    problem: Vec<str> = []
+    selected: Option<str> = .None
+    hovered: Option<u64> = .None
+    picture: Option<ui.ImageId> = .None
+    /// Of the picture, then of the canvas.
+    sizes: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    unreadable: bool = false
+}
 
 struct Label { px: i64, text: str }
 
@@ -54,11 +67,22 @@ pub struct Timeline {
     pub selected: Option<str> = .None
     /// A sentence for the user, such as why something failed.
     pub message: str = ""
-    /// The picture at the playhead and its size in pixels. It is drawn as large as fits. New
-    /// pixels under the same id are the owner's to announce, with `ui.Scene.invalidate`.
+    /// A sentence for when there is nothing else to say under the tracks.
+    pub aside: str = ""
+    /// Why there is no timeline to show, a sentence a line. It takes the place of the picture.
+    pub problem: Vec<str> = []
+    /// The size of the finished video and the colour where no clip covers it.
+    pub canvas_w: u32 = 1920u32
+    pub canvas_h: u32 = 1080u32
+    pub backdrop: ui.Color = BLACK
+    /// The picture at the playhead and its size in pixels, or `.None` where only the backdrop shows. It
+    /// is drawn on the canvas as large as fits. New pixels under the same id are the owner's to
+    /// announce, with `ui.Scene.invalidate`.
     pub picture: Option<ui.ImageId> = .None
     pub picture_w: u32 = 1920u32
     pub picture_h: u32 = 1080u32
+    /// The clip at the playhead has a file, but no picture came out of it.
+    pub unreadable: bool = false
     /// In order and without overlaps. Replace them with `set_clips`.
     priv clips: Vec<Clip> = []
     priv clips_version: u64 = 0
@@ -70,8 +94,9 @@ pub struct Timeline {
     priv goal: Scale = Scale {}
     /// All of the timeline is in view, and stays so when the window or the duration changes.
     priv fitted: bool = true
-    /// The pointer's pixel while it drags along the ruler; outside the track too.
-    priv scrub: Option<i64> = .None
+    /// The pointer's place in points while it drags along the ruler; outside the track too. Not in
+    /// pixels, as the window may move to a denser display meanwhile.
+    priv scrub: Option<f32> = .None
     priv over: Over = .Nothing
     priv over_px: i64 = 0
     priv hovered: Option<u64> = .None
@@ -99,6 +124,8 @@ const GLIDE_NS: f64 = 45_000_000.0
 pub fn Timeline.set_clips(mut t: Timeline, move clips: Vec<Clip>) {
     t.clips = move clips
     t.clips_version += 1
+    // These point into the old clips. Until the next refresh there is nothing to hit.
+    t.blocks = []
     t.hovered = .None
 }
 
@@ -112,6 +139,15 @@ pub fn Timeline.take_wishes(mut t: Timeline) -> Wishes {
 pub fn Timeline.cursor(t: Timeline) -> ui.PointerCursor {
     if t.duration.value > 0 && (t.scrub is .Some(_) || t.over == .Ruler) { .ResizeEW } else { .Default }
 }
+
+/// A window that is just opening or closing can report no size, or no density.
+fn Room.sane(r: Room, before: Room) -> Room {
+    let dense = r.px_per_pt > 0.0 && r.px_per_pt < 1000.0
+    Room { width: sane_size(r.width), height: sane_size(r.height), px_per_pt: if dense { r.px_per_pt } else { before.px_per_pt } }
+}
+
+/// Not a number compares as neither.
+priv fn sane_size(x: f32) -> f32 { if x > 0.0 && x < 1_000_000.0 { x } else { 0.0 } }
 
 fn to_px(pt: f32, room: Room) -> i64 { (pt * room.px_per_pt).round().to_i64() }
 
@@ -128,7 +164,8 @@ fn Timeline.fit(t: Timeline) -> Scale { fit_scale(t.duration.value, t.track_px()
 
 /// Lets the view move on: call it once a refresh, after filling in the fields and before drawing.
 /// Returns whether anything on screen changed.
-pub fn Timeline.refresh(mut t: Timeline, room: Room, now_ns: u64) -> bool {
+pub fn Timeline.refresh(mut t: Timeline, reported: Room, now_ns: u64) -> bool {
+    let room = reported.sane(t.room)
     let dt = std.num.min(now_ns.saturating_sub(t.now_ns), 50_000_000)
     t.now_ns = now_ns
     if room != t.room {
@@ -142,17 +179,37 @@ pub fn Timeline.refresh(mut t: Timeline, room: Room, now_ns: u64) -> bool {
         t.scale = t.goal
     }
     t.settle_goal()
-    if t.scrub is .Some(px) { t.scrub_on(px, dt) } else { t.follow() }
+    if t.scrub is .Some(x) { t.scrub_on(t.pointer_px(x), dt) } else { t.follow() }
     t.last_playhead = t.playhead.value
     t.glide(dt)
     let changed = t.lay_out()
     t.hovered = if t.over == .Lane { t.clip_at_px(t.over_px) } else { .None }
-    let d = t.drawn
-    if d.playhead != t.playhead.value || d.playing != t.playing || d.message != t.message || d.selected != t.selected || d.hovered != t.hovered {
-        t.drawn = Drawn { playhead: t.playhead.value, playing: t.playing, message: t.message.clone(), selected: t.selected.clone(), hovered: t.hovered }
+    if t.outdated() {
+        t.drawn = Drawn {
+            playhead: t.playhead.value,
+            playing: t.playing,
+            message: t.message.clone(),
+            aside: t.aside.clone(),
+            problem: t.problem.clone(),
+            selected: t.selected.clone(),
+            hovered: t.hovered,
+            picture: t.picture,
+            sizes: t.sizes(),
+            unreadable: t.unreadable,
+        }
         changed = true
     }
     changed
+}
+
+priv fn Timeline.sizes(t: Timeline) -> [u32; 4] { [t.picture_w, t.picture_h, t.canvas_w, t.canvas_h] }
+
+/// Whether anything but the ruler and the lane looks different from what was drawn last.
+priv fn Timeline.outdated(t: Timeline) -> bool {
+    let d = t.drawn
+    d.playhead != t.playhead.value || d.playing != t.playing || d.message != t.message || d.aside != t.aside
+        || d.problem != t.problem || d.selected != t.selected || d.hovered != t.hovered || d.picture != t.picture
+        || d.sizes != t.sizes() || d.unreadable != t.unreadable
 }
 
 priv fn Timeline.settle_goal(mut t: Timeline) {
@@ -217,10 +274,23 @@ priv fn Timeline.lay_out(mut t: Timeline) -> bool {
     t.blocks = blocks_of(t.clips, t.scale, width, t.tiny_px())
     let hours = t.duration.value >= SECOND * 3600
     let label_px = to_px(label_width(t.duration.value) + 16.0, t.room)
-    t.marks = ruler_for(t.rate, t.scale.per_px, label_px, to_px(MARK_PT, t.room)).marks(t.scale, width, t.duration.value)
+    let ruler = ruler_for(t.rate, t.scale.per_px, label_px, to_px(MARK_PT, t.room))
+    t.marks = ruler.marks(t.scale, width, t.duration.value)
     t.labels = []
     let room_px = to_px(label_width(t.duration.value) + 6.0, t.room)
+    // Zoomed in to frames, most labels count within a second. Which one stays at the left edge, until
+    // the next second's own label gets there.
+    let kept: i64 = 0
+    if ruler.major is .Frames(_) && t.duration.value > 0 {
+        let second = ruler.second_at(t.scale.origin)
+        let now = Mark { px: 0, at: 0, major: true, second, frame: 0 }
+        let next = t.scale.px(ruler.second_frame(second + 1) * ruler.frame)
+        kept = room_px
+        if next >= room_px { t.labels.push(Label { px: 0, text: now.label(hours) }) }
+    }
     for m in t.marks {
+        if m.frame > 0 && m.px < kept { continue }
+        if m.frame == 0 && m.px == 0 && kept > 0 { continue }
         // A label that would be cut at the right edge is left out.
         if m.major && m.px + room_px <= width { t.labels.push(Label { px: m.px, text: m.label(hours) }) }
     }
@@ -253,7 +323,11 @@ priv fn Timeline.set_playing(mut t: Timeline, on: bool) {
 }
 
 /// The pixel a pointer at `x` points is in.
-priv fn Timeline.pointer_px(t: Timeline, x: f32) -> i64 { (x * t.room.px_per_pt).floor().to_i64() }
+priv fn Timeline.pointer_px(t: Timeline, x: f32) -> i64 {
+    // No pointer is further out than this.
+    let near = if x > -100_000.0 && x < 100_000.0 { x } else if x > 0.0 { 100_000.0 } else { -100_000.0 }
+    (near * t.room.px_per_pt).floor().to_i64()
+}
 
 fn Timeline.update(mut t: Timeline, msg: Msg) {
     match msg {
@@ -270,9 +344,8 @@ fn Timeline.update(mut t: Timeline, msg: Msg) {
         .Scrub(x) => {
             if t.duration.value <= 0 { return }
             t.set_playing(false)
-            let px = t.pointer_px(x)
-            t.scrub = .Some(px)
-            t.seek_to(t.time_at(px))
+            t.scrub = .Some(x)
+            t.seek_to(t.time_at(t.pointer_px(x)))
         }
         .ScrubEnd => t.scrub = .None
         .Press(x) => {
