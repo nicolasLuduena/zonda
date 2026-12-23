@@ -1,9 +1,584 @@
-// Command family stub for E4: audio tracks and audio clips.
+// Audio track and audio clip command execution (`AddAudioTrack`, `UpdateAudioTrack`,
+// `RemoveAudioTrack`, `AddAudioClip`, `UpdateAudioClip`, `RemoveAudioClip`),
+// ported from `crates/zonda-engine/src/bus.rs:606-733,2413-2798` and
+// `crates/zonda-engine/src/timeline.rs:839-904`.
 namespace zonda.engine
 
+/// Resolves a timed composition's timeline duration matching `bus.rs:find_timeline_ref`.
+pub fn e4_timeline_duration(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> zonda.time.Ticks fails { EngineError } {
+    let .Some(comp) = project.compositions.get_view(composition_id) else {
+        fail .NotFound { kind: "composition", id: composition_id.clone() }
+    }
+    match comp.body {
+        .Timed { timeline } => timeline.duration,
+        .Static { .. } => fail .Doc(.InvalidField {
+            field: "composition_id",
+            reason: "timeline commands require a timed composition",
+        }),
+    }
+}
+
+pub fn e4_find_audio_track_index(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+) -> u64 fails { EngineError } {
+    let .Some(tracks) = project.audio_tracks.get_view(composition_id) else {
+        fail .NotFound { kind: "audio_track", id: track_id.clone() }
+    }
+    let slice = tracks.view_of()
+    for i in 0..slice.len {
+        if slice[i].id == track_id { return i }
+    }
+    fail .NotFound { kind: "audio_track", id: track_id.clone() }
+}
+
+pub fn e4_composition_has_track_id(
+    project: zonda.doc.Project,
+    composition_id: str,
+    track_id: str,
+) -> bool {
+    if project.compositions.get_view(composition_id) is .Some(comp) {
+        if comp.body is .Timed { timeline } {
+            for t in timeline.tracks {
+                if t.id == track_id { return true }
+            }
+        }
+    }
+    if project.audio_tracks.get_view(composition_id) is .Some(tracks) {
+        for t in tracks.view_of() {
+            if t.id == track_id { return true }
+        }
+    }
+    false
+}
+
+pub fn e4_composition_has_clip_id(
+    project: zonda.doc.Project,
+    composition_id: str,
+    clip_id: str,
+) -> bool {
+    if project.compositions.get_view(composition_id) is .Some(comp) {
+        if comp.body is .Timed { timeline } {
+            for t in timeline.tracks {
+                for c in t.clips {
+                    if c.id == clip_id { return true }
+                }
+            }
+        }
+    }
+    if project.audio_tracks.get_view(composition_id) is .Some(tracks) {
+        for t in tracks.view_of() {
+            for c in t.clips {
+                if c.id == clip_id { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Validates audio clip source bounds using exact 128-bit rational arithmetic,
+/// matching `crates/zonda-engine/src/timeline.rs:839-904`.
+pub fn e4_validate_audio_clip_source_bounds(
+    clip_id: str,
+    media: Map<str, zonda.doc.SmartMedia>,
+    media_id: str,
+    duration: zonda.time.Ticks,
+    source_in: zonda.time.Ticks,
+    playback_rate: zonda.time.Rational,
+) fails { EngineError } {
+    if duration <= zonda.time.ZERO || source_in < zonda.time.ZERO {
+        fail .SourceBoundsOutOfRange {
+            clip_id: clip_id.clone(),
+            reason: "source_in must be >= 0 and duration must be > 0",
+        }
+    }
+    if !playback_rate.is_positive() {
+        fail .InvalidTimelineEdit {
+            reason: "clip playback_rate must be strictly positive",
+        }
+    }
+    let scaled_dur = try {
+        duration.checked_mul_rational(playback_rate)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+    if scaled_dur <= zonda.time.ZERO {
+        fail .SourceBoundsOutOfRange {
+            clip_id: clip_id.clone(),
+            reason: "source span must be strictly positive",
+        }
+    }
+    let _ = try {
+        source_in.checked_add(scaled_dur)?
+    } catch {
+        te => fail .Doc(.Time(te)),
+    }
+
+    let .Some(asset) = media.get_view(media_id) else {
+        fail .Doc(.MissingReference {
+            kind: "smart_media",
+            id: media_id.clone(),
+        })
+    }
+    match asset.kind {
+        .Audio | .Video => {},
+        .Image | .Font => fail .InvalidTimelineEdit {
+            reason: "audio track clip must reference audio or video SmartMedia",
+        },
+    }
+    if asset.duration is .Some(media_duration) {
+        let den = playback_rate.den().to_u64()
+        let num = playback_rate.num().to_u64()
+        let s = std.u64.mul_wide(source_in.as_i64().to_u64(), den)
+        let d = std.u64.mul_wide(duration.as_i64().to_u64(), num)
+        let lo = s.lo.wrapping_add(d.lo)
+        let carry: u64 = if lo < s.lo { 1 } else { 0 }
+        let hi = try {
+            s.hi.checked_add(d.hi)?.checked_add(carry)?
+        } catch {
+            std.Overflow { .. } => fail .Doc(.Time(.Overflow)),
+        }
+        if hi >= 0x8000_0000_0000_0000u64 {
+            fail .Doc(.Time(.Overflow))
+        }
+        if media_duration < zonda.time.ZERO {
+            fail .SourceBoundsOutOfRange {
+                clip_id: clip_id.clone(),
+                reason: "source_out exceeds media_duration",
+            }
+        }
+        let rhs = std.u64.mul_wide(media_duration.as_i64().to_u64(), den)
+        if hi > rhs.hi || (hi == rhs.hi && lo > rhs.lo) {
+            fail .SourceBoundsOutOfRange {
+                clip_id: clip_id.clone(),
+                reason: "source_out exceeds media_duration",
+            }
+        }
+    }
+}
+
+pub fn e4_validate_audio_clip_dynamic(
+    project: zonda.doc.Project,
+    clip: zonda.doc.AudioClip,
+    timeline_duration: zonda.time.Ticks,
+) fails { EngineError } {
+    try { let _ = clip.validate(project.media, timeline_duration)? } catch { e => fail .Doc(e) }
+    e4_validate_audio_clip_source_bounds(
+        clip.id,
+        project.media,
+        clip.media_id,
+        clip.duration,
+        clip.source_in,
+        clip.playback_rate,
+    )?
+}
+
+pub fn e4_validate_audio_track_dynamic(
+    project: zonda.doc.Project,
+    track: zonda.doc.AudioTrack,
+    timeline_duration: zonda.time.Ticks,
+) fails { EngineError } {
+    try { track.validate(project.media, timeline_duration)? } catch { e => fail .Doc(e) }
+    for clip in track.clips {
+        e4_validate_audio_clip_source_bounds(
+            clip.id,
+            project.media,
+            clip.media_id,
+            clip.duration,
+            clip.source_in,
+            clip.playback_rate,
+        )?
+    }
+}
+
+pub fn e4_insert_audio_track(
+    tracks: Vec<zonda.doc.AudioTrack>,
+    index: u64,
+    move track: zonda.doc.AudioTrack,
+) -> Vec<zonda.doc.AudioTrack> {
+    let out: Vec<zonda.doc.AudioTrack> = Vec.with_capacity(tracks.len() + 1)
+    let inserted = false
+    for i in 0..tracks.len() {
+        if i == index {
+            out.push(track.clone())
+            inserted = true
+        }
+        out.push(tracks[i].clone())
+    }
+    if !inserted {
+        out.push(move track)
+    }
+    out
+}
+
+pub fn e4_remove_audio_track(
+    tracks: Vec<zonda.doc.AudioTrack>,
+    index: u64,
+) -> (zonda.doc.AudioTrack, Vec<zonda.doc.AudioTrack>) {
+    let removed = tracks[index].clone()
+    let out: Vec<zonda.doc.AudioTrack> = Vec.with_capacity(tracks.len() - 1)
+    for i in 0..tracks.len() {
+        if i != index {
+            out.push(tracks[i].clone())
+        }
+    }
+    (move removed, move out)
+}
+
+pub fn e4_insert_audio_clip(
+    clips: Vec<zonda.doc.AudioClip>,
+    index: u64,
+    move clip: zonda.doc.AudioClip,
+) -> Vec<zonda.doc.AudioClip> {
+    let out: Vec<zonda.doc.AudioClip> = Vec.with_capacity(clips.len() + 1)
+    let inserted = false
+    for i in 0..clips.len() {
+        if i == index {
+            out.push(clip.clone())
+            inserted = true
+        }
+        out.push(clips[i].clone())
+    }
+    if !inserted {
+        out.push(move clip)
+    }
+    out
+}
+
+pub fn e4_remove_audio_clip(
+    clips: Vec<zonda.doc.AudioClip>,
+    index: u64,
+) -> (zonda.doc.AudioClip, Vec<zonda.doc.AudioClip>) {
+    let removed = clips[index].clone()
+    let out: Vec<zonda.doc.AudioClip> = Vec.with_capacity(clips.len() - 1)
+    for i in 0..clips.len() {
+        if i != index {
+            out.push(clips[i].clone())
+        }
+    }
+    (move removed, move out)
+}
+
 pub fn apply_sound_command(
-    mut _project: zonda.doc.Project,
+    mut project: zonda.doc.Project,
     cmd: zonda.proto.Command,
 ) -> (zonda.proto.DiffOp, zonda.proto.DiffOp) fails { EngineError } {
-    fail .Unsupported { reason: "command `${cmd.tag_name()}` is not yet supported" }
+    try { cmd.validate()? } catch { e => fail .Proto(e) }
+    match cmd {
+        .AddAudioTrack { composition_id, track, index } => {
+            let tl_duration = e4_timeline_duration(project, composition_id)?
+            e4_validate_audio_track_dynamic(project, track, tl_duration)?
+            let existing = project.audio_tracks_for(composition_id)
+            let existing_len = existing.len()
+            if existing_len >= zonda.doc.MAX_AUDIO_TRACKS {
+                fail .Doc(.InvalidField {
+                    field: "audio_tracks",
+                    reason: "composition exceeds maximum allowed audio tracks",
+                })
+            }
+            if e4_composition_has_track_id(project, composition_id, track.id) {
+                fail .DuplicateId {
+                    kind: "track",
+                    id: track.id.clone(),
+                }
+            }
+            let seen_clip_ids: Set<str> = Set.new()
+            for clip in track.clips {
+                if !seen_clip_ids.insert(clip.id.clone()) {
+                    fail .Doc(.InvalidField {
+                        field: "audio_tracks",
+                        reason: "duplicate clip id within audio track",
+                    })
+                }
+                if e4_composition_has_clip_id(project, composition_id, clip.id) {
+                    fail .DuplicateId {
+                        kind: "clip",
+                        id: clip.id.clone(),
+                    }
+                }
+            }
+            let insert_idx = match index {
+                .Some(idx) => {
+                    if idx > existing_len {
+                        fail .IndexOutOfBounds { index: idx, len: existing_len }
+                    }
+                    idx
+                },
+                .None => existing_len,
+            }
+            let updated = e4_insert_audio_track(existing, insert_idx, track.clone())
+            project.audio_tracks.insert(composition_id.clone(), move updated)
+            (
+                zonda.proto.DiffOp.AudioTrackAdded {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    track: track.clone(),
+                },
+                zonda.proto.DiffOp.AudioTrackRemoved {
+                    composition_id: composition_id.clone(),
+                    index: insert_idx,
+                    track: track.clone(),
+                },
+            )
+        },
+        .UpdateAudioTrack { composition_id, track_id, name, gain, muted } => {
+            let tl_duration = e4_timeline_duration(project, composition_id)?
+            let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .NotFound { kind: "audio_track", id: track_id.clone() }
+            }
+            let old_track = tracks[track_index].clone()
+            let new_track = old_track.clone()
+            if name is .Some(n) {
+                try { zonda.doc.validate_label(n, "audio_track.name")? } catch { e => fail .Doc(e) }
+                new_track.name = n.clone()
+            }
+            if gain is .Some(g) {
+                try { zonda.doc.validate_audio_gain(g, "audio_track.gain")? } catch { e => fail .Doc(e) }
+                new_track.gain = g
+            }
+            if muted is .Some(m) {
+                new_track.muted = m
+            }
+            try { new_track.validate(project.media, tl_duration)? } catch { e => fail .Doc(e) }
+            tracks[track_index] = new_track.clone()
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+            (
+                zonda.proto.DiffOp.AudioTrackUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    old_track: old_track.clone(),
+                    new_track: new_track.clone(),
+                },
+                zonda.proto.DiffOp.AudioTrackUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    old_track: new_track,
+                    new_track: old_track,
+                },
+            )
+        },
+        .RemoveAudioTrack { composition_id, track_id } => {
+            let .Some(tracks) = project.audio_tracks.lookup(composition_id) else {
+                fail .NotFound { kind: "audio_track", id: track_id.clone() }
+            }
+            let found_idx: Option<u64> = .None
+            for i in 0..tracks.len() {
+                if tracks[i].id == track_id {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(index) = found_idx else {
+                fail .NotFound { kind: "audio_track", id: track_id.clone() }
+            }
+            if index >= tracks.len() {
+                fail .IndexOutOfBounds { index, len: tracks.len() }
+            }
+            let (removed, remaining) = e4_remove_audio_track(tracks, index)
+            if remaining.is_empty() {
+                let _ = project.audio_tracks.remove(composition_id)
+            } else {
+                project.audio_tracks.insert(composition_id.clone(), move remaining)
+            }
+            (
+                zonda.proto.DiffOp.AudioTrackRemoved {
+                    composition_id: composition_id.clone(),
+                    index,
+                    track: removed.clone(),
+                },
+                zonda.proto.DiffOp.AudioTrackAdded {
+                    composition_id: composition_id.clone(),
+                    index,
+                    track: removed,
+                },
+            )
+        },
+        .AddAudioClip { composition_id, track_id, clip } => {
+            let tl_duration = e4_timeline_duration(project, composition_id)?
+            if e4_composition_has_clip_id(project, composition_id, clip.id) {
+                fail .DuplicateId { kind: "clip", id: clip.id.clone() }
+            }
+            e4_validate_audio_clip_dynamic(project, clip, tl_duration)?
+            let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
+            let clip_range = try { clip.timeline_range()? } catch { e => fail .Doc(e) }
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .NotFound { kind: "audio_track", id: track_id.clone() }
+            }
+            let track = tracks[track_index].clone()
+            if track.clips.len() >= zonda.doc.MAX_AUDIO_CLIPS_PER_TRACK {
+                fail .Doc(.InvalidField {
+                    field: "audio_tracks",
+                    reason: "audio track exceeds maximum allowed clip count",
+                })
+            }
+            for existing in track.clips {
+                let existing_range = try { existing.timeline_range()? } catch { e => fail .Doc(e) }
+                if existing_range.intersects(clip_range) {
+                    fail .ClipOverlap {
+                        track_id: track.id.clone(),
+                        clip_id: clip.id.clone(),
+                        conflicting_clip_id: existing.id.clone(),
+                    }
+                }
+            }
+            let index = track.clips.len()
+            track.clips.push(clip.clone())
+            tracks[track_index] = move track
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+            (
+                zonda.proto.DiffOp.AudioClipAdded {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+                zonda.proto.DiffOp.AudioClipRemoved {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+            )
+        },
+        .UpdateAudioClip {
+            composition_id,
+            track_id,
+            clip_id,
+            name,
+            media_id,
+            timeline_in,
+            duration,
+            source_in,
+            playback_rate,
+            gain,
+            muted,
+        } => {
+            let tl_duration = e4_timeline_duration(project, composition_id)?
+            let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .NotFound { kind: "audio_track", id: track_id.clone() }
+            }
+            let track = tracks[track_index].clone()
+            let found_clip: Option<u64> = .None
+            for i in 0..track.clips.len() {
+                if track.clips[i].id == clip_id {
+                    found_clip = .Some(i)
+                    break
+                }
+            }
+            let .Some(clip_index) = found_clip else {
+                fail .NotFound { kind: "clip", id: clip_id.clone() }
+            }
+            let old_clip = track.clips[clip_index].clone()
+            let new_clip = old_clip.clone()
+            if name is .Some(n) {
+                try { zonda.doc.validate_label(n, "audio_clip.name")? } catch { e => fail .Doc(e) }
+                new_clip.name = n.clone()
+            }
+            if media_id is .Some(mid) {
+                new_clip.media_id = mid.clone()
+            }
+            if timeline_in is .Some(t_in) {
+                new_clip.timeline_in = t_in
+            }
+            if duration is .Some(dur) {
+                new_clip.duration = dur
+            }
+            if source_in is .Some(s_in) {
+                new_clip.source_in = s_in
+            }
+            if playback_rate is .Some(rate) {
+                new_clip.playback_rate = rate
+            }
+            if gain is .Some(g) {
+                try { zonda.doc.validate_audio_gain(g, "audio_clip.gain")? } catch { e => fail .Doc(e) }
+                new_clip.gain = g
+            }
+            if muted is .Some(m) {
+                new_clip.muted = m
+            }
+            e4_validate_audio_clip_dynamic(project, new_clip, tl_duration)?
+            let new_range = try { new_clip.timeline_range()? } catch { e => fail .Doc(e) }
+            for existing in track.clips {
+                if existing.id == clip_id { continue }
+                let existing_range = try { existing.timeline_range()? } catch { e => fail .Doc(e) }
+                if existing_range.intersects(new_range) {
+                    fail .ClipOverlap {
+                        track_id: track.id.clone(),
+                        clip_id: clip_id.clone(),
+                        conflicting_clip_id: existing.id.clone(),
+                    }
+                }
+            }
+            track.clips[clip_index] = new_clip.clone()
+            tracks[track_index] = move track
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+            (
+                zonda.proto.DiffOp.AudioClipUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    old_clip: old_clip.clone(),
+                    new_clip: new_clip.clone(),
+                },
+                zonda.proto.DiffOp.AudioClipUpdated {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    clip_id: clip_id.clone(),
+                    old_clip: new_clip,
+                    new_clip: old_clip,
+                },
+            )
+        },
+        .RemoveAudioClip { composition_id, track_id, clip_id } => {
+            let track_index = e4_find_audio_track_index(project, composition_id, track_id)?
+            let tracks = project.audio_tracks_for(composition_id)
+            if track_index >= tracks.len() {
+                fail .NotFound { kind: "audio_track", id: track_id.clone() }
+            }
+            let track = tracks[track_index].clone()
+            let found_clip: Option<u64> = .None
+            for i in 0..track.clips.len() {
+                if track.clips[i].id == clip_id {
+                    found_clip = .Some(i)
+                    break
+                }
+            }
+            let .Some(index) = found_clip else {
+                fail .NotFound { kind: "clip", id: clip_id.clone() }
+            }
+            if index >= track.clips.len() {
+                fail .IndexOutOfBounds { index, len: track.clips.len() }
+            }
+            let (clip, remaining_clips) = e4_remove_audio_clip(track.clips, index)
+            track.clips = move remaining_clips
+            tracks[track_index] = move track
+            project.audio_tracks.insert(composition_id.clone(), move tracks)
+            (
+                zonda.proto.DiffOp.AudioClipRemoved {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip: clip.clone(),
+                },
+                zonda.proto.DiffOp.AudioClipAdded {
+                    composition_id: composition_id.clone(),
+                    track_id: track_id.clone(),
+                    index,
+                    clip,
+                },
+            )
+        },
+        other => fail .Unsupported {
+            reason: "command `${other.tag_name()}` is not yet supported",
+        },
+    }
 }
