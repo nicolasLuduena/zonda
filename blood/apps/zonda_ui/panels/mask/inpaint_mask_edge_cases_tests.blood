@@ -1,0 +1,183 @@
+/// Translated edge-case tests (`crates/zonda-ui/tests/inpaint_mask_edge_cases.rs`):
+/// mode-switch geometry replacement, cumulative brush point cap & deduplication,
+/// hidden-layer rejection, mirror reconciliation, and narrow `chat-first` EN/ES layout checks.
+namespace zonda_ui.panels.mask
+
+priv fn seed_edge_project() -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let raw = """
+    {"schema_version":1,"title":"ChatFirst Mask","created_at":"2026-12-21T00:00:00Z","updated_at":"2026-12-21T00:00:00Z",
+     "media":{"media-hero":{"id":"media-hero","kind":"image","storage":"copied_asset","asset_path":"assets/media-hero.png","sha256":"0000000000000000000000000000000000000000000000000000000000000000","size_bytes":256,"width":100,"height":80}},
+     "compositions":{"comp-canvas":{"id":"comp-canvas","name":"Canvas","body":{"kind":"static","pages":[
+       {"id":"page-1","name":"Slide 1","width":320,"height":240,"background":{"r":0.078,"g":0.118,"b":0.173,"a":1.0},"layers":[
+         {"id":"layer-hero","name":"Hero","visible":true,"locked":false,"opacity":1.0,"transform":{"x":160.0,"y":120.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0},"content":{"kind":"image","media_id":"media-hero"}}
+       ]}
+     ]}}},
+     "deliverables":{"deliv-1":{"id":"deliv-1","name":"Poster","composition_id":"comp-canvas","format":"png","width":320,"height":240}}}
+    """
+    zonda.doc.Project.from_json_str(raw)?
+}
+
+priv fn make_chat_first_stage(
+    locale: str,
+    project: zonda.doc.Project,
+) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let proj_json = project.to_json_pretty()?
+    let launch = zonda_ui.LaunchConfig { locale: .Some(locale.clone()), layout: .Some(.ChatFirst) }
+    let s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror {
+        project_dir: "/projects/ChatFirstMask"
+        revision: 0u64
+        project: project.clone()
+        project_json: proj_json
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: "/projects/ChatFirstMask", title: "ChatFirst Mask" }]
+        mirror: .Some(move m)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: []
+    }
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+test "switching_mask_tool_and_drawing_replaces_prior_mode_without_silent_drop" {
+    let project = seed_edge_project()?
+    let state = InpaintMaskOverlayState.new()
+    assert state.enter_for_selected_layer(project, "comp-canvas", "page-1", "layer-hero") is .Ok(_)
+
+    state.begin_drag(NormalizedMaskPoint { x: 0.1, y: 0.1 })
+    state.update_drag(NormalizedMaskPoint { x: 0.5, y: 0.5 })
+    state.end_drag()
+    assert state.rects().len() == 1u64
+    assert state.strokes().is_empty()
+
+    // Switching to Brush and starting a stroke clears rects so rendered geometry == submitted mask.
+    state.set_tool(.Brush)
+    state.begin_drag(NormalizedMaskPoint { x: 0.3, y: 0.3 })
+    state.update_drag(NormalizedMaskPoint { x: 0.7, y: 0.7 })
+    state.end_drag()
+    assert state.rects().is_empty()
+    assert state.strokes().len() == 1u64
+
+    let .Ok(req) = state.build_erase_request(.None) else { assert false; return }
+    assert req.mask is .BrushStrokes { .. }
+
+    // Switching back to Rect and starting a drag clears brush strokes cleanly.
+    state.set_tool(.Rect)
+    state.begin_drag(NormalizedMaskPoint { x: 0.2, y: 0.2 })
+    state.update_drag(NormalizedMaskPoint { x: 0.6, y: 0.6 })
+    state.end_drag()
+    assert state.strokes().is_empty()
+    assert state.rects().len() == 1u64
+}
+
+test "brush_overlay_enforces_total_point_cap_dedups_and_rejects_hidden_layer" {
+    let project = seed_edge_project()?
+
+    // Verify LayerHidden and InvalidRequest error keys are localized in both en and es catalogs.
+    let catalog = zonda.i18n.bundled()?
+    for locale in ["en", "es"] {
+        catalog.set_locale(locale)?
+        for err in [InpaintMaskOverlayError.LayerHidden, InpaintMaskOverlayError.InvalidRequest] {
+            let msg = catalog.format_key(err.message_key(), zonda.i18n.Args.new())
+            assert !msg.is_empty() && msg != err.message_key()
+        }
+    }
+
+    // Hidden Image Layer must be rejected on entry to match reconcile_inpaint_mask_overlay.
+    let hidden_json = project.to_json_pretty()?.replace("\"visible\": true", "\"visible\": false")
+    let hidden_project = zonda.doc.Project.from_json_str(hidden_json)?
+    let state = InpaintMaskOverlayState.new()
+    assert state.enter_for_selected_layer(hidden_project, "comp-canvas", "page-1", "layer-hero") is .Err(.LayerHidden)
+
+    // Restore visibility and enter Mask Overlay Mode.
+    assert state.enter_for_selected_layer(project, "comp-canvas", "page-1", "layer-hero") is .Ok(_)
+    state.set_tool(.Brush)
+
+    // Consecutive duplicate UV points are deduplicated.
+    state.begin_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 })
+    state.update_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 })
+    state.update_drag(NormalizedMaskPoint { x: 0.25, y: 0.25 })
+    state.end_drag()
+    assert state.total_brush_points() == 1u64
+    state.clear_mask()
+
+    // Attempt to draw 5 strokes x 2,000 distinct points = 10,000 > MAX_INPAINT_TOTAL_BRUSH_POINTS.
+    for s in 0u64..5u64 {
+        state.begin_drag(NormalizedMaskPoint {
+            x: s.to_f32() * 0.1
+            y: 0.0
+        })
+        for i in 1u64..2_000u64 {
+            let t = i.to_f32() / 2_000.0
+            state.update_drag(NormalizedMaskPoint {
+                x: std.num.min(s.to_f32() * 0.1 + t * 0.09, 1.0)
+                y: t
+            })
+        }
+        state.end_drag()
+    }
+
+    assert state.total_brush_points() == MAX_INPAINT_TOTAL_BRUSH_POINTS
+    let .Ok(erase_req) = state.build_erase_request(.None) else { assert false; return }
+    erase_req.validate()?
+
+    state.set_prompt("soft studio backdrop")
+    let .Ok(fill_req) = state.build_fill_request(.None) else { assert false; return }
+    fill_req.validate()?
+}
+
+test "reconcile_cancels_overlay_when_target_layer_becomes_hidden_or_locked" {
+    let project = seed_edge_project()?
+    let s = make_chat_first_stage("en", project)?
+    s.app.desk.layout.selection.selected_layer_id = .Some("layer-hero")
+    s.app.enter_inpaint_mask_overlay()
+    assert s.app.desk.over_canvas == .Some(.Mask)
+    assert s.app.panels.mask.is_active()
+
+    // Mirror sync hides `layer-hero` -> reconcile cancels Mask Overlay Mode automatically.
+    let hidden_json = project.to_json_pretty()?.replace("\"visible\": true", "\"visible\": false")
+    let hidden_proj = zonda.doc.Project.from_json_str(hidden_json)?
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: "/projects/ChatFirstMask", title: "ChatFirst Mask" }]
+        mirror: .Some(zonda_ui.Mirror {
+            project_dir: "/projects/ChatFirstMask"
+            revision: 1u64
+            project: hidden_proj
+            project_json: hidden_json
+        })
+        ws_live: true
+        commands_json: ""
+        enabled_commands: []
+    }
+    s.app.take_in(.Synced { ours: false, picture: move pic })
+    assert s.app.desk.over_canvas is .None
+    assert !s.app.panels.mask.is_active()
+}
+
+test "headless_chat_first_narrow_canvas_mask_overlay_has_zero_warnings_in_en_and_es" {
+    let project = seed_edge_project()?
+
+    let base = make_chat_first_stage("en", project)?
+    assert base.tree().warnings == []
+    let vp_rect_f64 = base.get("canvas-gpu-viewport")?.rect
+    let .Some(vp_xform) = zonda.canvas_math.CanvasViewportTransform.new(
+        [vp_rect_f64[0].to_f32(), vp_rect_f64[1].to_f32(), vp_rect_f64[2].to_f32(), vp_rect_f64[3].to_f32()],
+        320u32, 240u32, 1.0, [0.0f32, 0.0f32], [0.0f32, 0.0f32], 1.0,
+    ) else { assert false; return }
+    let .Some(hero_pt) = vp_xform.canvas_to_viewport([160.0f32, 120.0f32]) else { assert false; return }
+    let enter_script = "[{\"t\": 0.05, \"type\": \"tap\", \"x\": ${hero_pt[0]}, \"y\": ${hero_pt[1]}, \"hold\": 0.02}, {\"t\": 0.14, \"type\": \"key\", \"name\": \"m\", \"cmd\": true, \"shift\": true}]"
+
+    for locale in ["en", "es"] {
+        let s = make_chat_first_stage(locale, project)?
+        s.play(enter_script)?
+        let tree = s.tree()
+        assert tree.warnings == []
+        assert tree.find(INPAINT_MASK_OVERLAY_KEY) is .Some(_)
+        assert tree.find(INPAINT_MASK_TOOLBAR_KEY) is .Some(_)
+    }
+}

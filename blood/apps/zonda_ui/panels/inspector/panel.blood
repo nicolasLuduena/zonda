@@ -1,4 +1,4 @@
-/// Inspector panel (Phase 2 U5: layer, text, image; clean extension seam for U5b shapes & clips).
+/// Inspector panel (Phase 2 U5 + U5b: layer, text, image, shape, clip).
 namespace zonda_ui.panels.inspector
 
 priv const TAG_TOGGLE_VIS: str = "inspector-toggle-visibility"
@@ -6,6 +6,10 @@ priv const TAG_TOGGLE_LOCK: str = "inspector-toggle-lock"
 priv const TAG_TRANSFORM: str = "inspector-transform-layer"
 priv const TAG_OPACITY: str = "inspector-layer-opacity"
 priv const TAG_FONT_SIZE: str = "inspector-text-font-size"
+priv const TAG_CLIP_OPACITY: str = "inspector-clip-opacity"
+priv const TAG_SHAPE_FILL: str = "inspector-shape-fill"
+priv const TAG_SHAPE_STROKE: str = "inspector-shape-stroke"
+priv const TAG_SHAPE_CORNER_RADIUS: str = "inspector-shape-corner-radius"
 priv const TAG_MATTE_SEGMENT: str = "inspector-matte-segment"
 priv const TAG_LIST_JOBS: str = "inspector-list-media-jobs"
 
@@ -13,9 +17,15 @@ priv const TAG_LIST_JOBS: str = "inspector-list-media-jobs"
 pub struct State {
     pub jobs: zonda_ui.panels.providers.MediaJobsState = zonda_ui.panels.providers.MediaJobsState.new()
     pub matte_start_in_flight: bool = false
+    /// FIFO queue of `project_dir`s for in-flight `TAG_MATTE_SEGMENT` calls so a late
+    /// cross-project reply never clears a newer project's `matte_start_in_flight` or leaks
+    /// an error banner into the newly opened project.
+    pub pending_matte_dirs: Vec<str> = []
     pub jobs_list_in_flight: bool = false
     /// Optional live canvas drag preview `(layer_id, transform)` (seam for U4 canvas manipulation).
     pub preview_transform: Option<(str, zonda.doc.Transform2D)> = .None
+    /// Optional explicitly selected timeline clip (seam for U6 timeline panel).
+    pub selected_timeline_clip: Option<SelectedTimelineClip> = .None
 }
 
 impl std.Show for State {
@@ -39,7 +49,12 @@ pub enum Msg {
         style: zonda.doc.TextStyle
         next_size: f32
     }
+    SetClipOpacity { composition_id: str, track_id: str, clip_id: str, opacity: f32 }
+    SetShapeFill { composition_id: str, page_id: str, layer_id: str, fill: zonda.doc.ShapeFill }
+    SetShapeStroke { composition_id: str, page_id: str, layer_id: str, stroke: zonda.proto.ShapeStrokeUpdate }
+    SetShapeCornerRadius { composition_id: str, page_id: str, layer_id: str, corner_radius: f32 }
     RemoveBackground { composition_id: str, page_id: str, layer_id: str }
+    RemoveBackgroundSelected
     Nothing
 }
 
@@ -49,11 +64,21 @@ pub fn State.has_active_matte_segment_job(s: State) -> bool {
 }
 
 /// Clears per-project state when switching projects or closing a project.
+/// Note: `pending_matte_dirs` is preserved across project switches so late cross-project
+/// `TAG_MATTE_SEGMENT` replies are matched and dropped in FIFO order.
 pub fn State.clear_for_project_switch(mut s: State) {
     s.jobs.clear_for_project_switch()
     s.matte_start_in_flight = false
     s.jobs_list_in_flight = false
     s.preview_transform = .None
+    s.selected_timeline_clip = .None
+}
+
+priv fn has_pending_matte_for_open_project(s: State, desk: zonda_ui.Desk) -> bool {
+    for dir in s.pending_matte_dirs {
+        if desk.is_open(dir) { return true }
+    }
+    false
 }
 
 pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
@@ -76,8 +101,18 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
                 desk,
                 mut out,
             )
+        .SetClipOpacity { composition_id, track_id, clip_id, opacity } =>
+            trigger_clip_opacity(composition_id, track_id, clip_id, opacity, desk, mut out)
+        .SetShapeFill { composition_id, page_id, layer_id, fill } =>
+            trigger_shape_fill(composition_id, page_id, layer_id, fill, desk, mut out)
+        .SetShapeStroke { composition_id, page_id, layer_id, stroke } =>
+            trigger_shape_stroke(composition_id, page_id, layer_id, stroke, desk, mut out)
+        .SetShapeCornerRadius { composition_id, page_id, layer_id, corner_radius } =>
+            trigger_shape_corner_radius(composition_id, page_id, layer_id, corner_radius, desk, mut out)
         .RemoveBackground { composition_id, page_id, layer_id } =>
             trigger_remove_background(mut s, composition_id, page_id, layer_id, desk, mut out)
+        .RemoveBackgroundSelected =>
+            trigger_remove_background_selected(mut s, desk, mut out)
         .Nothing => {}
     }
 }
@@ -92,6 +127,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .SelectionChanged => {
             s.preview_transform = .None
+            s.selected_timeline_clip = .None
         }
         .Connected => {
             if !s.jobs_list_in_flight && desk.mirror is .Some(_) && desk.commands_json != "" {
@@ -100,6 +136,7 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
         }
         .Disconnected => {
             s.clear_for_project_switch()
+            s.pending_matte_dirs.clear()
         }
         .EventsMissed => {
             if desk.is_connected() && desk.mirror is .Some(_) && !s.jobs_list_in_flight && desk.commands_json != "" {
@@ -117,9 +154,19 @@ pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: z
             }
         }
         .Answer { tag, result } => handle_answer(mut s, tag, result, desk, mut out)
-        .Refused { tag, .. } => {
-            if tag == TAG_MATTE_SEGMENT { s.matte_start_in_flight = false }
-            else if tag == TAG_LIST_JOBS { s.jobs_list_in_flight = false }
+        .Refused { tag, project_dir } => {
+            if tag == TAG_MATTE_SEGMENT {
+                let queued = s.pending_matte_dirs.try_remove(0)
+                let matches_open = match queued {
+                    .Some(dir) => desk.is_open(dir) && desk.is_open(project_dir)
+                    .None => desk.is_open(project_dir)
+                }
+                if matches_open {
+                    s.matte_start_in_flight = has_pending_matte_for_open_project(s, desk)
+                }
+            } else if tag == TAG_LIST_JOBS {
+                s.jobs_list_in_flight = false
+            }
         }
         _ => {}
     }
@@ -237,6 +284,136 @@ priv fn trigger_text_font_size(
     )
 }
 
+priv fn trigger_clip_opacity(
+    composition_id: str,
+    track_id: str,
+    clip_id: str,
+    opacity: f32,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let tx_label = desk.say("inspector-tx-clip-opacity")
+    dispatch_tx(
+        TAG_CLIP_OPACITY,
+        build_inspector_clip_opacity_tx(composition_id, track_id, clip_id, opacity, tx_label),
+        mut out,
+    )
+}
+
+priv fn trigger_shape_fill(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    fill: zonda.doc.ShapeFill,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
+    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
+        return
+    }
+    let tx_label = desk.say("inspector-tx-shape-fill")
+    dispatch_tx(
+        TAG_SHAPE_FILL,
+        build_inspector_shape_fill_tx(composition_id, page_id, layer_id, fill, tx_label),
+        mut out,
+    )
+}
+
+priv fn trigger_shape_stroke(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    stroke: zonda.proto.ShapeStrokeUpdate,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
+    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
+        return
+    }
+    let tx_label = desk.say("inspector-tx-shape-stroke")
+    dispatch_tx(
+        TAG_SHAPE_STROKE,
+        build_inspector_shape_stroke_tx(composition_id, page_id, layer_id, stroke, tx_label),
+        mut out,
+    )
+}
+
+priv fn trigger_shape_corner_radius(
+    composition_id: str,
+    page_id: str,
+    layer_id: str,
+    corner_radius: f32,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    let .Some(m) = desk.mirror else { return }
+    let target = LayerRef { composition_id: composition_id.clone(), page_id: page_id.clone(), layer_id: layer_id.clone() }
+    if find_static_layer(m.project, target) is .Some(layer) && layer.locked {
+        return
+    }
+    let tx_label = desk.say("inspector-tx-shape-corner-radius")
+    dispatch_tx(
+        TAG_SHAPE_CORNER_RADIUS,
+        build_inspector_shape_corner_radius_tx(composition_id, page_id, layer_id, corner_radius, tx_label),
+        mut out,
+    )
+}
+
+priv fn trigger_remove_background_selected(
+    mut s: State,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+) {
+    if !has_matte_segment_tool(desk) {
+        out.ask(.Say(desk.say("matte-segment-setup-hint")))
+        return
+    }
+    if s.has_active_matte_segment_job() {
+        out.ask(.Say(desk.say("matte-segment-running-hint")))
+        return
+    }
+    let .Some(sel_id) = desk.layout.selection.selected_layer_id else {
+        out.ask(.Say(desk.say("matte-segment-select-image-hint")))
+        return
+    }
+    let .Some(m) = desk.mirror else {
+        out.ask(.Say(desk.say("matte-segment-select-image-hint")))
+        return
+    }
+    let .Some(resolved) = zonda_ui.panels.canvas.resolve_active_static_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) else {
+        out.ask(.Say(desk.say("matte-segment-select-image-hint")))
+        return
+    }
+    if resolved.pages.is_empty() {
+        out.ask(.Say(desk.say("matte-segment-select-image-hint")))
+        return
+    }
+    let idx = zonda_ui.panels.canvas.active_page_index_in(resolved.pages.view_of(), desk.page_id)
+    let page = resolved.pages[idx]
+    let target = LayerRef { composition_id: resolved.id.clone(), page_id: page.id.clone(), layer_id: sel_id.clone() }
+    let .Some(layer) = find_static_layer(m.project, target) else {
+        out.ask(.Say(desk.say("matte-segment-select-image-hint")))
+        return
+    }
+    if !(layer.content is .Image { .. }) {
+        out.ask(.Say(desk.say("matte-segment-select-image-hint")))
+        return
+    }
+    if layer.locked {
+        out.ask(.Say(desk.say("inspector-layer-locked-hint")))
+        return
+    }
+    trigger_remove_background(mut s, resolved.id, page.id, sel_id, desk, mut out)
+}
+
 priv fn trigger_remove_background(
     mut s: State,
     composition_id: str,
@@ -273,6 +450,7 @@ priv fn trigger_remove_background(
         .Ok(body) => {
             out.ask(.Say(""))
             s.matte_start_in_flight = true
+            s.pending_matte_dirs.push(m.project_dir.clone())
             out.call_project_edit(desk, TAG_MATTE_SEGMENT, "/v1/media-jobs/matte-segment", .Some(move body))
         }
         .Err(err) => out.ask(.Say(desk.say_about("media-jobs-action-failed", "reason", err.message())))
@@ -302,7 +480,14 @@ priv fn handle_answer(
         return
     }
     if tag == TAG_MATTE_SEGMENT {
-        s.matte_start_in_flight = false
+        if s.pending_matte_dirs.try_remove(0) is .Some(req_dir) {
+            if !desk.is_open(req_dir) {
+                return
+            }
+            s.matte_start_in_flight = has_pending_matte_for_open_project(s, desk)
+        } else {
+            s.matte_start_in_flight = false
+        }
         match result {
             .Ok(body) => {
                 let decoded = try zonda_ui.panels.generate.decode_media_job_envelope(body)
