@@ -1,0 +1,186 @@
+// The form every answer must have, on both sides:
+//
+//     {"id":7,"ok":ANYTHING}
+//     {"id":7,"err":{"kind":"Doc.Io","message":"..","foreign":{"class":"io NotFound","text":".."}}}
+//
+// `foreign` is only there when the error wraps one of another library. An operation that takes
+// several steps answers `{"steps":[{"ok":..} or {"err":{..}}, ..], ..}` as its `ok`.
+namespace zonda.compare
+
+/// An answer of the right form to the right request.
+pub struct Answer {
+    /// The error kind, or `None` for an `ok`.
+    pub kind: Option<str>
+    /// The errors in it, in order: the answer itself, or those of its steps.
+    pub errors: Vec<Problem>
+    pub steps: u64 = 0
+}
+
+/// One error object. The spans are byte ranges in the line, without the quotes.
+pub struct Problem {
+    pub kind: str
+    pub message: Span
+    pub foreign: Option<Span>
+}
+
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// The line is not an answer to this request.
+pub enum Unusable { Because(str) }
+
+pub fn read_answer(line: str, id: u64) -> Answer fails { Unusable } {
+    let at = after(line, 0, "{\"id\":$id,")?
+    if at_text(line, at, "\"err\":") {
+        let (problem, end) = read_problem(line, after(line, at, "\"err\":")?)?
+        the_end(line, after(line, end, "}")?)?
+        return Answer { kind: .Some(problem.kind.clone()), errors: [move problem] }
+    }
+    let value = after(line, at, "\"ok\":")?
+    let end = after_value(line, value)?
+    the_end(line, after(line, end, "}")?)?
+    let answer = Answer { kind: .None, errors: [] }
+    if at_text(line, value, "{\"steps\":[") {
+        let at = after(line, value, "{\"steps\":[")?
+        while !at_text(line, at, "]") {
+            if answer.steps > 0 { at = after(line, at, ",")? }
+            answer.steps += 1
+            if at_text(line, at, "{\"err\":") {
+                let (problem, end) = read_problem(line, after(line, at, "{\"err\":")?)?
+                answer.errors.push(move problem)
+                at = after(line, end, "}")?
+            } else {
+                at = after(line, after_value(line, after(line, at, "{\"ok\":")?)?, "}")?
+            }
+        }
+    }
+    answer
+}
+
+priv fn read_problem(line: str, from: u64) -> (Problem, u64) fails { Unusable } {
+    let kind = text_at(line, after(line, from, "{\"kind\":")?)?
+    let message = text_at(line, after(line, kind.to + 1, ",\"message\":")?)?
+    let problem = Problem { kind: "${line[kind.from..kind.to]}", message, foreign: .None }
+    if kind.from == kind.to { fail .Because("an error has an empty kind") }
+    let end = message.to + 1
+    if at_text(line, end, ",") {
+        let class = text_at(line, after(line, end, ",\"foreign\":{\"class\":")?)?
+        let text = text_at(line, after(line, class.to + 1, ",\"text\":")?)?
+        problem.foreign = .Some(text)
+        end = after(line, text.to + 1, "}")?
+    }
+    (problem, after(line, end, "}")?)
+}
+
+/// The answer without the wording of foreign errors. A foreign text is taken out of its own object
+/// and from the end of the message there, where every error of Zonda puts it. When it isn't there,
+/// nothing is taken out.
+pub fn without_foreign_text(line: str, answer: Answer) -> str {
+    let out = ""
+    let from: u64 = 0
+    for problem in answer.errors {
+        let .Some(text) = problem.foreign else { continue }
+        let (message, foreign) = ("${line[problem.message.from..problem.message.to]}", "${line[text.from..text.to]}")
+        if foreign.is_empty() || !message.ends_with(foreign) { continue }
+        let own = "${message[..message.len() - foreign.len()]}"
+        // The text may not start in the middle of an escape such as `\n`.
+        if own.ends_with("\\") { continue }
+        out.push(line[from..problem.message.from])
+        out.push("$own$$FOREIGN")
+        out.push(line[problem.message.to..text.from])
+        out.push("$$FOREIGN")
+        from = text.to
+    }
+    out.push(line[from..])
+    out
+}
+
+/// Whether `part` stands at byte `at`.
+pub fn at_text(line: str, at: u64, part: str) -> bool {
+    if at + part.len() > line.len() { return false }
+    for i in 0..part.len() { if line.byte(at + i) != part.byte(i) { return false } }
+    true
+}
+
+priv fn after(line: str, at: u64, part: str) -> u64 fails { Unusable } {
+    if !at_text(line, at, part) { fail .Because("expected $part at byte $at") }
+    at + part.len()
+}
+
+priv fn the_end(line: str, at: u64) fails { Unusable } {
+    if at != line.len() { fail .Because("something follows the answer at byte $at") }
+}
+
+/// The inside of the JSON string that starts at `at`.
+pub fn text_at(line: str, at: u64) -> Span fails { Unusable } {
+    let from = after(line, at, "\"")?
+    let to = from
+    while to < line.len() && line.byte(to) != '"' { to += if line.byte(to) == '\\' { 2 } else { 1 } }
+    if to >= line.len() { fail .Because("a text has no end") }
+    Span { from, to }
+}
+
+/// Where the JSON value at `at` ends. Finds the end only; it doesn't check the value.
+priv fn after_value(line: str, at: u64) -> u64 fails { Unusable } {
+    let (i, depth): (u64, u64) = (at, 0)
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == '"' {
+            i = text_at(line, i)?.to
+        } else if byte == '{' || byte == '[' {
+            depth += 1
+        } else if byte == '}' || byte == ']' || byte == ',' {
+            if depth == 0 {
+                if i == at { break }
+                return i
+            }
+            if byte != ',' { depth -= 1 }
+        }
+        i += 1
+        if depth == 0 && (byte == '"' || byte == '}' || byte == ']') { return i }
+    }
+    fail .Because("a value is missing or has no end")
+}
+
+priv fn usable(line: str, id: u64) -> bool { (try read_answer(line, id)).is_ok() }
+
+test "only a well-formed answer to this very request is usable" {
+    for line in ["{\"id\":3,\"ok\":1}", "{\"id\":3,\"ok\":\"}\"}", "{\"id\":3,\"ok\":{\"a\":[1,\"\\\"]\"]}}"] {
+        assert usable(line, 3)
+        assert !usable(line, 4)
+    }
+    for line in [
+        "",
+        "{\"id\":3,\"bad_request\":\"unknown op\"}",
+        "{\"id\":3,\"op\":\"time.new\"}",
+        "{\"id\":3,\"ok\":}",
+        "{\"id\":3,\"ok\":1",
+        "{\"id\":3,\"ok\":1}}",
+        "{\"id\":3,\"ok\":1,\"ok\":2}",
+        "{\"id\":3,\"ok\":[1}",
+        "{\"id\":3,\"err\":{\"kind\":\"Overflow\"}}",
+        "{\"id\":3,\"err\":{\"kind\":\"\",\"message\":\"\"}}",
+        "{\"id\":3,\"err\":{\"kind\":\"Io\",\"message\":\"\",\"foreign\":{\"class\":\"io\"}}}",
+        "{\"id\":3,\"ok\":{\"steps\":[1]}}",
+    ] { assert !usable(line, 3) }
+    let answer = read_answer("{\"id\":3,\"err\":{\"kind\":\"Overflow\",\"message\":\"\"}}", 3)?
+    assert answer.kind == .Some("Overflow")
+}
+
+test "the errors of steps are read" {
+    let answer = read_answer("{\"id\":0,\"ok\":{\"steps\":[{\"ok\":[{}]},{\"err\":{\"kind\":\"NotFound\",\"message\":\"\"}}],\"n\":1}}", 0)?
+    assert answer.kind is .None && answer.steps == 2 && answer.errors.len() == 1 && answer.errors[0].kind == "NotFound"
+    assert read_answer("{\"id\":0,\"ok\":{\"steps\":[]}}", 0)?.steps == 0
+}
+
+priv fn io_error(message: str, text: str) -> str {
+    "{\"id\":0,\"err\":{\"kind\":\"Io\",\"message\":\"$message\",\"foreign\":{\"class\":\"io\",\"text\":\"$text\"}}}"
+}
+
+test "a foreign text is taken from the end of its own message only" {
+    let line = io_error("at /foo: foo", "foo")
+    assert without_foreign_text(line, read_answer(line, 0)?) == io_error("at /foo: $$FOREIGN", "$$FOREIGN")
+    for line in [io_error("foo at /bar", "foo"), io_error("at /foo\\n", "n"), io_error("at /foo", "")] {
+        assert without_foreign_text(line, read_answer(line, 0)?) == line
+    }
+}

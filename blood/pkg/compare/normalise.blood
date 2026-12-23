@@ -13,18 +13,47 @@ pub struct Verdict {
     pub b: str
 }
 
+/// What is being compared, which decides the rules that may apply.
+@derive(Copy)
+pub enum Matter {
+    /// Answers to the request with this number.
+    Answers(u64)
+    /// What a `zonda` command printed.
+    Output
+    /// Files.
+    Files
+}
+
 /// What one side said or wrote, and the folder it worked in (empty when it had none).
 pub struct Said {
     pub text: str
     pub root: str
+    /// The true sizes of the snapshots in its project.
+    pub sizes: Vec<Size>
 }
 
-pub fn judge(a: Said, b: Said) -> Verdict {
-    if a.text == b.text { return Verdict { same: true, rules: [], a: "", b: "" } }
-    let v = Verdict { same: false, rules: [], a: a.text.clone(), b: b.text.clone() }
+@derive(std.Json)
+pub struct Size {
+    pub id: str
+    pub bytes: u64
+}
+
+pub fn Said.new(text: str, root: str) -> Said { Said { text: text.clone(), root: root.clone(), sizes: [] } }
+
+pub fn judge(a: Said, b: Said, matter: Matter) -> Verdict {
+    let v = Verdict { same: a.text == b.text, rules: [], a: a.text.clone(), b: b.text.clone() }
     v.apply("root path", without_root(v.a, a.root), without_root(v.b, b.root))
-    v.apply("foreign text", without_foreign_text(v.a), without_foreign_text(v.b))
-    v.apply("compressed_bytes", without_compressed_bytes(v.a), without_compressed_bytes(v.b))
+    if matter is .Answers(id) { v.apply("foreign text", without_foreign(v.a, id), without_foreign(v.b, id)) }
+    if matter is .Files { return v }
+    let (sized_a, sized_b) = (without_true_sizes(v.a, a.sizes), without_true_sizes(v.b, b.sizes))
+    if v.same && sized_a != sized_b {
+        // Both name the same size, but it is true of one project only.
+        v.same = false
+        v.a = sized_a
+        v.b = sized_b
+        return v
+    }
+    v.apply("snapshot size", sized_a, sized_b)
     v
 }
 
@@ -43,70 +72,99 @@ priv fn without_root(text: str, root: str) -> str {
 
 /// The wording of errors that come from a library (serde_json, SQLite, the OS). The answer names it
 /// in `"foreign":{"class":..,"text":..}`; the class still has to match.
-priv fn without_foreign_text(text: str) -> str {
-    let out = text.clone()
-    let from: u64 = 0
-    while find(text, "\"foreign\":{\"class\":\"", from) is .Some(at) {
-        let .Some(start) = find(text, "\",\"text\":\"", at) else { return out }
-        let start = start + 10
-        let end = start
-        while end < text.len() && text.byte(end) != '"' {
-            end += if text.byte(end) == '\\' { 2 } else { 1 }
-        }
-        if end >= text.len() { return out }
-        if end > start { out = out.replace(text[start..end], "$$FOREIGN") }
-        from = end
+priv fn without_foreign(text: str, id: u64) -> str {
+    let read = try read_answer(text, id)
+    match read {
+        .Ok(answer) => without_foreign_text(text, answer),
+        .Err(_) => text.clone(),
     }
-    out
 }
 
-/// The size of a compressed snapshot, which depends on the compressor. `files.rs` checks that the
-/// stored size is the true one.
-priv fn without_compressed_bytes(text: str) -> str {
+/// An object that is still open while its text is read.
+priv struct Open {
+    snapshot: Option<str>
+    size: Option<Span>
+}
+
+/// The `compressed_bytes` of a snapshot depends on the compressor. Where an object names a snapshot
+/// and gives its true size, the number is taken out; a wrong number stays.
+priv fn without_true_sizes(text: str, sizes: Vec<Size>) -> str {
+    if sizes.is_empty() { return text.clone() }
+    let open: Vec<Open> = []
+    let found: Vec<Span> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let byte = text.byte(i)
+        i += 1
+        if byte == '{' {
+            open.push(Open { snapshot: .None, size: .None })
+        } else if byte == '}' {
+            let .Ok(closed) = try open.pop() else { continue }
+            if closed.snapshot is .Some(id) && closed.size is .Some(size) && sizes.any(|s| s.id == id && "${s.bytes}" == text[size.from..size.to]) {
+                found.push(size)
+            }
+        } else if byte == '"' {
+            let .Ok(key) = try text_at(text, i - 1) else { break }
+            i = key.to + 1
+            if open.is_empty() || !at_text(text, i, ":") { continue }
+            let value = i + 1
+            while value < text.len() && text.byte(value) == ' ' { value += 1 }
+            let last = open.len() - 1
+            if text[key.from..key.to] == "snapshot_id" {
+                let id = try text_at(text, value)
+                if id is .Ok(id) { open[last].snapshot = .Some("${text[id.from..id.to]}") }
+            } else if text[key.from..key.to] == "compressed_bytes" {
+                let end = value
+                while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+                open[last].size = .Some(Span { from: value, to: end })
+            }
+        }
+    }
+    found.sort_by(|x, y| x.from.cmp(y.from))
     let out = ""
     let from: u64 = 0
-    while find(text, "\"compressed_bytes\":", from) is .Some(at) {
-        let digits = at + 19
-        while digits < text.len() && text.byte(digits) == ' ' { digits += 1 }
-        let end = digits
-        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
-        out.push(text[from..digits])
-        if end > digits { out.push("$$SIZE") }
-        from = end
+    for size in found {
+        out.push(text[from..size.from])
+        out.push("$$TRUE_SIZE")
+        from = size.to
     }
     out.push(text[from..])
     out
 }
 
-priv fn find(text: str, needle: str, from: u64) -> Option<u64> {
-    try { .Some(text.find_from(needle, from)?) } catch { NotFound => .None }
-}
-
 test "a side may name its own folder but not the other's" {
-    assert judge(Said { text: "in /w/ra/project", root: "/w/ra" }, Said { text: "in /w/rb/project", root: "/w/rb" }).same
-    assert !judge(Said { text: "in /w/ra/project", root: "/w/ra" }, Said { text: "in /w/ra/projects", root: "/w/rb" }).same
-    assert !judge(Said { text: "in /w/rb/project", root: "/w/ra" }, Said { text: "in /w/ra/project", root: "/w/rb" }).same
-}
-
-priv fn verdict(a: str, b: str) -> Verdict {
-    judge(Said { text: a.clone(), root: "" }, Said { text: b.clone(), root: "" })
+    assert judge(Said.new("in /w/ra/project", "/w/ra"), Said.new("in /w/rb/project", "/w/rb"), .Files).same
+    assert !judge(Said.new("in /w/ra/project", "/w/ra"), Said.new("in /w/ra/projects", "/w/rb"), .Files).same
+    assert !judge(Said.new("in /w/rb/project", "/w/ra"), Said.new("in /w/ra/project", "/w/rb"), .Files).same
 }
 
 priv fn failure(class: str, text: str, id: str) -> str {
-    "{\"err\":{\"message\":\"bad $id: $text\",\"foreign\":{\"class\":\"$class\",\"text\":\"$text\"}}}"
+    "{\"id\":0,\"err\":{\"kind\":\"Io\",\"message\":\"bad $id: $text\",\"foreign\":{\"class\":\"$class\",\"text\":\"$text\"}}}"
 }
 
 test "foreign wording is ignored, its class and everything around it is not" {
     let rust = failure("json Eof", "EOF at \\\"x\\\" 1", "a")
-    let v = verdict(rust, failure("json Eof", "ended early", "a"))
+    let v = judge(Said.new(rust, ""), Said.new(failure("json Eof", "ended early", "a"), ""), .Answers(0))
     assert v.same && v.rules == ["foreign text"]
-    assert !verdict(rust, failure("json Data", "ended early", "a")).same
-    assert !verdict(rust, failure("json Eof", "ended early", "b")).same
+    assert !judge(Said.new(rust, ""), Said.new(failure("json Data", "ended early", "a"), ""), .Answers(0)).same
+    assert !judge(Said.new(rust, ""), Said.new(failure("json Eof", "ended early", "b"), ""), .Answers(0)).same
+    // Only in answers, and only in the one that was asked for.
+    assert !judge(Said.new(rust, ""), Said.new(failure("json Eof", "ended early", "a"), ""), .Answers(1)).same
+    assert !judge(Said.new(rust, ""), Said.new(failure("json Eof", "ended early", "a"), ""), .Files).same
 }
 
-test "only the number after compressed_bytes is ignored" {
-    assert verdict("{\"compressed_bytes\": 273, \"n\": 1}", "{\"compressed_bytes\": 99, \"n\": 1}").same
-    assert !verdict("{\"compressed_bytes\": 273, \"n\": 1}", "{\"compressed_bytes\": 99, \"n\": 2}").same
-    assert !verdict("{\"uncompressed_bytes\": 273}", "{\"uncompressed_bytes\": 99}").same
-    assert !verdict("{\"compressed_bytes\": 273}", "{\"compressed_bytes\": null}").same
+priv fn sized(bytes: u64, claim: str) -> Said {
+    // `snapshot_id` can stand on either side: Rust sorts the keys in some answers.
+    let text = "exit 0\n[{\"compressed_bytes\": $claim, \"label\": \"}\", \"snapshot_id\": \"s-1\"}, {\"snapshot_id\":\"s-2\",\"compressed_bytes\":7}]"
+    Said { text, root: "", sizes: [Size { id: "s-1", bytes }, Size { id: "s-2", bytes: 7 }] }
+}
+
+test "a snapshot's size may differ as long as it is true" {
+    let v = judge(sized(273, "273"), sized(99, "99"), .Output)
+    assert v.same && v.rules == ["snapshot size"]
+    for (bytes, claim) in [(99u64, "0"), (99, "273"), (99, "null"), (99, "990"), (99, "7")] {
+        assert !judge(sized(273, "273"), sized(bytes, claim), .Output).same
+    }
+    assert !judge(sized(273, "273"), sized(99, "99"), .Files).same
+    assert judge(sized(273, "273"), sized(273, "273"), .Output).rules.is_empty()
 }

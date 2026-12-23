@@ -1,5 +1,9 @@
-// Proves that the harness can fail: damages side b in every way it is meant to notice and checks
-// that each one is reported, for the right reason, and that harmless differences are not.
+// Proves that the harness can fail. Every check runs the whole driver once more, with one side
+// damaged or replaced, and looks at its exit code and its report: every kind of damage has to be
+// reported, for the right reason, and harmless differences must not be.
+//
+// The programs that stand in for a side, and the scenarios for them, are in
+// `blood/harness/selftest`. `$ZH_DRIVER` can name an older driver, to see what that one misses.
 namespace zonda.compare
 
 /// Damage to what a program says, or done while reopening, rather than to the files of side b.
@@ -10,38 +14,118 @@ pub fn is_answer_tamper(kind: str) -> bool {
     }
 }
 
-pub struct Damage {
-    pub kind: str
-    pub scenario: str
-    /// Part of the report it must cause; empty when it must cause none.
-    pub report: str
+priv struct Check {
+    name: str
+    /// Set for this run only, as `NAME=value`.
+    env: Vec<str>
+    args: Vec<str>
+    exit: u8
+    /// Part of what it must print.
+    shows: str
+    /// What it must not print, unless empty.
+    hides: str = ""
 }
 
-pub fn damages() -> Vec<Damage> {
+/// Damage to side b while a scenario runs: the kind, the scenario, and part of the report.
+priv fn damages() -> Vec<(str, str, str)> {
     [
-        Damage { kind: "stdout", scenario: "cli", report: "project new Harness" },
-        Damage { kind: "stderr", scenario: "cli", report: "project new Harness" },
-        Damage { kind: "exit", scenario: "cli", report: "exit 1" },
-        Damage { kind: "reply", scenario: "engine", report: "engine.init" },
-        Damage { kind: "reopen", scenario: "engine", report: "side b opening what side a wrote" },
-        Damage { kind: "json_value", scenario: "engine", report: "file project/zonda.json" },
-        Damage { kind: "json_key_order", scenario: "engine", report: "file project/zonda.json" },
-        Damage { kind: "json_last_newline", scenario: "engine", report: "file project/zonda.json" },
-        Damage { kind: "undo_history", scenario: "engine", report: "file project/.zonda/undo_history.json" },
-        Damage { kind: "db_label", scenario: "engine", report: "file project/.zonda/history.db" },
-        Damage { kind: "db_row_missing", scenario: "engine", report: "file project/.zonda/history.db" },
-        Damage { kind: "db_schema", scenario: "engine", report: "CREATE INDEX extra" },
-        Damage { kind: "db_wrong_size", scenario: "engine", report: "size of payload_compressed" },
-        Damage { kind: "db_payload", scenario: "engine", report: "file project/.zonda/history.db" },
-        Damage { kind: "db_wal", scenario: "engine", report: "journal_format" },
-        Damage { kind: "file_mode", scenario: "engine", report: "6⟪here⟫00" },
-        Damage { kind: "file_extra", scenario: "cli", report: "file project/assets/extra.txt" },
-        Damage { kind: "file_missing", scenario: "cli", report: "(no such file)" },
-        Damage { kind: "png_pixel", scenario: "cli", report: "\"differing_pixels\":1" },
-        Damage { kind: "png_chunk", scenario: "cli", report: "tEXt" },
-        Damage { kind: "equal_db", scenario: "engine", report: "" },
-        Damage { kind: "equal_png", scenario: "cli", report: "" },
+        ("stdout", "cli", "project new Harness"),
+        ("stderr", "cli", "project new Harness"),
+        ("exit", "cli", "exit 1"),
+        ("reply", "engine", "engine.init"),
+        ("reopen", "engine", "side b opening what side a wrote"),
+        ("json_value", "engine", "file project/zonda.json"),
+        ("json_key_order", "engine", "file project/zonda.json"),
+        ("json_last_newline", "engine", "file project/zonda.json"),
+        ("undo_history", "engine", "file project/.zonda/undo_history.json"),
+        ("db_label", "engine", "file project/.zonda/history.db"),
+        ("db_row_missing", "engine", "file project/.zonda/history.db"),
+        ("db_schema", "engine", "CREATE INDEX extra"),
+        ("db_wrong_size", "engine", "size of payload_compressed"),
+        ("db_payload", "engine", "file project/.zonda/history.db"),
+        ("db_wal", "engine", "journal_format"),
+        ("file_mode", "engine", "6⟪here⟫00"),
+        ("file_extra", "cli", "file project/assets/extra.txt"),
+        ("file_missing", "cli", "(no such file)"),
+        ("png_pixel", "cli", "\"differing_pixels\":1"),
+        ("png_chunk", "cli", "tEXt"),
+        ("root_file", "engine", "file stray.txt"),
+        ("root_folder", "engine", "file project.tmp"),
+        ("empty_folder_missing", "engine", "file projects\n"),
     ]
+}
+
+/// Damage that leaves an equally correct file, and so must not be reported.
+priv fn harmless() -> Vec<(str, str)> { [("equal_db", "engine"), ("equal_png", "cli")] }
+
+/// Files of `selftest/scenarios/samples.json`, each replaced by another that is easy to mistake for it.
+priv fn look_alikes() -> Vec<str> {
+    [
+        "gzip_binary.db",
+        "gzip_header.db",
+        "gzip_tail.db",
+        "gzip_broken.db",
+        "text_not_utf8.db",
+        "size_of_nothing.db",
+        "path#hash.db",
+        "path?question.db",
+        "path%41percent.db",
+        "broken.db",
+        "broken.png",
+        "checksum.png",
+    ]
+}
+
+priv fn checks(s: Settings) -> Vec<Check> {
+    let all: Vec<Check> = []
+    for (kind, scenario, report) in damages() {
+        all.push(Check { name: "damage $kind", env: [], args: ["--scenario", scenario.clone(), "--tamper", kind.clone()], exit: 1, shows: report.clone() })
+    }
+    for (kind, scenario) in harmless() {
+        all.push(Check { name: "damage $kind", env: [], args: ["--scenario", scenario.clone(), "--tamper", kind.clone()], exit: 0, shows: "0 failures", hides: "MISMATCH" })
+    }
+    let own = "ZH_HOME=${s.harness}/selftest"
+    for file in look_alikes() {
+        all.push(Check { name: "look-alike $file", env: [own.clone()], args: ["--scenario", "samples", "--tamper", "sample_$file"], exit: 1, shows: "file project/$file" })
+    }
+    let programs = "${s.harness}/selftest/programs"
+    let honest = "ZH_HONEST=${s.oracle}"
+    let few: Vec<str> = ["--op", "time.new", "--cases", "10", "--timeout-ms", "300"]
+    for (program, report) in [
+        ("silent", "ended without an answer"),
+        ("hangs", "no answer within"),
+        ("echoes", "MISMATCH"),
+        ("same-answer", "MISMATCH"),
+        ("says-too-much", "MISMATCH"),
+    ] {
+        all.push(Check { name: "side b $program", env: [honest.clone(), "ZH_SUBJECT=$programs/$program"], args: few.clone(), exit: 1, shows: report.clone() })
+    }
+    for (a, b, exit, report) in [
+        ("foreign-foo", "foreign-words", 0u8, "[foreign text]"),
+        ("foreign-foo", "foreign-bar", 1, "MISMATCH"),
+        ("foreign-id", "foreign-wrong-id", 1, "MISMATCH"),
+    ] {
+        all.push(Check { name: "$a against $b", env: ["ZH_ORACLE=$programs/$a", "ZH_SUBJECT=$programs/$b"], args: ["--op", "time.error", "--cases", "10"], exit, shows: report.clone() })
+    }
+    all.push(Check { name: "a snapshot of its own", env: [own.clone(), "ZH_SUBJECT=${s.oracle}"], args: ["--scenario", "snapshot"], exit: 0, shows: "0 failures" })
+    for program in ["no-size", "says-too-much"] {
+        all.push(Check { name: "side b $program in a scenario", env: [own.clone(), honest.clone(), "ZH_SUBJECT=$programs/$program"], args: ["--scenario", "snapshot"], exit: 1, shows: "MISMATCH" })
+    }
+    for scenario in ["wrong-exit", "wrong-kind"] {
+        all.push(Check { name: "scenario $scenario", env: [own.clone()], args: ["--scenario", scenario.clone()], exit: 1, shows: "UNEXPECTED" })
+    }
+    // Stands in for the `zonda` of both sides.
+    all.push(Check { name: "output that is not text", env: [own.clone(), "ZH_CLI=$programs/not-text"], args: ["--scenario", "not-text"], exit: 1, shows: "(not UTF-8) ff" })
+    for (scenario, report) in [("no-steps", "has no steps"), ("no-blood-zonda", "no Blood `zonda`")] {
+        all.push(Check { name: "scenario $scenario", env: [own.clone()], args: ["--scenario", scenario.clone()], exit: 2, shows: report.clone() })
+    }
+    all.push(Check { name: "side b crashes-thrice", env: [honest.clone(), "ZH_SUBJECT=$programs/crashes-thrice"], args: ["--op", "time.new", "--cases", "4096"], exit: 1, shows: "NOT ASKED" })
+    // Every answer is right, so none may be blamed for the crash.
+    all.push(Check { name: "side b crashes-in-a-batch", env: [honest.clone(), "ZH_SUBJECT=$programs/crashes-in-a-batch"], args: ["--op", "time.new", "--cases", "40"], exit: 1, shows: "were asked together", hides: "MISMATCH" })
+    all.push(Check { name: "an answer to an unported operation", env: ["ZH_SUBJECT=$programs/echoes"], args: ["--op", "engine.init"], exit: 1, shows: "mark it as ported" })
+    all.push(Check { name: "one case that differs", env: ["ZH_SUBJECT=$programs/echoes"], args: ["--op", "time.new", "--args", "{\"a\":1}"], exit: 1, shows: "MISMATCH", hides: "  both " })
+    all.push(Check { name: "error kinds of steps", env: [], args: ["--op", "bus.run", "--cases", "300"], exit: 0, shows: " NotFound" })
+    all
 }
 
 /// What side b said, damaged when `kind` is that sort of damage and fits.
@@ -61,43 +145,52 @@ pub fn damage(mut eyes: Side, root: str, kind: str) needs { std.sys.Process, std
     if !said.contains("\"ok\":") { fail .Because("tampering with $kind: $said") }
 }
 
-/// A program that never gives a usable answer, as side b of ten plain cases.
-priv struct BadProgram {
-    command: Vec<str>
-    report: str
+/// Returns how many checks failed.
+pub fn selftest(s: Settings) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed: u64 = 0
+    for check in checks(s) {
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = check.env.clone()
+        cmd.args.push(s.driver.clone())
+        for arg in check.args { cmd.args.push(arg.clone()) }
+        cmd.timeout_ns = 120_000_000_000
+        let out = std.sys.Process.run_status(cmd)?
+        let said = "${out.stdout}${out.stderr}"
+        let exit = match out.status {
+            .Code { code } => "$code",
+            _ => "none, it was killed",
+        }
+        let right = exit == "${check.exit}" && said.contains(check.shows) && (check.hides.is_empty() || !said.contains(check.hides))
+        let hidden = if check.hides.is_empty() { "" } else { " without `${check.hides}`" }
+        verdict(right, "${check.name}: exit ${check.exit} and `${check.shows}`$hidden")?
+        if !right {
+            failed += 1
+            say("--- it ended with exit $exit and said:\n$said---\n")?
+        }
+    }
+    let right = pipes_hold_large_lines(s)?
+    verdict(right, "requests and answers of over 1 MiB pass both ways")?
+    if right { failed } else { failed + 1 }
 }
 
-/// Returns how many checks failed.
-pub fn selftest(s: Settings) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Broken } {
-    let failed: u64 = 0
-    for d in damages() {
-        let result = run_named(d.scenario, s, d.kind)?
-        let right = match result.failure {
-            .Some(report) => d.report != "" && report.contains(d.report),
-            .None => d.report == "",
-        }
-        if !right { failed += 1 }
-        let expected = if d.report == "" { "must not be reported" } else { "must be reported" }
-        say("${if right { "ok    " } else { "FAILED" }} ${d.kind}: $expected\n")?
-        if !right { say(result.failure ?? "  nothing was reported\n")? }
+priv fn verdict(right: bool, what: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("${if right { "ok    " } else { "FAILED" }} $what\n")?
+}
+
+/// Both real programs name an unknown operation in their answer, so a long name makes a long request
+/// and a long answer. A pipe holds 64 KiB, so this hangs if the driver ever waits for a program that
+/// waits for the driver.
+priv fn pipes_hold_large_lines(s: Settings) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let a = Side.start("a", [s.oracle.clone()], "${s.work}/a.log", s.timeout_ns)?
+    defer Side.stop(move a)
+    let b = Side.start("b", [s.subject.clone()], "${s.work}/b.log", s.timeout_ns)?
+    defer Side.stop(move b)
+    let ops = ["short", "x".repeat(3 << 20), "short", "short", "y".repeat((1 << 20) + 1), "z".repeat(1 << 16), "short"]
+    let requests = ["{\"id\":0,\"op\":\"$op\",\"args\":{}}" for op in ops]
+    let (from_a, from_b) = ask_both(mut a, mut b, requests)?
+    for i in 0..ops.len() {
+        let expected = "{\"id\":0,\"bad_request\":\"unknown op ${ops[i]}\"}"
+        if from_a[i].why() != expected || from_b[i].why() != expected { return false }
     }
-    let cases = [Case { title: "selftest", args: "{\"a\":${i + 1}}", replay: "--selftest" } for i in 0..10]
-    for bad in [
-        BadProgram { command: ["/usr/bin/false"], report: "ended without an answer" },
-        BadProgram { command: ["/usr/bin/sleep", "1000"], report: "no answer within" },
-        BadProgram { command: ["/usr/bin/cat"], report: "" },
-        BadProgram { command: ["/usr/bin/yes", "{\"id\":0,\"ok\":0}"], report: "" },
-    ] {
-        let a = Side.start("a", [s.oracle.clone()], "${s.work}/a.log", s.timeout_ns)?
-        defer Side.stop(move a)
-        let b = Side.start("b", bad.command, "${s.work}/b.log", 300_000_000)?
-        defer Side.stop(move b)
-        let tally = Tally.new("time.new", .RustBlood)
-        let answers = ask_both(mut a, mut b, ["{\"id\":0,\"op\":\"time.new\",\"args\":{\"a\":1}}"])?
-        run_cases(mut a, mut b, cases, mut tally, s.work, false)?
-        let right = tally.mismatches > 0 && tally.ok == 0 && answers.1[0].why().contains(bad.report)
-        if !right { failed += 1 }
-        say("${if right { "ok    " } else { "FAILED" }} side b is `${std.text.join(bad.command, " ")}`: must be reported\n")?
-    }
-    failed
+    true
 }

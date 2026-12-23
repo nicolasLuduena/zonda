@@ -17,12 +17,19 @@ also need projects written by one version to open in the other.
   workspace with path dependencies on the frozen crates and a pruned copy of their lock file, so
   `crates/` stays untouched. It is built in release, because that is what ships.
 - **Exact by default.** Six normalisations exist, each listed with its reason in
-  `blood/harness/README.md`, and the summary counts the ones applied to answers. Time is made equal
-  with a preloaded clock rather than ignored.
+  `blood/harness/README.md`, and the summary counts the ones applied to answers. Each is as narrow as
+  its reason: a library's wording is ignored only in the error object that names it, and a snapshot's
+  compressed size only where it is true. Time is made equal with a preloaded clock rather than
+  ignored.
+- **Both answers are read before they are compared.** Each must have the right form and the number of
+  its request. In a scenario, everything in the folder of a side is compared, not only the project.
 - **Each side opens the other's files**, from the first scenario on.
 - **The harness has to prove itself.** It fails on zero cases, on crashes and hangs even when both
-  sides do the same, and on an operation that never succeeds. `--selftest` damages one side in every
-  way it should notice, and `run mutants` plants bugs in the Blood code.
+  sides do the same, on cases it had to leave out, and on an operation that never succeeds. For the
+  last, every operation has its own number of cases rather than a share of a total, so adding one never
+  thins out another. `--selftest` runs the whole driver against damaged files and against programs
+  that misbehave, and `run mutants` plants bugs in the Blood code that the generated cases must catch.
+- **One file per crate on each side**, so tickets that port different crates can run at the same time.
 - **The driver is written in Blood** (`pkg/compare`, beside the Blood side in `pkg/subject`, so building them never loads `ui`). File formats (SQLite, gzip, PNG) are read by the Rust program,
   whichever side wrote them. That avoids trusting a Blood decoder to judge a Blood encoder.
 

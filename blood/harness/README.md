@@ -9,22 +9,28 @@ are in [ADR 0004](../docs/adr/0004-comparison-harness.md).
 ```
 blood/harness/run                 # everything: builds both sides, then compares
 blood/harness/run --op time.checked_add --cases 1000000 --seed 7
+blood/harness/run --cases 100000  # that many for every operation that generates cases
 blood/harness/run --op time.checked_add --args '{"a":1,"b":2}'
 blood/harness/run --case div-by-zero
 blood/harness/run --scenario cli
 blood/harness/run --selftest      # damages one side on purpose and checks that it is noticed
-blood/harness/run mutants         # plants the bugs of mutants/ in a copy of the Blood side
+blood/harness/run mutants         # plants the bugs of mutants/ in a copy of the Blood side; the
+                                  # generated cases of a default run have to catch each one
 ```
 
 Exit code 0 means equal, 1 a difference (or a crash or hang on either side), and 2 that nothing was
 compared: a build failed, no case matched, or the harness itself is broken. A mismatch shows the
 case, both outputs, the first difference and the command that replays it. The seed is always
-printed; the default seed is 1, so two plain runs do the same work.
+printed; the default seed is 1, so two plain runs do the same work. A side that crashes or hangs six
+times is not asked further; the summary then says `cases NOT ASKED` and the run fails.
 
 Builds and work files go to `$ZONDA_HARNESS_SCRATCH` (default
 `~/.cache/zonda/harness`). Two runs at once need two such folders. Every
 `zonda` runs with its own home, config, runtime and project folders below it, and the harness stops
 the daemons it started.
+
+`--selftest` runs the driver once for each kind of damage, with programs and scenarios of
+`selftest/` in place of the real ones. To see what an older driver misses, name it in `$ZH_DRIVER`.
 
 ## What is compared
 
@@ -42,39 +48,67 @@ which.
 
 ## Add an operation
 
-For `doc.parse_color`, say:
+Each crate has one file per side, so two tickets that port different crates don't meet. For
+`doc.parse_color`, say:
 
-1. `oracle/src/ops.rs`: a row in `OPS`, `("doc.parse_color", |a| answer(Color::parse(text(a, "text")?)))`.
-2. `../pkg/subject/ops.blood`: an arm in `run` with the same name, that returns the same JSON or fails with
-   `Fail.Domain { kind, message }`. `kind` is the path of Rust variant names, such as
-   `Doc.Time.Overflow`.
-3. `../pkg/compare/ops.blood`: a row in `ops`, `Op { name: "doc.parse_color", ported: true, share: 10 }`, and an
-   arm in `generate` that returns the arguments as JSON. `share: 0` means committed cases only.
-4. Optional: named cases in `cases/doc.jsonl`, one `{"name":..,"op":..,"args":{..}}` a line.
+1. `oracle/src/ops/doc.rs`: a row in `OPS`, `("doc.parse_color", |a| answer(Color::parse(text(a, "text")?)))`.
+2. `../pkg/subject/ops_doc.blood`: an arm in `run_doc` with the same name, that returns the same JSON or
+   fails with `Fail.Domain(Problem { kind, message })`. `kind` is the path of Rust variant names, such
+   as `Doc.Time.Overflow`.
+3. `../pkg/compare/ops_doc.blood`: a row in `doc_ops`, `Op { name: "doc.parse_color", ported: true, cases: 5000 }`,
+   and an arm in `generate_doc` that returns the arguments as JSON. Leave `cases` out for committed
+   cases only; otherwise it is at least 100.
+4. Optional: named cases in `cases/doc.jsonl`, one `{"name":..,"op":..,"args":{..}}` a line. A generator
+   that needs a large document finds every `cases/*.json` in `samples`, by file name.
+5. For each rule that is easy to get almost right, a patch in `mutants/`. The generated cases have to
+   catch it.
+
+A package that the Blood side uses for the first time also needs a line in
+`../pkg/subject/package.blood`. A new crate needs its three files and a line in `ops/mod.rs` and in
+both `ops.blood`; `doc`, `engine` (also `bus.*` and `store.*`), `proto` and `time` are there.
+
+`cases` is the operation's own number, whatever the others do. A plain run should stay under about
+20 seconds: 10,000 cases of a simple function take less than a tenth of a second, 10,000 of `bus.run`
+about five seconds.
 
 Weight a generator towards the values where the code changes its mind, and read the summary line: it
 counts the successes and every error kind, so a kind that never appears was never tested.
 
+- **Several steps in one operation**: answer `{"steps":[{"ok":..} or {"err":{..}}, ..], ..}`. The summary
+  then counts the steps and their error kinds too. No other answer may start with `{"steps":[`.
+- **An error of a library or the system** inside one of Zonda's: set `foreign` to its class and its
+  text, and end the message with that text. The classes are `json Eof`, `json Syntax`, `json Data`,
+  `json Io`; `utf8 at N`, with the number of valid bytes before the first bad one; `io ` and Rust's
+  `ErrorKind`, as in `io NotFound`; and `sqlite N`, with SQLite's extended result code (or `sqlite ` and
+  the variant of `rusqlite::Error` where SQLite itself reported nothing).
+- **Untrusted bytes**: take `text`, or `hex` for bytes that aren't UTF-8 (`bytes` in `ops/mod.rs`).
+
 To port one that is already listed, do step 2 and set `ported: true`. The harness fails when the Blood
-side answers an operation that isn't marked. A scenario that is ported also needs the path of the
-Blood `zonda` in `settings` of `../pkg/compare/main.blood`.
+side answers an operation that isn't marked. A scenario that is ported runs its `op` steps in Blood;
+one that also uses the command line needs the path of the Blood `zonda` in `settings` of
+`../pkg/compare/main.blood`, and is refused without it.
 
 ## Normalisations
 
 Everything is compared exactly, except for the following. The first three apply only to answers that
-are not already equal, and the summary counts how often each was needed.
+are not already equal, and the summary counts how often each was needed. Both answers must first have
+the right form and the number of the request.
 
 | Name | What is ignored | Why | Where |
 |---|---|---|---|
-| root path | a side's own work folder becomes `$ROOT` | the sides work in different folders | `../pkg/compare/normalise.blood` |
-| foreign text | the wording of an error from serde_json, SQLite or the OS; its class (`json Eof`, `io NotFound`) must match | Blood has other libraries | `../pkg/compare/normalise.blood` |
-| compressed_bytes | the number after this key in an answer | depends on the compressor | `../pkg/compare/normalise.blood` |
+| root path | a side's own work folder becomes `$ROOT`, in answers and files | the sides work in different folders | `../pkg/compare/normalise.blood` |
+| foreign text | in an error object with `foreign`: that text, there and at the end of the same object's message; the class must match | Blood has other libraries | `../pkg/compare/reply.blood` |
+| snapshot size | the `compressed_bytes` of a snapshot, if it is the true size in that side's `history.db` | depends on the compressor | `../pkg/compare/normalise.blood` |
 | sqlite | page layout and row order; schema, pragmas, journal format and every row must match | the same database can have many byte forms | `oracle/src/files.rs` |
-| gzip | the compressed bytes of a snapshot; the unpacked text must match and the stored size must be true | as above | `oracle/src/files.rs` |
-| png | the compressed `IDAT` data; the pixels and every other chunk must match | as above | `oracle/src/files.rs` |
+| gzip | the compressed bytes of a snapshot, and the header bytes that name level and system; the unpacked bytes, the rest of the header and what follows must match, and the stored size must be true | as above | `oracle/src/files.rs` |
+| png | the compressed `IDAT` data; the pixels, every other chunk and the checksums must match | as above | `oracle/src/files.rs` |
 
-Not looked at: file times, owners, and the `runtime` folder (PID, port and token of the daemon). JSON
-files, their key order and their last newline are compared as bytes.
+A file that claims to be SQLite, gzip or PNG but can't be read is compared by its bytes.
+
+A scenario compares everything in the side's folder: the project and whatever lies beside it, empty
+folders included. Not looked at: file times, owners, and the inside of the `runtime` folder (PID,
+port and token of the daemon). JSON files, their key order and their last newline are compared as
+bytes.
 
 Timestamps are not ignored. Engine operations take the time as an argument, and `clock.c` is preloaded
 into every `zonda` so that both sides read the same clock. Snapshot ids count up, so they match too.
@@ -85,9 +119,14 @@ into every `zonda` so that both sides read the same clock. Snapshot ids count up
   timestamps differ and the scenario fails; it then needs its own way to read
   `$ZONDA_HARNESS_CLOCK`.
 - A message of Zonda's own that travels inside a serde error counts as foreign text, so its wording
-  is not compared. Give such a check its own operation.
+  is not compared. Neither is the line and column that serde_json reports. Give such a check its own
+  operation.
 - The command line has no error classes: a Blood `zonda` that prints a library's error with other
   words is reported as different.
 - Exports render on the GPU of this machine. Another GPU, or none, may give other pixels, but both
   sides then run on the same one.
 - Only PNG export is covered: no JPG, WebP, PDF, video, fonts or text layers.
+- `proto.transaction` generates 15 of the 55 commands, and `proto.diff` has committed cases only. The
+  tickets that port the others bring their generators.
+- A crash that no single request explains fails the run, but its report can't name a case.
+- What one side leaves outside its own folder, such as in `/tmp`, is not seen.
