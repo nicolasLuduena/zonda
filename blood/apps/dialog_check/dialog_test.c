@@ -440,6 +440,47 @@ static bool case_alt_request_path(void) {
     return true;
 }
 
+static bool case_invalid_alt_request_paths(void) {
+    uint64_t win = open_test_win();
+    const char *bad_path_scenarios[] = {
+        "{\"silent\":true,\"request_path_override\":\"/org/evil/portal/request/1\"}",
+        "{\"silent\":true,\"request_path_override\":\"/org/freedesktop/portal/desktop/other/1\"}",
+        "{\"silent\":true,\"oversized_request_path\":true}",
+    };
+    for (size_t i = 0; i < sizeof(bad_path_scenarios) / sizeof(bad_path_scenarios[0]); i++) {
+        ctrl_reset();
+        ctrl_set_scenario(bad_path_scenarios[i]);
+        if (open_s(win, "BadAltPath", NULL, NULL, NULL, BLOOD_LINUX_DIALOG_OPEN_FILES) != BLOOD_LINUX_DIALOG_PENDING) {
+            close_test_win(win);
+            return false;
+        }
+        uint64_t tok = 99, len = 99;
+        int32_t st = wait_dialog(win, &tok, &len, 1000, NULL);
+        if (st != BLOOD_LINUX_DIALOG_ERR_FAILED || tok != 0 || len != 0) {
+            fprintf(stderr, "    invalid alt path %zu gave st=%d tok=%llu len=%llu\n",
+                    i, st, (unsigned long long)tok, (unsigned long long)len);
+            close_test_win(win);
+            return false;
+        }
+    }
+    // Verify slot/bus/export were cleaned up so a subsequent dialog works on the same window.
+    ctrl_reset();
+    ctrl_set_scenario("{\"response\":0,\"delay_ms\":10,\"uris\":[\"file:///tmp/after_bad_alt.mp4\"]}");
+    if (open_s(win, "AfterBadAlt", NULL, NULL, NULL, BLOOD_LINUX_DIALOG_OPEN_FILES) != BLOOD_LINUX_DIALOG_PENDING) {
+        close_test_win(win);
+        return false;
+    }
+    uint64_t tok = 0, len = 0;
+    int32_t st = wait_dialog(win, &tok, &len, 2000, NULL);
+    close_test_win(win);
+    EXPECT(st == BLOOD_LINUX_DIALOG_OK);
+    char *res = copy_and_free_result(tok, len);
+    bool eq = (res != NULL && strcmp(res, "/tmp/after_bad_alt.mp4") == 0);
+    free(res);
+    EXPECT(eq);
+    return true;
+}
+
 static bool case_hostile_answers(void) {
     uint64_t win = open_test_win();
     const char *hostile_scenarios[] = {
@@ -503,6 +544,7 @@ static bool case_open_url_and_guards(void) {
         "https://example.com/docs/zonda?v=1#top",
         "http://127.0.0.1:8080/health",
         "https://[::1]:443/test",
+        "https://caf%C3%A9.example/hello%20world",
     };
     for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
         if (blood_linux_open_url(win, (const uint8_t *)good[i], strlen(good[i])) != BLOOD_LINUX_DIALOG_OK) {
@@ -528,7 +570,17 @@ static bool case_open_url_and_guards(void) {
         "https://example.com/a b",
         "https://example.com/a\\b",
         "https://user@a@example.com/",
+        "https://user:pass@example.com/x",
+        "https://%00@example.com/",
+        "https://user%0a@example.com/",
+        "https://ex%FFample.com/",
+        "https://ex%C0%AFample.com/",
+        "https://ex%0aample.com/",
+        "https://ex%7fample.com/",
+        "https://@example.com/",
         "https://example.com/%00",
+        "https://example.com/%0d%0aSet-Cookie:x",
+        "https://example.com/a?x=%7f",
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         if (blood_linux_open_url(win, (const uint8_t *)bad[i], strlen(bad[i])) != BLOOD_LINUX_DIALOG_ERR_INVALID_URL) {
@@ -550,9 +602,10 @@ static bool case_open_url_and_guards(void) {
 }
 
 static bool case_reveal_file_and_guards(void) {
-    char file_path[512], link_path[512], miss_path[512], trav_path[512];
+    char file_path[512], link_path[512], fifo_path[512], miss_path[512], trav_path[512];
     snprintf(file_path, sizeof(file_path), "%s/sample clip.mp4", g_tmp_dir);
     snprintf(link_path, sizeof(link_path), "%s/sym.mp4", g_tmp_dir);
+    snprintf(fifo_path, sizeof(fifo_path), "%s/named_pipe.fifo", g_tmp_dir);
     snprintf(miss_path, sizeof(miss_path), "%s/does_not_exist.mp4", g_tmp_dir);
     snprintf(trav_path, sizeof(trav_path), "%s/../sample clip.mp4", g_tmp_dir);
 
@@ -562,6 +615,8 @@ static bool case_reveal_file_and_guards(void) {
     close(fd);
     unlink(link_path);
     HARNESS_MUST(symlink(file_path, link_path) == 0);
+    unlink(fifo_path);
+    HARNESS_MUST(mkfifo(fifo_path, 0600) == 0);
 
     uint64_t win = open_test_win();
     ctrl_reset();
@@ -579,7 +634,14 @@ static bool case_reveal_file_and_guards(void) {
     if (ok) {
         ctrl_reset();
         const char *rel = "relative/file.mp4";
-        if (blood_linux_reveal_file(win, (const uint8_t *)miss_path, strlen(miss_path)) != BLOOD_LINUX_DIALOG_ERR_INVALID_ARG ||
+        struct timespec t0 = { 0 }, t1 = { 0 };
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int32_t fifo_rc = blood_linux_reveal_file(win, (const uint8_t *)fifo_path, strlen(fifo_path));
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        int64_t elapsed_ms = (int64_t)(t1.tv_sec - t0.tv_sec) * 1000LL +
+                             (int64_t)(t1.tv_nsec - t0.tv_nsec) / 1000000LL;
+        if (fifo_rc != BLOOD_LINUX_DIALOG_ERR_INVALID_ARG || elapsed_ms >= 500LL ||
+            blood_linux_reveal_file(win, (const uint8_t *)miss_path, strlen(miss_path)) != BLOOD_LINUX_DIALOG_ERR_INVALID_ARG ||
             blood_linux_reveal_file(win, (const uint8_t *)link_path, strlen(link_path)) != BLOOD_LINUX_DIALOG_ERR_INVALID_ARG ||
             blood_linux_reveal_file(win, (const uint8_t *)g_tmp_dir, strlen(g_tmp_dir)) != BLOOD_LINUX_DIALOG_ERR_INVALID_ARG ||
             blood_linux_reveal_file(win, (const uint8_t *)trav_path, strlen(trav_path)) != BLOOD_LINUX_DIALOG_ERR_INVALID_ARG ||
@@ -593,6 +655,7 @@ static bool case_reveal_file_and_guards(void) {
     }
 
     close_test_win(win);
+    unlink(fifo_path);
     unlink(link_path);
     unlink(file_path);
     return ok;
@@ -698,6 +761,7 @@ int main(int argc, char **argv) {
         { "no_answer_frames_and_cancel", case_no_answer_frames_and_cancel },
         { "answer_after_window_closed", case_answer_after_window_closed },
         { "alt_request_path", case_alt_request_path },
+        { "invalid_alt_request_paths", case_invalid_alt_request_paths },
         { "hostile_answers", case_hostile_answers },
         { "open_url_and_guards", case_open_url_and_guards },
         { "reveal_file_and_guards", case_reveal_file_and_guards },

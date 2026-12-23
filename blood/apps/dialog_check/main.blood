@@ -218,6 +218,58 @@ fn run_headless_e2e(reveal_path: str) -> u8 needs { ui.WindowHost, ui.LinuxDeskt
     0u8
 }
 
+fn run_headless_validation(fifo_path: str) -> u8 needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Stdio } {
+    let sh = ui.Window.open(64.0, 48.0, "dialog_blood_test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+    if !sh.is_open() { std.sys.Stdio.eprintln("validation: failed to open headless window"); return 1u8 }
+    let nr = try sh.notify(ui.Notification { title: "Zonda", body: "Done" })
+    if !(nr is .Err(.Unsupported)) { std.sys.Stdio.eprintln("validation: notify must be Unsupported"); sh.close(); return 2u8 }
+    let bad_urls: Vec<str> = [
+        "file:///etc/hosts",
+        "mailto:user@example.com",
+        "javascript:alert(1)",
+        "https://user:pass@example.com/x",
+        "https://%00@example.com/",
+        "https://user%0a@example.com/",
+        "https://ex%FFample.com/",
+        "https://@example.com/",
+        "https://example.com/%0d%0aSet-Cookie:x",
+    ]
+    for i in 0..bad_urls.len() {
+        let r = try sh.open_url(bad_urls[i])
+        if !(r is .Err(.InvalidUrl { .. })) {
+            std.sys.Stdio.eprintln("validation: expected InvalidUrl for ${bad_urls[i]}")
+            sh.close()
+            return 3u8
+        }
+    }
+    // Proves DBUS_SESSION_BUS_ADDRESS isolation: a valid URL cannot reach any live session bus.
+    let no_bus = try sh.open_url("https://example.com")
+    if !(no_bus is .Err(.NoPortal)) {
+        std.sys.Stdio.eprintln("validation: expected NoPortal in isolated env")
+        sh.close()
+        return 4u8
+    }
+    let bad_miss = try sh.reveal_file("/nonexistent/zonda_test_missing.mp4")
+    if !(bad_miss is .Err(.InvalidInput { .. })) { std.sys.Stdio.eprintln("validation: missing file"); sh.close(); return 5u8 }
+    let bad_trav = try sh.reveal_file("/tmp/../etc/hosts")
+    if !(bad_trav is .Err(.InvalidInput { .. })) { std.sys.Stdio.eprintln("validation: traversal path"); sh.close(); return 6u8 }
+    let bad_fifo = try sh.reveal_file(fifo_path)
+    if !(bad_fifo is .Err(.InvalidInput { .. })) { std.sys.Stdio.eprintln("validation: FIFO must fail immediately"); sh.close(); return 7u8 }
+    let both = try sh.start_open_files(ui.OpenFileOptions {
+        can_choose_files: true,
+        can_choose_directories: true,
+    })
+    if !(both is .Err(.Unsupported)) { std.sys.Stdio.eprintln("validation: both files and dirs"); sh.close(); return 8u8 }
+    let bad_ext = try sh.start_open_files(ui.OpenFileOptions {
+        allowed_extensions: [".mp4"],
+    })
+    if !(bad_ext is .Err(.InvalidInput { .. })) { std.sys.Stdio.eprintln("validation: dotted ext"); sh.close(); return 9u8 }
+    sh.close()
+    let closed = try sh.start_open_files(ui.OpenFileOptions { title: .Some("Closed") })
+    if !(closed is .Err(.WindowClosed)) { std.sys.Stdio.eprintln("validation: closed window"); return 10u8 }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { ui.WindowHost, ui.LinuxDesktop, std.sys.SystemEnv, std.sys.SystemStdio } {
         if std.sys.Env.arg(0u64) == .Some("--headless-e2e") {
@@ -226,6 +278,13 @@ pub fn main() -> u8 {
                 return 2u8
             }
             return run_headless_e2e(sample)
+        }
+        if std.sys.Env.arg(0u64) == .Some("--headless-validation") {
+            let .Some(fifo_path) = std.sys.Env.arg(1u64) else {
+                std.sys.Stdio.eprintln("usage: dialog_check --headless-validation <fifo>")
+                return 2u8
+            }
+            return run_headless_validation(fifo_path)
         }
         let sh = ui.Window.open(720.0, 220.0, "Zonda Portal Check", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
         if !sh.is_open() {

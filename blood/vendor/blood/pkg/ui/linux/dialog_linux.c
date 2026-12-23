@@ -8,7 +8,9 @@
 //
 // When <systemd/sd-bus.h> is absent (or -DUI_LINUX_HAS_PORTAL=0), compiles fail-closed stubs
 // returning BLOOD_LINUX_DIALOG_ERR_UNSUPPORTED with errno = ENOSYS.
-#define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "ui_linux.h"
 #include <errno.h>
 #include <stddef.h>
@@ -41,6 +43,7 @@ UI_LINUX_DEP_LIB("wayland-client");
 #define PORTAL_IFACE_CHOOSER   "org.freedesktop.portal.FileChooser"
 #define PORTAL_IFACE_OPEN_URI  "org.freedesktop.portal.OpenURI"
 #define PORTAL_IFACE_REQUEST   "org.freedesktop.portal.Request"
+#define PORTAL_REQUEST_PREFIX  "/org/freedesktop/portal/desktop/request/"
 #define PORTAL_OPEN_URI_USEC   ((uint64_t)2000000uLL)
 #define DIALOG_MAX_EXTS        64u
 #define DIALOG_RESULT_SLOTS    64u
@@ -173,14 +176,14 @@ static bool dlg_ascii_iprefix(const uint8_t *p, size_t n, const char *lit, size_
     return true;
 }
 
-static bool dlg_is_rfc3986_userinfo(uint8_t b) {
+static bool dlg_is_rfc3986_reg_name_char(uint8_t b) {
     if ((b >= (uint8_t)'a' && b <= (uint8_t)'z') || (b >= (uint8_t)'A' && b <= (uint8_t)'Z') ||
         (b >= (uint8_t)'0' && b <= (uint8_t)'9')) return true;
     switch (b) {
         case '-': case '.': case '_': case '~':
         case '!': case '$': case '&': case '\'':
         case '(': case ')': case '*': case '+':
-        case ',': case ';': case '=': case ':':
+        case ',': case ';': case '=':
             return true;
         default:
             return false;
@@ -290,30 +293,11 @@ static bool dlg_validate_http_url(const uint8_t *ptr, uint64_t len) {
         auth_end++;
     }
     if (auth_end == auth_start) return false;
-    size_t at = auth_end;
+    // Reject userinfo completely (`@` in authority), matching Zonda's URL validators.
     for (size_t i = auth_start; i < auth_end; i++) {
-        if (ptr[i] == (uint8_t)'@') {
-            if (at < auth_end) return false;
-            at = i;
-        }
+        if (ptr[i] == (uint8_t)'@') return false;
     }
-    if (at < auth_end) {
-        size_t i = auth_start;
-        while (i < at) {
-            uint8_t b = ptr[i];
-            if (b == (uint8_t)'%') {
-                uint8_t dec = 0u;
-                if (!dlg_scan_pct(ptr, i, at, &dec)) return false;
-                i += 3u;
-            } else if (b >= 0x80u || dlg_is_rfc3986_userinfo(b)) {
-                i++;
-            } else {
-                return false;
-            }
-        }
-    }
-    size_t host_start = (at < auth_end) ? (at + 1u) : auth_start;
-    if (host_start >= auth_end) return false;
+    size_t host_start = auth_start;
     size_t host_end = host_start;
     if (ptr[host_start] == (uint8_t)'[') {
         size_t close = host_start + 1u;
@@ -322,24 +306,46 @@ static bool dlg_validate_http_url(const uint8_t *ptr, uint64_t len) {
         if (!dlg_scan_ipv6(ptr, host_start + 1u, close)) return false;
         host_end = close + 1u;
     } else {
+        size_t max_host = auth_end - host_start;
+        uint8_t host_stack[256];
+        uint8_t *host_dec = (max_host <= sizeof(host_stack)) ? host_stack : (uint8_t *)malloc(max_host);
+        if (!host_dec) return false;
+        size_t host_dec_len = 0u;
         size_t i = host_start;
-        bool prev_c2 = false;
+        bool host_ok = true;
         while (i < auth_end && ptr[i] != (uint8_t)':') {
             uint8_t b = ptr[i];
             uint8_t dec = b;
             if (b == (uint8_t)'%') {
-                if (!dlg_scan_pct(ptr, i, auth_end, &dec)) return false;
-                if (dlg_is_forbidden_host_byte(dec)) return false;
+                if (!dlg_scan_pct(ptr, i, auth_end, &dec)) { host_ok = false; break; }
+                if (dlg_is_forbidden_host_byte(dec)) { host_ok = false; break; }
                 i += 3u;
-            } else if (b >= 0x80u || (dlg_is_rfc3986_userinfo(b) && b != (uint8_t)':')) {
+            } else if (b >= 0x80u || dlg_is_rfc3986_reg_name_char(b)) {
                 i++;
             } else {
-                return false;
+                host_ok = false;
+                break;
             }
-            if (prev_c2 && dec >= 0x80u && dec <= 0x9Fu) return false;
-            prev_c2 = (dec == 0xC2u);
+            host_dec[host_dec_len++] = dec;
         }
         host_end = i;
+        if (host_ok) {
+            if (host_dec_len == 0u || !dlg_valid_utf8(host_dec, host_dec_len)) {
+                host_ok = false;
+            } else {
+                for (size_t j = 0u; j < host_dec_len; j++) {
+                    uint8_t db = host_dec[j];
+                    if (db <= 0x20u || db == 0x7Fu) { host_ok = false; break; }
+                    if (db == 0xC2u && j + 1u < host_dec_len &&
+                        host_dec[j + 1u] >= 0x80u && host_dec[j + 1u] <= 0x9Fu) {
+                        host_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (host_dec != host_stack) free(host_dec);
+        if (!host_ok) return false;
     }
     if (host_end == host_start) return false;
     if (host_end < auth_end) {
@@ -353,11 +359,12 @@ static bool dlg_validate_http_url(const uint8_t *ptr, uint64_t len) {
             port = port * 10u + (uint32_t)(b - (uint8_t)'0');
         }
     }
-    // Also reject malformed %XX escapes or percent-encoded NUL (%00) in path/query/fragment.
+    // Reject malformed %XX escapes and percent-encoded C0/DEL controls (%00..%1F, %7F)
+    // in path/query/fragment.
     for (size_t i = auth_end; i < n; i++) {
         if (ptr[i] == (uint8_t)'%') {
             uint8_t dec = 0u;
-            if (!dlg_scan_pct(ptr, i, n, &dec) || dec == 0u) return false;
+            if (!dlg_scan_pct(ptr, i, n, &dec) || dec < 0x20u || dec == 0x7Fu) return false;
             i += 2u;
         }
     }
@@ -577,11 +584,12 @@ static void wl_foreign_export(WlForeignParent *fp, const UiLinuxSurfaceInfo *sur
 
     WlForeignBindCtx ctx = { 0 };
     wl_registry_add_listener(reg, &wl_foreign_reg_listener, &ctx);
-    if (wl_display_roundtrip_queue(dpy, q) < 0 || !ctx.exporter) {
+    int rt = wl_display_roundtrip_queue(dpy, q);
+    fp->exporter = ctx.exporter;
+    if (rt < 0 || !fp->exporter) {
         wl_foreign_release(fp);
         return;
     }
-    fp->exporter = ctx.exporter;
     struct wl_proxy *exported = wl_proxy_marshal_flags(
         fp->exporter, 1u, &zxdg_exported_v2_iface, 1u, 0u, NULL, surf->wl_surface
     );
@@ -1072,6 +1080,16 @@ static int on_portal_response(sd_bus_message *m, void *userdata, sd_bus_error *r
     return 0;
 }
 
+static int on_portal_match_install(sd_bus_message *m, void *userdata, sd_bus_error *ret_err) {
+    (void)ret_err;
+    ActiveDialog *d = (ActiveDialog *)userdata;
+    if (!d || d->state != DLG_STATE_PENDING) return 0;
+    if (sd_bus_message_is_method_error(m, NULL)) {
+        dialog_finish_locked(d, BLOOD_LINUX_DIALOG_ERR_FAILED, NULL, 0u);
+    }
+    return 0;
+}
+
 static int on_portal_call_reply(sd_bus_message *m, void *userdata, sd_bus_error *ret_err) {
     (void)ret_err;
     ActiveDialog *d = (ActiveDialog *)userdata;
@@ -1085,20 +1103,37 @@ static int on_portal_call_reply(sd_bus_message *m, void *userdata, sd_bus_error 
     }
 
     const char *returned_path = NULL;
-    if (sd_bus_message_read(m, "o", &returned_path) < 0 || !returned_path || returned_path[0] != '/') {
+    if (sd_bus_message_read(m, "o", &returned_path) < 0 || !returned_path) {
+        dialog_finish_locked(d, BLOOD_LINUX_DIALOG_ERR_FAILED, NULL, 0u);
+        return 0;
+    }
+    size_t prefix_len = sizeof(PORTAL_REQUEST_PREFIX) - 1u;
+    size_t path_len = strlen(returned_path);
+    if (path_len <= prefix_len || path_len >= sizeof(d->req_path) ||
+        memcmp(returned_path, PORTAL_REQUEST_PREFIX, prefix_len) != 0) {
         dialog_finish_locked(d, BLOOD_LINUX_DIALOG_ERR_FAILED, NULL, 0u);
         return 0;
     }
     if (strcmp(returned_path, d->req_path) != 0) {
-        if (strlen(returned_path) < sizeof(d->req_path)) {
-            snprintf(d->req_path, sizeof(d->req_path), "%s", returned_path);
-            if (!d->alt_sig_slot) {
-                (void)sd_bus_match_signal_async(
-                    d->bus, &d->alt_sig_slot, PORTAL_BUS_NAME, d->req_path,
-                    PORTAL_IFACE_REQUEST, "Response", on_portal_response, NULL, d
-                );
-            }
+        sd_bus_slot *new_slot = NULL;
+        int mr = sd_bus_match_signal_async(
+            d->bus, &new_slot, PORTAL_BUS_NAME, returned_path,
+            PORTAL_IFACE_REQUEST, "Response", on_portal_response, on_portal_match_install, d
+        );
+        if (mr < 0) {
+            dialog_finish_locked(d, BLOOD_LINUX_DIALOG_ERR_FAILED, NULL, 0u);
+            return 0;
         }
+        if (d->sig_slot) {
+            sd_bus_slot_unref(d->sig_slot);
+            d->sig_slot = NULL;
+        }
+        if (d->alt_sig_slot) {
+            sd_bus_slot_unref(d->alt_sig_slot);
+            d->alt_sig_slot = NULL;
+        }
+        d->alt_sig_slot = new_slot;
+        snprintf(d->req_path, sizeof(d->req_path), "%s", returned_path);
     }
     return 0;
 }
@@ -1470,15 +1505,33 @@ int32_t blood_linux_reveal_file(uint64_t host, const uint8_t *path, uint64_t pat
         return BLOOD_LINUX_DIALOG_ERR_INVALID_ARG;
     }
 
-    // Open with O_NOFOLLOW so a symlink target is rejected before calling the portal,
-    // then require S_ISREG (matching crates/zonda-ui/src/export.rs).
-    int fd = open(s_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    // Open with O_PATH | O_NOFOLLOW | O_CLOEXEC first so a symlink is never followed and a
+    // FIFO/device never blocks open(). Verify S_ISREG before reopening /proc/self/fd/<path_fd>
+    // with O_RDONLY | O_CLOEXEC | O_NONBLOCK and checking that dev/ino and S_ISREG still match.
+    int path_fd = open(s_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
     free(s_path);
+    if (path_fd < 0) {
+        return BLOOD_LINUX_DIALOG_ERR_INVALID_ARG;
+    }
+    struct stat path_st;
+    if (fstat(path_fd, &path_st) != 0 || !S_ISREG(path_st.st_mode)) {
+        close(path_fd);
+        return BLOOD_LINUX_DIALOG_ERR_INVALID_ARG;
+    }
+    char proc_fd_path[64];
+    int pn = snprintf(proc_fd_path, sizeof(proc_fd_path), "/proc/self/fd/%d", path_fd);
+    if (pn <= 0 || (size_t)pn >= sizeof(proc_fd_path)) {
+        close(path_fd);
+        return BLOOD_LINUX_DIALOG_ERR_INVALID_ARG;
+    }
+    int fd = open(proc_fd_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    close(path_fd);
     if (fd < 0) {
         return BLOOD_LINUX_DIALOG_ERR_INVALID_ARG;
     }
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != path_st.st_dev || st.st_ino != path_st.st_ino) {
         close(fd);
         return BLOOD_LINUX_DIALOG_ERR_INVALID_ARG;
     }

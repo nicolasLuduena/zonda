@@ -87,6 +87,10 @@ class FakePortal(dbus.service.Object):
     def _make_request_path(self, sender, options):
         self.seq += 1
         token = str(options.get("handle_token", f"t{self.seq}"))
+        if self.scenario.get("request_path_override"):
+            return str(self.scenario["request_path_override"])
+        if self.scenario.get("oversized_request_path"):
+            return f"/org/freedesktop/portal/desktop/request/{sender_path_part(sender)}/{'a' * 260}_{self.seq}"
         if self.scenario.get("custom_request_path"):
             return f"/org/freedesktop/portal/desktop/request/{sender_path_part(sender)}/alt_{self.seq}"
         return f"/org/freedesktop/portal/desktop/request/{sender_path_part(sender)}/{token}"

@@ -159,6 +159,19 @@ test "portal host has zero memory errors or leaks under AddressSanitizer" {
     }
 }
 
+fn build_dialog_check_bin(bin: str) needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let built = run_cmd([
+        "bash", "-c",
+        r#"mkdir -p .blood && exec flock .blood/dialog_check_test.lock tools/blood build dialog_check.main -o "$1""#,
+        "_",
+        bin.clone(),
+    ])?
+    if !(built.status is std.sys.Exit.Code { code: 0 }) {
+        std.sys.Stdio.eprintln("build stderr:\n${built.stderr}")
+    }
+    assert built.status is std.sys.Exit.Code { code: 0 }
+}
+
 test "compiled Blood dialog_check binary completes non-blocking FileChooser, OpenURI, and reveal against private fake portal" {
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let dir = std.r#test.TempDir.with_prefix("dialog_blood")?
@@ -166,8 +179,7 @@ test "compiled Blood dialog_check binary completes non-blocking FileChooser, Ope
         let bin = dir.join("dialog_check")?
         let sample = dir.join("export clip.mp4")?
         std.sys.write_text(sample.clone(), "ok")?
-        let built = run_cmd(["tools/blood", "build", "dialog_check.main", "-o", bin.clone()])?
-        assert built.status is std.sys.Exit.Code { code: 0 }
+        build_dialog_check_bin(bin.clone())?
         let body = r#"
 start_portal
 python3 - <<'PY'
@@ -195,32 +207,24 @@ PY
 }
 
 test "Blood ui.Window dialog API validates inputs and returns clear errors without a live session" {
-    provide { ui.WindowHost, ui.LinuxDesktop, std.sys.SystemEnv } {
-        let sh = ui.Window.open(64.0, 48.0, "dialog_blood_test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
-        assert sh.is_open()
-        let nr = try sh.notify(ui.Notification { title: "Zonda", body: "Done" })
-        assert nr is .Err(.Unsupported)
-        let bad_file = try sh.open_url("file:///etc/hosts")
-        assert bad_file is .Err(.InvalidUrl { .. })
-        let bad_mailto = try sh.open_url("mailto:user@example.com")
-        assert bad_mailto is .Err(.InvalidUrl { .. })
-        let bad_js = try sh.open_url("javascript:alert(1)")
-        assert bad_js is .Err(.InvalidUrl { .. })
-        let bad_miss = try sh.reveal_file("/nonexistent/zonda_test_missing.mp4")
-        assert bad_miss is .Err(.InvalidInput { .. })
-        let bad_trav = try sh.reveal_file("/tmp/../etc/hosts")
-        assert bad_trav is .Err(.InvalidInput { .. })
-        let both = try sh.start_open_files(ui.OpenFileOptions {
-            can_choose_files: true,
-            can_choose_directories: true,
-        })
-        assert both is .Err(.Unsupported)
-        let bad_ext = try sh.start_open_files(ui.OpenFileOptions {
-            allowed_extensions: [".mp4"],
-        })
-        assert bad_ext is .Err(.InvalidInput { .. })
-        sh.close()
-        let closed = try sh.start_open_files(ui.OpenFileOptions { title: .Some("Closed") })
-        assert closed is .Err(.WindowClosed)
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("dialog_blood_val")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("dialog_check")?
+        build_dialog_check_bin(bin.clone())?
+        let script = r#"
+set -euo pipefail
+TD="$1"
+BIN="$2"
+FIFO="$TD/reveal.fifo"
+trap 'rm -f "$FIFO"' EXIT
+mkfifo -m 600 "$FIFO"
+DBUS_SESSION_BUS_ADDRESS="unix:path=$TD/disabled.bus" XDG_RUNTIME_DIR="$TD" "$BIN" --headless-validation "$FIFO"
+"#
+        let ran = run_cmd(["bash", "-c", script, "_", dir.path().clone(), bin])?
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("blood validation stderr:\n${ran.stderr}")
+        }
+        assert ran.status is std.sys.Exit.Code { code: 0 }
     }
 }
