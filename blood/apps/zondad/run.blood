@@ -43,6 +43,10 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
     defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
     let edit_jobs = std.sync.Channel.new<EditJob>(0)
     defer { std.sync.Channel.release(move edit_jobs) }
+    let transcript_jobs = std.sync.Channel.new<TranscriptJob>(0)
+    defer { std.sync.Channel.release(move transcript_jobs) }
+    let transcript_stop = std.sync.Channel.new<()>(1)
+    defer { std.sync.Channel.release(move transcript_stop) }
     let tool_jobs = std.sync.Channel.new<ToolJob>(0)
     defer { std.sync.Channel.release(move tool_jobs) }
     let export_jobs = std.sync.Channel.new<ExportRun>(0)
@@ -91,13 +95,14 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
                 work_edits(edit_jobs, done, lk, sk, pc, chats, waker)
             })
         }
+        workers.push_linear(fork { host_transcripts(transcript_jobs, done, transcript_stop, waker) })
         workers.push_linear(fork { host_chats(chats, done, waker, me.port, guard.clone(), chat_jobs) })
         for _ in 0..TOOL_WORKERS { workers.push_linear(fork { work_tools(tool_jobs, done, chats, mask_turns, waker) }) }
         for _ in 0..MAX_ACTIVE_MEDIA_JOBS {
             workers.push_linear(fork { work_media_jobs(media_queue, done, commit_lock, cancels, own.clone(), waker) })
         }
         workers.push_linear(fork { work_exports(export_jobs, done, waker, export_cancel) })
-        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, done)
+        f.turn(signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, transcript_jobs, transcript_stop, tool_jobs, media_queue, cancels, export_jobs, export_cancel, chat_jobs, done)
         // A worker may be asking us for something, and nobody answers any more.
         f.hang_up_all()
         // An agent that is only starting cannot be told to stop. The system ends it with us.
@@ -108,6 +113,8 @@ fn run(mut f: Front, signals: std.sys.SignalWatcher, folder: str, me: Discovery,
         std.sync.Channel.close(chat_jobs)
         std.sync.Channel.close(tool_jobs)
         std.sync.Channel.close(edit_jobs)
+        std.sync.Channel.close(transcript_stop)
+        std.sync.Channel.close(transcript_jobs)
         std.sync.Channel.close(export_jobs)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
@@ -186,6 +193,8 @@ fn Front.turn(
     agent_install_jobs: std.sync.Channel<Job>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     edit_jobs: std.sync.Channel<EditJob>,
+    transcript_jobs: std.sync.Channel<TranscriptJob>,
+    transcript_stop: std.sync.Channel<()>,
     tool_jobs: std.sync.Channel<ToolJob>,
     media_queue: std.sync.Channel<MediaJobSpec>,
     cancels: Vec<std.sync.Atomic<u64>>,
@@ -210,8 +219,9 @@ fn Front.turn(
             f.finished(move result, export_cancel)
         }
         for e in events { f.react(e, signals) }
-        let given_edits = std.mem.take(mut f.edits.jobs)
-        for job in move given_edits { let _ = edit_jobs.send(move job) }
+        f.give_edits(edit_jobs)
+        let given_transcripts = std.mem.take(mut f.transcript_jobs)
+        for job in move given_transcripts { let _ = transcript_jobs.send(move job) }
         let given_tools = std.mem.take(mut f.tool_jobs)
         for job in move given_tools { let _ = tool_jobs.send(move job) }
         let given_chats = std.mem.take(mut f.chat_jobs)
@@ -250,6 +260,7 @@ fn Front.turn(
             f.stop_media_jobs()
             cancel_media_jobs(cancels, std.mem.take(mut f.media.stops))
             let _ = chat_jobs.send(.Stop)
+            let _ = transcript_stop.send(())
         }
         if last_call is .Some(at) && f.now.ms > at { return }
         // Clients get to read what the end of the chats means for them.

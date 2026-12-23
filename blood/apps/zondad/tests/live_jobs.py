@@ -41,6 +41,14 @@ if what == 'huge': open(out, 'wb').write(b'\x89PNG\r\n\x1a\n' + bytes(100000))
 if what == 'link': os.symlink(sys.argv[1], out)
 if what == 'spoil': os.chmod(sys.argv[1], 0o600); open(sys.argv[1], 'w').write('spoiled')
 """
+# Says what it heard once the test lets it.
+LISTEN = r"""
+import os, sys, time
+gate = sys.argv[2]
+open(f"{gate}/pid-{os.getpid()}", "w").close()
+while not os.path.exists(f"{gate}/go"): time.sleep(0.01)
+print('{"result":{"language":"en"},"transcription":[{"offsets":{"from":100,"to":500},"text":" Hallo "}]}')
+"""
 KEY = "fake-not-a-real-secret-LIVE0000"
 
 checks = 0
@@ -153,6 +161,7 @@ def main():
                 turns(d, root, args.mock_acp)
                 mask_turns(d, root, args.mock_acp)
             leaks(d, root, config)
+            transcripts(d, root, config, process)
         finally:
             process.terminate()
             code = process.wait(30)
@@ -504,6 +513,47 @@ def leaks(d, root, config):
     listener.close()
     check(KEY.encode() not in listener.heard, "no event shows it")
     check(KEY not in json.dumps([d.post("/v1/media-jobs/list", {"project_dir": project}), d.tool("media_job_status", {"project_dir": project})]), "no list shows it")
+
+
+def transcripts(d, root, config, process):
+    """Stops the daemon at the end."""
+    script = root / "listen.py"
+    script.write_text(LISTEN)
+    folders = {name: pathlib.Path(new_project(d, root, name)) for name in ("held-1", "held-2", "held-3", "held-4", "free")}
+    for name, folder in folders.items():
+        (root / f"{name}-gate").mkdir()
+        (folder / "plugins").mkdir(exist_ok=True)
+        (folder / "plugins" / "listen.json").write_text(json.dumps({"schema_version": 1, "id": "live.listen", "name": "Listen", "version": "1.0.0", "kind": "transcribe", "binary": "/usr/bin/python3", "args_template": [str(script), "{audio_path}", str(root / f"{name}-gate")], "timeout_ms": 60000, "max_output_bytes": 65536, "output_format": "whisper_json", "default_model_path": None}))
+        size = 16000
+        (folder / "sound.wav").write_bytes(struct.pack("<4sI8sIHHIIHH4sI", b"RIFF", 36 + size, b"WAVEfmt ", 16, 1, 1, 16000, 32000, 2, 16, b"data", size) + bytes(size))
+        timeline = {"width": 64, "height": 48, "background": {"r": 0, "g": 0, "b": 0, "a": 1}, "frame_rate": {"num": 30, "den": 1}, "duration": 705600000, "tracks": []}
+        file = folder / "zonda.json"
+        file.write_text(json.dumps({**json.loads(file.read_text()), "compositions": {"c": {"id": "c", "name": "C", "body": {"kind": "timed", "timeline": timeline}}}}))
+    def held(folder): return json.loads((folder / "zonda.json").read_text())
+    def listen(folder):
+        try: return d.ask("POST", "/v1/plugins/tools/transcribe", {"project_dir": str(folder), "composition_id": "c", "language": "en", "source_path": str(folder / "sound.wav"), "tool_id": "live.listen"})
+        except OSError as e: return 0, str(e)
+    def listener(name): return wait_for(f"the listener of {name}", 30, lambda: [int(p.name[4:]) for p in (root / f"{name}-gate").glob("pid-*")])[0]
+    with concurrent.futures.ThreadPoolExecutor(4) as users:
+        names = list(folders)[:4]
+        asked = {name: users.submit(listen, folders[name]) for name in names}
+        pids = [listener(name) for name in names]
+        for name in ("held-1", "free"):
+            end = ended(d, str(folders[name]), start(d, str(folders[name]), config, "draw"))
+            check(end["state"] == "succeeded" and len(held(folders[name])["media"]) == 1, f"a job puts its picture into `{name}` while four transcriptions listen", end)
+        check(not any(call.done() for call in asked.values()), "which they still do")
+        (root / "held-1-gate" / "go").touch()
+        status, answer = asked["held-1"].result(30)
+        after = held(folders["held-1"])
+        check(status == 200 and len(after["media"]) == 1 and len(after["transcripts"]) == 1, "the captions join the picture", (status, answer))
+        began = time.monotonic()
+        process.terminate()
+        code = process.wait(30)
+        took = time.monotonic() - began
+        check(code == 0 and took < 5, f"the daemon stops at once although three still listen ({took:.1f} s)", code)
+        check(not any(os.path.exists(f"/proc/{pid}") for pid in pids), "and no listener outlives it")
+        said = [asked[name].result(30) for name in names[1:]]
+        check(all(status == 503 for status, _ in said), "whoever waited hears why", said)
 
 
 main()

@@ -1,0 +1,81 @@
+/// Runs the programs that listen to audio, away from the projects' queues: one may take many minutes,
+/// and edits of the project and the commits of its media jobs must not wait for it.
+namespace zondad
+
+/// How many transcriptions run at once. More wait for one of them to end.
+const TRANSCRIPT_WORKERS: u64 = 4
+
+/// A transcription between its two turns in the queue of `project`. `work` is what was asked for.
+struct TranscriptJob { project: str, work: EditWork, plan: TranscriptPlan }
+
+/// What was heard, for the second turn.
+struct HeardTranscript { plan: TranscriptPlan, doc: zonda.doc.TranscriptDocument }
+
+/// Looks after the workers. When something arrives in `stop`, the programs that run are ended, and
+/// the transcriptions that wait or come later are refused.
+fn host_transcripts(jobs: std.sync.Channel<TranscriptJob>, done: std.sync.Channel<Done>, stop: std.sync.Channel<()>, waker: std.sys.Waker) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi
+} {
+    scope {
+        let all = std.tasks.scope_token()
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..TRANSCRIPT_WORKERS { workers.push_linear(fork { work_transcripts(jobs, done, waker) }) }
+        let _ = stop.recv() ?? ()
+        all.cancel()
+        for w in move workers { std.tasks.Task.join_ok(move w) }
+    }
+    work_transcripts(jobs, done, waker, true)
+}
+
+/// One worker: does one transcription after another until it is cancelled, or refuses them all once
+/// we are `stopping`.
+fn work_transcripts(jobs: std.sync.Channel<TranscriptJob>, done: std.sync.Channel<Done>, waker: std.sys.Waker, stopping: bool = false) needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, media_import.MediaImportFfi
+} {
+    loop {
+        let job = jobs.recv() ?? return
+        let TranscriptJob { project, work, plan } = move job
+        let heard = if stopping { Result<zonda.doc.TranscriptDocument, EditError>.Err(daemon_stopping()) } else { try plan.listen() }
+        let _ = done.send(Done.Heard { project, work: move work, plan, heard: move heard })
+        waker.wake()
+        if !stopping && std.tasks.scope_cancelled() { return }
+    }
+}
+
+fn daemon_stopping() -> EditError { EditError.Refused { status: 503, message: "the daemon is stopping" } }
+
+/// Has the tool listen, and reads what it wrote down. Leaves no file behind.
+fn TranscriptPlan.listen(p: TranscriptPlan) -> zonda.doc.TranscriptDocument needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, media_import.MediaImportFfi
+} fails { EditError } {
+    defer p.wav.cleanup()
+    let _ = try { media_import.extract_audio_to_wav(p.source_media_path, p.wav.path)? } catch { e => fail transcript_media_error(e) }
+    let secrets: Option<zonda.secrets.UserSecretStore> = .None
+    if p.secrets_dir is .Some(dir) {
+        secrets = .Some(try { zonda.secrets.UserSecretStore.load_from_config_dir(dir)? } catch { e => fail transcript_secret_error(e) })
+    }
+    let printed = try {
+        zonda.run_tool.run_media_tool_subprocess_with_secrets(p.tool, p.wav.path, p.language, p.model_path, secrets)?
+    } catch {
+        zonda.run_tool.RunToolError.Cancelled => fail daemon_stopping(),
+        e => fail transcript_run_tool_error(e),
+    }
+    try {
+        zonda.transcribe.parse_whisper_output_bytes(printed, p.max_output_bytes, p.language, p.target.transcript_id, p.target.media_id)?
+    } catch { e => fail transcript_transcribe_error(e) }
+}
+
+/// The tool is done listening: the captions wait for the project's next turn, or the client hears
+/// why there are none.
+fn Front.heard(mut f: Front, project: str, move work: EditWork, move plan: TranscriptPlan, move heard: Result<zonda.doc.TranscriptDocument, EditError>) needs { std.sys.Net, std.sys.Poll } {
+    match move heard {
+        .Ok(doc) => {
+            work.heard = .Some(HeardTranscript { plan, doc })
+            f.edits.add(project, move work)
+        }
+        .Err(e) => {
+            if f.find(work.who) is .Some(i) { f.answer(i, transcript_refusal(work.tool, e)); f.settle(i) }
+            f.edits.open -= 1
+        }
+    }
+}

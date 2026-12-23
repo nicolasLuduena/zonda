@@ -1,6 +1,10 @@
-/// Transcript cut and synchronous Whisper transcription handlers for `zondad`, ported from
+/// Transcript cuts, and what transcriptions do in the project's queue, ported from
 /// `handle_transcript_cut` and `transcribe_media_response` in `crates/zondad/src/server.rs`
 /// and `crates/zondad/src/mcp_media_export.rs`.
+///
+/// A transcription takes two turns there: [[Desk.plan_transcription]] checks the request, and
+/// [[Desk.add_transcript]] adds the captions. The tool listens to the audio between them, on a
+/// worker of its own (`listen.blood`), so other edits go on.
 namespace zondad
 
 struct TranscriptTarget {
@@ -131,31 +135,62 @@ fn transcript_cut(mut d: Desk, body: [u8]) -> (Reply, Option<Change>) needs { st
     (Reply { status: 200, body: reply_body }, .Some(change))
 }
 
-/// Runs `POST /v1/plugins/tools/transcribe` against the open project session.
-pub fn transcribe_request(
-    mut d: Desk,
-    body: [u8],
-    facts: Facts,
-    cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
-    let req = decode_transcribe_request(body)?
-    transcribe_core(mut d, req, facts, cache)?
+/// What a transcription found out in its first turn in the project's queue. The rest of it needs
+/// nothing else, so the project may change and even go away meanwhile.
+struct TranscriptPlan {
+    /// The project as the request names it.
+    project_dir: str,
+    target: TranscriptTargetSpec,
+    language: str,
+    track_name: str,
+    tool: zonda.tools.MediaToolManifest,
+    max_output_bytes: u64,
+    /// The folder with the secrets the tool uses, or `None` when it uses none.
+    secrets_dir: Option<str>,
+    model_path: Option<str>,
+    /// What to listen to, and where its sound goes for the tool.
+    source_media_path: str,
+    wav: zonda.run_tool.TempWavFile,
+    /// The turn of the chat whose agent asked, or `""`.
+    during: str,
 }
 
-/// The same for a request that was read already, which the tool `transcribe_media` makes too.
-fn transcribe_core(
+/// Whether the work is a transcription, asked for over HTTP or by an agent.
+fn EditWork.transcribes(w: EditWork) -> bool {
+    match w.tool { .Some(call) => call.work is .Transcribe_media { .. }, .None => w.request.path == TRANSCRIBE_PATH }
+}
+
+/// Why there is no transcript, in the form of a tool's answer when `tool` was called.
+fn transcript_refusal(tool: Option<ToolCall>, e: EditError) -> Reply {
+    match tool { .Some(call) => tool_refusal(call.id, tool_error(e)), .None => e.to_reply() }
+}
+
+/// The answer to a transcription that is over, in the form that was asked for.
+fn transcript_answer(tool: Option<ToolCall>, move made: Result<(Reply, Change), EditError>) -> (Reply, Option<Change>) {
+    match move made {
+        .Ok((reply, change)) => (match tool { .Some(call) => tool_answer(call.id, as_value(reply.body, true)), .None => reply }, .Some(change)),
+        .Err(e) => (transcript_refusal(tool, e), .None),
+    }
+}
+
+/// Checks everything that can be checked before the audio is listened to.
+fn Desk.plan_transcription(
     mut d: Desk,
-    req: TranscribeRequest,
-    facts: Facts,
+    work: EditWork,
+    during: str,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
+) -> TranscriptPlan needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } fails { EditError } {
+    let req = match work.tool {
+        .Some(ToolCall { work: .Transcribe_media { request }, .. }) => request.clone(),
+        _ => decode_transcribe_request(work.request.body.view_of())?,
+    }
     try { zonda.doc.validate_identifier(req.composition_id, "composition_id")? } catch { e => fail EditError.Doc(e) }
     try { zonda.doc.validate_bcp47_language_tag(req.language)? } catch { e => fail EditError.Doc(e) }
     let model_path = validate_transcript_model_path(req.model_path)?
     let validated_source = validate_transcript_selectors(req.media_id, req.source_path)?
 
     d.open(req.project_dir)?
-    let cfg_dir = resolve_plugin_config_dir(cache, .Some(d.project.clone()), req.config_dir, facts.config_dir)?
+    let cfg_dir = resolve_plugin_config_dir(cache, .Some(d.project.clone()), req.config_dir, work.facts.config_dir)?
 
     let tool_id = req.tool_id ?? zonda.tools.BUILTIN_WHISPER_TOOL_ID
     try { zonda.doc.validate_identifier(tool_id, "tool_id")? } catch { e => fail EditError.Doc(e) }
@@ -192,7 +227,6 @@ fn transcribe_core(
         .None => "Captions (${req.language})",
     }
 
-    // Pre-flight before extracting audio or running the Whisper subprocess.
     let target_spec = TranscriptTargetSpec {
         composition_id: req.composition_id.clone(),
         transcript_id: transcript_id.clone(),
@@ -203,57 +237,35 @@ fn transcribe_core(
     let .Some(s) = d.session else { fail not_open() }
     let target = transcribe_target(s.store.project(), d.project, target_spec)?
 
-    let temp_wav = match (try zonda.run_tool.allocate_temp_audio_wav_path(d.project, target.source_media_path)) {
+    // The folder for it is made here, so that nobody else makes it at the same time.
+    let wav = match (try zonda.run_tool.allocate_temp_audio_wav_path(d.project, target.source_media_path)) {
         .Ok(w) => w,
         .Err(e) => fail transcript_run_tool_error(e),
     }
-    defer temp_wav.cleanup()
-    let extracted = try media_import.extract_audio_to_wav(target.source_media_path, temp_wav.path)
-    match extracted {
-        .Ok(_) => (),
-        .Err(e) => fail transcript_media_error(e),
-    }
-
-    let secret_store: Option<zonda.secrets.UserSecretStore> = .None
-    if sub_cfg.env.len() > 0 {
-        let loaded = try zonda.secrets.UserSecretStore.load_from_config_dir(cfg_dir)
-        match loaded {
-            .Ok(store) => secret_store = .Some(store),
-            .Err(e) => fail transcript_secret_error(e),
-        }
-    }
-
-    let ran = try zonda.run_tool.run_media_tool_subprocess_with_secrets(
+    TranscriptPlan {
+        project_dir: req.project_dir.clone(),
+        target: target_spec,
+        language: req.language.clone(),
+        track_name,
         tool,
-        temp_wav.path,
-        req.language,
+        max_output_bytes: sub_cfg.max_output_bytes,
+        secrets_dir: if sub_cfg.env.is_empty() { .None } else { .Some(cfg_dir) },
         model_path,
-        secret_store,
-    )
-    let stdout = match ran {
-        .Ok(bytes) => bytes,
-        .Err(e) => fail transcript_run_tool_error(e),
+        source_media_path: target.source_media_path,
+        wav,
+        during: during.clone(),
     }
+}
 
-    let parsed = try zonda.transcribe.parse_whisper_output_bytes(
-        stdout,
-        sub_cfg.max_output_bytes,
-        req.language,
-        transcript_id,
-        req.media_id,
-    )
-    let doc = match parsed {
-        .Ok(parsed_doc) => parsed_doc,
-        .Err(e) => fail transcript_transcribe_error(e),
-    }
-    let clip_count = doc.words.len()
-
-    // Somebody else may have changed the files while the program ran, so look again before saving
-    // the transcript file and committing (`reload_session_and_notify`).
-    d.open(req.project_dir)?
-    let .Some(s2) = d.session else { fail not_open() }
-    let target2 = transcribe_target(s2.store.project(), d.project, target_spec)?
-    if doc.duration() > target2.timeline_duration {
+/// Adds what was heard to the project. Others may have changed or deleted it while the tool ran, so
+/// everything is looked at again first (`reload_session_and_notify`).
+fn Desk.add_transcript(mut d: Desk, heard: HeardTranscript) -> (Reply, Change) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let HeardTranscript { plan, doc } = heard
+    let transcript_id = plan.target.transcript_id
+    d.open(plan.project_dir)?
+    let .Some(s) = d.session else { fail not_open() }
+    let target = transcribe_target(s.store.project(), d.project, plan.target)?
+    if doc.duration() > target.timeline_duration {
         fail transcript_invalid_media("transcript word timestamps exceed composition timeline duration")
     }
 
@@ -269,15 +281,15 @@ fn transcribe_core(
     }
 
     let layout = zonda.transcribe.CaptionLayoutOptions {
-        track_id: track_id.clone(),
-        track_name: track_name.clone(),
+        track_id: plan.target.track_id.clone(),
+        track_name: plan.track_name.clone(),
         clip_id_prefix: "cap-${transcript_id}",
-        canvas_width: target2.canvas_width,
-        canvas_height: target2.canvas_height,
+        canvas_width: target.canvas_width,
+        canvas_height: target.canvas_height,
         timeline_offset: zonda.time.ZERO,
     }
     let built = try zonda.transcribe.build_transcript_caption_transaction(
-        req.composition_id,
+        plan.target.composition_id,
         transcript_asset,
         doc,
         layout,
@@ -298,7 +310,7 @@ fn transcribe_core(
         },
     }
 
-    let body = transcribe_response_json(d.project, transcript_asset, track_id, clip_count, diff)?
+    let body = transcribe_response_json(d.project, transcript_asset, plan.target.track_id, doc.words.len(), diff)?
     let (_, change) = Change.of(d.project, diff)?
-    (Reply { status: 200, body }, .Some(change))
+    (Reply { status: 200, body }, change)
 }

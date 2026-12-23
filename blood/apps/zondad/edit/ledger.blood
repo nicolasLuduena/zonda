@@ -6,6 +6,7 @@
 /// projects goes on beside it.
 namespace zondad
 
+/// How many projects are worked on at once. Nothing that may take minutes belongs here.
 const EDIT_WORKERS: u64 = 4
 
 /// What the loop knows about one project.
@@ -19,8 +20,10 @@ struct Standing {
 
 struct Edits {
     standings: Map<str, Standing> = Map.new(),
-    /// Work the main loop gives to the edit workers after this round.
+    /// Work whose project is free, for the next edit worker that is.
     jobs: Vec<EditJob> = [],
+    /// How many jobs the edit workers have.
+    given: u64 = 0,
     /// How many requests have been taken in, and how many of them are not over.
     turns: u64 = 0,
     open: u64 = 0,
@@ -32,7 +35,7 @@ fn Edits.take(mut e: Edits, project: str) -> Standing { e.standings.remove(proje
 
 fn Edits.keep(mut e: Edits, project: str, move s: Standing) { e.standings.insert(project.clone(), move s) }
 
-/// Gives out the next job of the project, if nobody works on it.
+/// Makes the next job of the project ready, if nobody works on it.
 fn Edits.next(mut e: Edits, project: str) {
     let s = e.take(project)
     if !s.working && s.queue.len() > 0 {
@@ -98,15 +101,27 @@ fn Front.place(mut f: Front, i: u64, project: str) needs { std.sys.Net, std.sys.
     f.edits.open += 1
     let turn = f.edits.turns
     let facts = f.facts()
-    if tool is .Some(call) && call.work is .Delete_project { .. } {
-        facts.has_export = export_has_active_for_project(f.exports, project)
-        facts.has_media_job = f.media.store.active_in(project)
-        // From here on nothing new may begin there.
-        f.edits.deleting.push((project.clone(), turn))
-    }
+    // From here on nothing new may begin there. What is under way is looked up by [[Front.give_edits]].
+    if tool is .Some(call) && call.work is .Delete_project { .. } { f.edits.deleting.push((project.clone(), turn)) }
     // A tool call knows by itself whose it is.
     let agent = if tool is .None { f.clients[i].agent.clone() } else { "" }
     f.edits.add(project, EditWork { who: f.name(i), turn, request: move request, facts, tool: move tool, agent })
+}
+
+/// Gives work to the edit workers that have none. The rest stays here, because a client may still
+/// come to a project while its deletion waits: who uses it is looked up when a worker begins.
+fn Front.give_edits(mut f: Front, workers: std.sync.Channel<EditJob>) {
+    let ready = std.mem.take(mut f.edits.jobs)
+    for job in move ready {
+        if f.edits.given >= EDIT_WORKERS { f.edits.jobs.push(move job); continue }
+        if job.work.tool is .Some(call) && call.work is .Delete_project { .. } {
+            job.work.facts.ws_subscribers = ws_subscribed_projects(f.feeds)
+            job.work.facts.has_export = export_has_active_for_project(f.exports, job.project)
+            job.work.facts.has_media_job = f.media.store.active_in(job.project)
+        }
+        f.edits.given += 1
+        let _ = workers.send(move job)
+    }
 }
 
 /// Whether `project` is being deleted or will be.
@@ -132,7 +147,8 @@ fn Front.undoes_during_turn(f: Front, i: u64, project: str) -> bool {
 /// A worker finished a job. Followers hear of a change before the client who made it gets its
 /// answer.
 fn Front.edited(mut f: Front, move done: EditDone) needs { std.sys.Net, std.sys.Poll } {
-    let EditDone { project, folder, session, who, turn, reply, change, reread } = move done
+    let EditDone { project, folder, session, who, turn, reply, change, reread, transcription } = move done
+    if f.edits.given > 0 { f.edits.given -= 1 }
     let s = f.edits.take(project)
     s.working = false
     // Requests without a project share a place in the queue, not a session.
@@ -142,6 +158,12 @@ fn Front.edited(mut f: Front, move done: EditDone) needs { std.sys.Net, std.sys.
     }
     f.edits.deleting = [(going.clone(), by) for (going, by) in f.edits.deleting if by != turn]
     if reread is .Some(revision) { f.tell_reread(project, revision) }
+    if move transcription is .Some(job) {
+        // The request goes on, but not here.
+        f.transcript_jobs.push(move job)
+        f.edits.next(project)
+        return
+    }
     let gone = false
     if change is .Some(made) {
         gone = made.forget_project

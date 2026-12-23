@@ -7,12 +7,13 @@ struct Receipt { link: zonda.snapshots.TurnSnapshotLink, summary: zonda.snapshot
 // ---- What a turn changes ----
 
 /// Remembers the project as it is before a tool may change it, unless that is known already.
-/// Answers the running turn, or `""` when there is none.
-fn ChatDesk.note_before(d: ChatDesk, room: u64, project: str) -> str needs { std.sys.Clock, std.sys.Fs } {
+/// Answers the running turn, or `""` when there is none, or it is not the one called `during`.
+fn ChatDesk.note_before(d: ChatDesk, room: u64, project: str, during: Option<str> = .None) -> str needs { std.sys.Clock, std.sys.Fs } {
     d.hold_file(project, changes_of(room))
     defer { d.let_go(project, changes_of(room)) }
     let live = d.chats.with { mut c => c.live_turn(room) }
     let .Some(turn) = live else { return "" }
+    if during is .Some(wanted) && wanted != turn { return "" }
     let changes = d.chats.with { mut c => c.take_changes(room) }
     if changes.before is .None && changes.snapshot == "" { changes.before = open_steady(project) }
     d.chats.with { mut c => c.keep_changes(room, move changes) }
@@ -34,18 +35,22 @@ fn ChatDesk.note_changes(d: ChatDesk, room: u64, project: str, turn: str) needs 
     d.chats.with { mut c => c.keep_changes(room, move changes) }
 }
 
+/// Looks at what a tool did. When it changed nothing, the state before it is forgotten: somebody else
+/// may edit the project before the agent does, and undoing the turn must leave that alone
+/// (`commit_with_turn_context`).
 fn TurnChanges.look(mut t: TurnChanges, project: str, thread: str, turn: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if t.snapshot != "" { return }
     let .Some(before) = std.mem.replace(mut t.before, .None) else { return }
-    if (try project_hashes(project)) is .Ok(now) && now == before.seen { t.before = .Some(move before); return }
-    let revision = before.store.revision()
-    if open_steady(project) is .Some(now) && now.store.revision() > revision {
-        match (try before.snapshot("AI turn ${thread} (${turn}): pre-turn", .Auto, zonda.secrets.now_rfc3339())) {
-            .Ok(taken) => t.snapshot = taken.snapshot_id,
-            .Err(e) => std.sys.Stdio.eprintln("zondad error: failed to keep the project before a turn of thread `${thread}`: ${e.to_reply().body}"),
+    if (try project_hashes(project)) is .Ok(now) && now == before.seen { return }
+    if open_steady(project) is .Some(now) && now.store.revision() <= before.store.revision() { return }
+    match (try before.snapshot("AI turn ${thread} (${turn}): pre-turn", .Auto, zonda.secrets.now_rfc3339())) {
+        .Ok(taken) => t.snapshot = taken.snapshot_id,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("zondad error: failed to keep the project before a turn of thread `${thread}`: ${e.to_reply().body}")
+            // The change is made, so the next one tries again.
+            t.before = .Some(move before)
         }
     }
-    t.before = .Some(move before)
 }
 
 /// Opens the project once nobody is writing its files.

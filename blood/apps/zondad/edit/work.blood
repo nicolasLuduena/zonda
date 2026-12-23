@@ -8,15 +8,20 @@ struct EditJob { project: str, session: Option<Session>, work: EditWork }
 
 /// A client's request, and what it asks for when it is a call of a tool. `turn` tells it from every
 /// other. `agent` is the token of the agent that one of our job workers makes the request for, or
-/// `""`.
-struct EditWork { who: u64, turn: u64, request: Request, facts: Facts, tool: Option<ToolCall> = .None, agent: str = "" }
+/// `""`. `heard` is what a transcription found, when only its captions are still to be added.
+struct EditWork {
+    who: u64, turn: u64, request: Request, facts: Facts, tool: Option<ToolCall> = .None, agent: str = "",
+    heard: Option<HeardTranscript> = .None,
+}
 
 /// What comes back, the session too. `folder` is the project that this belongs to: another one than
 /// `project` when the request has just created it. `reread` is the project's revision when somebody else had
-/// changed its files, which followers must hear of.
+/// changed its files, which followers must hear of. With a `transcription`, the request is not over:
+/// `reply` means nothing, and the project is free until the audio has been listened to.
 struct EditDone {
     project: str, folder: str, session: Option<Session>,
     who: u64, turn: u64, reply: Reply, change: Option<Change>, reread: Option<u64>,
+    transcription: Option<TranscriptJob> = .None,
 }
 
 /// One edit worker, doing one job after another.
@@ -35,22 +40,40 @@ fn work_edits(
     loop {
         let job = jobs.recv() ?? return
         let EditJob { project, session, work } = move job
-        let EditWork { who, turn, request, facts, tool, agent } = move work
         let desk = Desk { project: project.clone(), session: move session }
         // The chat room whose turn the change belongs to.
-        let room = match tool {
-            .Some(call) => if call.work.edits() { call.room } else { 0 },
-            .None => if agent != "" && chats.with({ mut c => c.caller(agent) }) is .Some(.Agent { room: asking, .. }) { asking } else { 0 },
+        let room = work.room(chats)
+        if work.transcribes() && work.heard is .None {
+            // Listening to the audio takes long, so nobody waits for it here (`transcripts/listen.blood`).
+            let during = chats.with({ mut c => c.live_turn(room) }) ?? ""
+            let who = work.who
+            let turn = work.turn
+            let planned = try desk.plan_transcription(work, during, plugin_cache)
+            let Desk { session: kept, reread, .. } = move desk
+            let ended = EditDone { project: project.clone(), folder: project.clone(), session: move kept, who, turn, reply: Reply { status: 200, body: "" }, change: .None, reread }
+            match move planned {
+                .Ok(plan) => ended.transcription = .Some(TranscriptJob { project, work: move work, plan }),
+                .Err(e) => ended.reply = transcript_refusal(work.tool, e),
+            }
+            let _ = done.send(Done.Edited { done: move ended })
+            waker.wake()
+            continue
         }
+        let EditWork { who, turn, request, facts, tool, heard, .. } = move work
         let rooms = ChatDesk { chats, done, waker, port: 0, guard: "" }
-        let chat_turn = if room != 0 { rooms.note_before(room, project) } else { "" }
-        let answered: (Reply, Option<Change>) = match tool {
-            .Some(call) => desk.use_tool(call, facts, registry_lock, plugin_cache, chats),
-            .None => {
-                // It keeps the project while the program that listens to the audio runs.
-                let found = if request.path == TRANSCRIBE_PATH { try transcribe_request(mut desk, request.body.view_of(), facts, plugin_cache) }
-                    else { try desk.answer(request, facts, registry_lock, skills_state_lock, plugin_cache) }
-                match move found { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+        // A transcription belongs to the turn it was asked for in, which may be over by now.
+        let during: Option<str> = match heard { .Some(h) => .Some(h.plan.during.clone()), .None => .None }
+        let chat_turn = if room != 0 { rooms.note_before(room, project, during) } else { "" }
+        let answered: (Reply, Option<Change>) = if heard is .Some(h) {
+            let added = try desk.add_transcript(h)
+            transcript_answer(tool, move added)
+        } else {
+            match tool {
+                .Some(call) => desk.use_tool(call, facts, registry_lock, plugin_cache, chats),
+                .None => {
+                    let found = try desk.answer(request, facts, registry_lock, skills_state_lock, plugin_cache)
+                    match move found { .Ok(pair) => pair, .Err(e) => (e.to_reply(), .None) }
+                }
             }
         }
         // Before the agent hears of it, so that the turn cannot end first.
@@ -59,6 +82,14 @@ fn work_edits(
         let Desk { project: folder, session: kept, reread } = move desk
         let _ = done.send(Done.Edited { done: EditDone { project, folder, session: move kept, who, turn, reply, change, reread } })
         waker.wake()
+    }
+}
+
+/// The chat room whose agent the work is done for, if it may change the project, or 0.
+fn EditWork.room(w: EditWork, chats: std.sync.Mutex<Chats>) -> u64 {
+    match w.tool {
+        .Some(call) => if call.work.edits() { call.room } else { 0 },
+        .None => if w.agent != "" && chats.with({ mut c => c.caller(w.agent) }) is .Some(.Agent { room: asking, .. }) { asking } else { 0 },
     }
 }
 
