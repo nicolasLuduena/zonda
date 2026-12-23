@@ -14,6 +14,7 @@ mod doc_media;
 mod doc_variables;
 mod engine;
 mod i18n;
+mod presets;
 mod proto;
 mod proto_layout;
 mod snapshots;
@@ -43,6 +44,7 @@ const TABLES: &[Table] = &[
     doc_variables::OPS,
     engine::OPS,
     i18n::OPS,
+    presets::OPS,
     proto::OPS,
     proto_layout::OPS,
     snapshots::OPS,
