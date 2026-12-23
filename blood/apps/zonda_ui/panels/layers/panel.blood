@@ -25,14 +25,8 @@ pub enum Msg {
     ToggleVisibility(LayerTarget)
     ToggleLock(LayerTarget)
     Reorder { target: LayerTarget, direction: LayerReorderDirection }
-    InsertShape { preset: QuickShapePreset, playhead: zonda.time.Ticks }
-    RemoveBackgroundSelected { status: MatteSegmentStatus }
-    Nothing
-}
-
-/// Returns the currently selected static layer ID from `desk` (matching `ShellState::selected_static_layer_id`).
-pub fn selected_static_layer_id(desk: zonda_ui.Desk) -> Option<str> {
-    desk.layout.selection.selected_layer_id.clone()
+    /// Sent by the Command Palette.
+    InsertShape(QuickShapePreset)
 }
 
 /// Handles a panel message from the Layers sidebar.
@@ -43,19 +37,13 @@ pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mu
         }
         .SelectPage(page_id) => select_layer_page_from_tree(page_id, desk, mut out)
         .SelectLayer { page_id, layer_id } => select_layer_from_tree(page_id, layer_id, desk, mut out)
-        .SelectTimedClip { clip_id, .. } => {
-            out.ask(.SelectLayer(.Some(clip_id.clone())))
+        .SelectTimedClip { track_id, clip_id } => {
+            out.ask(.SelectTimelineClip { track_id: track_id.clone(), clip_id: clip_id.clone() })
         }
         .ToggleVisibility(target) => trigger_toggle_layer_visibility(target, desk, mut out)
         .ToggleLock(target) => trigger_toggle_layer_lock(target, desk, mut out)
         .Reorder { target, direction } => trigger_reorder_layer(target, direction, desk, mut out)
-        .InsertShape { preset, playhead } => {
-            trigger_insert_quick_shape(preset, playhead, desk, mut out)
-        }
-        .RemoveBackgroundSelected { status } => {
-            trigger_remove_background_for_selected_layer(status, desk, mut out)
-        }
-        .Nothing => {}
+        .InsertShape(preset) => trigger_insert_quick_shape(preset, desk, mut out)
     }
 }
 
@@ -195,9 +183,10 @@ priv fn trigger_reorder_layer(
     }
 }
 
+/// Inserts a shape on the active page, or at the playhead of a timed composition (matching
+/// `trigger_insert_shape_layer`, which shows a refusal without the "edit failed" words around it).
 priv fn trigger_insert_quick_shape(
     preset: QuickShapePreset,
-    playhead: zonda.time.Ticks,
     desk: zonda_ui.Desk,
     mut out: zonda_ui.Out,
 ) {
@@ -207,8 +196,7 @@ priv fn trigger_insert_quick_shape(
     let layer_name = desk.say(preset.title_key())
     let tx_label = desk.say("layers-tx-insert-shape")
     let built = match comp.body {
-        .Static { pages } => {
-            if pages.is_empty() { return }
+        .Static { pages } if !pages.is_empty() => {
             let pid = pages[0].id.clone()
             if desk.page_id is .Some(sel) {
                 for p in pages {
@@ -217,35 +205,11 @@ priv fn trigger_insert_quick_shape(
             }
             try build_insert_shape_layer_transaction(m.project, comp_id, pid, preset, layer_name, tx_label)
         }
-        .Timed { .. } => {
-            try build_insert_timed_shape_transaction(m.project, comp_id, preset, playhead, layer_name, tx_label)
-        }
+        _ => try build_insert_timed_shape_transaction(m.project, comp_id, preset, desk.playhead, layer_name, tx_label)
     }
     match move built {
         .Ok(tx) => dispatch_layer_tx(TAG_INSERT_SHAPE, tx, desk, mut out)
-        .Err(err) => show_layer_action_error(err, desk, mut out)
-    }
-}
-
-priv fn trigger_remove_background_for_selected_layer(
-    status: MatteSegmentStatus,
-    desk: zonda_ui.Desk,
-    mut out: zonda_ui.Out,
-) {
-    let proj: Option<zonda.doc.Project> = if desk.mirror is .Some(m) { .Some(m.project.clone()) } else { .None }
-    match resolve_remove_background_target(
-        status,
-        selected_static_layer_id(desk),
-        proj,
-        desk.layout.selection.selected_deliverable_id,
-        desk.composition_id,
-        desk.page_id,
-    ) {
-        .Ok(target) => {
-            let body = "{\"asset_id\":${zonda_ui.json_text(target.media_id)},\"composition_id\":${zonda_ui.json_text(target.composition_id)},\"page_id\":${zonda_ui.json_text(target.page_id)},\"layer_id\":${zonda_ui.json_text(target.layer_id)},\"apply_mode\":\"replace_layer_asset\"}"
-            out.call_project_edit(desk, "layers-remove-bg", "/v1/media/matte-segment", .Some(body))
-        }
-        .Err(hint_key) => out.ask(.Say(desk.say(hint_key)))
+        .Err(err) => out.ask(.Say(localize_layer_tree_action_error(desk.i18n, err)))
     }
 }
 
@@ -285,7 +249,11 @@ priv fn reconcile_panel_and_selection(mut s: State, desk: zonda_ui.Desk, mut out
         out.ask(.SelectLayer(.None))
         return
     }
-    let .Static { pages } = comp.body else { return }
+    let .Static { pages } = comp.body else {
+        // A timed composition has clips, not layers.
+        out.ask(.SelectLayer(.None))
+        return
+    }
     if pages.is_empty() {
         out.ask(.SelectLayer(.None))
         return

@@ -102,6 +102,14 @@ tools/compare-ui apps/zonda_ui/flows/compare.json --app zonda_ui.main --place 13
 
 For Spanish add `--locale es` and use `compare.es.accepted.json`. The lists are for the end of the flow; in between, with `--tree-at`, only the focus and the pointer differ (`viewport-compare-divider`, `viewport-compare-toggle-btn`, `btn-viewport-safe-zones`). Stop the daemon of `$dir/run` afterwards.
 
+Some flows need a project of their own. `layers.json` needs `flows/safe-zones-project` (a still poster, layers `layer-headline-ok` and `layer-headline-overflow`), and `layers-timed.json` needs `flows/timeline-project` (a reel). Run each for English and for Spanish (`--locale es` and the `.es.accepted.json` list), with `--place 13 --size 17`:
+
+```sh
+tools/compare-ui apps/zonda_ui/flows/layers.json --app zonda_ui.main --place 13 --size 17 \
+  --accept apps/zonda_ui/flows/layers.accepted.json \
+  -- --project "$PWD/apps/zonda_ui/flows/safe-zones-project"
+```
+
 `no-project.json` runs without `--project` and has its own accepted list. `switch.json` takes the list of `frame.json`, plus `--tree-at 1.3,1.7,2.1,2.5,2.9`.
 
 - The tolerances (13 points of place, 17 of size) are for the font: Rust carries Inter, `ui` uses the system's.
