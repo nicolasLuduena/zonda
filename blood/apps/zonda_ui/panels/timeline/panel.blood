@@ -39,8 +39,30 @@ pub struct State {
     pub strip_in_flight: Set<TimelineCacheContentKey> = Set.new()
     /// Keys whose decoded pixels wait for GPU upload in `pump_strip_cache`.
     pub strip_upload_pending: Vec<TimelineCacheContentKey> = []
+    /// Upload attempts spent per key after `replace_image` returned `ImageId.none()`.
+    pub strip_upload_retries: Map<TimelineCacheContentKey, u64> = Map.new()
+    /// Missing jobs waiting for the next non-blocking channel submission in `pump_strip_cache`.
+    pub strip_submit_queue: Vec<TimelineCacheJob> = []
+    /// Whether the host wired background worker channels into `Shell.pump_with_timeline_cache`.
+    pub strip_worker_enabled: bool = false
     /// Last synchronized `(project_dir, composition_id, revision)` stamp.
     pub strip_sync_stamp: str = ""
+}
+
+/// Enables background strip cache planning and channel submission for this panel.
+pub fn State.enable_strip_cache_worker(mut s: State) {
+    if s.strip_worker_enabled { return }
+    s.strip_worker_enabled = true
+    s.strip_sync_stamp = ""
+    s.strip_in_flight = Set.new()
+    s.strip_submit_queue.clear()
+}
+
+/// Clears queued cache work and marks the panel worker stopped after window shutdown.
+pub fn State.stop_strip_cache_worker(mut s: State) {
+    s.strip_worker.stop()
+    s.strip_submit_queue.clear()
+    s.strip_in_flight = Set.new()
 }
 
 /// Recomputes the active Composition cache plan when the mirror, Composition, or revision changes.
@@ -68,16 +90,34 @@ pub fn State.refresh_timeline_media_cache_plan(mut s: State, desk: zonda_ui.Desk
 /// `ShellState::sync_timeline_media_cache`).
 pub fn State.sync_timeline_media_cache(mut s: State, move plan: CompositionCachePlan) {
     s.strip_clip_keys = move plan.clip_keys
-    let missing: Vec<TimelineCacheJob> = []
+    if !s.strip_worker_enabled { return }
     for job in move plan.jobs {
         if s.strip_pixels.contains(job.key) || s.strip_in_flight.contains(job.key) {
             continue
         }
         s.strip_in_flight.insert(job.key.clone())
-        missing.push(move job)
+        s.strip_submit_queue.push(move job)
     }
-    if !missing.is_empty() {
-        s.strip_worker.submit_jobs(move missing)
+}
+
+priv fn State.submit_pending_strip_jobs(mut s: State, jobs_tx: std.sync.Channel<TimelineCacheJob>) {
+    if s.strip_submit_queue.is_empty() { return }
+    let pending = std.mem.replace(mut s.strip_submit_queue, [])
+    let queued: u64 = 0u64
+    for job in move pending {
+        let key = job.key.clone()
+        match jobs_tx.try_send(move job) {
+            .Ok(_) => { queued += 1u64 }
+            .Err(error) => {
+                match move error {
+                    .Full { item } => s.strip_submit_queue.push(move item),
+                    .Closed { item: _ } => { let _ = s.strip_in_flight.remove(key) }
+                }
+            }
+        }
+    }
+    if queued > 0u64 {
+        s.strip_worker.record_submitted(queued)
     }
 }
 
@@ -107,8 +147,18 @@ priv fn State.release_evicted_strip_images(
 pub fn State.drain_timeline_cache_results(
     mut s: State,
     mut sh: ui.Window,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
 ) -> bool needs { ui.WindowHost } {
-    let results = s.strip_worker.drain_results()
+    s.drain_timeline_cache_results_bounded(mut sh, results_rx, std.u64.MAX)
+}
+
+priv fn State.drain_timeline_cache_results_bounded(
+    mut s: State,
+    mut sh: ui.Window,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
+    max_uploads: u64,
+) -> bool needs { ui.WindowHost } {
+    let results = s.strip_worker.drain_results(results_rx)
     let changed = false
     for result in move results {
         let key = result.key.clone()
@@ -133,13 +183,23 @@ pub fn State.drain_timeline_cache_results(
     }
 
     let pending_uploads = std.mem.replace(mut s.strip_upload_pending, [])
-    for key in pending_uploads {
+    let attempted: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < pending_uploads.len() {
+        let key = pending_uploads[idx].clone()
+        idx += 1u64
+        if attempted >= max_uploads {
+            s.strip_upload_pending.push(key)
+            continue
+        }
         if s.strip_images.lookup(key.clone()) is .Some(existing) && !existing.is_none() {
+            let _ = s.strip_upload_retries.remove(key.clone())
             continue
         }
         let .Some(pix) = s.strip_pixels.get_view(key.clone()) else { continue }
         let expected_bytes = pix.width.to_u64() * pix.height.to_u64() * 4u64
         if pix.rgba.len() != expected_bytes { continue }
+        attempted += 1u64
         let next_id = sh.replace_image(
             ui.ImageId.none(),
             pix.rgba.view_of(),
@@ -147,9 +207,17 @@ pub fn State.drain_timeline_cache_results(
             pix.height.to_u64(),
         )
         if next_id.is_none() {
-            s.strip_upload_pending.push(key.clone())
+            let attempts = s.strip_upload_retries.lookup(key.clone()) ?? 0u64
+            let next_attempts = attempts.saturating_add(1u64)
+            if next_attempts < MAX_STRIP_UPLOAD_RETRIES {
+                s.strip_upload_retries.insert(key.clone(), next_attempts)
+                s.strip_upload_pending.push(key.clone())
+            } else {
+                let _ = s.strip_upload_retries.remove(key.clone())
+            }
             continue
         }
+        let _ = s.strip_upload_retries.remove(key.clone())
         s.strip_images.insert(key.clone(), next_id)
         changed = true
     }
@@ -158,19 +226,23 @@ pub fn State.drain_timeline_cache_results(
 
 /// Processes queued clip cache jobs, drains results, uploads new textures, and enforces the
 /// bounded in-memory pixel cache limit. Called by `Shell.pump_end` between frames.
+/// Live frames only submit/receive non-blockingly and upload within a per-frame budget; only
+/// headless pumps wait for background results before drawing.
 pub fn State.pump_strip_cache(
     mut s: State,
     mut sh: ui.Window,
     desk: zonda_ui.Desk,
-) -> bool needs { ui.WindowHost, std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+    jobs_tx: std.sync.Channel<TimelineCacheJob>,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
+) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    s.enable_strip_cache_worker()
     s.refresh_timeline_media_cache_plan(desk)
-    let changed = false
-    if TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 {
-        let _ = s.strip_worker.wait_until_idle(5000u64)
+    s.submit_pending_strip_jobs(jobs_tx)
+    if desk.headless && TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 {
+        let _ = s.strip_worker.wait_until_idle(results_rx, 5000u64)
     }
-    if s.drain_timeline_cache_results(mut sh) {
-        changed = true
-    }
+    let upload_budget: u64 = if desk.headless { std.u64.MAX } else { MAX_STRIP_UPLOADS_PER_PUMP }
+    let changed = s.drain_timeline_cache_results_bounded(mut sh, results_rx, upload_budget)
     if s.strip_pixels.len() > MAX_IN_MEMORY_TIMELINE_PIXELS {
         let active = active_strip_keys(s)
         let evicted = s.strip_pixels.enforce_cap(active, MAX_IN_MEMORY_TIMELINE_PIXELS)
@@ -184,7 +256,9 @@ pub fn State.pump_strip_cache(
 
 /// Whether the panel still has queued cache work or textures to upload.
 pub fn State.has_pending_strip_cache(s: State) -> bool {
-    TimelineCacheWorker.pending_count(s.strip_worker) > 0u64 || !s.strip_upload_pending.is_empty()
+    TimelineCacheWorker.pending_count(s.strip_worker) > 0u64
+        || !s.strip_submit_queue.is_empty()
+        || !s.strip_upload_pending.is_empty()
 }
 
 /// Releases every uploaded strip GPU texture and clears the in-memory pixel cache.
@@ -200,6 +274,9 @@ pub fn State.release_strip_images(mut s: State, mut sh: ui.Window) needs { ui.Wi
     }
     let _ = s.strip_pixels.clear()
     s.strip_upload_pending.clear()
+    s.strip_upload_retries = Map.new()
+    s.strip_submit_queue.clear()
+    s.strip_in_flight = Set.new()
     s.strip_worker.stop()
 }
 

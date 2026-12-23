@@ -488,10 +488,12 @@ test "strips: timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_wi
 
 priv fn sync_missing_jobs(
     mut worker: TimelineCacheWorker,
+    jobs_tx: std.sync.Channel<TimelineCacheJob>,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
     mut resident: Set<TimelineCacheContentKey>,
     project_dir: str,
     project: zonda.doc.Project,
-) -> u64 needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+) -> u64 needs { std.sys.Clock } {
     let plan = collect_composition_cache_plan(project_dir, project, "comp-reel")
     let missing: Vec<TimelineCacheJob> = []
     for job in plan.jobs {
@@ -500,9 +502,21 @@ priv fn sync_missing_jobs(
         }
     }
     let count = missing.len()
-    worker.submit_jobs(move missing)
-    assert worker.wait_until_idle(5000u64)
-    for res in worker.drain_results() {
+    let queued: u64 = 0u64
+    for job in move missing {
+        match jobs_tx.try_send(move job) {
+            .Ok(_) => { queued += 1u64 }
+            .Err(error) => {
+                match move error {
+                    .Full { item: _ } => {}
+                    .Closed { item: _ } => {}
+                }
+            }
+        }
+    }
+    worker.record_submitted(queued)
+    assert worker.wait_until_idle(results_rx, 5000u64)
+    for res in worker.drain_results(results_rx) {
         assert !res.failed
         assert res.width > 0u32 && res.height > 0u32
         resident.insert(res.key.clone())
@@ -527,7 +541,7 @@ priv fn set_clip_duration(
 }
 
 test "strips: background_cache_worker_reuses_content_keys_across_edits_and_uses_windowed_audio_decode" {
-    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("zonda_u7_worker")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let scratch_dir = std.path.join(tmp.path(), "scratch")
@@ -584,28 +598,37 @@ test "strips: background_cache_worker_reuses_content_keys_across_edits_and_uses_
         assert silence_window.peak_abs() < 0.01f32
 
         let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "AsyncCacheStudio"))?
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
         let worker = TimelineCacheWorker.new()
         let resident_keys: Set<TimelineCacheContentKey> = Set.new()
+        scope {
+            let task = fork { cache_worker_work(jobs, results) }
+            defer std.tasks.Task.join_ok(move task)
+            defer std.sync.Channel.close(jobs)
 
-        assert sync_missing_jobs(mut worker, mut resident_keys, canonical, project) == 3u64
-        assert cache_worker_stats(worker).completed_jobs == 3u64
-        assert cache_worker_stats(worker).failed_jobs == 0u64
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 3u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
+            assert cache_worker_stats(worker).failed_jobs == 0u64
 
-        // Unrelated edit reuses every resident content key with zero work.
-        project.title = "Campaign Studio v2"
-        assert sync_missing_jobs(mut worker, mut resident_keys, canonical, project) == 0u64
-        assert cache_worker_stats(worker).completed_jobs == 3u64
+            // Unrelated edit reuses every resident content key with zero work.
+            project.title = "Campaign Studio v2"
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
 
-        // Trimming overlay clip (still image) is range-independent.
-        set_clip_duration(mut project, 1u64, 0u64, zonda.time.Ticks.from_millis(500i64)?)
-        assert sync_missing_jobs(mut worker, mut resident_keys, canonical, project) == 0u64
-        assert cache_worker_stats(worker).completed_jobs == 3u64
+            // Trimming overlay clip (still image) is range-independent.
+            set_clip_duration(mut project, 1u64, 0u64, zonda.time.Ticks.from_millis(500i64)?)
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
 
-        // Trimming only the video clip submits exactly one new job.
-        set_clip_duration(mut project, 0u64, 0u64, zonda.time.Ticks.from_millis(600i64)?)
-        assert sync_missing_jobs(mut worker, mut resident_keys, canonical, project) == 1u64
-        assert cache_worker_stats(worker).completed_jobs == 4u64
-        worker.stop()
+            // Trimming only the video clip submits exactly one new job.
+            set_clip_duration(mut project, 0u64, 0u64, zonda.time.Ticks.from_millis(600i64)?)
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 1u64
+            assert cache_worker_stats(worker).completed_jobs == 4u64
+            worker.stop()
+        }
     }
 }
 
@@ -891,8 +914,47 @@ priv fn make_hour_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
 }
 
 test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
-    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
         let s = make_hour_stage()?
+        let win = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "U7 Hour Bench", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        defer {
+            s.app.panels.timeline.release_strip_images(mut win)
+            win.close()
+        }
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
+
+        // Pre-populate cached strips and uploaded GPU images for every unique content key so the
+        // scroll loop renders `timeline-clip-media-*` quads and pumps the cache non-blockingly.
+        assert s.app.panels.timeline.strip_clip_keys.len() > 0u64
+        let sample_clip_rect = s.get("timeline-clip-clip-v-0-0")?.rect
+        let strip_w: u32 = std.num.max(std.f64.round(sample_clip_rect[2]).to_u32(), 1u32)
+        let strip_h: u32 = std.num.max(std.f64.round(sample_clip_rect[3]).to_u32(), 1u32)
+        let unique_keys: Set<TimelineCacheContentKey> = Set.new()
+        for clip_id in s.app.panels.timeline.strip_clip_keys.keys_view() {
+            if s.app.panels.timeline.strip_clip_keys.get_view(clip_id) is .Some(key) {
+                unique_keys.insert(key.to_owned())
+            }
+        }
+        assert unique_keys.len() > 0u64
+        for key in unique_keys.items_view() {
+            let rgba = Vec.filled(strip_w.to_u64() * strip_h.to_u64() * 4u64, 160u8)
+            let image_id = win.replace_image(ui.ImageId.none(), rgba.view_of(), strip_w.to_u64(), strip_h.to_u64())
+            assert !image_id.is_none()
+            let owned_key = key.clone()
+            s.app.panels.timeline.strip_pixels.insert(
+                owned_key.clone(),
+                CachedStripPixels { width: strip_w, height: strip_h, rgba },
+            )
+            s.app.panels.timeline.strip_images.insert(owned_key, image_id)
+        }
+        s.scene.invalidate()
+
         assert s.tree().find("timeline-tracks-container") is .Some(_)
         let list_rect = s.get("timeline-tracks-container")?.rect
         let px = (list_rect[0] + list_rect[2] * 0.5).to_f32()
@@ -900,10 +962,14 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
         let before_rect = s.get("timeline-lane-video")?.rect[1]
 
         // One warm-up refresh primes the scroll container before timing steady-state frames.
-        let sh = ui.FakeShell {}
+        let fake = ui.FakeShell {}
         s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 20.0 })
-        let _ = s.scene.step(s.app, mut sh, ui.OutlineText {})
+        let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
+        let _ = s.app.panels.timeline.pump_strip_cache(mut win, s.app.desk, jobs, results)
         let warm_rect = s.get("timeline-lane-video")?.rect[1]
+        assert s.tree().find("timeline-clip-media-clip-v-0-0") is .Some(_)
+        assert s.tree().find("timeline-clip-media-clip-ov-0-0") is .Some(_)
+        assert s.tree().find("timeline-clip-media-clip-a-0-0") is .Some(_)
 
         let frames: u64 = 30u64
         let total_ns: u64 = 0u64
@@ -911,7 +977,8 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
         for _k in 0u64..frames {
             let t0 = std.sys.Clock.now()
             s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 20.0 })
-            let _ = s.scene.step(s.app, mut sh, ui.OutlineText {})
+            let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
+            let _ = s.app.panels.timeline.pump_strip_cache(mut win, s.app.desk, jobs, results)
             let dt = std.sys.Clock.now() - t0
             total_ns += dt
             if dt > max_ns { max_ns = dt }
@@ -929,7 +996,7 @@ test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
 
 test "strips: Shell.pump builds cached strips, uploads GPU images, and renders media children" {
     provide {
-        ui.WindowHost, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+        ui.WindowHost, ui.LinuxDesktop, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
         frames.FramesFfi, mix.MixFfi
     } {
         let tmp = std.r#test.TempDir.with_prefix("zonda_u7_pump")?
@@ -953,6 +1020,10 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
         defer std.sync.Channel.release(move orders)
         let news = std.sync.Channel.new<zonda_ui.News>(16)
         defer std.sync.Channel.release(move news)
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
 
         let test_mod = zonda_ui.Mirror {
             project_dir: canonical.clone(),
@@ -970,32 +1041,46 @@ test "strips: Shell.pump builds cached strips, uploads GPU images, and renders m
             enabled_commands: []
         }
         let _ = news.send(.Connected { pid: 1u32, port: 2u16, picture: move pic })
-        let changed = stage.app.pump(orders, news, mut sh)
-        assert changed
-        while orders.try_recv() is .Ok(_) {}
-        assert stage.app.panels.timeline.strip_pixels.len() == 3u64
-        assert stage.app.panels.timeline.strip_images.len() == 3u64
+        scope {
+            let cache_task = fork { cache_worker_work(jobs, results) }
+            defer std.tasks.Task.join_ok(move cache_task)
+            defer std.sync.Channel.close(jobs)
+            // Live frames only submit/receive non-blockingly; poll until the background worker's
+            // results drain through `Shell.pump_with_timeline_cache` and upload to the window.
+            let changed = stage.app.pump_with_timeline_cache(orders, news, jobs, results, mut sh)
+            assert changed
+            while orders.try_recv() is .Ok(_) {}
+            let deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            while stage.app.panels.timeline.strip_images.len() < 3u64 && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(2))
+                let _ = stage.app.pump_with_timeline_cache(orders, news, jobs, results, mut sh)
+                while orders.try_recv() is .Ok(_) {}
+            }
+            assert stage.app.panels.timeline.strip_pixels.len() == 3u64
+            assert stage.app.panels.timeline.strip_images.len() == 3u64
 
-        let thumbs = std.path.join(canonical, ".zonda/cache/thumbnails")
-        let waveforms = std.path.join(canonical, ".zonda/cache/waveforms")
-        let thumb_files: u64 = 0u64
-        for name in std.sys.Fs.list(thumbs)? {
-            if name.name.ends_with(".png") { thumb_files += 1u64 }
-        }
-        let wave_files: u64 = 0u64
-        for name in std.sys.Fs.list(waveforms)? {
-            if name.name.ends_with(".json") { wave_files += 1u64 }
-        }
-        assert thumb_files == 2u64
-        assert wave_files == 1u64
+            let thumbs = std.path.join(canonical, ".zonda/cache/thumbnails")
+            let waveforms = std.path.join(canonical, ".zonda/cache/waveforms")
+            let thumb_files: u64 = 0u64
+            for name in std.sys.Fs.list(thumbs)? {
+                if name.name.ends_with(".png") { thumb_files += 1u64 }
+            }
+            let wave_files: u64 = 0u64
+            for name in std.sys.Fs.list(waveforms)? {
+                if name.name.ends_with(".json") { wave_files += 1u64 }
+            }
+            assert thumb_files == 2u64
+            assert wave_files == 1u64
 
-        stage.scene.invalidate()
-        stage.pass(0.02)
-        let tree = stage.tree()
-        for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1", "timeline-clip-media-clip-a1"] {
-            assert tree.find(key) is .Some(_)
+            stage.scene.invalidate()
+            stage.pass(0.02)
+            let tree = stage.tree()
+            for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1", "timeline-clip-media-clip-a1"] {
+                assert tree.find(key) is .Some(_)
+            }
+            assert std.f64.abs(stage.get("timeline-clip-media-clip-v1")?.opacity - 0.62f64) < 0.01f64
+            assert std.f64.abs(stage.get("timeline-clip-media-clip-a1")?.opacity - 0.92f64) < 0.01f64
+            stage.app.panels.timeline.stop_strip_cache_worker()
         }
-        assert std.f64.abs(stage.get("timeline-clip-media-clip-v1")?.opacity - 0.62f64) < 0.01f64
-        assert std.f64.abs(stage.get("timeline-clip-media-clip-a1")?.opacity - 0.92f64) < 0.01f64
     }
 }

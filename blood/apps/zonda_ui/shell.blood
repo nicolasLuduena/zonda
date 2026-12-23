@@ -276,7 +276,7 @@ priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
 /// What happens between two frames: takes in the news, sends what was asked for, looks after the
 /// system's dialog, and executes host reveal errands (including OS file browser launch when not
 /// headless). Says whether the window has to be drawn anew.
-pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process, frames.FramesFfi, mix.MixFfi } {
+pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process } {
     let changed = s.pump_begin(news)
     loop {
         changed = s.take_waiting(news) || changed
@@ -289,9 +289,23 @@ pub fn Shell.pump_host(mut s: Shell, orders: std.sync.Channel<Request>, news: st
     s.pump_end(mut sh, changed)
 }
 
+/// Live/headless window pump with background timeline strip channels wired in.
+pub fn Shell.pump_host_with_timeline_cache(
+    mut s: Shell,
+    orders: std.sync.Channel<Request>,
+    news: std.sync.Channel<News>,
+    strip_jobs: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheJob>,
+    strip_results: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheResult>,
+    mut sh: ui.Window,
+) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, std.sys.Process } {
+    let changed = s.pump_host(orders, news, mut sh)
+    let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
+    changed || timeline_changed
+}
+
 /// Same as `Shell.pump_host` without `std.sys.Process` (validates reveal paths on disk without
 /// launching an external OS browser).
-pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let changed = s.pump_begin(news)
     loop {
         changed = s.take_waiting(news) || changed
@@ -304,6 +318,21 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
     s.pump_end(mut sh, changed)
 }
 
+/// Same as `Shell.pump` with background timeline strip channels wired in. Live frames only submit
+/// and drain strip work non-blockingly; headless pumps wait for the background worker before drawing.
+pub fn Shell.pump_with_timeline_cache(
+    mut s: Shell,
+    orders: std.sync.Channel<Request>,
+    news: std.sync.Channel<News>,
+    strip_jobs: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheJob>,
+    strip_results: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheResult>,
+    mut sh: ui.Window,
+) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
+    let changed = s.pump(orders, news, mut sh)
+    let timeline_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk, strip_jobs, strip_results)
+    changed || timeline_changed
+}
+
 priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool needs { std.sys.Clock, std.sys.Fs } {
     s.panels.copy_docs.tick_clock(std.sys.Clock.now())
     let changed = s.panels.copy_docs.load_journal_if_needed(s.desk)
@@ -313,16 +342,15 @@ priv fn Shell.pump_begin(mut s: Shell, news: std.sync.Channel<News>) -> bool nee
     changed
 }
 
-priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+priv fn Shell.pump_end(mut s: Shell, mut sh: ui.Window, changed: bool) -> bool needs { ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let dialog_changed = s.watch_dialog(sh)
     let img_changed = s.panels.canvas.sync_image(mut sh)
     let fonts_changed = s.panels.media.sync_fonts(s.desk)
     let compare_img_changed = s.panels.compare.sync_images(mut sh, s.desk)
     let chat_img_changed = s.panels.chat.pump_previews(mut sh, s.desk)
-    let timeline_img_changed = s.panels.timeline.pump_strip_cache(mut sh, s.desk)
     let editor_changed = s.panels.copy_docs.look_after_editor(s.desk, sh)
     let journal_changed = s.panels.copy_docs.flush_journal_if_dirty(s.desk, false)
-    dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || timeline_img_changed || changed
+    dialog_changed || editor_changed || img_changed || fonts_changed || compare_img_changed || chat_img_changed || journal_changed || changed
 }
 
 /// Whether it is worth looking again soon.

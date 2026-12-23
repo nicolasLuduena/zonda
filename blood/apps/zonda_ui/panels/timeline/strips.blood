@@ -27,6 +27,10 @@ pub const DEFAULT_WAVEFORM_STRIP_WIDTH: u32 = 192
 pub const DEFAULT_WAVEFORM_STRIP_HEIGHT: u32 = 24
 /// Maximum number of decoded clip strips retained in memory (matching Rust).
 pub const MAX_IN_MEMORY_TIMELINE_PIXELS: u64 = 256
+/// Maximum texture uploads accepted in one live UI pump before deferring the rest to later frames.
+pub const MAX_STRIP_UPLOADS_PER_PUMP: u64 = 16
+/// Maximum attempts to upload one strip texture before dropping it from the pending queue.
+pub const MAX_STRIP_UPLOAD_RETRIES: u64 = 3
 
 priv const WAVEFORM_CACHE_SCHEMA_VERSION: u32 = 1
 priv const MAX_THUMBNAIL_PNG_BYTES: u64 = 4 * 1024 * 1024
@@ -231,37 +235,74 @@ pub fn collect_composition_cache_plan(
     plan
 }
 
-/// Cooperative cache worker matching Rust's `TimelineCacheWorker` contract: non-blocking
+/// Background cache worker matching Rust's `TimelineCacheWorker` contract: non-blocking
 /// submission, deduplicated content-keyed jobs, result draining, statistics, and clean shutdown.
-/// Decoding runs when the window pumps (`wait_until_idle` / `process_pending`), never inside view.
+/// The linear job/result channels are borrowed from the caller's `scope` so this state stays
+/// non-linear inside `Shell`; FFmpeg decoding runs in `cache_worker_work` on a `fork`ed task.
 pub struct TimelineCacheWorker {
-    pending: Vec<TimelineCacheJob> = []
-    results: Vec<TimelineCacheResult> = []
-    stats_val: TimelineCacheWorkerStats = TimelineCacheWorkerStats {}
-    stopped: bool = false
+    priv results: Vec<TimelineCacheResult> = []
+    priv stats_val: TimelineCacheWorkerStats = TimelineCacheWorkerStats {}
+    priv in_flight: u64 = 0u64
+    priv stopped: bool = false
 }
 
 pub fn TimelineCacheWorker.new() -> TimelineCacheWorker { TimelineCacheWorker.start() }
 
 pub fn TimelineCacheWorker.start() -> TimelineCacheWorker { TimelineCacheWorker {} }
 
-/// Enqueues missing clip cache jobs non-blockingly.
-pub fn TimelineCacheWorker.submit_jobs(mut w: TimelineCacheWorker, move jobs: Vec<TimelineCacheJob>) {
-    if w.stopped || jobs.is_empty() { return }
-    for job in move jobs {
-        w.stats_val.submitted_jobs += 1u64
-        w.pending.push(move job)
+/// Records `count` jobs accepted by the non-blocking channel send.
+pub fn TimelineCacheWorker.record_submitted(mut w: TimelineCacheWorker, count: u64) {
+    if w.stopped || count == 0u64 { return }
+    w.stats_val.submitted_jobs += count
+    w.in_flight += count
+}
+
+priv fn TimelineCacheWorker.accept_result(mut w: TimelineCacheWorker, move result: TimelineCacheResult) {
+    w.in_flight = w.in_flight.saturating_sub(1u64)
+    w.stats_val.completed_jobs += 1u64
+    if result.failed {
+        w.stats_val.failed_jobs += 1u64
+    } else if result.from_disk_cache {
+        w.stats_val.disk_cache_hits += 1u64
+    } else {
+        w.stats_val.disk_cache_misses += 1u64
+    }
+    w.results.push(move result)
+}
+
+/// Waits up to `timeout_ms` (measured with `std.sys.Clock.now()`) for every queued job result.
+/// Only deterministic headless pumps and tests call this; live frames only `drain_results`.
+pub fn TimelineCacheWorker.wait_until_idle(
+    mut w: TimelineCacheWorker,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Clock } {
+    if w.in_flight == 0u64 { return true }
+    if w.stopped { return false }
+    let deadline = std.sys.Clock.now().saturating_add(timeout_ms.saturating_mul(1_000_000u64))
+    loop {
+        while results_rx.try_recv() is .Ok(result) {
+            w.accept_result(move result)
+        }
+        if w.in_flight == 0u64 { return true }
+        if w.stopped { return false }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let got = results_rx.recv_timeout(deadline - now)
+        let .Ok(result) = move got else { return false }
+        w.accept_result(move result)
     }
 }
 
-/// Processes up to `max_jobs` queued jobs synchronously, recording results and statistics.
-pub fn TimelineCacheWorker.process_pending(mut w: TimelineCacheWorker, max_jobs: u64) -> bool needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
-    if w.stopped { return false }
-    let changed = false
-    let remaining = max_jobs
-    while remaining > 0u64 && !w.pending.is_empty() {
-        let .Some(job) = w.pending.try_remove(0) else { break }
-        let result = execute_cache_job(job)
+/// Non-blockingly drains all completed clip visuals ready for UI texture wrapping.
+pub fn TimelineCacheWorker.drain_results(
+    mut w: TimelineCacheWorker,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
+) -> Vec<TimelineCacheResult> {
+    let out = std.mem.replace(mut w.results, [])
+    while results_rx.try_recv() is .Ok(result) {
+        w.in_flight = w.in_flight.saturating_sub(1u64)
+        w.stats_val.completed_jobs += 1u64
         if result.failed {
             w.stats_val.failed_jobs += 1u64
         } else if result.from_disk_cache {
@@ -269,25 +310,9 @@ pub fn TimelineCacheWorker.process_pending(mut w: TimelineCacheWorker, max_jobs:
         } else {
             w.stats_val.disk_cache_misses += 1u64
         }
-        w.stats_val.completed_jobs += 1u64
-        w.results.push(move result)
-        changed = true
-        remaining -= 1u64
+        out.push(move result)
     }
-    changed
-}
-
-/// Drains all queued jobs (used by deterministic headless startup and tests).
-pub fn TimelineCacheWorker.wait_until_idle(mut w: TimelineCacheWorker, _timeout_ms: u64) -> bool needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
-    while !w.pending.is_empty() {
-        let _ = w.process_pending(w.pending.len())
-    }
-    w.stopped || w.pending.is_empty()
-}
-
-/// Non-blockingly drains all completed clip visuals ready for UI texture wrapping.
-pub fn TimelineCacheWorker.drain_results(mut w: TimelineCacheWorker) -> Vec<TimelineCacheResult> {
-    std.mem.replace(mut w.results, [])
+    out
 }
 
 /// Returns a snapshot of worker job and disk hit/miss counters.
@@ -295,13 +320,29 @@ priv fn cache_worker_stats(w: TimelineCacheWorker) -> TimelineCacheWorkerStats {
     w.stats_val
 }
 
-/// Number of queued jobs not yet processed.
-pub fn TimelineCacheWorker.pending_count(w: TimelineCacheWorker) -> u64 { w.pending.len() }
+/// Number of submitted jobs not yet delivered to the UI by `drain_results`.
+pub fn TimelineCacheWorker.pending_count(w: TimelineCacheWorker) -> u64 {
+    w.in_flight.saturating_add(w.results.len())
+}
 
-/// Signals clean shutdown and clears queued work.
+/// Signals clean shutdown of the UI-side accounting state.
 pub fn TimelineCacheWorker.stop(mut w: TimelineCacheWorker) {
     w.stopped = true
-    w.pending.clear()
+    w.results.clear()
+    w.in_flight = 0u64
+}
+
+/// Background worker loop: decodes submitted jobs until the job channel closes, publishing each
+/// completed strip to the UI results channel.
+pub fn cache_worker_work(
+    jobs: std.sync.Channel<TimelineCacheJob>,
+    results: std.sync.Channel<TimelineCacheResult>,
+) needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
+    loop {
+        let got = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let result = execute_cache_job(got)
+        if results.try_send(move result) is .Err(_) { return }
+    }
 }
 
 priv fn execute_cache_job(job: TimelineCacheJob) -> TimelineCacheResult needs { std.sys.Fs, frames.FramesFfi, mix.MixFfi } {
@@ -829,41 +870,49 @@ priv fn render_filmstrip_strip(
     tile_height: u32,
     total_w: u32,
 ) -> Vec<u8> needs { frames.FramesFfi } fails { TimelineCacheError } {
-    provide { frames.FramesFfi } {
-        let opened = try frames.VideoDecoderSession.open(source_path)
-        let session = match opened {
-            .Ok(s) => s,
+    let opened = try frames.VideoDecoderSession.open(source_path)
+    let session = match opened {
+        .Ok(s) => s,
+        .Err(err) => fail TimelineCacheError.Media(err.message()),
+    }
+    defer session.close()
+
+    let total_bytes = total_w.to_u64() * tile_height.to_u64() * 4u64
+    let strip_pixels: Vec<u8> = Vec.filled(total_bytes, 0u8)
+    for tile_idx in 0..tile_count {
+        let multiplier = tile_idx.to_u64().saturating_mul(2u64).saturating_add(1u64)
+        let num = std.u64.mul_wide(source_duration.as_i64().to_u64(), multiplier)
+        let den = tile_count.to_u64().saturating_mul(2u64)
+        let offset_u64: u64 = try {
+            let (q, _) = std.u64.div_rem_wide(num, den)?
+            q
+        } catch {
+            std.DivByZero { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        let offset_ticks: i64 = if offset_u64 > std.i64.MAX.to_u64() {
+            std.i64.MAX
+        } else {
+            offset_u64.to_i64()
+        }
+        let sample_ticks = source_in.as_i64().saturating_add(offset_ticks)
+        let sample_ts = zonda.time.Ticks.new(if sample_ticks < 0i64 { 0i64 } else { sample_ticks })
+        let frame_res = try session.decode_at(sample_ts)
+        let frame = match frame_res {
+            .Ok(f) => f,
             .Err(err) => fail TimelineCacheError.Media(err.message()),
         }
-        defer session.close()
-
-        let total_bytes = total_w.to_u64() * tile_height.to_u64() * 4u64
-        let strip_pixels: Vec<u8> = Vec.filled(total_bytes, 0u8)
-        for tile_idx in 0..tile_count {
-            let num: i64 = source_duration.as_i64().saturating_mul(
-                tile_idx.to_i64().saturating_mul(2i64).saturating_add(1i64),
-            )
-            let den: i64 = tile_count.to_i64().saturating_mul(2i64)
-            let offset_ticks = num / den
-            let sample_ticks = source_in.as_i64().saturating_add(offset_ticks)
-            let sample_ts = zonda.time.Ticks.new(if sample_ticks < 0i64 { 0i64 } else { sample_ticks })
-            let frame_res = try session.decode_at(sample_ts)
-            let frame = match frame_res {
-                .Ok(f) => f,
-                .Err(err) => fail TimelineCacheError.Media(err.message()),
-            }
-            let tile_x = tile_idx * tile_width
-            blit_yuv420p_tile_into_strip(
-                frame,
-                mut strip_pixels.items.slice_mut(0, total_bytes),
-                total_w,
-                tile_x,
-                tile_width,
-                tile_height,
-            )
-        }
-        strip_pixels
+        let tile_x = tile_idx * tile_width
+        blit_yuv420p_tile_into_strip(
+            frame,
+            mut strip_pixels.items.slice_mut(0, total_bytes),
+            total_w,
+            tile_x,
+            tile_width,
+            tile_height,
+        )
     }
+    strip_pixels
 }
 
 /// Loads or generates a compact thumbnail PNG under `<project>/.zonda/cache/thumbnails/` for an
@@ -1072,12 +1121,10 @@ priv fn decode_audio_window(
     source_in: zonda.time.Ticks,
     source_duration: zonda.time.Ticks,
 ) -> mix.StereoPcmBuffer needs { mix.MixFfi } fails { TimelineCacheError } {
-    provide { mix.MixFfi } {
-        let res = try mix.decode_audio_pcm_range_48k_stereo(source_path, source_in, source_duration)
-        match res {
-            .Ok(buf) => buf,
-            .Err(err) => fail TimelineCacheError.Media(err.message()),
-        }
+    let res = try mix.decode_audio_pcm_range_48k_stereo(source_path, source_in, source_duration)
+    match res {
+        .Ok(buf) => buf,
+        .Err(err) => fail TimelineCacheError.Media(err.message()),
     }
 }
 
