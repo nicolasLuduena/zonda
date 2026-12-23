@@ -1,6 +1,6 @@
 //! `zonda-time`.
 
-use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, Ticks, TimeError};
+use zonda_time::{FrameRate, Rational, TICKS_PER_SECOND, Ticks, TimeError, TimeRange};
 
 use super::{Table, answer, bad, int, ok, text};
 use crate::{Args, Fail};
@@ -108,6 +108,50 @@ pub const OPS: Table = &[
     }),
     ("time.frame_rate_json", |a| {
         answer(decode_json::<FrameRate>(text(a, "text")?).and_then(|f| encode_json(&f)))
+    }),
+    ("time.range_new", |a| {
+        answer(TimeRange::new(
+            Ticks::new(int(a, "start")?),
+            Ticks::new(int(a, "end")?),
+        ))
+    }),
+    ("time.range_from_start_duration", |a| {
+        answer(TimeRange::from_start_duration(
+            Ticks::new(int(a, "start")?),
+            Ticks::new(int(a, "duration")?),
+        ))
+    }),
+    ("time.range_contains", |a| {
+        let (start, end, t) = (int(a, "start")?, int(a, "end")?, int(a, "t")?);
+        answer(
+            TimeRange::new(Ticks::new(start), Ticks::new(end))
+                .map(|range| range.contains(Ticks::new(t))),
+        )
+    }),
+    ("time.range_intersects", |a| {
+        let (a_start, a_end, b_start, b_end) = (
+            int(a, "a_start")?,
+            int(a, "a_end")?,
+            int(a, "b_start")?,
+            int(a, "b_end")?,
+        );
+        answer(
+            TimeRange::new(Ticks::new(a_start), Ticks::new(a_end)).and_then(|left| {
+                TimeRange::new(Ticks::new(b_start), Ticks::new(b_end))
+                    .map(|right| left.intersects(right))
+            }),
+        )
+    }),
+    ("time.range_json", |a| {
+        answer(decode_json::<TimeRange>(text(a, "text")?).and_then(|r| encode_json(&r)))
+    }),
+    ("time.checked_mul_rational", |a| {
+        let ticks = Ticks::new(int(a, "ticks")?);
+        let (num, den) = (int(a, "num")?, int(a, "den")?);
+        answer(Rational::new(num, den).and_then(|rate| ticks.checked_mul_rational(rate)))
+    }),
+    ("time.ticks_json", |a| {
+        answer(decode_json::<Ticks>(text(a, "text")?).and_then(|t| encode_json(&t)))
     }),
     ("time.error", |a| {
         let (x, y) = (int(a, "x")?, int(a, "y")?);
