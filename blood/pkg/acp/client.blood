@@ -109,7 +109,25 @@ pub fn AcpSession.spawn_with_context(
         fail AcpError.NotADirectory { path: canonical_cwd }
     }
 
-    let cmd = std.sys.command(profile.program)
+    // POSIX `posix_spawnp` searches the parent process's `PATH`, ignoring an overridden `PATH`
+    // in the child `envp`. Resolve bare program names against `profile.env["PATH"]` ourselves
+    // to match Rust `Command::new(...).envs(profile.env)`.
+    let spawn_program = if !profile.program.contains("/") && !profile.program.contains("\\") {
+        match profile.env.lookup("PATH") {
+            .Some(path_override) => match find_program_in_path_list(profile.program, path_override) {
+                .Some(resolved) => resolved,
+                .None => fail io_error_to_acp(
+                    profile.program,
+                    std.sys.io(std.sys.IoKind.NotFound, profile.program),
+                ),
+            },
+            .None => profile.program.clone(),
+        }
+    } else {
+        profile.program.clone()
+    }
+
+    let cmd = std.sys.command(spawn_program)
     cmd.args = profile.args.clone()
     cmd.cwd = canonical_cwd.clone()
     if profile.env.len() > 0 {
@@ -712,8 +730,8 @@ pub fn AcpSession.shutdown(mut s: AcpSession) needs { std.sys.Process, std.sys.C
     s.pending_permissions.clear()
     if s.active_turn.is_some() {
         s.active_turn = .None
-        s.queued_items.push(.Error(.SessionClosed))
-        s.queued_items.push(.EndOfTurn)
+        s.push_queued_control(.Error(.SessionClosed))
+        s.push_queued_control(.EndOfTurn)
     }
 }
 
@@ -727,6 +745,48 @@ pub fn AcpSession.close(move s: AcpSession) needs { std.sys.Process, std.sys.Clo
 }
 
 // --- Internal transport and JSON-RPC dispatch ---
+
+priv fn AcpSession.queued_len(s: AcpSession) -> u64 {
+    if s.queue_head >= s.queued_items.len() {
+        0u64
+    } else {
+        s.queued_items.len() - s.queue_head
+    }
+}
+
+priv fn AcpSession.compact_queue(mut s: AcpSession) {
+    if s.queue_head == 0 { return () }
+    let len = s.queued_items.len()
+    if s.queue_head >= len {
+        s.queued_items.clear()
+        s.queue_head = 0
+        return ()
+    }
+    let live: Vec<QueuedTurnEntry> = Vec.with_capacity(len - s.queue_head)
+    for i in s.queue_head..len {
+        let entry = std.Vec.replace(mut s.queued_items, i, .EndOfTurn) ?? .EndOfTurn
+        live.push(move entry)
+    }
+    s.queued_items = move live
+    s.queue_head = 0
+}
+
+priv fn AcpSession.push_queued_streaming(mut s: AcpSession, move entry: QueuedTurnEntry) {
+    if s.queue_head > 0 && s.queued_items.len() >= MAX_QUEUED_ITEMS {
+        s.compact_queue()
+    }
+    if s.queued_len() >= MAX_QUEUED_ITEMS {
+        return ()
+    }
+    s.queued_items.push(move entry)
+}
+
+priv fn AcpSession.push_queued_control(mut s: AcpSession, move entry: QueuedTurnEntry) {
+    if s.queue_head > 0 && s.queued_items.len() >= MAX_QUEUED_ITEMS {
+        s.compact_queue()
+    }
+    s.queued_items.push(move entry)
+}
 
 priv fn AcpSession.pop_queued(mut s: AcpSession) -> Option<QueuedTurnEntry> {
     if s.queue_head >= s.queued_items.len() {
@@ -862,8 +922,8 @@ priv fn AcpSession.fail_active_turn(mut s: AcpSession, move err: AcpError) {
     s.pending_permissions.clear()
     if s.active_turn.is_some() {
         s.active_turn = .None
-        s.queued_items.push(.Error(move err))
-        s.queued_items.push(.EndOfTurn)
+        s.push_queued_control(.Error(move err))
+        s.push_queued_control(.EndOfTurn)
     }
 }
 
@@ -937,7 +997,7 @@ priv fn AcpSession.handle_incoming_json(
                             _ => (),
                         }
                         if s.active_turn.is_some() {
-                            s.queued_items.push(.Item(.Event(move event)))
+                            s.push_queued_streaming(.Item(.Event(move event)))
                         }
                     }
                 }
@@ -973,18 +1033,15 @@ priv fn AcpSession.handle_incoming_json(
     }
 
     if value.get_view("id") is .Some(id_val) && id_val.as_u64() is .Some(resp_id) {
-        let rpc_err: Option<AcpError> = match value.get_view("error") {
-            .Some(ev) if !ev.is_null() => .Some(parse_rpc_error(ev)),
-            _ => .None,
-        }
+        let rpc_err = extract_rpc_error(value)
 
         if s.active_turn is .Some(turn) && turn.request_id == resp_id {
             s.pending_permissions.clear()
             s.active_turn = .None
             match move rpc_err {
                 .Some(err) => {
-                    s.queued_items.push(.Error(move err))
-                    s.queued_items.push(.EndOfTurn)
+                    s.push_queued_control(.Error(move err))
+                    s.push_queued_control(.EndOfTurn)
                 },
                 .None => {
                     let raw_stop: Option<str> = match value.get_view("result") {
@@ -995,8 +1052,8 @@ priv fn AcpSession.handle_incoming_json(
                         .None => .None,
                     }
                     let stop_reason = parse_stop_reason(raw_stop)
-                    s.queued_items.push(.Item(.Event(.TurnCompleted { stop_reason })))
-                    s.queued_items.push(.EndOfTurn)
+                    s.push_queued_control(.Item(.Event(.TurnCompleted { stop_reason })))
+                    s.push_queued_control(.EndOfTurn)
                 },
             }
             return .None
@@ -1041,7 +1098,7 @@ priv fn AcpSession.handle_permission_request(
                     rpc_id_json,
                     option_ids: move option_ids,
                 })
-                s.queued_items.push(.Item(.Permission(move request)))
+                s.push_queued_control(.Item(.Permission(move request)))
                 return ()
             }
         }
@@ -1112,7 +1169,7 @@ priv fn AcpSession.decline_pending_permissions(mut s: AcpSession) needs { std.sy
 }
 
 /// Checks whether the child exited or closed stdout while idle between turns, and processes
-/// any unsolicited notifications that arrived while idle.
+/// a bounded batch of any unsolicited notifications that arrived while idle.
 priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     if s.closed {
         fail AcpError.SessionClosed
@@ -1121,8 +1178,13 @@ priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process,
         s.closed = true
         fail AcpError.SessionClosed
     }
-    // Non-blocking drain of any pending stdout lines (or EOF) that arrived while idle.
-    loop {
+    // Bounded non-blocking drain of pending stdout lines (or EOF) that arrived while idle:
+    // capped by both line count and wall-clock deadline so a flooding agent cannot hang
+    // `start_prompt`, `cancel`, or `set_config_option`.
+    let deadline = sat_add_u64(std.sys.Clock.now(), IDLE_DRAIN_DEADLINE_NS)
+    let drained: u64 = 0
+    while drained < IDLE_DRAIN_MAX_LINES {
+        if std.sys.Clock.now() >= deadline { break }
         let read_res = try s.read_bounded_line_until(.Some(0u64))
         match move read_res {
             .Ok(.TimedOut) => break,
@@ -1131,6 +1193,7 @@ priv fn AcpSession.ensure_alive_idle(mut s: AcpSession) needs { std.sys.Process,
                 fail AcpError.SessionClosed
             },
             .Ok(.Line(line)) => {
+                drained += 1
                 if line.is_empty() { continue }
                 let value = s.parse_incoming_frame(line)?
                 let _ = s.handle_incoming_json(value, .None)
@@ -1181,12 +1244,13 @@ priv fn AcpSession.explain_startup_failure(
         let now = std.sys.Clock.now()
         if now >= deadline { break }
         let rem = deadline - now
+        let slice = if rem < STDOUT_POLL_SLICE_NS { rem } else { STDOUT_POLL_SLICE_NS }
         scratch.clear()
         let child_opt = std.mem.replace(mut s.child, .None)
         let res: Result<u64, std.sys.IoError> = match move child_opt {
             .Some(c) => {
                 let r: Result<u64, std.sys.IoError> = try {
-                    .Ok(c.read_stderr_within(mut scratch, rem)?)
+                    .Ok(c.read_stderr_within(mut scratch, slice)?)
                 } catch {
                     e => .Err(e),
                 }
@@ -1201,7 +1265,12 @@ priv fn AcpSession.explain_startup_failure(
         match res {
             .Ok(0) => { s.stderr_eof = true; break },
             .Ok(_) => append_stderr_tail(mut s.stderr_tail, scratch.view_of()),
-            .Err(io_err) if io_err.kind == .TimedOut => break,
+            .Err(io_err) if io_err.kind == .TimedOut => {
+                if std.sys.Clock.now() >= deadline { break }
+            },
+            .Err(io_err) if is_efbig_io(io_err) => {
+                if std.sys.Clock.now() >= deadline { break }
+            },
             .Err(_) => { s.stderr_eof = true; break },
         }
     }
@@ -1218,7 +1287,8 @@ priv fn AcpSession.drain_stderr_nonblocking(mut s: AcpSession) needs { std.sys.P
     let scratch = std.bytes.Bytes.new()
     let child_opt = std.mem.replace(mut s.child, .None)
     if move child_opt is .Some(c) {
-        loop {
+        let chunks: u64 = 0
+        while chunks < STDERR_DRAIN_MAX_CHUNKS {
             scratch.clear()
             let r: Result<u64, std.sys.IoError> = try {
                 .Ok(c.read_stderr_within(mut scratch, 0u64)?)
@@ -1227,7 +1297,10 @@ priv fn AcpSession.drain_stderr_nonblocking(mut s: AcpSession) needs { std.sys.P
             }
             match r {
                 .Ok(0) => { s.stderr_eof = true; break },
-                .Ok(_) => append_stderr_tail(mut s.stderr_tail, scratch.view_of()),
+                .Ok(_) => {
+                    append_stderr_tail(mut s.stderr_tail, scratch.view_of())
+                    chunks += 1
+                },
                 .Err(_) => break,
             }
         }
@@ -1287,6 +1360,7 @@ priv fn AcpSession.read_bounded_line_until(
     deadline_opt: Option<u64>,
 ) -> LineRead needs { std.sys.Process, std.sys.Clock } fails { AcpError } {
     let max_bytes = s.limits.max_message_bytes
+    let nonblock_reads: u64 = 0
     loop {
         let buf_view = s.stdout_buf.view_of()
         if std.bytes.find_byte_opt(buf_view, '\n') is .Some(nl_pos) {
@@ -1305,15 +1379,22 @@ priv fn AcpSession.read_bounded_line_until(
             s.stdout_buf.clear()
             fail AcpError.MessageTooLarge { actual, max: max_bytes }
         }
+        if deadline_opt is .Some(0u64) && nonblock_reads >= 16u64 {
+            return .TimedOut
+        }
 
         let wait_ns: u64 = match deadline_opt {
-            .Some(0u64) => 0u64,
+            .Some(0u64) => {
+                nonblock_reads += 1
+                0u64
+            },
             .Some(dl) => {
                 let now = std.sys.Clock.now()
                 if now >= dl { return .TimedOut }
-                dl - now
+                let rem = dl - now
+                if rem < STDOUT_POLL_SLICE_NS { rem } else { STDOUT_POLL_SLICE_NS }
             },
-            .None => 50_000_000u64,
+            .None => STDOUT_POLL_SLICE_NS,
         }
 
         let child_opt = std.mem.replace(mut s.child, .None)
@@ -1350,7 +1431,22 @@ priv fn AcpSession.read_bounded_line_until(
             },
             .Ok(_) => continue,
             .Err(io_err) if io_err.kind == .TimedOut => {
-                if deadline_opt.is_some() { return .TimedOut }
+                match deadline_opt {
+                    .Some(0u64) => return .TimedOut,
+                    .Some(dl) => if std.sys.Clock.now() >= dl { return .TimedOut },
+                    .None => (),
+                }
+                continue
+            },
+            .Err(io_err) if is_efbig_io(io_err) => {
+                // `IoChild.read_stdout_within` only raises `EFBIG` when its sibling stderr
+                // buffer hits `MAX_CAPTURE_BYTES`; `drain_stderr_nonblocking` above already
+                // emptied that buffer into our 4 KiB tail, so keep the healthy session alive.
+                match deadline_opt {
+                    .Some(0u64) => return .TimedOut,
+                    .Some(dl) => if std.sys.Clock.now() >= dl { return .TimedOut },
+                    .None => (),
+                }
                 continue
             },
             .Err(io_err) => fail io_error_to_acp("<acp-stdout>", io_err),

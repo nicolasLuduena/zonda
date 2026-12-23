@@ -203,3 +203,51 @@ test "mcp_http_headers_use_acp_array_schema_and_validation_enforces_safety" {
     }
     assert (try validate_mcp_server_config(bad_wrapper)) is .Err(.InvalidProfile { field: "mcp_server.command", .. })
 }
+
+test "extract_rpc_error_treats_null_error_field_as_rpc_error" {
+    let null_err = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":null}")?
+    assert extract_rpc_error(null_err) == .Some(AcpError.RpcError {
+        code: -32000,
+        message: "unknown ACP error",
+    })
+
+    let empty_obj_err = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{}}")?
+    assert extract_rpc_error(empty_obj_err) == .Some(AcpError.RpcError {
+        code: -32000,
+        message: "unknown ACP error",
+    })
+
+    let structured_err = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad params\"}}")?
+    assert extract_rpc_error(structured_err) == .Some(AcpError.RpcError {
+        code: -32602,
+        message: "bad params",
+    })
+
+    let ok_resp = std.json.Value.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}")?
+    assert extract_rpc_error(ok_resp).is_none()
+}
+
+test "find_program_in_path_list_searches_explicit_override_path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-a2-pathlist")?
+        defer tmp.close_quiet()
+
+        let dir1 = tmp.join("d1")?
+        let dir2 = tmp.join("d2")?
+        std.sys.Fs.make_dir_all(dir1)?
+        std.sys.Fs.make_dir_all(dir2)?
+
+        let nonexec = std.path.join(dir1, "tool")
+        std.sys.write_text(nonexec, "#!/bin/sh\necho d1\n")?
+        let exec_bin = std.path.join(dir2, "tool")
+        std.sys.write_text(exec_bin, "#!/bin/sh\necho d2\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        chmod_cmd.args = ["+x", exec_bin.clone()]
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        // Prefers executable entry in dir2 over non-executable file in dir1.
+        assert find_program_in_path_list("tool", "$dir1:$dir2") == .Some(exec_bin)
+        // Missing binary returns .None even if it exists on system PATH.
+        assert find_program_in_path_list("sh", dir1).is_none()
+    }
+}
