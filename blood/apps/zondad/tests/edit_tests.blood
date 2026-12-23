@@ -14,7 +14,7 @@ fn timed_project(root: str, name: str) -> str needs { std.sys.Fs } fails { EditE
 
 const SPLIT: str = "{\"label\":\"Split\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"clip-a\",\"split_at\":705600000,\"new_clip_id\":\"clip-b\"}]}"
 
-/// Replaces the whole project with what it is, which only the Rust daemon can do so far.
+/// Replaces the whole project with what it is via `restore_document`.
 fn replacing(folder: str) -> str needs { std.sys.Fs } fails { EditError } {
     let project = try { zonda.doc.load_project_dir(folder)?.to_json_pretty()? } catch { e => fail EditError.Doc(e) }
     "{\"label\":\"Replace\",\"commands\":[{\"type\":\"restore_document\",\"document\":${project}}]}"
@@ -87,16 +87,15 @@ test "an edit changes the files, the session and the event alike, and undo and r
     }
 }
 
-test "what the engine lacks is left to the Rust daemon with nothing changed" {
+test "restore_document transaction is applied natively in Blood" {
     provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
-        let td = std.test.TempDir.with_prefix("zondad_edit_unsupported_")?
+        let td = std.test.TempDir.with_prefix("zondad_edit_restore_doc_")?
         defer std.test.TempDir.close_quiet(move td)
-        let folder = timed_project(td.path(), "unsupported")?
+        let folder = timed_project(td.path(), "restore_doc")?
         let d = desk_for(folder)?
-        let before = project_hashes(folder)?
-        let refused = try d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${replacing(folder)?}}")
-        assert refused is .Err(.NotOurs { .. })
-        assert project_hashes(folder)? == before && !d.news.wrote && d.is_as_blood_left_it()
+        let (reply, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${replacing(folder)?}}")?
+        assert reply.status == 200 && reply.body.contains("\"revision\":1")
+        assert d.news.wrote && d.is_as_blood_left_it()
     }
 }
 
@@ -141,7 +140,7 @@ test "opening a project refuses links and folders without a project" {
     }
 }
 
-test "a snapshot is kept and listed, and going back to it is left to the Rust daemon" {
+test "a snapshot is kept, listed, and restored natively in Blood" {
     provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
         let td = std.test.TempDir.with_prefix("zondad_edit_snap_")?
         defer std.test.TempDir.close_quiet(move td)
@@ -152,9 +151,12 @@ test "a snapshot is kept and listed, and going back to it is left to the Rust da
         let before = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
         let (listed, _) = d.told("/v1/projects/snapshots/list", "{\"project_dir\":${quoted(folder)}}")?
         assert listed.body.contains("\"label\":\"before\",\"kind\":\"named\"")
-        // The engine cannot restore yet, so the Rust daemon does it; a snapshot nobody has is ours to refuse.
-        let restore = try d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(before)}}")
-        assert restore is .Err(.NotOurs { .. })
+        let (edited, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${SPLIT}}")?
+        assert edited.status == 200 && edited.body.contains("\"revision\":1")
+        let (restored, _) = d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(before)}}")?
+        assert restored.status == 200 && restored.body.contains("\"revision\":2")
+        let (after, _) = d.told("/v1/projects/snapshot", "{\"project_dir\":${quoted(folder)}}")?
+        assert !after.body.contains("\"clip-b\"")
         let missing = try d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":\"${before}0\"}")
         assert missing is .Err(e) && !(e is .NotOurs { .. })
         assert d.is_as_blood_left_it()
