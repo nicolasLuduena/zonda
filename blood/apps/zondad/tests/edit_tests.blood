@@ -13,7 +13,12 @@ fn timed_project(root: str, name: str) -> str needs { std.sys.Fs } fails { EditE
 }
 
 const SPLIT: str = "{\"label\":\"Split\",\"commands\":[{\"type\":\"split_clip\",\"composition_id\":\"c\",\"track_id\":\"t\",\"clip_id\":\"clip-a\",\"split_at\":705600000,\"new_clip_id\":\"clip-b\"}]}"
-const REMOVE: str = "{\"label\":\"Remove\",\"commands\":[{\"type\":\"remove_composition\",\"composition_id\":\"c\"}]}"
+
+/// Replaces the whole project with what it is, which only the Rust daemon can do so far.
+fn replacing(folder: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let project = try { zonda.doc.load_project_dir(folder)?.to_json_pretty()? } catch { e => fail EditError.Doc(e) }
+    "{\"label\":\"Replace\",\"commands\":[{\"type\":\"restore_document\",\"document\":${project}}]}"
+}
 
 fn posted(path: str, body: str) -> Request {
     let bytes = std.bytes.Bytes.new()
@@ -89,7 +94,7 @@ test "what the engine lacks is left to the Rust daemon with nothing changed" {
         let folder = timed_project(td.path(), "unsupported")?
         let d = desk_for(folder)?
         let before = project_hashes(folder)?
-        let refused = try d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${REMOVE}}")
+        let refused = try d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${replacing(folder)?}}")
         assert refused is .Err(.NotOurs { .. })
         assert project_hashes(folder)? == before && !d.news.wrote && d.is_as_blood_left_it()
     }
@@ -110,7 +115,7 @@ test "a request body is read as strictly as in Rust" {
         assert read is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(words)
     }
     let deep = try read_edit_body(std.bytes.of_str("{\"path\":${"[".repeat(80)}${"]".repeat(80)}}"), ["path"], [])
-    assert deep is .Err(.Proto(.NestingTooDeep { .. }))
+    assert deep is .Err(e) && e.to_reply().status == 400 && e.to_reply().body == "{\"error\":\"JSON nesting depth exceeds maximum allowed depth of 64\"}"
     let empty = try read_edit_body(b"{\"project_dir\":\"/a\",\"transaction\":{\"label\":\"x\",\"commands\":[]}}", ["project_dir", "transaction"], [])
     assert empty is .Err(e) && e.to_reply().body.contains("transaction must contain at least one command")
 }
@@ -136,7 +141,7 @@ test "opening a project refuses links and folders without a project" {
     }
 }
 
-test "a snapshot is kept, listed, and after an agent's turn compared with the one before" {
+test "a snapshot is kept and listed, and going back to it is left to the Rust daemon" {
     provide { Machine, std.tasks.PoolTasks } {
         let td = std.test.TempDir.with_prefix("zondad_edit_snap_")?
         defer std.test.TempDir.close_quiet(move td)
@@ -145,17 +150,8 @@ test "a snapshot is kept, listed, and after an agent's turn compared with the on
         let (made, none) = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(folder)},\"label\":\"before\"}")?
         assert made.status == 200 && none is .None
         let before = zonda.snapshots.list_snapshots(folder)?[0].snapshot_id.clone()
-        let turn = AgentTurn { thread: "chat-1", id: "turn-1", before: before.clone() }
-        let .Some(s) = d.session else { fail not_open() }
-        // A turn that changed nothing leaves nothing behind.
-        assert s.after_turn(turn, NOW)? is .None
-        let _ = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":${SPLIT}}")?
-        let .Some(after) = d.session else { fail not_open() }
-        let .Some((link, summary)) = after.after_turn(turn, NOW)? else { fail Failure { message: "no link" } }
-        assert link.pre_snapshot_id == before && link.pre_revision == 0 && link.post_revision == 1
-        assert !summary.is_empty()
         let (listed, _) = d.told("/v1/projects/snapshots/list", "{\"project_dir\":${quoted(folder)}}")?
-        assert listed.body.contains("\"label\":\"AI turn chat-1 (turn-1): post-turn\",\"kind\":\"auto\"")
+        assert listed.body.contains("\"label\":\"before\",\"kind\":\"named\"")
         // The engine cannot restore yet, so the Rust daemon does it; a snapshot nobody has is ours to refuse.
         let restore = try d.told("/v1/projects/snapshots/restore", "{\"project_dir\":${quoted(folder)},\"snapshot_id\":${quoted(before)}}")
         assert restore is .Err(.NotOurs { .. })
@@ -165,17 +161,104 @@ test "a snapshot is kept, listed, and after an agent's turn compared with the on
     }
 }
 
-test "the files of an import that fails are told apart from the ones that were there" {
-    provide { std.sys.Host } {
-        let td = std.test.TempDir.with_prefix("zondad_edit_assets_")?
+/// The words of transcript `tr` as the session has them, or `""`.
+fn heard(mut d: Desk) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let (reply, _) = d.told("/v1/projects/transcript/doc", "{\"project_dir\":${quoted(d.project)},\"transcript_id\":\"tr\"}")?
+    let words: Vec<str> = []
+    for word in ["one", "two", "three"] { if reply.body.contains("\"text\":\"${word}\"") { words.push(word.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// The transcripts in a Time Travel Snapshot taken now.
+fn kept_transcripts(mut d: Desk) -> Map<str, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let _ = d.told("/v1/projects/snapshots/create", "{\"project_dir\":${quoted(d.project)},\"label\":\"now\"}")?
+    try {
+        let newest = zonda.snapshots.list_snapshots(d.project)?[0].snapshot_id.clone()
+        zonda.snapshots.load_snapshot(d.project, newest, zonda.snapshots.ParseLimits.default())?.transcript_docs
+    } catch { e => fail EditError.Snapshot(e) }
+}
+
+test "a transcript follows every edit: registered, cut, undone and done again" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_transcript_")?
         defer std.test.TempDir.close_quiet(move td)
-        assert asset_files(td.path()) == []
-        let assets = std.path.join(std.sys.Fs.resolve(td.path())?, "assets")
-        std.sys.Fs.make_dir_all(assets)?
-        std.sys.write_text(std.path.join(assets, "b.png"), "b")?
-        std.sys.Fs.symlink(std.path.join(assets, "b.png"), std.path.join(assets, "a.png"))?
-        assert asset_files(std.sys.Fs.resolve(td.path())?) == ["${assets}/a.png", "${assets}/b.png"]
+        let folder = timed_project(td.path(), "transcript")?
+        let third: i64 = 235_200_000
+        let words: Vec<zonda.doc.TranscriptWord> = []
+        for text in ["one", "two", "three"] {
+            let at = words.len().to_i64() * third
+            words.push(zonda.doc.TranscriptWord { index: words.len().to_u32(), text: text.clone(), start: zonda.time.Ticks.new(at), end: zonda.time.Ticks.new(at + third) })
+        }
+        let doc = zonda.doc.TranscriptDocument { schema_version: 1, id: "tr", language: "en", words }
+        let d = desk_for(folder)?
+        assert heard(mut d)? == ""
+
+        let asset = zonda.doc.save_transcript_asset(folder, doc, .None)?
+        let w = std.json.Writer.new()
+        zonda.doc.write_transcript_asset(asset, mut w)
+        let (added, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":{\"label\":\"Register\",\"commands\":[{\"type\":\"register_transcript\",\"transcript\":${w.finish()}}]}}")?
+        assert added.status == 200
+        assert heard(mut d)? == "one two three"
+        assert kept_transcripts(mut d)?.get_cloned("tr") == .Some(doc.to_json_pretty()?)
+
+        let cut = "{\"type\":\"transcript_cut\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":1,\"end_index\":1}]}"
+        let (cutting, _) = d.told("/v1/projects/tx", "{\"project_dir\":${quoted(folder)},\"transaction\":{\"label\":\"Cut\",\"commands\":[${cut}]}}")?
+        assert cutting.status == 200
+        assert heard(mut d)? == "one three"
+        assert kept_transcripts(mut d)?.get_cloned("tr") is .Some(text) && !text.contains("two")
+
+        let one = "{\"project_dir\":${quoted(folder)}}"
+        for (path, words) in [
+            ("/v1/projects/undo", "one two three"), ("/v1/projects/undo", ""),
+            ("/v1/projects/redo", "one two three"), ("/v1/projects/redo", "one three"),
+        ] {
+            let _ = d.told(path, one)?
+            assert heard(mut d)? == words
+            assert kept_transcripts(mut d)?.contains("tr") == (words != "")
+            // A session that starts afresh knows the same.
+            let fresh = desk_for(folder)?
+            assert heard(mut fresh)? == words
+        }
     }
+}
+
+test "a pipe in place of .gitignore is refused and not waited for" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_edit_pipe_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cmd = std.sys.command("/usr/bin/mkfifo")
+        std.sys.arg(mut cmd, std.path.join(td.path(), ".gitignore"))
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let made = try init_project(td.path(), "Piped", NOW)
+        assert made is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains("expected a regular file at ")
+        assert !(std.sys.Fs.exists(std.path.join(td.path(), "zonda.json"))?)
+    }
+}
+
+test "only a tool that changes the list of projects is counted as changing it" {
+    for (body, lists) in [
+        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"create_project\",\"arguments\":{\"name\":\"x\"}}}", true),
+        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"delete_project\"}}", true),
+        ("{\"method\":\"tools/call\",\"params\":{\"name\":\"dispatch_transaction\"}}", false),
+        ("{\"method\":\"tools/list\"}", false),
+        ("[{\"method\":\"tools/list\"}]", true),
+    ] { assert posted(MCP_PATH, body).lists_project() == lists }
+    assert posted("/v1/projects/new", "{}").lists_project() && !posted("/v1/plugins/reload", "{}").lists_project()
+}
+
+test "before a request that may touch any project, the Rust daemon is told of all that Blood changed" {
+    let e = Edits {}
+    e.keep("/a", Standing { ahead: true, rust_has_it: true })
+    e.keep("/b", Standing { rust_has_it: true })
+    e.keep("/c", Standing { ahead: true, rust_has_it: true })
+    e.keep("/d", Standing { ahead: true })
+    assert e.outdated("/b", false) == []
+    assert e.outdated("/a", false) == ["/a"]
+    assert e.outdated("", false) == []
+    assert e.outdated("", true) == ["/a", "/c"]
+    // It opens `/d` as the files are.
+    assert e.standings.get_view("/d") is .Some(d) && !d.ahead
 }
 
 test "a running media job is seen, and an answer that makes no sense counts as one" {

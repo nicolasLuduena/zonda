@@ -1,5 +1,7 @@
 """What a project must contain after a list of edits, worked out without either daemon."""
 
+import copy
+import hashlib
 import json
 import os
 
@@ -41,7 +43,13 @@ def write_project(folder, project):
     os.replace(beside, os.path.join(folder, "zonda.json"))
 
 
-# The commands. Blood's engine has the first three; the others are Rust's alone.
+def read_project(folder):
+    with open(os.path.join(folder, "zonda.json")) as f:
+        return json.load(f)
+
+
+# The commands. Blood's engine has all but `replace` and `reload`, which wait for `zonda.engine` to restore
+# snapshots. A transaction with one of those goes to the Rust daemon whole.
 
 def split(track, clip, at, new):
     return {"type": "split_clip", "composition_id": "c", "track_id": track, "clip_id": clip, "split_at": at, "new_clip_id": new}
@@ -68,6 +76,39 @@ def forget(name):
     return {"type": "delete_variable", "variable_id": name}
 
 
+def replace(project, **variables):
+    """Puts `project` in place of the whole document, with `variables` set in it."""
+    project = copy.deepcopy(project)
+    for name, value in variables.items():
+        project.setdefault("variables", {})[name] = {"id": name, "value": {"type": "string", "value": value}}
+    return {"type": "restore_document", "document": project}
+
+
+def reload():
+    """Forgets a transcript that nobody has: it changes nothing, and is as small as a command gets."""
+    return {"type": "restore_transcript_docs", "transcripts": {"nobody": None}}
+
+
+def add_transcript(folder, words):
+    """Writes the transcript `tr` as a transcription does, one second per word, and answers the command
+    that puts it in the project."""
+    doc = {"schema_version": 1, "id": "tr", "source_media_id": "m", "language": "en",
+           "words": [{"index": i, "text": w, "start": i * SECOND, "end": (i + 1) * SECOND} for i, w in enumerate(words)]}
+    text = (json.dumps(doc, indent=2) + "\n").encode()
+    path = "assets/transcripts/tr.json"
+    os.makedirs(os.path.join(folder, "assets/transcripts"), exist_ok=True)
+    with open(os.path.join(folder, path), "wb") as f:
+        f.write(text)
+    return {"type": "register_transcript", "transcript": {
+        "id": "tr", "source_media_id": "m", "language": "en", "asset_path": path, "sha256": hashlib.sha256(text).hexdigest(),
+        "size_bytes": len(text), "word_count": len(words), "duration": len(words) * SECOND}}
+
+
+def cut_word(n):
+    return {"type": "transcript_cut", "composition_id": "c", "transcript_id": "tr", "mode": "delete_spans",
+            "spans": [{"kind": "words", "start_index": n, "end_index": n}]}
+
+
 def essence(project):
     """The parts of a project that the commands above can change."""
     tracks = project["compositions"]["c"]["body"]["timeline"]["tracks"]
@@ -88,6 +129,11 @@ def after(state, commands):
             variables[name] = (c["variable"] if kind == "define_variable" else c)["value"]["value"]
         elif kind == "delete_variable":
             del variables[c["variable_id"]]
+        elif kind == "restore_document":
+            state = essence(c["document"])
+            variables = state["variables"]
+        elif kind == "restore_transcript_docs":
+            pass
         else:
             clips = state["clips"][c["track_id"]] = dict(state["clips"][c["track_id"]])
             start, duration, source = clips[c["clip_id"]]

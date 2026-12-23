@@ -1,5 +1,6 @@
 /// One open project as the daemon keeps it in memory: `ProjectSession` of
-/// `crates/zondad/src/server.rs`, with the Copy Docs and transcripts that Rust's engine holds.
+/// `crates/zondad/src/server.rs`. The store has the Copy Docs and transcripts, so they follow every
+/// edit; a copy of them here would not.
 namespace zondad
 
 /// What a project's files looked like when they were last read or written.
@@ -12,8 +13,6 @@ pub struct Hashes {
 
 pub struct Session {
     store: zonda.engine.ProjectStore,
-    copy_docs: Map<str, str>,
-    transcripts: Map<str, zonda.doc.TranscriptDocument>,
     seen: Hashes,
 }
 
@@ -44,7 +43,7 @@ fn hash_project(folder: str) -> Hashes needs { std.sys.Fs } fails { zonda.doc.Do
     }
     let docs = zonda.doc.read_copy_docs(folder)?
     let all = std.bytes.Bytes.new()
-    for name in sorted_names(docs) {
+    for name in zonda.doc.sorted_keys(docs) {
         let content = docs.get_cloned(name) ?? ""
         all.push_str(name)
         all.push_byte(0)
@@ -54,85 +53,35 @@ fn hash_project(folder: str) -> Hashes needs { std.sys.Fs } fails { zonda.doc.Do
     Hashes { doc, history, copy_docs: zonda.doc.sha256_bytes(all.view_of()) }
 }
 
-fn sorted_names(m: Map<str, str>) -> Vec<str> {
-    let names: Vec<str> = []
-    let keys = m.keys_view()
-    for i in 0..keys.len { names.push(keys[i].clone()) }
-    names.sort()
-    names
-}
-
 /// Reads the project in `folder`, a canonical path.
 pub fn Session.open(folder: str) -> Session needs { std.sys.Fs } fails { EditError } {
     let store = try { zonda.engine.ProjectStore.open(folder)? } catch { e => fail engine_failure(move e) }
-    let project = store.project()
-    let (copy_docs, transcripts) = try {
-        (attached_copy_docs(folder, project)?, registered_transcripts(folder, project)?)
-    } catch { e => fail EditError.Doc(e) }
-    Session { store: move store, copy_docs, transcripts, seen: project_hashes(folder)? }
+    Session { store: move store, seen: project_hashes(folder)? }
 }
 
-/// Brings the session in line with the files Blood just wrote.
-fn Session.wrote(mut s: Session) needs { std.sys.Fs } fails { EditError } {
-    let folder = s.store.project_dir()
-    let now = project_hashes(folder)?
-    if now.copy_docs != s.seen.copy_docs {
-        s.copy_docs = try { attached_copy_docs(folder, s.store.project())? } catch { e => fail EditError.Doc(e) }
-    }
-    s.seen = now
-}
+/// Takes the files as they are now, which Blood just wrote, for the session's own.
+fn Session.wrote(mut s: Session) needs { std.sys.Fs } fails { EditError } { s.seen = project_hashes(s.store.project_dir())? }
 
-fn attached_copy_docs(folder: str, project: zonda.doc.Project) -> Map<str, str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
-    let docs = zonda.doc.read_copy_docs(folder)?
-    let ids = project.deliverables.keys_view()
-    for i in 0..ids.len {
-        let .Some(deliverable) = project.deliverables.get_cloned(ids[i]) else { continue }
-        for doc in deliverable.copy_docs { docs.insert(doc.path.clone(), zonda.doc.read_copy_doc(folder, doc.path)?) }
-    }
-    docs
-}
-
-/// The project's transcripts that are on disk and are what `zonda.json` says. A missing or damaged
-/// one does not keep the project closed, but a path out of the project does.
-fn registered_transcripts(folder: str, project: zonda.doc.Project) -> Map<str, zonda.doc.TranscriptDocument> needs { std.sys.Fs } fails { zonda.doc.DocError } {
-    let found = Map.new<str, zonda.doc.TranscriptDocument>()
-    let ids = project.transcripts.keys_view()
-    for i in 0..ids.len {
-        let .Some(asset) = project.transcripts.get_cloned(ids[i]) else { continue }
-        let read = try zonda.doc.load_transcript_asset(folder, asset.asset_path)
-        match move read {
-            .Ok(doc) => if transcript_is(doc, asset) { found.insert(ids[i].clone(), doc) },
-            .Err(.PathTraversal { path }) => fail zonda.doc.DocError.PathTraversal { path },
-            .Err(_) => (),
-        }
-    }
-    found
-}
-
-/// Whether `doc` is the transcript that `asset` describes (`transcript_doc_matches_asset`).
-fn transcript_is(doc: zonda.doc.TranscriptDocument, asset: zonda.doc.TranscriptAsset) -> bool {
-    if doc.id != asset.id || doc.language != asset.language { return false }
-    if doc.words.len() != asset.word_count.to_u64() || doc.duration() != asset.duration { return false }
-    let text = doc.to_json_pretty() ?? return false
-    zonda.doc.sha256_bytes(std.bytes.of_str(text)) == asset.sha256
+/// The loaded transcripts as the texts of their files.
+fn Session.transcript_texts(s: Session) -> Map<str, str> fails { zonda.doc.DocError } {
+    let texts = Map.new<str, str>()
+    let docs = s.store.transcript_docs()
+    for id in zonda.doc.sorted_keys(docs) { if docs.get_view(id) is .Some(doc) { texts.insert(id.clone(), doc.to_json_pretty()?) } }
+    texts
 }
 
 /// The transcripts a Time Travel Snapshot keeps: those of the session, and those that have
 /// appeared on disk since (`collect_snapshot_transcript_docs`).
 fn Session.snapshot_transcripts(s: Session) -> Map<str, str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
     let project = s.store.project()
-    let texts = Map.new<str, str>()
-    let held = s.transcripts.keys_view()
-    for i in 0..held.len {
-        if s.transcripts.get_cloned(held[i]) is .Some(doc) { texts.insert(held[i].clone(), doc.to_json_pretty()?) }
-    }
+    let texts = s.transcript_texts()?
     let ids = project.transcripts.keys_view()
     for i in 0..ids.len {
         if texts.contains(ids[i]) { continue }
         let .Some(asset) = project.transcripts.get_cloned(ids[i]) else { continue }
         let read = try zonda.doc.load_transcript_asset(s.store.project_dir(), asset.asset_path)
         match move read {
-            .Ok(doc) => if transcript_is(doc, asset) { texts.insert(ids[i].clone(), doc.to_json_pretty()?) },
+            .Ok(doc) => if zonda.engine.transcript_doc_matches_asset(doc, asset) { texts.insert(ids[i].clone(), doc.to_json_pretty()?) },
             .Err(.Io { kind: "NotFound", .. }) => (),
             .Err(e) => fail e,
         }
@@ -150,7 +99,7 @@ pub fn Session.snapshot(
     let (project, transcripts) = try { (s.store.project().to_json_pretty()?, s.snapshot_transcripts()?) } catch { e => fail EditError.Doc(e) }
     try {
         zonda.snapshots.create_snapshot(
-            s.store.project_dir(), project, s.copy_docs, transcripts, s.store.revision(), label, kind, now, zonda.snapshots.ParseLimits.default(),
+            s.store.project_dir(), project, s.store.copy_docs(), transcripts, s.store.revision(), label, kind, now, zonda.snapshots.ParseLimits.default(),
         )?
     } catch { e => fail EditError.Snapshot(e) }
 }
@@ -158,15 +107,9 @@ pub fn Session.snapshot(
 /// Goes back to snapshot `id` as one more edit, which can be undone.
 pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let limits = zonda.snapshots.ParseLimits.default()
-    let texts = Map.new<str, str>()
-    let held = s.transcripts.keys_view()
-    for i in 0..held.len {
-        if s.transcripts.get_cloned(held[i]) is .Some(doc) {
-            texts.insert(held[i].clone(), try { doc.to_json_pretty()? } catch { e => fail EditError.Doc(e) })
-        }
-    }
+    let texts = try { s.transcript_texts()? } catch { e => fail EditError.Doc(e) }
     let plan = try {
-        zonda.snapshots.prepare_restore_snapshot(s.store.project_dir(), id, s.copy_docs, texts, limits)?
+        zonda.snapshots.prepare_restore_snapshot(s.store.project_dir(), id, s.store.copy_docs(), texts, limits)?
     } catch { e => fail EditError.Snapshot(e) }
     let tx = try {
         let commands: Vec<zonda.proto.Command> = [zonda.proto.Command.RestoreDocument {
@@ -190,56 +133,4 @@ pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff need
     } catch { e => fail EditError.Doc(e) }
     try { tx.validate()? } catch { e => fail EditError.Proto(e) }
     try { s.store.commit(tx, plan.restored_updated_at)? } catch { e => fail engine_failure(move e) }
-}
-
-/// An agent's turn in a chat, and the snapshot taken before it.
-@derive(Eq, Show)
-struct AgentTurn { thread: str, id: str, before: str }
-
-/// Keeps the state an agent's turn left behind, when the turn changed something, and says what it
-/// changed (`capture_post_turn_snapshot`). A turn whose snapshot fails is still a finished turn,
-/// so a failure here is for the log and not for the chat. Nothing calls it before `chats` is
-/// Blood's: until then the Rust daemon runs the turns and does this itself.
-fn Session.after_turn(
-    s: Session,
-    turn: AgentTurn,
-    now: str,
-) -> Option<(zonda.snapshots.TurnSnapshotLink, zonda.snapshots.TurnDiffSummary)> needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
-    let old = try {
-        let _ = zonda.snapshots.validate_snapshot_id(turn.before)?
-        zonda.snapshots.load_snapshot(s.store.project_dir(), turn.before, zonda.snapshots.ParseLimits.default())?
-    } catch { e => fail EditError.Snapshot(e) }
-    if s.store.revision() <= old.metadata.revision { return .None }
-    let taken = s.snapshot("AI turn ${turn.thread} (${turn.id}): post-turn", .Auto, now)?
-    let link = zonda.snapshots.TurnSnapshotLink {
-        pre_snapshot_id: old.metadata.snapshot_id,
-        post_snapshot_id: taken.snapshot_id,
-        pre_revision: old.metadata.revision,
-        post_revision: taken.revision,
-    }
-    let text = try { s.store.project().to_json_pretty()? } catch { e => fail EditError.Doc(e) }
-    try {
-        link.validate()?
-        .Some((link, zonda.snapshots.compute_turn_diff_summary_json(old.project_json, old.copy_docs, text, s.copy_docs)?))
-    } catch { e => fail EditError.Snapshot(e) }
-}
-
-/// The files in the project's `assets/` folder, under the names they have there and where they
-/// really are, sorted (`snapshot_existing_asset_files`). An import that fails removes only files
-/// that are not among them. Nothing calls it before `media` is Blood's.
-fn asset_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
-    let assets = std.path.join(folder, zonda.doc.ASSETS_DIR_NAME)
-    let entries = std.sys.Fs.list(assets) ?? return []
-    let found = Set.new<str>()
-    for entry in entries {
-        let path = std.path.join(assets, entry.name)
-        let _ = found.insert(path.clone())
-        let real = zonda.doc.canonicalize_existing(path) ?? continue
-        let _ = found.insert(real)
-    }
-    let files: Vec<str> = []
-    let all = found.items_view()
-    for i in 0..all.len { files.push(all[i].clone()) }
-    files.sort()
-    files
 }

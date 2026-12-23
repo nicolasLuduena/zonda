@@ -21,7 +21,10 @@ enum EditResult {
     Answered { who: u64, turn: u64, reply: Reply, change: Option<Change>, news: News },
     /// The request as it was, for the Rust daemon.
     NotOurs { who: u64, turn: u64, request: Request, news: News },
-    HandedOver,
+    /// The Rust daemon has looked, or could not. `expected` says that its notice is about Blood's
+    /// change alone. `changed` is the project's revision when somebody else changed the files
+    /// meanwhile: the notice may have been about that too, and followers must hear of it.
+    HandedOver { expected: bool, changed: Option<u64> },
 }
 
 /// What a worker learned about the project besides the answer.
@@ -33,6 +36,8 @@ struct News {
     reread: bool = false,
     /// Blood may have changed the files.
     wrote: bool = false,
+    /// The Rust daemon has compared the project with its files.
+    touched: bool = false,
 }
 
 /// One edit worker, doing one job after another.
@@ -58,14 +63,16 @@ fn work_edits(
                 }
             }
             .HandOver => {
-                if desk.is_as_blood_left_it() {
+                let ours = desk.is_as_blood_left_it()
+                if ours {
                     // Its notice of our own change is not news for anyone. The loop hears this
                     // before the notice can arrive.
                     let _ = done.send(Done.Expect { project: project.clone(), revision: desk.revision() })
                     waker.wake()
                 }
-                desk.rust.touch(project) ?? ()
-                EditResult.HandedOver
+                let looked = (try desk.rust.touch(project)) is .Ok(_)
+                let still = desk.is_as_blood_left_it()
+                EditResult.HandedOver { expected: ours && looked && still, changed: if ours && !still { .Some(desk.forget()) } else { .None } }
             }
         }
         let Desk { session: kept, .. } = move desk
@@ -83,6 +90,15 @@ fn Desk.is_as_blood_left_it(d: Desk) -> bool needs { std.sys.Fs } {
     let .Some(s) = d.session else { return false }
     let now = project_hashes(d.project) ?? return false
     now == s.seen
+}
+
+/// Lets go of a session whose files somebody else changed, and answers the revision they have now.
+fn Desk.forget(mut d: Desk) -> u64 needs { std.sys.Fs } {
+    let last = d.revision()
+    d.session = .None
+    // The next request reads the project with the care that [[Desk.open]] takes.
+    let now = Session.open(d.project) ?? return last
+    now.store.revision()
 }
 
 /// Opens the project at `path`, or makes sure that the open one is what is on disk
@@ -103,6 +119,7 @@ fn Desk.open(mut d: Desk, path: str, check: bool) needs { std.sys.Clock, std.sys
         let before = project_hashes(d.project)?
         if d.session is .Some(s) && s.seen == before { return }
         d.rust.touch(d.project)?
+        d.news.touched = true
         d.session = .None
         let fresh = Session.open(d.project)?
         if fresh.seen != before { continue }
@@ -148,7 +165,7 @@ fn Desk.answer(
             try { zonda.doc.validate_identifier(id, "transcript_id")? } catch { e => fail EditError.Doc(e) }
             d.open(asked.text("project_dir"), check)?
             let .Some(s) = d.session else { fail not_open() }
-            (transcript_reply(d.project, id, s.transcripts.get_cloned(id)), .None)
+            (transcript_reply(d.project, id, s.store.transcript_doc(id)), .None)
         }
         "/v1/projects/snapshots/list" => {
             d.open(read_edit_body(body, ["project_dir"], [])?.text("project_dir"), check)?

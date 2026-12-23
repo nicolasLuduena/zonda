@@ -14,7 +14,7 @@ import threading
 import time
 
 from daemon import Daemon, Follower, Problem, expect, running
-from model import Model, SECOND, assign, create, define, essence, forget, move, split, trim
+from model import Model, SECOND, assign, create, define, essence, forget, move, reload, replace, split, trim
 
 # What a client may hear when others changed the project since it looked.
 FAIR = ("not found", "already exists", "nothing to undo", "nothing to redo", "overlap", "invalid timeline edit", "exceeds")
@@ -96,11 +96,12 @@ class Run:
         with project.lock:
             project.reads.append((answer["revision"], state))
         self.count("read")
-        return state
+        return answer["project"]
 
 
-def supported(rng, state, track, names):
+def supported(rng, project, track, names):
     """A command for `track` that Blood's engine has, likely to be possible."""
+    state = essence(project)
     clips = sorted(state["clips"][track].items(), key=lambda c: c[1])
     at = rng.randrange(len(clips))
     clip, (start, duration, source) = clips[at]
@@ -115,20 +116,28 @@ def supported(rng, state, track, names):
     return trim(track, clip, start, duration, source)
 
 
-def unsupported(rng, state, mine):
-    """A command that only the Rust daemon has."""
+def variable(rng, project, mine):
+    """A change to one of 12 variables, which Blood's engine has too."""
     name = f"{mine}.{rng.randrange(12)}"
-    if name not in state["variables"]:
+    if name not in essence(project)["variables"]:
         return define(name, str(rng.random()))
     return forget(name) if rng.random() < 0.2 else assign(name, str(rng.random()))
+
+
+def unsupported(rng, project, mine):
+    """Commands that go to the Rust daemon, because it alone has one of them. Now and then that is the whole
+    project as it was read, which undoes what others did since."""
+    if rng.random() < 0.1:
+        return [replace(project, **{f"{mine}.0": str(rng.random())})]
+    return [variable(rng, project, mine), reload()]
 
 
 def editor(run, who, project, seed, track, pause, choose):
     rng, client, names = random.Random(seed), run.client(), iter(range(1, 1 << 40))
     while not run.over.is_set():
-        state = run.read(client, project)
+        seen = run.read(client, project)
         for _ in range(4):
-            tx = run.transaction(who, choose(rng, state, track, names))
+            tx = run.transaction(who, choose(rng, seen, track, names))
             run.post(client, who, project, "/v1/projects/tx", {"transaction": tx}, "tx", tx["commands"], tx["label"])
             time.sleep(rng.random() * pause)
 
@@ -181,9 +190,9 @@ def command_line(run, program, project, seed, track, pause):
     client = run.client()
     folders = ["--runtime-dir", run.daemon.runtime, "--config-dir", run.daemon.config]
     while not run.over.is_set():
-        state = run.read(client, project)
+        seen = run.read(client, project)
         kind = rng.choice(("tx", "tx", "tx", "undo", "redo"))
-        tx = run.transaction(who, [rng.choice((lambda: supported(rng, state, track, names), lambda: unsupported(rng, state, track)))()])
+        tx = run.transaction(who, rng.choice((lambda: [supported(rng, seen, track, names)], lambda: unsupported(rng, seen, track)))())
         words = ["tx", "apply", "--inline", json.dumps(tx)] if kind == "tx" else [kind]
         before = project.acknowledged
         done = subprocess.run([program, *words, "--project", project.folder, "--json", *folders], stdin=subprocess.DEVNULL,
@@ -265,12 +274,12 @@ def soak(args, scratch):
         clients = []
         for n, p in enumerate(projects):
             seed = args.seed * 1000 + n * 100
-            one = lambda rng, state, track, names: [supported(rng, state, track, names)]
+            one = lambda rng, seen, track, names: [supported(rng, seen, track, names)]
             clients += [run.guard(editor, run, "supported", p, seed + i, f"t{i}", 0.05, one) for i in range(3)]
             clients += [run.guard(editor, run, "forwarded", p, seed + 10 + i, f"f{i}", 0.2,
-                                  lambda rng, state, mine, _: [unsupported(rng, state, mine)]) for i in range(2)]
-            clients.append(run.guard(editor, run, "mixed", p, seed + 20, "t3", 0.3, lambda rng, state, track, names:
-                                     [supported(rng, state, track, names), unsupported(rng, state, track)]))
+                                  lambda rng, seen, mine, _: unsupported(rng, seen, mine)) for i in range(2)]
+            clients.append(run.guard(editor, run, "mixed", p, seed + 20, "t3", 0.3, lambda rng, seen, track, names:
+                                     [supported(rng, seen, track, names), variable(rng, seen, track), reload()]))
             clients.append(run.guard(agent, run, "agent", p, seed + 30, "t4", 0.5))
             clients.append(run.guard(historian, run, "history", p, seed + 40, 0.5))
             clients.append(run.guard(traveller, run, "time travel", p, seed + 50, 3))

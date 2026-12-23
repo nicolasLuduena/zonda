@@ -5,15 +5,21 @@ same files ([ADR 0007](../../docs/adr/0007-blood-daemon-proxy.md)). These two pr
 
 ```
 blood/harness/replay/run build-rust                       # zondad-rust and zonda-rust
-cd blood && tools/heavy tools/blood build zondad.main -o out/zondad
+cd blood && tools/blood build zondad.main -o out/zondad
 harness/soak/run check out/zondad .../zondad-rust
 tools/heavy harness/soak/run soak out/zondad .../zondad-rust --minutes 10 --cli .../zonda-rust --cli out/zonda
 ```
 
 `check` takes the same steps with Rust's daemon alone and with Blood's, and compares answers and events byte
 by byte, except for folders, times, snapshot names and packed sizes. Then it stops the Rust daemon with
-`SIGSTOP`: what Blood answers itself still works, and what it passes on waits. It also looks for
-descriptors that the Rust daemon inherited, and kills Blood's daemon to see that nothing stays behind.
+`SIGSTOP`: what Blood answers itself still works, and what it passes on waits. Next, another program changes the
+files just when Blood tells the Rust daemon of an edit: once while that one sleeps, once for longer than Blood waits
+for it, and 60 times at any moment. Followers must hear of every such change. A new project whose `.gitignore`
+is a pipe must be refused at once. It also looks for descriptors that the Rust daemon inherited, and kills
+Blood's daemon to see that nothing stays behind.
+
+What the engine lacks is `restore_document` and `restore_transcript_docs`. Once it has them, `check` says that
+"the engine did what it cannot", and these programs need another way to reach the Rust daemon.
 
 `soak` lets 22 clients edit two projects at once: over HTTP, as an agent, and with each `--cli` in a process
 per edit. Every answered edit is written down with its revisions. In the end these must hold, or it fails:
