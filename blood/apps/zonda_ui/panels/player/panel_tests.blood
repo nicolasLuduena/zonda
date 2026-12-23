@@ -1,0 +1,228 @@
+/// The panel without a daemon: what its controls do, what they say, and what a refresh costs.
+namespace zonda_ui.panels.player
+
+priv const REELS: str = """
+    {"schema_version":1,"title":"Reels","created_at":"2026-12-15T00:00:00Z","updated_at":"2026-12-15T00:00:00Z",
+     "compositions":{
+       "still":{"id":"still","name":"Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Page 1","width":1080,"height":1350,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"layers":[]}]}},
+       "long":{"id":"long","name":"Long","body":{"kind":"timed","timeline":{"width":1920,"height":1080,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":60,"den":1},"duration":2822400000,"tracks":[]}}},
+       "short":{"id":"short","name":"Short","body":{"kind":"timed","timeline":{"width":1080,"height":1920,"background":{"r":0.0,"g":0.0,"b":0.0,"a":1.0},"frame_rate":{"num":30000,"den":1001},"duration":705600000,"tracks":[]}}}},
+     "deliverables":{
+       "a-long":{"id":"a-long","name":"Long","composition_id":"long","format":"mp4","width":1920,"height":1080},
+       "b-short":{"id":"b-short","name":"Short","composition_id":"short","format":"mp4","width":1080,"height":1920},
+       "c-still":{"id":"c-still","name":"Poster","composition_id":"still","format":"png","width":1080,"height":1350}}}
+    """
+
+priv fn seen(dir: str, json: str, revision: u64) -> zonda_ui.Picture fails { zonda.doc.DocError } {
+    let mirror = zonda_ui.Mirror { project_dir: dir.clone(), revision, can_undo: false, project: zonda.doc.Project.from_json_str(json)?, project_json: json.clone() }
+    zonda_ui.Picture { recent: [], mirror: .Some(move mirror), ws_live: true, commands_json: "", enabled_commands: [] }
+}
+
+priv fn stage(launch: zonda_ui.LaunchConfig) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg> fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let s = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: seen("/projects/Reels", REELS, 1)? })
+    s.app.errands.clear()
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn words(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, name: str) -> str fails { probe.Refused } { s.get(name)?.text ?? "" }
+
+test "the transport in both languages" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    assert s.tree().warnings == []
+    s.app.panels.player.at = ms(250)
+    s.scene.invalidate()
+    s.pass(0.1)
+    assert words(mut s, "video-hud-status")? == "PAUSED"
+    assert words(mut s, "video-hud-frame-badge")? == "YUV420P · Frame 0015"
+    assert words(mut s, "video-hud-telemetry")? == "120Hz · 60 fps"
+    assert words(mut s, "video-hud-timecode")? == "00:00:00.250"
+    assert words(mut s, "video-transport-duration")? == "00:00:04.000"
+    assert s.get("btn-transport-play-pause")?.label == .Some("Play")
+    s.play("[{\"key\": \"locale-btn-es\"}]")?
+    assert words(mut s, "video-hud-status")? == "PAUSADO"
+    assert words(mut s, "video-hud-frame-badge")? == "YUV420P · Fotograma 0015"
+    assert words(mut s, "video-hud-telemetry")? == "120Hz · 60 cps"
+    assert s.get("btn-transport-play-pause")?.label == .Some("Reproducir")
+    // A still has none of it.
+    s.app.desk.layout.selection.selected_deliverable_id = .Some("c-still")
+    s.scene.invalidate()
+    s.pass(0.1)
+    for key in ["video-hud-status", "btn-transport-play-pause", "video-playhead-track"] { assert s.tree().find(key) is .None }
+}
+
+test "Space plays and pauses, but not below a drawer" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    s.play("[{\"type\": \"type\", \"text\": \" \"}]")?
+    assert s.app.panels.player.playing && words(mut s, "video-hud-status")? == "PLAYING"
+    assert s.get("btn-transport-play-pause")?.label == .Some("Pause")
+    s.play("[{\"type\": \"type\", \"text\": \" \"}]")?
+    assert !s.app.panels.player.playing
+    s.play("[{\"type\": \"key\", \"name\": \"e\", \"ctrl\": true}, {\"t\": 0.3, \"type\": \"type\", \"text\": \" \"}]")?
+    assert s.app.desk.overlay == .Some(.Export) && !s.app.panels.player.playing
+}
+
+test "reset plays on from the start, dragging the playhead pauses" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    s.app.panels.player.at = ms(1500)
+    s.play("[{\"key\": \"btn-transport-play-pause\"}, {\"t\": 0.2, \"key\": \"btn-transport-reset\"}]")?
+    assert s.app.panels.player.playing && s.app.panels.player.at == zonda.time.ZERO && s.app.panels.player.wish == .Some(zonda.time.ZERO)
+    // From the middle of the track a quarter of it to the right, then far beyond its end.
+    let track = s.get("video-playhead-track")?.rect
+    s.play("[{\"type\": \"drag\", \"key\": \"video-playhead-track\", \"dx\": ${track[2] / 4.0}, \"dur\": 0.1}]")?
+    assert !s.app.panels.player.playing
+    assert (s.app.panels.player.at.value - ms(3000).value).abs() <= ms(8).value
+    s.play("[{\"type\": \"drag\", \"key\": \"video-playhead-track\", \"dx\": 900, \"dur\": 0.1}]")?
+    assert s.app.panels.player.at == ms(4000)
+    s.play("[{\"type\": \"drag\", \"key\": \"video-playhead-track\", \"dx\": -900, \"dur\": 0.1}]")?
+    assert s.app.panels.player.at == zonda.time.ZERO
+}
+
+test "another composition starts anew, an edit keeps the playhead" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst), autoplay: true, start_time_secs: .Some(1.5) })?
+    assert s.app.panels.player.playing && s.app.panels.player.at == ms(1500) && s.app.panels.player.composition == "long"
+    s.app.take_in(.Synced { ours: false, picture: seen("/projects/Reels", REELS, 2)? })
+    assert s.app.panels.player.playing && s.app.panels.player.at == ms(1500)
+    // Now shorter than the place of the playhead.
+    s.app.take_in(.Synced { ours: true, picture: seen("/projects/Reels", REELS.replace("2822400000", "705600000"), 3)? })
+    assert s.app.panels.player.at == ms(1000)
+    s.app.panels.player.playing = false
+    s.app.do_ask(.Projects, .SelectDeliverable(.Some("b-short")))
+    // The start time was for the first one only.
+    assert s.app.panels.player.composition == "short" && s.app.panels.player.playing && s.app.panels.player.at == zonda.time.ZERO
+    s.app.do_ask(.Projects, .SelectDeliverable(.Some("c-still")))
+    assert s.app.panels.player.composition == "" && !s.app.panels.player.playing
+}
+
+test "playing takes the comparison off the canvas" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    s.app.desk.over_canvas = .Some(.Compare)
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"btn-transport-play-pause\"}]")?
+    assert s.app.desk.over_canvas is .None && s.app.panels.player.playing
+}
+
+test "the button for videos is there when something can make them" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    assert s.tree().find("btn-timeline-generate-video") is .None
+    let answer = "{\"media_tools\":[{\"source\":\"global\",\"tool\":{\"kind\":\"video_gen\"}}]}"
+    let out = zonda_ui.Out.new()
+    hear(mut s.app.panels.player, .Answer { tag: TAG_PLUGINS, result: .Ok(answer) }, s.app.desk, mut out)
+    s.scene.invalidate()
+    s.pass(0.1)
+    s.play("[{\"key\": \"btn-timeline-generate-video\"}]")?
+    assert s.app.desk.overlay == .Some(.VideoGen)
+    // A key that was entered does as well as a plugin.
+    let none = State {}
+    let providers = zonda_ui.panels.providers.State {}
+    assert !has_video_generator(none, providers)
+    providers.drawer.secrets = [zonda_ui.panels.providers.SecretMetadata { key: "VIDEO_GEN_API_KEY", present: false, masked_preview: "", updated_at: "" }]
+    assert !has_video_generator(none, providers)
+    providers.drawer.secrets[0].present = true
+    assert has_video_generator(none, providers)
+}
+
+test "the film lies on whole device pixels between the bar and the line below" {
+    let s = stage(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) })?
+    let slot = s.get("canvas-gpu-viewport")?.rect
+    for scale in [1.0f32, 1.25, 1.5, 2.0] {
+        let .Some(p) = film_place(s.app.desk, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, scale, false) else { assert false; return }
+        let (pane_x, _) = canvas_pane(s.app.desk, zonda_ui.WINDOW_W)
+        for edge in [(pane_x + p.x) * scale, (zonda_ui.TOP_BAR_H + p.y) * scale] { assert (edge - edge.round()).abs() < 0.01f32 }
+        assert (p.w * scale - p.px_w.to_f32()).abs() < 0.01f32 && (p.h * scale - p.px_h.to_f32()).abs() < 0.01f32
+        // Never beyond the place that the canvas panel gives it.
+        assert ((pane_x + p.x).to_f64() - slot[0]).abs() < 1.0 && (p.w.to_f64() - slot[2]).abs() < 2.0
+    }
+    assert film_place(s.app.desk, ui.Size { w: zonda_ui.WINDOW_W, h: zonda_ui.WINDOW_H }, 0.0, false) is .None
+}
+
+test "while it plays the window is never built, and looks as if it had been" {
+    provide {
+        ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live
+    } {
+        let td = std.r#test.TempDir.with_prefix("player_refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        save_reel(dir)?
+        // As in a window, with the real clock, but silent.
+        let app = zonda_ui.Shell.new(zonda_ui.LaunchConfig { layout: .Some(.EditorFirst) }, false)?
+        app.panels.player.sound = .Off
+        app.take_in(.Connected { pid: 1u32, port: 2u16, picture: seen(dir, std.sys.Fs.read_text(std.path.join(dir, "zonda.json"))?, 1)? })
+        app.errands.clear()
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "player", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let w = ui.Scene.open<zonda_ui.Msg>(512, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+        let first = refresh(mut app, mut w, mut sh, 1, 600) { app, kind => kind is .Idle && stats(app).drawn == 1 }
+        assert first.done
+        assert find(w.slab.v.decl, "picture") is .Some(_)
+
+        app.panels.player.playing = true
+        w.invalidate()
+        // Waits for the clock to start, and until the buttons, whose label changed its width, have moved.
+        let began = refresh(mut app, mut w, mut sh, 1, 200) { app, _ => app.panels.player.at > ms(300) }
+        assert began.done
+        w.invalidate()
+        let _ = refresh(mut app, mut w, mut sh, 1, 1) { _, _ => true }
+        let on = refresh(mut app, mut w, mut sh, 1, 90) { app, _ => app.panels.player.at > ms(800) }
+        assert on.done
+        assert on.builds == 0 && on.paints > 40
+        assert stats(app).drawn >= 15
+        let .Some(node) = find(w.slab.v.decl, "video-hud-timecode") else { assert false; return }
+        let from = w.slab.v.decl.text_at[node].to_u64()
+        let shown = format_timecode(app.panels.player.at)
+        for i in 0..shown.len() { assert w.slab.v.decl.bytes[from + i] == shown.byte(i) }
+
+        // The same moment, drawn anew.
+        assert sh.screenshot("$dir/moved.png")
+        w.invalidate()
+        let kind = w.step_host(app, mut sh)
+        assert !(kind is .Idle)
+        let _ = follow(mut app.panels.player, app.desk, mut w, mut sh, true)
+        let _ = sh.present(mut w, kind, true)
+        assert sh.screenshot("$dir/built.png")
+        let (moved, built) = (zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/moved.png")?)?, zonda.picture.decode_png_bytes(std.sys.Fs.read("$dir/built.png")?)?)
+        assert moved.pixels == built.pixels
+
+        // Paused, nothing happens any more. Closing leaves the slot empty and the place as it was.
+        app.panels.player.playing = false
+        w.invalidate()
+        let rest = refresh(mut app, mut w, mut sh, 1, 100) { _, kind => kind is .Idle }
+        assert rest.done
+        let at = app.panels.player.at
+        let still = refresh(mut app, mut w, mut sh, 1, 20) { _, _ => false }
+        assert still.builds == 0 && still.paints == 0 && app.panels.player.at == at
+        app.panels.player.close(mut sh)
+        assert app.panels.player.film is .None && app.panels.player.place is .None && app.panels.player.at == at
+        sh.close()
+    }
+}
+
+@derive(Copy)
+struct Refreshed { done: bool = false, builds: u64 = 0, paints: u64 = 0 }
+
+priv fn stats(app: zonda_ui.Shell) -> player.FilmStats { if app.panels.player.film is .Some(f) { f.stats() } else { player.FilmStats {} } }
+
+/// Refreshes at 120 Hz until `enough` or `most` times.
+@inline
+priv fn refresh(mut app: zonda_ui.Shell, mut w: ui.Scene<zonda_ui.Msg>, mut sh: ui.Window, least: u64, most: u64, enough: |zonda_ui.Shell, ui.engine.FrameKind| -> bool) -> Refreshed
+    needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let r = Refreshed {}
+    let due = ui.WindowHost.now_ns()
+    for i in 0..most {
+        due += REFRESH_NS
+        std.sys.Clock.sleep(std.time.nanos(due - std.num.min(due, ui.WindowHost.now_ns())))
+        let now = ui.WindowHost.now_ns()
+        w.input(mut app, ui.Input.Tick { now_ns: now })
+        let kind = app.refresh_window(mut w, mut sh, now)
+        match kind {
+            .Idle => {}
+            .Paint => r.paints += 1
+            _ => r.builds += 1
+        }
+        if i + 1 >= least && enough(app, kind) { r.done = true; break }
+    }
+    r
+}

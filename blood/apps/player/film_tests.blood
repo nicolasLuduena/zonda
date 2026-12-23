@@ -325,7 +325,7 @@ test "every sample that is heard is the one that is exported" {
         let dir = td.path().clone()
         let p = noise(dir)?
         let .Some(want) = mix.mix_audio_plan(dir, p, zonda.doc.eval_audio_plan(p, "noise")?)? else { assert false; return }
-        let (duration, _, sounds) = read_film(p, dir, "noise")?
+        let (duration, _, sounds, _) = read_film(p, dir, "noise", false)?
         defer { Media.mix_close(); Media.decode_close(); Media.sound_close() }
         let length = duration / SAMPLE
         assert want.samples.len() == (length * 2).to_u64()
@@ -492,6 +492,41 @@ test "a lost GPU stops the drawing, not the program, and closing leaves nothing 
         assert f.texture() is .None
         assert f.is_playing()
         f.close(mut sh)
+        sh.close()
+    }
+}
+
+test "a file that could not be played is tried again by a seek, not by playing" {
+    provide {
+        Media, ui.WindowHost, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
+        std.Unsafe, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        let td = std.r#test.TempDir.with_prefix("film_retry")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path().clone()
+        let p = zonda.doc.Project.new("Retry", "2026-12-15T10:00:00Z")?
+        add_media(mut p, dir, "quads", "v1_bt709_quads.mp4", .Video, 128, 96)?
+        add_timed(mut p, "c", 128, 96, 500, [track("v", .Video, [clip("q", "quads", 0, 500, 0, 1, 1)?])])?
+        let file = std.path.join(dir, "assets/v1_bt709_quads.mp4")
+        let good = std.sys.Fs.read(file)?
+        let sh = window()
+        let view = FilmView.whole(128, 96)
+        for gone in [false, true] {
+            if gone { std.sys.Fs.remove_tree(file)? } else { std.sys.write_text(file, "not a film")? }
+            let f = Film.open(p, dir, "c", SLOT, .Off, true)?
+            f.play()
+            for i in 0u64..10 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+            assert f.stats().uploads == 0
+            assert f.position() > ms(0) // the rest plays without it
+            std.sys.Fs.write(file, good)?
+            for i in 10u64..20 { f.pump(p, view, mut sh, START + i * HZ120, HZ120) }
+            assert f.stats().uploads == 0
+            f.pause()
+            f.seek(ms(100))
+            assert f.pump(p, view, mut sh, START, HZ120)
+            assert f.stats().uploads == 1
+            f.close(mut sh)
+        }
         sh.close()
     }
 }

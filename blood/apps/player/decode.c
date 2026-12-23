@@ -308,6 +308,7 @@ static void decode_clip(Lane *l, uint64_t job, const char *path, int64_t from, i
         else { drop(&p); break; }
     }
     if (due.f && ok) offer(l, job, c, due); else drop(&due);
+    if (!any && !lane_gone(l, job)) source_close(s); // another try opens it anew
 }
 
 static void *lane_main(void *arg) {

@@ -5,16 +5,22 @@ namespace zonda_ui
 priv const REST_MS: u64 = 50
 /// The same while an answer is on its way.
 priv const BUSY_MS: u64 = 8
+/// The same while a frame of the film is being decoded.
+priv const LOADING_MS: u64 = 2
 
 pub fn main() -> u8 {
     // The daemon's side reads the environment from another thread, hence the snapshot of it.
     provide {
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        // For the film: its decoders and speaker, the window's GPU, and the renderer's.
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, std.Unsafe
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles
     } {
         for arg in std.os.args() { if arg == "--help" || arg == "-h" { return help() } }
         let plan = try { probe.plan()? } catch { probe.Refused { why } => { std.sys.Stdio.eprintln(why); return 2u8 } }
-        run_shell(plan)
+        let .Some((launch, paths)) = asked(plan) else { return 1u8 }
+        run_playing(plan, launch, paths)
     }
 }
 
@@ -23,54 +29,87 @@ priv fn help() -> u8 needs { std.sys.Stdio } {
     if said is .Ok(_) { 0u8 } else { 1u8 }
 }
 
-/// Runs what the command line asked for.
-pub fn run_shell(plan: probe.Plan) -> u8
-    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+/// What the command line says about the project and the daemon. `.None`: it said why not.
+fn asked(plan: probe.Plan) -> Option<(LaunchConfig, zonda.client.DaemonPaths)> needs { std.sys.Env, std.sys.Stdio } {
     let launch = LaunchConfig.parse(plan.rest)
     let paths = try { zonda.client.DaemonPaths.resolve(launch.runtime_dir, launch.config_dir, launch.projects_dir)? } catch {
-        err => { std.sys.Stdio.eprintln(err.message()); return 1u8 }
+        err => { std.sys.Stdio.eprintln(err.message()); return .None }
     }
-    run_with(plan, launch, paths)
+    .Some((launch, paths))
 }
 
-/// Runs the app with the daemon's side next to it, and ends both.
-fn run_with(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
-    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
-    let app = try { Shell.new(launch, plan.headless)? } catch { err => { std.sys.Stdio.eprintln("the messages can't be read: ${err.message()}"); return 1u8 } }
+/// Runs the app with all it has.
+fn run_playing(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
+    let size = if plan.size is .Some((w, h)) { ui.Size { w, h } } else { ui.Size { w: WINDOW_W, h: WINDOW_H } }
+    beside_daemon(plan.headless, launch, paths) { mut app, orders, news =>
+        if !plan.headless { run_window(mut app, orders, news) } else {
+            probe.run(plan, look_of(app), mut app) { mut app, mut sh, now =>
+                let changed = app.pump(orders, news, mut sh)
+                app.tend_player(mut sh, size, now).redraw || changed
+            }
+        }
+    }
+}
+
+fn look_of(app: Shell) -> probe.Look { probe.Look { title: app.desk.say("app-window-title"), width: WINDOW_W, height: WINDOW_H } }
+
+/// Makes the app and runs `drive` with the daemon's side next to it, then ends both.
+@inline
+fn beside_daemon(headless: bool, launch: LaunchConfig, paths: zonda.client.DaemonPaths, drive: |mut Shell, std.sync.Channel<Request>, std.sync.Channel<News>| -> u8) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
+    let app = try { Shell.new(launch, headless)? } catch { err => { std.sys.Stdio.eprintln("the messages can't be read: ${err.message()}"); return 1u8 } }
     let orders = std.sync.Channel.new<Request>(0)
     defer { std.sync.Channel.release(move orders) }
     let news = std.sync.Channel.new<News>(0)
     defer { std.sync.Channel.release(move news) }
     scope {
         let side = fork { work(orders, news, paths, launch) }
-        let status = if plan.headless {
-            probe.run(plan, probe.Look { title: app.desk.say("app-window-title"), width: WINDOW_W, height: WINDOW_H }, mut app) { mut app, mut sh, _now => app.pump(orders, news, mut sh) }
-        } else {
-            run_window(mut app, orders, news)
-        }
+        let status = drive(mut app, orders, news)
         std.sync.Channel.close(orders)
         std.tasks.Task.join_ok(move side)
         status
     }
 }
 
-priv fn run_window(mut app: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+priv fn run_window(mut app: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>) -> u8
+    needs {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process
+        player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } {
     let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), .Dark, .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
     if !sh.is_open() { std.sys.Stdio.eprintln("zonda: no window could be opened"); return 1u8 }
     defer {
+        app.panels.player.close(mut sh)
         app.panels.canvas.release_image(mut sh)
         sh.close()
     }
     let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
     let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     loop {
-        let wait = if w.wants_frame_now() { 0 } else if app.is_busy() { BUSY_MS } else { REST_MS }
+        // While something plays, `present` waits for the display.
+        let wait = if w.wants_frame_now() || app.panels.player.is_playing() { 0 } else if app.panels.player.is_loading() { LOADING_MS } else if app.is_busy() { BUSY_MS } else { REST_MS }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
         if app.pump_host(orders, news, mut sh) { w.invalidate() }
-        let kind = w.step_host(app, mut sh)
-        let _ = sh.present(mut w, kind, true)
+        let _ = app.refresh_window(mut w, mut sh, ui.WindowHost.now_ns())
         let _ = sh.set_cursor(cursor(app, w))
     }
     0u8
+}
+
+/// One refresh of the window, up to its place on the screen. Returns what it took: `.Idle`, `.Paint` when
+/// only the film and the playhead moved, or a build.
+fn Shell.refresh_window(mut app: Shell, mut w: ui.Scene<Msg>, mut sh: ui.Window, now_ns: u64) -> ui.engine.FrameKind
+    needs { ui.WindowHost, player.Media, ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe, std.sys.Fs, std.sys.Stdio } {
+    let tended = app.tend_player(mut sh, w.vp(), now_ns)
+    if tended.redraw { w.invalidate() }
+    let kind = w.step_host(app, mut sh)
+    let moved = zonda_ui.panels.player.follow(mut app.panels.player, app.desk, mut w, mut sh, !(kind is .Idle))
+    if kind is .Idle && (moved || tended.picture || app.panels.player.is_playing()) { kind = .Paint }
+    let _ = sh.present(mut w, kind, true)
+    kind
 }
