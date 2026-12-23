@@ -1,0 +1,136 @@
+/// One open project as the daemon keeps it in memory: `ProjectSession` of
+/// `crates/zondad/src/server.rs`. The store has the Copy Docs and transcripts, so they follow every
+/// edit; a copy of them here would not.
+namespace zondad
+
+/// What a project's files looked like when they were last read or written.
+@derive(Eq, Show)
+pub struct Hashes {
+    doc: str,
+    history: Option<str>,
+    copy_docs: str,
+}
+
+pub struct Session {
+    store: zonda.engine.ProjectStore,
+    seen: Hashes,
+}
+
+/// Hashes the three things a session is made of (`compute_project_hashes`).
+pub fn project_hashes(folder: str) -> Hashes needs { std.sys.Fs } fails { EditError } {
+    try { hash_project(folder)? } catch {
+        zonda.doc.DocError.Io { path, kind: "NotAFile", .. } => fail EditError.Refused { status: 400, message: "expected a regular file at ${path}" },
+        e => fail EditError.Doc(e),
+    }
+}
+
+fn hash_file(path: str) -> str needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    if !registry_path_is_file(path) { fail zonda.doc.DocError.Io { path: path.clone(), kind: "NotAFile", detail: "" } }
+    zonda.doc.sha256_bytes(zonda.doc.read_bounded_file(path, zonda.doc.ParseLimits.default())?)
+}
+
+fn hash_project(folder: str) -> Hashes needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let found = zonda.doc.verify_existing_child_within_root(folder, zonda.doc.PROJECT_FILE_NAME)?
+    let .Some(doc_path) = found else {
+        fail zonda.doc.DocError.Io { path: std.path.join(folder, zonda.doc.PROJECT_FILE_NAME), kind: "NotFound", detail: "zonda.json not found" }
+    }
+    let doc = hash_file(doc_path)?
+    let history: Option<str> = .None
+    if zonda.doc.verify_existing_child_within_root(folder, zonda.doc.INTERNALS_DIR_NAME)? is .Some(internals) && registry_path_is_dir(internals) {
+        if zonda.doc.verify_existing_child_within_root(internals, zonda.engine.UNDO_HISTORY_FILE_NAME)? is .Some(path) {
+            history = .Some(hash_file(path)?)
+        }
+    }
+    let docs = zonda.doc.read_copy_docs(folder)?
+    let all = std.bytes.Bytes.new()
+    for name in zonda.doc.sorted_keys(docs) {
+        let content = docs.get_cloned(name) ?? ""
+        all.push_str(name)
+        all.push_byte(0)
+        all.push_str(zonda.doc.sha256_bytes(std.bytes.of_str(content)))
+        all.push_str("\n")
+    }
+    Hashes { doc, history, copy_docs: zonda.doc.sha256_bytes(all.view_of()) }
+}
+
+/// Reads the project in `folder`, a canonical path.
+pub fn Session.open(folder: str) -> Session needs { std.sys.Fs } fails { EditError } {
+    let store = try { zonda.engine.ProjectStore.open(folder)? } catch { e => fail engine_failure(move e) }
+    Session { store: move store, seen: project_hashes(folder)? }
+}
+
+/// Takes the files as they are now, which Blood just wrote, for the session's own.
+fn Session.wrote(mut s: Session) needs { std.sys.Fs } fails { EditError } { s.seen = project_hashes(s.store.project_dir())? }
+
+/// The loaded transcripts as the texts of their files.
+fn Session.transcript_texts(s: Session) -> Map<str, str> fails { zonda.doc.DocError } {
+    let texts = Map.new<str, str>()
+    let docs = s.store.transcript_docs()
+    for id in zonda.doc.sorted_keys(docs) { if docs.get_view(id) is .Some(doc) { texts.insert(id.clone(), doc.to_json_pretty()?) } }
+    texts
+}
+
+/// The transcripts a Time Travel Snapshot keeps: those of the session, and those that have
+/// appeared on disk since (`collect_snapshot_transcript_docs`).
+fn Session.snapshot_transcripts(s: Session) -> Map<str, str> needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let project = s.store.project()
+    let texts = s.transcript_texts()?
+    let ids = project.transcripts.keys_view()
+    for i in 0..ids.len {
+        if texts.contains(ids[i]) { continue }
+        let .Some(asset) = project.transcripts.get_cloned(ids[i]) else { continue }
+        let read = try zonda.doc.load_transcript_asset(s.store.project_dir(), asset.asset_path)
+        match move read {
+            .Ok(doc) => if zonda.engine.transcript_doc_matches_asset(doc, asset) { texts.insert(ids[i].clone(), doc.to_json_pretty()?) },
+            .Err(.Io { kind: "NotFound", .. }) => (),
+            .Err(e) => fail e,
+        }
+    }
+    texts
+}
+
+/// Keeps the project as it is now in `.zonda/history.db`.
+pub fn Session.snapshot(
+    s: Session,
+    label: str,
+    kind: zonda.snapshots.SnapshotKind,
+    now: str,
+) -> zonda.snapshots.SnapshotMetadata needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let (project, transcripts) = try { (s.store.project().to_json_pretty()?, s.snapshot_transcripts()?) } catch { e => fail EditError.Doc(e) }
+    try {
+        zonda.snapshots.create_snapshot(
+            s.store.project_dir(), project, s.store.copy_docs(), transcripts, s.store.revision(), label, kind, now, zonda.snapshots.ParseLimits.default(),
+        )?
+    } catch { e => fail EditError.Snapshot(e) }
+}
+
+/// Goes back to snapshot `id` as one more edit, which can be undone.
+pub fn Session.restore(mut s: Session, id: str) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let limits = zonda.snapshots.ParseLimits.default()
+    let texts = try { s.transcript_texts()? } catch { e => fail EditError.Doc(e) }
+    let plan = try {
+        zonda.snapshots.prepare_restore_snapshot(s.store.project_dir(), id, s.store.copy_docs(), texts, limits)?
+    } catch { e => fail EditError.Snapshot(e) }
+    let tx = try {
+        let commands: Vec<zonda.proto.Command> = [zonda.proto.Command.RestoreDocument {
+            document: zonda.doc.Project.from_json_bytes(std.bytes.of_str(plan.loaded.project_json))?,
+            copy_docs: plan.loaded.copy_docs,
+        }]
+        let changed = plan.transcript_updates.keys_view()
+        if changed.len > 0 {
+            let transcripts = Map.new<str, Option<zonda.doc.TranscriptDocument>>()
+            for i in 0..changed.len {
+                let text = plan.transcript_updates.get_cloned(changed[i]) ?? .None
+                let doc: Option<zonda.doc.TranscriptDocument> = match text {
+                    .Some(t) => .Some(zonda.doc.TranscriptDocument.from_json_bytes_with_limits(std.bytes.of_str(t), zonda.doc.ParseLimits.default())?),
+                    .None => .None,
+                }
+                transcripts.insert(changed[i].clone(), doc)
+            }
+            commands.push(zonda.proto.Command.RestoreTranscriptDocs { transcripts })
+        }
+        zonda.proto.Transaction { label: plan.tx_label, commands }
+    } catch { e => fail EditError.Doc(e) }
+    try { tx.validate()? } catch { e => fail EditError.Proto(e) }
+    try { s.store.commit(tx, plan.restored_updated_at)? } catch { e => fail engine_failure(move e) }
+}

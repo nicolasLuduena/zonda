@@ -28,11 +28,12 @@ def check(ok, what, seen=""):
 
 
 class Daemon:
+    host = "127.0.0.1"
     def __init__(self, port, token): self.port, self.token = port, token
 
     def ask(self, method, path, body=None, token=None):
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
-        c.request(method, path, None if body is None else json.dumps(body), {"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json"})
+        c = http.client.HTTPConnection(self.host, self.port, timeout=60)
+        c.request(method, path, None if body is None else json.dumps(body), {"Authorization": f"Bearer {token or self.token}", "Content-Type": "application/json", "Host": f"127.0.0.1:{self.port}"})
         r = c.getresponse()
         text = r.read().decode()
         c.close()
@@ -111,7 +112,7 @@ def main():
             def found(path): return path.exists() and json.loads(path.read_text())
             seen = wait_for("daemon.json", 30, lambda: found(run / "daemon.json"))
             inner = found(run / "rust" / "daemon.json")
-            d, behind = Daemon(seen["port"], seen["token"]), Daemon(inner["port"], inner["token"])
+            d, behind = Daemon(seen["port"], seen["token"]), Daemon(inner["port"], inner["token"]); behind.host = "127.0.0.2"
             d.post("/v1/secrets/set", {"key": "JOB_KEY", "value": KEY + "\n"})
             provenance(d, root, config, pairs)
             agents(d, behind, root, config)

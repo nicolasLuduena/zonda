@@ -148,6 +148,9 @@ enum Done {
     Voice_planned { who: u64, plan: VoicePlan },
     Job_progress { number: u64, value: f32 },
     Job_ended { number: u64, caller: u64 = 0, outcome: JobOutcome, voice_outcome: Option<VoiceOutcome> = .None },
+    /// The Rust daemon is about to notice a change of Blood's.
+    Expect { project: str, revision: u64 },
+    Edited { done: EditDone },
 }
 
 /// Where a client's one request is.
@@ -193,6 +196,13 @@ struct Client {
     agent: str = "",
     /// The project whose queue this request is in, or `""`.
     project: str = "",
+    /// Whether it holds a turn everywhere, and whether it may write.
+    everywhere: bool = false,
+    writes: bool = false,
+    /// How many projects the Rust daemon must look at before it gets this request.
+    handovers: u64 = 0,
+    /// Whether Blood may answer it: it is one of [[edits]].
+    edits: bool = false,
     /// Whether finishing this request should refresh `Front.secret_cache` from disk.
     refreshes_secrets: bool = false,
     /// Whether the upstream HTTP response body must be buffered and scrubbed before returning.
@@ -225,10 +235,14 @@ struct Front {
     secret_cache: SecretCache,
     /// The Rust daemon's port and token.
     port: u16,
+    /// Where it listens.
+    rust: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0),
     token: str,
+    projects_dir: Option<str> = .None,
     clients: Vec<Client>,
     feeds: Vec<Feed>,
     turns: Turns,
+    edits: Edits = Edits {},
     /// Work the main loop gives to the general fast workers after this round.
     jobs: Vec<Job>,
     /// Slow `/v1/chats/agent-status` jobs isolated onto their own worker pool.
@@ -272,8 +286,8 @@ fn receive(fd: i32, mut into: std.bytes.Bytes, max: u64) -> http.Flow needs { st
 fn sockets() -> http.SocketTransport { http.SocketTransport { listener: -1 } }
 
 /// Starts a connection to the Rust daemon: its descriptor, and whether it is already up.
-fn dial(port: u16) -> Option<(i32, bool)> needs { std.sys.Net } {
-    let started = std.sys.Net.connect_start(std.sys.SocketAddr.localhost(port)) ?? return .None
+fn dial(addr: std.sys.SocketAddr) -> Option<(i32, bool)> needs { std.sys.Net } {
+    let started = std.sys.Net.connect_start(addr) ?? return .None
     match move started {
         .Connected { fd } => .Some((std.os.into_raw(move fd), true)),
         .InProgress { fd } => .Some((std.os.into_raw(move fd), false)),
@@ -500,7 +514,7 @@ fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
         .Passed => {
             // The Rust daemon stops its work when a client leaves, so it is told that ours did.
             // If it was writing, the project's turn lasts until it confirms by closing its side.
-            let busy = f.clients[i].project != "" && f.clients[i].up.connected && f.clients[i].up.sent == f.clients[i].up.tx.len()
+            let busy = (f.clients[i].project != "" || f.clients[i].everywhere) && f.clients[i].up.connected && f.clients[i].up.sent == f.clients[i].up.tx.len()
             if !busy { f.end_turn(i); f.free(i); return }
             hang_up(mut f.poller, f.clients[i].fd)
             f.clients[i].fd = -1
@@ -550,6 +564,18 @@ fn Front.all_known_secrets(f: Front) -> Vec<str> {
     zonda.redact.normalize_secret_list(combined)
 }
 
+fn Front.facts(f: Front) -> Facts {
+    Facts {
+        pid: f.pid,
+        stopping: f.stopping,
+        default_config_dir: f.default_config_dir.clone(),
+        config_dir: f.default_config_dir.clone() ?? "",
+        chat_config_dir: f.config_dir.clone(),
+        agents_dir: f.agents_dir.clone(),
+        projects_dir: f.projects_dir.clone(),
+    }
+}
+
 fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
     // From here on the connection is bytes we queue ourselves: the answer may come much later.
     f.clients[i].conn.enter_upgraded()
@@ -563,22 +589,13 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
             if group == "events" { f.subscribe(i, move request); return }
             if group == "local_media_jobs" { f.ask_media_jobs(i, move request); return }
             if group == "voice" { f.ask_voice_synth(i, move request); return }
+            if group == "edits" { f.edit(i, move request); return }
             let queue = queue_for_blood_request(group, request.path)
             let job = Job.Answer {
                 who: f.name(i),
                 group,
                 request: move request,
-                facts: Facts {
-                    pid: f.pid,
-                    stopping: f.stopping,
-                    default_config_dir: f.default_config_dir.clone(),
-                    config_dir: match f.default_config_dir {
-                        .Some(dir) => dir.clone(),
-                        .None => "",
-                    },
-                    chat_config_dir: f.config_dir.clone(),
-                    agents_dir: f.agents_dir.clone(),
-                },
+                facts: f.facts(),
             }
             match queue {
                 .General => f.jobs.push(move job),
@@ -586,17 +603,21 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 .AgentInstall => f.agent_install_jobs.push(move job),
             }
         }
-        .Rust => if group == "mcp" { f.ask_mcp(i, move request) } else { f.hand_over(i, move request) },
+        .Rust => if group == "mcp" { f.ask_mcp(i, move request) } else { f.to_rust(i, move request) },
     }
 }
 
-/// Gives client `i`'s request to the Rust daemon, in the project's queue when it writes.
-fn Front.hand_over(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+/// Sends client `i`'s request to the Rust daemon when its turn comes.
+fn Front.to_rust(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
     let path = request.path.clone()
-    let writes = match find_route(f.lines, path) { .Some(n) => f.lines[n].group.writes(request.method, path), .None => true }
-    let project = if writes { project_of(request.body.view_of()) } else { "" }
+    let project = named_project(request)
+    // Reading takes a turn too: the Rust daemon looks at all of a project's files when it
+    // does, and must not find Blood halfway through a change.
+    f.clients[i].writes = match find_route(f.lines, path) { .Some(n) => f.lines[n].group.writes(request.method, path), .None => true }
+    // A tool may work on another project than the one it names, or on their list.
+    f.clients[i].everywhere = path == MCP_PATH || (project == "" && f.clients[i].writes)
     f.clients[i].refreshes_secrets = path == "/v1/secrets/set" || path == "/v1/secrets/delete"
-    f.clients[i].scrub_response = should_scrub_chat_response(path)
+    f.clients[i].scrub_response = should_scrub_chat_response(path) || f.clients[i].media_project != ""
     f.clients[i].scrub_path = if f.clients[i].scrub_response { path.clone() } else { "" }
     if path == "/v1/chats/start" || f.clients[i].scrub_response {
         f.enqueue_secret_refresh()
@@ -604,13 +625,13 @@ fn Front.hand_over(mut f: Front, i: u64, move request: Request) needs { std.sys.
     if f.clients[i].mcp.changes_answer() { f.clients[i].scrub_response = true }
     if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
     f.clients[i].request = .Some(move request)
-    if project == "" { f.pass_on(i) } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
+    if project == "" { f.place(i, "") } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
 }
 
 /// The same for a request that waited for a worker's answer.
-fn Front.hand_over_waiting(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Front.to_rust_waiting(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
-    f.hand_over(i, move request)
+    f.to_rust(i, move request)
 }
 
 /// A worker finished something for a client, who may be gone by now.
@@ -632,9 +653,8 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Clock, std.sys.
             if f.clients[i].request is .Some(r) && r.path == EVENTS_PATH {
                 f.join_feed(i, .Some(path))
             } else {
-                f.clients[i].project = path.clone()
                 f.guard_delete(i, path)
-                if f.turns.enter(path, who, .Rust) { f.pass_on(i) }
+                f.place(i, path)
             }
             f.settle(i)
         }
@@ -653,22 +673,25 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Clock, std.sys.
         }
         .Job_progress { number, value } => f.job_progressed(number, value),
         .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
+        .Expect { project, revision } => f.expect_notice(project, revision),
+        .Edited { done: ended } => f.edited(move ended),
     }
 }
 
 /// Ends client `i`'s place in its project's queue and starts whoever it held up.
 fn Front.end_turn(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
-    if f.clients[i].project == "" { return }
+    let everywhere = f.clients[i].everywhere
+    if f.clients[i].edits || (f.clients[i].project == "" && !everywhere) { return }
+    f.note_rust_done(i)
+    f.clients[i].everywhere = false
     let project = std.mem.replace(mut f.clients[i].project, "")
-    for who in f.turns.leave(project, f.name(i)) {
-        if f.find(who) is .Some(next) { f.pass_on(next); f.settle(next) }
-    }
+    f.start(if everywhere { f.turns.leave_everywhere(f.name(i)) } else { f.turns.leave(project, f.name(i)) })
 }
 
 /// Sends client `i`'s request to the Rust daemon, on a connection of its own.
 fn Front.pass_on(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
-    let .Some((fd, connected)) = dial(f.port) else { f.unreachable(i); return }
+    let .Some((fd, connected)) = dial(f.rust) else { f.unreachable(i); return }
     let bearer = if f.clients[i].agent != "" { f.clients[i].agent } else { f.token }
     let tx = std.bytes.Bytes.new()
     tx.push_str("${request.method_text} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAuthorization: Bearer ${bearer}\r\nConnection: close\r\nContent-Length: ${request.body.len()}\r\n")
@@ -778,6 +801,7 @@ fn Front.read_upstream_buffered(mut f: Front, i: u64) needs { std.sys.Clock, std
                 if !answered { f.unreachable(i); return }
                 if f.clients[i].media_project != "" {
                     merge_job_lists(raw.view_of(), f.media.store.list(f.clients[i].media_project), f.now.date, mut f.clients[i].conn.tx)
+                    f.end_turn(i)
                     f.leave(i)
                     return
                 }

@@ -1,0 +1,135 @@
+/// Making and finding project folders: `init_project_in_dir` and `init_project_in_root` of
+/// `crates/zonda-doc/src/project.rs`, and the checks of `crates/zondad/src/mcp_projects.rs`.
+namespace zondad
+
+const GITIGNORE: str = ".gitignore"
+const GITIGNORE_ENTRY: str = ".zonda/"
+
+/// Makes an empty project called `title` in `folder`, which may exist but must not hold one yet.
+/// Answers where it really is.
+fn init_project(folder: str, title: str, now: str) -> str needs { std.sys.Fs } fails { EditError } {
+    try {
+        zonda.doc.validate_no_traversal_str(folder)?
+        let project = zonda.doc.Project.new(title, now)?
+        let there = path_exists_follow(folder)
+        if there {
+            let kind = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder))
+            if !(kind is .Ok(st) && st.kind is .Dir) { fail zonda.doc.DocError.NotADirectory { path: folder.clone() } }
+        } else { make_folder(folder)? }
+        let real = zonda.doc.canonicalize_existing(folder)?
+        if there && zonda.doc.verify_existing_child_within_root(real, zonda.doc.PROJECT_FILE_NAME)? is .Some(_) {
+            fail zonda.doc.DocError.Io { path: real, kind: "ProjectAlreadyExists", detail: "" }
+        }
+        make_internals(real)?
+        ignore_internals(real)?
+        let _ = zonda.doc.save_project_dir(real, project)?
+        real
+    } catch {
+        zonda.doc.DocError.Io { path, kind: "ProjectAlreadyExists", .. } => fail EditError.Refused { status: 400, message: "project already exists at ${path}" },
+        zonda.doc.DocError.Io { path, kind: "NotAFile", .. } => fail EditError.Refused { status: 400, message: "expected a regular file at ${path}" },
+        e => fail EditError.Doc(e),
+    }
+}
+
+/// Makes an empty project called `name` in `root/name`.
+fn init_project_in(root: str, name: str, now: str) -> str needs { std.sys.Fs } fails { EditError } {
+    let (real_root, valid) = try {
+        let valid = zonda.doc.validate_project_name(name)?
+        zonda.doc.validate_no_traversal_str(root)?
+        make_folder(root)?
+        let real_root = zonda.doc.canonicalize_existing(root)?
+        // Something of that name that leads out of `root` is refused before it is touched.
+        let _ = zonda.doc.verify_existing_child_within_root(real_root, valid)?
+        (real_root, valid)
+    } catch { e => fail EditError.Doc(e) }
+    let target = std.path.join(real_root, valid)
+    let made = init_project(target, valid, now)?
+    if made != real_root && !made.starts_with(if real_root == "/" { "/" } else { "${real_root}/" }) {
+        fail EditError.Doc(.PathTraversal { path: target })
+    }
+    made
+}
+
+fn io_doc_error(path: str, kind: std.sys.IoKind) -> zonda.doc.DocError {
+    let name = match kind { .NotFound => "NotFound", .Exists => "AlreadyExists", .NotDir => "NotADirectory", _ => "Other" }
+    zonda.doc.DocError.Io { path: path.clone(), kind: name, detail: kind.message() }
+}
+
+fn make_folder(path: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { kind, .. } => fail io_doc_error(path, kind) }
+}
+
+fn make_internals(folder: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    if zonda.doc.verify_existing_child_within_root(folder, zonda.doc.INTERNALS_DIR_NAME)? is .Some(there) {
+        if !registry_path_is_dir(there) { fail zonda.doc.DocError.NotADirectory { path: there } }
+        return
+    }
+    make_folder(std.path.join(folder, zonda.doc.INTERNALS_DIR_NAME))?
+}
+
+/// Keeps `.zonda/` out of the project's Git history, leaving what `.gitignore` says already.
+fn ignore_internals(folder: str) needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    let text = ""
+    if zonda.doc.verify_existing_child_within_root(folder, GITIGNORE)? is .Some(path) {
+        // The folder is anybody's: opening a pipe here would wait for a writer that never comes.
+        let raw = try { read_bounded_regular_file(path, zonda.doc.ParseLimits.default().max_bytes)? } catch {
+            RegistryError.Doc(e) => fail e,
+            RegistryError.Io { path, kind, .. } => fail io_doc_error(path, kind),
+            _ => fail zonda.doc.DocError.Io { path, kind: "NotAFile", detail: "" },
+        }
+        text = std.text.from_utf8_slice(raw) ?? fail zonda.doc.DocError.InvalidUtf8 { valid_up_to: 0, detail: "invalid utf-8 sequence in ${GITIGNORE}" }
+        for line in text.lines() { if line.trim() == GITIGNORE_ENTRY || line.trim() == ".zonda" { return } }
+        if text != "" && !text.ends_with("\n") { text.push("\n") }
+    }
+    text.push("${GITIGNORE_ENTRY}\n")
+    let _ = zonda.doc.write_atomic(folder, GITIGNORE, std.bytes.of_str(text))?
+}
+
+/// Where new projects go when the request does not say: `resolve_projects_dir` of
+/// `crates/zondad/src/discovery.rs`.
+pub fn projects_folder(asked: str) -> Option<str> needs { std.sys.Env } {
+    if asked != "" { return .Some(asked.clone()) }
+    if variable("ZONDA_PROJECTS_DIR") is .Some(dir) { return .Some(dir) }
+    let home = variable("HOME") ?? variable("USERPROFILE") ?? return .None
+    .Some(std.path.join(home, "ZondaProjects"))
+}
+
+/// The real folder of the project at `path`, refusing links in place of it or its `zonda.json`
+/// (`validate_existing_project_dir_no_symlinks`).
+fn existing_project(path: str) -> str needs { std.sys.Fs } fails { EditError } {
+    if zonda.doc.is_blank(path) || zonda.doc.contains_nul(path) {
+        fail EditError.Refused { status: 400, message: "project lifecycle request rejected: project_dir must be a non-empty valid path" }
+    }
+    try {
+        zonda.doc.validate_no_traversal_str(path)?
+        let clean = tidy(path)
+        match kind_at(clean)? {
+            .Symlink => fail zonda.doc.DocError.PathTraversal { path: clean },
+            .Dir => (),
+            _ => fail zonda.doc.DocError.NotADirectory { path: clean },
+        }
+        let real = zonda.doc.canonicalize_existing(clean)?
+        let file = std.path.join(real, zonda.doc.PROJECT_FILE_NAME)
+        let kind = try { kind_at(file)? } catch {
+            zonda.doc.DocError.Io { kind: "NotFound", .. } => fail zonda.doc.DocError.MissingProjectFile { path: file },
+            e => fail e,
+        }
+        match kind {
+            .Symlink => fail zonda.doc.DocError.PathTraversal { path: file },
+            .File => real,
+            _ => fail zonda.doc.DocError.MissingProjectFile { path: file },
+        }
+    } catch { e => fail EditError.Doc(e) }
+}
+
+fn kind_at(path: str) -> std.sys.FileKind needs { std.sys.Fs } fails { zonda.doc.DocError } {
+    try { std.sys.Fs.stat(path)?.kind } catch { std.sys.IoError { kind, .. } => fail io_doc_error(path, kind) }
+}
+
+/// `path` without empty and `.` parts, so that looking at it looks at a link itself.
+fn tidy(path: str) -> str {
+    let parts: Vec<str> = []
+    for part in path.split("/") { if part != "" && part != "." { parts.push(part.clone()) } }
+    let joined = std.text.join(parts, "/")
+    if path.starts_with("/") { "/${joined}" } else if joined == "" { "." } else { joined }
+}
