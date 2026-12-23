@@ -21,7 +21,8 @@ fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
 /// Refreshes at 120 Hz until playing has really begun. Returns the time the next one is due.
 fn Stage.begin(mut s: Stage, from: i64) -> Option<u64> needs { ui.WindowHost, player.Media, Sleep } {
     let now = ui.WindowHost.now_ns()
-    s.playback.carry_out(Wishes { playing: .Some(true), seek: .Some(zonda.time.Ticks.new(from)) }, now)
+    let told = try s.playback.carry_out(Wishes { playing: .Some(true), seek: .Some(zonda.time.Ticks.new(from)) }, now)
+    if told is .Err(_) { return .None }
     let deadline = now
     let running: u64 = 0
     for _i in 0u64..600 {
@@ -87,7 +88,8 @@ fn bench(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Media, 
 fn bench_drag(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio } {
     say("dragging along the ruler")
     s.view.fitted = true
-    s.playback.carry_out(Wishes { playing: .Some(false) }, ui.WindowHost.now_ns())
+    let told = try s.playback.carry_out(Wishes { playing: .Some(false) }, ui.WindowHost.now_ns())
+    if told is .Err(_) { return false }
     let whole: Vec<u64> = []
     let between: Vec<u64> = []
     let deadline = ui.WindowHost.now_ns()
@@ -114,4 +116,67 @@ fn bench_drag(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Me
     line("whole refresh", mut whole)
     line("from one picture to the next", mut between)
     s.listen(0)
+}
+
+/// Plays the same stretch twice: untouched, and then while a cut is made and taken back over and over,
+/// two edits a second and each saved in the folder. A cut must cost no refresh and no sound, as the
+/// player isn't even told of it.
+fn bench_cuts(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio } {
+    let ok = true
+    for cutting in [false, true] {
+        let .Some(deadline) = s.begin(0) else {
+            std.sys.Stdio.eprintln("The project did not start to play within five seconds, so there is nothing to measure.")
+            return false
+        }
+        let (late, gaps, edits, refused) = (s.playback.player.late(), s.playback.player.underruns(), s.done.len(), 0u64)
+        let (cue, seeks, restarts) = (s.playback.player.cue, s.playback.seeks, s.playback.restarts)
+        let whole: Vec<u64> = []
+        let with: Vec<u64> = []
+        let between: Vec<u64> = []
+        let answers: Vec<u64> = []
+        let last = ui.WindowHost.now_ns()
+        let asked = last
+        // Refreshes that came late, and those of them with an edit or its answer.
+        let missed = (0u64, 0u64)
+        let i: u64 = 0
+        while i < count {
+            if !s.listen(0) { return false }
+            let had = s.awaited
+            let edit = cutting && i % 60 == 30 && had == 0
+            if edit {
+                s.view.update(.Do(if s.done.len() % 2 == edits % 2 { .Split } else { .Undo }))
+                if s.view.message != "" { refused += 1 }
+                asked = ui.WindowHost.now_ns()
+            }
+            deadline = s.pace(deadline)
+            let c = s.refresh(ui.WindowHost.now_ns())
+            let now = ui.WindowHost.now_ns()
+            let heard = had > 0 && s.awaited == 0
+            if heard { answers.push(now - asked) }
+            // A window that opens has no display to wait for yet.
+            if !c.drew { continue }
+            i += 1
+            if edit || heard { with.push(c.picture + c.window + c.submit) } else { whole.push(c.picture + c.window + c.submit) }
+            between.push(now - last)
+            if now - last > REFRESH_NS * 3 / 2 { missed = (missed.0 + 1, missed.1 + (if edit || heard { 1 } else { 0 })) }
+            last = now
+        }
+        let told = s.playback.restarts - restarts + (s.playback.seeks - seeks) + (s.playback.player.cue - cue)
+        say(if cutting { "playing while clips are cut" } else { "playing the same without edits" })
+        say("  ${s.done.len() - edits} edits in ${count} refreshes, ${refused} could not be made; the player was told ${told} times")
+        say("  ${missed.0} refreshes missed, ${missed.1} of them with an edit or its answer; ${s.playback.player.late() - late} pictures late, ${s.playback.player.underruns() - gaps} gaps in the sound")
+        line("refresh without an edit", mut whole)
+        line("refresh with an edit or its answer", mut with)
+        line("from one refresh to the next", mut between)
+        line("from the key to the saved edit", mut answers)
+        ok = ok && told == 0 && refused == 0 && (s.done.len() > edits) == cutting
+        // A pause, so that a recording shows where the second stretch begins.
+        s.view.update(.TogglePlay)
+        for _i in 0u64..60 {
+            if !s.listen(0) { return false }
+            let _ = s.refresh(ui.WindowHost.now_ns())
+            let _ = Sleep.us(8000u32)
+        }
+    }
+    ok
 }

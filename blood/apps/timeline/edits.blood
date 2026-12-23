@@ -1,0 +1,103 @@
+/// The edits that the window can make, and the commands for them. The rules are those of the Rust
+/// window (`crates/zonda-ui/src/timeline.rs`): the same commands, labels and clip ids.
+namespace timeline
+
+@derive(Copy, Eq, Show)
+enum Side { Start, End }
+
+/// One edit. Clips are named by their id, and places are ticks on the timeline.
+@derive(Eq, Show)
+enum Edit {
+    Split { clip: str, at: i64 }
+    /// Moves one edge of a clip. The other edge and what the clip shows between them stay.
+    Trim { clip: str, side: Side, to: i64 }
+    Undo
+    Redo
+}
+
+/// The change that makes `edit` in track `track` of composition `comp`. What the engine checks is left
+/// to it: overlaps, the ends of the timeline and of the media.
+fn change_for(p: zonda.doc.Project, comp: str, track: str, edit: Edit) -> Change fails { Trouble } {
+    match edit {
+        .Undo => .Undo
+        .Redo => .Redo
+        .Split { clip, at } => {
+            let _ = clip_named(p, comp, track, clip)?
+            commit("Split clip", .SplitClip {
+                composition_id: comp.clone(), track_id: track.clone(), clip_id: clip.clone(),
+                split_at: zonda.time.Ticks.new(at), new_clip_id: next_clip_id(p, comp, clip), new_clip_name: .None,
+            })?
+        }
+        .Trim { clip, side, to } => {
+            let c = clip_named(p, comp, track, clip)?
+            let start = c.timeline_in.value
+            let end = start + c.duration.value
+            let (from, until) = if side == .Start { (to, end) } else { (start, to) }
+            if from >= until { fail Trouble { lines: ["That would leave nothing of the clip, so nothing was changed."] } }
+            let source = c.source_in.value
+            if from > start { source += scaled(from - start, c.playback_rate)? } else { source -= scaled(start - from, c.playback_rate)? }
+            if from < 0 || source < 0 { fail Trouble { lines: ["The clip's media file has nothing to show there, so nothing was changed."] } }
+            commit(if side == .Start { "Trim clip in" } else { "Trim clip out" }, .TrimClip {
+                composition_id: comp.clone(), track_id: track.clone(), clip_id: clip.clone(),
+                timeline_in: zonda.time.Ticks.new(from), duration: zonda.time.Ticks.new(until - from), source_in: zonda.time.Ticks.new(source),
+            })?
+        }
+    }
+}
+
+priv fn commit(label: str, move command: zonda.proto.Command) -> Change fails { Trouble } {
+    let tx = try { zonda.proto.Transaction.single(label, move command)? } catch {
+        // Every field was taken from the project, which was checked when it was read.
+        e => fail Trouble { lines: ["Zonda can't make this change, so nothing was changed.", "In detail: ${e.message()}."] }
+    }
+    .Commit(tx)
+}
+
+/// How much of the media `ticks` on the timeline are.
+priv fn scaled(ticks: i64, rate: zonda.time.Rational) -> i64 fails { Trouble } {
+    try { zonda.time.Ticks.new(ticks).checked_mul_rational(rate)?.value } catch {
+        _ => fail Trouble { lines: ["The clip can't start or end there, so nothing was changed."] }
+    }
+}
+
+priv fn clip_named(p: zonda.doc.Project, comp: str, track: str, clip: str) -> zonda.doc.Clip fails { Trouble } {
+    if timeline_of(p, comp) is .Some(timeline) {
+        for t in timeline.tracks {
+            if t.id != track { continue }
+            for c in t.clips { if c.id == clip { return c.clone() } }
+        }
+    }
+    fail Trouble { lines: ["That clip isn't in the project any more, so nothing was changed."] }
+}
+
+/// The first of `ID-part-2`, `ID-part-3` and so on that no clip or audio clip of the composition has.
+fn next_clip_id(p: zonda.doc.Project, comp: str, base: str) -> str {
+    let used: Set<str> = Set.new()
+    if timeline_of(p, comp) is .Some(timeline) {
+        for t in timeline.tracks { for c in t.clips { let _ = used.insert(c.id.clone()) } }
+    }
+    for t in p.audio_tracks_for(comp) { for c in t.clips { let _ = used.insert(c.id.clone()) } }
+    let n: u64 = 2
+    while used.contains("$base-part-$n") { n += 1 }
+    "$base-part-$n"
+}
+
+/// The first and the last tick that the edges of clip `i` can be dragged to: up to the clip beside it,
+/// an end of the timeline, or the end of its media. `clips` are in order.
+fn reach(clips: [zonda.doc.Clip], i: u64, duration: i64, media: Option<zonda.time.Ticks>) -> (i64, i64) {
+    let c = clips[i]
+    let start = c.timeline_in.value
+    let end = start + c.duration.value
+    let .Some(whole) = media else { return (start, end) }
+    let before = if i == 0 { 0 } else { clips[i - 1].timeline_in.value + clips[i - 1].duration.value }
+    let after = if i + 1 == clips.len() { duration } else { clips[i + 1].timeline_in.value }
+    let first = std.num.max(before, start - unscaled(c.source_in.value, c.playback_rate))
+    let last = std.num.min(after, start.saturating_add(unscaled(whole.value - c.source_in.value, c.playback_rate)))
+    (std.num.min(first, start), std.num.max(last, end))
+}
+
+/// The whole ticks on the timeline that `ticks` of media fill.
+priv fn unscaled(ticks: i64, rate: zonda.time.Rational) -> i64 {
+    let whole = try { zonda.time.Ticks.new(ticks).checked_mul_rational(zonda.time.Rational.new(rate.den(), rate.num())?)? }
+    if whole is .Ok(t) { t.value } else { 0 }
+}

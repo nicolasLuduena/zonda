@@ -4,6 +4,12 @@ namespace timeline
 
 struct Playback {
     player: player.Player
+    sound: player.Sound
+    /// What the project has to play, and what the player was given: the same but while an edge is dragged.
+    spans: Vec<player.Span>
+    given: Vec<player.Span>
+    /// The place that is shown instead of the playhead's.
+    peek: Option<Peek> = .None
     playing: bool = false
     at: i64 = 0
     /// Where the user went that the player hasn't been told yet, and when they went there.
@@ -11,6 +17,8 @@ struct Playback {
     asked_ns: u64 = 0
     /// How many seeks the player was given.
     seeks: u64 = 0
+    /// How often it was given other spans to play.
+    restarts: u64 = 0
 }
 
 /// Dragging along the ruler asks for a place every refresh, and a new seek throws away the picture that
@@ -20,12 +28,81 @@ struct Playback {
 const REST_NS: u64 = 100_000_000
 
 fn Playback.open(cut: Cut, sound: player.Sound) -> Playback needs { player.Media } fails { player.BadSpans } {
-    // Without a timeline the player still needs a length.
-    let duration = zonda.time.Ticks.new(std.num.max(cut.duration.value, 1))
-    Playback { player: player.Player.open(cut.spans.clone(), duration, sound)? }
+    Playback { player: open_player(cut, sound)?, sound, spans: cut.spans.clone(), given: cut.spans.clone() }
 }
 
-fn Playback.carry_out(mut p: Playback, w: Wishes, now_ns: u64) needs { player.Media } {
+priv fn open_player(cut: Cut, sound: player.Sound) -> player.Player needs { player.Media } fails { player.BadSpans } {
+    // Without a timeline the player still needs a length, and without spans it makes no sound.
+    let duration = zonda.time.Ticks.new(std.num.max(cut.duration.value, 1))
+    player.Player.open(cut.spans.clone(), duration, if cut.spans.is_empty() { .Off } else { sound })?
+}
+
+/// Plays what the project has become, from where it is. After a plain cut that is the same as before:
+/// then the player isn't told at all, and picture and sound go on without a break.
+fn Playback.show(mut p: Playback, cut: Cut) needs { player.Media } fails { player.BadSpans } {
+    let other = cut.duration.value != p.player.schedule.duration && cut.duration.value > 0
+    let quiet = p.spans.is_empty() != cut.spans.is_empty()
+    p.spans = cut.spans.clone()
+    if other || quiet {
+        // The player keeps its duration, and its speaker or silence, for life.
+        p.player.close()
+        p.player = open_player(cut, p.sound)?
+        p.given = cut.spans.clone()
+        p.peek = .None
+        p.go(std.num.min(p.at, cut.duration.value), 0)
+        if p.playing { p.player.play() }
+    } else if p.peek is .None {
+        let _ = p.give(cut.spans, p.at)?
+    }
+}
+
+/// Plays `spans` from `at` on, unless the player has them already. Returns whether it hadn't.
+priv fn Playback.give(mut p: Playback, spans: Vec<player.Span>, at: i64) -> bool needs { player.Media } fails { player.BadSpans } {
+    if p.given == spans { return false }
+    p.player.set_spans(spans.clone(), zonda.time.Ticks.new(at))?
+    p.given = spans.clone()
+    p.asked = .None
+    p.restarts += 1
+    true
+}
+
+/// Shows the frame at a dragged edge. The edge may go to where the project has nothing yet, so the
+/// player gets the clip at its longest first, once a drag.
+priv fn Playback.look(mut p: Playback, to: Option<Peek>, now_ns: u64) needs { player.Media } fails { player.BadSpans } {
+    let before = p.peek
+    p.peek = to
+    let .Some(peek) = to else {
+        // The player goes back to the playhead with the spans, or by itself when they stayed.
+        if before is .Some(_) && !p.give(p.spans, p.at)? { p.ask(p.at, now_ns) }
+        return
+    }
+    if before is .Some(old) && old.side == peek.side && old.edge == peek.edge {
+        if old.at != peek.at { p.ask(peek.at, now_ns) }
+    } else if !p.give(stretched(p.spans, peek), peek.at)? {
+        p.ask(peek.at, now_ns)
+    }
+}
+
+/// `spans` with the clip that `peek` is about as long as it can get on that side.
+fn stretched(spans: Vec<player.Span>, peek: Peek) -> Vec<player.Span> {
+    let out = spans.clone()
+    for i in 0..out.len() {
+        let s = spans[i]
+        let start = s.timeline_in.value
+        if peek.side == .Start && start == peek.edge && peek.reach < start {
+            let more = start - peek.reach
+            out[i].timeline_in = zonda.time.Ticks.new(peek.reach)
+            out[i].source_in = zonda.time.Ticks.new(s.source_in.value - more)
+            out[i].duration = zonda.time.Ticks.new(s.duration.value + more)
+        }
+        if peek.side == .End && start + s.duration.value == peek.edge && peek.reach > peek.edge {
+            out[i].duration = zonda.time.Ticks.new(peek.reach - start)
+        }
+    }
+    out
+}
+
+fn Playback.carry_out(mut p: Playback, w: Wishes, now_ns: u64) needs { player.Media } fails { player.BadSpans } {
     if w.playing == .Some(false) {
         let moving = p.player.started_ns is .Some(_) && p.asked is .None
         p.playing = false
@@ -33,14 +110,21 @@ fn Playback.carry_out(mut p: Playback, w: Wishes, now_ns: u64) needs { player.Me
         if moving { p.at = p.player.position().value }
     }
     if w.seek is .Some(to) { p.go(to.value, now_ns) }
+    if w.peek is .Some(to) { p.look(to, now_ns)? }
     if w.playing == .Some(true) {
         p.playing = true
         p.player.play()
     }
 }
 
+/// Moves the playhead.
 fn Playback.go(mut p: Playback, to: i64, now_ns: u64) {
     p.at = to
+    p.ask(to, now_ns)
+}
+
+/// Has the player show the place `to`.
+priv fn Playback.ask(mut p: Playback, to: i64, now_ns: u64) {
     p.asked = .Some(to)
     p.asked_ns = now_ns
 }
@@ -55,7 +139,7 @@ fn Playback.refresh(mut p: Playback, sh: ui.Window, now_ns: u64, shown_ns: u64) 
     let took = p.player.pump(sh, SLOT, shown_ns, REFRESH_NS)
     // Until the clock runs again, the place asked for stands: also the very end, which the player
     // doesn't know as a place.
-    if p.playing && p.asked is .None && p.player.started_ns is .Some(_) { p.at = p.player.position().value }
+    if p.playing && p.peek is .None && p.asked is .None && p.player.started_ns is .Some(_) { p.at = p.player.position().value }
     took
 }
 
