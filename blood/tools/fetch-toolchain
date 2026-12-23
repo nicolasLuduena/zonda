@@ -1,33 +1,155 @@
 #!/bin/bash
-# Puts the pinned Blood release and links to clang and lld in folder $1. `tools/blood` runs this
-# when they are missing. Installs nothing system-wide.
+# Puts the pinned Blood release and links to clang and lld in folder OUT, repairing dangling links.
+# `tools/blood` runs this when the toolchain or its links are missing. Installs nothing system-wide.
+#
+#   fetch-toolchain [--pure] OUT   check prerequisites, download Blood if needed, create/repair links
+#   fetch-toolchain --check-ui     check only the Linux window/UI development packages
 set -euo pipefail
 VERSION=0.0.19
 SHA=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8
-OUT=$1
+MIN_CLANG=19
+UI_PKGS=(wayland-client xcb xcb-randr xkbcommon freetype2 harfbuzz fontconfig)
+
+MODE=full
+case ${1:-} in
+    --pure)     MODE=pure; shift ;;
+    --check-ui) MODE=ui; shift ;;
+esac
+OUT=${1:-}
+[ "$MODE" = ui ] || [ -n "$OUT" ] || { echo "usage: fetch-toolchain [--pure] OUT | --check-ui" >&2; exit 2; }
+
 die() { echo "fetch-toolchain: $*" >&2; exit 1; }
 
 # A real program, not a version manager's shim: shims fail once `tools/blood` changes HOME.
-real() {
+real_from_path() {
     local p
-    [ -x "/usr/bin/$1" ] && { echo "/usr/bin/$1"; return; }
-    p=$(command -v "$1") || return 0
+    p=$(command -v "$1" 2>/dev/null) || return 0
     case $p in */mise/shims/*) p=$(mise which "$1" 2>/dev/null) || return 0 ;; esac
-    readlink -f "$p"
+    p=$(readlink -f "$p")
+    [ -x "$p" ] && echo "$p" || true
 }
-clang=$(real clang)
-[ -n "$clang" ] || die "clang 18 or newer is needed"
-lld=$(real ld.lld)
-[ -n "$lld" ] || lld=$(ls "$(rustc --print sysroot 2>/dev/null)"/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld 2>/dev/null || true)
-[ -n "$lld" ] || die "lld is needed: install it, or Rust, which brings a copy"
+
+real() {
+    [ -x "/usr/bin/$1" ] && { echo "/usr/bin/$1"; return; }
+    real_from_path "$1"
+}
+
+find_clang() {
+    local c p ver
+    CLANG=; CLANG_OLD=
+    for c in clang clang-23 clang-22 clang-21 clang-20 clang-19; do
+        for p in "/usr/bin/$c" "$(real_from_path "$c")"; do
+            [ -n "$p" ] && [ -x "$p" ] || continue
+            ver=$("$p" -dumpversion 2>/dev/null || true)
+            if [[ ${ver%%.*} =~ ^[0-9]+$ ]] && [ "${ver%%.*}" -ge "$MIN_CLANG" ]; then
+                CLANG=$p
+                return 0
+            fi
+            [ -n "$CLANG_OLD" ] || CLANG_OLD=$ver
+        done
+    done
+}
+
+find_lld() {
+    local c p sysroot
+    LLD=
+    for c in ld.lld ld.lld-23 ld.lld-22 ld.lld-21 ld.lld-20 ld.lld-19; do
+        p=$(real "$c")
+        [ -n "$p" ] && { LLD=$p; return 0; }
+    done
+    sysroot=$(rustc --print sysroot 2>/dev/null || true)
+    if [ -n "$sysroot" ] && [ -x "$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld" ]; then
+        LLD="$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
+    fi
+}
+
+missing=()
+need_base=0
+need_ui=0
+
+if [ "$MODE" != ui ]; then
+    [ "$(uname -sm)" = "Linux x86_64" ] || die "Blood only runs on x86-64 Linux, not $(uname -sm)"
+    grep -qw avx2 /proc/cpuinfo || die "Blood needs a CPU with AVX2 (x86-64-v3)"
+
+    for c in curl tar sha256sum; do
+        command -v "$c" >/dev/null || { missing+=("$c"); need_base=1; }
+    done
+    find_clang
+    if [ -z "$CLANG" ]; then
+        if [ -n "$CLANG_OLD" ]; then
+            missing+=("clang>=$MIN_CLANG(found $CLANG_OLD; needed for #embed)")
+        else
+            missing+=("clang>=$MIN_CLANG")
+        fi
+        need_base=1
+    fi
+    find_lld
+    if [ -z "$LLD" ]; then
+        missing+=("lld(or rust-lld)")
+        need_base=1
+    fi
+fi
+
+if [ "$MODE" != pure ]; then
+    for c in unzip pkg-config; do
+        command -v "$c" >/dev/null || { missing+=("$c"); need_ui=1; }
+    done
+    if command -v pkg-config >/dev/null; then
+        for p in "${UI_PKGS[@]}"; do
+            pkg-config --exists "$p" || { missing+=("$p(dev)"); need_ui=1; }
+        done
+    else
+        missing+=("window-dev-libs(wayland,xcb,xkbcommon,freetype2,harfbuzz,fontconfig)")
+        need_ui=1
+    fi
+fi
+
+if [ "${#missing[@]}" -gt 0 ]; then
+    arch_pkgs=()
+    deb_pkgs=()
+    if [ "$need_base" = 1 ]; then
+        arch_pkgs+=(curl clang lld)
+        deb_pkgs+=(curl clang lld)
+    fi
+    if [ "$need_ui" = 1 ]; then
+        arch_pkgs+=(pkgconf unzip wayland libxcb libxkbcommon freetype2 harfbuzz fontconfig)
+        deb_pkgs+=(pkg-config unzip libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev)
+    fi
+    msg="missing: ${missing[*]}
+  Arch:   sudo pacman -S --needed ${arch_pkgs[*]}
+  Debian: sudo apt install ${deb_pkgs[*]}"
+    if [ "$need_base" = 1 ] && [ -z "${CLANG:-}" ]; then
+        msg+="
+  Note:   ui requires Clang $MIN_CLANG or newer (for #embed); on older Debian/Ubuntu install clang-19"
+    fi
+    die "$msg"
+fi
+
+[ "$MODE" = ui ] && exit 0
+
+atomic_link() {
+    local target=$1 link=$2
+    ln -s "$target" "$link.$$"
+    mv -Tf "$link.$$" "$link"
+}
 
 mkdir -p "$(dirname "$OUT")"
-T=$(mktemp -d "$OUT.XXXXXX"); trap 'rm -rf "$T"' EXIT
-echo "fetch-toolchain: downloading Blood $VERSION" >&2
-curl -fsSL --retry 3 -o "$T/b.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
-echo "$SHA  $T/b.tar.gz" | sha256sum --check --status || die "wrong checksum for the download"
-mkdir -p "$T/new/release" "$T/new/home" "$T/new/bin"
-tar -xzf "$T/b.tar.gz" -C "$T/new/release"
-ln -s "$clang" "$T/new/bin/clang"; ln -s "$lld" "$T/new/bin/lld"; ln -s "$lld" "$T/new/bin/ld.lld"
-# Another worktree may have finished first.
-mv -T "$T/new" "$OUT" 2>/dev/null || [ -x "$OUT/release/blood" ] || die "could not create $OUT"
+(
+    flock 9
+    if [ ! -x "$OUT/release/blood" ]; then
+        T=$(mktemp -d "$OUT.XXXXXX"); trap 'rm -rf "$T"' EXIT
+        echo "fetch-toolchain: downloading Blood $VERSION" >&2
+        curl -fsSL --retry 3 -o "$T/b.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$VERSION/blood-$VERSION-linux-x86_64.tar.gz"
+        echo "$SHA  $T/b.tar.gz" | sha256sum --check --status || die "wrong checksum for the download"
+        mkdir -p "$T/new/release" "$T/new/home" "$T/new/bin"
+        tar -xzf "$T/b.tar.gz" -C "$T/new/release"
+        ln -s "$CLANG" "$T/new/bin/clang"
+        ln -s "$LLD" "$T/new/bin/lld"
+        ln -s "$LLD" "$T/new/bin/ld.lld"
+        mv -T "$T/new" "$OUT"
+    fi
+    mkdir -p "$OUT/bin" "$OUT/home"
+    [ -x "$OUT/bin/clang" ]  || atomic_link "$CLANG" "$OUT/bin/clang"
+    [ -x "$OUT/bin/lld" ]    || atomic_link "$LLD"   "$OUT/bin/lld"
+    [ -x "$OUT/bin/ld.lld" ] || atomic_link "$LLD"   "$OUT/bin/ld.lld"
+) 9>"$OUT.lock"

@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Maintains pkg/vendor: Blood's HTTP, TLS, JSON-RPC, Markdown, ANSI, image and SQLite packages.
+
+  vendor-libs diff   show every difference between pkg/vendor and upstream, apart from the
+                     tests, manifest fields and packages listed in LEFT_OUT below; no output
+                     and exit 0 means pkg/vendor matches upstream v0.0.19
+  vendor-libs fetch  write the filtered packages and licence files into pkg/vendor
+
+The packages come from anomalyco/blood at tag v0.0.19 (commit 2d107f1), a different pin from
+vendor/blood (see vendor/README.md). ZONDA_BLOOD_LIBS_UPSTREAM or ZONDA_BLOOD_UPSTREAM names a
+clone or URL to read from instead of GitHub; ZONDA_BLOOD_LIBS_SCRATCH (or $ZONDA_BLOOD_CACHE/
+blood-libs-upstream) holds the cached upstream clone.
+"""
+import difflib
+import fcntl
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+TAG = "v0.0.19"
+COMMIT = "2d107f137191b2c89b36998034017627a48fbf34"
+PACKAGES = ("http", "tls", "schedule", "jsonrpc", "md", "ansi", "image", "bsqlite")
+LEFT_OUT = (
+    "pkg/http/h3/",
+    "pkg/http/refusals/",
+    "pkg/image/cabi/",
+    "pkg/bsqlite/cabi/",
+    "pkg/bsqlite/oracle/",
+)
+LICENSES = ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt")
+DROP_FIELDS = ("test_deps", "test_caps", "batches", "unloaded")
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+
+
+def die(msg):
+    print(f"vendor-libs: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+def run(args, **kw):
+    return subprocess.run(args, **kw)
+
+
+def local_repo(path):
+    if not os.path.isdir(path):
+        return False
+    return run(
+        ["git", "-C", path, "cat-file", "-e", COMMIT + "^{commit}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def cache_dir():
+    path = os.environ.get("ZONDA_BLOOD_LIBS_SCRATCH") or os.path.join(
+        os.environ.get("ZONDA_BLOOD_CACHE") or os.path.expanduser("~/.cache/zonda"),
+        "blood-libs-upstream",
+    )
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def upstream_repo():
+    up = (
+        os.environ.get("ZONDA_BLOOD_LIBS_UPSTREAM")
+        or os.environ.get("ZONDA_BLOOD_UPSTREAM")
+        or "https://github.com/anomalyco/blood.git"
+    )
+    if "://" not in up and not up.startswith("git@") and local_repo(up):
+        return up
+    scratch = cache_dir()
+    repo = os.path.join(scratch, "upstream")
+    with open(os.path.join(scratch, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.isdir(repo) or not os.path.exists(os.path.join(repo, "HEAD")):
+            tmp = tempfile.mkdtemp(prefix="clone.", dir=scratch)
+            try:
+                r = run(
+                    ["git", "clone", "-q", "--bare", "--filter=blob:none", up, os.path.join(tmp, "repo")],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if r.returncode != 0:
+                    r = run(
+                        ["git", "clone", "-q", "--bare", up, os.path.join(tmp, "repo")],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                if r.returncode != 0:
+                    die(f"could not clone {up}")
+                if os.path.isdir(repo):
+                    shutil.rmtree(repo)
+                os.rename(os.path.join(tmp, "repo"), repo)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        if run(
+            ["git", "-C", repo, "cat-file", "-e", COMMIT + "^{commit}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode != 0:
+            run(
+                ["git", "-C", repo, "fetch", "-q", "--filter=blob:none", "origin", COMMIT],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        if run(
+            ["git", "-C", repo, "cat-file", "-e", COMMIT + "^{commit}"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode != 0:
+            run(
+                ["git", "-C", repo, "fetch", "-q", "--filter=blob:none", "origin", "refs/tags/" + TAG],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        sha = run(
+            ["git", "-C", repo, "rev-parse", "--verify", COMMIT + "^{commit}"],
+            capture_output=True,
+            text=True,
+        )
+        if sha.returncode != 0 or sha.stdout.strip() != COMMIT:
+            die(f"upstream {up} has no commit {COMMIT} ({TAG})")
+        return repo
+
+
+def drop_field(text, name):
+    at = re.search(r"^    %s: \[" % name, text, re.M)
+    if not at:
+        return text
+    depth, i = 0, at.end() - 1
+    while True:
+        depth += {"[": 1, "]": -1}.get(text[i], 0)
+        i += 1
+        if depth == 0:
+            break
+    return text[: at.start()] + text[text.index("\n", i) + 1 :]
+
+
+def extract(repo, dest):
+    paths = list(LICENSES) + ["pkg/" + p for p in PACKAGES]
+    raw = run(["git", "-C", repo, "archive", COMMIT] + paths, capture_output=True)
+    if raw.returncode != 0:
+        die(raw.stderr.decode().strip() or f"git archive {COMMIT} failed")
+    with tarfile.open(fileobj=io.BytesIO(raw.stdout)) as tar:
+        for m in tar:
+            if m.isdir():
+                continue
+            if not m.isfile():
+                die(f"upstream {m.name} is not a regular file")
+            name = m.name
+            if name in LICENSES:
+                rel = name
+            elif name.startswith("pkg/"):
+                if name.endswith("_tests.blood") or any(name.startswith(x) for x in LEFT_OUT):
+                    continue
+                rel = name[len("pkg/") :]
+            else:
+                continue
+            data = tar.extractfile(m).read()
+            if rel.endswith("/package.blood"):
+                text = data.decode()
+                for field in DROP_FIELDS:
+                    text = drop_field(text, field)
+                data = text.encode()
+            out = os.path.join(dest, rel)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            with open(out, "wb") as fh:
+                fh.write(data)
+            os.chmod(out, 0o755 if m.mode & 0o111 else 0o644)
+
+
+def files_of(root):
+    found = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d != ".blood")
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            rel = os.path.relpath(path, root)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                found[rel] = ("link", os.readlink(path))
+            else:
+                with open(path, "rb") as fh:
+                    found[rel] = ("file", fh.read(), bool(st.st_mode & stat.S_IXUSR))
+    return found
+
+
+def text_diff(rel, old, new):
+    try:
+        a = old.decode().splitlines(keepends=True)
+        b = new.decode().splitlines(keepends=True)
+    except UnicodeDecodeError:
+        print(f"binary differs: {rel}")
+        return
+    out = list(difflib.unified_diff(a, b, fromfile=f"upstream/{rel}", tofile=f"pkg/vendor/{rel}"))
+    if out:
+        sys.stdout.writelines(out)
+        if not out[-1].endswith("\n"):
+            sys.stdout.write("\n")
+
+
+def cmd_diff():
+    repo = upstream_repo()
+    stage = tempfile.mkdtemp(prefix="diff.", dir=cache_dir())
+    try:
+        extract(repo, stage)
+        expected = files_of(stage)
+        vendored_root = os.path.join(ROOT, "pkg", "vendor")
+        actual = files_of(vendored_root) if os.path.isdir(vendored_root) else {}
+        changed = False
+        for rel in sorted(set(expected) | set(actual)):
+            if rel not in actual:
+                print(f"missing: {rel}")
+                changed = True
+            elif rel not in expected:
+                print(f"extra: {rel}")
+                changed = True
+            else:
+                e, a = expected[rel], actual[rel]
+                if e[0] == "file" and a[0] == "file":
+                    if e[1] != a[1]:
+                        text_diff(rel, e[1], a[1])
+                        changed = True
+                    if e[2] != a[2]:
+                        print(f"mode differs: {rel} (upstream {'755' if e[2] else '644'}, vendored {'755' if a[2] else '644'})")
+                        changed = True
+                elif e != a:
+                    print(f"differs: {rel}")
+                    changed = True
+        sys.exit(1 if changed else 0)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def cmd_fetch():
+    repo = upstream_repo()
+    stage = tempfile.mkdtemp(prefix=".vendor-stage.", dir=os.path.join(ROOT, "pkg"))
+    try:
+        extract(repo, stage)
+        os.chmod(stage, 0o755)
+        dest = os.path.join(ROOT, "pkg", "vendor")
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        os.rename(stage, dest)
+        print(f"fetched {TAG} ({COMMIT[:7]}) into pkg/vendor")
+    finally:
+        if os.path.isdir(stage):
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ("diff", "fetch"):
+        die("usage: vendor-libs diff|fetch")
+    if sys.argv[1] == "diff":
+        cmd_diff()
+    else:
+        cmd_fetch()

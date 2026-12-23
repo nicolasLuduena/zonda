@@ -1,62 +1,341 @@
 #!/bin/bash
 # Maintains vendor/blood: the parts of Blood we build from source, with our Linux host patch in them.
 #
-#   vendor-blood diff            what we changed in the vendored code
-#   vendor-blood update COMMIT   moves to another Blood commit, keeping our changes (three-way merge)
-#   vendor-blood finish          after `update` stopped on conflicts and you resolved and committed them
+#   vendor-blood diff                            what we changed in the vendored code
+#   vendor-blood update COMMIT                   moves to another Blood commit, keeping our changes (three-way merge)
+#   vendor-blood finish [--allow-changed-patch]  install resolved merge (or retry an interrupted install)
+#   vendor-blood abort                           abandons a pending update and restores an interrupted install
 #
 # Works in $ZONDA_BLOOD_SCRATCH (default: ~/.cache/zonda/blood-upstream). ZONDA_BLOOD_UPSTREAM names
 # a clone to read from instead of GitHub. After an update, run the tests listed in vendor/README.md.
 set -euo pipefail
 B=$(cd "$(dirname "$0")/.." && pwd)
 V=$B/vendor/blood
-PIN=$(cat "$B/vendor/blood.commit")
+OLD=$B/vendor/.blood-old
+TRASH=$B/vendor/.blood-trash
 UP=${ZONDA_BLOOD_UPSTREAM:-https://github.com/anomalyco/blood.git}
 S=${ZONDA_BLOOD_SCRATCH:-$HOME/.cache/zonda/blood-upstream}
-M=$S/merge
+ID=$(printf '%s' "$B" | sha256sum | cut -c1-12)
+W=$S/work-$ID
+M=$W/merge
 
-# The files we take, at commit $1, as the whole contents of the merge folder.
-take() {
-    [ -d "$S/upstream" ] || git clone -q --filter=blob:none --no-checkout "$UP" "$S/upstream"
-    git -C "$S/upstream" cat-file -e "$1^{commit}" 2>/dev/null || git -C "$S/upstream" fetch -q origin "$1"
-    find "$M" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -r {} +
-    git -C "$S/upstream" archive "$1" LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/abi pkg/verify pkg/ui | tar -x -C "$M"
-    (cd "$M/pkg" && rm -r abi/export_tests ui/{android,desktop,examples,inbox,terminal,web} ui/android_vk_tests.blood)
+CHILD_PID=
+ACTIVE_STAGE=
+
+die() { echo "vendor-blood: $*" >&2; exit 1; }
+
+on_signal() {
+    local sig=$1
+    if [ -n "$CHILD_PID" ]; then
+        kill "$CHILD_PID" 2>/dev/null || true
+        wait "$CHILD_PID" 2>/dev/null || true
+    fi
+    if [ -n "$ACTIVE_STAGE" ] && [ ! -f "$W/installing" ]; then
+        rm -rf "$ACTIVE_STAGE" 2>/dev/null || true
+    fi
+    trap - "$sig"
+    kill -s "$sig" "$$"
+}
+trap 'on_signal INT' INT
+trap 'on_signal TERM' TERM
+trap 'on_signal HUP' HUP
+
+# Run a command in the background so INT/TERM/HUP traps run immediately and stop it.
+# Close the worktree lock FD (8) so children never inherit it.
+run_cancellable() {
+    local rc=0
+    "$@" 8>&- &
+    CHILD_PID=$!
+    wait "$CHILD_PID" || rc=$?
+    CHILD_PID=
+    return "$rc"
+}
+
+acquire_worktree_lock() {
+    local lock
+    lock="$(git -C "$B" rev-parse --absolute-git-dir)/zonda-vendor-blood.lock"
+    exec 8>"$lock"
+    flock -n 8 || die "another vendor-blood update, finish, or abort is already running in this worktree"
+}
+
+# Fetch a commit from $UP into $S/upstream and print its full 40-char hash.
+# Full 40-char hashes are immutable and use the cache if present; branches, tags and short hashes always fetch.
+resolve_upstream() {
+    local ref=$1 filter=() tmp
+    case $UP in *://*|git@*) filter=(--filter=blob:none) ;; esac
+    mkdir -p "$S"
+    (
+        flock 9
+        rm -rf "$S"/upstream.clone.*
+        if [ ! -f "$S/upstream/.complete" ] || [ "$(git -C "$S/upstream" rev-parse --is-bare-repository 2>/dev/null || true)" != true ]; then
+            rm -rf "$S/upstream"
+            tmp=$(mktemp -d "$S/upstream.clone.XXXXXX")
+            trap 'rm -rf "$tmp"' EXIT
+            git clone -q --bare "${filter[@]}" "$UP" "$tmp/repo"
+            : > "$tmp/repo/.complete"
+            mv -T "$tmp/repo" "$S/upstream"
+            rmdir "$tmp" 2>/dev/null || true
+            trap - EXIT
+        fi
+        git -C "$S/upstream" remote set-url origin "$UP" 2>/dev/null \
+            || git -C "$S/upstream" remote add origin "$UP"
+        if [[ $ref =~ ^[0-9a-fA-F]{40}$ ]]; then
+            if ! git -C "$S/upstream" cat-file -e "$ref^{commit}" 2>/dev/null; then
+                git -C "$S/upstream" fetch -q "${filter[@]}" origin "$ref" 2>/dev/null \
+                    || git -C "$S/upstream" fetch -q "${filter[@]}" origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*"
+            fi
+            git -C "$S/upstream" rev-parse --verify "$ref^{commit}"
+        else
+            if git -C "$S/upstream" fetch -q "${filter[@]}" origin "$ref" 2>/dev/null; then
+                git -C "$S/upstream" rev-parse --verify "FETCH_HEAD^{commit}"
+            elif [[ $ref =~ ^[0-9a-fA-F]{7,39}$ ]]; then
+                git -C "$S/upstream" fetch -q "${filter[@]}" origin "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*"
+                git -C "$S/upstream" rev-parse --verify "$ref^{commit}"
+            else
+                die "could not fetch '$ref' from $UP"
+            fi
+        fi
+    ) 9>"$S/upstream.lock"
+}
+
+# The files we take, at resolved commit $2, as the whole contents of folder $1.
+take_into() {
+    local dir=$1 sha=$2
+    find "$dir" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -r {} +
+    git -C "$S/upstream" archive "$sha" LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt pkg/abi pkg/verify pkg/ui | tar -x -C "$dir"
+    (cd "$dir/pkg" && rm -rf abi/export_tests ui/{android,desktop,examples,inbox,terminal,web} ui/android_vk_tests.blood)
     # `batches` globs start at the workspace root, which is another folder here.
-    find "$M" -name package.blood -exec sed -i '/^    batches: \[/,/^    \]/d' {} +
+    find "$dir" -name package.blood -exec sed -i '/^    batches: \[/,/^    \]/d' {} +
     printf '%s\n' '/// The vendored packages alone, for running their own tests from this folder.' \
-        'Workspace { members: ["pkg/**"] }' > "$M/workspace.blood"
+        'Workspace { members: ["pkg/**"] }' > "$dir/workspace.blood"
 }
-commit() { git -C "$M" add -Af && git -C "$M" -c user.name=vendor -c user.email=vendor@localhost commit -qm "$1" --allow-empty; }
 
-# Leaves the merge folder on branch `new`, with commit $1 pristine and branch `ours` beside it.
-prepare() {
-    rm -rf "$M"; mkdir -p "$M"; git init -qb base "$M"
-    take "$PIN"; commit "Blood $PIN"
-    git -C "$M" checkout -qb ours
-    find "$M" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -r {} +
-    git -C "$B" ls-files -z vendor/blood | (cd "$B" && tar -c --null -T -) | tar -x -C "$M" --strip-components=2
-    commit "Zonda's changes"
-    git -C "$M" checkout -qb new base
+commit_in() { git -C "$1" add -Af && git -C "$1" -c user.name=vendor -c user.email=vendor@localhost commit -qm "$2" --allow-empty; }
+
+copy_ours_into() {
+    local dir=$1
+    find "$dir" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -r {} +
+    (cd "$B" && git ls-files -z --cached --others --exclude-standard -- vendor/blood \
+        | while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done \
+        | tar -c --null -T -) | tar -x -C "$dir" --strip-components=2
 }
+
+require_clean_vendor() {
+    local dirty
+    dirty=$(git -C "$B" status --porcelain --untracked-files=all -- vendor/blood vendor/blood.commit)
+    [ -z "$dirty" ] && return 0
+    echo "vendor-blood: vendor/blood has uncommitted or untracked changes; commit, stash, or remove them first:" >&2
+    printf '%s\n' "$dirty" >&2
+    exit 1
+}
+
+# Leaves folder $1 on branch `new`, with base=$PIN pristine and branch `ours` beside it.
+prepare_into() {
+    local dir=$1 pin pin_sha
+    pin=$(cat "$B/vendor/blood.commit")
+    pin_sha=$(resolve_upstream "$pin")
+    rm -rf "$dir"; mkdir -p "$dir"; git init -qb base "$dir"
+    take_into "$dir" "$pin_sha"; commit_in "$dir" "Blood $pin_sha"
+    git -C "$dir" checkout -qb ours
+    copy_ours_into "$dir"
+    commit_in "$dir" "Zonda's changes"
+    git -C "$dir" checkout -qb new base
+}
+
+patch_summary() {
+    local s
+    s=$(git -C "$M" diff --shortstat "$1" "$2")
+    s=${s#"${s%%[![:space:]]*}"}
+    printf '%s' "${s:-0 files changed}"
+}
+
+# The patch from commit $1 to $2 as `path<TAB>entry` lines, without positions or context. An entry is
+# an added or removed line, a mode change, a created or deleted file, or a binary file's two hashes.
+patch_entries() {
+    git -C "$M" diff-tree -r -p -U0 --full-index --no-renames --no-prefix --no-ext-diff --no-textconv "$1" "$2" \
+        | awk '
+            /^diff --git / { path = substr($0, 12, (length($0) - 12) / 2); body = 0; next }
+            /^@@ /         { body = 1; next }
+            body && /^\\/  { print path "\t" sign $0; next }
+            body           { sign = substr($0, 1, 1); print path "\t" $0; next }
+            /^index /      { hashes = $2; next }
+            /^Binary /     { print path "\tbinary " hashes; next }
+            /^(old|new|deleted)( file)? mode / { print path "\t" $0 }'
+}
+
+# The entries of file $2 that file $1 lacks, counting repeats, with label $3 put before each entry.
+entries_missing_from() {
+    awk -F'\t' -v label="$3" '
+        FILENAME == ARGV[1] { have[$0]++; next }
+        have[$0]-- > 0      { next }
+        { print $1 "\t" label " " substr($0, length($1) + 2) }' "$1" "$2"
+}
+
+# Refuses when our patch on the new upstream ($3..HEAD) is not the patch we had ($1..$2), unless $4 is 1.
+check_patch_unchanged() {
+    local -x LC_ALL=C
+    local before=$W/patch.before after=$W/patch.after
+    patch_entries "$1" "$2" > "$before"
+    patch_entries "$3" HEAD > "$after"
+    entries_missing_from "$after" "$before" "lost: " > "$W/patch.changes"
+    entries_missing_from "$before" "$after" "extra:" >> "$W/patch.changes"
+    [ -s "$W/patch.changes" ] || return 0
+    {
+        echo "vendor-blood: our patch is not the same after the merge:"
+        sort -s -t $'\t' -k 1,1 "$W/patch.changes" | awk -F'\t' '
+            $1 != path { path = $1; print "  " path }
+            { print "    " substr($0, length(path) + 2) }'
+        echo "  lost:  was in our patch and no longer is. The merge dropped it, or upstream now has the same change."
+        echo "  extra: was not in our patch and now is. The merge undoes a change of upstream's, or it is a new edit."
+    } >&2
+    [ "$4" = 1 ] \
+        || die "nothing was installed. Correct and commit the merge in $M, then run 'vendor-blood finish'; if every line above is intended, run 'vendor-blood finish --allow-changed-patch'"
+}
+
+move_preserved_dirs() {
+    local src=$1 dst=$2 rel parent d
+    if [ -e "$src/pkg/ui/linux/third_party/lib" ] && [ ! -e "$dst/pkg/ui/linux/third_party/lib" ]; then
+        mkdir -p "$dst/pkg/ui/linux/third_party"
+        mv "$src/pkg/ui/linux/third_party/lib" "$dst/pkg/ui/linux/third_party/lib"
+    fi
+    while IFS= read -r -d '' d; do
+        rel=${d#"$src"/}
+        [ -e "$dst/$rel" ] && continue
+        parent=$(dirname "$dst/$rel")
+        [ -d "$parent" ] || mkdir -p "$parent"
+        mv "$d" "$dst/$rel"
+    done < <(find "$src" -name .blood -type d -prune -print0)
+}
+
+refuse_interrupted_install() {
+    if [ -f "$W/installing" ] || [ -d "$OLD" ]; then
+        die "a previous install was interrupted; run 'vendor-blood finish' to retry or 'vendor-blood abort' to restore"
+    fi
+}
+
+restore_interrupted_install() {
+    rm -rf "$TRASH" "$B/vendor"/.blood-stage.* "$B/vendor"/blood.commit.tmp.* 2>/dev/null || true
+    if [ -d "$OLD" ]; then
+        if [ -d "$V" ]; then
+            move_preserved_dirs "$V" "$OLD"
+            mv "$V" "$TRASH"
+        fi
+        mv "$OLD" "$V"
+        rm -rf "$TRASH"
+    fi
+    # Restore tracked files and blood.commit (covers interruption after $OLD was moved to $TRASH).
+    if [ -d "$V" ]; then
+        git -C "$B" clean -qfd -- vendor/blood
+    fi
+    git -C "$B" checkout -q HEAD -- vendor/blood vendor/blood.commit
+    rm -f "$W/installing"
+}
+
 install_merged() {
-    [ -f "$S/target" ] || { echo "vendor-blood: no update to finish" >&2; exit 1; }
-    [ -z "$(git -C "$M" status --porcelain)" ] || { echo "vendor-blood: commit your resolution in $M first" >&2; exit 1; }
-    rsync -a --delete --exclude=.git --exclude=.blood --exclude=/pkg/ui/linux/third_party/lib "$M/" "$V/"
-    mv "$S/target" "$B/vendor/blood.commit"
+    local allow_changed=${1:-0}
+    [ -f "$W/target" ] && [ -f "$W/ours" ] && [ -f "$W/new" ] && [ -d "$M/.git" ] \
+        || die "no update to finish"
+    if [ -f "$W/installing" ] || [ -d "$OLD" ]; then
+        restore_interrupted_install
+    fi
+    require_clean_vendor
+    [ -z "$(git -C "$M" status --porcelain)" ] \
+        || die "commit your resolution in $M first"
+    ! git -C "$M" rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 \
+        || die "merge still in progress in $M; commit your resolution first"
+    local ours_sha new_sha base_sha before_summary after_summary commit_tmp
+    ours_sha=$(cat "$W/ours")
+    new_sha=$(cat "$W/new")
+    if [ -f "$W/base" ]; then
+        base_sha=$(cat "$W/base")
+    else
+        base_sha=$(git -C "$M" merge-base "$ours_sha" "$new_sha")
+    fi
+    git -C "$M" merge-base --is-ancestor "$ours_sha" HEAD 2>/dev/null \
+        || die "our changes are not in HEAD of $M; refusing to overwrite vendor/blood (run 'vendor-blood abort' to abandon)"
+    git -C "$M" merge-base --is-ancestor "$new_sha" HEAD 2>/dev/null \
+        || die "the new upstream commit is not in HEAD of $M; refusing to overwrite vendor/blood (run 'vendor-blood abort' to abandon)"
+    check_patch_unchanged "$base_sha" "$ours_sha" "$new_sha" "$allow_changed"
+    before_summary=$(patch_summary "$base_sha" "$ours_sha")
+    after_summary=$(patch_summary "$new_sha" HEAD)
+
+    # Stage the new tree on the same filesystem so disk-full or kill fails before touching vendor/blood.
+    rm -rf "$TRASH" "$B/vendor"/.blood-stage.* "$B/vendor"/blood.commit.tmp.* 2>/dev/null || true
+    ACTIVE_STAGE=$(mktemp -d "$B/vendor/.blood-stage.XXXXXX")
+    if ! run_cancellable rsync -aI --delete --exclude=.git --exclude=.blood --exclude=/pkg/ui/linux/third_party/lib "$M/" "$ACTIVE_STAGE/"; then
+        rm -rf "$ACTIVE_STAGE" 2>/dev/null || true
+        ACTIVE_STAGE=
+        die "failed to stage updated tree; vendor/blood was not modified (run 'vendor-blood finish' to retry or 'vendor-blood abort' to abandon)"
+    fi
+
+    # Mark install in progress before modifying vendor/blood or blood.commit.
+    printf '%s\n' "$$" > "$W/installing"
+
+    mv "$V" "$OLD"
+    mv "$ACTIVE_STAGE" "$V"
+    ACTIVE_STAGE=
+    move_preserved_dirs "$OLD" "$V"
+
+    commit_tmp="$B/vendor/blood.commit.tmp.$$"
+    cp "$W/target" "$commit_tmp"
+    mv -f "$commit_tmp" "$B/vendor/blood.commit"
+
+    mv "$OLD" "$TRASH"
+    rm -rf "$TRASH"
+    rm -rf "$W"
+    echo "vendor-blood: patch before: $before_summary"
+    echo "vendor-blood: patch after:  $after_summary"
     echo "vendor/blood is now Blood $(cat "$B/vendor/blood.commit") with our changes. Run the tests in vendor/README.md, then commit."
 }
 
 case ${1:-} in
 diff)
-    prepare; git -C "$M" diff base ours ;;
+    refuse_interrupted_install
+    mkdir -p "$S"
+    D=$(mktemp -d "$S/diff.XXXXXX"); trap 'rm -rf "$D"' EXIT
+    prepare_into "$D"
+    git -C "$D" diff base ours ;;
 update)
     [ $# = 2 ] || { echo "usage: vendor-blood update COMMIT" >&2; exit 2; }
-    prepare; take "$2"; commit "Blood $2"
-    git -C "$S/upstream" rev-parse "$2^{commit}" > "$S/target"
+    acquire_worktree_lock
+    refuse_interrupted_install
+    [ ! -e "$W/target" ] && [ ! -d "$M" ] \
+        || die "an update is already pending in $M; run 'vendor-blood finish' or 'vendor-blood abort'"
+    require_clean_vendor
+    target_sha=$(resolve_upstream "$2")
+    mkdir -p "$W"
+    prepare_into "$M"
+    take_into "$M" "$target_sha"; commit_in "$M" "Blood $target_sha"
+    printf '%s\n' "$target_sha" > "$W/target"
+    git -C "$M" rev-parse base > "$W/base"
+    git -C "$M" rev-parse ours > "$W/ours"
+    git -C "$M" rev-parse new > "$W/new"
     git -C "$M" -c user.name=vendor -c user.email=vendor@localhost merge -q ours -m "Zonda's changes" || {
-        echo "vendor-blood: resolve the conflicts in $M, commit there, then run: vendor-blood finish" >&2; exit 1; }
-    install_merged ;;
-finish) install_merged ;;
+        echo "vendor-blood: resolve the conflicts in $M, commit there, then run: vendor-blood finish (or 'vendor-blood abort' to abandon)" >&2; exit 1; }
+    install_merged 0 ;;
+finish)
+    allow_changed=0
+    case ${2:-} in
+        "") ;;
+        --allow-changed-patch) allow_changed=1 ;;
+        *) echo "usage: vendor-blood finish [--allow-changed-patch]" >&2; exit 2 ;;
+    esac
+    [ $# -le 2 ] || { echo "usage: vendor-blood finish [--allow-changed-patch]" >&2; exit 2; }
+    acquire_worktree_lock
+    install_merged "$allow_changed" ;;
+abort)
+    [ $# = 1 ] || { echo "usage: vendor-blood abort" >&2; exit 2; }
+    acquire_worktree_lock
+    if [ ! -e "$W/target" ] && [ ! -d "$M" ] && [ ! -f "$W/installing" ] && [ ! -d "$OLD" ] \
+        && ! compgen -G "$B/vendor/.blood-stage.*" >/dev/null; then
+        die "no update in progress"
+    fi
+    if [ -f "$W/installing" ] || [ -d "$OLD" ]; then
+        restore_interrupted_install
+    else
+        rm -rf "$B/vendor"/.blood-stage.* "$TRASH" "$B/vendor"/blood.commit.tmp.* 2>/dev/null || true
+    fi
+    rm -rf "$W"
+    echo "vendor-blood: abandoned pending update" ;;
 *) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 2 ;;
 esac

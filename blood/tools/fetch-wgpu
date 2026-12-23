@@ -1,24 +1,50 @@
 #!/bin/bash
 # Puts wgpu-native's static library where the vendored `ui` links it. `tools/blood` runs this when
-# the library is missing. Keeps one download in $ZONDA_BLOOD_CACHE (default ~/.cache/zonda) for all
-# worktrees, and checks it every time.
+# the library is missing or its stamp (SHA-256 + size/mtime/inode) no longer matches. Keeps one
+# copy in $ZONDA_BLOOD_CACHE (default ~/.cache/zonda) for all worktrees, verified by SHA-256 and
+# replaced if corrupt.
 set -euo pipefail
 TAG=v29.0.1.1
 ZIP_SHA=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 LIB_SHA=011dc082d31c060202e519548fdc2163974b3d2042e64be95f5d143ce03dfbd4
 OUT=$(cd "$(dirname "$0")/.." && pwd)/vendor/blood/pkg/ui/linux/third_party/lib
-LOCAL=${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}/wgpu-native-$TAG.a
+LIB=$OUT/libwgpu_native.a
+STAMP=$OUT/.wgpu.stamp
+CACHE=${ZONDA_BLOOD_CACHE:-$HOME/.cache/zonda}
+LOCAL=$CACHE/wgpu-native-$TAG.a
 
-mkdir -p "$OUT"
-T=$(mktemp -d "$OUT/.fetch.XXXXXX"); trap 'rm -r "$T"' EXIT
-if [ -f "$LOCAL" ] && echo "$LIB_SHA  $LOCAL" | sha256sum --check --status; then
-    cp --reflink=auto "$LOCAL" "$T/libwgpu_native.a"
-else
-    echo "fetch-wgpu: downloading wgpu-native $TAG" >&2
-    curl -fsSL -o "$T/w.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$TAG/wgpu-linux-x86_64-release.zip"
-    echo "$ZIP_SHA  $T/w.zip" | sha256sum --check --status || { echo "fetch-wgpu: wrong checksum for the download" >&2; exit 1; }
-    unzip -qj "$T/w.zip" lib/libwgpu_native.a -d "$T"
-    echo "$LIB_SHA  $T/libwgpu_native.a" | sha256sum --check --status || { echo "fetch-wgpu: wrong checksum for the library" >&2; exit 1; }
+die() { echo "fetch-wgpu: $*" >&2; exit 1; }
+write_stamp() {
+    printf '%s %s\n' "$LIB_SHA" "$(stat -c '%s %.9Y %i' "$LIB")" > "$STAMP.$$"
+    mv -f "$STAMP.$$" "$STAMP"
+}
+
+mkdir -p "$OUT" "$CACHE"
+
+# If the worktree copy is already valid (e.g. missing or stale stamp), just refresh the stamp.
+if [ -f "$LIB" ] && echo "$LIB_SHA  $LIB" | sha256sum --check --status; then
+    write_stamp
+    exit 0
 fi
-[ -f "$LOCAL" ] || { mkdir -p "$(dirname "$LOCAL")"; cp --reflink=auto "$T/libwgpu_native.a" "$LOCAL.$$"; mv "$LOCAL.$$" "$LOCAL"; }
-mv "$T/libwgpu_native.a" "$OUT/libwgpu_native.a"
+
+T=$(mktemp -d "$OUT/.fetch.XXXXXX"); trap 'rm -rf "$T"' EXIT
+
+# Serialize cache check/download across worktrees; replace $LOCAL whenever it is missing or corrupt.
+(
+    flock 9
+    if [ -f "$LOCAL" ] && echo "$LIB_SHA  $LOCAL" | sha256sum --check --status; then
+        cp --reflink=auto "$LOCAL" "$T/libwgpu_native.a"
+    else
+        for c in curl unzip sha256sum; do command -v "$c" >/dev/null || die "missing $c"; done
+        echo "fetch-wgpu: downloading wgpu-native $TAG" >&2
+        curl -fsSL --retry 3 -o "$T/w.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$TAG/wgpu-linux-x86_64-release.zip"
+        echo "$ZIP_SHA  $T/w.zip" | sha256sum --check --status || die "wrong checksum for the download"
+        unzip -qj "$T/w.zip" lib/libwgpu_native.a -d "$T"
+        echo "$LIB_SHA  $T/libwgpu_native.a" | sha256sum --check --status || die "wrong checksum for the library"
+        cp --reflink=auto "$T/libwgpu_native.a" "$LOCAL.$$"
+        mv -f "$LOCAL.$$" "$LOCAL"
+    fi
+) 9>"$LOCAL.lock"
+
+mv -f "$T/libwgpu_native.a" "$LIB"
+write_stamp

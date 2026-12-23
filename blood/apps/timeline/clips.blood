@@ -1,0 +1,107 @@
+/// Where clips land on screen, and which one is under the pointer.
+namespace timeline
+
+pub struct Clip {
+    pub id: str
+    pub name: str
+    pub start: zonda.time.Ticks
+    pub length: zonda.time.Ticks
+    /// Its media file can't be found.
+    pub missing: bool = false
+}
+
+fn Clip.end(c: Clip) -> i64 { c.start.value.saturating_add(c.length.value) }
+
+/// One drawn block, from pixel `x0` up to `x1`. Clips too narrow to draw on their own are `tiny`:
+/// each fills the whole cell of the grid it falls in, and neighbouring cells make one block. So
+/// however many clips there are, there are never more blocks than cells across the window.
+@derive(Copy, Eq, Show)
+struct Block { x0: i64, x1: i64, clip: u64, missing: bool, tiny: bool = false }
+
+/// Index of the first clip that ends after `t`. Clips are in order and don't overlap.
+fn first_ending_after(clips: [Clip], t: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = clips.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if clips[mid].end() > t { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// The clip on screen at `t`.
+fn clip_at(clips: [Clip], t: i64) -> Option<u64> {
+    let i = first_ending_after(clips, t)
+    if i < clips.len() && clips[i].start.value <= t { .Some(i) } else { .None }
+}
+
+/// The blocks between pixel 0 and `width`. Clips narrower than `tiny` pixels share cells that wide.
+fn blocks_of(clips: [Clip], scale: Scale, width: i64, tiny: i64) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let i = first_ending_after(clips, scale.at(-tiny))
+    while i < clips.len() {
+        let c = clips[i]
+        let x0 = scale.px(c.start.value)
+        if x0 >= width { break }
+        let x1 = scale.px(c.end())
+        if x1 - x0 >= tiny {
+            out.push(Block { x0, x1, clip: i, missing: c.missing })
+        } else {
+            let cell = cell_px(c.start.value, scale, tiny)
+            let joined = false
+            if out.len() > 0 {
+                let last = out[out.len() - 1]
+                if last.tiny && cell < last.x1 {
+                    // The same cell as the clip before: red wins, so a missing clip always shows.
+                    joined = c.missing == last.missing || !c.missing
+                    if !joined {
+                        if last.x1 - last.x0 <= tiny { out[out.len() - 1].missing = true; joined = true } else { out[out.len() - 1].x1 = cell }
+                    }
+                } else if last.tiny && cell == last.x1 && c.missing == last.missing {
+                    out[out.len() - 1].x1 = cell + tiny
+                    joined = true
+                }
+            }
+            if !joined { out.push(Block { x0: cell, x1: cell + tiny, clip: i, missing: c.missing, tiny: true }) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The left edge of the cell a tiny clip fills. Cells are counted from time 0, so they stay put on
+/// the timeline while it scrolls.
+fn cell_px(start: i64, scale: Scale, tiny: i64) -> i64 {
+    let cell = scale.per_px.saturating_mul(tiny)
+    scale.px(start / cell * cell)
+}
+
+/// The clip drawn at pixel `px`; failing that, a tiny one within `slop` pixels.
+fn clip_under(clips: [Clip], blocks: [Block], scale: Scale, px: i64, tiny: i64, slop: i64) -> Option<u64> {
+    let wide: Option<u64> = .None
+    let near = false
+    for b in blocks {
+        let inside = px >= b.x0 && px < b.x1
+        // Tiny blocks are drawn over their neighbours, so they win.
+        if b.tiny && inside { return tiny_near(clips, scale, px, tiny) }
+        if b.tiny && px >= b.x0 - slop && px < b.x1 + slop { near = true }
+        if !b.tiny && inside { wide = .Some(b.clip) }
+    }
+    if wide is .None && near { tiny_near(clips, scale, px, tiny) } else { wide }
+}
+
+/// The clip too narrow to draw on its own that lies nearest to pixel `px`.
+priv fn tiny_near(clips: [Clip], scale: Scale, px: i64, tiny: i64) -> Option<u64> {
+    let t = scale.at(px).saturating_add(scale.per_px / 2)
+    let from = first_ending_after(clips, scale.at(px - 4 * tiny))
+    let best: Option<u64> = .None
+    let best_off = std.i64.MAX
+    for i in from..clips.len() {
+        let c = clips[i]
+        if scale.px(c.start.value) > px + 4 * tiny { break }
+        if scale.px(c.end()) - scale.px(c.start.value) >= tiny { continue }
+        let off = std.num.max(std.num.max(c.start.value.saturating_sub(t), t.saturating_sub(c.end() - 1)), 0)
+        if off < best_off { best = .Some(i); best_off = off }
+    }
+    best
+}

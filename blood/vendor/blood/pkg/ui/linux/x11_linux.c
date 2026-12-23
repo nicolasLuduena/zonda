@@ -723,6 +723,7 @@ static uint8_t x11_xkb_mod_bit(struct xkb_keymap *map, const char *name) {
 }
 
 static void x11_install_xkb_map(LinuxShell *s, struct xkb_keymap *map, struct xkb_state *nst) {
+    compose_reset(s);
     if (s->xkb_st) xkb_state_unref(s->xkb_st);
     if (s->xkb_map) xkb_keymap_unref(s->xkb_map);
     s->xkb_map = map;
@@ -1077,7 +1078,8 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     uint32_t ev_mask = XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE;
     if (!s->no_key) ev_mask |= XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE | XCB_EVENT_MASK_FOCUS_CHANGE;
     if (!s->ignores_mouse) {
-        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
+        ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE
+                 | XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_LEAVE_WINDOW;
     }
     bool override_redirect = s->no_key || s->is_overlay;
     xcb_visualid_t argb = s->is_panel ? x11_argb_visual(scr) : XCB_NONE;
@@ -1135,12 +1137,32 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     return s->gpu != NULL;
 }
 
-// X11's core modifier mask: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
+// Keys and pointers carry the same core state. Only the low byte holds modifiers.
+static uint8_t x11_state_mods(const LinuxShell *s, uint16_t state) {
+    uint8_t mods = (uint8_t)(state & 0xFFu);
+    if (!s->x11_mods_valid || !s->xkb_map) return mods;
+    const uint8_t live[3] = { s->x11_mod_num_lock, s->x11_mod_level3, s->x11_mod_level5 };
+    const uint8_t xkb[3] = { s->x11_xkb_mod_num, s->x11_xkb_mod_level3, s->x11_xkb_mod_level5 };
+    uint8_t lock = x11_effective_lock_mode(s->x11_mods_valid, s->x11_lock_mode, s->x11_has_xkb,
+                                           s->x11_lock_map_empty, s->x11_xkb_shifted_caps_only);
+    return x11_translate_xkb_mods(mods, live, xkb, s->x11_mod_preserve, lock);
+}
+
+// Use the event's snapshot without changing the keyboard state on every motion.
+static uint32_t x11_pointer_mods(const LinuxShell *s, uint16_t state) {
+    uint8_t mods = x11_state_mods(s, state);
+    return ((mods & XCB_MOD_MASK_CONTROL) ? MOD_PRIMARY : 0u)
+         | ((mods & XCB_MOD_MASK_SHIFT) ? MOD_SHIFT : 0u)
+         | ((mods & XCB_MOD_MASK_1) ? MOD_ALT : 0u)
+         | ((mods & XCB_MOD_MASK_4) ? MOD_SUPER : 0u);
+}
+
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
-    xcb_generic_event_t *ev;
+    xcb_generic_event_t *ev = NULL, *peek = NULL;
     bool exposed = false;
-    while ((ev = xcb_poll_for_event(s->xcb)) != NULL) {
+    while ((ev = (peek ? peek : xcb_poll_for_event(s->xcb))) != NULL) {
+        peek = NULL;
         uint8_t type = ev->response_type & 0x7Fu;
         bool synthetic = (ev->response_type & 0x80u) != 0u;
         if (type == XCB_CLIENT_MESSAGE) {
@@ -1164,14 +1186,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                 synthetic, (uint8_t)kp->detail, (uint32_t)kp->time, (uint32_t)XCB_CURRENT_TIME);
             if (!s->no_key && s->xkb_st) {
                 uint32_t eff_group = x11_effective_group(kp->state, s->x11_has_xkb, s->x11_mod_mode_switch);
-                uint8_t xkb_in_mods = (uint8_t)(kp->state & 0xFFu);
-                if (s->x11_mods_valid && s->xkb_map) {
-                    const uint8_t live_m[3] = { s->x11_mod_num_lock, s->x11_mod_level3, s->x11_mod_level5 };
-                    const uint8_t xkb_m[3] = { s->x11_xkb_mod_num, s->x11_xkb_mod_level3, s->x11_xkb_mod_level5 };
-                    uint8_t eff_lock = x11_effective_lock_mode(s->x11_mods_valid, s->x11_lock_mode, s->x11_has_xkb, s->x11_lock_map_empty, s->x11_xkb_shifted_caps_only);
-                    xkb_in_mods = x11_translate_xkb_mods(xkb_in_mods, live_m, xkb_m, s->x11_mod_preserve, eff_lock);
-                }
-                xkb_state_update_mask(s->xkb_st, xkb_in_mods, 0, 0, 0, 0, eff_group);
+                xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kp->state), 0, 0, 0, 0, eff_group);
                 xkb_keysym_t xkb_sym = xkb_state_key_get_one_sym(s->xkb_st, kp->detail);
                 bool core_override = false;
                 xkb_keysym_t core_sym = x11_lookup_core_keysym(s, kp->detail, kp->state, xkb_sym, &core_override);
@@ -1188,8 +1203,30 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
             x11_repeat_record_release(
                 &s->x11_has_rel, &s->x11_last_rel_detail, &s->x11_last_rel_time,
                 s->no_key, synthetic, (uint8_t)kr->detail, (uint32_t)kr->time, (uint32_t)XCB_CURRENT_TIME);
+            bool is_repeat_rel = false;
+            if (!s->no_key && !synthetic && kr->time != XCB_CURRENT_TIME) {
+                peek = xcb_poll_for_queued_event(s->xcb);
+                if (peek && (peek->response_type & 0x7Fu) == XCB_KEY_PRESS && (peek->response_type & 0x80u) == 0u) {
+                    const xcb_key_press_event_t *nkp = (const xcb_key_press_event_t *)peek;
+                    if (nkp->detail == kr->detail && nkp->time == kr->time) is_repeat_rel = true;
+                }
+            }
+            if (!s->no_key && !is_repeat_rel && s->xkb_st) {
+                uint32_t eff_group = x11_effective_group(kr->state, s->x11_has_xkb, s->x11_mod_mode_switch);
+                xkb_state_update_mask(s->xkb_st, x11_state_mods(s, kr->state), 0, 0, 0, 0, eff_group);
+                key_up(s, kr->detail, (int32_t)kr->detail);
+            }
+        } else if (type == XCB_LEAVE_NOTIFY) {
+            if (!s->ignores_mouse) {
+                const xcb_leave_notify_event_t *ln = (const xcb_leave_notify_event_t *)ev;
+                uint16_t btns = XCB_BUTTON_MASK_1 | XCB_BUTTON_MASK_2 | XCB_BUTTON_MASK_3;
+                if (ln->mode == XCB_NOTIFY_MODE_NORMAL && (ln->state & btns) == 0u) {
+                    push_point(s, EV_MOVE, x11_pointer_mods(s, ln->state), -1.0, -1.0);
+                }
+            }
         } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
             s->x11_has_rel = false;
+            compose_reset(s);
             // A keyboard grab (a menu, a WM drag) or the pointer's own focus moves no window focus.
             const xcb_focus_in_event_t *fe = (const xcb_focus_in_event_t *)ev;
             if (!s->no_key && fe->mode == XCB_NOTIFY_MODE_NORMAL && fe->detail != XCB_NOTIFY_DETAIL_POINTER) {
@@ -1198,15 +1235,23 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_MOTION_NOTIFY) {
             if (!s->ignores_mouse) {
                 const xcb_motion_notify_event_t *mn = (const xcb_motion_notify_event_t *)ev;
-                push_point(s, EV_MOVE, mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
+                push_point(s, EV_MOVE, x11_pointer_mods(s, mn->state),
+                           mn->event_x / effective_scale(s), mn->event_y / effective_scale(s));
             }
         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
             if (!s->ignores_mouse) {
                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
-                if (bp->detail == 1) {
-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+                if (bp->detail >= 1 && bp->detail <= 3) {
+                    uint32_t btn_bits = bp->detail == 1 ? LINUX_BUTTON_LEFT
+                                      : (bp->detail == 3 ? LINUX_BUTTON_RIGHT : LINUX_BUTTON_MIDDLE);
+                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP,
+                               x11_pointer_mods(s, bp->state) | btn_bits,
+                               bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                } else if (type == XCB_BUTTON_PRESS && (bp->detail >= 4 && bp->detail <= 7)) {
+                    int32_t a = bp->detail == 6 ? 24 * 16 : (bp->detail == 7 ? -24 * 16 : 0);
+                    int32_t b = bp->detail == 4 ? 24 * 16 : (bp->detail == 5 ? -24 * 16 : 0);
+                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = x11_pointer_mods(s, bp->state),
+                                                 .a = a, .b = b, .t_ns = mono_ns() });
                 }
             }
         } else if (type == XCB_SELECTION_CLEAR) {
