@@ -1,0 +1,1086 @@
+/// Translated tests for timeline filmstrips, overlay thumbnails, audio waveform caches,
+/// bounded in-memory cache limits, and content-addressed background cache worker.
+/// Oracle sources:
+/// - `crates/zonda-ui/src/timeline_cache.rs` (unit tests)
+/// - `crates/zonda-ui/tests/acceptance_filmstrip_orientation.rs`
+/// - `crates/zonda-ui/tests/acceptance_timeline_ui.rs` (timeline cache persistence and worker)
+namespace zonda_ui.panels.timeline
+
+priv const Q_RED: [u8; 3] = [255u8, 0u8, 0u8]
+priv const Q_LIME: [u8; 3] = [0u8, 255u8, 0u8]
+priv const Q_BLUE: [u8; 3] = [0u8, 0u8, 255u8]
+priv const Q_YELLOW: [u8; 3] = [255u8, 255u8, 0u8]
+
+priv fn push_ascii(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i16_le(mut out: Vec<u8>, v: i16) {
+    let u = if v < 0i16 {
+        ((65536i32 + v.to_i32()) & 0xFFFFi32).to_u16()
+    } else {
+        (v.to_i32() & 0xFFFFi32).to_u16()
+    }
+    push_u16_le(mut out, u)
+}
+
+/// Writes a deterministic 16-bit PCM mono WAV (48 kHz) with a 440 Hz tone.
+priv fn write_sine_wav(
+    path: str,
+    sample_rate: u32,
+    channels: u16,
+    freq_hz: f64,
+    amplitude: f64,
+    duration_secs: f64,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let num_frames = std.f64.round(sample_rate.to_f64() * duration_secs).to_u64()
+    let total_samples = num_frames * channels.to_u64()
+    let data_bytes = (total_samples * 2u64).to_u32()
+    let byte_rate = sample_rate * channels.to_u32() * 2u32
+    let block_align = channels * 2u16
+
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+    push_ascii(mut out, "RIFF")
+    push_u32_le(mut out, 36u32 + data_bytes)
+    push_ascii(mut out, "WAVE")
+    push_ascii(mut out, "fmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, channels)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, 16u16)
+    push_ascii(mut out, "data")
+    push_u32_le(mut out, data_bytes)
+
+    let two_pi: f64 = 6.283185307179586
+    let sr_f = sample_rate.to_f64()
+    let i: u64 = 0u64
+    while i < num_frames {
+        let t = i.to_f64() / sr_f
+        let v = std.f64.sin(two_pi * freq_hz * t) * amplitude
+        let clamped = std.f64.clamp(v, -1.0, 1.0)
+        let sample_i16 = std.f64.round(clamped * 32_767.0).to_i64().to_i16()
+        let ch: u16 = 0u16
+        while ch < channels {
+            push_i16_le(mut out, sample_i16)
+            ch += 1u16
+        }
+        i += 1u64
+    }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn make_badge_png_bytes(width: u32, height: u32) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let total = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(total * 4u64)
+    let y: u64 = 0u64
+    while y < height.to_u64() {
+        let x: u64 = 0u64
+        while x < width.to_u64() {
+            let checker = ((x / 16u64) + (y / 16u64)) % 2u64 == 0u64
+            if checker {
+                pixels.push(56u8); pixels.push(189u8); pixels.push(248u8); pixels.push(255u8)
+            } else {
+                pixels.push(245u8); pixels.push(158u8); pixels.push(11u8); pixels.push(255u8)
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let img = zonda.picture.RgbaImageBuffer.new(width, height, move pixels)?
+    zonda.picture.encode_png_bytes(img)?
+}
+
+priv fn fixture_path(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve("../tests/fixtures/${name}")?
+}
+
+/// Builds a deterministic cache-test project on disk with copied video/overlay/audio assets.
+priv fn make_cache_project(
+    project_dir: str,
+) -> (str, zonda.doc.Project)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError, zonda.picture.PictureError } {
+    std.sys.Fs.make_dir_all(std.path.join(project_dir, "assets"))?
+    let canonical = std.sys.Fs.resolve(project_dir)?
+
+    let video_path = std.path.join(canonical, "assets/reel.mp4")
+    std.sys.Fs.write(video_path, std.sys.Fs.read(fixture_path("v1_bt709_quads.mp4")?)?)?
+    let video_sha = zonda.doc.sha256_file(video_path)?
+    let video_size = std.sys.Fs.stat(video_path)?.len
+
+    let overlay_path = std.path.join(canonical, "assets/overlay_badge.png")
+    std.sys.Fs.write(overlay_path, make_badge_png_bytes(64u32, 48u32)?)?
+    let overlay_sha = zonda.doc.sha256_file(overlay_path)?
+    let overlay_size = std.sys.Fs.stat(overlay_path)?.len
+
+    let audio_path = std.path.join(canonical, "assets/voiceover.wav")
+    write_sine_wav(audio_path, 48_000u32, 1u16, 440.0, 0.85, 1.0)?
+    let audio_sha = zonda.doc.sha256_file(audio_path)?
+    let audio_size = std.sys.Fs.stat(audio_path)?.len
+
+    let one_s = zonda.time.Ticks.from_seconds(1i64)?
+    let rate_one = zonda.time.Rational.new(1i64, 1i64)?
+
+    let project = zonda.doc.Project.new("Campaign Studio", "2026-12-15T00:00:00Z")?
+    project.media.insert("media-video", zonda.doc.SmartMedia {
+        id: "media-video"
+        kind: .Video
+        storage: .CopiedAsset
+        asset_path: "assets/reel.mp4"
+        sha256: video_sha
+        size_bytes: video_size
+        width: 128u32
+        height: 96u32
+        duration: .Some(one_s)
+    })
+    project.media.insert("media-overlay", zonda.doc.SmartMedia {
+        id: "media-overlay"
+        kind: .Image
+        storage: .CopiedAsset
+        asset_path: "assets/overlay_badge.png"
+        sha256: overlay_sha
+        size_bytes: overlay_size
+        width: 64u32
+        height: 48u32
+    })
+    project.media.insert("media-audio", zonda.doc.SmartMedia {
+        id: "media-audio"
+        kind: .Audio
+        storage: .CopiedAsset
+        asset_path: "assets/voiceover.wav"
+        sha256: audio_sha
+        size_bytes: audio_size
+        width: 0u32
+        height: 0u32
+        duration: .Some(one_s)
+    })
+
+    let timeline = zonda.doc.Timeline {
+        width: 128u32
+        height: 96u32
+        background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
+        frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?
+        duration: one_s
+        tracks: [
+            zonda.doc.Track {
+                id: "track-v1"
+                name: "Video 1"
+                kind: .Video
+                visible: true
+                clips: [zonda.doc.Clip {
+                    id: "clip-v1"
+                    name: "Hero Shot"
+                    media_id: "media-video"
+                    timeline_in: zonda.time.ZERO
+                    duration: one_s
+                    source_in: zonda.time.ZERO
+                    playback_rate: rate_one
+                    opacity: 1.0f32
+                    transform: zonda.doc.Transform2D.identity()
+                }]
+            },
+            zonda.doc.Track {
+                id: "track-ov1"
+                name: "Overlay 1"
+                kind: .Overlay
+                visible: true
+                clips: [zonda.doc.Clip {
+                    id: "clip-ov1"
+                    name: "Brand Bug"
+                    media_id: "media-overlay"
+                    timeline_in: zonda.time.Ticks.from_millis(100i64)?
+                    duration: zonda.time.Ticks.from_millis(700i64)?
+                    source_in: zonda.time.ZERO
+                    playback_rate: rate_one
+                    opacity: 0.9f32
+                    transform: zonda.doc.Transform2D.identity()
+                }]
+            },
+        ]
+    }
+    project.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel"
+        name: "Launch Reel"
+        body: .Timed { timeline }
+    })
+    project.audio_tracks.insert("comp-reel", [zonda.doc.AudioTrack {
+        id: "track-a1"
+        name: "Voiceover"
+        gain: 1.0f32
+        muted: false
+        clips: [zonda.doc.AudioClip {
+            id: "clip-a1"
+            name: "VO Take 1"
+            media_id: "media-audio"
+            timeline_in: zonda.time.ZERO
+            duration: one_s
+            source_in: zonda.time.ZERO
+            playback_rate: rate_one
+            gain: 1.0f32
+            muted: false
+        }]
+    }])
+    project.deliverables.insert("deliv-timed", zonda.doc.Deliverable {
+        id: "deliv-timed"
+        name: "Reel Master"
+        composition_id: "comp-reel"
+        format: .Mp4
+        width: 128u32
+        height: 96u32
+        copy_docs: []
+    })
+    (canonical, project)
+}
+
+// --- Unit tests translated from `crates/zonda-ui/src/timeline_cache.rs` ---
+
+test "strips: compute_waveform_peaks bounds non-finite and handles empty" {
+    let empty: Vec<f32> = []
+    let zero_peaks = compute_waveform_peaks(empty.view_of(), 8u64)
+    assert zero_peaks.len() == 8u64
+    for p in zero_peaks { assert p == 0.0f32 }
+    let pcm: Vec<f32> = [0.2f32, -0.5f32, std.f32.NAN, 1.8f32, -0.25f32, 0.1f32, 0.0f32, -0.75f32]
+    let peaks = compute_waveform_peaks(pcm.view_of(), 2u64)
+    assert peaks.len() == 2u64
+    assert std.f32.abs(peaks[0] - 1.0f32) < 1e-4f32
+    assert std.f32.abs(peaks[1] - 0.75f32) < 1e-4f32
+}
+
+priv fn crop_test_frame(portrait: bool) -> frames.VideoFrame {
+    let width: u32 = if portrait { 16u32 } else { 64u32 }
+    let height: u32 = if portrait { 64u32 } else { 8u32 }
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let y_plane: Vec<u8> = Vec.with_capacity(w * h)
+    for at in 0..(w * h) {
+        let x = at % w
+        let y = at / w
+        let white = if portrait {
+            y >= 28u64 && y < 36u64
+        } else {
+            x >= 24u64 && x < 40u64
+        }
+        y_plane.push(if white { 235u8 } else { 16u8 })
+    }
+    let uv_len = (w * h) / 4u64
+    frames.VideoFrame {
+        seq: 0u64
+        pts: zonda.time.ZERO
+        width
+        height
+        y_plane
+        u_plane: Vec.filled(uv_len, 128u8)
+        v_plane: Vec.filled(uv_len, 128u8)
+        y_stride: width
+        uv_stride: width / 2u32
+        color_space: .Bt709
+        color_range: .Limited
+    }
+}
+
+test "strips: filmstrip_tiles_crop_the_frame_instead_of_stretching_it" {
+    for portrait in [true, false] {
+        let frame = crop_test_frame(portrait)
+        let strip: Vec<u8> = Vec.filled(32u64 * 8u64 * 4u64, 0u8)
+        blit_yuv420p_tile_into_strip(frame, mut strip.items.slice_mut(0, 32u64 * 8u64 * 4u64), 32u32, 16u32, 16u32, 8u32)
+        for at in 0..(32u64 * 8u64) {
+            let base = at * 4u64
+            let expected: [u8; 4] = if at % 32u64 < 16u64 { [0u8, 0, 0, 0] } else { [255u8, 255, 255, 255] }
+            assert strip[base] == expected[0] && strip[base + 1u64] == expected[1]
+                && strip[base + 2u64] == expected[2] && strip[base + 3u64] == expected[3]
+        }
+    }
+}
+
+test "strips: render_waveform_rgba_produces_expected_dimensions_and_non_empty_bars" {
+    let peaks: Vec<f32> = [0.2f32, 0.8f32, 0.5f32, 1.0f32]
+    let rgba = render_waveform_rgba(peaks.view_of(), 64u32, 20u32, [16u8, 185u8, 129u8], [100u8, 100u8, 110u8])
+    assert rgba.len() == 64u64 * 20u64 * 4u64
+    let non_zero_alpha = 0u64
+    for i in 0..(64u64 * 20u64) {
+        if rgba[i * 4u64 + 3u64] > 0u8 { non_zero_alpha += 1u64 }
+    }
+    assert non_zero_alpha > 64u64
+}
+
+// --- Acceptance filmstrip orientation test ---
+
+test "strips: filmstrip_tiles_show_clips_in_display_orientation" {
+    provide { frames.FramesFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u7_orient")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let project_dir = std.path.join(tmp.path(), "proj")
+        std.sys.Fs.make_dir_all(std.path.join(project_dir, "assets"))?
+        let canonical = std.sys.Fs.resolve(project_dir)?
+        let project = zonda.doc.Project.new("Filmstrip", "2026-12-22T10:00:00Z")?
+
+        let cases: [(str, str, u32, u32, [[u8; 3]; 4]); 6] = [
+            ("media_quads", "media_quads.mp4", 64u32, 48u32, [Q_RED, Q_LIME, Q_BLUE, Q_YELLOW]),
+            ("media_rot90", "media_rot90.mp4", 48u32, 64u32, [Q_LIME, Q_YELLOW, Q_RED, Q_BLUE]),
+            ("media_rot180", "media_rot180.mp4", 64u32, 48u32, [Q_YELLOW, Q_BLUE, Q_LIME, Q_RED]),
+            ("media_rot270", "media_rot270.mp4", 48u32, 64u32, [Q_BLUE, Q_RED, Q_YELLOW, Q_LIME]),
+            ("media_sar43", "media_sar43.mp4", 96u32, 48u32, [Q_RED, Q_LIME, Q_BLUE, Q_YELLOW]),
+            ("media_sar43_rot90", "media_sar43_rot90.mp4", 48u32, 96u32, [Q_LIME, Q_YELLOW, Q_RED, Q_BLUE]),
+        ]
+
+        for case in cases {
+            let (id, file_name, tile_w, tile_h, quads) = case
+            let source = fixture_path(file_name)?
+            let asset_rel = "assets/${file_name}"
+            let target = std.path.join(canonical, asset_rel)
+            std.sys.Fs.write(target, std.sys.Fs.read(source)?)?
+            let sha = zonda.doc.sha256_file(target)?
+            let size = std.sys.Fs.stat(target)?.len
+            project.media.insert(id.clone(), zonda.doc.SmartMedia {
+                id: id.clone()
+                kind: .Video
+                storage: .CopiedAsset
+                asset_path: asset_rel
+                sha256: sha
+                size_bytes: size
+                width: tile_w
+                height: tile_h
+                duration: .Some(zonda.time.Ticks.from_seconds(1i64)?)
+            })
+
+            for from_cache in [false, true] {
+                let strip = load_or_generate_video_filmstrip(
+                    canonical,
+                    project,
+                    id,
+                    zonda.time.ZERO,
+                    zonda.time.Ticks.from_seconds(1i64)?,
+                    3u32,
+                    tile_w,
+                    tile_h,
+                )?
+                assert strip.from_cache == from_cache
+                assert strip.width == tile_w * 3u32 && strip.height == tile_h
+                let dx: u64 = 4u64
+                let dy: u64 = 4u64
+                let points: Vec<(u64, u64)> = []
+                let offsets: [(u64, u64); 2] = [(dx, dy), ((tile_w / 4u32).to_u64(), (tile_h / 4u32).to_u64())]
+                for off in offsets {
+                    let (px, py) = off
+                    points.push((px, py))
+                    points.push(((tile_w.to_u64() - 1u64) - px, py))
+                    points.push((px, (tile_h.to_u64() - 1u64) - py))
+                    points.push(((tile_w.to_u64() - 1u64) - px, (tile_h.to_u64() - 1u64) - py))
+                }
+                for tile in 0u64..3u64 {
+                    let off_len = points.len()
+                    for idx in 0..off_len {
+                        let (px, py) = points[idx]
+                        let quadrant = idx % 4u64
+                        let at = ((py * strip.width.to_u64() + tile * tile_w.to_u64() + px) * 4u64)
+                        let r = strip.rgba[at]
+                        let g = strip.rgba[at + 1u64]
+                        let b = strip.rgba[at + 2u64]
+                        let expected = quads[quadrant]
+                        let dr = if r >= expected[0] { r - expected[0] } else { expected[0] - r }
+                        let dg = if g >= expected[1] { g - expected[1] } else { expected[1] - g }
+                        let db = if b >= expected[2] { b - expected[2] } else { expected[2] - b }
+                        assert dr <= 60u8 && dg <= 60u8 && db <= 60u8
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --- Acceptance cache persistence test ---
+
+test "strips: timeline_cache_persists_filmstrips_and_waveforms_in_zonda_cache_without_mutating_source" {
+    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u7_cache")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "CacheStudio"))?
+        let video_before = zonda.doc.sha256_file(std.path.join(canonical, "assets/reel.mp4"))?
+        let audio_before = zonda.doc.sha256_file(std.path.join(canonical, "assets/voiceover.wav"))?
+        let dur = match project.media.lookup("media-video") {
+            .Some(media) => media.duration ?? zonda.time.Ticks.from_seconds(1i64)?,
+            .None => zonda.time.Ticks.from_seconds(1i64)?,
+        }
+
+        let strip1 = load_or_generate_video_filmstrip(
+            canonical,
+            project,
+            "media-video",
+            zonda.time.ZERO,
+            dur,
+            DEFAULT_FILMSTRIP_TILES,
+            DEFAULT_THUMB_TILE_WIDTH,
+            DEFAULT_THUMB_TILE_HEIGHT,
+        )?
+        assert !strip1.from_cache
+        assert strip1.width == DEFAULT_FILMSTRIP_TILES * DEFAULT_THUMB_TILE_WIDTH
+        assert strip1.height == DEFAULT_THUMB_TILE_HEIGHT
+        assert strip1.cache_path.starts_with(std.path.join(canonical, ".zonda/cache/thumbnails/"))
+        assert std.sys.Fs.stat(strip1.cache_path)?.kind is .File
+        let png_bytes = std.sys.Fs.read(strip1.cache_path)?
+        let png_img = zonda.picture.decode_png_bytes(png_bytes.view_of())?
+        assert png_img.width == strip1.width && png_img.height == strip1.height
+
+        let strip2 = load_or_generate_video_filmstrip(
+            canonical,
+            project,
+            "media-video",
+            zonda.time.ZERO,
+            dur,
+            DEFAULT_FILMSTRIP_TILES,
+            DEFAULT_THUMB_TILE_WIDTH,
+            DEFAULT_THUMB_TILE_HEIGHT,
+        )?
+        assert strip2.from_cache
+        assert strip2.rgba == strip1.rgba
+
+        let ov = load_or_generate_image_thumbnail(canonical, project, "media-overlay", DEFAULT_THUMB_TILE_WIDTH, DEFAULT_THUMB_TILE_HEIGHT)?
+        assert !ov.from_cache
+        assert ov.cache_path.starts_with(std.path.join(canonical, ".zonda/cache/thumbnails/"))
+        let ov2 = load_or_generate_image_thumbnail(canonical, project, "media-overlay", DEFAULT_THUMB_TILE_WIDTH, DEFAULT_THUMB_TILE_HEIGHT)?
+        assert ov2.from_cache && ov2.rgba == ov.rgba
+
+        let wf1 = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS)?
+        assert !wf1.from_cache
+        assert wf1.peaks.len() == DEFAULT_WAVEFORM_BINS
+        let strongest: f32 = 0.0f32
+        for p in wf1.peaks { if p > strongest { strongest = p } }
+        assert strongest > 0.5f32
+        assert wf1.cache_path.starts_with(std.path.join(canonical, ".zonda/cache/waveforms/"))
+
+        let wf2 = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS)?
+        assert wf2.from_cache
+        assert wf2.peaks.len() == wf1.peaks.len()
+        for i in 0..wf1.peaks.len() { assert wf2.peaks[i] == wf1.peaks[i] }
+
+        std.sys.Fs.write(wf1.cache_path, std.bytes.of_str("{not valid json"))?
+        let wf3 = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, dur, DEFAULT_WAVEFORM_BINS)?
+        assert !wf3.from_cache
+        for i in 0..wf1.peaks.len() { assert wf3.peaks[i] == wf1.peaks[i] }
+
+        let warmed = warm_timeline_media_cache(canonical, project, "comp-reel")
+        assert warmed.filmstrips.contains("clip-v1")
+        assert warmed.filmstrips.contains("clip-ov1")
+        assert warmed.waveforms.contains("clip-a1")
+
+        let bad_subdir = try ensure_project_cache_subdir(canonical, "../escape")
+        assert bad_subdir is .Err(_)
+
+        assert zonda.doc.sha256_file(std.path.join(canonical, "assets/reel.mp4"))? == video_before
+        assert zonda.doc.sha256_file(std.path.join(canonical, "assets/voiceover.wav"))? == audio_before
+    }
+}
+
+priv fn sync_missing_jobs(
+    mut worker: TimelineCacheWorker,
+    jobs_tx: std.sync.Channel<TimelineCacheJob>,
+    results_rx: std.sync.Channel<TimelineCacheResult>,
+    mut resident: Set<TimelineCacheContentKey>,
+    project_dir: str,
+    project: zonda.doc.Project,
+) -> u64 needs { std.sys.Clock } {
+    let plan = collect_composition_cache_plan(project_dir, project, "comp-reel")
+    let missing: Vec<TimelineCacheJob> = []
+    for job in plan.jobs {
+        if !resident.contains(job.key.clone()) {
+            missing.push(job.clone())
+        }
+    }
+    let count = missing.len()
+    let queued: u64 = 0u64
+    for job in move missing {
+        match jobs_tx.try_send(move job) {
+            .Ok(_) => { queued += 1u64 }
+            .Err(error) => {
+                match move error {
+                    .Full { item: _ } => {}
+                    .Closed { item: _ } => {}
+                }
+            }
+        }
+    }
+    worker.record_submitted(queued)
+    assert worker.wait_until_idle(results_rx, 5000u64)
+    for res in worker.drain_results(results_rx) {
+        assert !res.failed
+        assert res.width > 0u32 && res.height > 0u32
+        resident.insert(res.key.clone())
+    }
+    count
+}
+
+priv fn set_clip_duration(
+    mut project: zonda.doc.Project,
+    track_idx: u64,
+    clip_idx: u64,
+    new_duration: zonda.time.Ticks,
+) {
+    let .Some(comp) = project.compositions.lookup("comp-reel") else { return }
+    let .Timed { timeline } = comp.body else { return }
+    timeline.tracks[track_idx].clips[clip_idx].duration = new_duration
+    project.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: comp.id
+        name: comp.name
+        body: .Timed { timeline }
+    })
+}
+
+test "strips: background_cache_worker_reuses_content_keys_across_edits_and_uses_windowed_audio_decode" {
+    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u7_worker")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let scratch_dir = std.path.join(tmp.path(), "scratch")
+        std.sys.Fs.make_dir_all(scratch_dir)?
+
+        // Segmented 3s WAV: 0..1s silence, 1..2s loud tone, 2..3s silence.
+        let segmented_wav = std.path.join(scratch_dir, "segmented_3s.wav")
+        {
+            let sample_rate: u32 = 48_000u32
+            let num_samples = sample_rate * 3u32
+            let data_bytes = num_samples * 2u32
+            let wav: Vec<u8> = Vec.with_capacity(44u64 + data_bytes.to_u64())
+            push_ascii(mut wav, "RIFF")
+            push_u32_le(mut wav, 36u32 + data_bytes)
+            push_ascii(mut wav, "WAVEfmt ")
+            push_u32_le(mut wav, 16u32)
+            push_u16_le(mut wav, 1u16)
+            push_u16_le(mut wav, 1u16)
+            push_u32_le(mut wav, sample_rate)
+            push_u32_le(mut wav, sample_rate * 2u32)
+            push_u16_le(mut wav, 2u16)
+            push_u16_le(mut wav, 16u16)
+            push_ascii(mut wav, "data")
+            push_u32_le(mut wav, data_bytes)
+            let two_pi = 6.283185307179586
+            for i in 0..num_samples.to_u64() {
+                let pcm_val: i16 = if i >= (sample_rate).to_u64() && i < (sample_rate * 2u32).to_u64() {
+                    let t = i.to_f64() / sample_rate.to_f64()
+                    let v = std.f64.sin(two_pi * 440.0 * t) * 28_000.0
+                    std.f64.round(std.f64.clamp(v, -32_768.0, 32_767.0)).to_i16()
+                } else {
+                    0i16
+                }
+                push_i16_le(mut wav, pcm_val)
+            }
+            std.sys.Fs.write(segmented_wav, wav)?
+        }
+
+        let tone_window = mix.decode_audio_pcm_range_48k_stereo(
+            segmented_wav,
+            zonda.time.Ticks.from_seconds(1i64)?,
+            zonda.time.Ticks.from_seconds(1i64)?,
+        )?
+        let tone_frames = tone_window.frame_count()
+        assert tone_frames <= 50_000u64 && tone_frames >= 46_000u64
+        assert tone_window.peak_abs() > 0.55f32
+
+        let silence_window = mix.decode_audio_pcm_range_48k_stereo(
+            segmented_wav,
+            zonda.time.Ticks.from_seconds(2i64)?,
+            zonda.time.Ticks.from_seconds(1i64)?,
+        )?
+        assert silence_window.frame_count() <= 50_000u64
+        assert silence_window.peak_abs() < 0.01f32
+
+        let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "AsyncCacheStudio"))?
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
+        let worker = TimelineCacheWorker.new()
+        let resident_keys: Set<TimelineCacheContentKey> = Set.new()
+        scope {
+            let task = fork { cache_worker_work(jobs, results) }
+            defer std.tasks.Task.join_ok(move task)
+            defer std.sync.Channel.close(jobs)
+
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 3u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
+            assert cache_worker_stats(worker).failed_jobs == 0u64
+
+            // Unrelated edit reuses every resident content key with zero work.
+            project.title = "Campaign Studio v2"
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
+
+            // Trimming overlay clip (still image) is range-independent.
+            set_clip_duration(mut project, 1u64, 0u64, zonda.time.Ticks.from_millis(500i64)?)
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 0u64
+            assert cache_worker_stats(worker).completed_jobs == 3u64
+
+            // Trimming only the video clip submits exactly one new job.
+            set_clip_duration(mut project, 0u64, 0u64, zonda.time.Ticks.from_millis(600i64)?)
+            assert sync_missing_jobs(mut worker, jobs, results, mut resident_keys, canonical, project) == 1u64
+            assert cache_worker_stats(worker).completed_jobs == 4u64
+            worker.stop()
+        }
+    }
+}
+
+test "strips: cache_pixels_enforce_strict_memory_cap_and_active_retention" {
+    let cache = TimelinePixelCache.new()
+    let keys: Vec<TimelineCacheContentKey> = []
+    for i in 0u64..300u64 {
+        let key = TimelineCacheContentKey {
+            project_dir: "/projects/many"
+            media_id: "media-${i}"
+            media_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            kind: .VideoFilmstrip
+            source_in: zonda.time.ZERO
+            source_duration: zonda.time.Ticks.new(1i64)
+        }
+        keys.push(key.clone())
+        cache.insert(key, CachedStripPixels { width: 4u32, height: 3u32, rgba: Vec.filled(4u64 * 3u64 * 4u64, 128u8) })
+    }
+    assert cache.len() == 300u64
+    let active: Set<TimelineCacheContentKey> = Set.new()
+    for i in 290u64..300u64 {
+        active.insert(keys[i].clone())
+    }
+    let evicted = cache.enforce_cap(active, MAX_IN_MEMORY_TIMELINE_PIXELS)
+    // Rust active-key purge drops every inactive strip; only active keys survive.
+    assert cache.len() == 10u64
+    assert evicted.len() == 290u64
+    for i in 290u64..300u64 {
+        assert cache.contains(keys[i].clone())
+    }
+    assert cache_total_rgba_bytes(cache) == 10u64 * 4u64 * 3u64 * 4u64
+
+    // Even when every remaining key is still active, the hard cap holds strictly at 256.
+    for i in 0u64..246u64 {
+        cache.insert(keys[i].clone(), CachedStripPixels { width: 4u32, height: 3u32, rgba: Vec.filled(4u64 * 3u64 * 4u64, 128u8) })
+    }
+    assert cache.len() == 256u64
+    let newest = TimelineCacheContentKey {
+        project_dir: "/projects/many"
+        media_id: "extra"
+        media_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        kind: .VideoFilmstrip
+        source_in: zonda.time.ZERO
+        source_duration: zonda.time.Ticks.new(1i64)
+    }
+    let all_active: Set<TimelineCacheContentKey> = Set.new()
+    for i in 0u64..246u64 { all_active.insert(keys[i].clone()) }
+    for i in 290u64..300u64 { all_active.insert(keys[i].clone()) }
+    all_active.insert(newest.clone())
+    cache.insert(newest.clone(), CachedStripPixels { width: 4u32, height: 3u32, rgba: Vec.filled(4u64 * 3u64 * 4u64, 128u8) })
+    let evicted2 = cache.enforce_cap(all_active, MAX_IN_MEMORY_TIMELINE_PIXELS)
+    assert cache.len() == 256u64
+    assert evicted2.len() == 1u64
+    assert cache.contains(newest)
+}
+
+test "strips: cache_validation_rejects_bad_params_and_corrupt_cache_recovers" {
+    provide { frames.FramesFfi, mix.MixFfi, std.sys.SystemFs, std.sys.Env.Snapshot } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u7_bad")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "ValidationStudio"))?
+        let one_s = zonda.time.Ticks.from_seconds(1i64)?
+
+        // Invalid filmstrip params
+        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 0u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 33u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 4u32, 0u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.Ticks.new(-1i64), one_s, 4u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, zonda.time.ZERO, 4u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip(canonical, project, "media-overlay", zonda.time.ZERO, one_s, 4u32, 48u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_video_filmstrip(canonical, project, "missing-media", zonda.time.ZERO, one_s, 4u32, 48u32, 27u32)) is .Err(_)
+
+        // Invalid overlay thumbnail params
+        assert (try load_or_generate_image_thumbnail(canonical, project, "media-overlay", 0u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_image_thumbnail(canonical, project, "media-overlay", 513u32, 27u32)) is .Err(_)
+        assert (try load_or_generate_image_thumbnail(canonical, project, "media-video", 48u32, 27u32)) is .Err(_)
+
+        // Invalid waveform params
+        assert (try load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 0u64)) is .Err(_)
+        assert (try load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 4097u64)) is .Err(_)
+        assert (try load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.Ticks.new(-1i64), one_s, 48u64)) is .Err(_)
+        assert (try load_or_generate_waveform_peaks(canonical, project, "media-overlay", zonda.time.ZERO, one_s, 48u64)) is .Err(_)
+
+        // Cache hit with corrupt/wrong-dimension PNG falls back to regeneration.
+        let strip = load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 2u32, 16u32, 12u32)?
+        std.sys.Fs.write(strip.cache_path, std.bytes.of_str("not a png"))?
+        let regenerated = load_or_generate_video_filmstrip(canonical, project, "media-video", zonda.time.ZERO, one_s, 2u32, 16u32, 12u32)?
+        assert !regenerated.from_cache
+        assert regenerated.width == 32u32 && regenerated.height == 12u32
+
+        // Corrupt waveform JSON (wrong schema / out-of-range / unknown field) regenerates.
+        let wf = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 4u64)?
+        std.sys.Fs.write(wf.cache_path, std.bytes.of_str("{\"schema_version\":1,\"media_sha256\":\"x\",\"source_in_ticks\":0,\"source_duration_ticks\":1,\"bin_count\":4,\"peaks\":[0.1,2.0,0.2,0.3]}"))?
+        let wf_bad = load_or_generate_waveform_peaks(canonical, project, "media-audio", zonda.time.ZERO, one_s, 4u64)?
+        assert !wf_bad.from_cache
+
+        // Path traversal and symlink escape rejected.
+        let outside = std.path.join(tmp.path(), "outside_dir")
+        std.sys.Fs.make_dir_all(outside)?
+        let bad_proj = std.path.join(tmp.path(), "SymlinkProject")
+        std.sys.Fs.make_dir_all(bad_proj)?
+        std.sys.Fs.symlink(outside, std.path.join(bad_proj, ".zonda"))?
+        let escaped = try ensure_project_cache_subdir(bad_proj, "thumbnails")
+        assert escaped is .Err(_)
+    }
+}
+
+// --- 1-hour timeline scroll benchmark ---
+
+priv fn make_hour_stage() -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error, zonda.doc.DocError, zonda.time.TimeError } {
+    let project = zonda.doc.Project.new("One Hour Reel", "2026-12-15T00:00:00Z")?
+
+    let one_hour = zonda.time.Ticks.from_seconds(3_600i64)?
+    let clip_span = zonda.time.Ticks.from_seconds(1_200i64)?
+    let zero = zonda.time.ZERO
+    let rate = zonda.time.Rational.new(1i64, 1i64)?
+    let hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    project.media.insert("media-video", zonda.doc.SmartMedia {
+        id: "media-video"
+        kind: .Video
+        storage: .CopiedAsset
+        asset_path: "assets/reel.mp4"
+        sha256: hex.clone()
+        size_bytes: 1024u64
+        width: 128u32
+        height: 96u32
+        duration: .Some(one_hour)
+    })
+    project.media.insert("media-overlay", zonda.doc.SmartMedia {
+        id: "media-overlay"
+        kind: .Image
+        storage: .CopiedAsset
+        asset_path: "assets/badge.png"
+        sha256: hex.clone()
+        size_bytes: 512u64
+        width: 64u32
+        height: 48u32
+    })
+    project.media.insert("media-audio", zonda.doc.SmartMedia {
+        id: "media-audio"
+        kind: .Audio
+        storage: .CopiedAsset
+        asset_path: "assets/voice.wav"
+        sha256: hex.clone()
+        size_bytes: 2048u64
+        width: 0u32
+        height: 0u32
+        duration: .Some(one_hour)
+    })
+
+    let tracks: Vec<zonda.doc.Track> = []
+    for t in 0u64..24u64 {
+        let clips: Vec<zonda.doc.Clip> = []
+        for i in 0u64..3u64 {
+            let start = clip_span.checked_mul(i.to_i64())?
+            clips.push(zonda.doc.Clip {
+                id: "clip-v-${t}-${i}"
+                name: "Video ${t} Cut ${i}"
+                media_id: "media-video"
+                timeline_in: start
+                duration: clip_span
+                source_in: start
+                playback_rate: rate
+                opacity: 1.0f32
+                transform: zonda.doc.Transform2D.identity()
+            })
+        }
+        tracks.push(zonda.doc.Track {
+            id: "track-v-${t}"
+            name: "Video ${t}"
+            kind: .Video
+            visible: true
+            clips: move clips
+        })
+    }
+    for t in 0u64..8u64 {
+        let clips: Vec<zonda.doc.Clip> = []
+        for i in 0u64..3u64 {
+            let start = clip_span.checked_mul(i.to_i64())?
+            clips.push(zonda.doc.Clip {
+                id: "clip-ov-${t}-${i}"
+                name: "Overlay ${t} Card ${i}"
+                media_id: "media-overlay"
+                timeline_in: start
+                duration: clip_span
+                source_in: zero
+                playback_rate: rate
+                opacity: 0.9f32
+                transform: zonda.doc.Transform2D.identity()
+            })
+        }
+        tracks.push(zonda.doc.Track {
+            id: "track-ov-${t}"
+            name: "Overlay ${t}"
+            kind: .Overlay
+            visible: true
+            clips: move clips
+        })
+    }
+    tracks.push(zonda.doc.Track {
+        id: "track-cap"
+        name: "Captions"
+        kind: .Caption
+        visible: true
+        clips: []
+    })
+
+    project.compositions.insert("comp-reel", zonda.doc.Composition {
+        id: "comp-reel"
+        name: "One Hour Reel"
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 128u32
+            height: 96u32
+            background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
+            frame_rate: zonda.time.FrameRate.new(30u32, 1u32)?
+            duration: one_hour
+            tracks: move tracks
+        } }
+    })
+
+    let audio_tracks: Vec<zonda.doc.AudioTrack> = []
+    for t in 0u64..8u64 {
+        let clips: Vec<zonda.doc.AudioClip> = []
+        for i in 0u64..3u64 {
+            let start = clip_span.checked_mul(i.to_i64())?
+            clips.push(zonda.doc.AudioClip {
+                id: "clip-a-${t}-${i}"
+                name: "Voice ${t} Take ${i}"
+                media_id: "media-audio"
+                timeline_in: start
+                duration: clip_span
+                source_in: start
+                playback_rate: rate
+                gain: 1.0f32
+                muted: false
+            })
+        }
+        audio_tracks.push(zonda.doc.AudioTrack {
+            id: "track-a-${t}"
+            name: "Audio ${t}"
+            gain: 1.0f32
+            muted: false
+            clips: move clips
+        })
+    }
+    project.audio_tracks.insert("comp-reel", move audio_tracks)
+    project.deliverables.insert("deliv-reel", zonda.doc.Deliverable {
+        id: "deliv-reel"
+        name: "One Hour Reel"
+        composition_id: "comp-reel"
+        format: .Mp4
+        width: 128u32
+        height: 96u32
+        copy_docs: []
+    })
+
+    let json = project.to_json_pretty()?
+    let cfg = zonda_ui.LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst), deliverable: .Some("deliv-reel") }
+    let shell = zonda_ui.Shell.new(cfg, true)?
+    let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    let m = zonda_ui.Mirror {
+        project_dir: "/projects/OneHourReel"
+        revision: 1u64
+        can_undo: false
+        can_redo: false
+        project
+        project_json: json.clone()
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: "/projects/OneHourReel", title: "One Hour Reel" }]
+        mirror: .Some(move m)
+        ws_live: true
+        commands_json: ""
+        enabled_commands: []
+    }
+    stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.app.errands.clear()
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    stage
+}
+
+test "strips: benchmark 1-hour project scroll refresh under 8 ms" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio
+    } {
+        let s = make_hour_stage()?
+        let win = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "U7 Hour Bench", .Dark, .Headless { scale: .Scale1x })
+        assert win.is_open()
+        defer {
+            s.app.panels.timeline.release_strip_images(mut win)
+            win.close()
+        }
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
+
+        // Pre-populate cached strips and uploaded GPU images for every unique content key so the
+        // scroll loop renders `timeline-clip-media-*` quads and pumps the cache non-blockingly.
+        assert s.app.panels.timeline.strip_clip_keys.len() > 0u64
+        let sample_clip_rect = s.get("timeline-clip-clip-v-0-0")?.rect
+        let strip_w: u32 = std.num.max(std.f64.round(sample_clip_rect[2]).to_u32(), 1u32)
+        let strip_h: u32 = std.num.max(std.f64.round(sample_clip_rect[3]).to_u32(), 1u32)
+        let unique_keys: Set<TimelineCacheContentKey> = Set.new()
+        for clip_id in s.app.panels.timeline.strip_clip_keys.keys_view() {
+            if s.app.panels.timeline.strip_clip_keys.get_view(clip_id) is .Some(key) {
+                unique_keys.insert(key.to_owned())
+            }
+        }
+        assert unique_keys.len() > 0u64
+        for key in unique_keys.items_view() {
+            let rgba = Vec.filled(strip_w.to_u64() * strip_h.to_u64() * 4u64, 160u8)
+            let image_id = win.replace_image(ui.ImageId.none(), rgba.view_of(), strip_w.to_u64(), strip_h.to_u64())
+            assert !image_id.is_none()
+            let owned_key = key.clone()
+            s.app.panels.timeline.strip_pixels.insert(
+                owned_key.clone(),
+                CachedStripPixels { width: strip_w, height: strip_h, rgba },
+            )
+            s.app.panels.timeline.strip_images.insert(owned_key, image_id)
+        }
+        s.scene.invalidate()
+
+        assert s.tree().find("timeline-tracks-container") is .Some(_)
+        let list_rect = s.get("timeline-tracks-container")?.rect
+        let px = (list_rect[0] + list_rect[2] * 0.5).to_f32()
+        let py = (list_rect[1] + list_rect[3] * 0.5).to_f32()
+        let before_rect = s.get("timeline-lane-video")?.rect[1]
+
+        // One warm-up refresh primes the scroll container before timing steady-state frames.
+        let fake = ui.FakeShell {}
+        s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 20.0 })
+        let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
+        let _ = s.app.panels.timeline.pump_strip_cache(mut win, s.app.desk, jobs, results)
+        let warm_rect = s.get("timeline-lane-video")?.rect[1]
+        assert s.tree().find("timeline-clip-media-clip-v-0-0") is .Some(_)
+        assert s.tree().find("timeline-clip-media-clip-ov-0-0") is .Some(_)
+        assert s.tree().find("timeline-clip-media-clip-a-0-0") is .Some(_)
+
+        let frames: u64 = 30u64
+        let total_ns: u64 = 0u64
+        let max_ns: u64 = 0u64
+        for _k in 0u64..frames {
+            let t0 = std.sys.Clock.now()
+            s.scene.input(mut s.app, ui.Input.Wheel { x: px, y: py, dy: 20.0 })
+            let _ = s.scene.step(s.app, mut fake, ui.OutlineText {})
+            let _ = s.app.panels.timeline.pump_strip_cache(mut win, s.app.desk, jobs, results)
+            let dt = std.sys.Clock.now() - t0
+            total_ns += dt
+            if dt > max_ns { max_ns = dt }
+        }
+        let avg_ns = total_ns / frames
+        let avg_us = avg_ns / 1_000u64
+        let max_us = max_ns / 1_000u64
+        std.sys.Stdio.eprintln("1-hour timeline scroll bench: elements=${s.tree().elements.len()} avg=${avg_us}us max=${max_us}us (budget=8000us)")
+        let after_rect = s.get("timeline-lane-video")?.rect[1]
+        assert after_rect < warm_rect && after_rect < before_rect
+        assert avg_ns < 8_000_000u64
+        assert max_ns < 8_000_000u64
+    }
+}
+
+test "strips: Shell.pump builds cached strips, uploads GPU images, and renders media children" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live
+        frames.FramesFfi, mix.MixFfi
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u7_pump")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (canonical, project) = make_cache_project(std.path.join(tmp.path(), "PumpStudio"))?
+        let project_json = project.to_json_pretty()?
+        std.sys.write_text(std.path.join(canonical, "zonda.json"), project_json)?
+
+        let shell = zonda_ui.Shell.new(
+            zonda_ui.LaunchConfig { locale: .Some("en"), layout: .Some(.EditorFirst), deliverable: .Some("deliv-timed") },
+            false,
+        )?
+        let stage: probe.Stage<zonda_ui.Shell, zonda_ui.Msg> = probe.Stage.open(move shell, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "U7 Pump", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer {
+            stage.app.panels.timeline.release_strip_images(mut sh)
+            sh.close()
+        }
+        let orders = std.sync.Channel.new<zonda_ui.Request>(16)
+        defer std.sync.Channel.release(move orders)
+        let news = std.sync.Channel.new<zonda_ui.News>(16)
+        defer std.sync.Channel.release(move news)
+        let jobs = std.sync.Channel.new<TimelineCacheJob>(0)
+        defer std.sync.Channel.release(move jobs)
+        let results = std.sync.Channel.new<TimelineCacheResult>(0)
+        defer std.sync.Channel.release(move results)
+
+        let test_mod = zonda_ui.Mirror {
+            project_dir: canonical.clone(),
+            revision: 1u64,
+            can_undo: false,
+            can_redo: false,
+            project
+            project_json: project_json.clone()
+        }
+        let pic = zonda_ui.Picture {
+            recent: [zonda_ui.Recent { path: canonical.clone(), title: "Campaign Studio" }]
+            mirror: .Some(move test_mod)
+            ws_live: true
+            commands_json: "[]"
+            enabled_commands: []
+        }
+        let _ = news.send(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+        scope {
+            let cache_task = fork { cache_worker_work(jobs, results) }
+            defer std.tasks.Task.join_ok(move cache_task)
+            defer std.sync.Channel.close(jobs)
+            // Live frames only submit/receive non-blockingly; poll until the background worker's
+            // results drain through `Shell.pump_with_timeline_cache` and upload to the window.
+            let changed = stage.app.pump_with_timeline_cache(orders, news, jobs, results, mut sh)
+            assert changed
+            while orders.try_recv() is .Ok(_) {}
+            let deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            while stage.app.panels.timeline.strip_images.len() < 3u64 && std.sys.Clock.now() < deadline {
+                std.sys.Clock.sleep(std.time.millis(2))
+                let _ = stage.app.pump_with_timeline_cache(orders, news, jobs, results, mut sh)
+                while orders.try_recv() is .Ok(_) {}
+            }
+            assert stage.app.panels.timeline.strip_pixels.len() == 3u64
+            assert stage.app.panels.timeline.strip_images.len() == 3u64
+
+            let thumbs = std.path.join(canonical, ".zonda/cache/thumbnails")
+            let waveforms = std.path.join(canonical, ".zonda/cache/waveforms")
+            let thumb_files: u64 = 0u64
+            for name in std.sys.Fs.list(thumbs)? {
+                if name.name.ends_with(".png") { thumb_files += 1u64 }
+            }
+            let wave_files: u64 = 0u64
+            for name in std.sys.Fs.list(waveforms)? {
+                if name.name.ends_with(".json") { wave_files += 1u64 }
+            }
+            assert thumb_files == 2u64
+            assert wave_files == 1u64
+
+            stage.scene.invalidate()
+            stage.pass(0.02)
+            let tree = stage.tree()
+            for key in ["timeline-clip-media-clip-v1", "timeline-clip-media-clip-ov1", "timeline-clip-media-clip-a1"] {
+                assert tree.find(key) is .Some(_)
+            }
+            assert std.f64.abs(stage.get("timeline-clip-media-clip-v1")?.opacity - 0.62f64) < 0.01f64
+            assert std.f64.abs(stage.get("timeline-clip-media-clip-a1")?.opacity - 0.92f64) < 0.01f64
+            stage.app.panels.timeline.stop_strip_cache_worker()
+        }
+    }
+}

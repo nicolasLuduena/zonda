@@ -11,10 +11,15 @@ pub fn main() -> u8 {
     provide {
         ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.tasks.PoolTasks, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemStdio
         std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live
+        frames.FramesFfi, mix.MixFfi
     } {
         for arg in std.os.args() { if arg == "--help" || arg == "-h" { return help() } }
         let plan = try { probe.plan()? } catch { probe.Refused { why } => { std.sys.Stdio.eprintln(why); return 2u8 } }
-        run_shell(plan)
+        if std.sys.Env.var("ZONDA_DISABLE_TIMELINE_CACHE") is .Some(_) {
+            run_shell(plan)
+        } else {
+            run_shell_with_timeline_cache(plan)
+        }
     }
 }
 
@@ -23,7 +28,7 @@ priv fn help() -> u8 needs { std.sys.Stdio } {
     if said is .Ok(_) { 0u8 } else { 1u8 }
 }
 
-/// Runs what the command line asked for.
+/// Runs what the command line asked for without the background timeline cache worker.
 pub fn run_shell(plan: probe.Plan) -> u8
     needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let launch = LaunchConfig.parse(plan.rest)
@@ -33,7 +38,17 @@ pub fn run_shell(plan: probe.Plan) -> u8
     run_with(plan, launch, paths)
 }
 
-/// Runs the app with the daemon's side next to it, and ends both.
+/// Runs what the command line asked for with the background strip cache worker wired in.
+priv fn run_shell_with_timeline_cache(plan: probe.Plan) -> u8
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, frames.FramesFfi, mix.MixFfi } {
+    let launch = LaunchConfig.parse(plan.rest)
+    let paths = try { zonda.client.DaemonPaths.resolve(launch.runtime_dir, launch.config_dir, launch.projects_dir)? } catch {
+        err => { std.sys.Stdio.eprintln(err.message()); return 1u8 }
+    }
+    run_with_timeline_cache(plan, launch, paths)
+}
+
+/// Runs the app with the daemon's side next to it, and ends both (no strip cache worker).
 fn run_with(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
     needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } {
     let app = try { Shell.new(launch, plan.headless)? } catch { err => { std.sys.Stdio.eprintln("the messages can't be read: ${err.message()}"); return 1u8 } }
@@ -57,6 +72,38 @@ fn run_with(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPa
     }
 }
 
+/// Runs the app with daemon bridge, background timeline strip worker, and both end cleanly.
+fn run_with_timeline_cache(plan: probe.Plan, launch: LaunchConfig, paths: zonda.client.DaemonPaths) -> u8
+    needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, frames.FramesFfi, mix.MixFfi } {
+    let app = try { Shell.new(launch, plan.headless)? } catch { err => { std.sys.Stdio.eprintln("the messages can't be read: ${err.message()}"); return 1u8 } }
+    app.desk.config_dir = .Some(paths.config_dir.clone())
+    let orders = std.sync.Channel.new<Request>(0)
+    defer { std.sync.Channel.release(move orders) }
+    let news = std.sync.Channel.new<News>(0)
+    defer { std.sync.Channel.release(move news) }
+    let strip_jobs = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheJob>(0)
+    defer { std.sync.Channel.release(move strip_jobs) }
+    let strip_results = std.sync.Channel.new<zonda_ui.panels.timeline.TimelineCacheResult>(0)
+    defer { std.sync.Channel.release(move strip_results) }
+    scope {
+        let side = fork { work(orders, news, paths, launch) }
+        let strip_work = fork { zonda_ui.panels.timeline.cache_worker_work(strip_jobs, strip_results) }
+        let status = if plan.headless {
+            probe.run(plan, probe.Look { title: app.desk.say("app-window-title"), width: WINDOW_W, height: WINDOW_H }, mut app) { mut app, mut sh, _now => app.pump_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) }
+        } else {
+            run_window_with_timeline_cache(mut app, orders, news, strip_jobs, strip_results)
+        }
+        // Keystrokes in the last batch are never lost (L2).
+        app.panels.copy_docs.close_journal(app.desk)
+        app.panels.timeline.stop_strip_cache_worker()
+        std.sync.Channel.close(strip_jobs)
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok(move strip_work)
+        std.tasks.Task.join_ok(move side)
+        status
+    }
+}
+
 priv fn run_window(mut app: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>) -> u8 needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), .Dark, .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
     if !sh.is_open() { std.sys.Stdio.eprintln("zonda: no window could be opened"); return 1u8 }
@@ -65,6 +112,7 @@ priv fn run_window(mut app: Shell, orders: std.sync.Channel<Request>, news: std.
         app.panels.canvas.release_image(mut sh)
         app.panels.compare.release_images(mut sh)
         app.panels.chat.release_previews(mut sh)
+        app.panels.timeline.release_strip_images(mut sh)
         sh.close()
     }
     let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
@@ -74,6 +122,37 @@ priv fn run_window(mut app: Shell, orders: std.sync.Channel<Request>, news: std.
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
         if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
         if app.pump_host(orders, news, mut sh) { w.invalidate() }
+        let kind = w.step_host(app, mut sh)
+        let _ = sh.present(mut w, kind, true)
+        let _ = sh.set_cursor(cursor(app, w))
+    }
+    0u8
+}
+
+priv fn run_window_with_timeline_cache(
+    mut app: Shell,
+    orders: std.sync.Channel<Request>,
+    news: std.sync.Channel<News>,
+    strip_jobs: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheJob>,
+    strip_results: std.sync.Channel<zonda_ui.panels.timeline.TimelineCacheResult>,
+) -> u8 needs { ui.WindowHost, ui.LinuxDesktop, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let sh = ui.Window.open(WINDOW_W, WINDOW_H, app.desk.say("app-window-title"), .Dark, .Standard { min_w_pt: MIN_WINDOW_W, min_h_pt: MIN_WINDOW_H })
+    if !sh.is_open() { std.sys.Stdio.eprintln("zonda: no window could be opened"); return 1u8 }
+    defer {
+        app.panels.canvas.release_image(mut sh)
+        app.panels.compare.release_images(mut sh)
+        app.panels.chat.release_previews(mut sh)
+        app.panels.timeline.release_strip_images(mut sh)
+        app.panels.copy_docs.close_journal(app.desk)
+        sh.close()
+    }
+    let w = ui.Scene.open<Msg>(512, WINDOW_W, WINDOW_H)
+    let events = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    loop {
+        let wait = if w.wants_frame_now() { 0 } else if app.is_busy() { BUSY_MS } else { REST_MS }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0, 64)
+        if !sh.poll_inputs(wait, mut into, mut w, mut app, ui.OutlineText {}) { break }
+        if app.pump_host_with_timeline_cache(orders, news, strip_jobs, strip_results, mut sh) { w.invalidate() }
         let kind = w.step_host(app, mut sh)
         let _ = sh.present(mut w, kind, true)
         let _ = sh.set_cursor(cursor(app, w))
