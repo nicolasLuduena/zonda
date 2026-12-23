@@ -3,6 +3,7 @@
 //! of that file. This one holds what they share.
 
 mod acp;
+mod chats;
 mod doc;
 mod doc_captions;
 mod doc_copy;
@@ -27,6 +28,7 @@ type Table = &'static [(&'static str, Op)];
 
 const TABLES: &[Table] = &[
     acp::OPS,
+    chats::OPS,
     doc::OPS,
     doc_captions::OPS,
     doc_copy::OPS,

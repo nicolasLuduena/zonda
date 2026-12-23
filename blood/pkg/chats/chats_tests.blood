@@ -1,0 +1,278 @@
+namespace zonda.chats
+
+// Translated from `crates/zonda-acp/tests/chat_unreadable_reason.rs`,
+// `acceptance_chat_corrupt_files.rs`, and `acceptance_chat_unreadable_report.rs`.
+
+priv fn make_project(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let project: str = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(project)?
+    project
+}
+
+priv fn mock_thread(id: str, project_dir: str, title: Option<str>, at: str) -> ChatThread fails { zonda.acp.AcpError } {
+    ChatThread.new(id, project_dir, AgentProfileKind.Mock, title, at)?
+}
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw)
+    out
+}
+
+priv fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    out.push_bytes(bytes)
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn chat_file(store: ChatStore, id: str) -> str {
+    std.path.join(store.chats_dir(), "${id}.json")
+}
+
+priv fn assert_unchanged(path: str, expected: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now: Vec<u8> = std.sys.Fs.read(path)?
+    assert now.view_of() == expected.view_of()
+}
+
+priv fn listed_ids(store: ChatStore) -> Vec<str> needs { std.sys.Fs } fails { zonda.acp.AcpError } {
+    let listed = store.list_threads()?
+    let ids: Vec<str> = []
+    for summary in listed {
+        ids.push(summary.id.clone())
+    }
+    ids
+}
+
+/// Chat files nobody can read as a chat, by thread id.
+priv fn unreadable_files() -> Vec<(str, Vec<u8>)> fails { zonda.acp.AcpError } {
+    let valid: str = std.json.encode_pretty<ChatThread>(
+        mock_thread("someone-else", "/projects/mixed", .None, "2026-12-22T09:00:00Z")?
+    )
+    let newer: str = "{\"id\":\"newer-schema\",\"messages\":[{\"role\":\"user\",\"text\":\"written by a later Zonda\"}],\"schema_version\":2}"
+    let oversized: Vec<u8> = bytes_of(valid)
+    std.Vec.resize_u8(mut oversized, zonda.acp.DEFAULT_MAX_CHAT_FILE_BYTES + 1u64, 32u8)
+
+    let truncated_source: str = valid
+    let truncated: Vec<u8> = bytes_of(truncated_source)
+    std.Vec.resize_u8(mut truncated, truncated.len() / 2u64, 32u8)
+    let empty: Vec<u8> = []
+    let not_utf8: Vec<u8> = [0xffu8, 0xfeu8, 0x00u8, 0x7bu8]
+    let too_deep: Vec<u8> = bytes_of(std.text.repeat("[", 500u64))
+
+    [
+        ("malformed", bytes_of("{\"schema_version\": 1, \"id\": ")),
+        ("truncated", truncated),
+        ("empty", empty),
+        ("not-utf8", not_utf8),
+        ("too-deep", too_deep),
+        ("wrong-id", bytes_of(valid)),
+        ("newer-schema", bytes_of(newer)),
+        ("oversized", oversized),
+    ]
+}
+
+// --- chat_unreadable_reason.rs ---
+
+test "the reason a chat is unreadable is short" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+
+        let path = store.thread_path("bad")?
+        let folder: str = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(folder)?
+        let version: str = std.text.repeat("\u{200B}", 1_000_000u64)
+        let bytes: str = "{\"schema_version\":\"$version\"}"
+        write_bytes(chat_file(store, "bad"), bytes)?
+
+        let scan = store.scan_threads()?
+        assert scan.unreadable.len() == 1u64
+        let reason: str = scan.unreadable[0].reason.clone()
+        assert !reason.is_empty()
+        assert reason.len <= 4_000u64
+    }
+}
+
+test "a flood of unreadable chats is counted but not listed whole" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+
+        let path = store.thread_path("bad")?
+        let folder: str = std.path.parent(path)?
+        std.sys.Fs.make_dir_all(folder)?
+        let names: Vec<str> = []
+        for n in 0u64..250u64 {
+            let name: str = "bad-${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n"
+            names.push(name.clone())
+            write_bytes(std.path.join(folder, "${name}.json"), "{")?
+        }
+
+        let scan = store.scan_threads()?
+        let listed: Vec<str> = []
+        for chat in scan.unreadable {
+            listed.push(chat.id.clone())
+        }
+        let want: Vec<str> = []
+        for i in 0u64..100u64 {
+            want.push(names[i].clone())
+        }
+        assert listed == want
+        assert scan.more_unreadable == 150u64
+    }
+}
+
+// --- acceptance_chat_corrupt_files.rs ---
+
+test "each kind of unreadable file leaves the other chats listed" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let bad = unreadable_files()?
+
+        for pair in bad {
+            let (id, bytes) = pair
+            let project = make_project(root, id)?
+            let store = ChatStore.new(project)?
+
+            for (name, at) in [
+                ("older", "2026-12-22T10:00:00Z"),
+                ("newest", "2026-12-22T12:00:00Z"),
+                ("middle", "2026-12-22T11:00:00Z"),
+            ] {
+                let thread = mock_thread(name, "/projects/mixed", .None, at)?
+                let _ = store.save_thread(thread)?
+            }
+            let file = chat_file(store, id)
+            write_bytes(file, bytes.view_of())?
+
+            let listed = try store.list_threads()
+            assert listed is .Ok(_)
+            let ids = listed_ids(store)?
+            assert ids == ["newest", "middle", "older"]
+
+            let loaded = try store.load_thread(id)
+            assert loaded.is_err()
+            assert_unchanged(file, bytes)?
+        }
+    }
+}
+
+test "unreadable files stay untouched while the other chats are used" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = make_project(dir.path(), "project")?
+        let store = ChatStore.new(project)?
+
+        let good = mock_thread("good", "/projects/mixed", .None, "2026-12-22T10:00:00Z")?
+        let _ = store.save_thread(good)?
+        let bad = unreadable_files()?
+        for pair in bad {
+            let (id, bytes) = pair
+            write_bytes(chat_file(store, id), bytes.view_of())?
+        }
+
+        assert listed_ids(store)? == ["good"]
+        let loaded = store.load_thread("good")?
+        loaded.title = .Some("Renamed")
+        let _ = store.save_thread(loaded)?
+        let second = mock_thread("second", "/projects/mixed", .None, "2026-12-22T11:00:00Z")?
+        let _ = store.save_thread(second)?
+        assert listed_ids(store)? == ["second", "good"]
+
+        for pair in bad {
+            let (id, bytes) = pair
+            assert_unchanged(chat_file(store, id), bytes)?
+        }
+        let entries = std.sys.Fs.list(store.chats_dir())?
+        assert entries.len() == bad.len() + 2u64
+    }
+}
+
+test "a project with only unreadable chats lists none of them" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let project = make_project(dir.path(), "project")?
+        let store = ChatStore.new(project)?
+        std.sys.Fs.make_dir_all(store.chats_dir())?
+        let bad = unreadable_files()?
+        for pair in bad {
+            let (id, bytes) = pair
+            write_bytes(chat_file(store, id), bytes.view_of())?
+        }
+        assert listed_ids(store)?.is_empty()
+    }
+}
+
+test "a folder or an escaping symlink named like a chat is skipped" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = dir.path()
+        let project = make_project(root, "project")?
+        let store = ChatStore.new(project)?
+
+        let good = mock_thread("good", "/projects/mixed", .None, "2026-12-22T10:00:00Z")?
+        let _ = store.save_thread(good)?
+        let folder_path = chat_file(store, "folder")
+        std.sys.Fs.create_dir_mode(folder_path, 511u32)?
+        let outside: str = std.path.join(root, "outside.json")
+        let escaped_thread = mock_thread("escaped", "/projects/mixed", .None, "2026-12-22T12:00:00Z")?
+        let secret: Vec<u8> = bytes_of(std.json.encode_pretty<ChatThread>(escaped_thread))
+        write_bytes(outside, secret.view_of())?
+        std.sys.Fs.symlink(outside, chat_file(store, "escaped"))?
+
+        assert listed_ids(store)? == ["good"]
+        assert_unchanged(outside, secret)?
+    }
+}
+
+// --- acceptance_chat_unreadable_report.rs ---
+
+test "scan_reports_each_unreadable_chat_next_to_the_readable_ones" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "zchats")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let store = ChatStore.new(dir.path())?
+
+        let empty = store.scan_threads()?
+        assert empty.threads.is_empty() && empty.unreadable.is_empty()
+
+        for (id, at) in [
+            ("older", "2026-12-22T10:00:00Z"),
+            ("newer", "2026-12-22T11:00:00Z"),
+        ] {
+            let thread = mock_thread(id, "/projects/mixed", .None, at)?
+            let _ = store.save_thread(thread)?
+        }
+        let healthy = store.scan_threads()?
+        assert healthy.unreadable.is_empty()
+
+        let chats: str = store.chats_dir()
+        write_bytes(std.path.join(chats, "malformed.json"), "{ not json")?
+        let older_bytes: Vec<u8> = std.sys.Fs.read(std.path.join(chats, "older.json"))?
+        write_bytes(std.path.join(chats, "wrong-id.json"), older_bytes.view_of())?
+        write_bytes(std.path.join(chats, ".older.json.tmp"), "{ half")?
+        write_bytes(std.path.join(chats, "notes.txt"), "hello")?
+
+        let scan = store.scan_threads()?
+        assert scan.threads == healthy.threads
+        assert scan.threads == store.list_threads()?
+
+        let reported: Vec<str> = []
+        for chat in scan.unreadable {
+            reported.push(chat.id.clone())
+        }
+        reported.sort()
+        assert reported == ["malformed", "wrong-id"]
+        for chat in scan.unreadable {
+            assert !chat.reason.trim().is_empty()
+        }
+    }
+}
