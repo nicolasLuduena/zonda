@@ -1,0 +1,170 @@
+/// Translated acceptance tests for live workspace context capture, attachment mapping,
+/// and prompt submission payload wiring, ported from
+/// `crates/zonda-ui/tests/acceptance_chat_workspace_context.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+priv const WSCTX_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Chat Workspace Context Studio","created_at":"2026-12-19T10:00:00Z","updated_at":"2026-12-19T10:00:00Z",
+     "media":{
+       "media-overlay":{"id":"media-overlay","kind":"image","storage":"copied_asset","asset_path":"assets/overlay_quad.png","sha256":"1111111111111111111111111111111111111111111111111111111111111111","size_bytes":256,"width":64,"height":64}
+     },
+     "compositions":{
+       "comp-static":{"id":"comp-static","name":"Static Poster","body":{"kind":"static","pages":[{"id":"page-1","name":"Cover","width":320,"height":180,"background":{"r":0.05,"g":0.06,"b":0.09,"a":1.0},"layers":[{"id":"layer-title","name":"Headline","visible":true,"locked":false,"opacity":1.0,"transform":{"x":0.0,"y":0.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0},"content":{"kind":"text","text":"Workspace Context Headline","language":"en","style":{"font_family":"sans-serif","font_size":32.0,"font_weight":700,"color":{"r":0.97,"g":0.98,"b":0.99,"a":1.0},"alignment":"center","max_width":280.0}}}]}]}},
+       "comp-timed":{"id":"comp-timed","name":"Timed Reel","body":{"kind":"timed","timeline":{"width":320,"height":180,"background":{"r":0.03,"g":0.04,"b":0.05,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":1411200000,"tracks":[{"id":"track-ov","name":"Overlay","kind":"overlay","visible":true,"clips":[{"id":"clip-ov","name":"Overlay Clip","media_id":"media-overlay","timeline_in":0,"duration":1058400000,"source_in":0,"playback_rate":{"num":1,"den":1},"opacity":1.0,"transform":{"x":0.0,"y":0.0,"scale_x":1.0,"scale_y":1.0,"rotation_deg":0.0}}]}]}}}
+     },
+     "deliverables":{
+       "deliv-static":{"id":"deliv-static","name":"Static Deliverable","composition_id":"comp-static","format":"png","width":320,"height":180,"copy_docs":[{"id":"copy-notes","title":"Notes","path":"docs/notes.md","language":"en"}]},
+       "deliv-timed":{"id":"deliv-timed","name":"Timed Deliverable","composition_id":"comp-timed","format":"mp4","width":320,"height":180}
+     }}
+    """
+
+priv const WSCTX_DIR: str = "/projects/WorkspaceContext"
+
+priv fn wsctx_desk(launch: zonda_ui.LaunchConfig) -> zonda_ui.Desk
+    fails { zonda.i18n.Error, zonda.doc.DocError } {
+    let desk = zonda_ui.Desk.new(launch, true)?
+    desk.status = .Connected { pid: 10u32, port: 8080u16 }
+    desk.mirror = .Some(zonda_ui.Mirror {
+        project_dir: WSCTX_DIR,
+        revision: 1u64,
+        can_undo: false,
+        project: zonda.doc.Project.from_json_str(WSCTX_PROJECT_JSON)?,
+        project_json: WSCTX_PROJECT_JSON,
+    })
+    desk
+}
+
+test "workspace_context_static_composition_captures_deliverable_comp_page_and_layer" {
+    let desk = wsctx_desk(zonda_ui.LaunchConfig {
+        deliverable: .Some("deliv-static"),
+        composition: .Some("comp-static"),
+        page: .Some("page-1"),
+        layout: .Some(.ChatFirst),
+        chat_profile: .Some("mock"),
+        chat_thread: .Some("thread-wsctx-static"),
+        chat_prompt: .Some("[acp-echo-context]"),
+    })?
+    desk.layout.selection.selected_layer_id = .Some("layer-title")
+
+    let ctx = capture_workspace_context(desk)
+    assert ctx.active_deliverable_id == .Some("deliv-static")
+    assert ctx.active_composition_id == .Some("comp-static")
+    assert ctx.active_page_id == .Some("page-1")
+    assert ctx.active_page_index == .Some(0u64)
+    assert ctx.selected_layer_id == .Some("layer-title")
+    assert ctx.selected_track_id is .None
+    assert ctx.selected_clip_id is .None
+    assert ctx.playhead_ticks is .None
+
+    let json = ctx.encode_json()
+    for expected in [
+        "\"active_deliverable_id\":\"deliv-static\"",
+        "\"active_composition_id\":\"comp-static\"",
+        "\"active_page_id\":\"page-1\"",
+        "\"active_page_index\":0",
+        "\"selected_layer_id\":\"layer-title\"",
+    ] {
+        assert json.contains(expected)
+    }
+    assert !json.contains("playhead_ticks")
+    assert !json.contains("selected_track_id")
+}
+
+test "workspace_context_timed_composition_captures_clip_and_exact_playhead_ticks" {
+    let desk = wsctx_desk(zonda_ui.LaunchConfig {
+        deliverable: .Some("deliv-timed"),
+        composition: .Some("comp-timed"),
+        layout: .Some(.EditorFirst),
+        start_time_secs: .Some(1.0),
+        chat_profile: .Some("mock"),
+        chat_thread: .Some("thread-wsctx-timed"),
+        chat_prompt: .Some("[acp-echo-context]"),
+    })?
+
+    let ctx = capture_workspace_context(desk, .Some("track-ov"), .Some("clip-ov"))
+    assert ctx.active_deliverable_id == .Some("deliv-timed")
+    assert ctx.active_composition_id == .Some("comp-timed")
+    assert ctx.active_page_id is .None
+    assert ctx.active_page_index is .None
+    assert ctx.selected_track_id == .Some("track-ov")
+    assert ctx.selected_clip_id == .Some("clip-ov")
+    assert ctx.playhead_ticks == .Some(705_600_000i64)
+
+    let json = ctx.encode_json()
+    for expected in [
+        "\"active_deliverable_id\":\"deliv-timed\"",
+        "\"active_composition_id\":\"comp-timed\"",
+        "\"selected_track_id\":\"track-ov\"",
+        "\"selected_clip_id\":\"clip-ov\"",
+        "\"playhead_ticks\":705600000",
+    ] {
+        assert json.contains(expected)
+    }
+}
+
+test "workspace_context_prompt_submission_embeds_context_and_attachments_without_base64" {
+    let desk = wsctx_desk(zonda_ui.LaunchConfig {
+        deliverable: .Some("deliv-static"),
+        composition: .Some("comp-static"),
+        page: .Some("page-1"),
+        chat_profile: .Some("mock"),
+        chat_thread: .Some("thread-wsctx-static"),
+        chat_prompt: .Some("[acp-echo-context]"),
+    })?
+    desk.layout.selection.selected_layer_id = .Some("layer-title")
+
+    let state = State {}
+    state.apply_launch(desk)
+    state.pane.stage_local_files(["/tmp/note.txt"])
+    let assets = project_attachable_assets(desk)
+    assert assets.len() == 2u64
+    for asset in assets {
+        state.pane.stage_project_asset(asset.clone())
+    }
+
+    // Simulate active thread already existing so SubmitComposer sends `/v1/chats/prompt` directly.
+    state.pane.apply_thread_snapshot(zonda.chats.ChatThread {
+        schema_version: 1u32,
+        id: "thread-wsctx-static",
+        project_dir: WSCTX_DIR,
+        profile: .Mock,
+        title: .None,
+        preferences: zonda.chats.ChatThreadPreferences.default(),
+        created_at: "2026-12-19T10:00:00Z",
+        updated_at: "2026-12-19T10:00:00Z",
+        turns: [],
+    }, .None)
+
+    let out = zonda_ui.Out.new()
+    let cmds: ui.Cmds<zonda_ui.Msg> = ui.Cmds.new()
+    on(mut state, .SubmitComposer, desk, mut out, mut cmds)
+
+    assert state.submit_pending
+    let req_body = chat_prompt_request_body(
+        WSCTX_DIR,
+        "thread-wsctx-static",
+        "[acp-echo-context]",
+        [
+            chat_attachment_input(.LocalFile { path: "/tmp/note.txt", name: "note.txt" }),
+            chat_attachment_input(.ProjectSmartMedia { asset_id: "media-overlay", name: "overlay_quad.png", kind_label: "Image" }),
+            chat_attachment_input(.ProjectCopyDoc { doc_id: "copy-notes", title: "Notes", path: "docs/notes.md" }),
+        ],
+        .Some(.Mock),
+        .Some(capture_workspace_context(desk)),
+    )
+    assert req_body.contains("\"workspace_context\"")
+    assert req_body.contains("\"active_deliverable_id\":\"deliv-static\"")
+    assert req_body.contains("\"selected_layer_id\":\"layer-title\"")
+    assert req_body.contains("\"kind\":\"local_file\"")
+    assert req_body.contains("\"kind\":\"project_smart_media\"")
+    assert req_body.contains("\"kind\":\"project_copy_doc\"")
+    assert !req_body.contains("data_base64")
+
+    // Verify optimistic attachment records match Rust `optimistic_attachment_record`.
+    let r_local = optimistic_attachment_record(.LocalFile { path: "/tmp/note.txt", name: "note.txt" })
+    assert r_local.source_kind == .LocalFile && r_local.block_kind == .Resource && r_local.display_path == .Some("/tmp/note.txt")
+    let r_media = optimistic_attachment_record(.ProjectSmartMedia { asset_id: "media-overlay", name: "overlay_quad.png", kind_label: "Image" })
+    assert r_media.source_kind == .ProjectSmartMedia && r_media.asset_id == .Some("media-overlay") && r_media.display_path is .None
+    let r_doc = optimistic_attachment_record(.ProjectCopyDoc { doc_id: "copy-notes", title: "  ", path: "docs/notes.md" })
+    assert r_doc.source_kind == .ProjectCopyDoc && r_doc.name == "docs/notes.md" && r_doc.doc_id == .Some("copy-notes")
+}

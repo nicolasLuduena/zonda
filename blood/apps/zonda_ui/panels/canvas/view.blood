@@ -74,8 +74,11 @@ priv fn canvas_pane_width(mut v: ui.View<Msg>, desk: zonda_ui.Desk) -> f32 {
     else { widths.right }
 }
 
-priv fn viewport_shortcuts(mut v: ui.View<Msg>, desk: zonda_ui.Desk) {
+priv fn viewport_shortcuts(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
     if desk.has_blocking_modal() { return }
+    if desk.over_canvas is .None && s.manipulation.is_dragging() {
+        v.key(.Escape, ui.Mods {}, Msg.CancelDrag)
+    }
     for ch in [61u32, 43u32] {
         v.key(.Char { ch }, ui.Mods { cmd: true }, Msg.ZoomBy(1.25))
         v.key(.Char { ch }, ui.Mods { ctrl: true }, Msg.ZoomBy(1.25))
@@ -105,7 +108,7 @@ priv fn view_static_viewport(
 ) {
     let t = desk.theme
     let pane_w = canvas_pane_width(mut v, desk)
-    viewport_shortcuts(mut v, desk)
+    viewport_shortcuts(mut v, s, desk)
 
     let dim_args = zonda.i18n.Args.new()
     dim_args.number("width", page.width.to_i64())
@@ -208,7 +211,15 @@ priv fn view_static_viewport(
             && s.rendered_key is .Some(rk)
             && rk.show_safe_zones
 
-        // Measure visible Text layers once to drive both safe-margin frames and the overflow strip.
+        // Measure visible Text layers once to drive both safe-margin frames, selection bounds, and the overflow strip.
+        let sel_id = s.effective_selected_layer_id(desk)
+        let override_pair: Option<(str, zonda.doc.Transform2D)> = match sel_id {
+            .Some(id) => match s.effective_selected_layer_transform(id) {
+                .Some(tr) => .Some((id.clone(), tr)),
+                .None => .None,
+            }
+            .None => .None,
+        }
         let daemon_ovs: Option<[LayerTextOverflow]> = if matching_rendered_revision {
             .Some(s.rendered_text_overflows.view_of())
         } else {
@@ -221,7 +232,7 @@ priv fn view_static_viewport(
                 mm.project,
                 .Some(resolved.id.clone()),
                 page,
-                .None,
+                override_pair,
                 daemon_ovs,
             )
         } else {
@@ -246,9 +257,9 @@ priv fn view_static_viewport(
         let slot_w = std.num.max(pane_w - STAGE_PAD * 2.0, 1.0)
         let slot_h = std.num.max(v.height() - zonda_ui.TOP_BAR_H - VIEWPORT_BAR_H - SLIDE_STRIP_H - skipped_h - overflow_h - STAGE_PAD * 2.0, 116.0)
         let vp_opt = if !s.is_zoomed_or_panned() {
-            CanvasViewportTransform.fit([0.0, 0.0, slot_w, slot_h], page.width, page.height)
+            zonda.canvas_math.CanvasViewportTransform.fit([0.0, 0.0, slot_w, slot_h], page.width, page.height)
         } else {
-            CanvasViewportTransform.new(
+            zonda.canvas_math.CanvasViewportTransform.new(
                 [0.0, 0.0, slot_w, slot_h],
                 page.width,
                 page.height,
@@ -262,13 +273,33 @@ priv fn view_static_viewport(
             && vp_opt is .Some(vp) {
             compute_text_safe_margin_overlays_from_measurements(
                 page,
-                desk.layout.selection.selected_layer_id,
-                .None,
+                sel_id,
+                override_pair,
                 vp,
                 text_measurements,
             )
         } else {
             []
+        }
+        let selected_overlay: Option<zonda.canvas_math.SelectedLayerOverlay> = if desk.over_canvas is .None
+            && sel_id is .Some(id)
+            && vp_opt is .Some(vp)
+            && desk.mirror is .Some(mm) {
+            let precomp: Option<[f32; 2]> = match text_measurements.get_view(id) {
+                .Some(tm) => .Some(tm.natural_size),
+                .None => .None,
+            }
+            zonda.canvas_math.compute_selected_layer_overlay_with_size_and_text(
+                mm.project,
+                page,
+                id,
+                s.effective_selected_layer_transform(id),
+                vp,
+                precomp,
+                { text, _lang, style => measure_text_natural_size_pure(text, style) },
+            )
+        } else {
+            .None
         }
 
         let aria_label = desk.say("viewport-gpu-aria-label")
@@ -290,6 +321,8 @@ priv fn view_static_viewport(
             draw_uploaded_image,
             baked_safe_zones,
             text_overlays.view_of(),
+            selected_overlay,
+            true,
         )
 
         if !overflow_badges.is_empty() {
@@ -378,6 +411,8 @@ priv fn view_timed_viewport(
             false,
             false,
             empty_text_ovs.view_of(),
+            .None,
+            false,
         )
 
         if !skipped_effects.is_empty() {
@@ -478,6 +513,8 @@ priv fn view_viewport_surface(
     draw_uploaded_image: bool,
     baked_safe_zones: bool,
     text_overlays: [TextSafeMarginOverlay],
+    selected_overlay: Option<zonda.canvas_math.SelectedLayerOverlay>,
+    interactive_drag: bool,
 ) {
     v.stack("slot-canvas-viewport-surface", ui.Box {
         w: .Fill
@@ -504,6 +541,9 @@ priv fn view_viewport_surface(
                     min_h: 116.0
                     style: v.style(ui.Style { clip_children: true })
                 }) { mut v =>
+                    if interactive_drag {
+                        v.on_drag({ ev => .Some(Msg.ViewportDrag(ev)) })
+                    }
                     probe.name(mut v, "canvas-gpu-viewport")
                     probe.note(mut v, .Label, aria_label)
                     if help_text is .Some(h) { probe.note(mut v, .Help, h) }
@@ -522,6 +562,9 @@ priv fn view_viewport_surface(
                 }
                 for text_ov in text_overlays {
                     view_text_safe_margin_frame(mut v, desk, text_ov)
+                }
+                if selected_overlay is .Some(sel_ov) {
+                    view_selection_overlay(mut v, desk, sel_ov, slot_w, slot_h)
                 }
             }
         }
