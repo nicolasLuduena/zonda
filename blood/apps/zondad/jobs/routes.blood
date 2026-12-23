@@ -31,7 +31,7 @@ fn Front.ask_media_jobs(mut f: Front, i: u64, move request: Request) needs { std
     if !(request.method is .Post) { f.hand_over(i, move request); return }
     let body = std.bytes.Bytes.new()
     body.push_bytes(request.body.view_of())
-    f.jobs.push(Job.Plan_media { who: f.name(i), path: request.path.clone(), body, folders: f.media.folders.clone(), default_config_dir: f.default_config_dir.clone() })
+    f.jobs.push(Job.Plan_media { who: f.name(i), path: request.path.clone(), body, folders: f.media.folders.clone(), default_config_dir: f.default_config_dir.clone(), policy: f.http_policy })
     f.clients[i].request = .Some(move request)
 }
 
@@ -43,10 +43,12 @@ fn Front.media_planned(mut f: Front, i: u64, plan: MediaPlan) needs { std.sys.Cl
         .Start(planned) => {
             let spec = planned.clone()
             if f.stopping { f.answer(i, Reply.error(503, "the daemon is stopping")); return }
+            if f.deleting(spec.project_dir) { f.answer(i, Reply.error(409, "project `${spec.project_dir}` is being deleted")); return }
             f.media.folders.remember(spec.project_dir, spec.config_dir)
             let added = try f.media.store.add(mut spec, zonda.secrets.now_rfc3339())
             match added {
                 .Ok(record) => {
+                    f.follow_job(record.project_dir)
                     f.media.queue.push(spec)
                     f.tell_job(record, 0)
                     f.answer(i, Reply { status: 200, body: job_response(record) })
@@ -67,14 +69,33 @@ fn Front.media_planned(mut f: Front, i: u64, plan: MediaPlan) needs { std.sys.Cl
             .Some(record) => f.answer(i, Reply { status: 200, body: job_response(record) }),
             .None => f.pass_on(i),
         },
-        .Cancel { project, job_id } => match f.media.store.cancel(project, job_id, zonda.secrets.now_rfc3339()) {
-            .Some(c) => {
-                if c.cancelled { f.media.stops.push((c.slot, c.number)) }
-                if c.changed { f.tell_job(c.record, 0) }
-                f.answer(i, Reply { status: 200, body: job_cancel_response(c.record, c.cancelled) })
-            }
+        .Cancel { project, job_id } => match f.cancel_job(project, job_id) {
+            .Some(c) => f.answer(i, Reply { status: 200, body: job_cancel_response(c.record, c.cancelled) }),
             .None => f.hand_over_waiting(i),
         },
+    }
+}
+
+/// Cancels one of our jobs and tells its followers, or answers `None` when it is not ours.
+fn Front.cancel_job(mut f: Front, project: str, job_id: str) -> Option<Cancelling> needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let .Some(c) = f.media.store.cancel(project, job_id, zonda.secrets.now_rfc3339()) else { return .None }
+    if c.cancelled { f.media.stops.push((c.slot, c.number)) }
+    if c.changed { f.tell_job(c.record, 0) }
+    .Some(c)
+}
+
+/// Follows `project` while a job is active there. The Rust daemon knows nothing of our jobs, but it
+/// does not let anyone delete a project that a client follows, not even an agent that asks it
+/// directly. Without a connection the job runs all the same.
+fn Front.follow_job(mut f: Front, project: str) needs { std.sys.Net, std.sys.Poll } { let _ = f.open_feed(.Some(project.clone())) }
+
+/// Whether feed `k` stays open without anyone listening.
+fn Front.job_needs_feed(f: Front, k: u64) -> bool { match f.feeds[k].project { .Some(p) => f.media.store.active_in(p), .None => false } }
+
+/// Closes the feeds that only a job kept open.
+fn Front.close_idle_feeds(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
+    for k in 0..f.feeds.len() {
+        if !(f.feeds[k].stage is .Free) && f.feeds[k].followers.is_empty() && !f.job_needs_feed(k) { f.close_feed(k) }
     }
 }
 
@@ -87,10 +108,11 @@ fn Front.job_ended(mut f: Front, number: u64, outcome: JobOutcome) needs { std.s
     let state: MediaJobState = match outcome {
         .Succeeded { asset_id, relative_path, revision: after } => { revision = after; .Succeeded { asset_id: asset_id.clone(), relative_path: relative_path.clone() } }
         // The worker knew the secrets of its folder. We also know the ones that were deleted since.
-        .Failed { reason } => .Failed { reason: zonda.secrets.redact_secrets_in_text(reason, f.all_known_secrets()) },
+        .Failed { reason } => .Failed { reason: zonda.secrets.redact_secrets_in_text(reason, secret_forms(f.all_known_secrets())) },
         .Cancelled => .Cancelled,
     }
     if f.media.store.finish(number, state, zonda.secrets.now_rfc3339()) is .Some(record) { f.tell_job(record, revision) }
+    f.close_idle_feeds()
 }
 
 /// Stops every job. The workers let go of their programs before the daemon ends.
@@ -163,11 +185,13 @@ fn merge_job_lists(answer: [u8], ours: Vec<MediaJobRecord>, date: [u8], mut tx: 
 }
 
 fn merged_job_list(answer: [u8], ours: Vec<MediaJobRecord>) -> str fails { std.json.Bad, std.Malformed } {
-    let start = std.bytes.find(answer, 0, answer.len(), b"\r\n\r\n") + 4
-    if start > answer.len() || !std.bytes.starts_with(answer, b"HTTP/1.1 200") { fail std.Malformed { at: 0 } }
-    let c = std.json.Cursor.new(answer[start..answer.len()])
-    let project = c.field("project_dir")?.as_str()?
-    let theirs = c.field("jobs")?
+    merge_jobs(std.json.Cursor.new(ok_body(answer)?), ours)?
+}
+
+/// The Rust daemon's `{project_dir, jobs}` with our jobs in their places.
+fn merge_jobs(list: std.json.Cursor, ours: Vec<MediaJobRecord>) -> str fails { std.json.Bad, std.Malformed } {
+    let project = list.field("project_dir")?.as_str()?
+    let theirs = list.field("jobs")?
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("project_dir", project)

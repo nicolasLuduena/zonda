@@ -202,7 +202,7 @@ test "cancel flags reach the slot they are for" {
 }
 
 fn plan_start(project: str, tool: str, extra: str, folders: PluginFolders) -> MediaPlan needs { std.sys.Fs } {
-    plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"${tool}\"${extra}}"), folders, .None)
+    plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"${tool}\"${extra}}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict())
 }
 
 test "only a tool that runs here is ours" {
@@ -213,6 +213,7 @@ test "only a tool that runs here is ours" {
         let config = std.path.join(td.path(), "config")
         std.sys.Fs.make_dir_all(std.path.join(config, "plugins"))?
         put_text(std.path.join(config, "plugins/local.json"), job_tool(.ImageGen, PYTHON, ["{output_path}"]).to_json_str())?
+        put_text(std.path.join(config, "plugins/http.json"), "{\"schema_version\":1,\"id\":\"test.http\",\"name\":\"H\",\"version\":\"1\",\"kind\":\"image_gen\",\"output_format\":\"binary_artifact\",\"backend\":{\"type\":\"http_async\",\"submit\":{\"url\":\"http://127.0.0.1:9/x\",\"method\":\"POST\"},\"result\":{\"result_url_path\":\"url\",\"output_extension\":\"png\"},\"timeout_ms\":1000,\"max_response_bytes\":1000,\"max_download_bytes\":1000}}")?
         let folders = PluginFolders {}
         let named = ",\"config_dir\":\"${config}\""
         assert plan_start(project, "test.image", named, folders) is .Start(_)
@@ -220,10 +221,15 @@ test "only a tool that runs here is ours" {
         assert plan_start(project, "test.image", "", folders) is .Pass_on
         assert plan_start(project, "test.image", "${named},\"params\":{\"output_path\":\"/x\"}", folders) is .Refuse(Reply { status: 400, .. })
         assert plan_start(project, "test.image", "${named},\"media_id\":\"none\"", folders) is .Refuse(_)
+        // A tool that names an address on this computer exists only where the policy allows it.
+        let loopback = zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+        assert find_media_tool("test.http", config, project, zonda.tools.HttpEndpointPolicy.strict()) is .None
+        assert find_media_tool("test.http", config, project, loopback) is .Some(_)
+        assert plan_media_call(MEDIA_START_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"tool_id\":\"test.http\"${named}}"), folders, .None, loopback) is .Pass_on
         folders.remember(project, config)
         assert plan_start(project, "test.image", "", folders) is .Start(_)
-        assert plan_media_call(MEDIA_LIST_PATH, std.bytes.of_str("{\"project_dir\":\"${project}/../p\"}"), folders, .None) is .Pass_on
-        assert plan_media_call(MEDIA_GET_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"job_id\":\"j\"}"), folders, .None) is .Get { .. }
+        assert plan_media_call(MEDIA_LIST_PATH, std.bytes.of_str("{\"project_dir\":\"${project}/../p\"}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Pass_on
+        assert plan_media_call(MEDIA_GET_PATH, std.bytes.of_str("{\"project_dir\":\"${project}\",\"job_id\":\"j\"}"), folders, .None, zonda.tools.HttpEndpointPolicy.strict()) is .Get { .. }
     }
 }
 
@@ -246,12 +252,12 @@ const DRAW: str = "import os,struct,sys,zlib\nc=lambda t,d: struct.pack('>I',len
 struct Tried { outcome: JobOutcome, asked: str, project: str, assets: u64, left: u64 }
 
 /// Runs `script` as a job of a new project, against a stand-in that answers `status` and `body`.
-fn try_job(root: str, name: str, script: str, status: str, body: str) -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
+fn try_job(root: str, name: str, script: str, status: str, body: str, secret: str = JOB_SECRET) -> Tried needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, media_import.MediaImportFfi } fails { std.sys.IoError, zonda.doc.DocError, zonda.secrets.SecretError } {
     let project = job_project(root, name)?
     let config = std.path.join(root, "${name}-config")
     std.sys.Fs.create_dir_mode(config, 0o700u32)?
     let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
-    let _ = secrets.set_secret("JOB_KEY", JOB_SECRET)?
+    let _ = secrets.set_secret("JOB_KEY", secret)?
     let _ = secrets.save_atomic(config)?
     let program = std.path.join(root, "${name}.py")
     put_text(program, script)?
@@ -321,6 +327,8 @@ test "a program that misbehaves changes nothing, leaves nothing and tells nothin
             ("pipe", "import os,sys\nos.mkfifo(sys.argv[1])"),
             ("folder", "import os,sys\nos.mkdir(sys.argv[1])\nopen(sys.argv[1]+'/x','w')"),
         ]
+        let newline = try_job(td.path(), "newline", "import os,sys\nsys.exit('bad key '+os.environ['JOB_KEY'])", "", "", "${JOB_SECRET}\n")?
+        assert newline.outcome is .Failed { reason } && reason.contains("bad key [REDACTED]") && !reason.contains(JOB_SECRET)
         for (name, script) in cases {
             let t = try_job(td.path(), name, script, "", "")?
             let .Failed { reason } = t.outcome else { assert false; return }

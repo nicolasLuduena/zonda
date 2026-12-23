@@ -132,7 +132,7 @@ enum Job {
     /// Where `path` really is, so that two names of a project share a queue and a feed.
     Resolve { who: u64, path: str },
     Answer { who: u64, group: str, request: Request, facts: Facts },
-    Plan_media { who: u64, path: str, body: std.bytes.Bytes, folders: PluginFolders, default_config_dir: Option<str> },
+    Plan_media { who: u64, path: str, body: std.bytes.Bytes, folders: PluginFolders, default_config_dir: Option<str>, policy: zonda.tools.HttpEndpointPolicy },
 }
 /// Dedicated secret-refresh job routed to its own unstarvable worker channel.
 struct SecretRefreshJob {
@@ -199,6 +199,10 @@ struct Client {
     scrub_path: str = "",
     /// The project whose jobs are added to the Rust daemon's list, or `""`.
     media_project: str = "",
+    /// What an MCP request has to do with our jobs, and what the Rust daemon is asked if it may
+    /// not delete the project.
+    mcp: McpCall = McpCall.Other,
+    mcp_instead: str = "",
     up: Upstream = Upstream {},
     /// While `Listening`: its feed, and the next event it gets.
     feed: u64 = 0,
@@ -232,6 +236,8 @@ struct Front {
     /// Secret-store refresh jobs isolated onto their own dedicated worker channel.
     secret_jobs: Vec<SecretRefreshJob> = [],
     media: MediaJobs = MediaJobs {},
+    /// Which addresses media tools behind HTTP may name.
+    http_policy: zonda.tools.HttpEndpointPolicy = zonda.tools.HttpEndpointPolicy.strict(),
     now: http.Now,
     stopping: bool,
 }
@@ -577,7 +583,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 .AgentInstall => f.agent_install_jobs.push(move job),
             }
         }
-        .Rust => f.hand_over(i, move request),
+        .Rust => if group == "mcp" { f.ask_mcp(i, move request) } else { f.hand_over(i, move request) },
     }
 }
 
@@ -592,6 +598,7 @@ fn Front.hand_over(mut f: Front, i: u64, move request: Request) needs { std.sys.
     if path == "/v1/chats/start" || f.clients[i].scrub_response {
         f.enqueue_secret_refresh()
     }
+    if f.clients[i].mcp.changes_answer() { f.clients[i].scrub_response = true }
     if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
     f.clients[i].request = .Some(move request)
     if project == "" { f.pass_on(i) } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
@@ -623,6 +630,7 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Clock, std.sys.
                 f.join_feed(i, .Some(path))
             } else {
                 f.clients[i].project = path.clone()
+                f.guard_delete(i, path)
                 if f.turns.enter(path, who, .Rust) { f.pass_on(i) }
             }
             f.settle(i)
@@ -679,7 +687,7 @@ fn Front.send_upstream(mut f: Front, i: u64) needs { std.sys.Net } {
     }
 }
 
-fn Front.upstream_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Net, std.sys.Poll } {
+fn Front.upstream_ready(mut f: Front, i: u64, e: std.sys.PollEvent) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if !f.clients[i].up.connected {
         if !dialled(f.clients[i].up.fd) {
             f.close_upstream(i)
@@ -701,7 +709,7 @@ fn Front.close_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll 
 
 /// Moves the Rust daemon's answer to client `i` as it arrives, byte for byte,
 /// or buffers and scrubs `/v1/chats/get` and `/v1/chats/list` responses before forwarding.
-fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     if f.clients[i].stage is .Abandoned { f.await_abandoned(i); return }
     if f.clients[i].scrub_response { f.read_upstream_buffered(i); return }
     while f.clients[i].conn.tx.len() - f.clients[i].conn.sent < HIGH_WATER {
@@ -737,7 +745,7 @@ fn Front.read_upstream(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll }
 /// Buffers a full upstream HTTP response for `/v1/chats/get` or `/v1/chats/list`, scrubs all
 /// known user secrets (including active mid-turn secrets) from the JSON body, rewrites
 /// `Content-Length`, and sends the redacted response to client `i`.
-fn Front.read_upstream_buffered(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+fn Front.read_upstream_buffered(mut f: Front, i: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
     loop {
         match receive(f.clients[i].up.fd, mut f.clients[i].up.rx, READ_SIZE) {
             .Moved { .. } => {
@@ -762,6 +770,12 @@ fn Front.read_upstream_buffered(mut f: Front, i: u64) needs { std.sys.Net, std.s
                 if !answered { f.unreachable(i); return }
                 if f.clients[i].media_project != "" {
                     merge_job_lists(raw.view_of(), f.media.store.list(f.clients[i].media_project), f.now.date, mut f.clients[i].conn.tx)
+                    f.leave(i)
+                    return
+                }
+                if f.clients[i].mcp.changes_answer() {
+                    f.answer_mcp(i, raw.view_of())
+                    f.end_turn(i)
                     f.leave(i)
                     return
                 }
