@@ -1,19 +1,300 @@
-/// The command palette. `desk.commands_json` holds the daemon's commands.
-/// Not built yet (U16). README.md, "Panels", says how to fill this in.
+/// Command Palette panel (U16): state lifecycle, dynamic `/v1/commands` & `/v1/projects/snapshots/list`
+/// fetching, keyboard/pointer interaction, action dispatch, and extension hook for sibling panels.
 namespace zonda_ui.panels.palette
 
-@derive(Copy)
-pub struct State {}
-
-@derive(Copy)
-pub enum Msg { Close }
-
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    zonda_ui.stub_drawer(mut v, "command-palette", "U16", desk, Msg.Close)
+pub struct State {
+    palette: PaletteState = PaletteState.new()
+    /// Most recently fetched `/v1/commands` payload when opened; falls back to `desk.commands_json`.
+    fetched_commands_json: str = ""
+    /// Cached Time Travel Snapshots for the open project.
+    snapshots: Vec<TimeTravelSnapshot> = []
+    /// Whether at least one `image_gen` Media Tool is configured (updated by Providers/Generate panels).
+    has_image_gen_tools: bool = false
+    /// Extra palette items contributed by sibling panels, keyed by source id.
+    extra_sources: Vec<(str, Vec<PaletteItem>)> = []
 }
 
-pub fn on(mut _s: State, msg: Msg, _desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
-    match msg { .Close => out.ask(.Close) }
+/// Panel messages, including clean extension hooks (`SetExtraItems`, `ClearExtraItems`,
+/// `SetImageGenTools`) so sibling panels can contribute palette entries via
+/// `cmds.send(zonda_ui.from_palette(...))` without coupling to palette internals.
+pub enum Msg {
+    QueryChanged(str)
+    MoveUp
+    MoveDown
+    ConfirmSelected
+    ClickItem(u64)
+    Close
+    Nothing
+    /// Extension hook: replace extra palette entries contributed under `source`.
+    SetExtraItems { source: str, items: Vec<PaletteItem> }
+    /// Extension hook: remove extra palette entries contributed under `source`.
+    ClearExtraItems { source: str }
+    /// Extension hook: inform the palette whether an `image_gen` Media Tool is configured.
+    SetImageGenTools(bool)
 }
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+/// Sets or replaces extra palette entries contributed under `source` (e.g. a sibling panel name).
+pub fn State.set_extra_items(mut s: State, source: str, move items: Vec<PaletteItem>) {
+    for i in 0..s.extra_sources.len() {
+        if s.extra_sources[i].0 == source {
+            s.extra_sources[i] = (source.clone(), move items)
+            return
+        }
+    }
+    s.extra_sources.push((source.clone(), move items))
+}
+
+/// Clears extra palette entries previously contributed under `source`.
+pub fn State.clear_extra_items(mut s: State, source: str) {
+    let prev = std.mem.replace(mut s.extra_sources, [])
+    let next: Vec<(str, Vec<PaletteItem>)> = []
+    for (k, v) in move prev {
+        if k != source { next.push((move k, move v)) }
+    }
+    s.extra_sources = move next
+}
+
+/// Updates whether at least one `image_gen` Media Tool is configured, adapting the Generate Image subtitle.
+pub fn State.set_has_image_gen_tools(mut s: State, has_tools: bool) {
+    s.has_image_gen_tools = has_tools
+}
+
+/// Builds the full localized Command Palette item list from `desk`, fetched registry/snapshots,
+/// and all registered sibling-panel extra items.
+pub fn build_items(s: State, desk: zonda_ui.Desk) -> Vec<PaletteItem> {
+    let raw_commands = if s.fetched_commands_json != "" {
+        s.fetched_commands_json.clone()
+    } else {
+        desk.commands_json.clone()
+    }
+    let registry = parse_command_registry(raw_commands)
+
+    let extras: Vec<PaletteItem> = []
+    for (_, group) in s.extra_sources {
+        for item in group { extras.push(item.clone()) }
+    }
+
+    build_palette_items_for_workspace(
+        desk.i18n,
+        registry,
+        desk.recent.view_of(),
+        desk.project_dir(),
+        s.snapshots.view_of(),
+        s.has_image_gen_tools,
+        extras.view_of(),
+    )
+}
+
+/// Builds the validated `/v1/commands` query route with optional `project` and `config_dir` parameters.
+/// Refuses path-traversal segments (`..`) before constructing the request URL.
+pub fn commands_route_for(project_dir: Option<str>, config_dir: Option<str>) -> str fails { zonda.client.ClientError } {
+    let params: Vec<(str, str)> = []
+    if project_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        params.push(("project", dir.clone()))
+    }
+    if config_dir is .Some(cfg) {
+        zonda.client.validate_no_traversal(cfg)?
+        params.push(("config_dir", cfg.clone()))
+    }
+    zonda.client.build_query_route("/v1/commands", params)?
+}
+
+/// Builds the `/v1/commands` query route for `desk`.
+pub fn commands_route(desk: zonda_ui.Desk) -> Option<str> {
+    let built = try commands_route_for(desk.project_dir(), desk.launch.config_dir)
+    if move built is .Ok(route) { .Some(move route) } else { .None }
+}
+
+priv fn request_commands(desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() { return }
+    let .Some(route) = commands_route(desk) else { return }
+    if desk.project_dir() is .Some(_) {
+        out.call_project(desk, "palette-commands", route)
+    } else {
+        out.call("palette-commands", route)
+    }
+}
+
+/// Called by `Shell` when the Command Palette overlay opens: resets query/selection, focuses the
+/// search input, and triggers non-blocking `/v1/commands` (and snapshots) refresh from `zondad`.
+pub fn on_open(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    s.palette.open(build_items(s, desk))
+    cmds.focus(input_id())
+    if desk.is_connected() {
+        request_commands(desk, mut out)
+        if desk.project_dir() is .Some(dir) {
+            let body = "{\"project_dir\":${zonda_ui.json_text(dir)}}"
+            out.call_project(desk, "palette-snapshots", "/v1/projects/snapshots/list", .Some(body))
+        }
+    }
+}
+
+/// Called by `Shell` when the Command Palette overlay closes.
+pub fn on_close(mut s: State, mut cmds: ui.Cmds<zonda_ui.Msg>) {
+    s.palette.close()
+    cmds.focus(ui.Id.none())
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .QueryChanged(text) => {
+            if !s.palette.is_open() { s.palette.open(build_items(s, desk)) }
+            s.palette.set_query(text)
+        }
+        .MoveUp => s.palette.move_up()
+        .MoveDown => s.palette.move_down()
+        .ConfirmSelected => {
+            if s.palette.confirm_selected() is .Some(action) {
+                out.ask(.Close)
+                execute_action(move action, desk, mut out)
+            }
+        }
+        .ClickItem(idx) => {
+            if s.palette.confirm_index(idx) is .Some(action) {
+                out.ask(.Close)
+                execute_action(move action, desk, mut out)
+            }
+        }
+        .Close => {
+            s.palette.close()
+            out.ask(.Close)
+        }
+        .Nothing => {}
+        .SetExtraItems { source, items } => {
+            s.set_extra_items(source, items.clone())
+            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+        }
+        .ClearExtraItems { source } => {
+            s.clear_extra_items(source)
+            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+        }
+        .SetImageGenTools(has_tools) => {
+            s.set_has_image_gen_tools(has_tools)
+            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+        }
+    }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .Answer { tag: "palette-commands", result: .Ok(body) } => {
+            if parse_command_registry(body) is .Some(reg) && reg.active_project == desk.project_dir() {
+                s.fetched_commands_json = body.clone()
+                if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            }
+        }
+        .Answer { tag: "palette-commands", result: .Err(reason) } => {
+            out.ask(.Say(desk.say_about("palette-commands-failed", "reason", reason)))
+        }
+        .Answer { tag: "palette-snapshots", result: .Ok(body) } => {
+            if parse_snapshot_list(body) is .Some(resp) && desk.is_open(resp.project_dir) {
+                s.snapshots = move resp.snapshots
+                if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+            }
+        }
+        .Answer { tag: "palette-reload-plugins", result: .Ok(_) } => {
+            request_commands(desk, mut out)
+        }
+        .Answer { tag: "palette-reload-plugins", result: .Err(reason) } => {
+            out.ask(.Say(desk.say_about("plugins-fetch-failed", "reason", reason)))
+        }
+        .Answer { tag: "palette-restore-snapshot", result: .Ok(body) } => {
+            let parsed = try zonda.client.parse_tx_response(body)
+            if parsed is .Ok(tx) && desk.is_open(tx.project_dir) {
+                s.fetched_commands_json = ""
+                out.ask(.OpenProject { path: tx.project_dir })
+            }
+        }
+        .Answer { tag: "palette-restore-snapshot", result: .Err(reason) } => {
+            out.ask(.Say(desk.say_about("time-travel-restore-failed", "reason", reason)))
+        }
+        .Answer { tag: "palette-apply-preset", result: .Ok(body) } => {
+            let parsed = try zonda.client.parse_tx_response(body)
+            if parsed is .Ok(tx) && desk.is_open(tx.project_dir) {
+                s.fetched_commands_json = ""
+                out.ask(.OpenProject { path: tx.project_dir })
+            }
+        }
+        .Answer { tag: "palette-apply-preset", result: .Err(reason) } => {
+            out.ask(.Say(desk.say_about("tx-dispatch-failed", "reason", reason)))
+        }
+        .ProjectChanged | .Disconnected => {
+            s.fetched_commands_json = ""
+            s.snapshots.clear()
+            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+        }
+        .Synced { .. } | .Connected | .EventsMissed => {
+            s.fetched_commands_json = ""
+            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+        }
+        .LocaleChanged => {
+            if s.palette.is_open() { s.palette.set_items(build_items(s, desk)) }
+        }
+        _ => {}
+    }
+}
+
+priv fn execute_action(move action: PaletteAction, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match move action {
+        .CreateProject { suggested_name } => {
+            let name = suggested_name ?? ""
+            out.ask(.NewProject { name, untitled: desk.say("switcher-default-project-name") })
+        }
+        .SwitchProject { path, title: _ } => out.ask(.OpenProject { path })
+        .Undo => out.ask(.Undo)
+        .Redo => out.ask(.Redo)
+        .OpenTimeTravel => out.ask(.Show(.TimeTravel))
+        .CreateTimeTravelSnapshot => out.ask(.Show(.TimeTravel))
+        .RestoreTimeTravelSnapshot { snapshot_id, label: _ } => {
+            if desk.project_dir() is .Some(dir) {
+                let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"snapshot_id\":${zonda_ui.json_text(snapshot_id)}}"
+                out.call_project_edit(desk, "palette-restore-snapshot", "/v1/projects/snapshots/restore", .Some(body))
+            }
+        }
+        .SwitchLocale { tag } => out.ask(.SetLocale(tag))
+        .ApplyPlatformPreset { preset_id } => {
+            if desk.project_dir() is .Some(dir) && desk.active_composition_id() is .Some(comp_id) {
+                let cfg_part = if desk.launch.config_dir is .Some(cfg) {
+                    ",\"config_dir\":${zonda_ui.json_text(cfg)}"
+                } else {
+                    ""
+                }
+                let body = "{\"project_dir\":${zonda_ui.json_text(dir)},\"composition_id\":${zonda_ui.json_text(comp_id)},\"preset_id\":${zonda_ui.json_text(preset_id)}$cfg_part}"
+                out.call_project_edit(desk, "palette-apply-preset", "/v1/plugins/presets/apply", .Some(body))
+            }
+        }
+        .ReloadPlugins => {
+            let parts: Vec<str> = []
+            if desk.project_dir() is .Some(dir) { parts.push("\"project_dir\":${zonda_ui.json_text(dir)}") }
+            if desk.launch.config_dir is .Some(cfg) { parts.push("\"config_dir\":${zonda_ui.json_text(cfg)}") }
+            let body = "{${std.text.join(parts, ",")}}"
+            if desk.project_dir() is .Some(_) {
+                out.call_project(desk, "palette-reload-plugins", "/v1/plugins/reload", .Some(body))
+            } else {
+                out.call("palette-reload-plugins", "/v1/plugins/reload", .Some(body))
+            }
+        }
+        .ToggleSafeZones => {}
+        .InsertShape { preset: _ } => {}
+        .OpenProviders => out.ask(.Show(.Providers))
+        .OpenImageGen => out.ask(.Show(.ImageGen))
+        .GenerateVideo => out.ask(.Show(.VideoGen))
+        .RemoveBackground => {}
+        .GenerateVoiceover => out.ask(.ShowTab(.CopyDoc))
+        .EnterInpaintMaskOverlay => out.ask(.CoverCanvas(.Mask))
+        .DaemonCommand { id } => out.ask(.Say(desk.say_about("palette-command-unsupported", "id", id)))
+        .PanelCall { tag, route, body, project_scoped, edits } => {
+            if project_scoped && edits {
+                out.call_project_edit(desk, tag, route, body)
+            } else if project_scoped {
+                out.call_project(desk, tag, route, body)
+            } else {
+                out.call(tag, route, body)
+            }
+        }
+        .PanelShowOverlay { overlay } => out.ask(.Show(overlay))
+        .PanelShowTab { tab } => out.ask(.ShowTab(tab))
+        .PanelShowSection { section } => out.ask(.ShowSection(section))
+    }
+}

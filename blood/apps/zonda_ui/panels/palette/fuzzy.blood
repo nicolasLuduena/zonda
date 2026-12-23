@@ -1,0 +1,248 @@
+/// Deterministic Unicode-safe fuzzy subsequence scorer and ranking engine for the Command Palette.
+///
+/// Exact port of `fuzzy_match_score`, `score_token_against_item`, and `filter_palette_items`
+/// from `crates/zonda-ui/src/palette.rs`.
+namespace zonda_ui.panels.palette
+
+/// Returns `true` when Unicode scalar `cp` is alphanumeric (ASCII letters/digits or Unicode
+/// letters/digits such as Latin/Spanish accented characters, Greek, Cyrillic, CJK), so word
+/// boundaries match Rust's `char::is_alphanumeric()`.
+priv fn is_unicode_alnum(cp: u32) -> bool {
+    if cp < 128u32 {
+        return std.text.is_ascii_alnum(cp.to_u8())
+    }
+    // Latin-1 Supplement letters (excluding × 0xD7 and ÷ 0xF7).
+    if cp >= 0x00C0u32 && cp <= 0x00FFu32 {
+        return cp != 0x00D7u32 && cp != 0x00F7u32
+    }
+    // Latin Extended-A, Latin Extended-B, IPA, Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari, etc.
+    if cp >= 0x0100u32 && cp <= 0x02AFu32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052Fu32 { return true }
+    if cp >= 0x0531u32 && cp <= 0x0587u32 { return true }
+    if cp >= 0x05D0u32 && cp <= 0x05EAu32 { return true }
+    if cp >= 0x0620u32 && cp <= 0x06FFu32 { return true }
+    if cp >= 0x0900u32 && cp <= 0x1FFFu32 { return true }
+    // General Punctuation (0x2000..=0x206F), Symbols, Arrows, Box Drawing, Dingbats are NOT alnum.
+    if cp >= 0x2000u32 && cp <= 0x2BFFu32 { return false }
+    // CJK / Hiragana / Katakana / Hangul / Latin Extended Additional / Halfwidth-Fullwidth alnum.
+    if cp >= 0x3040u32 && cp <= 0x30FFu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x9FFFu32 { return true }
+    if cp >= 0xAC00u32 && cp <= 0xD7AFu32 { return true }
+    if cp >= 0xF900u32 && cp <= 0xFAFFu32 { return true }
+    if cp >= 0xFF10u32 && cp <= 0xFF19u32 { return true }
+    if cp >= 0xFF21u32 && cp <= 0xFF3Au32 { return true }
+    if cp >= 0xFF41u32 && cp <= 0xFF5Au32 { return true }
+    false
+}
+
+priv fn trim_unicode_whitespace(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !zonda.doc.is_unicode_whitespace(d.c) { break }
+        start += d.len
+    }
+    let end = start
+    let at = start
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        if !zonda.doc.is_unicode_whitespace(d.c) { end = at }
+    }
+    "${s[start..end]}"
+}
+
+priv fn collect_scalars(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        out.push(cp)
+        at += d.len
+    }
+    out
+}
+
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let cur = std.text.Builder.new()
+    for c in s.chars() {
+        if zonda.doc.is_unicode_whitespace(c) {
+            if !cur.is_empty() {
+                tokens.push(cur.to_str())
+                cur.clear()
+            }
+        } else {
+            let _ = cur.push_scalar(c)
+        }
+    }
+    if !cur.is_empty() { tokens.push(cur.finish()) }
+    tokens
+}
+
+/// Deterministic Unicode-safe fuzzy subsequence scorer.
+///
+/// Returns `.Some(score)` when every character of `query` appears in order inside `candidate`
+/// (case-insensitive), with higher scores rewarding exact matches, prefixes, contiguous runs,
+/// and word-boundary hits. Returns `.None` when `query` is not a subsequence of `candidate`.
+pub fn fuzzy_match_score(query: str, candidate: str) -> Option<i64> {
+    let q_lower = std.text.lower(trim_unicode_whitespace(query))
+    if q_lower == "" { return .Some(0i64) }
+    let c_lower = std.text.lower(candidate)
+
+    let q_chars = collect_scalars(q_lower)
+    let c_chars = collect_scalars(c_lower)
+    if q_chars.len() > c_chars.len() { return .None }
+
+    // Reverse subsequence pass: compute the latest feasible position in `c_chars` for each
+    // query char so forward boundary selection can never strand remaining query characters.
+    let q_len = q_chars.len()
+    let latest_pos: Vec<u64> = [0u64 for _i in 0..q_len]
+    let rev_cursor = c_chars.len()
+    let qi = q_len
+    while qi > 0 {
+        qi -= 1
+        let qc = q_chars[qi]
+        let found: Option<u64> = .None
+        let idx = rev_cursor
+        while idx > 0 {
+            idx -= 1
+            if c_chars[idx] == qc {
+                found = .Some(idx)
+                break
+            }
+        }
+        let .Some(pos) = found else { return .None }
+        latest_pos[qi] = pos
+        rev_cursor = pos
+    }
+
+    // Greedy left-to-right subsequence match bounded by `latest_pos[qi]`.
+    let score: i64 = 0
+    let prev_match_idx: Option<u64> = .None
+    let search_from: u64 = 0
+
+    for i in 0..q_len {
+        let qc = q_chars[i]
+        let max_idx = latest_pos[i]
+        let best_pos: Option<(u64, i64)> = .None
+
+        let idx = search_from
+        while idx <= max_idx {
+            if c_chars[idx] == qc {
+                let is_consecutive = if prev_match_idx is .Some(p) { p + 1 == idx } else { false }
+                let is_boundary = idx == 0 || !is_unicode_alnum(c_chars[idx - 1])
+
+                let char_bonus: i64 = 10
+                if is_consecutive { char_bonus += 120 }
+                if is_boundary { char_bonus += 150 }
+                if prev_match_idx is .Some(p) {
+                    let gap = (if idx > p + 1 { idx - (p + 1) } else { 0u64 }).to_i64()
+                    char_bonus -= std.num.min(gap, 20i64) * 4
+                } else {
+                    char_bonus -= std.num.min(idx.to_i64(), 30i64) * 2
+                }
+
+                let better = match best_pos {
+                    .None => true
+                    .Some((_, best_bonus)) => char_bonus > best_bonus
+                }
+                if better { best_pos = .Some((idx, char_bonus)) }
+                if is_consecutive { break }
+            }
+            idx += 1
+        }
+
+        let .Some((final_idx, final_bonus)) = best_pos else { return .None }
+        score += final_bonus
+        prev_match_idx = .Some(final_idx)
+        search_from = final_idx + 1
+    }
+
+    if c_lower == q_lower {
+        score += 10_000
+    } else if c_lower.starts_with(q_lower) {
+        score += 5_000
+    } else if c_lower.contains(q_lower) {
+        score += 2_500
+    }
+
+    // Prefer shorter candidates on equal match quality so exact commands outrank long paths.
+    let extra = (c_chars.len() - q_len).to_i64()
+    score -= std.num.min(extra, 200i64)
+    .Some(score)
+}
+
+priv fn consider_score(cur: Option<i64>, candidate: Option<i64>, field_bonus: i64) -> Option<i64> {
+    let .Some(s) = candidate else { return cur }
+    let total = s + field_bonus
+    match cur {
+        .None => .Some(total)
+        .Some(best) => if total > best { .Some(total) } else { .Some(best) }
+    }
+}
+
+priv fn score_token_against_item(token: str, item: PaletteItem) -> Option<i64> {
+    let best: Option<i64> = .None
+    best = consider_score(best, fuzzy_match_score(token, item.title), 600)
+    for kw in item.keywords {
+        best = consider_score(best, fuzzy_match_score(token, kw), 250)
+    }
+    if item.subtitle is .Some(sub) {
+        best = consider_score(best, fuzzy_match_score(token, sub), 120)
+    }
+    best = consider_score(best, fuzzy_match_score(token, item.category), 100)
+    best = consider_score(best, fuzzy_match_score(token, item.id), 80)
+    best
+}
+
+priv fn cmp_match(a: PaletteMatch, b: PaletteMatch) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    if a.item.enabled && !b.item.enabled { return .Less }
+    if !a.item.enabled && b.item.enabled { return .Greater }
+    let by_title = std.text.cmp(a.item.title, b.item.title)
+    if !(by_title is .Equal) { return by_title }
+    std.text.cmp(a.item.id, b.item.id)
+}
+
+/// Filters and deterministically ranks `items` against `query`.
+///
+/// Empty/whitespace queries return all items with enabled actions first, preserving deterministic
+/// ordering. Non-empty queries require every whitespace-separated token to fuzzy-match at least
+/// one searchable field, breaking ties deterministically by `(score DESC, enabled DESC, title ASC, id ASC)`.
+pub fn filter_palette_items(items: [PaletteItem], query: str) -> Vec<PaletteMatch> {
+    let tokens = split_whitespace(query)
+    if tokens.is_empty() {
+        let results: Vec<PaletteMatch> = []
+        for item in items {
+            let score: i64 = if item.enabled { 100 } else { 0 }
+            results.push(PaletteMatch { item: item.clone(), score })
+        }
+        results.sort_by(|a, b| cmp_match(a, b))
+        return results
+    }
+
+    let matches: Vec<PaletteMatch> = []
+    for item in items {
+        let total_score: i64 = 0
+        let all_matched = for token in tokens {
+            if score_token_against_item(token, item) is .Some(token_score) {
+                total_score += token_score
+            } else {
+                break false
+            }
+        } else { true }
+        if all_matched {
+            if fuzzy_match_score(query, item.title) is .Some(full_title) {
+                total_score += full_title / 2
+            }
+            if item.enabled { total_score += 40 }
+            matches.push(PaletteMatch { item: item.clone(), score: total_score })
+        }
+    }
+
+    matches.sort_by(|a, b| cmp_match(a, b))
+    matches
+}
