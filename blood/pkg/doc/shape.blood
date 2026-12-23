@@ -1,0 +1,798 @@
+// Parametric shape geometry, fills, strokes, `ShapeLayer`, `TimedShapeLayer`, and
+// `EvaluatedShapeLayer`, ported from `crates/zonda-doc/src/shape.rs`.
+namespace zonda.doc
+
+/// Maximum number of color stops permitted in a `ShapeFill.LinearGradient`.
+pub const MAX_GRADIENT_STOPS: u64 = 16
+
+/// Maximum finite shape dimension or line offset component accepted in canvas pixels.
+pub const MAX_SHAPE_DIMENSION: f32 = 16_384.0f32
+
+/// Maximum stroke width in canvas pixels accepted for a `ShapeStroke`.
+pub const MAX_SHAPE_STROKE_WIDTH: f32 = 1_024.0f32
+
+/// Maximum number of `TimedShapeLayer` overlays permitted per timed `Composition`.
+pub const MAX_TIMED_SHAPES_PER_COMPOSITION: u64 = 256
+
+/// Maximum UTF-8 byte length accepted for a `VariableId` reference on a `TimedShapeLayer`.
+priv const MAX_SHAPE_VARIABLE_ID_BYTES: u64 = 256
+
+/// Flat parametric geometric primitive carried by a `ShapeLayer`.
+@derive(Copy, Eq, Show)
+pub enum ShapeGeometry {
+    Rect { width: f32, height: f32, corner_radius: f32 }
+    Ellipse { width: f32, height: f32 }
+    Line { x2: f32, y2: f32 }
+}
+
+pub fn ShapeGeometry.validate(g: ShapeGeometry) fails { DocError } {
+    match g {
+        .Rect { width, height, corner_radius } => {
+            if !is_finite_f32(width) || width <= 0.0f32 || width > MAX_SHAPE_DIMENSION {
+                fail .InvalidField {
+                    field: "shape.geometry.width",
+                    reason: "rect width must be finite, strictly positive, and within MAX_SHAPE_DIMENSION",
+                }
+            }
+            if !is_finite_f32(height) || height <= 0.0f32 || height > MAX_SHAPE_DIMENSION {
+                fail .InvalidField {
+                    field: "shape.geometry.height",
+                    reason: "rect height must be finite, strictly positive, and within MAX_SHAPE_DIMENSION",
+                }
+            }
+            let min_dim = if width < height { width } else { height }
+            let max_radius = 0.5f32 * min_dim
+            if !is_finite_f32(corner_radius) || corner_radius < 0.0f32 || corner_radius > max_radius {
+                fail .InvalidField {
+                    field: "shape.geometry.corner_radius",
+                    reason: "rect corner_radius must be finite and within [0.0, 0.5 * min(width, height)]",
+                }
+            }
+        },
+        .Ellipse { width, height } => {
+            if !is_finite_f32(width) || width <= 0.0f32 || width > MAX_SHAPE_DIMENSION {
+                fail .InvalidField {
+                    field: "shape.geometry.width",
+                    reason: "ellipse width must be finite, strictly positive, and within MAX_SHAPE_DIMENSION",
+                }
+            }
+            if !is_finite_f32(height) || height <= 0.0f32 || height > MAX_SHAPE_DIMENSION {
+                fail .InvalidField {
+                    field: "shape.geometry.height",
+                    reason: "ellipse height must be finite, strictly positive, and within MAX_SHAPE_DIMENSION",
+                }
+            }
+        },
+        .Line { x2, y2 } => {
+            if !is_finite_f32(x2) || std.f32.abs(x2) > MAX_SHAPE_DIMENSION {
+                fail .InvalidField {
+                    field: "shape.geometry.x2",
+                    reason: "line x2 must be finite and within [-MAX_SHAPE_DIMENSION, MAX_SHAPE_DIMENSION]",
+                }
+            }
+            if !is_finite_f32(y2) || std.f32.abs(y2) > MAX_SHAPE_DIMENSION {
+                fail .InvalidField {
+                    field: "shape.geometry.y2",
+                    reason: "line y2 must be finite and within [-MAX_SHAPE_DIMENSION, MAX_SHAPE_DIMENSION]",
+                }
+            }
+            let len = std.f32.hypot(x2, y2)
+            if !is_finite_f32(len) || len <= 0.0f32 {
+                fail .InvalidField {
+                    field: "shape.geometry",
+                    reason: "line segment must have strictly positive length",
+                }
+            }
+        },
+    }
+}
+
+pub fn decode_shape_geometry(mut r: JsonReader) -> ShapeGeometry fails { DocError } {
+    r.begin_object()?
+    let primitive: Option<str> = .None
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    let seen_corner_radius = false
+    let corner_radius: f32 = 0.0f32
+    let x2: Option<f32> = .None
+    let y2: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "primitive" => {
+                if primitive is .Some(_) { fail malformed(.Data, "duplicate field `primitive`") }
+                primitive = .Some(r.read_str()?)
+            },
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_f32()?)
+            },
+            "height" => {
+                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
+                height = .Some(r.read_f32()?)
+            },
+            "corner_radius" => {
+                if seen_corner_radius { fail malformed(.Data, "duplicate field `corner_radius`") }
+                seen_corner_radius = true
+                corner_radius = r.read_f32()?
+            },
+            "x2" => {
+                if x2 is .Some(_) { fail malformed(.Data, "duplicate field `x2`") }
+                x2 = .Some(r.read_f32()?)
+            },
+            "y2" => {
+                if y2 is .Some(_) { fail malformed(.Data, "duplicate field `y2`") }
+                y2 = .Some(r.read_f32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(prim) = primitive else { fail malformed(.Data, "missing field `primitive`") }
+    match prim {
+        "rect" => {
+            if x2 is .Some(_) { fail malformed(.Data, "unknown field `x2`") }
+            if y2 is .Some(_) { fail malformed(.Data, "unknown field `y2`") }
+            let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+            let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+            .Rect { width: wv, height: hv, corner_radius }
+        },
+        "ellipse" => {
+            if seen_corner_radius { fail malformed(.Data, "unknown field `corner_radius`") }
+            if x2 is .Some(_) { fail malformed(.Data, "unknown field `x2`") }
+            if y2 is .Some(_) { fail malformed(.Data, "unknown field `y2`") }
+            let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+            let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+            .Ellipse { width: wv, height: hv }
+        },
+        "line" => {
+            if width is .Some(_) { fail malformed(.Data, "unknown field `width`") }
+            if height is .Some(_) { fail malformed(.Data, "unknown field `height`") }
+            if seen_corner_radius { fail malformed(.Data, "unknown field `corner_radius`") }
+            let .Some(x2v) = x2 else { fail malformed(.Data, "missing field `x2`") }
+            let .Some(y2v) = y2 else { fail malformed(.Data, "missing field `y2`") }
+            .Line { x2: x2v, y2: y2v }
+        },
+        _ => fail malformed(.Data, "unknown ShapeGeometry variant `$prim`"),
+    }
+}
+
+pub fn write_shape_geometry(g: ShapeGeometry, mut w: std.json.Writer) {
+    w.begin_object()
+    match g {
+        .Rect { width, height, corner_radius } => {
+            w.field_str("primitive", "rect")
+            w.field_f32("width", width)
+            w.field_f32("height", height)
+            w.field_f32("corner_radius", corner_radius)
+        },
+        .Ellipse { width, height } => {
+            w.field_str("primitive", "ellipse")
+            w.field_f32("width", width)
+            w.field_f32("height", height)
+        },
+        .Line { x2, y2 } => {
+            w.field_str("primitive", "line")
+            w.field_f32("x2", x2)
+            w.field_f32("y2", y2)
+        },
+    }
+    w.end_object()
+}
+
+/// One color stop inside a `ShapeFill.LinearGradient`.
+@derive(Copy, Eq, Show)
+pub struct GradientStop {
+    pub offset: f32
+    pub color: ColorRgba
+}
+
+pub fn GradientStop.validate(s: GradientStop) fails { DocError } {
+    if !is_finite_f32(s.offset) || s.offset < 0.0f32 || s.offset > 1.0f32 {
+        fail .InvalidField {
+            field: "shape.fill.stops.offset",
+            reason: "gradient stop offset must be finite and within [0.0, 1.0]",
+        }
+    }
+    s.color.validate()?
+}
+
+pub fn decode_gradient_stop(mut r: JsonReader) -> GradientStop fails { DocError } {
+    r.begin_object()?
+    let offset: Option<f32> = .None
+    let color: Option<ColorRgba> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "offset" => {
+                if offset is .Some(_) { fail malformed(.Data, "duplicate field `offset`") }
+                offset = .Some(r.read_f32()?)
+            },
+            "color" => {
+                if color is .Some(_) { fail malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_rgba(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(ov) = offset else { fail malformed(.Data, "missing field `offset`") }
+    let .Some(cv) = color else { fail malformed(.Data, "missing field `color`") }
+    GradientStop { offset: ov, color: cv }
+}
+
+pub fn write_gradient_stop(s: GradientStop, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_f32("offset", s.offset)
+    w.key("color")
+    write_color_rgba(s.color, mut w)
+    w.end_object()
+}
+
+/// Interior fill specification for a `ShapeLayer`.
+@derive(Eq, Show)
+pub enum ShapeFill {
+    None
+    Solid(ColorRgba)
+    LinearGradient { angle_deg: f32, stops: Vec<GradientStop> }
+}
+
+pub fn ShapeFill.validate(f: ShapeFill) fails { DocError } {
+    match f {
+        .None => {},
+        .Solid(color) => color.validate()?,
+        .LinearGradient { angle_deg, stops } => {
+            if !is_finite_f32(angle_deg) {
+                fail .InvalidField {
+                    field: "shape.fill.angle_deg",
+                    reason: "linear gradient angle_deg must be finite",
+                }
+            }
+            if stops.len() < 2 || stops.len() > MAX_GRADIENT_STOPS {
+                fail .InvalidField {
+                    field: "shape.fill.stops",
+                    reason: "linear gradient must contain between 2 and MAX_GRADIENT_STOPS stops",
+                }
+            }
+            let prev_offset: Option<f32> = .None
+            for stop in stops {
+                stop.validate()?
+                if prev_offset is .Some(prev) && stop.offset < prev {
+                    fail .InvalidField {
+                        field: "shape.fill.stops",
+                        reason: "linear gradient stop offsets must be sorted in ascending order",
+                    }
+                }
+                prev_offset = .Some(stop.offset)
+            }
+        },
+    }
+}
+
+pub fn decode_shape_fill(mut r: JsonReader) -> ShapeFill fails { DocError } {
+    r.begin_object()?
+    let kind: Option<str> = .None
+    let fields: Vec<(str, str)> = []
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if key == "kind" {
+            if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+            kind = .Some(r.read_str()?)
+        } else {
+            let raw = r.read_raw_value()?
+            fields.push((move key, move raw))
+        }
+    }
+    let .Some(k) = kind else { fail malformed(.Data, "missing field `kind`") }
+    match k {
+        // Serde's internally-tagged unit variant (`#[serde(tag = "kind", deny_unknown_fields)]`)
+        // accepts extra syntactically valid JSON fields once `kind == "none"` is matched.
+        "none" => .None,
+        "solid" => {
+            let cr: Option<f32> = .None
+            let cg: Option<f32> = .None
+            let cb: Option<f32> = .None
+            let ca: Option<f32> = .None
+            for pair in fields {
+                let fr = JsonReader.new(pair.1)
+                match pair.0 {
+                    "r" => {
+                        if cr is .Some(_) { fail malformed(.Data, "duplicate field `r`") }
+                        cr = .Some(fr.read_f32()?)
+                    },
+                    "g" => {
+                        if cg is .Some(_) { fail malformed(.Data, "duplicate field `g`") }
+                        cg = .Some(fr.read_f32()?)
+                    },
+                    "b" => {
+                        if cb is .Some(_) { fail malformed(.Data, "duplicate field `b`") }
+                        cb = .Some(fr.read_f32()?)
+                    },
+                    "a" => {
+                        if ca is .Some(_) { fail malformed(.Data, "duplicate field `a`") }
+                        ca = .Some(fr.read_f32()?)
+                    },
+                    _ => fail malformed(.Data, "unknown field `${pair.0}`"),
+                }
+            }
+            let .Some(rv) = cr else { fail malformed(.Data, "missing field `r`") }
+            let .Some(gv) = cg else { fail malformed(.Data, "missing field `g`") }
+            let .Some(bv) = cb else { fail malformed(.Data, "missing field `b`") }
+            let .Some(av) = ca else { fail malformed(.Data, "missing field `a`") }
+            .Solid(ColorRgba { r: rv, g: gv, b: bv, a: av })
+        },
+        "linear_gradient" => {
+            let angle_deg: Option<f32> = .None
+            let stops: Option<Vec<GradientStop>> = .None
+            for pair in fields {
+                let fr = JsonReader.new(pair.1)
+                match pair.0 {
+                    "angle_deg" => {
+                        if angle_deg is .Some(_) { fail malformed(.Data, "duplicate field `angle_deg`") }
+                        angle_deg = .Some(fr.read_f32()?)
+                    },
+                    "stops" => {
+                        if stops is .Some(_) { fail malformed(.Data, "duplicate field `stops`") }
+                        fr.begin_array()?
+                        let list: Vec<GradientStop> = []
+                        let first_s = true
+                        while fr.next_elem(first_s)? {
+                            first_s = false
+                            list.push(decode_gradient_stop(mut fr)?)
+                        }
+                        stops = .Some(move list)
+                    },
+                    _ => fail malformed(.Data, "unknown field `${pair.0}`"),
+                }
+            }
+            let .Some(ang) = angle_deg else { fail malformed(.Data, "missing field `angle_deg`") }
+            let .Some(st) = stops else { fail malformed(.Data, "missing field `stops`") }
+            .LinearGradient { angle_deg: ang, stops: move st }
+        },
+        _ => fail malformed(.Data, "unknown ShapeFill variant `$k`"),
+    }
+}
+
+pub fn write_shape_fill(f: ShapeFill, mut w: std.json.Writer) {
+    w.begin_object()
+    match f {
+        .None => w.field_str("kind", "none"),
+        .Solid(c) => {
+            w.field_str("kind", "solid")
+            w.field_f32("r", c.r)
+            w.field_f32("g", c.g)
+            w.field_f32("b", c.b)
+            w.field_f32("a", c.a)
+        },
+        .LinearGradient { angle_deg, stops } => {
+            w.field_str("kind", "linear_gradient")
+            w.field_f32("angle_deg", angle_deg)
+            w.key("stops")
+            w.begin_array()
+            for stop in stops { write_gradient_stop(stop, mut w) }
+            w.end_array()
+        },
+    }
+    w.end_object()
+}
+
+/// Outline stroke specification for a `ShapeLayer`.
+@derive(Copy, Eq, Show)
+pub struct ShapeStroke {
+    pub color: ColorRgba
+    pub width: f32
+}
+
+pub fn ShapeStroke.validate(s: ShapeStroke) fails { DocError } {
+    s.color.validate()?
+    if !is_finite_f32(s.width) || s.width <= 0.0f32 || s.width > MAX_SHAPE_STROKE_WIDTH {
+        fail .InvalidField {
+            field: "shape.stroke.width",
+            reason: "stroke width must be finite, strictly positive, and within MAX_SHAPE_STROKE_WIDTH",
+        }
+    }
+}
+
+pub fn decode_shape_stroke(mut r: JsonReader) -> ShapeStroke fails { DocError } {
+    r.begin_object()?
+    let color: Option<ColorRgba> = .None
+    let width: Option<f32> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "color" => {
+                if color is .Some(_) { fail malformed(.Data, "duplicate field `color`") }
+                color = .Some(decode_color_rgba(mut r)?)
+            },
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_f32()?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(cv) = color else { fail malformed(.Data, "missing field `color`") }
+    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+    ShapeStroke { color: cv, width: wv }
+}
+
+pub fn write_shape_stroke(s: ShapeStroke, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("color")
+    write_color_rgba(s.color, mut w)
+    w.field_f32("width", s.width)
+    w.end_object()
+}
+
+/// Flat geometric Shape payload carried by `LayerKind.Shape` and `TimedShapeLayer`.
+@derive(Eq, Show)
+pub struct ShapeLayer {
+    pub geometry: ShapeGeometry
+    pub fill: ShapeFill
+    pub stroke: Option<ShapeStroke> = .None
+}
+
+pub fn ShapeLayer.validate(s: ShapeLayer) fails { DocError } {
+    s.geometry.validate()?
+    s.fill.validate()?
+    if s.stroke is .Some(st) {
+        st.validate()?
+    }
+}
+
+/// `[width, height]` that the Shape paints around its center, before the layer transform.
+/// The stroke is centered on the outline, so it adds half its width on every side.
+/// A fully transparent stroke adds nothing.
+pub fn ShapeLayer.painted_size(s: ShapeLayer) -> [f32; 2] {
+    let stroke_width = match s.stroke {
+        .Some(st) if st.color.a > 0.0f32 => st.width,
+        _ => 0.0f32,
+    }
+    let (w, h) = match s.geometry {
+        .Rect { width, height, .. } => (width, height),
+        .Ellipse { width, height } => (width, height),
+        .Line { x2, y2 } => (std.f32.abs(x2), std.f32.abs(y2)),
+    }
+    [w + stroke_width, h + stroke_width]
+}
+
+pub fn decode_shape_layer(mut r: JsonReader) -> ShapeLayer fails { DocError } {
+    r.begin_object()?
+    let geometry: Option<ShapeGeometry> = .None
+    let fill: Option<ShapeFill> = .None
+    let seen_stroke = false
+    let stroke: Option<ShapeStroke> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "geometry" => {
+                if geometry is .Some(_) { fail malformed(.Data, "duplicate field `geometry`") }
+                geometry = .Some(decode_shape_geometry(mut r)?)
+            },
+            "fill" => {
+                if fill is .Some(_) { fail malformed(.Data, "duplicate field `fill`") }
+                fill = .Some(decode_shape_fill(mut r)?)
+            },
+            "stroke" => {
+                if seen_stroke { fail malformed(.Data, "duplicate field `stroke`") }
+                seen_stroke = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    stroke = .None
+                } else {
+                    stroke = .Some(decode_shape_stroke(mut r)?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(gv) = geometry else { fail malformed(.Data, "missing field `geometry`") }
+    let .Some(fv) = fill else { fail malformed(.Data, "missing field `fill`") }
+    ShapeLayer { geometry: gv, fill: move fv, stroke }
+}
+
+pub fn write_shape_layer(s: ShapeLayer, mut w: std.json.Writer) {
+    w.begin_object()
+    w.key("geometry")
+    write_shape_geometry(s.geometry, mut w)
+    w.key("fill")
+    write_shape_fill(s.fill, mut w)
+    if s.stroke is .Some(st) {
+        w.key("stroke")
+        write_shape_stroke(st, mut w)
+    }
+    w.end_object()
+}
+
+/// Flat geometric Shape overlay placed on a timed `Composition` over `[timeline_in, timeline_in + duration)`.
+@derive(Eq, Show)
+pub struct TimedShapeLayer {
+    pub id: str
+    pub name: str
+    pub timeline_in: zonda.time.Ticks
+    pub duration: zonda.time.Ticks
+    pub visible: bool
+    pub locked: bool = false
+    pub opacity: f32
+    pub transform: Transform2D
+    pub shape: ShapeLayer
+    pub fill_variable: Option<str> = .None
+    pub stroke_variable: Option<str> = .None
+}
+
+pub fn TimedShapeLayer.timeline_range(ts: TimedShapeLayer) -> zonda.time.TimeRange fails { DocError } {
+    try { zonda.time.TimeRange.from_start_duration(ts.timeline_in, ts.duration)? } catch { te => fail .Time(te) }
+}
+
+pub fn TimedShapeLayer.validate_structure(ts: TimedShapeLayer) -> zonda.time.TimeRange fails { DocError } {
+    validate_identifier(ts.id, "timed_shape.id")?
+    validate_label(ts.name, "timed_shape.name")?
+    if ts.timeline_in < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "timed_shape.timeline_in",
+            reason: "timed shape timeline_in cannot be negative",
+        }
+    }
+    if ts.duration <= zonda.time.ZERO {
+        fail .InvalidField {
+            field: "timed_shape.duration",
+            reason: "timed shape duration must be strictly positive",
+        }
+    }
+    if !is_finite_f32(ts.opacity) || ts.opacity < 0.0f32 || ts.opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "timed_shape.opacity",
+            reason: "timed shape opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+    ts.transform.validate()?
+    ts.shape.validate()?
+    if ts.fill_variable is .Some(var_id) {
+        validate_shape_variable_id(var_id, "timed_shape.fill_variable")?
+    }
+    if ts.stroke_variable is .Some(var_id) {
+        validate_shape_variable_id(var_id, "timed_shape.stroke_variable")?
+    }
+    ts.timeline_range()?
+}
+
+pub fn TimedShapeLayer.validate(
+    ts: TimedShapeLayer,
+    timeline_duration: zonda.time.Ticks,
+    variables: Map<str, str>,
+) -> zonda.time.TimeRange fails { DocError } {
+    let range = ts.validate_structure()?
+    if range.end > timeline_duration {
+        fail .InvalidField {
+            field: "timed_shape.duration",
+            reason: "timed shape interval exceeds timeline duration",
+        }
+    }
+    if ts.fill_variable is .Some(var_id) {
+        validate_color_variable_ref(var_id, variables)?
+    }
+    if ts.stroke_variable is .Some(var_id) {
+        validate_color_variable_ref(var_id, variables)?
+    }
+    range
+}
+
+priv fn validate_shape_variable_id(id: str, field: str) fails { DocError } {
+    validate_identifier(id, field)?
+    if id.len() > MAX_SHAPE_VARIABLE_ID_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "variable identifier exceeds maximum length",
+        }
+    }
+    for cp in id.chars() {
+        if is_unicode_whitespace(cp) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "variable identifier cannot contain whitespace",
+            }
+        }
+    }
+}
+
+priv fn validate_color_variable_ref(var_id: str, variables: Map<str, str>) fails { DocError } {
+    let .Some(raw_var) = variables.lookup(var_id) else {
+        fail .MissingReference { kind: "variable", id: var_id.clone() }
+    }
+    let r = JsonReader.new(raw_var)
+    r.begin_object()?
+    let raw_value: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if key == "value" {
+            raw_value = .Some(r.read_raw_value()?)
+        } else {
+            r.skip_any_value()?
+        }
+    }
+    let .Some(val_json) = raw_value else {
+        fail malformed(.Data, "missing field `value` in referenced variable")
+    }
+    let vr = JsonReader.new(val_json)
+    vr.begin_object()?
+    let val_type: Option<str> = .None
+    let inner_val: Option<str> = .None
+    let vfirst = true
+    while vr.next_key(vfirst)? is .Some(vkey) {
+        vfirst = false
+        match vkey {
+            "type" => val_type = .Some(vr.read_str()?),
+            "value" => inner_val = .Some(vr.read_raw_value()?),
+            _ => vr.skip_any_value()?,
+        }
+    }
+    let .Some(vt) = val_type else {
+        fail malformed(.Data, "missing field `type` in referenced variable value")
+    }
+    match vt {
+        "color" => {
+            let .Some(iv) = inner_val else {
+                fail malformed(.Data, "missing field `value` in color variable")
+            }
+            let cr = JsonReader.new(iv)
+            let c = decode_color_rgba(mut cr)?
+            c.validate()?
+        },
+        "string" | "scalar" | "font" => fail .VariableTypeMismatch {
+            variable_id: var_id.clone(),
+            expected: "color",
+            actual: move vt,
+        },
+        _ => fail malformed(.Data, "unknown VariableValue variant `$vt`"),
+    }
+}
+
+pub fn decode_timed_shape_layer(mut r: JsonReader) -> TimedShapeLayer fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let timeline_in: Option<zonda.time.Ticks> = .None
+    let duration: Option<zonda.time.Ticks> = .None
+    let visible: Option<bool> = .None
+    let seen_locked = false
+    let locked = false
+    let opacity: Option<f32> = .None
+    let transform: Option<Transform2D> = .None
+    let shape: Option<ShapeLayer> = .None
+    let seen_fill_variable = false
+    let fill_variable: Option<str> = .None
+    let seen_stroke_variable = false
+    let stroke_variable: Option<str> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "timeline_in" => {
+                if timeline_in is .Some(_) { fail malformed(.Data, "duplicate field `timeline_in`") }
+                timeline_in = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "duration" => {
+                if duration is .Some(_) { fail malformed(.Data, "duplicate field `duration`") }
+                duration = .Some(zonda.time.Ticks.new(r.read_i64()?))
+            },
+            "visible" => {
+                if visible is .Some(_) { fail malformed(.Data, "duplicate field `visible`") }
+                visible = .Some(r.read_bool()?)
+            },
+            "locked" => {
+                if seen_locked { fail malformed(.Data, "duplicate field `locked`") }
+                seen_locked = true
+                locked = r.read_bool()?
+            },
+            "opacity" => {
+                if opacity is .Some(_) { fail malformed(.Data, "duplicate field `opacity`") }
+                opacity = .Some(r.read_f32()?)
+            },
+            "transform" => {
+                if transform is .Some(_) { fail malformed(.Data, "duplicate field `transform`") }
+                transform = .Some(decode_transform2d(mut r)?)
+            },
+            "shape" => {
+                if shape is .Some(_) { fail malformed(.Data, "duplicate field `shape`") }
+                shape = .Some(decode_shape_layer(mut r)?)
+            },
+            "fill_variable" => {
+                if seen_fill_variable { fail malformed(.Data, "duplicate field `fill_variable`") }
+                seen_fill_variable = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    fill_variable = .None
+                } else {
+                    fill_variable = .Some(r.read_str()?)
+                }
+            },
+            "stroke_variable" => {
+                if seen_stroke_variable { fail malformed(.Data, "duplicate field `stroke_variable`") }
+                seen_stroke_variable = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    stroke_variable = .None
+                } else {
+                    stroke_variable = .Some(r.read_str()?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(tiv) = timeline_in else { fail malformed(.Data, "missing field `timeline_in`") }
+    let .Some(durv) = duration else { fail malformed(.Data, "missing field `duration`") }
+    let .Some(visv) = visible else { fail malformed(.Data, "missing field `visible`") }
+    let .Some(opv) = opacity else { fail malformed(.Data, "missing field `opacity`") }
+    let .Some(trv) = transform else { fail malformed(.Data, "missing field `transform`") }
+    let .Some(shv) = shape else { fail malformed(.Data, "missing field `shape`") }
+    TimedShapeLayer {
+        id: move idv,
+        name: move namev,
+        timeline_in: tiv,
+        duration: durv,
+        visible: visv,
+        locked,
+        opacity: opv,
+        transform: trv,
+        shape: move shv,
+        fill_variable: move fill_variable,
+        stroke_variable: move stroke_variable,
+    }
+}
+
+pub fn write_timed_shape_layer(ts: TimedShapeLayer, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", ts.id)
+    w.field_str("name", ts.name)
+    w.field_i64("timeline_in", ts.timeline_in.as_i64())
+    w.field_i64("duration", ts.duration.as_i64())
+    w.field_bool("visible", ts.visible)
+    w.field_bool("locked", ts.locked)
+    w.field_f32("opacity", ts.opacity)
+    w.key("transform")
+    write_transform2d(ts.transform, mut w)
+    w.key("shape")
+    write_shape_layer(ts.shape, mut w)
+    if ts.fill_variable is .Some(fv) {
+        w.field_str("fill_variable", fv)
+    }
+    if ts.stroke_variable is .Some(sv) {
+        w.field_str("stroke_variable", sv)
+    }
+    w.end_object()
+}
+
+/// Pure evaluated geometric Shape draw call for static Pages and timed Compositions.
+@derive(Eq, Show)
+pub struct EvaluatedShapeLayer {
+    pub layer_id: str
+    pub shape: ShapeLayer
+    pub transform: Transform2D
+    pub opacity: f32
+}
+
+pub fn EvaluatedShapeLayer.validate(e: EvaluatedShapeLayer) fails { DocError } {
+    validate_identifier(e.layer_id, "evaluated_shape.layer_id")?
+    e.shape.validate()?
+    e.transform.validate()?
+    if !is_finite_f32(e.opacity) || e.opacity < 0.0f32 || e.opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "evaluated_shape.opacity",
+            reason: "evaluated shape opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+}

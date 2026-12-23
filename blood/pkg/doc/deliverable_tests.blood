@@ -1,0 +1,102 @@
+// Tests for `deliverable.blood` (`ExportFormat`, `Deliverable`, `CopyDoc`).
+namespace zonda.doc
+
+test "export format extensions include pdf and roundtrip cleanly" {
+    assert ExportFormat.Png.extension() == "png"
+    assert ExportFormat.Jpg.extension() == "jpg"
+    assert ExportFormat.Webp.extension() == "webp"
+    assert ExportFormat.Pdf.extension() == "pdf"
+    assert ExportFormat.Mp4.extension() == "mp4"
+}
+
+test "copy doc path validation matches Rust path traversal and extension guards" {
+    assert validate_copy_doc_path("docs/caption.md")? == "docs/caption.md"
+    assert validate_copy_doc_path("docs/campaign/script.md")? == "docs/campaign/script.md"
+    assert validate_copy_doc_path("docs/es/launch-caption.md")? == "docs/es/launch-caption.md"
+
+    for bad in [
+        "",
+        "caption.md",
+        "docs",
+        "docs/",
+        "../secret.md",
+        "docs/../secret.md",
+        "docs/../../etc/passwd.md",
+        "docs/./a.md",
+        "docs//a.md",
+        "/docs/a.md",
+        "/etc/passwd.md",
+        "assets/a.md",
+        "docs\\a.md",
+        "docs/.md",
+        "docs/.hidden.md",
+        "docs/sub/.hidden/a.md",
+        "docs/a\0b.md",
+        "docs/a/b/c/d/e/f/g/h/i.md",
+    ] {
+        assert (try validate_copy_doc_path(bad)) is .Err(.PathTraversal { .. })
+    }
+
+    for bad_ext in [
+        "docs/readme.txt",
+        "docs/readme.MD",
+        "docs/readme",
+        "docs/ .md",
+        "docs/ leading-space.md",
+    ] {
+        assert (try validate_copy_doc_path(bad_ext)) is .Err(.InvalidField { field: "copy_doc.path", .. })
+    }
+}
+
+test "deliverable copy docs reject duplicates within and across deliverables and bad language" {
+    let project = Project.new("Deliverables", "2026-12-15T10:00:00Z")?
+    project.compositions.insert("c1", Composition {
+        id: "c1",
+        name: "Static",
+        body: .Static {
+            pages: [
+                Page {
+                    id: "p1",
+                    name: "P1",
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    layers: [],
+                },
+            ],
+        },
+    })
+    project.deliverables.insert("d1", Deliverable {
+        id: "d1",
+        name: "PDF Deck",
+        composition_id: "c1",
+        format: .Pdf,
+        width: 1200,
+        height: 1500,
+        copy_docs: [
+            CopyDoc { id: "cd-1", title: "Caption EN", path: "docs/en/caption.md", language: .Some("en-US") },
+            CopyDoc { id: "cd-2", title: "Caption ES", path: "docs/es/caption.md", language: .Some("es-419") },
+        ],
+    })
+    let json = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(json)?
+    assert reloaded.to_json_pretty()? == json
+
+    // Duplicate copy doc path across deliverables rejected.
+    reloaded.deliverables.insert("d2", Deliverable {
+        id: "d2",
+        name: "PNG Deck",
+        composition_id: "c1",
+        format: .Png,
+        width: 1200,
+        height: 1500,
+        copy_docs: [
+            CopyDoc { id: "cd-3", title: "Dup Path", path: "docs/en/caption.md", language: .None },
+        ],
+    })
+    assert (try reloaded.validate()) is .Err(.InvalidField { field: "deliverables.copy_docs", .. })
+
+    // Bad copy_doc language maps to field `copy_doc.language`.
+    let bad_lang = CopyDoc { id: "cd-x", title: "Bad", path: "docs/a.md", language: .Some("en_US") }
+    assert (try bad_lang.validate()) is .Err(.InvalidField { field: "copy_doc.language", .. })
+}

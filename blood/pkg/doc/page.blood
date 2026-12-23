@@ -1,0 +1,383 @@
+// `LayerKind`, `Layer`, and `Page`, ported from `crates/zonda-doc/src/document.rs`.
+namespace zonda.doc
+
+/// Maximum number of ordered `Page`s accepted inside a single static `Composition`.
+pub const MAX_STATIC_PAGES: u64 = 1_024
+
+/// Addressable Layer content payload.
+@derive(Eq, Show)
+pub enum LayerKind {
+    Image { media_id: str }
+    Text { text: str, language: str, style: TextStyle }
+    Shape(ShapeLayer)
+}
+
+/// A visual element inside a `Page`.
+@derive(Eq, Show)
+pub struct Layer {
+    pub id: str
+    pub name: str
+    pub visible: bool
+    pub locked: bool = false
+    pub opacity: f32
+    pub transform: Transform2D
+    pub content: LayerKind
+}
+
+pub fn Layer.validate_structure(l: Layer) fails { DocError } {
+    validate_identifier(l.id, "layer.id")?
+    validate_label(l.name, "layer.name")?
+    if !is_finite_f32(l.opacity) || l.opacity < 0.0f32 || l.opacity > 1.0f32 {
+        fail .InvalidField {
+            field: "layer.opacity",
+            reason: "opacity must be finite and within [0.0, 1.0]",
+        }
+    }
+    l.transform.validate()?
+    match l.content {
+        .Image { media_id } => validate_identifier(media_id, "layer.content.media_id")?,
+        .Text { text, language, style } => {
+            if text.len() > MAX_TEXT_LAYER_BYTES {
+                fail .TextTooLong { actual: text.len(), max: MAX_TEXT_LAYER_BYTES }
+            }
+            if contains_nul(text) {
+                fail .InvalidField {
+                    field: "layer.content.text",
+                    reason: "text layer content cannot contain NUL bytes",
+                }
+            }
+            validate_bcp47_language_tag(language)?
+            style.validate()?
+        },
+        .Shape(shape) => shape.validate()?,
+    }
+}
+
+pub fn Layer.validate(l: Layer, media: Map<str, SmartMedia>) fails { DocError } {
+    l.validate_structure()?
+    match l.content {
+        .Image { media_id } => {
+            let .Some(asset) = media.get_view(media_id) else {
+                fail .MissingReference { kind: "smart_media", id: media_id.clone() }
+            }
+            match asset.kind {
+                .Image | .Video => {},
+                .Audio => fail .InvalidField {
+                    field: "layer.content.media_id",
+                    reason: "image layer cannot reference audio SmartMedia",
+                },
+                .Font => fail .InvalidField {
+                    field: "layer.content.media_id",
+                    reason: "image layer cannot reference font SmartMedia",
+                },
+            }
+        },
+        .Text { .. } | .Shape(_) => {},
+    }
+}
+
+/// A discrete 2D spatial frame within a static `Composition`, evaluated at `t = 0`.
+@derive(Eq, Show)
+pub struct Page {
+    pub id: str
+    pub name: str
+    pub width: u32
+    pub height: u32
+    pub background: ColorRgba
+    pub layers: Vec<Layer>
+}
+
+pub fn Page.validate_structure(p: Page) fails { DocError } {
+    validate_identifier(p.id, "page.id")?
+    validate_label(p.name, "page.name")?
+    validate_dimensions(p.width, p.height, "page.dimensions")?
+    p.background.validate()?
+    let seen_layer_ids: Set<str> = Set.new()
+    for layer in p.layers {
+        layer.validate_structure()?
+        if !seen_layer_ids.insert(layer.id.clone()) {
+            fail .InvalidField {
+                field: "page.layers",
+                reason: "duplicate layer id within page",
+            }
+        }
+    }
+}
+
+pub fn Page.validate(p: Page, media: Map<str, SmartMedia>) fails { DocError } {
+    p.validate_structure()?
+    for layer in p.layers {
+        layer.validate(media)?
+    }
+}
+
+pub fn decode_layer_kind(mut r: JsonReader) -> LayerKind fails { DocError } {
+    r.begin_object()?
+    let kind: Option<str> = .None
+    let media_id: Option<str> = .None
+    let text: Option<str> = .None
+    let language: Option<str> = .None
+    let style: Option<TextStyle> = .None
+    let geometry: Option<ShapeGeometry> = .None
+    let fill: Option<ShapeFill> = .None
+    let seen_stroke = false
+    let stroke: Option<ShapeStroke> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "kind" => {
+                if kind is .Some(_) { fail malformed(.Data, "duplicate field `kind`") }
+                kind = .Some(r.read_str()?)
+            },
+            "media_id" => {
+                if media_id is .Some(_) { fail malformed(.Data, "duplicate field `media_id`") }
+                media_id = .Some(r.read_str()?)
+            },
+            "text" => {
+                if text is .Some(_) { fail malformed(.Data, "duplicate field `text`") }
+                text = .Some(r.read_str()?)
+            },
+            "language" => {
+                if language is .Some(_) { fail malformed(.Data, "duplicate field `language`") }
+                language = .Some(r.read_str()?)
+            },
+            "style" => {
+                if style is .Some(_) { fail malformed(.Data, "duplicate field `style`") }
+                style = .Some(decode_text_style(mut r)?)
+            },
+            "geometry" => {
+                if geometry is .Some(_) { fail malformed(.Data, "duplicate field `geometry`") }
+                geometry = .Some(decode_shape_geometry(mut r)?)
+            },
+            "fill" => {
+                if fill is .Some(_) { fail malformed(.Data, "duplicate field `fill`") }
+                fill = .Some(decode_shape_fill(mut r)?)
+            },
+            "stroke" => {
+                if seen_stroke { fail malformed(.Data, "duplicate field `stroke`") }
+                seen_stroke = true
+                if r.peek() == .Some('n') {
+                    r.skip_any_value()?
+                    stroke = .None
+                } else {
+                    stroke = .Some(decode_shape_stroke(mut r)?)
+                }
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(k) = kind else { fail malformed(.Data, "missing field `kind`") }
+    match k {
+        "image" => {
+            if text is .Some(_) || language is .Some(_) || style is .Some(_)
+                || geometry is .Some(_) || fill is .Some(_) || seen_stroke
+            {
+                fail malformed(.Data, "unknown field in `image` LayerKind")
+            }
+            let .Some(mid) = media_id else { fail malformed(.Data, "missing field `media_id`") }
+            .Image { media_id: move mid }
+        },
+        "text" => {
+            if media_id is .Some(_) || geometry is .Some(_) || fill is .Some(_) || seen_stroke {
+                fail malformed(.Data, "unknown field in `text` LayerKind")
+            }
+            let .Some(tv) = text else { fail malformed(.Data, "missing field `text`") }
+            let .Some(lv) = language else { fail malformed(.Data, "missing field `language`") }
+            let .Some(sv) = style else { fail malformed(.Data, "missing field `style`") }
+            .Text { text: move tv, language: move lv, style: move sv }
+        },
+        "shape" => {
+            if media_id is .Some(_) || text is .Some(_) || language is .Some(_) || style is .Some(_) {
+                fail malformed(.Data, "unknown field in `shape` LayerKind")
+            }
+            let .Some(gv) = geometry else { fail malformed(.Data, "missing field `geometry`") }
+            let .Some(fv) = fill else { fail malformed(.Data, "missing field `fill`") }
+            .Shape(ShapeLayer { geometry: gv, fill: move fv, stroke })
+        },
+        _ => fail malformed(.Data, "unknown LayerKind variant `$k`"),
+    }
+}
+
+pub fn write_layer_kind(k: LayerKind, mut w: std.json.Writer) {
+    w.begin_object()
+    match k {
+        .Image { media_id } => {
+            w.field_str("kind", "image")
+            w.field_str("media_id", media_id)
+        },
+        .Text { text, language, style } => {
+            w.field_str("kind", "text")
+            w.field_str("text", text)
+            w.field_str("language", language)
+            w.key("style")
+            write_text_style(style, mut w)
+        },
+        .Shape(sh) => {
+            w.field_str("kind", "shape")
+            w.key("geometry")
+            write_shape_geometry(sh.geometry, mut w)
+            w.key("fill")
+            write_shape_fill(sh.fill, mut w)
+            if sh.stroke is .Some(st) {
+                w.key("stroke")
+                write_shape_stroke(st, mut w)
+            }
+        },
+    }
+    w.end_object()
+}
+
+pub fn decode_layer(mut r: JsonReader) -> Layer fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let visible: Option<bool> = .None
+    let seen_locked = false
+    let locked = false
+    let opacity: Option<f32> = .None
+    let transform: Option<Transform2D> = .None
+    let content: Option<LayerKind> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "visible" => {
+                if visible is .Some(_) { fail malformed(.Data, "duplicate field `visible`") }
+                visible = .Some(r.read_bool()?)
+            },
+            "locked" => {
+                if seen_locked { fail malformed(.Data, "duplicate field `locked`") }
+                seen_locked = true
+                locked = r.read_bool()?
+            },
+            "opacity" => {
+                if opacity is .Some(_) { fail malformed(.Data, "duplicate field `opacity`") }
+                opacity = .Some(r.read_f32()?)
+            },
+            "transform" => {
+                if transform is .Some(_) { fail malformed(.Data, "duplicate field `transform`") }
+                transform = .Some(decode_transform2d(mut r)?)
+            },
+            "content" => {
+                if content is .Some(_) { fail malformed(.Data, "duplicate field `content`") }
+                content = .Some(decode_layer_kind(mut r)?)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(visv) = visible else { fail malformed(.Data, "missing field `visible`") }
+    let .Some(opv) = opacity else { fail malformed(.Data, "missing field `opacity`") }
+    let .Some(trv) = transform else { fail malformed(.Data, "missing field `transform`") }
+    let .Some(conv) = content else { fail malformed(.Data, "missing field `content`") }
+    Layer {
+        id: move idv,
+        name: move namev,
+        visible: visv,
+        locked,
+        opacity: opv,
+        transform: trv,
+        content: move conv,
+    }
+}
+
+pub fn write_layer(l: Layer, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", l.id)
+    w.field_str("name", l.name)
+    w.field_bool("visible", l.visible)
+    w.field_bool("locked", l.locked)
+    w.field_f32("opacity", l.opacity)
+    w.key("transform")
+    write_transform2d(l.transform, mut w)
+    w.key("content")
+    write_layer_kind(l.content, mut w)
+    w.end_object()
+}
+
+pub fn decode_page(mut r: JsonReader) -> Page fails { DocError } {
+    r.begin_object()?
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let background: Option<ColorRgba> = .None
+    let layers: Option<Vec<Layer>> = .None
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        match key {
+            "id" => {
+                if id is .Some(_) { fail malformed(.Data, "duplicate field `id`") }
+                id = .Some(r.read_str()?)
+            },
+            "name" => {
+                if name is .Some(_) { fail malformed(.Data, "duplicate field `name`") }
+                name = .Some(r.read_str()?)
+            },
+            "width" => {
+                if width is .Some(_) { fail malformed(.Data, "duplicate field `width`") }
+                width = .Some(r.read_u32()?)
+            },
+            "height" => {
+                if height is .Some(_) { fail malformed(.Data, "duplicate field `height`") }
+                height = .Some(r.read_u32()?)
+            },
+            "background" => {
+                if background is .Some(_) { fail malformed(.Data, "duplicate field `background`") }
+                background = .Some(decode_color_rgba(mut r)?)
+            },
+            "layers" => {
+                if layers is .Some(_) { fail malformed(.Data, "duplicate field `layers`") }
+                r.begin_array()?
+                let list: Vec<Layer> = []
+                let first_l = true
+                while r.next_elem(first_l)? {
+                    first_l = false
+                    list.push(decode_layer(mut r)?)
+                }
+                layers = .Some(move list)
+            },
+            _ => fail malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(idv) = id else { fail malformed(.Data, "missing field `id`") }
+    let .Some(namev) = name else { fail malformed(.Data, "missing field `name`") }
+    let .Some(wv) = width else { fail malformed(.Data, "missing field `width`") }
+    let .Some(hv) = height else { fail malformed(.Data, "missing field `height`") }
+    let .Some(bgv) = background else { fail malformed(.Data, "missing field `background`") }
+    let .Some(layersv) = layers else { fail malformed(.Data, "missing field `layers`") }
+    Page {
+        id: move idv,
+        name: move namev,
+        width: wv,
+        height: hv,
+        background: bgv,
+        layers: move layersv,
+    }
+}
+
+pub fn write_page(p: Page, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", p.id)
+    w.field_str("name", p.name)
+    w.field_u64("width", p.width.to_u64())
+    w.field_u64("height", p.height.to_u64())
+    w.key("background")
+    write_color_rgba(p.background, mut w)
+    w.key("layers")
+    w.begin_array()
+    for layer in p.layers { write_layer(layer, mut w) }
+    w.end_array()
+    w.end_object()
+}

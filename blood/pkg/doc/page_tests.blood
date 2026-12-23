@@ -1,0 +1,250 @@
+// Tests for `page.blood` and multi-page static `Composition` operations, translated from
+// `crates/zonda-doc/tests/acceptance_multipage_composition.rs`,
+// `crates/zonda-doc/tests/acceptance_static_composition_and_import.rs`, and `document.rs`.
+namespace zonda.doc
+
+priv fn make_test_page(id: str, name: str, width: u32, height: u32, r: u8, g: u8, b: u8, a: u8, move layers: Vec<Layer>) -> Page {
+    Page {
+        id: id.clone(),
+        name: name.clone(),
+        width,
+        height,
+        background: ColorRgba.from_u8(r, g, b, a),
+        layers: move layers,
+    }
+}
+
+priv fn make_test_image_layer(id: str, media_id: str, x: f32, y: f32, visible: bool) -> Layer {
+    Layer {
+        id: id.clone(),
+        name: "Layer $id",
+        visible,
+        locked: false,
+        opacity: 1.0f32,
+        transform: Transform2D { x, y, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        content: .Image { media_id: media_id.clone() },
+    }
+}
+
+priv fn page_ids_of(c: Composition) -> Vec<str> {
+    let ids: Vec<str> = []
+    for p in c.pages() { ids.push(p.id.clone()) }
+    ids
+}
+
+test "multipage static composition roundtrip preserves page order dimensions and deliverables" {
+    let project = Project.new("Carousel Deck", "2026-12-15T12:00:00Z")?
+    project.media.insert("media-quad", SmartMedia {
+        id: "media-quad",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/a2_sample_quad.png",
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        size_bytes: 512,
+        width: 64,
+        height: 64,
+    })
+
+    let p1 = make_test_page("slide-1", "Cover", 128, 96, 20, 30, 60, 255, [
+        make_test_image_layer("l1-vis", "media-quad", 64.0f32, 48.0f32, true),
+        make_test_image_layer("l1-hid", "media-quad", 16.0f32, 16.0f32, false),
+    ])
+    let p2 = make_test_page("slide-2", "Detail", 160, 120, 40, 20, 40, 255, [
+        make_test_image_layer("l2-vis", "media-quad", 80.0f32, 60.0f32, true),
+    ])
+    let p3 = make_test_page("slide-3", "Outro", 96, 128, 15, 55, 35, 255, [
+        make_test_image_layer("l3-vis", "media-quad", 48.0f32, 64.0f32, true),
+    ])
+    project.compositions.insert("comp-carousel", Composition {
+        id: "comp-carousel",
+        name: "3-Slide Carousel",
+        body: .Static { pages: [move p1, move p2, move p3] },
+    })
+
+    for pair in [
+        ("deliv-png", ExportFormat.Png),
+        ("deliv-jpg", ExportFormat.Jpg),
+        ("deliv-webp", ExportFormat.Webp),
+        ("deliv-pdf", ExportFormat.Pdf),
+    ] {
+        project.deliverables.insert(pair.0.clone(), Deliverable {
+            id: pair.0.clone(),
+            name: "Deliverable ${pair.0}",
+            composition_id: "comp-carousel",
+            format: pair.1,
+            width: 128,
+            height: 96,
+        })
+    }
+
+    let first_json = project.to_json_pretty()?
+    let reloaded = Project.from_json_str(first_json)?
+    assert reloaded.to_json_pretty()? == first_json
+
+    let .Some(comp) = reloaded.compositions.get_view("comp-carousel") else { assert false; return () }
+    assert comp.page_count() == 3
+    let pages = comp.pages()
+    assert pages[0].id == "slide-1" && pages[0].width == 128 && pages[0].height == 96
+    assert pages[1].id == "slide-2" && pages[1].width == 160 && pages[1].height == 120
+    assert pages[2].id == "slide-3" && pages[2].width == 96 && pages[2].height == 128
+}
+
+test "composition page add reorder and remove operations preserve invariants" {
+    let comp = Composition {
+        id: "comp-deck",
+        name: "Deck",
+        body: .Static { pages: [make_test_page("p1", "Page 1", 100, 100, 10, 10, 10, 255, [])] },
+    }
+    assert comp.page_count() == 1
+    assert comp.page("p1") is .Some(_)
+
+    comp.add_page(make_test_page("p2", "Page 2", 120, 90, 20, 20, 20, 255, []), .None)?
+    comp.add_page(make_test_page("p3", "Page 3", 80, 120, 30, 30, 30, 255, []), .Some(1))?
+    assert page_ids_of(comp) == ["p1", "p3", "p2"]
+
+    comp.reorder_page("p2", 0)?
+    assert page_ids_of(comp) == ["p2", "p1", "p3"]
+    comp.reorder_page("p2", 2)?
+    assert page_ids_of(comp) == ["p1", "p3", "p2"]
+    comp.reorder_page("p3", 1)?
+    assert page_ids_of(comp) == ["p1", "p3", "p2"]
+
+    let removed = comp.remove_page("p3")?
+    assert removed.id == "p3"
+    assert page_ids_of(comp) == ["p1", "p2"]
+
+    let removed_p1 = comp.remove_page("p1")?
+    assert removed_p1.id == "p1"
+    assert page_ids_of(comp) == ["p2"]
+
+    assert (try comp.remove_page("p2")) is .Err(.InvalidField { field: "composition.pages", .. })
+    assert page_ids_of(comp) == ["p2"]
+}
+
+test "adversarial multipage operations and validation reject duplicates oob and missing refs" {
+    let comp = Composition {
+        id: "comp-adv",
+        name: "Adv",
+        body: .Static { pages: [make_test_page("p1", "Page 1", 64, 64, 0, 0, 0, 255, [])] },
+    }
+
+    // Duplicate page ID on add_page.
+    assert (try comp.add_page(make_test_page("p1", "Dup", 64, 64, 0, 0, 0, 255, []), .None)) is .Err(.InvalidField { .. })
+    // Out-of-bounds insert index.
+    assert (try comp.add_page(make_test_page("p2", "Page 2", 64, 64, 0, 0, 0, 255, []), .Some(5))) is .Err(.InvalidField { .. })
+    // Invalid page structure rejected without mutating.
+    assert (try comp.add_page(make_test_page("p2", "Bad", 0, 64, 0, 0, 0, 255, []), .None)) is .Err(.InvalidField { field: "page.dimensions", .. })
+    assert (try comp.add_page(make_test_page("../escape", "Bad", 64, 64, 0, 0, 0, 255, []), .None)) is .Err(.InvalidField { field: "page.id", .. })
+    assert comp.page_count() == 1
+
+    // Missing page on reorder and remove.
+    assert (try comp.reorder_page("does-not-exist", 0)) is .Err(.MissingReference { kind: "page", .. })
+    assert (try comp.remove_page("does-not-exist")) is .Err(.MissingReference { kind: "page", .. })
+    // Out-of-bounds reorder index.
+    assert (try comp.reorder_page("p1", 1)) is .Err(.InvalidField { field: "composition.pages", .. })
+
+    // Duplicate page IDs rejected by Project.validate().
+    let project = Project.new("Dup Pages", "2026-12-15T12:00:00Z")?
+    project.compositions.insert("c-dup", Composition {
+        id: "c-dup",
+        name: "Dup",
+        body: .Static {
+            pages: [
+                make_test_page("same-id", "A", 64, 64, 0, 0, 0, 255, []),
+                make_test_page("same-id", "B", 64, 64, 0, 0, 0, 255, []),
+            ],
+        },
+    })
+    assert (try project.validate()) is .Err(.InvalidField { field: "composition.pages", .. })
+
+    // Page operations on timed compositions are rejected.
+    let timed = Composition {
+        id: "c-timed",
+        name: "Timed",
+        body: .Timed {
+            timeline: Timeline {
+                width: 64,
+                height: 64,
+                background: ColorRgba.from_u8(0, 0, 0, 255),
+                frame_rate: zonda.time.FrameRate.new(30, 1)?,
+                duration: zonda.time.Ticks.from_seconds(1)?,
+                tracks: [],
+            },
+        },
+    }
+    assert timed.pages().is_empty()
+    assert timed.page_count() == 0
+    assert timed.page("p1") is .None
+    assert (try timed.add_page(make_test_page("p1", "P", 64, 64, 0, 0, 0, 255, []), .None)) is .Err(.InvalidField { field: "composition.body", .. })
+    assert (try timed.reorder_page("p1", 0)) is .Err(.InvalidField { field: "composition.body", .. })
+    assert (try timed.remove_page("p1")) is .Err(.InvalidField { field: "composition.body", .. })
+}
+
+test "adversarial static document validation rejects broken references and invalid values" {
+    // 1. Deliverable referencing non-existent Composition fails validation.
+    let p_deliv = Project.new("Validation", "2026-12-15T10:00:00Z")?
+    p_deliv.deliverables.insert("deliv-missing", Deliverable {
+        id: "deliv-missing",
+        name: "Broken",
+        composition_id: "comp-does-not-exist",
+        format: .Png,
+        width: 128,
+        height: 96,
+    })
+    assert (try p_deliv.validate()) is .Err(.MissingReference { kind: "composition", id: "comp-does-not-exist" })
+
+    // 2. Static Composition with 0 pages fails validation.
+    let p_empty = Project.new("Empty Pages", "2026-12-15T10:00:00Z")?
+    p_empty.compositions.insert("comp-empty", Composition {
+        id: "comp-empty",
+        name: "Empty",
+        body: .Static { pages: [] },
+    })
+    assert (try p_empty.validate()) is .Err(.InvalidField { field: "composition.pages", .. })
+
+    // 3. Non-finite transform / out-of-range opacity fails validation.
+    let p_nan = Project.new("NaN Transform", "2026-12-15T10:00:00Z")?
+    p_nan.media.insert("m1", SmartMedia {
+        id: "m1",
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/quad.png",
+        sha256: "0".repeat(64),
+        size_bytes: 120,
+        width: 32,
+        height: 32,
+    })
+    p_nan.compositions.insert("c1", Composition {
+        id: "c1",
+        name: "Bad",
+        body: .Static {
+            pages: [
+                Page {
+                    id: "p1",
+                    name: "P1",
+                    width: 64,
+                    height: 64,
+                    background: ColorRgba.from_u8(0, 0, 0, 255),
+                    layers: [
+                        Layer {
+                            id: "l1",
+                            name: "Bad Layer",
+                            visible: true,
+                            locked: false,
+                            opacity: 1.5f32,
+                            transform: Transform2D {
+                                x: std.f32.from_bits(0x7fc0_0000u32),
+                                y: 0.0f32,
+                                scale_x: 1.0f32,
+                                scale_y: 1.0f32,
+                                rotation_deg: 0.0f32,
+                            },
+                            content: .Image { media_id: "m1" },
+                        },
+                    ],
+                },
+            ],
+        },
+    })
+    assert (try p_nan.validate()) is .Err(.InvalidField { field: "layer.opacity", .. })
+}
