@@ -24,10 +24,18 @@ enum ToolWork {
     List_media,
     Verify_media { media: Option<str> },
     Probe_media { media: Option<str> },
+    List_projects,
+    Create_project { name: str },
+    Open_project { target: str },
+    Switch_project { target: str },
+    Delete_project { target: str, confirm_title: str },
 }
 
-/// Whether it can change the project.
-fn ToolWork.writes(w: ToolWork) -> bool { w is .Dispatch { .. } || w is .Undo || w is .Redo || w is .Restore_snapshot { .. } || w is .Create_snapshot { .. } }
+/// Whether it can change the project or the project list.
+fn ToolWork.writes(w: ToolWork) -> bool {
+    w is .Dispatch { .. } || w is .Undo || w is .Redo || w is .Restore_snapshot { .. } || w is .Create_snapshot { .. }
+        || w is .Create_project { .. } || w is .Open_project { .. } || w is .Switch_project { .. } || w is .Delete_project { .. }
+}
 
 /// The arguments of a call: the JSON of each by its name.
 struct ToolArgs { fields: Map<str, str> }
@@ -70,7 +78,8 @@ fn ToolArgs.nested(a: ToolArgs) -> ToolArgs fails { Failure } {
 /// A nested argument that is left out of account when it is not text.
 fn ToolArgs.text_if_any(a: ToolArgs, name: str) -> Option<str> { a.text(name) ?? .None }
 
-/// Reads a call of one of Blood's tools that works on a project. `None` when `tool` is not one.
+/// Reads a call of one of Blood's tools that works on a project or the project list. `None` when
+/// `tool` is not one.
 fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolCall> needs { std.sys.Fs } fails { Failure } {
     let asked = args.text("project_dir")?
     let own: Vec<str> = match tool {
@@ -82,41 +91,95 @@ fn read_tool(id: str, tool: str, args: ToolArgs, caller: Caller) -> Option<ToolC
         "create_snapshot" => ["label"],
         "restore_snapshot" => ["snapshot_id"],
         "run_media_tool" => ["tool_name", "args"],
+        "list_projects" => ["project_dir"],
+        "create_project" => ["name"],
+        "open_project" | "switch_project" => ["project_dir"],
+        "delete_project" => ["project_dir", "confirm_title"],
         _ => return .None,
     }
-    own.push("project_dir")
+    let project_tool = tool == "list_projects" || tool == "create_project" || tool == "open_project" || tool == "switch_project" || tool == "delete_project"
+    if !project_tool { own.push("project_dir") }
     args.only(own)?
-    let project = caller.project(asked)?
-    let work: ToolWork = match tool {
-        "inspect_project" => .Inspect_project,
+    let (project, work): (str, ToolWork) = match tool {
+        "inspect_project" => {
+            let project = caller.project(asked)?
+            (project, .Inspect_project)
+        }
         "inspect_deliverable" => {
+            let project = caller.project(asked)?
             let deliverable = args.needed("deliverable_id")?
             identifier(deliverable, "deliverable_id")?
-            .Inspect_deliverable { deliverable }
+            (project, .Inspect_deliverable { deliverable })
         }
-        "inspect_copy_docs" => .Inspect_copy_docs { path: args.text("path")? },
+        "inspect_copy_docs" => {
+            let project = caller.project(asked)?
+            let path = args.text("path")?
+            (project, .Inspect_copy_docs { path })
+        }
         "inspect_transcript" => {
+            let project = caller.project(asked)?
             let media = args.text("media_id")?
             let path = args.text("path")?
             if media is .Some(m) { identifier(m, "media_id")? }
-            .Inspect_transcript { media, path }
+            (project, .Inspect_transcript { media, path })
         }
-        "dispatch_transaction" => .Dispatch { tx: transaction_in(args)? },
-        "undo" => .Undo,
-        "redo" => .Redo,
-        "list_snapshots" => .List_snapshots,
-        "create_snapshot" => .Create_snapshot { label: args.text("label")? },
-        "restore_snapshot" => .Restore_snapshot { snapshot: args.needed("snapshot_id")? },
-        _ => {
+        "dispatch_transaction" => {
+            let project = caller.project(asked)?
+            let tx = transaction_in(args)?
+            (project, .Dispatch { tx })
+        }
+        "undo" => (caller.project(asked)?, .Undo),
+        "redo" => (caller.project(asked)?, .Redo),
+        "list_snapshots" => (caller.project(asked)?, .List_snapshots),
+        "create_snapshot" => {
+            let project = caller.project(asked)?
+            let label = args.text("label")?
+            (project, .Create_snapshot { label })
+        }
+        "restore_snapshot" => {
+            let project = caller.project(asked)?
+            let snapshot = args.needed("snapshot_id")?
+            (project, .Restore_snapshot { snapshot })
+        }
+        "run_media_tool" => {
+            let project = caller.project(asked)?
             let name = args.needed("tool_name")?
             let nested = args.nested()?
-            match name {
+            let work: ToolWork = match name {
                 "list_media" => .List_media,
                 "verify_media" => .Verify_media { media: nested.text_if_any("media_id") },
                 "probe_media" => .Probe_media { media: nested.text_if_any("media_id") },
                 _ => return .None,
             }
+            (project, work)
         }
+        "list_projects" => {
+            let _ = caller.project_if_any(asked)?
+            ("", .List_projects)
+        }
+        "create_project" => ("", .Create_project { name: args.needed("name")? }),
+        "open_project" => {
+            let target = args.needed("project_dir")?
+            (target.clone(), .Open_project { target })
+        }
+        "switch_project" => {
+            let target = args.needed("project_dir")?
+            (target.clone(), .Switch_project { target })
+        }
+        "delete_project" => {
+            let target = args.needed("project_dir")?
+            let confirm_title = args.needed("confirm_title")?
+            if caller is .Agent { project: bound } {
+                let canonical = try { validate_existing_project_dir_no_symlinks(target)? } catch {
+                    e => fail Failure { message: tool_error(e) },
+                }
+                if canonical == bound {
+                    fail Failure { message: "cannot delete the MCP session token's own bound Project" }
+                }
+            }
+            (target.clone(), .Delete_project { target, confirm_title })
+        }
+        _ => return .None,
     }
     .Some(ToolCall { id: id.clone(), project, work })
 }

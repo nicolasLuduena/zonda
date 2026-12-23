@@ -8,8 +8,8 @@ namespace zondad
 
 /// Carries out `call`, and answers in the tool's own way also when it fails. Only what Blood must
 /// leave to the Rust daemon comes back as an error.
-fn Desk.use_tool(mut d: Desk, call: ToolCall, check: bool) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
-    let made = try d.tool_result(call, check)
+fn Desk.use_tool(mut d: Desk, call: ToolCall, check: bool, facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
+    let made = try d.tool_result(call, check, facts, lock)
     match move made {
         .Ok((text, change)) => (tool_answer(call.id, as_value(text, true)), change),
         .Err(.NotOurs { reason }) => fail EditError.NotOurs { reason: reason.clone() },
@@ -39,8 +39,32 @@ fn not_found(reason: str) -> EditError { EditError.Chat(.HostNotFound { reason: 
 /// An error in a file the agent asked for, which keeps its kind only as text.
 fn rejected(e: zonda.doc.DocError) -> EditError { EditError.Chat(.HostRejected { reason: e.message() }) }
 
+/// A connection to the Rust daemon, for the project tools that ask about its work.
+fn Desk.rust_side(d: Desk) -> RustSide { RustSide { port: d.rust.port, addr: d.rust.addr, token: d.rust.token.clone() } }
+
 /// What the tool found or did, as JSON, and the change it made.
-fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool, facts: Facts, lock: view std.sync.Shared<std.sync.Mutex<u8>>) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } fails { EditError } {
+    // The project-list tools work on a project that may not be opened, or that is about to move.
+    match call.work {
+        .List_projects => return (list_projects_result(facts)?, .None),
+        .Create_project { name } => {
+            let (text, change) = create_project_result(facts, lock, d.rust_side(), name)?
+            return (text, .Some(change))
+        }
+        .Open_project { target } => {
+            let (text, change) = d.open_project_result(target, check, .Plain, facts, lock)?
+            return (text, .Some(change))
+        }
+        .Switch_project { target } => {
+            let (text, change) = d.open_project_result(target, check, .Switch, facts, lock)?
+            return (text, .Some(change))
+        }
+        .Delete_project { target, confirm_title } => {
+            let (text, change) = delete_project_result(facts, lock, d.rust_side(), target, confirm_title)?
+            return (text, .Some(change))
+        }
+        _ => (),
+    }
     d.open(call.project, check)?
     let folder = d.project.clone()
     match call.work {
