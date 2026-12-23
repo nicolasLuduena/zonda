@@ -348,3 +348,45 @@ test "file attachment wire size estimate matches envelope formula" {
         assert estimate_file_attachment_wire_bytes("/tmp/a bé.png", MAX_IMAGE_ATTACHMENT_BYTES + 1, full)? == fallback
     }
 }
+
+test "chat attachment record decode_json rejects lone surrogates and out-of-range numbers" {
+    let lone = r#"{"name":"hero\ud800.png","mime_type":"image/png","size_bytes":16,"source_kind":"local_file","block_kind":"image"}"#
+    let lone_res = try ChatAttachmentRecord.decode_json(lone)
+    assert lone_res is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let low_lone = r#"{"name":"hero\udc00.png","mime_type":"image/png","size_bytes":16,"source_kind":"local_file","block_kind":"image"}"#
+    let low_res = try ChatAttachmentRecord.decode_json(low_lone)
+    assert low_res is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let huge = r#"{"name":"hero.png","mime_type":"image/png","size_bytes":1e999,"source_kind":"local_file","block_kind":"image"}"#
+    let huge_res = try ChatAttachmentRecord.decode_json(huge)
+    assert huge_res is .Err(.MalformedJson { class: "json Syntax", .. })
+
+    let valid_pair = r#"{"name":"hero\ud83d\ude00.png","mime_type":"image/png","size_bytes":16,"source_kind":"local_file","block_kind":"image"}"#
+    let pair_res = try ChatAttachmentRecord.decode_json(valid_pair)
+    match pair_res {
+        .Ok(rec) => assert rec.name == "hero😀.png",
+        .Err(_) => assert false,
+    }
+}
+
+test "encode attachment rejects fifo immediately without blocking" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("attach_fifo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let fifo = std.path.join(tmp.path(), "pipe.md")
+        let cmd = std.sys.command("mkfifo")
+        std.sys.arg(mut cmd, fifo)
+        let ran = std.sys.Process.run_status(cmd)?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+        let res = try encode_attachment_from_path(fifo, .LocalFile, embedded_caps(), .None, .None)
+        assert res is .Err(.NotAFile { .. })
+
+        // Also confirm `.ReadNonBlockNoFollow` on a FIFO returns immediately without blocking
+        // and reports a non-regular file via `stat_fd` (covering a post-lstat TOCTOU swap).
+        let fd = std.sys.Fs.open(fifo, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let meta = std.sys.Fs.stat_fd(fd)?
+        assert !(meta.kind is .File)
+    }
+}

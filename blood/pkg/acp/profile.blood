@@ -47,14 +47,7 @@ pub fn AgentProfileKind.encode_json(k: AgentProfileKind) -> str {
 }
 
 pub fn AgentProfileKind.decode_json(text: str) -> AgentProfileKind fails { AcpError } {
-    let parsed = try std.json.Value.parse(text)
-    let v = match parsed {
-        .Ok(val) => val,
-        .Err(bad) => fail AcpError.MalformedJson {
-            class: classify_json_error(text, bad),
-            reason: bad.format(),
-        },
-    }
+    let v = parse_json_strict(text)?
     let .Some(s) = v.as_str() else {
         fail AcpError.MalformedJson { class: "json Data", reason: "expected string for AgentProfileKind" }
     }
@@ -246,17 +239,32 @@ pub fn AgentProfile.validate(p: AgentProfile) fails { AcpError } {
     }
 }
 
-/// Looks up a bare program name on `PATH`, the way the OS would when spawning it.
-pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let .Some(path_var) = std.sys.Env.var("PATH") else { return .None }
-    for dir in std.path.split_paths(path_var) {
+/// Looks up a bare program name on an explicit `PATH`-formatted search string.
+/// Prefers executable regular files (matching POSIX `execvp`), falling back to the first
+/// regular file so callers still get `PermissionDenied` rather than `NotFound` when only a
+/// non-executable entry matches.
+pub fn find_program_in_path_list(name: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() || path_var.is_empty() { return .None }
+    let dirs = std.path.split_paths(path_var)
+    let first_regular: Option<str> = .None
+    for dir in dirs {
         if dir.is_empty() { continue }
         let candidate = std.path.join(dir, name)
-        if profile_is_regular_file(candidate) {
+        if profile_is_executable_file(candidate) {
             return .Some(candidate)
         }
+        if first_regular.is_none() && profile_is_regular_file(candidate) {
+            first_regular = .Some(candidate)
+        }
     }
-    .None
+    first_regular
+}
+
+/// Looks up a bare program name on `PATH`, the way the OS would when spawning it.
+pub fn find_program_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() { return .None }
+    let .Some(path_var) = std.sys.Env.var("PATH") else { return .None }
+    find_program_in_path_list(name, path_var)
 }
 
 /// Locates the deterministic `zonda-mock-acp` binary via `ZONDA_MOCK_ACP_BIN`, sibling to the
@@ -306,6 +314,22 @@ priv fn profile_is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     let stat_res = try std.sys.Fs.stat(resolved)
     match stat_res {
         .Ok(stat) => stat.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn profile_is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let resolved_res = try std.sys.Fs.resolve(path)
+    let resolved = match resolved_res {
+        .Ok(resolved_path) => resolved_path,
+        .Err(_) => return false,
+    }
+    let stat_res = try std.sys.Fs.stat(resolved)
+    match stat_res {
+        .Ok(stat) => {
+            if stat.kind != .File { return false }
+            stat.mode == 0u16 || (stat.mode & 73u16) != 0u16
+        },
         .Err(_) => false,
     }
 }
@@ -423,6 +447,24 @@ pub fn McpTransport.format_redacted(t: McpTransport) -> str {
     out.into_str_lossy()
 }
 
+impl std.Show for McpTransport {
+    fn show(t: McpTransport, mut s: str) {
+        s.push(t.format_redacted())
+    }
+}
+
+impl std.Show for McpServerConfig {
+    fn show(cfg: McpServerConfig, mut s: str) {
+        let name_json = std.json.encode(cfg.name)
+        let redacted_transport = cfg.transport.format_redacted()
+        s.push("McpServerConfig { name: ")
+        s.push(name_json)
+        s.push(", transport: ")
+        s.push(redacted_transport)
+        s.push(" }")
+    }
+}
+
 /// Serializes `McpServerConfig` to ACP wire JSON, using the ACP `[{"name","value"}]` array
 /// schema for HTTP headers and sorted keys for deterministic output.
 pub fn McpServerConfig.push_json(cfg: McpServerConfig, mut out: std.bytes.Bytes) {
@@ -476,14 +518,7 @@ pub fn McpServerConfig.encode_json(cfg: McpServerConfig) -> str {
 }
 
 pub fn McpServerConfig.decode_json(text: str) -> McpServerConfig fails { AcpError } {
-    let parsed = try std.json.Value.parse(text)
-    let v = match parsed {
-        .Ok(val) => val,
-        .Err(bad) => fail AcpError.MalformedJson {
-            class: classify_json_error(text, bad),
-            reason: bad.format(),
-        },
-    }
+    let v = parse_json_strict(text)?
     McpServerConfig.from_json_value(v)?
 }
 
@@ -632,4 +667,374 @@ pub fn acp_io_error(path: str, err: std.sys.IoError) -> AcpError {
         kind: acp_io_kind_name(err.kind),
         reason: err.kind.message(),
     }
+}
+
+/// Validates an `McpServerConfig` before passing it to an external ACP agent in `session/new`,
+/// enforcing HTTPS or loopback-only HTTP endpoints, header safety, and no shell interpreters
+/// in `Stdio` commands. Ported from `crates/zonda-acp/src/host.rs` and `external_mcp.rs`.
+pub fn validate_mcp_server_config(cfg: McpServerConfig) fails { AcpError } {
+    if cfg.name.trim().is_empty() || has_control_char(cfg.name) {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.name",
+            reason: "MCP server name must be non-empty without control characters",
+        }
+    }
+
+    match cfg.transport {
+        .Http { url, headers } => {
+            if url.starts_with("https://") {
+                validate_https_url(url)?
+            } else if url.starts_with("http://") {
+                validate_loopback_http_url(url)?
+            } else {
+                fail AcpError.InvalidProfile {
+                    field: "mcp_server.url",
+                    reason: "MCP HTTP URL must use `https://` or loopback `http://`",
+                }
+            }
+            let seen_headers: Set<str> = Set.new()
+            for k in headers.keys_view() {
+                if k.trim().is_empty() || has_invalid_header_name_char(k) {
+                    fail AcpError.InvalidProfile {
+                        field: "mcp_server.headers",
+                        reason: "HTTP header name is invalid",
+                    }
+                }
+                if !seen_headers.insert(profile_ascii_lower(k)) {
+                    fail AcpError.InvalidProfile {
+                        field: "mcp_server.headers",
+                        reason: "duplicate HTTP header name",
+                    }
+                }
+                if headers.get_view(k) is .Some(v) && has_control_char(v) {
+                    fail AcpError.InvalidProfile {
+                        field: "mcp_server.headers",
+                        reason: "HTTP header value cannot contain control characters",
+                    }
+                }
+            }
+        },
+        .Stdio { command, args, env } => {
+            if command.trim().is_empty() || profile_has_nul(command) || has_control_char(command) {
+                fail AcpError.InvalidProfile {
+                    field: "mcp_server.command",
+                    reason: "stdio MCP command cannot be empty or contain control/NUL characters",
+                }
+            }
+            validate_stdio_command_no_traversal(command)?
+            if is_shell_interpreter(command) {
+                fail AcpError.InvalidProfile {
+                    field: "mcp_server.command",
+                    reason: "shell interpreters and command wrappers are forbidden for stdio MCP commands",
+                }
+            }
+            for arg in args {
+                if profile_has_nul(arg) {
+                    fail AcpError.InvalidProfile {
+                        field: "mcp_server.args",
+                        reason: "stdio MCP args cannot contain NUL bytes",
+                    }
+                }
+            }
+            for k in env.keys_view() {
+                let bad_val = match env.get_view(k) {
+                    .Some(v) => profile_has_nul(v),
+                    .None => false,
+                }
+                if k.is_empty() || k.contains("=") || profile_has_nul(k) || bad_val {
+                    fail AcpError.InvalidProfile {
+                        field: "mcp_server.env",
+                        reason: "stdio MCP env entries are invalid",
+                    }
+                }
+            }
+        },
+    }
+}
+
+priv fn validate_stdio_command_no_traversal(command: str) fails { AcpError } {
+    validate_no_traversal(command)?
+    for seg in command.split("\\") {
+        if seg == ".." {
+            fail AcpError.PathTraversal { path: command.clone() }
+        }
+    }
+}
+
+priv fn is_shell_interpreter(command: str) -> bool {
+    let trimmed = command.trim()
+    if trimmed.is_empty() { return false }
+    let base_start: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '/' || b == '\\' {
+            base_start = i + 1
+        }
+    }
+    let basename = profile_ascii_lower("${trimmed[base_start..]}")
+    if basename == "command.com" { return true }
+    let stem = strip_win_exec_suffix(basename)
+
+    let shells: [str; 20] = [
+        "sh", "bash", "dash", "ash", "zsh", "fish", "ksh", "csh", "tcsh", "mksh",
+        "rbash", "cmd", "powershell", "pwsh", "wsl", "nu", "nushell", "elvish", "xonsh", "ion",
+    ]
+    for i in 0..shells.len {
+        if matches_exact_or_versioned(stem, shells[i]) { return true }
+    }
+    let wrappers: [str; 23] = [
+        "env", "busybox", "toybox", "xargs", "nohup", "timeout", "stdbuf", "setsid",
+        "chroot", "nice", "ionice", "sudo", "su", "doas", "runuser", "script", "expect",
+        "osascript", "wscript", "cscript", "mshta", "rundll32", "regsvr32",
+    ]
+    for i in 0..wrappers.len {
+        if matches_exact_or_versioned(stem, wrappers[i]) { return true }
+    }
+    false
+}
+
+priv fn strip_win_exec_suffix(s: str) -> str {
+    if s.ends_with(".exe") || s.ends_with(".cmd") || s.ends_with(".bat") || s.ends_with(".com") {
+        "${s[..s.len() - 4]}"
+    } else {
+        s.clone()
+    }
+}
+
+priv fn matches_exact_or_versioned(stem: str, base: str) -> bool {
+    if stem == base { return true }
+    if !stem.starts_with(base) { return false }
+    let suffix: view str = stem[base.len()..]
+    if suffix.is_empty() { return true }
+    let vp: view str = if suffix.starts_with("-") || suffix.starts_with(".") {
+        suffix[1..]
+    } else {
+        suffix
+    }
+    if vp.is_empty() { return false }
+    let first = vp.byte(0)
+    if !(first >= '0' && first <= '9') { return false }
+    for i in 0..vp.len() {
+        let b = vp.byte(i)
+        if !((b >= '0' && b <= '9') || b == '.' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn validate_https_url(url: str) fails { AcpError } {
+    if url.is_empty() || has_control_or_ascii_ws(url) {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTP URL cannot be empty or contain whitespace/control characters",
+        }
+    }
+    if !url.starts_with("https://") {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTP URL must use `https://` scheme",
+        }
+    }
+    let rest = "${url[8..]}"
+    let (authority, path) = split_authority_and_path(rest)
+    if authority.is_empty() || authority.contains("@") || path.is_empty() {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTPS URL authority is malformed or contains userinfo",
+        }
+    }
+    validate_host_port(authority)?
+}
+
+priv fn validate_loopback_http_url(url: str) fails { AcpError } {
+    if url.is_empty() || has_control_or_ascii_ws(url) {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTP URL cannot be empty or contain whitespace/control characters",
+        }
+    }
+    if !url.starts_with("http://") {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTP URL must use loopback `http://` scheme (ADR-0002)",
+        }
+    }
+    let rest = "${url[7..]}"
+    let (authority, path) = split_authority_and_path(rest)
+    if authority.contains("@") || path.is_empty() {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTP URL authority must not contain userinfo",
+        }
+    }
+    let is_loopback = if authority.starts_with("[::1]:") {
+        parse_nonzero_port("${authority[6..]}")
+    } else if authority.starts_with("127.0.0.1:") {
+        parse_nonzero_port("${authority[10..]}")
+    } else if (try authority.find(":")) is .Ok(colon) {
+        let host = "${authority[..colon]}"
+        let port = "${authority[colon + 1..]}"
+        profile_ascii_lower(host) == "localhost" && parse_nonzero_port(port)
+    } else {
+        false
+    }
+    if !is_loopback {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "MCP HTTP URL must target loopback (127.0.0.1, localhost, or [::1]) with explicit port",
+        }
+    }
+}
+
+priv fn split_authority_and_path(rest: str) -> (str, str) {
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return ("${rest[..i]}", "${rest[i..]}")
+        }
+    }
+    (rest.clone(), "/")
+}
+
+priv fn validate_host_port(authority: str) fails { AcpError } {
+    if authority.starts_with("[") {
+        let close_res = try authority.find("]")
+        let close_idx = match close_res {
+            .Ok(idx) => idx,
+            .Err(_) => fail AcpError.InvalidProfile {
+                field: "mcp_server.url",
+                reason: "unclosed IPv6 literal in MCP URL",
+            },
+        }
+        let host = "${authority[1..close_idx]}"
+        if !is_valid_ipv6(host) {
+            fail AcpError.InvalidProfile {
+                field: "mcp_server.url",
+                reason: "invalid IPv6 host in MCP URL",
+            }
+        }
+        let remainder = "${authority[close_idx + 1..]}"
+        if remainder.is_empty() { return () }
+        if !remainder.starts_with(":") {
+            fail AcpError.InvalidProfile {
+                field: "mcp_server.url",
+                reason: "invalid port delimiter after IPv6 host in MCP URL",
+            }
+        }
+        if !parse_nonzero_port("${remainder[1..]}") {
+            fail AcpError.InvalidProfile {
+                field: "mcp_server.url",
+                reason: "invalid port in MCP URL",
+            }
+        }
+        return ()
+    }
+
+    let colon_res = try authority.find(":")
+    let (host, port_opt): (str, Option<str>) = match colon_res {
+        .Ok(colon) => ("${authority[..colon]}", .Some("${authority[colon + 1..]}")),
+        .Err(_) => (authority.clone(), .None),
+    }
+    if host.is_empty() || host.starts_with(".") || host.ends_with(".") || host.contains("..") || !is_valid_host_chars(host) {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "invalid host in MCP HTTPS URL",
+        }
+    }
+    if port_opt is .Some(port_str) && !parse_nonzero_port(port_str) {
+        fail AcpError.InvalidProfile {
+            field: "mcp_server.url",
+            reason: "invalid port in MCP HTTPS URL",
+        }
+    }
+}
+
+priv fn is_valid_host_chars(host: str) -> bool {
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn parse_nonzero_port(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !(b >= '0' && b <= '9') { return false }
+    }
+    let port_opt: Option<u64> = try std.num.parse_u64(raw)
+    match port_opt {
+        .Some(port) => port > 0 && port <= 65535,
+        .None => false,
+    }
+}
+
+priv fn is_valid_ipv6(host: str) -> bool {
+    if host.is_empty() { return false }
+    if host == "::" { return true }
+    let has_double = false
+    let groups: u64 = 0
+    let i: u64 = 0
+    let n = host.len()
+    if host.starts_with("::") {
+        has_double = true
+        i = 2
+    } else if host.starts_with(":") {
+        return false
+    }
+    while i < n {
+        let start = i
+        while i < n && host.byte(i) != ':' {
+            let b = host.byte(i)
+            let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !is_hex { return false }
+            i += 1
+        }
+        let seg_len = i - start
+        if seg_len == 0 || seg_len > 4 { return false }
+        groups += 1
+        if i == n { break }
+        // host.byte(i) == ':'
+        i += 1
+        if i == n { return false }
+        if host.byte(i) == ':' {
+            if has_double { return false }
+            has_double = true
+            i += 1
+            if i == n { break }
+            if host.byte(i) == ':' { return false }
+        }
+    }
+    if has_double { groups < 8 } else { groups == 8 }
+}
+
+priv fn has_control_char(s: str) -> bool {
+    for ch in s.chars() {
+        if is_rust_control(ch) { return true }
+    }
+    false
+}
+
+priv fn has_control_or_ascii_ws(s: str) -> bool {
+    for ch in s.chars() {
+        if is_rust_control(ch) || ch == 0x20u32 || ch == 0x09u32 || ch == 0x0Au32 || ch == 0x0Cu32 || ch == 0x0Du32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_invalid_header_name_char(s: str) -> bool {
+    for ch in s.chars() {
+        if is_rust_control(ch) || ch == 0x20u32 || ch == 0x09u32 || ch == 0x0Au32 || ch == 0x0Cu32 || ch == 0x0Du32 || ch == ':' {
+            return true
+        }
+    }
+    false
+}
+
+/// Saturating `u64` addition matching Rust `u64::saturating_add`.
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
 }
