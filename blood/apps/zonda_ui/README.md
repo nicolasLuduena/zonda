@@ -37,6 +37,8 @@ Good to know:
 - A panel's shortcuts are `v.key(..)` in its view, so they work only while it is drawn. A drawer blocks the keys of what lies below it. The frame's own shortcuts are in `shortcuts` in `frame.blood`.
 - Drawers use `kit.drawer`, which closes on Escape. Its close message must `out.ask(.Close)`.
 - After a text field of your own, call `keep_undo_keys`, or Ctrl+Z also undoes the project. `quiet_field` does it for you.
+- Also call `tell_typing` after a text field that can be used while the canvas compares a chat turn: there a plain B is a shortcut. `quiet_field` does this too.
+- Whatever changes the project ends that comparison by itself. For a change that isn't sent yet, such as typing in a copy doc, ask `.UncoverCanvas(.Compare)`. The player tells it the time with `.PlayheadAt`.
 - `v.on_click` and `v.describe` apply to the last widget declared, so call them first thing inside a container.
 - `View.text` breaks words over lines where there is little room. Use `line` (ends in "…") or `unbroken` for labels, and `pane_widths` for the room there is.
 - A new package dependency goes into `package.blood`, the one file that two panel tickets may both have to change.
@@ -54,7 +56,7 @@ Good to know:
 | `player` | U8 | `stub-player`, `stub-video-hud` | `slot-video-transport`; over the canvas. Only for a timed composition |
 | `timeline` | U6, U7 | `stub-timeline` | `slot-video-transport`, below the player |
 | `mask` | U23 | `stub-mask` | over the canvas pane (Ctrl+Shift+M) |
-| `compare` | U18 | `stub-compare` | over the canvas pane |
+| `compare` | U18 | done | `view_bar` below the canvas's own bar and `view_overlay` over its picture, both drawn by `panels/canvas/view.blood` |
 | `chat` | U9, U9b, U10 | `stub-chat`, `stub-chat-composer` | `slot-chat-acp-body`, `slot-chat-composer`; `view_banner` below the tabs; `waits_for_answer` marks the tab |
 | `inspector` | U5 | `stub-inspector` | `slot-chat-content`, tab Inspector |
 | `copy_docs` | U11 | `stub-copy-docs` | `slot-chat-content`, tab Copy Doc; `view_drafts` when no project is open |
@@ -83,6 +85,22 @@ tools/compare-ui apps/zonda_ui/flows/frame.json --app zonda_ui.main --place 13 -
   --accept apps/zonda_ui/flows/frame.accepted.json \
   -- --locale es --layout editor-first --project "$PWD/apps/zonda_ui/flows/project"
 ```
+
+`compare.json` needs a project with a chat turn in it. Make one with the mock agent, in a copy, and give both windows that copy:
+
+```sh
+bin=${CARGO_TARGET_DIR:-$HOME/.cache/zonda/harness/target}/debug; dir=$(mktemp -d)
+export ZONDA_DAEMON_BIN=$bin/zondad ZONDA_MOCK_ACP_BIN=$bin/zonda-mock-acp
+cp -r apps/zonda_ui/flows/compare-project "$dir/project"
+$bin/zonda-ui --script apps/zonda_ui/flows/compare-seed.json --snap "$dir/seed.png" -- \
+  --runtime-dir "$dir/run" --config-dir "$dir/config" --projects-dir "$dir/projects" --project "$dir/project" \
+  --chat-profile mock --chat-thread thread-diff --chat-prompt "[mcp-edit] Update slide title and launch copy"
+tools/compare-ui apps/zonda_ui/flows/compare.json --app zonda_ui.main --place 13 --size 17 \
+  --accept apps/zonda_ui/flows/compare.accepted.json \
+  -- --project "$dir/project" --chat-profile mock --chat-thread thread-diff
+```
+
+For Spanish add `--locale es` and use `compare.es.accepted.json`. The lists are for the end of the flow; in between, with `--tree-at`, only the focus and the pointer differ (`viewport-compare-divider`, `viewport-compare-toggle-btn`, `btn-viewport-safe-zones`). Stop the daemon of `$dir/run` afterwards.
 
 `no-project.json` runs without `--project` and has its own accepted list. `switch.json` takes the list of `frame.json`, plus `--tree-at 1.3,1.7,2.1,2.5,2.9`.
 

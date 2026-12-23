@@ -1,15 +1,341 @@
-/// Before and after of a chat turn, over the canvas. Drawn while `desk.over_canvas` is `.Compare`; the chat panel opens it with `out.ask(.CoverCanvas(.Compare))`.
-/// Not built yet (U18). README.md, "Panels", says how to fill this in.
+/// The canvas before and after a chat turn (U18). The chat asks for it with `out.ask(.CompareTurn { .. })`;
+/// it stays while `desk.over_canvas` is `.Compare`. The canvas panel draws `view_bar` below its own bar
+/// and `view_overlay` over its picture.
+///
+/// The picture from before the turn comes from the daemon, drawn from the turn's first snapshot. After
+/// the turn is the canvas itself, unless the project has changed since: then that is a second picture.
+/// Ported from the `turn_compare` parts of `crates/zonda-ui/src/shell.rs`.
 namespace zonda_ui.panels.compare
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_FRAME_PREFIX: str = "compare-frame-"
+
+/// The calls that change what is being compared, or start something that will. `Ask.Edit`, `Undo` and
+/// `Redo` do so too.
+priv const ENDING_ROUTES: [str; 9] = [
+    "/v1/projects/snapshots/restore", "/v1/chats/undo-turn", "/v1/chats/prompt"
+    "/v1/plugins/brand-kits/apply", "/v1/plugins/presets/apply", "/v1/plugins/social-copy/instantiate"
+    "/v1/projects/media/import", "/v1/projects/media/relink", "/v1/projects/media/consolidate"
+]
+
+/// Which picture: of what, drawn from which snapshot.
+@derive(Eq, Show)
+pub struct SnapshotFrameKey {
+    pub snapshot_id: str
+    pub deliverable_id: str
+    pub target: zonda_ui.panels.canvas.RenderTargetKind
+}
+
+/// The place of one of the two pictures.
+pub struct FrameSlot {
+    /// The picture that is here.
+    pub key: Option<SnapshotFrameKey> = .None
+    /// Its pixels, until `sync_images` hands them to the window.
+    pub pixels: Option<zonda.picture.RgbaImageBuffer> = .None
+    /// It in the window. Stays until `sync_images` lets it go, so only `key` says whether it counts.
+    pub image: ui.ImageId = ui.ImageId.none()
+    /// The picture that was asked for, and under which tag.
+    pub asked: Option<(str, SnapshotFrameKey)> = .None
+    /// An answer whose picture is in a file, for `sync_images` to read.
+    pub on_disk: Option<(SnapshotFrameKey, zonda_ui.panels.canvas.RenderFrameReply)> = .None
+}
+
+pub struct State {
+    pub turn: TurnCompareState = TurnCompareState {}
+    pub before: FrameSlot = FrameSlot {}
+    pub after: FrameSlot = FrameSlot {}
+    /// Where the divider was when the drag that is going on began.
+    pub drag_from: Option<f32> = .None
+    /// Where a composition that runs in time is shown, in ticks.
+    pub playhead: i64 = 0
+    pub next_tag: u64 = 1
+    /// The reason of the last error in the daemon's words, to say it again in another language.
+    pub failed: Option<str> = .None
+}
 
 @derive(Copy)
-pub enum Msg { Nothing }
+pub enum Msg {
+    NextView
+    Exit
+    /// `canvas_x` and `canvas_w` are the canvas in its slot, in the frame that sent this.
+    Divider { kind: ui.DragKind, dx: f32, canvas_x: f32, canvas_w: f32 }
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "compare", "U18", desk) }
+/// Whether doing this puts an end to a comparison.
+pub fn ends_compare(ask: zonda_ui.Ask) -> bool {
+    match ask {
+        .Edit { .. } | .Undo | .Redo => true
+        .Call { route, edits, .. } => {
+            if !edits { return false }
+            for one in ENDING_ROUTES { if one == route { return true } }
+            false
+        }
+        _ => false
+    }
+}
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+priv fn FrameSlot.clear(mut f: FrameSlot) {
+    f.key = .None
+    f.pixels = .None
+    f.asked = .None
+    f.on_disk = .None
+}
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+/// Drops whatever belongs to another picture than `wanted`.
+priv fn FrameSlot.keep_only(mut f: FrameSlot, wanted: SnapshotFrameKey) {
+    if f.key is .Some(k) && k != wanted { f.key = .None; f.pixels = .None }
+    if f.asked is .Some((_, k)) && k != wanted { f.asked = .None }
+    if f.on_disk is .Some((k, _)) && k != wanted { f.on_disk = .None }
+}
+
+priv fn FrameSlot.answers(f: FrameSlot, tag: str) -> Option<SnapshotFrameKey> {
+    if f.asked is .Some((t, k)) && t == tag { .Some(k.clone()) } else { .None }
+}
+
+/// Ends the comparison. The pictures go at the next `sync_images`.
+pub fn State.dismiss(mut s: State) {
+    s.turn.dismiss()
+    s.before.clear()
+    s.after.clear()
+    s.drag_from = .None
+    s.failed = .None
+}
+
+/// The live canvas shows the state after the turn only while nothing has changed since.
+pub fn needs_after_snapshot(desk: zonda_ui.Desk, link: zonda.chats.TurnSnapshotLink) -> bool {
+    desk.mirror is .Some(m) && m.revision != link.post_revision
+}
+
+/// The deliverable, and its page or time, that the canvas shows. None without a deliverable for the
+/// composition on the canvas: another one's picture would be about something else.
+pub fn active_target(desk: zonda_ui.Desk, playhead: i64) -> Option<(str, zonda_ui.panels.canvas.RenderTargetKind)> {
+    let .Some(m) = desk.mirror else { return .None }
+    let chosen = desk.layout.selection.selected_deliverable_id.clone()
+    if zonda_ui.panels.canvas.resolve_active_static_composition(m.project, chosen, desk.composition_id) is .Some(still) {
+        if still.pages.is_empty() { return .None }
+        let .Some(id) = zonda_ui.panels.canvas.resolve_render_deliverable_id(m.project, chosen, still.id) else { return .None }
+        return .Some((id, .Page(zonda_ui.panels.canvas.active_page_index_in(still.pages.view_of(), desk.page_id))))
+    }
+    let .Some(composition) = desk.active_composition_id() else { return .None }
+    if !desk.is_timed(composition) { return .None }
+    let .Some(id) = zonda_ui.panels.canvas.resolve_render_deliverable_id(m.project, chosen, composition) else { return .None }
+    .Some((id, .Tick(playhead)))
+}
+
+/// The pictures that this comparison needs now. The second is there only for an older turn.
+priv fn wanted(s: State, desk: zonda_ui.Desk) -> Option<(SnapshotFrameKey, Option<SnapshotFrameKey>)> {
+    let .Some(one) = s.turn.active() else { return .None }
+    let .Some((deliverable_id, target)) = active_target(desk, s.playhead) else { return .None }
+    let link = one.snapshot_link
+    let before = SnapshotFrameKey { snapshot_id: link.pre_snapshot_id.clone(), deliverable_id: deliverable_id.clone(), target }
+    let after: Option<SnapshotFrameKey> = if needs_after_snapshot(desk, link) { .Some(SnapshotFrameKey { snapshot_id: link.post_snapshot_id.clone(), deliverable_id, target }) } else { .None }
+    .Some((before, after))
+}
+
+/// Whether every picture for what the canvas shows is here, and nothing went wrong. With only one of
+/// two, the live canvas would pass for a side that it isn't.
+pub fn is_resolved(s: State, desk: zonda_ui.Desk) -> bool {
+    if !(s.turn.active() is .Some(one) && one.error is .None) { return false }
+    let .Some((before, after)) = wanted(s, desk) else { return false }
+    s.before.key == .Some(before) && (after is .None || s.after.key == after)
+}
+
+/// Asks for the pictures that are missing. What is already on its way isn't asked for again.
+fn request_frames(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !s.turn.is_active() { return }
+    s.failed = .None
+    let .Some((before, after)) = wanted(s, desk) else {
+        s.before.clear()
+        s.after.clear()
+        s.turn.set_error(.Some(desk.say_about("viewport-compare-error", "reason", desk.say("deliverables-active-none"))))
+        return
+    }
+    s.before.keep_only(before)
+    if after is .Some(k) { s.after.keep_only(k) } else { s.after.clear() }
+    let here = s.before.key is .Some(_) && (after is .None || s.after.key is .Some(_))
+    if here { s.turn.set_error(.None); return }
+    s.turn.set_loading(true)
+    ask_for(mut s.before, before, mut s.next_tag, desk, mut out)
+    if after is .Some(k) { ask_for(mut s.after, k, mut s.next_tag, desk, mut out) }
+}
+
+priv fn ask_for(mut f: FrameSlot, key: SnapshotFrameKey, mut next_tag: u64, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if f.key is .Some(_) || f.asked is .Some(_) || f.on_disk is .Some(_) { return }
+    let .Some(dir) = desk.project_dir() else { return }
+    let tag = "$TAG_FRAME_PREFIX$next_tag"
+    next_tag += 1
+    f.asked = .Some((tag.clone(), key.clone()))
+    out.call_project(desk, tag, "/v1/projects/render-frame", .Some(snapshot_frame_body(dir, key)))
+}
+
+/// The body that asks for `key`, without safe zones: those belong to the canvas, not to a side.
+pub fn snapshot_frame_body(project_dir: str, key: SnapshotFrameKey) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project_dir", project_dir)
+    w.field_str("deliverable_id", key.deliverable_id)
+    w.key("target")
+    w.begin_object()
+    match key.target {
+        .Page(at) => { w.field_str("kind", "page"); w.field_u64("page_index", at) }
+        .Tick(at) => { w.field_str("kind", "tick"); w.field_i64("ticks", at) }
+    }
+    w.end_object()
+    w.field_bool("show_safe_zones", false)
+    w.field_str("snapshot_id", key.snapshot_id)
+    w.end_object()
+    w.finish()
+}
+
+pub fn on(mut s: State, msg: Msg, _desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .NextView => { let _ = s.turn.toggle_before_after() }
+        .Exit => out.ask(.UncoverCanvas(.Compare))
+        .Divider { kind, dx, canvas_x, canvas_w } => drag_divider(mut s, kind, dx, canvas_x, canvas_w)
+    }
+}
+
+priv fn drag_divider(mut s: State, kind: ui.DragKind, dx: f32, canvas_x: f32, canvas_w: f32) {
+    if !std.f32.is_finite(canvas_w) || canvas_w <= 0.0 { return }
+    if kind is .Start { s.drag_from = if s.turn.active() is .Some(one) { .Some(one.split_position) } else { .None } }
+    if kind is .Move | .End && s.drag_from is .Some(from) {
+        s.turn.set_split_from_pointer_x(canvas_x + from * canvas_w + dx, [canvas_x, 0.0, canvas_w, 1.0])
+    }
+    if kind is .End | .Cancel { s.drag_from = .None }
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .CompareTurn { thread_id, turn_id, link } => {
+            s.dismiss()
+            s.turn.enter(thread_id, turn_id, link)
+            request_frames(mut s, desk, mut out)
+        }
+        .SelectionChanged => if desk.over_canvas == .Some(.Compare) { request_frames(mut s, desk, mut out) } else { s.dismiss() }
+        // While the playhead is pulled the pictures no longer fit, and aren't drawn; new ones are asked for
+        // once it rests.
+        .PlayheadAt { ticks, settled } => {
+            s.playhead = ticks
+            if settled { request_frames(mut s, desk, mut out) }
+        }
+        .ProjectChanged => { s.playhead = 0; stop(mut s, mut out) }
+        .Synced { .. } | .Disconnected => stop(mut s, mut out)
+        .LocaleChanged => say_again(mut s, desk)
+        .Answer { tag, result } => {
+            match result {
+                .Ok(body) => take_frame(mut s, tag, body, desk)
+                .Err(reason) => if forget_asked(mut s, tag) { fail_with(mut s, reason, desk) }
+            }
+        }
+        .Refused { tag, .. } => { let _ = forget_asked(mut s, tag) }
+        _ => {}
+    }
+}
+
+priv fn stop(mut s: State, mut out: zonda_ui.Out) {
+    if !s.turn.is_active() { return }
+    s.dismiss()
+    out.ask(.UncoverCanvas(.Compare))
+}
+
+priv fn forget_asked(mut s: State, tag: str) -> bool {
+    if s.before.answers(tag) is .Some(_) { s.before.asked = .None; return true }
+    if s.after.answers(tag) is .Some(_) { s.after.asked = .None; return true }
+    false
+}
+
+priv fn fail_with(mut s: State, reason: str, desk: zonda_ui.Desk) {
+    s.failed = .Some(reason.clone())
+    s.turn.set_error(.Some(error_words(reason, desk)))
+}
+
+priv fn error_words(reason: str, desk: zonda_ui.Desk) -> str {
+    desk.say_about("viewport-compare-error", "reason", zonda_ui.panels.time_travel.localize_client_error_reason(desk.i18n, reason))
+}
+
+priv fn say_again(mut s: State, desk: zonda_ui.Desk) {
+    if !(s.turn.active() is .Some(one) && one.error is .Some(_)) { return }
+    let text = if s.failed is .Some(reason) { error_words(reason, desk) } else { desk.say_about("viewport-compare-error", "reason", desk.say("deliverables-active-none")) }
+    s.turn.set_error(.Some(text))
+}
+
+/// Takes in an answer. One that nobody waits for any more has another tag, and is dropped.
+priv fn take_frame(mut s: State, tag: str, body: str, desk: zonda_ui.Desk) {
+    let is_before = s.before.answers(tag) is .Some(_)
+    let .Some(key) = (if is_before { s.before.answers(tag) } else { s.after.answers(tag) }) else { return }
+    let _ = forget_asked(mut s, tag)
+    let read = read_frame(body, key, desk)
+    match move read {
+        .Ok(reply) => {
+            if reply.png_base64 is .None {
+                if is_before { s.before.on_disk = .Some((key, reply)) } else { s.after.on_disk = .Some((key, reply)) }
+                return
+            }
+            let decoded = zonda_ui.panels.canvas.decode_render_frame_png(reply)
+            put_frame(mut s, is_before, key, move decoded, desk)
+        }
+        .Err(reason) => fail_with(mut s, reason, desk)
+    }
+}
+
+priv fn read_frame(body: str, key: SnapshotFrameKey, desk: zonda_ui.Desk) -> Result<zonda_ui.panels.canvas.RenderFrameReply, str> {
+    let parsed = zonda_ui.panels.canvas.parse_render_frame_reply(body)
+    if parsed is .Ok(r) && (!desk.is_open(r.project_dir) || r.deliverable_id != key.deliverable_id || r.target != key.target || r.show_safe_zones) {
+        return .Err("render-frame answered with another frame")
+    }
+    parsed
+}
+
+priv fn put_frame(mut s: State, is_before: bool, key: SnapshotFrameKey, move decoded: Result<zonda.picture.RgbaImageBuffer, str>, desk: zonda_ui.Desk) {
+    match move decoded {
+        .Ok(pixels) => {
+            if is_before { s.before.key = .Some(key.clone()); s.before.pixels = .Some(move pixels) }
+            else { s.after.key = .Some(key.clone()); s.after.pixels = .Some(move pixels) }
+            if is_resolved(s, desk) { s.turn.set_loading(false) }
+        }
+        .Err(reason) => fail_with(mut s, reason, desk)
+    }
+}
+
+/// Between two frames: reads the pictures that came as files, hands new ones to the window, and lets
+/// old ones go. Says whether anything changed.
+pub fn State.sync_images(mut s: State, mut sh: ui.Window, desk: zonda_ui.Desk) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let changed = false
+    if std.mem.replace(mut s.before.on_disk, .None) is .Some((key, reply)) {
+        let decoded = zonda_ui.panels.canvas.decode_render_frame_png_with_fallback(reply)
+        put_frame(mut s, true, key, move decoded, desk)
+        changed = true
+    }
+    if std.mem.replace(mut s.after.on_disk, .None) is .Some((key, reply)) {
+        let decoded = zonda_ui.panels.canvas.decode_render_frame_png_with_fallback(reply)
+        put_frame(mut s, false, key, move decoded, desk)
+        changed = true
+    }
+    let before = s.before.sync(mut sh)
+    let after = s.after.sync(mut sh)
+    before || after || changed
+}
+
+priv fn FrameSlot.sync(mut f: FrameSlot, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    if f.key is .None {
+        if f.image.is_none() { return false }
+        f.release(mut sh)
+        return true
+    }
+    let .Some(p) = f.pixels else { return false }
+    let id = sh.replace_image(f.image, p.pixels.view_of(), p.width.to_u64(), p.height.to_u64())
+    if id.is_none() { return false }
+    f.image = id
+    f.pixels = .None
+    true
+}
+
+priv fn FrameSlot.release(mut f: FrameSlot, mut sh: ui.Window) needs { ui.WindowHost } {
+    if !f.image.is_none() { sh.release_image(f.image) }
+    f.image = ui.ImageId.none()
+}
+
+/// Before the window closes.
+pub fn State.release_images(mut s: State, mut sh: ui.Window) needs { ui.WindowHost } {
+    s.before.release(mut sh)
+    s.after.release(mut sh)
+}
