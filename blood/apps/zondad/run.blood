@@ -26,6 +26,13 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     let _ = install_lock.send(())
     let secrets_lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
+    let edit_jobs = std.sync.Channel.new<EditJob>(0)
+    defer { std.sync.Channel.release(move edit_jobs) }
+    let tool_jobs = std.sync.Channel.new<ToolJob>(0)
+    defer { std.sync.Channel.release(move tool_jobs) }
+    let registry_lock = std.sync.Shared.new_mutex<u8>(0u8)
+    defer { std.sync.Shared.release_mutex<u8>(move registry_lock) }
+    let rust = RustSide { port: f.port, addr: f.rust, token: f.token.clone() }
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..WORKERS {
@@ -48,7 +55,17 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
             work(agent_install_jobs, done, install_lock, lk, waker)
         })
         workers.push_linear(fork { work_secrets(secret_jobs, done, waker) })
-        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, done)
+        for _ in 0..EDIT_WORKERS {
+            workers.push_linear(fork {
+                let lk = registry_lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                work_edits(edit_jobs, done, lk, rust.clone(), waker)
+            })
+        }
+        for _ in 0..TOOL_WORKERS { workers.push_linear(fork { work_tools(tool_jobs, done, rust.clone(), waker) }) }
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, tool_jobs, done)
+        std.sync.Channel.close(tool_jobs)
+        std.sync.Channel.close(edit_jobs)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
         std.sync.Channel.close(agent_install_jobs)
@@ -117,6 +134,8 @@ fn Front.turn(
     agent_status_jobs: std.sync.Channel<Job>,
     agent_install_jobs: std.sync.Channel<Job>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
+    edit_jobs: std.sync.Channel<EditJob>,
+    tool_jobs: std.sync.Channel<ToolJob>,
     done: std.sync.Channel<Done>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -128,14 +147,20 @@ fn Front.turn(
     let clean = true
     loop {
         // The first round only starts listening.
-        let wait_ms = if next_tick == 0 { 0 } else if f.stopping { 10 } else { TICK_MS }
+        let wait_ms = if next_tick == 0 { 0 } else if f.stopping || f.edits.late.len() > 0 { 10 } else { TICK_MS }
         let _ = std.sys.Poll.wait(mut f.poller, mut events, .Some(wait_ms * 1_000_000)) ?? 0
         f.read_clock()
-        for e in events { f.react(e, signals) }
+        // Before the events, because a worker announces some of them ([[Front.expect_notice]]).
         loop {
             let .Ok(result) = done.try_recv() else { break }
             f.finished(move result)
         }
+        for e in events { f.react(e, signals) }
+        f.send_late()
+        let given_edits = std.mem.take(mut f.edits.jobs)
+        for job in move given_edits { let _ = edit_jobs.send(move job) }
+        let given_tools = std.mem.take(mut f.tool_jobs)
+        for job in move given_tools { let _ = tool_jobs.send(move job) }
         let given = std.mem.take(mut f.jobs)
         for job in move given { let _ = jobs.send(move job) }
         let given_status = std.mem.take(mut f.agent_status_jobs)
@@ -204,6 +229,8 @@ fn Front.say_goodbye(mut f: Front) needs { std.sys.Net, std.sys.Poll } {
 
 /// Whether some client still waits for an answer or has not read all of it.
 fn Front.busy(f: Front) -> bool {
+    // Blood finishes what it has begun even when the client is gone.
+    if f.edits.open > 0 { return true }
     for c in f.clients {
         if c.stage is .Passed || (c.stage is .Leaving && c.conn.sent < c.conn.tx.len()) { return true }
     }

@@ -1,0 +1,327 @@
+namespace zondad
+
+/// The answer to one JSON-RPC message, or what else becomes of it.
+fn rpc(message: str, caller: Caller) -> str needs { std.sys.Fs } {
+    match sort_call(std.bytes.of_str(message), caller) {
+        .Answered { reply } => "${reply.status} ${reply.body}",
+        .Rust { project } => "rust ${project}",
+        .Queued { project, .. } => "queued ${project}",
+    }
+}
+
+fn call_text(tool: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"${tool}\",\"arguments\":${args}}}" }
+
+fn refusal(message: str) -> str { "200 ${tool_refusal("7", message).body}" }
+
+/// Calls a tool on an open project and answers its `structuredContent`, or the text of its refusal.
+fn Desk.called(mut d: Desk, tool: str, args: str) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError, Failure } {
+    match sort_call(std.bytes.of_str(call_text(tool, args)), .Agent { project: d.project.clone() }) {
+        .Queued { call, .. } => {
+            let (reply, change) = d.use_tool(call, false)?
+            (content_of(reply.body)?, change)
+        }
+        .Answered { reply } => (content_of(reply.body)?, .None),
+        .Rust { .. } => fail Failure { message: "`${tool}` went to the Rust daemon" },
+    }
+}
+
+fn content_of(body: str) -> str fails { Failure } {
+    try {
+        let result = std.json.Cursor.new(std.bytes.of_str(body)).field("result")?
+        let parts = zonda.acp.parse_json_strict(body)?
+        let refused = result.bool_or("isError", false)?
+        let .Object { keys, values } = parts else { fail Failure { message: body.clone() } }
+        for i in 0..keys.len() {
+            if keys.get(i) != "result" { continue }
+            let .Object { keys: names, values: fields } = values.get(i) else { continue }
+            for j in 0..names.len() {
+                if !refused && names.get(j) == "structuredContent" { return zonda.acp.encode_json_value_canonical(fields.get(j)) }
+                if refused && names.get(j) == "content" { return "refused: ${zonda.acp.encode_json_value_canonical(fields.get(j))}" }
+            }
+        }
+        fail Failure { message: body.clone() }
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: body.clone() },
+        zonda.acp.AcpError.MalformedJson { .. } => fail Failure { message: body.clone() },
+        zonda.acp.AcpError.NestingTooDeep { .. } => fail Failure { message: body.clone() },
+        Failure { message } => fail Failure { message },
+        _ => fail Failure { message: body.clone() },
+    }
+}
+
+test "the server speaks JSON-RPC in the Rust daemon's words" {
+    provide { Machine } {
+        assert rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"x\"}}", .Owner)
+            == "200 {\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"capabilities\":{\"tools\":{\"listChanged\":false}},\"protocolVersion\":\"2025-03-26\",\"serverInfo\":{\"name\":\"zonda-mcp\",\"version\":\"0.3.0\"}}}"
+        assert rpc("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"ping\"}", .Owner) == "200 {\"id\":\"a\",\"jsonrpc\":\"2.0\",\"result\":{}}"
+        assert rpc("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .Owner) == "202 "
+        assert rpc("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"tools/list\"}", .Owner)
+            == "200 {\"error\":{\"code\":-32600,\"message\":\"method `tools/list` requires a JSON-RPC id\"},\"id\":null,\"jsonrpc\":\"2.0\"}"
+        assert rpc("{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"ping\"}", .Owner)
+            == "200 {\"error\":{\"code\":-32600,\"message\":\"invalid jsonrpc version; expected \\\"2.0\\\"\"},\"id\":2,\"jsonrpc\":\"2.0\"}"
+        assert rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}", .Owner)
+            == "200 {\"error\":{\"code\":-32601,\"message\":\"unknown MCP method `resources/list`\"},\"id\":2,\"jsonrpc\":\"2.0\"}"
+        assert rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"arguments\":{}}}", .Owner)
+            == "200 {\"error\":{\"code\":-32602,\"message\":\"invalid tools/call params: missing field `name`\"},\"id\":2,\"jsonrpc\":\"2.0\"}"
+        for bad in ["", "[]", "{\"id\":1}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"extra\":1}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":3}", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"} x"] {
+            assert rpc(bad, .Owner).starts_with("400 {\"error\":\"malformed JSON payload: ")
+        }
+        assert rpc("[".repeat(200), .Owner).starts_with("400 {\"error\":\"protocol JSON nesting depth exceeds")
+    }
+}
+
+test "the list has the forty tools, and each of them has a home" {
+    provide { Machine } {
+        let listed = rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", .Owner)
+        let count: u64 = 0
+        for name in zonda.acp.ZONDA_MCP_TOOL_NAMES {
+            assert listed.contains("\"name\":\"${name}\"")
+            assert !(tool_home(name, "") is .Nobody)
+            count += 1
+        }
+        assert count == 40 && listed.split("\"inputSchema\":").len() == 41
+        for gone in ["apply_brand_kit", "create_brand_kit", "instantiate_copy_template", "evaluate_copy_guide", "Undo", ""] {
+            assert !listed.contains("\"name\":\"${gone}\"")
+            assert rpc(call_text(gone, "{}"), .Owner)
+                == "200 {\"error\":{\"code\":-32602,\"message\":\"unknown MCP tool `${gone}`\"},\"id\":7,\"jsonrpc\":\"2.0\"}"
+        }
+        assert tool_home("run_media_tool", "list_media") is .Blood
+        for other in ["transcribe_media", "start_media_job", "image_gen", "nonsense", ""] { assert tool_home("run_media_tool", other) is .Rust }
+    }
+}
+
+test "arguments are refused in the order and the words of the Rust daemon" {
+    provide { Machine } {
+        let none: Caller = .Owner
+        assert rpc(call_text("undo", "[]"), none) == refusal("MCP tool arguments must be a JSON object")
+        assert rpc(call_text("undo", "{\"project_dir\":3,\"x\":1}"), none) == refusal("argument `project_dir` must be a string")
+        assert rpc(call_text("undo", "{\"zz\":1,\"aa\":1}"), none) == refusal("unexpected argument `aa`")
+        assert rpc(call_text("undo", "null"), none) == refusal("missing required `project_dir` argument")
+        assert rpc(call_text("inspect_deliverable", "{}"), none) == refusal("missing required `project_dir` argument")
+        assert rpc(call_text("inspect_deliverable", "{\"project_dir\":\"/p\"}"), none) == refusal("missing required string argument `deliverable_id`")
+        assert rpc(call_text("restore_snapshot", "{\"project_dir\":\"/p\",\"snapshot_id\":null}"), none) == refusal("argument `snapshot_id` must be a string")
+        assert rpc(call_text("dispatch_transaction", "{\"project_dir\":\"/p\"}"), none) == refusal("dispatch_transaction requires object `transaction`")
+        assert rpc(call_text("dispatch_transaction", "{\"project_dir\":\"/p\",\"transaction\":{\"label\":\"x\",\"commands\":[]}}"), none)
+            == refusal("AgentHost rejected operation: transaction must contain at least one command")
+        assert rpc(call_text("dispatch_transaction", "{\"project_dir\":\"/p\",\"transaction\":{\"label\":\"x\"}}"), none)
+            == refusal("invalid transaction: missing field `commands`")
+        assert rpc(call_text("run_media_tool", "{\"project_dir\":\"/p\",\"tool_name\":\"list_media\",\"args\":[]}"), none) == refusal("argument `args` must be a JSON object")
+        assert rpc(call_text("describe_commands", "{\"filter\":1}"), none) == refusal("argument `filter` must be a string")
+        assert rpc(call_text("undo", "{\"project_dir\":\"/a/../b\"}"), none) == refusal("path traversal or symlink escape rejected: /a/../b")
+        // What Blood does not do yet goes on as it was asked, with whatever is wrong with it.
+        assert rpc(call_text("render_frame", "{\"project_dir\":\"/nowhere/p\",\"x\":1}"), none) == "rust /nowhere/p"
+        assert rpc(call_text("list_projects", "null"), none) == "rust "
+        assert rpc(call_text("run_media_tool", "{\"project_dir\":\"/nowhere/p\",\"tool_name\":\"image_gen\"}"), none) == "rust /nowhere/p"
+    }
+}
+
+fn described(args: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let answer = rpc(call_text("describe_commands", args), .Owner)
+    content_of("${answer[4..]}")?
+}
+
+test "commands are described with and without a filter" {
+    provide { Machine } {
+        assert described("{}")? == zonda.data.command_schema(.None)
+        assert described("{\"filter\":\"layer\"}")? == zonda.data.command_schema(.Some("layer"))
+    }
+}
+
+test "an agent reaches its own project and no other" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_scope_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let own = std.path.join(root, "own")
+        let other = std.path.join(root, "own-other")
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.symlink(other, std.path.join(own, "out"))?
+        std.sys.Fs.symlink(own, std.path.join(root, "same"))?
+        let agent = Caller.Agent { project: own.clone() }
+        assert agent.project(.None)? == own
+        assert agent.project(.Some("${root}/same"))? == own
+        assert rpc(call_text("undo", "{}"), agent) == "queued ${own}"
+        assert rpc(call_text("render_frame", "{}"), agent) == "rust ${own}"
+        let strict = "MCP session token is scoped strictly to its bound Project directory"
+        assert rpc(call_text("undo", "{\"project_dir\":${quoted(other)}}"), agent) == refusal(strict)
+        assert rpc(call_text("describe_commands", "{\"project_dir\":${quoted(other)}}"), agent) == refusal(strict)
+        assert rpc(call_text("undo", "{\"project_dir\":\"${own}/../own-other\"}"), agent).contains("path traversal")
+        assert rpc(call_text("undo", "{\"project_dir\":\"${root}/gone\"}"), agent) == refusal("invalid project_dir `${root}/gone`: No such file or directory (os error 2)")
+
+        std.sys.write_text(std.path.join(own, "a.mp4"), "a")?
+        std.sys.write_text(std.path.join(other, "b.mp4"), "b")?
+        check_media_path(agent, "${own}/a.mp4", "source_path")?
+        check_media_path(.Owner, "relative/../x", "source_path")?
+        for path in ["${other}/b.mp4", "${own}/out/b.mp4"] {
+            assert (try check_media_path(agent, path, "source_path")) is .Err(Failure { message: "MCP session token cannot access media outside its bound Project directory via `source_path`" })
+        }
+        assert (try check_media_path(agent, "a.mp4", "source_path")) is .Err(Failure { message: "session-scoped MCP token requires absolute `source_path` inside its bound Project directory" })
+        assert (try check_media_path(agent, "${own}/none", "source_path")) is .Err(Failure { message: m }) && m == "invalid `source_path` `${own}/none`: No such file or directory (os error 2)"
+        assert (try check_media_path(agent, "${own}/../x", "source_path")).is_err()
+    }
+}
+
+test "fractions of a project are widened like in Rust, and foreign values are not" {
+    assert as_value("{\"b\":0.3,\"a\":[1.0,2,-0.0,1e-7],\"ext\":{\"z\":0.3,\"a\":{\"old_value\":0.1}}}", true)
+        == "{\"a\":[1.0,2,-0.0,1.0000000116860974e-7],\"b\":0.30000001192092896,\"ext\":{\"a\":{\"old_value\":0.1},\"z\":0.3}}"
+    assert as_value("{\"op\":\"project_ext_updated\",\"old_value\":0.1,\"new_value\":{\"x\":0.3}}", true) == "{\"new_value\":{\"x\":0.3},\"old_value\":0.1,\"op\":\"project_ext_updated\"}"
+    assert as_value("{\"op\":\"layer_updated\",\"old_value\":0.1}", true) == "{\"old_value\":0.10000000149011612,\"op\":\"layer_updated\"}"
+    assert as_value("{\"b\":0.3}", false) == "{\"b\":0.3}"
+}
+
+test "tools look at a project, edit it, and go through its history" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_tools_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "tools")?
+        let d = desk_for(folder)?
+        let (seen, _) = d.called("inspect_project", "{}")?
+        assert seen.starts_with("{\"can_redo\":false,\"can_undo\":false,\"copy_docs\":[],\"project\":{\"compositions\":{")
+        assert seen.ends_with(",\"project_dir\":${quoted(folder)},\"revision\":0}")
+
+        let (diff, change) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT}}")?
+        // The bare diff, unlike the answers of the history tools.
+        assert diff.starts_with("{\"base_revision\":0,") && diff.contains("\"clip-b\"") && !diff.contains("project_dir")
+        assert change is .Some(c) && c.base == 0 && c.revision == 1 && c.event.starts_with("{\"type\":\"diff\",")
+        assert d.news.wrote
+        let (undone, change2) = d.called("undo", "{}")?
+        assert undone.contains("\"project_dir\":${quoted(folder)}") && undone.contains("\"revision\":2}") && change2 is .Some(_)
+        let (_, change3) = d.called("redo", "{}")?
+        assert change3 is .Some(c) && c.revision == 3
+        let (nothing, no_change) = d.called("redo", "{}")?
+        assert nothing == "refused: [{\"text\":\"AgentHost rejected operation: nothing to redo\",\"type\":\"text\"}]" && no_change is .None
+        let (missing, _) = d.called("dispatch_transaction", "{\"transaction\":${SPLIT.replace("clip-a", "clip-z").replace("clip-b", "clip-c")}}")?
+        assert missing == "refused: [{\"text\":\"AgentHost resource not found: clip `clip-z` not found\",\"type\":\"text\"}]"
+
+        let (taken, _) = d.called("create_snapshot", "{}")?
+        assert taken.contains("\"kind\":\"named\"") && taken.contains("\"label\":\"MCP snapshot (rev 3)\"")
+        let (named, _) = d.called("create_snapshot", "{\"label\":\"agent checkpoint\"}")?
+        assert named.contains("\"label\":\"agent checkpoint\"")
+        let (blank, _) = d.called("create_snapshot", "{\"label\":\"  \"}")?
+        assert blank.contains("name cannot be empty or whitespace")
+        let (listed, _) = d.called("list_snapshots", "{}")?
+        assert listed.starts_with("{\"project_dir\":${quoted(folder)},\"snapshots\":[{") && listed.split("\"snapshot_id\":").len() == 3
+        let (gone, _) = d.called("restore_snapshot", "{\"snapshot_id\":\"snap-000099\"}")?
+        assert gone.starts_with("refused: ") && gone.contains("snap-000099")
+        let (unknown, _) = d.called("inspect_deliverable", "{\"deliverable_id\":\"d\"}")?
+        assert unknown.contains("AgentHost resource not found: deliverable `d` not found")
+    }
+}
+
+test "tools show Copy Docs, transcripts and media, and stay inside the project" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_files_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "files")?
+        let d = desk_for(folder)?
+        let (none, _) = d.called("inspect_transcript", "{}")?
+        assert none == "{\"project_dir\":${quoted(folder)},\"transcripts\":[]}"
+        for sub in ["docs", "assets/transcripts"] { std.sys.Fs.make_dir_all(std.path.join(folder, sub))? }
+        std.sys.write_text(std.path.join(folder, "docs/b.md"), "# é")?
+        std.sys.write_text(std.path.join(folder, "docs/a.md"), "a")?
+        std.sys.write_text(std.path.join(folder, "assets/transcripts/m.srt"), "hi")?
+        std.sys.write_text(std.path.join(folder, "assets/transcripts/n.v2.txt"), "ho")?
+        std.sys.write_text(std.path.join(folder, "assets/transcripts/n.png"), "no")?
+        std.sys.write_text(std.path.join(folder, "assets/m.mp4"), "abc")?
+        std.sys.write_text(std.path.join(td.path(), "secret.md"), "secret")?
+        d = desk_for(folder)?
+        let sum = zonda.doc.sha256_bytes(std.bytes.of_str("# é"))
+        let (doc, _) = d.called("inspect_copy_docs", "{\"path\":\"docs/b.md\"}")?
+        assert doc == "{\"docs\":[{\"bytes\":4,\"content\":\"# é\",\"path\":\"docs/b.md\",\"sha256\":\"${sum}\"}],\"project_dir\":${quoted(folder)}}"
+        let (docs, _) = d.called("inspect_copy_docs", "{}")?
+        assert docs.split("\"path\":").len() == 3
+        assert d.called("inspect_copy_docs", "{\"path\":\"docs/c.md\"}")?.0.contains("AgentHost resource not found: Copy Doc `docs/c.md` not found")
+        assert d.called("inspect_copy_docs", "{\"path\":\"../secret.md\"}")?.0.contains("AgentHost rejected operation: path traversal")
+
+        let (all, _) = d.called("inspect_transcript", "{}")?
+        assert all.split("\"content\":").len() == 3 && all.contains("\"media_id\":\"n.v2\"")
+        let (one, _) = d.called("inspect_transcript", "{\"media_id\":\"m\"}")?
+        assert one.split("\"content\":").len() == 2 && one.contains("\"path\":\"assets/transcripts/m.srt\"")
+        let (by_path, _) = d.called("inspect_transcript", "{\"path\":\"assets/transcripts/m.srt\"}")?
+        assert by_path.contains("\"media_id\":null")
+        assert d.called("inspect_transcript", "{\"path\":\"assets/transcripts/x.srt\"}")?.0.contains("transcript `assets/transcripts/x.srt` not found")
+        std.sys.Fs.symlink(std.path.join(td.path(), "secret.md"), std.path.join(folder, "assets/transcripts/s.md"))?
+        assert d.called("inspect_transcript", "{}")?.0.contains("path traversal or symlink escape rejected")
+
+        let (media, _) = d.called("run_media_tool", "{\"tool_name\":\"list_media\"}")?
+        assert media.contains("\"exists\":true") && media.contains("\"tool\":\"list_media\"")
+        let (checked, _) = d.called("run_media_tool", "{\"tool_name\":\"verify_media\",\"args\":{\"media_id\":\"m\"}}")?
+        assert checked.contains("\"checksum_match\":false") && checked.contains("\"verified\":false")
+        let (probed, _) = d.called("run_media_tool", "{\"tool_name\":\"probe_media\",\"args\":{\"media_id\":\"m\"}}")?
+        assert probed.contains("\"disk_bytes\":3") && probed.contains("\"size_bytes\":4096")
+        assert d.called("run_media_tool", "{\"tool_name\":\"probe_media\"}")?.0.contains("probe_media requires string `args.media_id`")
+        assert d.called("run_media_tool", "{\"tool_name\":\"verify_media\",\"args\":{\"media_id\":\"q\"}}")?.0.contains("Smart Media `q` not found")
+    }
+}
+
+test "a tool goes on to the Rust daemon when Blood cannot tell what that one is doing" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_unsure_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = timed_project(td.path(), "unsure")?
+        let d = desk_for(folder)?
+        // Nobody answers for the Rust daemon here, and this time it has to be asked.
+        let undo = ToolCall { id: "1", project: folder.clone(), work: .Undo }
+        assert (try d.use_tool(undo, true)) is .Err(EditError.NotOurs { .. })
+        assert !d.news.wrote && d.is_as_blood_left_it()
+    }
+}
+
+test "pictures for agents are kept in a real folder of the project" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_qa_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let project = std.path.join(root, "p")
+        std.sys.Fs.make_dir_all(project)?
+        assert qa_folder(project)? == "${project}/.zonda/cache/qa"
+        assert checked_folder(project, ".zonda")? == ("${project}/.zonda", false)
+        assert checked_folder(project, "new")? == ("${project}/new", true)
+        std.sys.write_text(std.path.join(project, "file"), "x")?
+        std.sys.Fs.symlink(root, std.path.join(project, "link"))?
+        std.sys.Fs.symlink(std.path.join(root, "none"), std.path.join(project, "dangling"))?
+        assert (try checked_folder(project, "file")) is .Err(.Doc(.NotADirectory { .. }))
+        for link in ["link", "dangling"] { assert (try checked_folder(project, link)) is .Err(.Doc(.PathTraversal { .. })) }
+    }
+}
+
+test "a cached picture is used only when its header fits" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_mcp_png_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let head = png_head(8_192, 4_096)
+        assert png_size(head.view_of()) == .Some((8_192, 4_096))
+        assert png_size(head.view_of()[0..23]) is .None
+        assert png_size(png_head(0, 5).view_of()) is .None
+        assert png_size(std.bytes.of_str("not a picture, but long enough")) is .None
+        let path = std.path.join(td.path(), "a.png")
+        let sizes: Vec<(u32, u32, bool)> = [(8_192, 4_096, true), (8_192, 8_192, false), (8_193, 1, false), (1, 1, true)]
+        for (w, h, good) in sizes {
+            std.sys.Fs.write(path, std.bytes.Bytes.into_vec(png_head(w, h)))?
+            assert cached_png(path, w, h) is .Some(_) == good
+            assert cached_png(path, w + 1, h) is .None
+        }
+        assert read_plain_file(path, 24) is .Some(bytes) && bytes.len() == 24
+        assert read_plain_file(path, 23) is .None
+        assert read_plain_file(td.path(), 100) is .None
+        let link = std.path.join(td.path(), "link.png")
+        std.sys.Fs.symlink(path, link)?
+        assert read_plain_file(link, 100) is .None && read_plain_file(std.path.join(td.path(), "none"), 100) is .None
+    }
+}
+
+fn png_head(width: u32, height: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+    for n in [width, height] { for shift in [24u32, 16, 8, 0] { out.push_byte(((n >> shift) & 0xff).to_u8()) } }
+    out
+}
+
+test "an id becomes part of a file name" {
+    assert qa_slug("deliv-1_A") == "deliv-1_A"
+    assert qa_slug("a/../b c") == "a____b_c"
+    assert qa_slug("é😀x") == "__x"
+    assert qa_slug("") == "deliverable"
+    assert qa_slug("x".repeat(60)).len() == 48
+}
