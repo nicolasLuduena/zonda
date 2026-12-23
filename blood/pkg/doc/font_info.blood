@@ -1,0 +1,746 @@
+// Bounded, panic-free validation of font files imported as `MediaKind.Font` Smart Media,
+// ported from `crates/zonda-doc/src/font.rs`. Table structures are read by hand.
+namespace zonda.doc
+
+/// Maximum size of a font file. Fonts are always copied into `<project>/assets/`, so they share
+/// the Smart Media copy limit.
+pub const MAX_FONT_FILE_BYTES: u64 = MAX_COPY_IMPORT_BYTES
+
+/// Maximum entries accepted in a font's table directory (real fonts stay below 40).
+priv const MAX_FONT_TABLES: u64 = 128
+
+/// The tables shaping and rasterizing need. Everything else is left out of a loaded font.
+pub const LOADED_FONT_TABLES: [str; 23] = [
+    "BASE", "CFF ", "CFF2", "GDEF", "GPOS", "GSUB", "HVAR", "MVAR", "OS/2", "STAT",
+    "avar", "cmap", "fvar", "glyf", "gvar", "head", "hhea", "hmtx", "kern", "loca",
+    "maxp", "name", "post",
+]
+
+/// Maximum variation axes and `kern` subtables. Shaping visits all of them for every glyph.
+priv const MAX_FONT_AXES: u16 = 64
+priv const MAX_KERN_SUBTABLES: u64 = 64
+
+/// Maximum axis values read to adjust one font-wide metric or one axis of a variable font.
+priv const MAX_FONT_VARIATION_WORK: u64 = 16_384
+
+/// Range the OpenType specification allows for `head.unitsPerEm`.
+priv const UNITS_PER_EM_MIN: u16 = 16
+priv const UNITS_PER_EM_MAX: u16 = 16_384
+
+/// Maximum family name length in UTF-8 bytes (`MAX_FONT_FAMILY_BYTES` in `document.rs`).
+priv const MAX_FONT_FAMILY_BYTES: u64 = 256
+
+/// Identity of a validated font file.
+@derive(Eq, Show)
+pub struct FontProbe {
+    /// Family name a text `Layer` uses to select this font.
+    pub family_name: str
+    pub size_bytes: u64
+    /// Lowercase 64-character SHA-256 hex digest of the probed bytes.
+    pub sha256: str
+}
+
+/// Text that did not render in the family its style asked for.
+@derive(Eq, Show)
+pub struct FontFallback {
+    /// Family name exactly as written in the style.
+    pub requested: str
+    /// Family name of the face used instead.
+    pub resolved: str
+}
+
+/// Whether text that names an imported font's family is drawn with that font.
+@derive(Copy, Eq, Show)
+pub enum FontUsage {
+    Used
+    /// Another font of the same family comes first, so this one draws at most the characters
+    /// that the other lacks.
+    Shadowed
+    /// The font file could not be loaded, or the fonts of the Project are too many or too large.
+    NotLoaded
+}
+
+pub fn FontUsage.as_str(u: FontUsage) -> str {
+    match u {
+        .Used => "used",
+        .Shadowed => "shadowed",
+        .NotLoaded => "not_loaded",
+    }
+}
+
+/// What a text style can do with an imported font.
+@derive(Eq, Show)
+pub struct ImportedFont {
+    /// Family name a text style uses to select the font.
+    pub family_name: str
+    pub usage: FontUsage
+    /// Media ids of the imported fonts that text used first, until this one was imported.
+    pub replaces: Vec<str>
+}
+
+/// Layout box of measured text, what it paints, and the fallback it needed, if any.
+@derive(Show)
+pub struct TextMeasurement {
+    /// `[width, height]` of the layout box in canvas pixels.
+    pub size: [f32; 2]
+    /// `[left, top, right, bottom]` in canvas pixels from the top left corner of the layout box.
+    pub visual_bounds: [f32; 4]
+    pub font_fallback: Option<FontFallback>
+}
+
+pub fn TextMeasurement.from(size: [f32; 2]) -> TextMeasurement {
+    let width = size[0]
+    let height = size[1]
+    TextMeasurement {
+        size: size,
+        visual_bounds: [0.0f32, 0.0f32, width, height],
+        font_fallback: .None,
+    }
+}
+
+priv fn ascii_lower_font(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn eq_ascii_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_font(a.byte(i)) != ascii_lower_font(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn font_path_extension(path: str) -> Option<str> {
+    let .Some(name) = file_name_of(path) else { return .None }
+    let last_dot: Option<u64> = .None
+    let n = name.len()
+    let i: u64 = 0
+    while i < n {
+        if name.byte(i) == '.' { last_dot = .Some(i) }
+        i += 1
+    }
+    let .Some(at) = last_dot else { return .None }
+    if at == 0 { return .None }
+    .Some("${name[at + 1..n]}")
+}
+
+priv fn sfnt_or_container_magic(bytes: [u8]) -> bool {
+    bytes_start_with(bytes, [0x00u8, 0x01u8, 0x00u8, 0x00u8])
+        || bytes_start_with(bytes, [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
+        || bytes_start_with(bytes, [0x74u8, 0x72u8, 0x75u8, 0x65u8])
+        || bytes_start_with(bytes, [0x74u8, 0x74u8, 0x63u8, 0x66u8])
+        || bytes_start_with(bytes, [0x77u8, 0x4Fu8, 0x46u8, 0x46u8])
+        || bytes_start_with(bytes, [0x77u8, 0x4Fu8, 0x46u8, 0x32u8])
+}
+
+/// Returns `true` when a file claims to be a font, by extension or by leading bytes.
+pub fn is_font_candidate(path: str, leading_bytes: [u8]) -> bool {
+    let has_font_extension = match font_path_extension(path) {
+        .Some(ext) => eq_ascii_ci(ext, "ttf")
+            || eq_ascii_ci(ext, "otf")
+            || eq_ascii_ci(ext, "ttc")
+            || eq_ascii_ci(ext, "otc")
+            || eq_ascii_ci(ext, "woff")
+            || eq_ascii_ci(ext, "woff2"),
+        .None => false,
+    }
+    has_font_extension || sfnt_or_container_magic(leading_bytes)
+}
+
+/// Reads a font file into memory, checking that it is a regular file of `1..=MAX_FONT_FILE_BYTES`
+/// bytes (and exactly `expected_size` bytes when given) before reading any of it.
+pub fn read_font_file(path: str, expected_size: Option<u64>) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let .Some((fd, metadata)) = open_regular_file(path)? else {
+        fail .InvalidFont { reason: "font must be a regular file" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let size_bytes = metadata.len
+    if size_bytes == 0 {
+        fail .InvalidFont { reason: "font file is empty" }
+    }
+    if size_bytes > MAX_FONT_FILE_BYTES {
+        fail .AssetTooLarge { actual: size_bytes, max: MAX_FONT_FILE_BYTES }
+    }
+    match expected_size {
+        .Some(expected) => {
+            if expected != size_bytes {
+                fail .InvalidFont { reason: "font file size differs from its Smart Media record" }
+            }
+        },
+        .None => {},
+    }
+    let bytes = read_fd_at_most(fd, size_bytes, path)?
+    if bytes.len() != size_bytes {
+        fail .InvalidFont { reason: "font file changed while it was read" }
+    }
+    bytes
+}
+
+/// Reads and validates a font file without mutating it.
+pub fn probe_font_file(path: str) -> FontProbe needs { std.sys.Fs } fails { DocError } {
+    let bytes = read_font_file(path, .None)?
+    let family_name = font_family_name(bytes)?
+    FontProbe {
+        family_name,
+        size_bytes: bytes.len(),
+        sha256: sha256_bytes(bytes),
+    }
+}
+
+/// Whether the four bytes at `at` are the ASCII table tag.
+priv fn table_tag_matches(bytes: [u8], at: u64, tag: str) -> bool {
+    if at > bytes.len() || bytes.len() - at < 4 || tag.len() != 4 { return false }
+    for i in 0..4 {
+        if bytes[at + i] != tag.byte(i) { return false }
+    }
+    true
+}
+
+/// Byte range of the first table with `tag`, as `FontRef::table_data` resolves it.
+/// A table whose offset is zero is null and not present.
+priv fn font_table_range(bytes: [u8], tag: str) -> Option<(u64, u64)> {
+    if bytes.len() < 12 { return .None }
+    let .Some(num_tables) = read_be_u16(bytes, 4) else { return .None }
+    let num = num_tables.to_u64()
+    if 12 + num * 16 > bytes.len() { return .None }
+    let i: u64 = 0
+    while i < num {
+        let rec = 12 + i * 16
+        if table_tag_matches(bytes, rec, tag) {
+            let .Some(offset_u32) = read_be_u32(bytes, rec + 8) else { return .None }
+            let .Some(length_u32) = read_be_u32(bytes, rec + 12) else { return .None }
+            if offset_u32 == 0 { return .None }
+            let start = offset_u32.to_u64()
+            let length = length_u32.to_u64()
+            if start > bytes.len() || bytes.len() - start < length { return .None }
+            return .Some((start, length))
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn font_has_table(bytes: [u8], tag: str) -> bool {
+    font_table_range(bytes, tag) is .Some(_)
+}
+
+/// Validates the structure of a TrueType or OpenType font and returns its family name.
+pub fn font_family_name(bytes: [u8]) -> str fails { DocError } {
+    if !(bytes_start_with(bytes, [0x00u8, 0x01u8, 0x00u8, 0x00u8])
+        || bytes_start_with(bytes, [0x4Fu8, 0x54u8, 0x54u8, 0x4Fu8])
+        || bytes_start_with(bytes, [0x74u8, 0x72u8, 0x75u8, 0x65u8]))
+    {
+        fail .InvalidFont { reason: "only TrueType and OpenType fonts are supported" }
+    }
+    if bytes.len() < 12 {
+        fail .InvalidFont { reason: "table directory is malformed" }
+    }
+    let .Some(num_tables) = read_be_u16(bytes, 4) else {
+        fail .InvalidFont { reason: "table directory is malformed" }
+    }
+    let num = num_tables.to_u64()
+    let directory_end = 12 + num * 16
+    if directory_end <= bytes.len() {
+        if num > MAX_FONT_TABLES {
+            fail .InvalidFont { reason: "table directory has too many tables" }
+        }
+        let i: u64 = 0
+        while i < num {
+            let rec = 12 + i * 16
+            let .Some(offset_u32) = read_be_u32(bytes, rec + 8) else {
+                fail .InvalidFont { reason: "table directory is malformed" }
+            }
+            let .Some(length_u32) = read_be_u32(bytes, rec + 12) else {
+                fail .InvalidFont { reason: "table directory is malformed" }
+            }
+            let end = offset_u32.to_u64() + length_u32.to_u64()
+            if end > bytes.len() {
+                fail .InvalidFont { reason: "table lies outside the file" }
+            }
+            i += 1
+        }
+    }
+
+    // Loading a font copies each of these tables, so tables that share data must not add up to more
+    // than the file.
+    let loaded_bytes: u64 = 0
+    for tag in LOADED_FONT_TABLES {
+        if font_table_range(bytes, tag) is .Some((_start, length)) {
+            loaded_bytes += length
+        }
+    }
+    if loaded_bytes > bytes.len() {
+        fail .InvalidFont { reason: "tables overlap" }
+    }
+
+    let has_glyf = font_has_table(bytes, "glyf")
+    let has_loca = font_has_table(bytes, "loca")
+    if !((has_glyf && has_loca) || font_has_table(bytes, "CFF ") || font_has_table(bytes, "CFF2")) {
+        fail .InvalidFont { reason: "font has no scalable outlines" }
+    }
+
+    let .Some((head_start, head_len)) = font_table_range(bytes, "head") else {
+        fail .InvalidFont { reason: "missing `head` table" }
+    }
+    if head_len < 54 {
+        fail .InvalidFont { reason: "missing `head` table" }
+    }
+    let .Some(units_per_em) = read_be_u16(bytes, head_start + 18) else {
+        fail .InvalidFont { reason: "missing `head` table" }
+    }
+    if units_per_em < UNITS_PER_EM_MIN || units_per_em > UNITS_PER_EM_MAX {
+        fail .InvalidFont { reason: "units per em is out of range" }
+    }
+
+    let .Some((maxp_start, maxp_len)) = font_table_range(bytes, "maxp") else {
+        fail .InvalidFont { reason: "missing `maxp` table" }
+    }
+    if maxp_len < 6 {
+        fail .InvalidFont { reason: "missing `maxp` table" }
+    }
+    let .Some(num_glyphs) = read_be_u16(bytes, maxp_start + 4) else {
+        fail .InvalidFont { reason: "missing `maxp` table" }
+    }
+    if num_glyphs == 0 {
+        fail .InvalidFont { reason: "font has no glyphs" }
+    }
+
+    let .Some((_hhea_start, hhea_len)) = font_table_range(bytes, "hhea") else {
+        fail .InvalidFont { reason: "missing `hhea` table" }
+    }
+    if hhea_len < 36 {
+        fail .InvalidFont { reason: "missing `hhea` table" }
+    }
+    if !font_has_table(bytes, "hmtx") {
+        fail .InvalidFont { reason: "missing `hmtx` table" }
+    }
+
+    let has_cmap = match font_table_range(bytes, "cmap") {
+        .Some((cmap_start, cmap_len)) => {
+            cmap_len >= 4 && cmap_best_subtable_exists(bytes, cmap_start, cmap_len)
+        },
+        .None => false,
+    }
+    if !has_cmap {
+        fail .InvalidFont { reason: "missing Unicode character map" }
+    }
+
+    match font_table_range(bytes, "fvar") {
+        .Some((fvar_start, fvar_len)) => {
+            if fvar_len >= 16 {
+                let .Some(axis_count) = read_be_u16(bytes, fvar_start + 8) else {
+                    fail .InvalidFont { reason: "table directory is malformed" }
+                }
+                if axis_count > MAX_FONT_AXES {
+                    fail .InvalidFont { reason: "font has too many variation axes" }
+                }
+            }
+        },
+        .None => {},
+    }
+    match font_table_range(bytes, "kern") {
+        .Some((kern_start, kern_len)) => {
+            if kern_too_many_subtables(bytes, kern_start, kern_len) {
+                fail .InvalidFont { reason: "font has too many kerning tables" }
+            }
+        },
+        .None => {},
+    }
+
+    // Both tables apply to the whole font, and `avar` has a store from version 2 on.
+    match mvar_store_range(bytes) {
+        .Some((store_start, store_len)) => {
+            if variation_work(bytes, store_start, store_len) > MAX_FONT_VARIATION_WORK {
+                fail .InvalidFont { reason: "font has too many variation regions" }
+            }
+        },
+        .None => {},
+    }
+    match avar_store_range(bytes) {
+        .Some((store_start, store_len)) => {
+            if variation_work(bytes, store_start, store_len) > MAX_FONT_VARIATION_WORK {
+                fail .InvalidFont { reason: "font has too many variation regions" }
+            }
+        },
+        .None => {},
+    }
+
+    let .Some((name_start, name_len)) = font_table_range(bytes, "name") else {
+        fail .InvalidFont { reason: "missing `name` table" }
+    }
+    if name_len < 6 {
+        fail .InvalidFont { reason: "missing `name` table" }
+    }
+    if usable_name(bytes, name_start, name_len, 16u16) is .Some(typographic) {
+        return typographic
+    }
+    if usable_name(bytes, name_start, name_len, 1u16) is .Some(family) {
+        return family
+    }
+    fail .InvalidFont { reason: "font has no usable family name" }
+}
+
+const CMAP_SEARCH_PLATFORMS: [u16; 10] = [3, 3, 0, 0, 3, 0, 0, 0, 0, 1]
+const CMAP_SEARCH_ENCODINGS: [u16; 10] = [0, 10, 6, 4, 1, 3, 2, 1, 0, 0]
+
+/// Cmap subtable formats `best_subtable` accepts (0, 4, 6, 10, 12, 13), with their minimum byte
+/// lengths as read by `read-fonts`.
+priv fn cmap_format_min_len(fmt: u16) -> Option<u64> {
+    match fmt {
+        0 => .Some(262),
+        4 => .Some(16),
+        6 => .Some(10),
+        10 => .Some(20),
+        12 => .Some(16),
+        13 => .Some(16),
+        _ => .None,
+    }
+}
+
+/// Finds a matching encoding record whose subtable parses to an accepted format.
+priv fn cmap_find_encoding(
+    bytes: [u8],
+    table_start: u64,
+    table_len: u64,
+    num_tables: u64,
+    platform: u16,
+    encoding: u16,
+) -> bool {
+    let i: u64 = 0
+    while i < num_tables {
+        let rec = table_start + 4 + i * 8
+        let .Some(p) = read_be_u16(bytes, rec) else { return false }
+        let .Some(e) = read_be_u16(bytes, rec + 2) else { return false }
+        if p == platform && e == encoding {
+            if read_be_u32(bytes, rec + 4) is .Some(offset_u32) && offset_u32 != 0 {
+                let off = offset_u32.to_u64()
+                if off <= table_len && table_len - off >= 2 {
+                    let sub_start = table_start + off
+                    let sub_len = table_len - off
+                    if read_be_u16(bytes, sub_start) is .Some(fmt) {
+                        if cmap_format_min_len(fmt) is .Some(min_len) && sub_len >= min_len {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn cmap_best_subtable_exists(bytes: [u8], table_start: u64, table_len: u64) -> bool {
+    if table_len < 4 { return false }
+    let .Some(num_tables_u16) = read_be_u16(bytes, table_start + 2) else { return false }
+    let num_tables = num_tables_u16.to_u64()
+    if 4 + num_tables * 8 > table_len { return false }
+    for i in 0..10 {
+        if cmap_find_encoding(
+            bytes,
+            table_start,
+            table_len,
+            num_tables,
+            CMAP_SEARCH_PLATFORMS[i],
+            CMAP_SEARCH_ENCODINGS[i],
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the `kern` table yields 65 or more subtables.
+priv fn kern_too_many_subtables(bytes: [u8], start: u64, len: u64) -> bool {
+    if len < 2 { return false }
+    let .Some(first) = read_be_u16(bytes, start) else { return false }
+    let is_aat = first != 0
+    let n_tables: u64 = 0
+    let sub_start: u64 = 0
+    let sub_len: u64 = 0
+    if is_aat {
+        if len < 8 { return false }
+        let .Some(n) = read_be_u32(bytes, start + 4) else { return false }
+        n_tables = n.to_u64()
+        sub_start = start + 8
+        sub_len = len - 8
+    } else {
+        if len < 4 { return false }
+        let .Some(n) = read_be_u16(bytes, start + 2) else { return false }
+        n_tables = n.to_u64()
+        sub_start = start + 4
+        sub_len = len - 4
+    }
+    let pos: u64 = 0
+    let count: u64 = 0
+    while n_tables > 0 && pos < sub_len {
+        n_tables -= 1
+        let chunk_len: u64 = 0
+        if is_aat {
+            let .Some(l) = read_be_u32(bytes, sub_start + pos) else { break }
+            chunk_len = l.to_u64()
+        } else if n_tables == 0 {
+            chunk_len = sub_len - pos
+        } else {
+            let .Some(l) = read_be_u16(bytes, sub_start + pos + 2) else { break }
+            chunk_len = l.to_u64()
+        }
+        if chunk_len == 0 || chunk_len > sub_len - pos { break }
+        count += 1
+        if count > MAX_KERN_SUBTABLES { return true }
+        pos += chunk_len
+    }
+    false
+}
+
+/// Byte range of the ItemVariationStore referenced by `MVAR`, if it parses.
+priv fn mvar_store_range(bytes: [u8]) -> Option<(u64, u64)> {
+    let .Some((start, len)) = font_table_range(bytes, "MVAR") else { return .None }
+    if len < 12 { return .None }
+    let .Some(offset_u16) = read_be_u16(bytes, start + 10) else { return .None }
+    if offset_u16 == 0 { return .None }
+    let off = offset_u16.to_u64()
+    if off > len { return .None }
+    let store_len = len - off
+    if store_len < 8 { return .None }
+    .Some((start + off, store_len))
+}
+
+/// Byte range of the ItemVariationStore referenced by version-2 `avar`, if it parses.
+priv fn avar_store_range(bytes: [u8]) -> Option<(u64, u64)> {
+    let .Some((start, len)) = font_table_range(bytes, "avar") else { return .None }
+    if len < 8 { return .None }
+    let .Some(major) = read_be_u16(bytes, start) else { return .None }
+    if major != 2 { return .None }
+    let .Some(axis_count) = read_be_u16(bytes, start + 6) else { return .None }
+    let seg_len = segment_maps_total_len(bytes, start + 8, len - 8, axis_count) ?? 0u64
+    let off_pos = start + 8 + seg_len + 4
+    let .Some(offset_u32) = read_be_u32(bytes, off_pos) else { return .None }
+    if offset_u32 == 0 { return .None }
+    let off = offset_u32.to_u64()
+    if off > len { return .None }
+    let store_len = len - off
+    if store_len < 8 { return .None }
+    .Some((start + off, store_len))
+}
+
+priv fn segment_maps_total_len(
+    bytes: [u8],
+    base: u64,
+    available: u64,
+    axis_count: u16,
+) -> Option<u64> {
+    let pos: u64 = 0
+    let i: u16 = 0
+    while i < axis_count {
+        let .Some(count) = read_be_u16(bytes, base + pos) else { return .None }
+        let step = count.to_u64() * 4 + 2
+        pos += step
+        i += 1
+    }
+    .Some(pos)
+}
+
+/// Axis values read by the most expensive adjustment in `store`: every axis of every region.
+priv fn variation_work(bytes: [u8], store_start: u64, store_len: u64) -> u64 {
+    if store_len < 8 { return 0 }
+    let axes: u64 = 0
+    if read_be_u32(bytes, store_start + 2) is .Some(region_offset_u32) && region_offset_u32 != 0 {
+        let off = region_offset_u32.to_u64()
+        if off <= store_len && store_len - off >= 4 {
+            if read_be_u16(bytes, store_start + off) is .Some(count) {
+                axes = count.to_u64()
+            }
+        }
+    }
+    let .Some(data_count_u16) = read_be_u16(bytes, store_start + 6) else { return 0 }
+    let data_count = data_count_u16.to_u64()
+    if data_count == 0 || 8 + data_count * 4 > store_len { return 0 }
+    let work: u64 = 0
+    let i: u64 = 0
+    while i < data_count {
+        let .Some(offset_u32) = read_be_u32(bytes, store_start + 8 + i * 4) else { break }
+        i += 1
+        if offset_u32 == 0 { continue }
+        let off = offset_u32.to_u64()
+        if off > store_len { continue }
+        let sub_len = store_len - off
+        if sub_len < 6 { continue }
+        let .Some(region_count) = read_be_u16(bytes, store_start + off + 4) else { continue }
+        let w = region_count.to_u64().saturating_mul(axes)
+        if w > work { work = w }
+    }
+    work
+}
+
+priv fn is_joiner_cp(cp: u32) -> bool {
+    cp == 0x200C || cp == 0x200D
+}
+
+/// Characters that hide or reorder the text around them, so two different names could look alike.
+priv fn is_invisible_cp(cp: u32) -> bool {
+    cp == 0x00AD
+        || cp == 0x034F
+        || cp == 0x061C
+        || (cp >= 0x115F && cp <= 0x1160)
+        || (cp >= 0x180B && cp <= 0x180F)
+        || cp == 0x200B
+        || cp == 0x200E
+        || cp == 0x200F
+        || (cp >= 0x2028 && cp <= 0x202E)
+        || (cp >= 0x2060 && cp <= 0x206F)
+        || cp == 0x3164
+        || (cp >= 0xFE00 && cp <= 0xFE0F)
+        || cp == 0xFEFF
+        || cp == 0xFFA0
+        || (cp >= 0xE0000 && cp <= 0xE01EF)
+}
+
+priv const MAC_ROMAN_DECODE: [u16; 128] = [
+    196, 197, 199, 201, 209, 214, 220, 225, 224, 226, 228, 227, 229, 231, 233,
+    232, 234, 235, 237, 236, 238, 239, 241, 243, 242, 244, 246, 245, 250, 249,
+    251, 252, 8224, 176, 162, 163, 167, 8226, 182, 223, 174, 169, 8482, 180,
+    168, 8800, 198, 216, 8734, 177, 8804, 8805, 165, 181, 8706, 8721, 8719,
+    960, 8747, 170, 186, 937, 230, 248, 191, 161, 172, 8730, 402, 8776, 8710,
+    171, 187, 8230, 160, 192, 195, 213, 338, 339, 8211, 8212, 8220, 8221, 8216,
+    8217, 247, 9674, 255, 376, 8260, 8364, 8249, 8250, 64257, 64258, 8225, 183,
+    8218, 8222, 8240, 194, 202, 193, 203, 200, 205, 206, 207, 204, 211, 212,
+    63743, 210, 218, 219, 217, 305, 710, 732, 175, 728, 729, 730, 184, 733,
+    731, 711,
+]
+
+/// Decodes the record bytes as `read_fonts::tables::name::NameString` does, taking at most 257
+/// Unicode scalars.
+priv fn decode_font_name(data: [u8], platform: u16, encoding: u16) -> str {
+    let utf16 = platform == 0u16
+        || (platform == 3u16 && (encoding == 0u16 || encoding == 1u16 || encoding == 10u16))
+    let mac_roman = platform == 1u16 && encoding == 0u16
+    let out: str = ""
+    let n = data.len()
+    let count: u64 = 0
+    let pos: u64 = 0
+    if utf16 {
+        while count < 257 && pos + 2 <= n {
+            let c1 = (data[pos].to_u32() << 8) | data[pos + 1].to_u32()
+            pos += 2
+            let raw: u32 = 0
+            if c1 >= 0xD800 && c1 < 0xDC00 {
+                if pos + 2 > n {
+                    raw = 0xFFFD
+                } else {
+                    let c2 = (data[pos].to_u32() << 8) | data[pos + 1].to_u32()
+                    if c2 < 0xDC00 || c2 > 0xDFFF {
+                        raw = 0xFFFD
+                    } else {
+                        pos += 2
+                        raw = ((c1 & 0x3FF) << 10) + (c2 & 0x3FF) + 0x10000
+                    }
+                }
+            } else {
+                raw = c1
+            }
+            let cp = if (raw >= 0xD800 && raw <= 0xDFFF) || raw > 0x10FFFF {
+                0xFFFDu32
+            } else {
+                raw
+            }
+            out.push(std.text.from_scalar(cp))
+            count += 1
+        }
+    } else if mac_roman {
+        while count < 257 && pos < n {
+            let b = data[pos]
+            pos += 1
+            let cp = if b < 128u8 {
+                b.to_u32()
+            } else {
+                MAC_ROMAN_DECODE[(b - 128u8).to_u64()].to_u32()
+            }
+            out.push(std.text.from_scalar(cp))
+            count += 1
+        }
+    }
+    out
+}
+
+/// Trims Unicode `White_Space` scalars like Rust's `str::trim` (unlike `std.text.trim`,
+/// which trims ASCII whitespace only).
+priv fn trim_unicode_whitespace(s: str) -> str {
+    let n = s.len()
+    let start: u64 = n
+    let end: u64 = 0
+    let seen = false
+    let at: u64 = 0
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        let cp: u32 = d.c
+        if !is_unicode_whitespace(cp) {
+            if !seen {
+                start = at
+                seen = true
+            }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    if !seen { return "" }
+    "${s[start..end]}"
+}
+
+/// Picks the English (else the first) record for `id` that can be typed as a text style family.
+priv fn usable_name(
+    bytes: [u8],
+    table_start: u64,
+    table_len: u64,
+    id: u16,
+) -> Option<str> {
+    if table_len < 6 { return .None }
+    let .Some(count_u16) = read_be_u16(bytes, table_start + 2) else { return .None }
+    let .Some(storage_offset_u16) = read_be_u16(bytes, table_start + 4) else { return .None }
+    let count = count_u16.to_u64()
+    if 6 + count * 12 > table_len { return .None }
+    let storage_off = storage_offset_u16.to_u64()
+    if storage_off > table_len { return .None }
+    let storage_len = table_len - storage_off
+    let best: Option<str> = .None
+    let best_rank: i32 = -1
+    let i: u64 = 0
+    while i < count {
+        let rec = table_start + 6 + i * 12
+        let .Some(platform) = read_be_u16(bytes, rec) else { return best }
+        let .Some(encoding) = read_be_u16(bytes, rec + 2) else { return best }
+        let .Some(language) = read_be_u16(bytes, rec + 4) else { return best }
+        let .Some(name_id) = read_be_u16(bytes, rec + 6) else { return best }
+        let .Some(length) = read_be_u16(bytes, rec + 8) else { return best }
+        let .Some(string_offset) = read_be_u16(bytes, rec + 10) else { return best }
+        i += 1
+        if name_id != id { continue }
+        let rank: i32 = if language == 0x0409u16 {
+            2
+        } else if language == 0u16 {
+            1
+        } else {
+            0
+        }
+        if best is .Some(_) && best_rank >= rank { continue }
+        let start = string_offset.to_u64()
+        let end = start + length.to_u64()
+        if end > storage_len { continue }
+        let data_start = table_start + storage_off + start
+        let data_end = table_start + storage_off + end
+        let decoded = decode_font_name(bytes[data_start..data_end], platform, encoding)
+        let trimmed: str = trim_unicode_whitespace(decoded)
+        if trimmed.is_empty() || trimmed.len() > MAX_FONT_FAMILY_BYTES { continue }
+        let ok: bool = for cp in trimmed.chars() {
+            if is_control(cp) || is_invisible_cp(cp) || cp == 0xFFFDu32 { break false }
+        } else { true }
+        if !ok { continue }
+        let all_joiners: bool = for cp in trimmed.chars() {
+            if !is_joiner_cp(cp) { break false }
+        } else { true }
+        if all_joiners { continue }
+        best = .Some(trimmed.clone())
+        best_rank = rank
+    }
+    best
+}

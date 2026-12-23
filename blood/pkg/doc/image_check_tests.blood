@@ -1,0 +1,241 @@
+// Tests for complete-image structure validation, translated from
+// `crates/zonda-doc/tests/image_structure_edge_cases.rs` and the unit tests of
+// `crates/zonda-doc/src/media.rs`.
+namespace zonda.doc
+
+priv fn put_u32_le_vec(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = (x & 0xFFu32).to_u8()
+    v[at + 1] = ((x >> 8) & 0xFFu32).to_u8()
+    v[at + 2] = ((x >> 16) & 0xFFu32).to_u8()
+    v[at + 3] = ((x >> 24) & 0xFFu32).to_u8()
+}
+
+priv fn put_u16_le_vec(mut v: Vec<u8>, at: u64, x: u16) {
+    v[at] = (x & 0xFFu16).to_u8()
+    v[at + 1] = ((x >> 8) & 0xFFu16).to_u8()
+}
+
+priv fn put_u16_be_vec(mut v: Vec<u8>, at: u64, x: u16) {
+    v[at] = ((x >> 8) & 0xFFu16).to_u8()
+    v[at + 1] = (x & 0xFFu16).to_u8()
+}
+
+priv fn put_i32_le_vec(mut v: Vec<u8>, at: u64, x: i32) {
+    let wide = x.to_i64()
+    let bits: u32 = if wide < 0 {
+        (wide + 4_294_967_296i64).to_u32()
+    } else {
+        wide.to_u32()
+    }
+    put_u32_le_vec(mut v, at, bits)
+}
+
+priv fn assert_probe_refused(source: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_bytes_file(source, bytes)?
+    let res = try probe_image_file(source)
+    assert res is .Err(.InvalidImage { .. })
+}
+
+priv fn concat_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(a)
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A 6x3 BMP with two colours. `declared` is the pixel data size that its header claims.
+priv fn rle_bmp(compression: u8, runs: [u8], declared: u32) -> Vec<u8> {
+    let bpp: u8 = if compression == 2u8 { 4u8 } else { 8u8 }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x42u8, 0x4Du8])
+    b.push_u32_le(62u32 + runs.len().to_u32())
+    for field in [0u32, 62u32, 40u32, 6u32, 3u32] { b.push_u32_le(field) }
+    b.push_bytes([1u8, 0u8, bpp, 0u8, compression, 0u8, 0u8, 0u8])
+    b.push_u32_le(declared)
+    for field in [2835u32, 2835u32, 2u32, 0u32] { b.push_u32_le(field) }
+    b.push_bytes([0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 0u8])
+    b.push_bytes(runs)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "probe_rejects_zero_dimension_png" {
+    let fake = std.bytes.Bytes.new()
+    fake.push_bytes(png_signature())
+    fake.push_u32_be(13u32)
+    fake.push_bytes(png_ihdr())
+    fake.push_u32_be(0u32)
+    fake.push_u32_be(16u32)
+    let bytes = std.bytes.Bytes.into_vec(move fake)
+    let res = try probe_image_dimensions(bytes.view_of(), "zero.png")
+    assert res is .Err(.InvalidImage { .. })
+}
+
+test "every_cut_of_a_gif_jpeg_or_bmp_is_refused" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_image_cuts")?
+        defer std.test.TempDir.close_quiet(move td)
+        for name in ["image_quad.gif", "image_quad.jpg", "image_quad.bmp"] {
+            let bytes = fixture_bytes(name)?
+            let source = join_path(td.path(), name)
+            for len in 1..bytes.len() {
+                let cut = bytes.slice(0, len)
+                assert_probe_refused(source, cut.view_of())?
+            }
+            write_bytes_file(source, bytes.view_of())?
+            let probe = probe_image_file(source)?
+            assert (probe.0, probe.1) == (16u32, 6u32)
+        }
+    }
+}
+
+test "cut_photo_with_an_embedded_preview_is_refused" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_photo_prev")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (project_dir, _) = init_test_project(
+            td.path(),
+            "proj",
+            "Photos",
+            "2026-12-22T10:00:00Z",
+        )?
+        let jpeg = fixture_bytes("image_quad.jpg")?
+
+        let photo_b = std.bytes.Bytes.new()
+        photo_b.push_bytes([0xFFu8, 0xD8u8, 0xFFu8, 0xE1u8])
+        let seg_len: u16 = (jpeg.len() + 2).to_u16()
+        photo_b.push_u16_be(seg_len)
+        photo_b.push_bytes(jpeg.view_of())
+        photo_b.push_bytes(jpeg.view_of()[2..])
+        let photo = std.bytes.Bytes.into_vec(move photo_b)
+
+        let source = join_path(td.path(), "photo.jpg")
+        let cut = photo.slice(0, photo.len() - 20)
+        assert_probe_refused(source, cut.view_of())?
+        let imp = try import_image_copy(project_dir, source, "cut", .None)
+        assert imp.is_err()
+
+        write_bytes_file(source, photo.view_of())?
+        let media = import_image_copy(project_dir, source, "whole", .None)?
+        assert (media.width, media.height) == (16u32, 6u32)
+    }
+}
+
+test "images_that_declare_more_data_than_they_hold_are_refused_without_panicking" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_image_hostile")?
+        defer std.test.TempDir.close_quiet(move td)
+        let source = join_path(td.path(), "hostile")
+
+        let bmp = fixture_bytes("image_quad.bmp")?
+        put_i32_le_vec(mut bmp, 18, 16_384i32)
+        put_i32_le_vec(mut bmp, 22, -16_384i32)
+        assert_probe_refused(source, bmp.view_of())?
+        put_u16_le_vec(mut bmp, 28, u16.MAX)
+        assert_probe_refused(source, bmp.view_of())?
+
+        let gif = fixture_bytes("image_quad.gif")?
+        let no_image = concat_bytes(gif.view_of()[0..10], [0u8, 0u8, 0u8, 0x3Bu8])
+        assert_probe_refused(source, no_image.view_of())?
+
+        let webp = [
+            0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x16u8, 0x00u8, 0x00u8, 0x00u8, 0x57u8,
+            0x45u8, 0x42u8, 0x50u8, 0x56u8, 0x50u8, 0x38u8, 0x58u8, 0x0Au8, 0x00u8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x0Fu8, 0x00u8, 0x00u8,
+            0x05u8, 0x00u8, 0x00u8,
+        ]
+        assert_probe_refused(source, webp)?
+    }
+}
+
+test "compressed_bmp_is_judged_by_its_pixels_and_not_by_the_size_it_declares" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_image_rle")?
+        defer std.test.TempDir.close_quiet(move td)
+        let source = join_path(td.path(), "rle.bmp")
+        let end_of_row = [0u8, 0u8]
+        let end_of_picture = [0u8, 1u8]
+
+        let r8 = std.bytes.Bytes.new()
+        r8.push_bytes([6u8, 1u8])
+        r8.push_bytes(end_of_row)
+        r8.push_bytes([6u8, 0u8])
+        r8.push_bytes(end_of_row)
+        r8.push_bytes([0u8, 3u8, 0u8, 1u8, 0u8, 0u8])
+        r8.push_bytes([3u8, 1u8])
+        let runs8 = std.bytes.Bytes.into_vec(move r8)
+
+        let r4 = std.bytes.Bytes.new()
+        r4.push_bytes([6u8, 0x11u8])
+        r4.push_bytes(end_of_row)
+        r4.push_bytes([6u8, 0u8])
+        r4.push_bytes(end_of_row)
+        r4.push_bytes([0u8, 3u8, 0x01u8, 0x00u8])
+        r4.push_bytes([3u8, 0x11u8])
+        let runs4 = std.bytes.Bytes.into_vec(move r4)
+
+        for idx in 0..2u64 {
+            let compression: u8 = idx.to_u8() + 1u8
+            let runs: [u8] = if compression == 1u8 { runs8.view_of() } else { runs4.view_of() }
+            let whole = concat_bytes(runs, end_of_picture)
+            for declared in [0u32, whole.len().to_u32(), 5000u32, u32.MAX] {
+                for complete_idx in 0..2u64 {
+                    let complete: [u8] = if complete_idx == 0u64 { whole.view_of() } else { runs }
+                    let bmp = rle_bmp(compression, complete, declared)
+                    write_bytes_file(source, bmp.view_of())?
+                    let probe = probe_image_file(source)?
+                    assert (probe.0, probe.1) == (6u32, 3u32)
+                }
+                for len in 0..runs.len() - 1 {
+                    let cut: [u8] = runs[0..len]
+                    let bmp = rle_bmp(compression, cut, declared)
+                    assert_probe_refused(source, bmp.view_of())?
+                }
+            }
+        }
+
+        let jump1 = rle_bmp(1u8, [0u8, 2u8, 0u8, 3u8], 5000u32)
+        write_bytes_file(source, jump1.view_of())?
+        let p1 = try probe_image_file(source)
+        assert p1.is_ok()
+        let eop = rle_bmp(1u8, [2u8, 1u8, 0u8, 1u8], 5000u32)
+        write_bytes_file(source, eop.view_of())?
+        let p2 = try probe_image_file(source)
+        assert p2.is_ok()
+        let short_jump = rle_bmp(1u8, [0u8, 2u8, 0u8], 5000u32)
+        assert_probe_refused(source, short_jump.view_of())?
+    }
+}
+
+test "harmless_stray_bytes_do_not_make_an_image_incomplete" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_image_stray")?
+        defer std.test.TempDir.close_quiet(move td)
+        let source = join_path(td.path(), "odd")
+
+        let jpeg = fixture_bytes("image_quad.jpg")?
+        let scan: Option<u64> = .None
+        let mut_idx: u64 = 0
+        while mut_idx + 1 < jpeg.len() {
+            if jpeg[mut_idx] == 0xFFu8 && jpeg[mut_idx + 1] == 0xDAu8 {
+                scan = .Some(mut_idx)
+                break
+            }
+            mut_idx += 1
+        }
+        let .Some(scan_at) = scan else { assert false; return }
+        let padded_jpg = std.bytes.Bytes.new()
+        padded_jpg.push_bytes(jpeg.view_of()[0..scan_at])
+        padded_jpg.push_bytes([0x20u8, 0x20u8, 0xFFu8, 0xFFu8])
+        padded_jpg.push_bytes(jpeg.view_of()[scan_at..])
+        let padded_jpeg = std.bytes.Bytes.into_vec(move padded_jpg)
+
+        let gif = fixture_bytes("image_quad.gif")?
+        let padded_gif = concat_bytes(gif.view_of()[0..gif.len() - 1], [0u8, 0x3Bu8])
+
+        for bytes in [padded_jpeg, padded_gif] {
+            write_bytes_file(source, bytes.view_of())?
+            let probe = probe_image_file(source)?
+            assert (probe.0, probe.1) == (16u32, 6u32)
+        }
+    }
+}

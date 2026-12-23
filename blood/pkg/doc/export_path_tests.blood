@@ -1,0 +1,113 @@
+// Tests for export path naming, resolution and traversal guards, translated from
+// `crates/zonda-doc/tests/acceptance_multipage_composition.rs` (:314) and the unit tests of
+// `crates/zonda-doc/src/media.rs`.
+namespace zonda.doc
+
+test "deterministic_multipage_export_filenames_and_validated_output_dir_traversal_guards" {
+    provide { std.sys.Host } {
+        assert format_export_page_rel_path("carousel", .Png, 0u64, 3u64)? == "carousel-page-01.png"
+        assert format_export_page_rel_path("carousel.jpg", .Jpg, 1u64, 3u64)? == "carousel-page-02.jpg"
+        assert format_export_page_rel_path("deck/slide.webp", .Webp, 2u64, 3u64)? == "deck/slide-page-03.webp"
+        assert format_export_page_rel_path("carousel.pdf", .Pdf, 0u64, 3u64)? == "carousel.pdf"
+        assert format_export_page_rel_path("poster.png", .Png, 0u64, 1u64)? == "poster.png"
+
+        for bad in [
+            "../escape.png",
+            "sub/../../escape.jpg",
+            "/tmp/escape.webp",
+            "bad\\escape.pdf",
+            "bad\0.png",
+            "",
+        ] {
+            let err = try format_export_page_rel_path(bad, .Png, 0u64, 3u64)
+            assert err is .Err(.PathTraversal { .. })
+        }
+
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_export_dir")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let out_dir = join_path(tmp.path(), "custom-out")
+        std.sys.Fs.create_dir_mode(out_dir, 511u32)?
+
+        let valid = resolve_export_path_in_dir(out_dir, "deck/carousel-page-01.jpg")?
+        assert path_starts_with(valid, canonicalize_existing(out_dir)?)
+        assert !std.sys.Fs.exists(join_path(out_dir, "deck"))?
+
+        for bad in [
+            "../outside.jpg",
+            "a/../../outside.webp",
+            "/etc/passwd",
+            "bad\0.pdf",
+            "",
+        ] {
+            let err = try resolve_export_path_in_dir(out_dir, bad)
+            assert err is .Err(.PathTraversal { .. })
+        }
+
+        let traversal_out_dir = join_path(join_path(join_path(tmp.path(), "a"), ".."), "custom-out")
+        let dir_err = try resolve_export_path_in_dir(traversal_out_dir, "ok.png")
+        assert dir_err is .Err(.PathTraversal { .. })
+
+        let outside = join_path(tmp.path(), "outside")
+        std.sys.Fs.create_dir_mode(outside, 511u32)?
+        std.sys.Fs.symlink(outside, join_path(out_dir, "escape-link"))?
+        let sym_err = try resolve_export_path_in_dir(out_dir, "escape-link/pwn.pdf")
+        assert sym_err is .Err(.PathTraversal { .. })
+    }
+}
+
+test "format_export_page_rel_path_rejects_empty_stems_and_handles_padding" {
+    provide { std.sys.Host } {
+        for bad in [".png", ".jpg", ".webp", ".pdf", "sub/.png"] {
+            let err = try format_export_page_rel_path(bad, .Png, 0u64, 1u64)
+            assert err is .Err(.PathTraversal { .. })
+            let err2 = try format_export_page_rel_path(bad, .Pdf, 0u64, 3u64)
+            assert err2 is .Err(.PathTraversal { .. })
+        }
+        assert format_export_page_rel_path("carousel", .Pdf, 0u64, 3u64)? == "carousel.pdf"
+        assert format_export_page_rel_path("deck", .Jpg, 99u64, 100u64)? == "deck-page-100.jpg"
+        assert format_export_page_rel_path("deck", .Jpg, 0u64, 100u64)? == "deck-page-001.jpg"
+    }
+}
+
+test "resolve_export_path_in_dir_rejects_dangling_symlink_as_path_traversal" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_export_dangling")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dangling = join_path(tmp.path(), "dangling-out")
+        std.sys.Fs.symlink(join_path(tmp.path(), "does-not-exist"), dangling)?
+
+        let err = try resolve_export_path_in_dir(dangling, "deck.pdf")
+        assert err is .Err(.PathTraversal { .. })
+
+        let nested_under_dangling = join_path(dangling, "sub")
+        let err_nested = try resolve_export_path_in_dir(nested_under_dangling, "deck.pdf")
+        assert err_nested is .Err(.PathTraversal { .. })
+    }
+}
+
+test "ensure_project_export_parent_dirs_creates_nested_dirs_under_exports_and_rejects_escapes" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.new_in("/tmp", "zonda_export_parents")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let project_dir = make_project_dir(tmp.path(), "proj")?
+        let exports_root = join_path(project_dir, EXPORTS_DIR_NAME)
+        let nested = join_path(join_path(exports_root, "deck"), "sub")
+        ensure_project_export_parent_dirs(project_dir, nested)?
+        assert path_is_dir(nested)
+        ensure_project_export_parent_dirs(project_dir, exports_root)?
+
+        let bad = try ensure_project_export_parent_dirs(project_dir, tmp.path())
+        assert bad is .Err(.PathTraversal { .. })
+
+        let traversal = join_path(exports_root, "../escape")
+        let bad2 = try ensure_project_export_parent_dirs(project_dir, traversal)
+        assert bad2 is .Err(.PathTraversal { .. })
+
+        let outside = join_path(tmp.path(), "outside")
+        std.sys.Fs.create_dir_mode(outside, 511u32)?
+        let link = join_path(exports_root, "link")
+        std.sys.Fs.symlink(outside, link)?
+        let bad3 = try ensure_project_export_parent_dirs(project_dir, join_path(link, "sub"))
+        assert bad3 is .Err(.PathTraversal { .. })
+    }
+}
