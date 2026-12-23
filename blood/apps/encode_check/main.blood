@@ -1,0 +1,134 @@
+/// CLI verifier for `encode`:
+/// - `sample <out_dir> <rel_out>`: writes the 30-frame 128x96@30fps synthetic MP4 for Rust-vs-Blood comparison
+/// - `cadences <out_dir>`: writes 23.976, 24, 29.97, and 60 fps MP4s for ffprobe timestamp verification
+/// - `bench10k <out_dir>`: encodes 10,000 frames and prints VmRSS (kB) every 1,000 frames
+namespace encode_check
+
+fn println(msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = "${msg}\n"
+    let b = std.bytes.of_str(line)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+fn run_sample(out_dir: str, rel_out: str) needs { encode.EncodeFfi, std.sys.Stdio } fails { encode.EncodeError, std.sys.IoError } {
+    let width: u32 = 128
+    let height: u32 = 96
+    let total_frames: u64 = 30
+    let cfg = encode.Mp4EncodeConfig.new(width, height, encode.FPS_30, total_frames)
+    let enc = encode.open_h264_mp4_encoder_in_dir(out_dir, rel_out, cfg)?
+    let write_err: Option<encode.EncodeError> = try {
+        for idx in 0..total_frames {
+            let rgba = make_synthetic_rgba_frame(width, height, idx)
+            enc.encode_rgba_frame(rgba.view_of(), idx)?
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if write_err is .Some(e) {
+        enc.abort()
+        fail e
+    }
+    let report = enc.finish()?
+    println("sample ok: ${report.output_path} encoder=${report.encoder_name} frames=${report.frames_encoded}")?
+}
+
+fn run_cadences(out_dir: str) needs { encode.EncodeFfi, std.sys.Stdio } fails { encode.EncodeError, std.sys.IoError } {
+    let names: Vec<str> = ["fps23976.mp4", "fps24.mp4", "fps2997.mp4", "fps60.mp4"]
+    let rates: Vec<encode.FrameRate> = [encode.FPS_23_976, encode.FPS_24, encode.FPS_29_97, encode.FPS_60]
+    let counts: Vec<u64> = [24u64, 24u64, 30u64, 30u64]
+    for c in 0..names.len() {
+        let cfg = encode.Mp4EncodeConfig.new(96, 64, rates[c], counts[c])
+        let enc = encode.open_h264_mp4_encoder_in_dir(out_dir, names[c], cfg)?
+        let write_err: Option<encode.EncodeError> = try {
+            for idx in 0..counts[c] {
+                let rgba = make_gradient_rgba(96, 64, idx)
+                enc.encode_rgba_frame(rgba.view_of(), idx)?
+            }
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if write_err is .Some(e) {
+            enc.abort()
+            fail e
+        }
+        let report = enc.finish()?
+        println("cadence ok: ${report.output_path} fps=${rates[c].num}/${rates[c].den} frames=${report.frames_encoded}")?
+    }
+}
+
+fn run_bench10k(out_dir: str) needs { encode.EncodeFfi, CheckFfi, std.sys.Stdio } fails { encode.EncodeError, std.sys.IoError } {
+    let width: u32 = 128
+    let height: u32 = 96
+    let total_frames: u64 = 10_000
+    let cfg = encode.Mp4EncodeConfig.new(width, height, encode.FPS_30, total_frames)
+    let rss_before = CheckFfi.vmrss_kb()
+    println("vmrss_kb before_open=${rss_before}")?
+
+    let enc = encode.open_h264_mp4_encoder_in_dir(out_dir, "bench10k.mp4", cfg)?
+    // Reuse a single RGBA buffer across all 10,000 frames to measure encoder memory cleanly.
+    let buf = make_synthetic_rgba_frame(width, height, 0)
+    let pixels = width.to_u64() * height.to_u64()
+    let write_err: Option<encode.EncodeError> = try {
+        for idx in 0..total_frames {
+            let v: u8 = ((idx * 17) % 251).to_u8()
+            for p in 0..std.num.min(pixels, 512u64) {
+                buf[p * 4] = v
+                buf[p * 4 + 1] = 255u8 - v
+            }
+            enc.encode_rgba_frame(buf.view_of(), idx)?
+            if idx == 0 || (idx + 1) % 1000 == 0 {
+                let rss = CheckFfi.vmrss_kb()
+                let _ = try { println("vmrss_kb frame=${idx + 1} rss_kb=${rss}")?; 0u8 } catch { io_err => { std.sys.Stdio.eprintln("io: $io_err"); 1u8 } }
+            }
+        }
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if write_err is .Some(e) {
+        enc.abort()
+        fail e
+    }
+    let report = enc.finish()?
+    let rss_after = CheckFfi.vmrss_kb()
+    println("vmrss_kb after_finish=${rss_after} frames=${report.frames_encoded} path=${report.output_path}")?
+}
+
+pub fn main() -> u8 {
+    provide { encode.EncodeFfi, CheckFfi, std.sys.SystemEnv, std.sys.SystemStdio } { run_cli() }
+}
+
+fn run_cli() -> u8 needs { encode.EncodeFfi, CheckFfi, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: encode_check <sample out_dir rel_out | cadences out_dir | bench10k out_dir>")
+        return 2
+    }
+    let mode = args[0]
+    try {
+        if mode == "sample" && args.len() >= 3 {
+            run_sample(args[1], args[2])?
+            0u8
+        } else if mode == "cadences" {
+            run_cadences(args[1])?
+            0u8
+        } else if mode == "bench10k" {
+            run_bench10k(args[1])?
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("unknown mode: $mode")
+            2u8
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("io error writing stdout")
+            1u8
+        }
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message()}")
+            1u8
+        }
+    }
+}
