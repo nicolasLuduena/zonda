@@ -306,76 +306,81 @@ pub fn load_plugins_response(
 /// `handle_toggle_skill`'s global branch: save state and update every cached view for the config.
 pub fn toggle_global_skill(
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
+    skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     cfg_dir: str,
     skill_id: str,
     enabled: bool,
     project_dir: Option<str>,
     initial_registry: zonda.plugins.PluginRegistry,
 ) -> zonda.plugins.PluginRegistry needs { std.sys.Fs } fails { EditError } {
-    let skill_limits = zonda.skills.SkillLimits {
-        max_bytes: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
-        max_depth: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
-        max_files: zonda.plugins.DEFAULT_MAX_PLUGIN_FILES,
-        max_skill_bytes: zonda.plugins.DEFAULT_MAX_SKILL_BYTES,
-    }
-    let state = try { zonda.skills.GlobalSkillsState.load_with_limits(cfg_dir, skill_limits)? } catch {
-        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
-    }
-    try { state.set_enabled(skill_id, enabled)? } catch {
-        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
-    }
-    let _ = try { state.save(cfg_dir)? } catch {
-        e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
-    }
+    let outcome = std.sync.Shared.with_mutex<u8, Result<zonda.plugins.PluginRegistry, EditError>>(
+        skills_state_lock,
+        |mut _guard: u8| -> Result<zonda.plugins.PluginRegistry, EditError> {
+            try {
+                let skill_limits = zonda.skills.SkillLimits {
+                    max_bytes: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+                    max_depth: zonda.plugins.DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+                    max_files: zonda.plugins.DEFAULT_MAX_PLUGIN_FILES,
+                    max_skill_bytes: zonda.plugins.DEFAULT_MAX_SKILL_BYTES,
+                }
+                let state = try { zonda.skills.GlobalSkillsState.load_with_limits(cfg_dir, skill_limits)? } catch {
+                    e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+                }
+                try { state.set_enabled(skill_id, enabled)? } catch {
+                    e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+                }
+                let _ = try { state.save(cfg_dir)? } catch {
+                    e => fail EditError.Plugin(zonda.plugins.from_skill_error(e)),
+                }
 
-    let cfg_key = plugin_config_cache_key(cfg_dir)
-    let project_key = project_dir.clone()
-    let updated = std.sync.Shared.with_mutex<PluginCache, zonda.plugins.PluginRegistry>(
-        cache,
-        |mut c: PluginCache| -> zonda.plugins.PluginRegistry {
-            let keys = c.entries.keys_view()
-            let matching: Vec<str> = []
-            for k in keys {
-                let .Some(view) = c.entries.get_view(k) else { continue }
-                if view.cfg_key == cfg_key { matching.push(k.clone()) }
-            }
-            for k in matching {
-                let .Some(view) = c.entries.get_view(k) else { continue }
-                let reg = view.registry.clone()
-                reg.apply_global_disable_state(state)
-                let cfg = view.cfg_key.clone()
-                let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
-                let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
-                c.entries.insert(k.clone(), move next)
-            }
-            let key = match project_key {
-                .Some(proj) => plugin_project_view_key(cfg_key.clone(), proj),
-                .None => plugin_global_view_key(cfg_key.clone()),
-            }
-            match c.entries.get_view(key) {
-                .Some(view) => {
-                    let reg = view.registry.clone()
-                    reg.apply_global_disable_state(state)
-                    let cfg = view.cfg_key.clone()
-                    let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
-                    let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
-                    c.entries.insert(key, move next)
-                    reg
-                },
-                .None => {
-                    let reg = initial_registry.clone()
-                    reg.apply_global_disable_state(state)
-                    c.entries.insert(key, PluginView {
-                        cfg_key: cfg_key.clone(),
-                        project: project_key.clone(),
-                        registry: reg.clone(),
-                    })
-                    reg
-                },
+                let cfg_key = plugin_config_cache_key(cfg_dir)
+                let project_key = project_dir.clone()
+                let updated = std.sync.Shared.with_mutex<PluginCache, zonda.plugins.PluginRegistry>(
+                    cache,
+                    |mut c: PluginCache| -> zonda.plugins.PluginRegistry {
+                        let keys = c.entries.keys_view()
+                        let matching: Vec<str> = []
+                        for k in keys {
+                            let .Some(view) = c.entries.get_view(k) else { continue }
+                            if view.cfg_key == cfg_key { matching.push(k.clone()) }
+                        }
+                        for k in matching {
+                            let .Some(view) = c.entries.get_view(k) else { continue }
+                            let reg = view.registry.clone()
+                            reg.apply_global_disable_state(state)
+                            let cfg = view.cfg_key.clone()
+                            let proj: Option<str> = match view.project { .Some(p) => .Some(p.clone()), .None => .None }
+                            let next = PluginView { cfg_key: cfg, project: proj, registry: reg.clone() }
+                            c.entries.insert(k.clone(), move next)
+                        }
+                        let key = match project_key {
+                            .Some(proj) => plugin_project_view_key(cfg_key.clone(), proj),
+                            .None => plugin_global_view_key(cfg_key.clone()),
+                        }
+                        match c.entries.get_view(key.clone()) {
+                            .Some(view) => view.registry.clone(),
+                            .None => {
+                                let reg = initial_registry.clone()
+                                reg.apply_global_disable_state(state)
+                                plugin_cache_evict_one(mut c)
+                                c.entries.insert(key, PluginView {
+                                    cfg_key: cfg_key.clone(),
+                                    project: project_key.clone(),
+                                    registry: reg.clone(),
+                                })
+                                reg
+                            },
+                        }
+                    },
+                )
+                refresh_project_skill_state(updated, project_dir)
             }
         },
     )
-    refresh_project_skill_state(updated, project_dir)
+    match outcome {
+        .Ok(updated) => updated,
+        .Err(e) => fail e,
+    }
 }
 
 /// Updates the cached view after a project-scope toggle.
@@ -404,6 +409,7 @@ pub fn update_cached_project_skill_state(
                 .None => {
                     let reg = initial_registry.clone()
                     reg.apply_project_disable_state(project_ext)
+                    plugin_cache_evict_one(mut c)
                     c.entries.insert(key, PluginView {
                         cfg_key: cfg_key.clone(),
                         project: .Some(project_dir.clone()),

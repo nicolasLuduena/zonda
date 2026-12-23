@@ -16,7 +16,8 @@ pub fn answer_skills(
     request: Request,
     facts: Facts,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
-) -> Reply needs { std.sys.Fs } {
+    rust: RustSide,
+) -> Reply needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     match (request.path, request.method) {
         ("/v1/skills", .Get) => {
             let query = try { skills_query(request.query)? } catch {
@@ -65,6 +66,7 @@ pub fn answer_skills(
                 e => return e.to_reply(),
             }
             let registry = refresh_project_skill_state(registry, project_dir)
+            rust.mirror_plugin_reload(project_dir, cfg_dir)
             Reply { status: 200, body: skills_response_json(registry, false, .None) }
         },
         _ => Reply.error(405, "method not allowed"),
@@ -78,6 +80,7 @@ pub fn toggle_skill_in_desk(
     body: [u8],
     facts: Facts,
     check: bool,
+    skills_state_lock: view std.sync.Shared<std.sync.Mutex<u8>>,
     cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>,
 ) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
     let req = try { read_skill_toggle_body(body)? } catch { e => fail e }
@@ -98,8 +101,17 @@ pub fn toggle_skill_in_desk(
 
     if req.scope == "global" {
         let updated = try {
-            toggle_global_skill(cache, cfg_dir, req.skill_id, req.enabled, project_dir, initial_registry)?
+            toggle_global_skill(
+                cache,
+                skills_state_lock,
+                cfg_dir,
+                req.skill_id,
+                req.enabled,
+                project_dir,
+                initial_registry,
+            )?
         } catch { e => fail e }
+        d.rust.mirror_plugin_reload(project_dir, cfg_dir)
         let skill = updated.skill(req.skill_id) ?? fail EditError.Plugin(.SkillNotFound { skill_id: req.skill_id })
         let skills = updated.skills()
         let warnings = updated.warnings()
@@ -116,10 +128,15 @@ pub fn toggle_skill_in_desk(
         })
     }
 
-    let global_disabled = match (try zonda.skills.GlobalSkillsState.load(cfg_dir)) {
-        .Ok(state) => state.is_disabled(req.skill_id),
-        .Err(_) => false,
-    }
+    let global_disabled = std.sync.Shared.with_mutex<u8, bool>(
+        skills_state_lock,
+        |mut _guard: u8| -> bool {
+            match (try zonda.skills.GlobalSkillsState.load(cfg_dir)) {
+                .Ok(state) => state.is_disabled(req.skill_id),
+                .Err(_) => false,
+            }
+        },
+    )
 
     d.open(canonical_project, check)?
     let .Some(s) = d.session else { fail not_open() }

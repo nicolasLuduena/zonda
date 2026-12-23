@@ -142,3 +142,130 @@ test "plugin responses list builtin effects captions presets and localized skill
         assert active.contains("\"id\":\"hook-writer\"")
     }
 }
+
+priv fn cached_view_count(cache: view std.sync.Shared<std.sync.Mutex<PluginCache>>) -> u64 {
+    std.sync.Shared.with_mutex<PluginCache, u64>(
+        cache,
+        |mut c: PluginCache| -> u64 { c.entries.len() },
+    )
+}
+
+test "concurrent global skill toggles serialize state and cached views" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_toggle_conc_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let p1 = std.path.join(td.path(), "p1")
+        let p2 = std.path.join(td.path(), "p2")
+        std.sys.Fs.make_dir_all(p1)?
+        std.sys.Fs.make_dir_all(p2)?
+
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let initial = zonda.plugins.PluginRegistry.builtin()?
+
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+            tasks.push_linear(fork {
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                let lk = lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                match (try toggle_global_skill(
+                    pc,
+                    lk,
+                    cfg.clone(),
+                    zonda.skills.SKILL_ID_HOOK_WRITER,
+                    false,
+                    .Some(p1.clone()),
+                    initial.clone(),
+                )) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            })
+            tasks.push_linear(fork {
+                let pc = cache.share()
+                defer { std.sync.Shared.release_mutex<PluginCache>(move pc) }
+                let lk = lock.share()
+                defer { std.sync.Shared.release_mutex<u8>(move lk) }
+                match (try toggle_global_skill(
+                    pc,
+                    lk,
+                    cfg.clone(),
+                    zonda.skills.SKILL_ID_REPURPOSER,
+                    false,
+                    .Some(p2.clone()),
+                    initial.clone(),
+                )) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+            })
+            for task in move tasks { assert std.tasks.Task.join_ok(move task) }
+        }
+
+        let saved = zonda.skills.GlobalSkillsState.load(cfg)?
+        assert saved.is_disabled(zonda.skills.SKILL_ID_HOOK_WRITER)
+        assert saved.is_disabled(zonda.skills.SKILL_ID_REPURPOSER)
+
+        let cfg_key = plugin_config_cache_key(cfg)
+        let projects = [p1, p2]
+        for project in projects {
+            let key = plugin_project_view_key(cfg_key, project)
+            let disabled = std.sync.Shared.with_mutex<PluginCache, bool>(
+                cache,
+                |mut c: PluginCache| -> bool {
+                    let .Some(view) = c.entries.get_view(key) else { return false }
+                    let .Some(hook) = view.registry.skill(zonda.skills.SKILL_ID_HOOK_WRITER) else { return false }
+                    let .Some(repurposer) = view.registry.skill(zonda.skills.SKILL_ID_REPURPOSER) else {
+                        return false
+                    }
+                    hook.disabled_by_global && repurposer.disabled_by_global
+                },
+            )
+            assert disabled
+        }
+    }
+}
+
+test "toggle cache misses evict so the cache stays bounded at 64" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_plugins_toggle_bound_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let cfg = std.path.join(td.path(), "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let cache = std.sync.Shared.new_mutex<PluginCache>(PluginCache.new(false))
+        defer { std.sync.Shared.release_mutex<PluginCache>(move cache) }
+        let lock = std.sync.Shared.new_mutex<u8>(0u8)
+        defer { std.sync.Shared.release_mutex<u8>(move lock) }
+        let initial = zonda.plugins.PluginRegistry.builtin()?
+
+        let i: u64 = 0
+        while i < MAX_CACHED_PLUGIN_VIEWS {
+            let proj = std.path.join(td.path(), "p${i}")
+            let _ = get_or_load_plugins(cache, cfg, .Some(proj))?
+            i += 1
+        }
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
+
+        let new_global = std.path.join(td.path(), "new-global-project")
+        let _ = toggle_global_skill(
+            cache,
+            lock,
+            cfg,
+            zonda.skills.SKILL_ID_HOOK_WRITER,
+            false,
+            .Some(new_global),
+            initial,
+        )?
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
+
+        let new_project = std.path.join(td.path(), "new-project")
+        let _ = update_cached_project_skill_state(cache, cfg, new_project, .None, initial)
+        assert cached_view_count(cache) == MAX_CACHED_PLUGIN_VIEWS
+    }
+}
