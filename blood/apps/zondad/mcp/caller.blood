@@ -1,0 +1,103 @@
+/// Who calls a tool, and which project they may reach with it.
+namespace zondad
+
+/// Where the caller of a tool may go (`RequestAuth` of `crates/zondad/src/security.rs`).
+@derive(Eq, Show)
+enum Caller {
+    /// The user's own programs, which hold the token in `daemon.json`: every project.
+    Owner,
+    /// An agent with the token of its chat session: only `project`, a canonical path.
+    Agent { project: str },
+}
+
+/// What the Rust daemon says about an agent's token.
+enum Introduction {
+    Known { caller: Caller },
+    /// The token is good, but its project cannot be opened.
+    Lost,
+    /// The token is not good. This is the Rust daemon's answer to it.
+    Refused { reply: Reply },
+}
+
+const WHOAMI: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"media_job_status\"}}"
+
+/// Finds out whom an agent's token belongs to. The Rust daemon hands these tokens out and takes
+/// them back while it runs the chats, so it is asked every time. Its answer to a question about
+/// "the project of this token" names the project.
+fn RustSide.introduce(r: RustSide, token: str) -> Introduction needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let (status, body) = RustSide { port: r.port, addr: r.addr, token: token.clone() }.ask(MCP_PATH, WHOAMI)?
+    if status != 200 { return .Refused { reply: Reply { status, body: std.text.from_utf8_slice(body) ?? "" } } }
+    let project = try {
+        std.json.Cursor.new(body).field("result")?.field("structuredContent")?.str_or("project_dir", "")?
+    } catch { std.json.Bad { .. } => return .Lost }
+    if project == "" { .Lost } else { .Known { caller: .Agent { project } } }
+}
+
+/// The project a tool works on: the one it names, or else the agent's own
+/// (`resolve_authorized_project_dir`). The user's programs always have to name one.
+fn Caller.project(c: Caller, asked: Option<str>) -> str needs { std.sys.Fs } fails { Failure } {
+    match c {
+        .Owner => {
+            let .Some(path) = asked else { fail Failure { message: "missing required `project_dir` argument" } }
+            no_traversal(path)?
+            path.clone()
+        }
+        .Agent { project } => {
+            if asked is .Some(path) {
+                no_traversal(path)?
+                if real_path(path, "project_dir")? != project {
+                    fail Failure { message: "MCP session token is scoped strictly to its bound Project directory" }
+                }
+            }
+            project.clone()
+        }
+    }
+}
+
+/// The same for a tool that needs no project (`resolve_optional_authorized_project_dir`).
+fn Caller.project_if_any(c: Caller, asked: Option<str>) -> Option<str> needs { std.sys.Fs } fails { Failure } {
+    if c is .Owner && asked is .None { return .None }
+    .Some(c.project(asked)?)
+}
+
+/// Makes sure that an agent takes media only from its own project (`ensure_session_scoped_media_path`).
+/// The user's programs may name any file. The tools that take media are the Rust daemon's until
+/// they move, and it checks the same.
+priv fn check_media_path(c: Caller, path: str, field: str) needs { std.sys.Fs } fails { Failure } {
+    let .Agent { project } = c else { return }
+    no_traversal(path)?
+    if !path.starts_with("/") {
+        fail Failure { message: "session-scoped MCP token requires absolute `${field}` inside its bound Project directory" }
+    }
+    let real = real_path(path, field)?
+    if !is_within(real, project) {
+        fail Failure { message: "MCP session token cannot access media outside its bound Project directory via `${field}`" }
+    }
+}
+
+fn no_traversal(path: str) fails { Failure } {
+    try { zonda.doc.validate_no_traversal_str(path)? } catch { e => fail Failure { message: e.message() } }
+}
+
+fn real_path(path: str, field: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let found = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+    if found is .Err(e) { fail Failure { message: "invalid `${field}` `${path}`: ${os_error(e.kind)}".replace("invalid `project_dir`", "invalid project_dir") } }
+    std.sys.Fs.resolve(path) ?? fail Failure { message: "invalid `${field}` `${path}`" }
+}
+
+/// Whether `path` is `root` or something in it. Both are canonical.
+priv fn is_within(path: str, root: str) -> bool { path == root || path.starts_with(if root.ends_with("/") { root } else { "${root}/" }) }
+
+/// An error of the system in Rust's words.
+fn os_error(kind: std.sys.IoKind) -> str {
+    let code = match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Other { code } => code,
+        _ => return kind.message(),
+    }
+    "${(std.os.Errno { code }).message()} (os error ${code})"
+}

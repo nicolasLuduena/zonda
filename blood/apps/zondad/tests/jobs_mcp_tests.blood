@@ -3,26 +3,26 @@ namespace zondad
 
 fn mcp_body(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}" }
 
-fn read_call(body: str) -> (McpCall, str) { read_mcp_call(std.bytes.of_str(body)) ?? (McpCall.Other, "unreadable") }
+fn job_call(body: str) -> (McpCall, str) { read_mcp_call(std.bytes.of_str(body)) ?? (McpCall.Other, "unreadable") }
 
 test "a call about one of our jobs asks the Rust daemon for the list of the same project" {
     for name in ["media_job_status", "media_job_cancel"] {
-        let (call, instead) = read_call(mcp_body(name, "{\"project_dir\":\"/p\",\"job_id\":\"media-job-local-3\",\"x\":[1.50]}"))
+        let (call, instead) = job_call(mcp_body(name, "{\"project_dir\":\"/p\",\"job_id\":\"media-job-local-3\",\"x\":[1.50]}"))
         let id = match call { .Get { job_id } => job_id, .Cancel { job_id } => job_id, _ => "" }
         assert id == "media-job-local-3" && (call is .Cancel { .. }) == (name == "media_job_cancel")
         assert std.json.Value.parse(instead)? == std.json.Value.parse(mcp_body("media_job_status", "{\"project_dir\":\"/p\",\"x\":[1.50]}"))?
     }
-    assert read_call(mcp_body("media_job_status", "{\"project_dir\":\"/p\"}")) == (McpCall.List, "")
+    assert job_call(mcp_body("media_job_status", "{\"project_dir\":\"/p\"}")) == (McpCall.List, "")
     // An agent need not say which project, because its token does.
-    for args in ["{\"job_id\":null}", "{}", "null"] { assert read_call(mcp_body("media_job_status", args)) == (McpCall.List, "") }
+    for args in ["{\"job_id\":null}", "{}", "null"] { assert job_call(mcp_body("media_job_status", args)) == (McpCall.List, "") }
 }
 
 test "everything else goes to the Rust daemon as it came" {
     for body in [
         mcp_body("media_job_status", "{\"job_id\":\"media-job-3\"}"), mcp_body("media_job_cancel", "{\"job_id\":\"media-job-3\"}"), mcp_body("media_job_cancel", "{}"),
         mcp_body("delete_project", "{}"), mcp_body("list_projects", "null"), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}",
-    ] { assert read_call(body) == (McpCall.Other, "") }
-    for body in ["", "x", "[", "{\"method\":\"tools/call\",\"params\":3}"] { assert read_call(body) == (McpCall.Other, "unreadable") }
+    ] { assert job_call(body) == (McpCall.Other, "") }
+    for body in ["", "x", "[", "{\"method\":\"tools/call\",\"params\":3}"] { assert job_call(body) == (McpCall.Other, "unreadable") }
 }
 
 test "no way to write a delete gets past us" {
@@ -33,7 +33,7 @@ test "no way to write a delete gets past us" {
         mcp_body("delete_project", "{\"project_dir\":\"/q\",\"project_dir\":\"/p\"}"),
         "[\"2.0\",1,\"tools/call\",[\"delete_project\",{\"project_dir\":\"/p\"}]]",
     ] {
-        let (call, instead) = read_call(body)
+        let (call, instead) = job_call(body)
         assert call is .Delete { project_dir } && project_dir == "/p"
         assert std.json.Cursor.new(std.bytes.of_str(instead)).field("method")?.as_str()? == "ping"
         assert !instead.contains("delete")
@@ -105,20 +105,21 @@ test "what the Rust daemon refuses, we refuse, and nothing happens" {
     }
 }
 
-fn asks_delete(dir: str) -> Client {
-    let body = mcp_body("delete_project", "{\"project_dir\":\"${dir}\",\"confirm_title\":\"P\"}")
-    let (mcp, mcp_instead) = read_call(body)
-    Client { conn: http.Conn.open(LIMITS, 0), stage: .Passed, request: .Some(post_request(MCP_PATH, body)), mcp, mcp_instead }
+/// Client `i` asked to delete the project `dir`, and its turn has come.
+fn asks_delete(mut f: Front, i: u64, dir: str) {
+    let request = post_request(MCP_PATH, mcp_body("delete_project", "{\"project_dir\":\"/some/name\",\"confirm_title\":\"P\"}"))
+    f.clients.push(Client { conn: http.Conn.open(LIMITS, 0), stage: .Passed })
+    f.mind_our_jobs(i, dir, mut request)
+    f.clients[i].request = .Some(move request)
+    f.guard_delete(i)
 }
 
 test "a project is not deleted under an active job, and no job starts under a delete" {
     provide { std.sys.Host } {
         let f = job_front()?
         let _ = add_job(mut f.media.store, "/p", "2026-01-02")?
-        f.clients.push(asks_delete("/link-to-p"))
-        f.clients.push(asks_delete("/free"))
-        f.guard_delete(0, "/p")
-        f.guard_delete(1, "/free")
+        asks_delete(mut f, 0, "/p")
+        asks_delete(mut f, 1, "/free")
         let .Some(held) = std.mem.take(mut f.clients[0].request) else { assert false; return }
         assert !(held.body.to_str()?.contains("delete")) && f.clients[0].scrub_response
         assert told(mut f, f.clients[0].mcp.clone(), ok_answer("{}"))? == "AgentHost rejected operation: project `/p` is currently active and cannot be deleted: project has an active media job"

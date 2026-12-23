@@ -35,6 +35,8 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Shared.release_mutex<u8>(move secrets_lock) }
     let edit_jobs = std.sync.Channel.new<EditJob>(0)
     defer { std.sync.Channel.release(move edit_jobs) }
+    let tool_jobs = std.sync.Channel.new<ToolJob>(0)
+    defer { std.sync.Channel.release(move tool_jobs) }
     let registry_lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move registry_lock) }
     let rust = RustSide { port: f.port, addr: f.rust, token: f.token.clone() }
@@ -70,7 +72,9 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
                 work_edits(edit_jobs, done, lk, rust.clone(), waker)
             })
         }
-        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, media_queue, cancels, edit_jobs, done)
+        for _ in 0..TOOL_WORKERS { workers.push_linear(fork { work_tools(tool_jobs, done, rust.clone(), waker) }) }
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, media_queue, cancels, edit_jobs, tool_jobs, done)
+        std.sync.Channel.close(tool_jobs)
         std.sync.Channel.close(edit_jobs)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
@@ -146,6 +150,7 @@ fn Front.turn(
     media_queue: std.sync.Channel<MediaJobSpec>,
     cancels: Vec<std.sync.Atomic<u64>>,
     edit_jobs: std.sync.Channel<EditJob>,
+    tool_jobs: std.sync.Channel<ToolJob>,
     done: std.sync.Channel<Done>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -169,6 +174,8 @@ fn Front.turn(
         f.send_late()
         let given_edits = std.mem.take(mut f.edits.jobs)
         for job in move given_edits { let _ = edit_jobs.send(move job) }
+        let given_tools = std.mem.take(mut f.tool_jobs)
+        for job in move given_tools { let _ = tool_jobs.send(move job) }
         let given = std.mem.take(mut f.jobs)
         for job in move given { let _ = jobs.send(move job) }
         let given_status = std.mem.take(mut f.agent_status_jobs)

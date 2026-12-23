@@ -151,6 +151,8 @@ enum Done {
     /// The Rust daemon is about to notice a change of Blood's.
     Expect { project: str, revision: u64 },
     Edited { done: EditDone },
+    /// A request to the MCP server was read.
+    Sorted { who: u64, request: Request, sorted: Sorted },
 }
 
 /// Where a client's one request is.
@@ -201,8 +203,10 @@ struct Client {
     writes: bool = false,
     /// How many projects the Rust daemon must look at before it gets this request.
     handovers: u64 = 0,
-    /// Whether Blood may answer it: it is one of [[edits]].
+    /// Whether Blood may answer it: it is one of [[edits]], or calls one of Blood's tools.
     edits: bool = false,
+    /// The tool it calls, until an edit worker gets it.
+    tool: Option<ToolCall> = .None,
     /// Whether finishing this request should refresh `Front.secret_cache` from disk.
     refreshes_secrets: bool = false,
     /// Whether the upstream HTTP response body must be buffered and scrubbed before returning.
@@ -254,6 +258,8 @@ struct Front {
     media: MediaJobs = MediaJobs {},
     /// Which addresses media tools behind HTTP may name.
     http_policy: zonda.tools.HttpEndpointPolicy = zonda.tools.HttpEndpointPolicy.strict(),
+    /// Requests to the MCP server, for the workers that read them.
+    tool_jobs: Vec<ToolJob> = [],
     now: http.Now,
     stopping: bool,
 }
@@ -589,6 +595,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
             if group == "events" { f.subscribe(i, move request); return }
             if group == "local_media_jobs" { f.ask_media_jobs(i, move request); return }
             if group == "voice" { f.ask_voice_synth(i, move request); return }
+            if group == "mcp" { f.ask_tool(i, move request); return }
             if group == "edits" || group == "media" {
                 let writes = f.lines[n].group.writes(request.method, request.path)
                 f.edit(i, move request, writes)
@@ -607,7 +614,7 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
                 .AgentInstall => f.agent_install_jobs.push(move job),
             }
         }
-        .Rust => if group == "mcp" { f.ask_mcp(i, move request) } else { f.to_rust(i, move request) },
+        .Rust => f.to_rust(i, move request),
     }
 }
 
@@ -618,15 +625,13 @@ fn Front.to_rust(mut f: Front, i: u64, move request: Request) needs { std.sys.Ne
     // Reading takes a turn too: the Rust daemon looks at all of a project's files when it
     // does, and must not find Blood halfway through a change.
     f.clients[i].writes = match find_route(f.lines, path) { .Some(n) => f.lines[n].group.writes(request.method, path), .None => true }
-    // A tool may work on another project than the one it names, or on their list.
-    f.clients[i].everywhere = path == MCP_PATH || (project == "" && f.clients[i].writes)
+    f.clients[i].everywhere = project == "" && f.clients[i].writes
     f.clients[i].refreshes_secrets = path == "/v1/secrets/set" || path == "/v1/secrets/delete"
     f.clients[i].scrub_response = should_scrub_chat_response(path) || f.clients[i].media_project != ""
     f.clients[i].scrub_path = if f.clients[i].scrub_response { path.clone() } else { "" }
     if path == "/v1/chats/start" || f.clients[i].scrub_response {
         f.enqueue_secret_refresh()
     }
-    if f.clients[i].mcp.changes_answer() { f.clients[i].scrub_response = true }
     if plugin_folder_in(request, f.default_config_dir) is .Some((dir, config_dir)) { f.media.folders.remember(dir, config_dir) }
     f.clients[i].request = .Some(move request)
     if project == "" { f.place(i, "") } else { f.jobs.push(Job.Resolve { who: f.name(i), path: project }) }
@@ -657,7 +662,6 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Clock, std.sys.
             if f.clients[i].request is .Some(r) && r.path == EVENTS_PATH {
                 f.join_feed(i, .Some(path))
             } else {
-                f.guard_delete(i, path)
                 f.place(i, path)
             }
             f.settle(i)
@@ -679,6 +683,7 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Clock, std.sys.
         .Job_ended { number, caller, outcome, voice_outcome } => f.job_ended(number, outcome, caller, voice_outcome),
         .Expect { project, revision } => f.expect_notice(project, revision),
         .Edited { done: ended } => f.edited(move ended),
+        .Sorted { who, request, sorted } => f.sorted(who, move request, move sorted),
     }
 }
 
@@ -694,6 +699,7 @@ fn Front.end_turn(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 
 /// Sends client `i`'s request to the Rust daemon, on a connection of its own.
 fn Front.pass_on(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    f.guard_delete(i)
     let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
     let .Some((fd, connected)) = dial(f.rust) else { f.unreachable(i); return }
     let bearer = if f.clients[i].agent != "" { f.clients[i].agent } else { f.token }

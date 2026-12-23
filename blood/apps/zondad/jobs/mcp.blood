@@ -1,9 +1,6 @@
-/// What agents do with our jobs over MCP. The Rust daemon still answers `/v1/mcp`, and only it can
-/// tell whether an agent's token is good and which project it opens. So it gets every call first,
-/// and we add to its answer, or replace it, once it agreed.
-///
-/// Agents that a chat started know only the Rust daemon's own address and pass none of this. What
-/// keeps them from deleting a project under a job is the feed that [[Front.follow_job]] holds open.
+/// What agents do with our jobs over MCP. The tools about jobs and projects are still the Rust
+/// daemon's ([[tool_home]]), which does not know our jobs. It gets each call first, and we add to
+/// its answer, or replace it, once it agreed.
 namespace zondad
 
 /// A call that our jobs have a say in.
@@ -106,20 +103,18 @@ fn raw_object(m: Map<str, str>) -> str {
     w.finish()
 }
 
-/// Sends an MCP request on its way to the Rust daemon.
-fn Front.ask_mcp(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
-    if !(request.method is .Post) { f.to_rust(i, move request); return }
+/// Makes client `i`'s MCP request about `project` ready for the Rust daemon.
+fn Front.mind_our_jobs(mut f: Front, i: u64, project: str, mut request: Request) {
     let (call, instead) = read_mcp_call(request.body.view_of()) ?? (McpCall.Other, "")
-    f.clients[i].mcp = call.clone()
-    if call is .Delete { project_dir } {
-        // Whether it goes on is settled by [[Front.guard_delete]], once we know the real folder.
+    if call.changes_answer() { f.clients[i].scrub_response = true }
+    if call is .Delete { .. } {
+        // Whether it goes on is settled by [[Front.guard_delete]], when its turn has come.
+        f.clients[i].mcp = .Delete { project_dir: project.clone() }
         f.clients[i].mcp_instead = instead
-        f.clients[i].request = .Some(move request)
-        f.jobs.push(Job.Resolve { who: f.name(i), path: project_dir })
         return
     }
+    f.clients[i].mcp = call
     if instead != "" { request.body = body_of(instead) }
-    f.to_rust(i, move request)
 }
 
 fn body_of(text: str) -> std.bytes.Bytes {
@@ -128,15 +123,15 @@ fn body_of(text: str) -> std.bytes.Bytes {
     out
 }
 
-/// Keeps client `i` from deleting the project at `path`, its real folder, while a job of ours is
-/// active there. What the Rust daemon gets then is harmless and only shows that the token is good.
-fn Front.guard_delete(mut f: Front, i: u64, path: str) {
-    if !(f.clients[i].mcp is .Delete { .. }) { return }
-    if !f.media.store.active_in(path) { f.clients[i].mcp = .Delete { project_dir: path.clone() }; return }
+/// Keeps client `i` from deleting a project while a job of ours is active there. What the Rust
+/// daemon gets then is harmless and only shows that the token is good.
+fn Front.guard_delete(mut f: Front, i: u64) {
+    let .Delete { project_dir } = f.clients[i].mcp.clone() else { return }
+    if !f.media.store.active_in(project_dir) { return }
     let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
     request.body = body_of(f.clients[i].mcp_instead)
     f.clients[i].request = .Some(move request)
-    f.clients[i].mcp = .Refuse_delete { project_dir: path.clone() }
+    f.clients[i].mcp = .Refuse_delete { project_dir }
     f.clients[i].scrub_response = true
 }
 

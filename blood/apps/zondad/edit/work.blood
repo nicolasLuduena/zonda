@@ -9,7 +9,8 @@ struct EditJob { project: str, session: Option<Session>, work: EditWork }
 enum EditWork {
     /// A client's request. `turn` is its turn in the project's queue; `check` says that the Rust
     /// daemon has had a turn since Blood last looked at the project.
-    Answer { who: u64, turn: u64, request: Request, facts: Facts, check: bool },
+    /// `tool` is what the request asks for when it is an agent's call of a tool.
+    Answer { who: u64, turn: u64, request: Request, facts: Facts, check: bool, tool: Option<ToolCall> = .None },
     /// Let the Rust daemon take in what Blood wrote, before it gets its next request.
     HandOver,
 }
@@ -53,8 +54,11 @@ fn work_edits(
         let EditJob { project, session, work } = move job
         let desk = Desk { project: project.clone(), session: move session, rust: rust.clone(), news: News {} }
         let result = match move work {
-            .Answer { who, turn, request, facts, check } => {
-                let answered = try desk.answer(request, facts, check, registry_lock)
+            .Answer { who, turn, request, facts, check, tool } => {
+                let answered = match tool {
+                    .Some(call) => try desk.use_tool(call, check),
+                    .None => try desk.answer(request, facts, check, registry_lock),
+                }
                 let news = desk.news
                 match move answered {
                     .Ok((reply, change)) => EditResult.Answered { who, turn, reply, change, news },
@@ -223,8 +227,15 @@ fn not_open() -> EditError { EditError.NotOurs { reason: "the project is not ope
 /// The ways to change a project.
 enum ChangeWork { Commit { tx: zonda.proto.Transaction }, Undo, Redo, Restore { id: str } }
 
-/// Changes the open project on disk and in memory, or neither.
+/// Changes the open project, and answers as the `/v1/projects` requests do (`TxResponse`).
 fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
+    let diff = d.apply(work)?
+    let (reply, change) = Change.of(d.project, diff)?
+    (reply, .Some(change))
+}
+
+/// Changes the open project on disk and in memory, or neither.
+fn Desk.apply(mut d: Desk, work: ChangeWork) -> zonda.proto.DocumentDiff needs { std.sys.Clock, std.sys.Fs } fails { EditError } {
     let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
     let before = s.seen.clone()
     let made = try {
@@ -241,8 +252,7 @@ fn Desk.change(mut d: Desk, work: ChangeWork) -> (Reply, Option<Change>) needs {
     if kept is .Ok(_) && (made is .Ok(_) || !d.news.wrote) { d.session = .Some(move s) }
     let diff = made?
     kept?
-    let (reply, change) = Change.of(d.project, diff)?
-    (reply, .Some(change))
+    diff
 }
 
 /// The snapshot taken before turn `turn` of chat `thread` (`handle_chat_undo_turn`).
