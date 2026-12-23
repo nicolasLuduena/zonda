@@ -1,0 +1,607 @@
+/// Live workspace context capture, attachment wire mapping, project attachable asset
+/// discovery, and daemon JSON codecs for the ACP Chat composer (U9b).
+/// Ported from `crates/zonda-ui/src/shell.rs` and `crates/zonda-ui/src/daemon.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+/// Exact ticks per second in `zonda-time` (`705_600_000`).
+priv const TICKS_PER_SECOND_F64: f64 = 705_600_000.0
+
+/// Wire payload matching `WorkspaceContextPayload` in `crates/zonda-ui/src/daemon.rs`.
+@derive(Eq, Show)
+pub struct WorkspaceContextPayload {
+    pub active_deliverable_id: Option<str> = .None
+    pub active_composition_id: Option<str> = .None
+    pub active_page_id: Option<str> = .None
+    pub active_page_index: Option<u64> = .None
+    pub selected_layer_id: Option<str> = .None
+    pub selected_track_id: Option<str> = .None
+    pub selected_clip_id: Option<str> = .None
+    pub playhead_ticks: Option<i64> = .None
+    pub selected_range_start_ticks: Option<i64> = .None
+    pub selected_range_end_ticks: Option<i64> = .None
+}
+
+/// Encodes `WorkspaceContextPayload` omitting all `.None` fields (matching Rust
+/// `#[serde(skip_serializing_if = "Option::is_none")]`).
+pub fn WorkspaceContextPayload.encode_json(ctx: WorkspaceContextPayload) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    let first = true
+    if ctx.active_deliverable_id is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"active_deliverable_id\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if ctx.active_composition_id is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"active_composition_id\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if ctx.active_page_id is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"active_page_id\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if ctx.active_page_index is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"active_page_index\":$v")
+    }
+    if ctx.selected_layer_id is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"selected_layer_id\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if ctx.selected_track_id is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"selected_track_id\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if ctx.selected_clip_id is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"selected_clip_id\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if ctx.playhead_ticks is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"playhead_ticks\":$v")
+    }
+    if ctx.selected_range_start_ticks is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"selected_range_start_ticks\":$v")
+    }
+    if ctx.selected_range_end_ticks is .Some(v) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"selected_range_end_ticks\":$v")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Captures the live workspace selection context sent with `POST /v1/chats/prompt`,
+/// ported from `ShellState::capture_workspace_context` in `crates/zonda-ui/src/shell.rs`.
+pub fn capture_workspace_context(
+    desk: zonda_ui.Desk,
+    selected_track_id: Option<str> = .None,
+    selected_clip_id: Option<str> = .None,
+    playhead_ticks: Option<i64> = .None,
+) -> WorkspaceContextPayload {
+    let active_deliverable_id = desk.deliverable_id()
+    let active_composition_id = desk.active_composition_id()
+    let active_page_id: Option<str> = desk.page_id.clone()
+    let active_page_index: Option<u64> = .None
+    let resolved_playhead: Option<i64> = playhead_ticks
+
+    if desk.mirror is .Some(m) && active_composition_id is .Some(comp_id) {
+        if m.project.compositions.get_view(comp_id) is .Some(comp) {
+            match comp.body {
+                .Static { pages } => {
+                    if !pages.is_empty() {
+                        let matched_idx: Option<u64> = match desk.page_id {
+                            .Some(wanted) => {
+                                let found: Option<u64> = .None
+                                for i in 0..pages.len() {
+                                    if pages[i].id == wanted {
+                                        found = .Some(i)
+                                        break
+                                    }
+                                }
+                                found
+                            }
+                            .None => .None,
+                        }
+                        let idx = matched_idx ?? 0u64
+                        active_page_index = .Some(idx)
+                        if active_page_id.is_none() {
+                            active_page_id = .Some(pages[idx].id.clone())
+                        }
+                    }
+                }
+                .Timed { .. } => {
+                    if resolved_playhead.is_none() {
+                        if desk.launch.start_time_secs is .Some(secs) {
+                            if std.f64.is_finite(secs) && secs >= 0.0 {
+                                resolved_playhead = .Some((secs * TICKS_PER_SECOND_F64).round().to_i64())
+                            }
+                        } else {
+                            resolved_playhead = .Some(0i64)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let selected_layer_id = desk.layout.selection.selected_layer_id.clone()
+
+    WorkspaceContextPayload {
+        active_deliverable_id,
+        active_composition_id,
+        active_page_id,
+        active_page_index,
+        selected_layer_id,
+        selected_track_id: selected_track_id.clone(),
+        selected_clip_id: selected_clip_id.clone(),
+        playhead_ticks: resolved_playhead,
+        selected_range_start_ticks: .None,
+        selected_range_end_ticks: .None,
+    }
+}
+
+/// Wire input reference to one attachment sent with `POST /v1/chats/prompt`.
+@derive(Eq, Show)
+pub enum ChatAttachmentInput {
+    LocalFile { path: str }
+    ProjectSmartMedia { asset_id: str }
+    ProjectCopyDoc { doc_id: str }
+}
+
+pub fn ChatAttachmentInput.encode_json(a: ChatAttachmentInput) -> str {
+    match a {
+        .LocalFile { path } => "{\"kind\":\"local_file\",\"path\":${zonda_ui.json_text(path)}}",
+        .ProjectSmartMedia { asset_id } => "{\"kind\":\"project_smart_media\",\"asset_id\":${zonda_ui.json_text(asset_id)}}",
+        .ProjectCopyDoc { doc_id } => "{\"kind\":\"project_copy_doc\",\"doc_id\":${zonda_ui.json_text(doc_id)}}",
+    }
+}
+
+/// Maps a staged composer attachment to its `POST /v1/chats/prompt` wire input.
+pub fn chat_attachment_input(attachment: StagedChatAttachment) -> ChatAttachmentInput {
+    match attachment {
+        .LocalFile { path, .. } => ChatAttachmentInput.LocalFile { path: path.clone() },
+        .ProjectSmartMedia { asset_id, .. } => ChatAttachmentInput.ProjectSmartMedia { asset_id: asset_id.clone() },
+        .ProjectCopyDoc { doc_id, .. } => ChatAttachmentInput.ProjectCopyDoc { doc_id: doc_id.clone() },
+    }
+}
+
+/// Builds an optimistic `ChatAttachmentRecord` for a just-submitted turn before the daemon
+/// persists authoritative attachment metadata.
+pub fn optimistic_attachment_record(attachment: StagedChatAttachment) -> zonda.chats.ChatAttachmentRecord {
+    match attachment {
+        .LocalFile { path, name } => zonda.chats.ChatAttachmentRecord {
+            name: name.clone(),
+            mime_type: "",
+            size_bytes: 0u64,
+            source_kind: .LocalFile,
+            block_kind: .Resource,
+            asset_id: .None,
+            doc_id: .None,
+            display_path: .Some(path.clone()),
+        },
+        .ProjectSmartMedia { asset_id, name, .. } => zonda.chats.ChatAttachmentRecord {
+            name: name.clone(),
+            mime_type: "",
+            size_bytes: 0u64,
+            source_kind: .ProjectSmartMedia,
+            block_kind: .Resource,
+            asset_id: .Some(asset_id.clone()),
+            doc_id: .None,
+            display_path: .None,
+        },
+        .ProjectCopyDoc { doc_id, title, path } => zonda.chats.ChatAttachmentRecord {
+            name: if zonda.doc.is_blank(title) { path.clone() } else { title.clone() },
+            mime_type: "",
+            size_bytes: 0u64,
+            source_kind: .ProjectCopyDoc,
+            block_kind: .Resource,
+            asset_id: .None,
+            doc_id: .Some(doc_id.clone()),
+            display_path: .Some(path.clone()),
+        },
+    }
+}
+
+/// Fluent key for a `SmartMedia` kind label, matching `crates/zonda-ui/src/media.rs`.
+pub fn media_kind_label_key(kind: zonda.doc.MediaKind) -> str {
+    match kind {
+        .Image => "media-kind-image",
+        .Video => "media-kind-video",
+        .Audio => "media-kind-audio",
+        .Font => "media-kind-font",
+    }
+}
+
+/// Collects project-owned Smart Media and Copy Doc assets offered in the attach popover,
+/// in deterministic key order matching Rust's `BTreeMap` iteration.
+pub fn project_attachable_assets(desk: zonda_ui.Desk) -> Vec<ProjectAttachableAsset> {
+    let .Some(m) = desk.mirror else { return [] }
+    let project = m.project
+    let assets: Vec<ProjectAttachableAsset> = []
+
+    let media_ids = project.media.keys()
+    media_ids.sort()
+    for id in media_ids {
+        let .Some(media) = project.media.get_view(id) else { continue }
+        let file_name = zonda_ui.folder_name(media.asset_path)
+        let name = if !file_name.is_empty() { file_name } else { id.clone() }
+        let kind_label = desk.say(media_kind_label_key(media.kind))
+        assets.push(ProjectAttachableAsset.SmartMedia {
+            asset_id: id.clone(),
+            name,
+            kind_label,
+        })
+    }
+
+    let seen_docs: Set<str> = Set.new()
+    let deliv_ids = project.deliverables.keys()
+    deliv_ids.sort()
+    for d_id in deliv_ids {
+        let .Some(deliv) = project.deliverables.get_view(d_id) else { continue }
+        for doc in deliv.copy_docs {
+            if !seen_docs.insert(doc.id.clone()) { continue }
+            assets.push(ProjectAttachableAsset.CopyDoc {
+                doc_id: doc.id.clone(),
+                title: doc.title.clone(),
+                path: doc.path.clone(),
+            })
+        }
+    }
+
+    assets
+}
+
+// --- Daemon wire encoders and decoders ---
+
+/// Encodes `POST /v1/chats/agent-status` and `POST /v1/chats/agent-install` body.
+pub fn agent_status_request_body(project_dir: str, profile: zonda.chats.AgentProfileKind) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"profile\":${zonda_ui.json_text(profile_as_str(profile))}}"
+}
+
+/// Encodes `POST /v1/chats/start` body.
+pub fn chat_start_request_body(
+    project_dir: str,
+    profile: zonda.chats.AgentProfileKind,
+    thread_id: Option<str> = .None,
+    title: Option<str> = .None,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"project_dir\":")
+    out.push_str(zonda_ui.json_text(project_dir))
+    out.push_str(",\"profile\":")
+    out.push_str(zonda_ui.json_text(profile_as_str(profile)))
+    if thread_id is .Some(tid) {
+        out.push_str(",\"thread_id\":")
+        out.push_str(zonda_ui.json_text(tid))
+    }
+    if title is .Some(t) {
+        out.push_str(",\"title\":")
+        out.push_str(zonda_ui.json_text(t))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes `POST /v1/chats/config` body.
+pub fn chat_config_request_body(
+    project_dir: str,
+    thread_id: str,
+    config_id: Option<str>,
+    value: Option<str>,
+    fallback_permission_policy: Option<zonda.acp.FallbackPermissionPolicy>,
+    profile: Option<zonda.chats.AgentProfileKind>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"project_dir\":")
+    out.push_str(zonda_ui.json_text(project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(zonda_ui.json_text(thread_id))
+    if config_id is .Some(cid) {
+        out.push_str(",\"config_id\":")
+        out.push_str(zonda_ui.json_text(cid))
+    }
+    if value is .Some(v) {
+        out.push_str(",\"value\":")
+        out.push_str(zonda_ui.json_text(v))
+    }
+    if fallback_permission_policy is .Some(p) {
+        out.push_str(",\"fallback_permission_policy\":")
+        out.push_str(zonda_ui.json_text(fallback_policy_as_str(p)))
+    }
+    if profile is .Some(pr) {
+        out.push_str(",\"profile\":")
+        out.push_str(zonda_ui.json_text(profile_as_str(pr)))
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Encodes `POST /v1/chats/prompt` body.
+pub fn chat_prompt_request_body(
+    project_dir: str,
+    thread_id: str,
+    prompt: str,
+    attachments: [ChatAttachmentInput],
+    profile: Option<zonda.chats.AgentProfileKind>,
+    workspace_context: Option<WorkspaceContextPayload>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"project_dir\":")
+    out.push_str(zonda_ui.json_text(project_dir))
+    out.push_str(",\"thread_id\":")
+    out.push_str(zonda_ui.json_text(thread_id))
+    out.push_str(",\"prompt\":")
+    out.push_str(zonda_ui.json_text(prompt))
+    out.push_str(",\"attachments\":[")
+    for i in 0..attachments.len {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(attachments[i].encode_json())
+    }
+    out.push_byte(']')
+    if profile is .Some(pr) {
+        out.push_str(",\"profile\":")
+        out.push_str(zonda_ui.json_text(profile_as_str(pr)))
+    }
+    if workspace_context is .Some(ctx) {
+        out.push_str(",\"workspace_context\":")
+        out.push_str(ctx.encode_json())
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Builds the `GET /v1/skills?active_only=true&...` route for loading active skill badges.
+pub fn active_skills_route(
+    project_dir: Option<str>,
+    config_dir: Option<str>,
+    locale: str,
+) -> Option<str> {
+    let params: Vec<(str, str)> = [("active_only", "true")]
+    if project_dir is .Some(dir) && !dir.is_empty() {
+        params.push(("project", dir.clone()))
+    }
+    if config_dir is .Some(dir) && !dir.is_empty() {
+        params.push(("config_dir", dir.clone()))
+    }
+    let tag = "${locale.trim()}"
+    if !tag.is_empty() {
+        params.push(("locale", tag))
+    }
+    let built = try zonda.client.build_query_route("/v1/skills", params.view_of())
+    match built {
+        .Ok(r) => .Some(r),
+        .Err(_) => .None,
+    }
+}
+
+/// Decoded result of `POST /v1/chats/agent-status` or `POST /v1/chats/agent-install`.
+@derive(Eq, Show)
+pub struct AgentStatusReport {
+    pub profile: zonda.chats.AgentProfileKind
+    pub status: ChatAgentStatus
+    pub session_config: Option<zonda.acp.SessionConfigState> = .None
+    pub prompt_capabilities: Option<zonda.acp.PromptCapabilities> = .None
+}
+
+/// Decodes a `ChatAgentStatusWireResponse` JSON body returned by `zondad`.
+pub fn decode_agent_status_response(text: str) -> Result<AgentStatusReport, str> {
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(val) = parsed else { return .Err("invalid agent status JSON") }
+    let .Object { keys, values } = val else { return .Err("expected JSON object for agent status") }
+    let n = std.num.min<u64>(keys.len(), values.len())
+
+    let state_str: Option<str> = .None
+    let profile_opt: Option<zonda.chats.AgentProfileKind> = .None
+    let program: Option<str> = .None
+    let package: Option<str> = .None
+    let detail: Option<str> = .None
+    let session_config: Option<zonda.acp.SessionConfigState> = .None
+    let prompt_capabilities: Option<zonda.acp.PromptCapabilities> = .None
+
+    for i in 0..n {
+        let k = keys.get(i)
+        let fv = values.get(i)
+        match k {
+            "project_dir" => {}
+            "profile" => {
+                let .Some(s) = fv.as_str() else { return .Err("expected string for `profile`") }
+                profile_opt = profile_from_cli_arg(s)
+            }
+            "state" => {
+                let .Some(s) = fv.as_str() else { return .Err("expected string for `state`") }
+                state_str = .Some(s)
+            }
+            "program" => {
+                let .Some(s) = fv.as_str() else { return .Err("expected string for `program`") }
+                program = .Some(s)
+            }
+            "package" => {
+                if !fv.is_null() {
+                    let .Some(s) = fv.as_str() else { return .Err("expected string for `package`") }
+                    package = .Some(s)
+                }
+            }
+            "agent_name" | "agent_version" => {}
+            "detail" => {
+                if !fv.is_null() {
+                    let .Some(s) = fv.as_str() else { return .Err("expected string for `detail`") }
+                    detail = .Some(s)
+                }
+            }
+            "session_config" => {
+                if !fv.is_null() {
+                    let cfg = try zonda.acp.SessionConfigState.from_json_value(fv)
+                    match move cfg {
+                        .Ok(c) => session_config = .Some(move c),
+                        .Err(_) => return .Err("invalid `session_config`"),
+                    }
+                }
+            }
+            "prompt_capabilities" => {
+                if !fv.is_null() {
+                    let raw = zonda.acp.encode_json_value_canonical(fv)
+                    let caps = try std.json.decode<zonda.acp.PromptCapabilities>(raw)
+                    match caps {
+                        .Ok(c) => prompt_capabilities = .Some(c),
+                        .Err(_) => return .Err("invalid `prompt_capabilities`"),
+                    }
+                }
+            }
+            other => return .Err("unknown field `$other` in agent status"),
+        }
+    }
+
+    let .Some(profile) = profile_opt else { return .Err("missing or unknown `profile`") }
+    let .Some(st_str) = state_str else { return .Err("missing `state`") }
+    let .Some(prog) = program else { return .Err("missing `program`") }
+    let status: ChatAgentStatus = match st_str {
+        "ready" => .Ready,
+        "not_installed" => .NotInstalled { program: prog.clone(), package: package.clone() },
+        "failed" => .Failed { reason: detail.clone() ?? prog.clone() },
+        "npm_missing" => .NpmMissing,
+        "install_failed" => .InstallFailed { reason: detail.clone() ?? prog.clone() },
+        other => return .Err("unknown agent state `$other`"),
+    }
+    .Ok(AgentStatusReport { profile, status, session_config, prompt_capabilities })
+}
+
+/// Decoded response of `POST /v1/chats/config`.
+@derive(Eq, Show)
+pub struct ChatSetConfigResponse {
+    pub project_dir: str
+    pub thread_id: str
+    pub session_config: zonda.acp.SessionConfigState
+    pub preferences: zonda.chats.ChatThreadPreferences
+    pub prompt_capabilities: zonda.acp.PromptCapabilities
+}
+
+/// Decodes a `POST /v1/chats/config` wire response.
+pub fn decode_chat_config_response(text: str) -> Result<ChatSetConfigResponse, str> {
+    let parsed = try std.json.Value.parse(text)
+    let .Ok(val) = parsed else { return .Err("invalid chat config JSON") }
+    let .Object { keys, values } = val else { return .Err("expected JSON object for chat config") }
+    let n = std.num.min<u64>(keys.len(), values.len())
+
+    let project_dir: Option<str> = .None
+    let thread_id: Option<str> = .None
+    let session_config: Option<zonda.acp.SessionConfigState> = .None
+    let preferences: Option<zonda.chats.ChatThreadPreferences> = .None
+    let prompt_capabilities: Option<zonda.acp.PromptCapabilities> = .None
+
+    for i in 0..n {
+        let k = keys.get(i)
+        let fv = values.get(i)
+        match k {
+            "project_dir" => {
+                let .Some(s) = fv.as_str() else { return .Err("expected string for `project_dir`") }
+                project_dir = .Some(s)
+            }
+            "thread_id" => {
+                let .Some(s) = fv.as_str() else { return .Err("expected string for `thread_id`") }
+                thread_id = .Some(s)
+            }
+            "session_config" => {
+                let cfg = try zonda.acp.SessionConfigState.from_json_value(fv)
+                match move cfg {
+                    .Ok(c) => session_config = .Some(move c),
+                    .Err(_) => return .Err("invalid `session_config`"),
+                }
+            }
+            "preferences" => {
+                let raw = zonda.acp.encode_json_value_canonical(fv)
+                let p = try std.json.decode<zonda.chats.ChatThreadPreferences>(raw)
+                match move p {
+                    .Ok(pr) => preferences = .Some(move pr),
+                    .Err(_) => return .Err("invalid `preferences`"),
+                }
+            }
+            "prompt_capabilities" => {
+                let raw = zonda.acp.encode_json_value_canonical(fv)
+                let c = try std.json.decode<zonda.acp.PromptCapabilities>(raw)
+                match c {
+                    .Ok(caps) => prompt_capabilities = .Some(caps),
+                    .Err(_) => return .Err("invalid `prompt_capabilities`"),
+                }
+            }
+            other => return .Err("unknown field `$other` in chat config response"),
+        }
+    }
+
+    let .Some(pdir) = project_dir else { return .Err("missing `project_dir`") }
+    let .Some(tid) = thread_id else { return .Err("missing `thread_id`") }
+    let .Some(cfg) = move session_config else { return .Err("missing `session_config`") }
+    let .Some(prefs) = move preferences else { return .Err("missing `preferences`") }
+    let .Some(caps) = prompt_capabilities else { return .Err("missing `prompt_capabilities`") }
+    .Ok(ChatSetConfigResponse {
+        project_dir: pdir,
+        thread_id: tid,
+        session_config: move cfg,
+        preferences: move prefs,
+        prompt_capabilities: caps,
+    })
+}
+
+/// Acknowledgement returned by `POST /v1/chats/prompt`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ChatPromptAck {
+    pub project_dir: str
+    pub thread_id: str
+    pub turn_id: str
+    pub turn_index: u64
+}
+
+pub fn decode_chat_prompt_ack(text: str) -> ChatPromptAck fails { std.json.Bad } {
+    std.json.decode<ChatPromptAck>(text)?
+}
+
+@derive(std.Json)
+priv struct MarkdownSkillWire {
+    id: str
+    name: str
+}
+
+@derive(std.Json)
+priv struct ResolvedSkillWire {
+    skill: MarkdownSkillWire
+    source: str
+    enabled: bool = false
+}
+
+@derive(std.Json)
+priv struct SkillsWireResponse {
+    skills: Vec<ResolvedSkillWire> = []
+}
+
+/// Decodes a `GET /v1/skills?active_only=true` response into enabled `ActiveSkillBadge`s.
+pub fn decode_active_skills_response(text: str) -> Vec<ActiveSkillBadge> fails { std.json.Bad } {
+    let resp: SkillsWireResponse = std.json.decode<SkillsWireResponse>(text)?
+    let out: Vec<ActiveSkillBadge> = []
+    for entry in resp.skills {
+        if entry.enabled {
+            out.push(ActiveSkillBadge {
+                id: entry.skill.id.clone(),
+                name: entry.skill.name.clone(),
+                source: entry.source.clone(),
+            })
+        }
+    }
+    out
+}
