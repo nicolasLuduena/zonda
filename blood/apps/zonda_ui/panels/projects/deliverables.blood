@@ -1,0 +1,548 @@
+/// Pure Left Sidebar Deliverables model, active-item resolution, and atomic Transaction builders.
+/// Ported from `crates/zonda-ui/src/deliverables.rs` (kept view-free per ADR-0001).
+namespace zonda_ui.panels.projects
+
+/// Default canvas width (in pixels) for a newly created static Deliverable & Composition.
+pub const DEFAULT_STATIC_WIDTH: u32 = 1080
+/// Default canvas height (in pixels) for a newly created static Deliverable & Composition.
+pub const DEFAULT_STATIC_HEIGHT: u32 = 1080
+/// Default canvas width (in pixels) for a newly created timed Deliverable & Composition.
+pub const DEFAULT_TIMED_WIDTH: u32 = 1920
+/// Default canvas height (in pixels) for a newly created timed Deliverable & Composition.
+pub const DEFAULT_TIMED_HEIGHT: u32 = 1080
+/// Default duration (in whole seconds, converted to exact `zonda.time` ticks) for a newly created timed Composition.
+pub const DEFAULT_TIMED_DURATION_SECS: i64 = 10
+
+priv const MAX_SEQUENTIAL_ID_ATTEMPTS: u32 = 100_000
+
+/// Backing `Composition` kind surfaced by each Left Sidebar Deliverable entry.
+@derive(Copy, Eq, Hash, Show)
+pub enum DeliverableCompositionKind {
+    Static
+    Timed
+}
+
+/// Returns the Fluent `.ftl` key for this kind's localized badge (`Static` / `Timed`).
+pub fn DeliverableCompositionKind.badge_key(k: DeliverableCompositionKind) -> str {
+    match k {
+        .Static => "deliverable-kind-static"
+        .Timed => "deliverable-kind-timed"
+    }
+}
+
+/// Returns the default `ExportFormat` assigned when creating a Deliverable of this kind.
+pub fn DeliverableCompositionKind.default_export_format(k: DeliverableCompositionKind) -> zonda.doc.ExportFormat {
+    match k {
+        .Static => .Png
+        .Timed => .Mp4
+    }
+}
+
+/// Returns default `(width, height)` canvas dimensions for newly created Deliverables of this kind.
+pub fn DeliverableCompositionKind.default_dimensions(k: DeliverableCompositionKind) -> (u32, u32) {
+    match k {
+        .Static => (DEFAULT_STATIC_WIDTH, DEFAULT_STATIC_HEIGHT)
+        .Timed => (DEFAULT_TIMED_WIDTH, DEFAULT_TIMED_HEIGHT)
+    }
+}
+
+/// Returns the Fluent `.ftl` key for the default display name template (`$index`).
+pub fn DeliverableCompositionKind.default_name_key(k: DeliverableCompositionKind) -> str {
+    match k {
+        .Static => "deliverables-default-static-name"
+        .Timed => "deliverables-default-timed-name"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for the Transaction label when creating a Deliverable of this kind.
+pub fn DeliverableCompositionKind.create_tx_label_key(k: DeliverableCompositionKind) -> str {
+    match k {
+        .Static => "deliverables-tx-create-static"
+        .Timed => "deliverables-tx-create-timed"
+    }
+}
+
+/// Read-only view model for a single Project `Deliverable` rendered in the Left Sidebar.
+@derive(Eq, Show)
+pub struct DeliverableListItem {
+    pub id: str
+    pub name: str
+    pub kind: DeliverableCompositionKind
+    pub is_active: bool
+}
+
+/// Structured validation errors returned when constructing Deliverable Transactions.
+@derive(Eq, Show)
+pub enum DeliverableActionError {
+    InvalidName
+    DeliverableNotFound { id: str }
+    UnchangedName { id: str }
+    Protocol { reason: str }
+}
+
+/// English Display message matching Rust's `DeliverableActionError`.
+priv fn DeliverableActionError.message(err: DeliverableActionError) -> str {
+    match err {
+        .InvalidName => "deliverable name cannot be empty, whitespace, or contain NUL bytes"
+        .DeliverableNotFound { id } => "deliverable `$id` not found in project"
+        .UnchangedName { id } => "deliverable `$id` name is unchanged"
+        .Protocol { reason } => "failed to construct valid protocol transaction: $reason"
+    }
+}
+
+/// Maps a `DeliverableActionError` into a localized Fluent string for UI error banners.
+pub fn localize_deliverable_action_error(
+    catalog: zonda.i18n.Catalog,
+    err: DeliverableActionError,
+) -> str {
+    match err {
+        .InvalidName => catalog.format_key("deliverables-err-invalid-name", zonda.i18n.Args.new())
+        .DeliverableNotFound { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("deliverables-err-not-found", args)
+        }
+        .UnchangedName { id } => {
+            let args = zonda.i18n.Args.new()
+            args.text("id", id)
+            catalog.format_key("deliverables-err-unchanged-name", args)
+        }
+        .Protocol { reason } => {
+            let args = zonda.i18n.Args.new()
+            args.text("reason", reason)
+            catalog.format_key("deliverables-err-protocol", args)
+        }
+    }
+}
+
+/// Output of `build_create_deliverable_transaction`, bundling generated IDs and the atomic `Transaction`.
+@derive(Eq, Show)
+pub struct CreatedDeliverableTx {
+    pub deliverable_id: str
+    pub composition_id: str
+    pub transaction: zonda.proto.Transaction
+}
+
+/// Transient UI state for the Left Sidebar Deliverables section (kept pure and view-free).
+@derive(Eq, Show)
+pub struct DeliverablesPanelState {
+    renaming_deliverable_id: Option<str> = .None
+    pending_select_deliverable_id: Option<str> = .None
+}
+
+pub fn DeliverablesPanelState.new() -> DeliverablesPanelState {
+    DeliverablesPanelState {}
+}
+
+/// Returns the deliverable ID currently open in inline rename mode, if any.
+pub fn DeliverablesPanelState.renaming_id(s: DeliverablesPanelState) -> Option<str> {
+    s.renaming_deliverable_id.clone()
+}
+
+/// Opens inline rename mode for `deliverable_id`.
+pub fn DeliverablesPanelState.begin_rename(mut s: DeliverablesPanelState, deliverable_id: str) {
+    s.renaming_deliverable_id = .Some(deliverable_id.clone())
+}
+
+/// Exits inline rename mode without mutating the document.
+pub fn DeliverablesPanelState.cancel_rename(mut s: DeliverablesPanelState) {
+    s.renaming_deliverable_id = .None
+}
+
+/// Records a newly created deliverable ID to auto-select once its diff arrives.
+pub fn DeliverablesPanelState.set_pending_select(mut s: DeliverablesPanelState, deliverable_id: str) {
+    s.pending_select_deliverable_id = .Some(deliverable_id.clone())
+}
+
+/// Clears any pending auto-selection (for example when a transaction dispatch fails).
+pub fn DeliverablesPanelState.clear_pending_select(mut s: DeliverablesPanelState) {
+    s.pending_select_deliverable_id = .None
+}
+
+/// Reconciles transient panel state against an updated `Project` mirror, returning the
+/// resolved active deliverable ID to store in `WorkspaceSelection`.
+pub fn DeliverablesPanelState.reconcile_with_project(
+    mut s: DeliverablesPanelState,
+    project: zonda.doc.Project,
+    current_selected: Option<str>,
+) -> Option<str> {
+    let (resolved, _) = s.reconcile_with_project_and_composition(project, current_selected, .None)
+    resolved
+}
+
+/// Reconciles transient panel state against `project`, honoring an initial
+/// `preferred_composition` (e.g. from `--composition`) when no Deliverable is selected yet.
+///
+/// Returns `(resolved_deliverable_id, should_clear_canvas_selection)`. Canvas selection
+/// (`selected_composition_id`, `selected_page_id`, `selected_timeline_clip`) is only cleared
+/// when switching away from an existing Deliverable or when the resolved Deliverable points
+/// to a different Composition than `preferred_composition`.
+pub fn DeliverablesPanelState.reconcile_with_project_and_composition(
+    mut s: DeliverablesPanelState,
+    project: zonda.doc.Project,
+    current_selected: Option<str>,
+    preferred_composition: Option<str>,
+) -> (Option<str>, bool) {
+    if s.renaming_deliverable_id is .Some(renaming) && !project.deliverables.contains(renaming) {
+        s.renaming_deliverable_id = .None
+    }
+
+    let next_selected: Option<str> = if s.pending_select_deliverable_id is .Some(pending)
+        && project.deliverables.contains(pending)
+    {
+        std.mem.replace(mut s.pending_select_deliverable_id, .None)
+    } else {
+        resolve_deliverable_id_for_composition(project, current_selected, preferred_composition)
+    }
+
+    if next_selected == current_selected {
+        return (next_selected, false)
+    }
+
+    let resolved_comp_id: Option<str> = if next_selected is .Some(id)
+        && project.deliverables.get_view(id) is .Some(deliv)
+    {
+        .Some(deliv.composition_id.clone())
+    } else {
+        .None
+    }
+
+    let should_clear_canvas_selection = current_selected is .Some(_)
+        || (preferred_composition is .Some(pref_comp)
+            && resolved_comp_id is .Some(res_comp)
+            && res_comp != pref_comp)
+
+    (next_selected, should_clear_canvas_selection)
+}
+
+/// Resets transient editing state when switching Projects or closing the active mirror.
+pub fn DeliverablesPanelState.reset(mut s: DeliverablesPanelState) {
+    s.renaming_deliverable_id = .None
+    s.pending_select_deliverable_id = .None
+}
+
+/// Resolves the effective active `Deliverable` ID for `project`.
+///
+/// Honors `preferred` when it exists in `project.deliverables`, otherwise falls back to the
+/// first Deliverable in deterministic lexicographic key order (or `.None` if the Project has none).
+pub fn resolve_active_deliverable_id(
+    project: zonda.doc.Project,
+    preferred: Option<str>,
+) -> Option<str> {
+    if preferred is .Some(id) && project.deliverables.contains(id) {
+        return .Some(id.clone())
+    }
+    first_sorted_deliverable_key(project)
+}
+
+/// Resolves the active `Deliverable` ID while inferring the first Deliverable referencing
+/// `preferred_composition` when `preferred_deliverable` is absent.
+pub fn resolve_deliverable_id_for_composition(
+    project: zonda.doc.Project,
+    preferred_deliverable: Option<str>,
+    preferred_composition: Option<str>,
+) -> Option<str> {
+    if preferred_deliverable is .Some(id) && project.deliverables.contains(id) {
+        return .Some(id.clone())
+    }
+    let keys = sorted_deliverable_keys(project)
+    if preferred_deliverable is .None && preferred_composition is .Some(comp_id) {
+        for deliv_id in keys {
+            if project.deliverables.get_view(deliv_id) is .Some(deliv)
+                && deliv.composition_id == comp_id
+            {
+                return .Some(deliv_id.clone())
+            }
+        }
+    }
+    if keys.is_empty() { .None } else { .Some(keys[0].clone()) }
+}
+
+priv fn sorted_deliverable_keys(project: zonda.doc.Project) -> Vec<str> {
+    let keys = project.deliverables.keys()
+    keys.sort()
+    keys
+}
+
+priv fn first_sorted_deliverable_key(project: zonda.doc.Project) -> Option<str> {
+    let keys = sorted_deliverable_keys(project)
+    if keys.is_empty() { .None } else { .Some(keys[0].clone()) }
+}
+
+priv fn deliverable_composition_kind(
+    project: zonda.doc.Project,
+    composition_id: str,
+) -> DeliverableCompositionKind {
+    if project.compositions.get_view(composition_id) is .Some(comp) {
+        match comp.body {
+            .Static { .. } => .Static
+            .Timed { .. } => .Timed
+        }
+    } else {
+        .Static
+    }
+}
+
+/// Resolves only the active `DeliverableListItem` without allocating a full list.
+priv fn resolve_active_deliverable_item(
+    project: zonda.doc.Project,
+    active_deliverable_id: Option<str>,
+) -> Option<DeliverableListItem> {
+    let .Some(resolved_id) = resolve_active_deliverable_id(project, active_deliverable_id) else {
+        return .None
+    }
+    let .Some(deliv) = project.deliverables.get_view(resolved_id) else {
+        return .None
+    }
+    .Some(DeliverableListItem {
+        id: resolved_id.clone()
+        name: deliv.name.clone()
+        kind: deliverable_composition_kind(project, deliv.composition_id)
+        is_active: true
+    })
+}
+
+/// Projects all `Deliverable`s in `project` into deterministic `DeliverableListItem`s with
+/// static vs. timed `DeliverableCompositionKind` indicators and active selection flags.
+pub fn list_project_deliverables(
+    project: zonda.doc.Project,
+    active_deliverable_id: Option<str>,
+) -> Vec<DeliverableListItem> {
+    let resolved_active = resolve_active_deliverable_id(project, active_deliverable_id)
+    let keys = sorted_deliverable_keys(project)
+    let items: Vec<DeliverableListItem> = Vec.with_capacity(keys.len())
+
+    for deliv_id in keys {
+        let .Some(deliv) = project.deliverables.get_view(deliv_id) else { continue }
+        let kind = deliverable_composition_kind(project, deliv.composition_id)
+        items.push(DeliverableListItem {
+            id: deliv_id.clone()
+            name: deliv.name.clone()
+            kind
+            is_active: resolved_active == .Some(deliv_id.clone())
+        })
+    }
+
+    items
+}
+
+/// Builds a single atomic, undoable `Transaction` creating both a fresh static or timed
+/// `Composition` and a backing `Deliverable` referencing it.
+///
+/// Works even on a brand-new Project with zero existing Compositions, generating collision-free
+/// sequential IDs (`deliv-1`/`comp-1`, `deliv-2`/`comp-2`, ...).
+pub fn build_create_deliverable_transaction(
+    project: zonda.doc.Project,
+    kind: DeliverableCompositionKind,
+    name: str,
+    default_page_name: str,
+    tx_label: str,
+) -> CreatedDeliverableTx fails { DeliverableActionError } {
+    let clean_name = sanitize_deliverable_name(name)?
+    let page_name = sanitize_page_name(default_page_name)
+
+    let deliverable_id = next_available_id("deliv", project.deliverables)?
+    let composition_id = next_available_id("comp", project.compositions)?
+
+    let (width, height) = kind.default_dimensions()
+    let composition = match kind {
+        .Static => zonda.doc.Composition {
+            id: composition_id.clone()
+            name: clean_name.clone()
+            body: .Static {
+                pages: [zonda.doc.Page {
+                    id: "page-1"
+                    name: page_name
+                    width
+                    height
+                    background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 30u8, 255u8)
+                    layers: []
+                }]
+            }
+        }
+        .Timed => {
+            let duration = try {
+                zonda.time.Ticks.from_seconds(DEFAULT_TIMED_DURATION_SECS)?
+            } catch {
+                err => fail DeliverableActionError.Protocol { reason: err.message() }
+            }
+            zonda.doc.Composition {
+                id: composition_id.clone()
+                name: clean_name.clone()
+                body: .Timed {
+                    timeline: zonda.doc.Timeline {
+                        width
+                        height
+                        background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
+                        frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }
+                        duration
+                        tracks: []
+                    }
+                }
+            }
+        }
+    }
+
+    let deliverable = zonda.doc.Deliverable {
+        id: deliverable_id.clone()
+        name: clean_name
+        composition_id: composition_id.clone()
+        format: kind.default_export_format()
+        width
+        height
+        copy_docs: []
+    }
+
+    let transaction = try {
+        zonda.proto.Transaction.new(
+            tx_label,
+            [
+                zonda.proto.Command.CreateComposition { composition: move composition },
+                zonda.proto.Command.CreateDeliverable { deliverable: move deliverable },
+            ],
+        )?
+    } catch {
+        err => fail DeliverableActionError.Protocol { reason: err.message() }
+    }
+
+    CreatedDeliverableTx {
+        deliverable_id
+        composition_id
+        transaction: move transaction
+    }
+}
+
+/// Builds an atomic, undoable `Transaction` renaming an existing `Deliverable`.
+pub fn build_rename_deliverable_transaction(
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    new_name: str,
+    tx_label: str,
+) -> zonda.proto.Transaction fails { DeliverableActionError } {
+    let clean_name = sanitize_deliverable_name(new_name)?
+    let .Some(existing) = project.deliverables.get_view(deliverable_id) else {
+        fail DeliverableActionError.DeliverableNotFound { id: deliverable_id.clone() }
+    }
+
+    if existing.name == clean_name {
+        fail DeliverableActionError.UnchangedName { id: deliverable_id.clone() }
+    }
+
+    try {
+        zonda.proto.Transaction.single(
+            tx_label,
+            zonda.proto.Command.RenameDeliverable {
+                deliverable_id: deliverable_id.clone()
+                name: clean_name
+            },
+        )?
+    } catch {
+        err => fail DeliverableActionError.Protocol { reason: err.message() }
+    }
+}
+
+/// Trims leading and trailing Unicode whitespace, matching Rust's `str::trim()`.
+priv fn trim_unicode(raw: str) -> str {
+    let start: u64 = 0
+    let n = raw.len()
+    while start < n {
+        let dec = std.text.decode_char(raw, start)
+        if dec.len == 0 || !zonda.doc.is_unicode_whitespace(dec.c) { break }
+        start += dec.len
+    }
+    let end: u64 = n
+    while end > start {
+        let prev = raw.floor_char_boundary(end - 1)
+        let dec = std.text.decode_char(raw, prev)
+        if dec.len == 0 || !zonda.doc.is_unicode_whitespace(dec.c) { break }
+        end = prev
+    }
+    "${raw[start..end]}"
+}
+
+priv fn sanitize_deliverable_name(raw: str) -> str fails { DeliverableActionError } {
+    if zonda.doc.contains_nul(raw) {
+        fail .InvalidName
+    }
+    let trimmed = trim_unicode(raw)
+    if trimmed == "" {
+        fail .InvalidName
+    }
+    trimmed
+}
+
+priv fn sanitize_page_name(raw: str) -> str {
+    let trimmed = trim_unicode(raw)
+    if trimmed == "" || zonda.doc.contains_nul(raw) {
+        "Page 1"
+    } else {
+        trimmed
+    }
+}
+
+priv fn next_available_id<V>(prefix: str, map: Map<str, V>) -> str fails { DeliverableActionError } {
+    let n: u32 = 1
+    while n <= MAX_SEQUENTIAL_ID_ATTEMPTS {
+        let candidate = "$prefix-$n"
+        if !map.contains(candidate) {
+            return candidate
+        }
+        n += 1
+    }
+    fail DeliverableActionError.Protocol { reason: "exhausted sequential `$prefix` identifiers" }
+}
+
+test "resolve_active_deliverable_item_and_error_display_messages" {
+    let project = zonda.doc.Project.new("Studio", "2026-12-16T00:00:00Z")?
+    assert resolve_active_deliverable_item(project, .None) is .None
+    project.compositions.insert(
+        "comp-1",
+        zonda.doc.Composition {
+            id: "comp-1", name: "Carousel"
+            body: .Static {
+                pages: [zonda.doc.Page {
+                    id: "page-1", name: "Slide 1", width: 1080u32, height: 1080u32
+                    background: zonda.doc.ColorRgba.from_u8(20u8, 24u8, 30u8, 255u8), layers: []
+                }]
+            }
+        },
+    )
+    project.compositions.insert(
+        "comp-2",
+        zonda.doc.Composition {
+            id: "comp-2", name: "Reel"
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 1920u32, height: 1080u32
+                    background: zonda.doc.ColorRgba.from_u8(16u8, 18u8, 22u8, 255u8)
+                    frame_rate: zonda.time.FrameRate { num: 30u32, den: 1u32 }
+                    duration: zonda.time.Ticks.from_seconds(10)?, tracks: []
+                }
+            }
+        },
+    )
+    project.deliverables.insert(
+        "deliv-a",
+        zonda.doc.Deliverable { id: "deliv-a", name: "Alpha", composition_id: "comp-1", format: .Png, width: 1080u32, height: 1080u32, copy_docs: [] },
+    )
+    project.deliverables.insert(
+        "deliv-b",
+        zonda.doc.Deliverable { id: "deliv-b", name: "Beta", composition_id: "comp-2", format: .Mp4, width: 1920u32, height: 1080u32, copy_docs: [] },
+    )
+
+    let .Some(active_b) = resolve_active_deliverable_item(project, .Some("deliv-b")) else { assert false; return }
+    assert active_b.id == "deliv-b" && active_b.name == "Beta" && active_b.kind == .Timed && active_b.is_active
+    let .Some(fallback) = resolve_active_deliverable_item(project, .Some("deliv-missing")) else { assert false; return }
+    assert fallback.id == "deliv-a" && fallback.kind == .Static
+
+    let es = zonda.i18n.bundled()?
+    let _ = es.set_locale("es")?
+    for err in [
+        DeliverableActionError.InvalidName,
+        DeliverableActionError.DeliverableNotFound { id: "deliv-99" },
+        DeliverableActionError.UnchangedName { id: "deliv-1" },
+        DeliverableActionError.Protocol { reason: "tx-limit" },
+    ] {
+        assert localize_deliverable_action_error(es, err) != err.message()
+    }
+}
