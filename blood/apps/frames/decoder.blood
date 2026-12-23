@@ -1,0 +1,585 @@
+/// Blood FFI wrapper over `frames.c`: `probe_video`, `decode_frame_at`, linear
+/// `VideoDecoderSession`, and linear `AsyncVideoDecoder` with 3-buffer recycled handoff.
+namespace frames
+
+const STATUS_OK: i32 = 0
+const STATUS_PATH_TRAVERSAL: i32 = 1
+const STATUS_IO: i32 = 2
+const STATUS_OPEN_FAILED: i32 = 3
+const STATUS_NO_VIDEO_STREAM: i32 = 4
+const STATUS_DECODE_FAILED: i32 = 5
+const STATUS_SEEK_FAILED: i32 = 6
+const STATUS_INVALID_DIMENSIONS: i32 = 7
+const STATUS_TIME_OVERFLOW: i32 = 8
+const STATUS_TIME_ZERO_DEN: i32 = 9
+const STATUS_FFMPEG_INIT: i32 = 10
+
+@repr(C) @derive(Copy, Eq, Show)
+priv struct FramesProbeRaw {
+    width: u32 = 0
+    height: u32 = 0
+    fps_num: u32 = 0
+    fps_den: u32 = 0
+    is_yuv420p: u32 = 0
+    color_space: u32 = 0
+    color_range: u32 = 0
+    reserved: u32 = 0
+    duration_ticks: i64 = 0
+    frame_count: u64 = 0
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+priv struct FramesFrameMeta {
+    seq: u64 = 0
+    pts_ticks: i64 = 0
+    width: u32 = 0
+    height: u32 = 0
+    y_stride: u32 = 0
+    uv_stride: u32 = 0
+    color_space: u32 = 0
+    color_range: u32 = 0
+}
+
+@repr(C) @derive(Copy, Eq, Show)
+priv struct FramesHandoffStatsRaw {
+    published_count: u64 = 0
+    overwritten_count: u64 = 0
+    recycled_count: u64 = 0
+    pool_len: u64 = 0
+}
+
+pub extern service FramesFfi {
+    fn probe_video(
+        path: [u8],
+        mut out_probe: FramesProbeRaw,
+        mut codec_buf: [u8],
+        mut out_codec_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+        mut out_bad_w: u32,
+        mut out_bad_h: u32,
+    ) -> i32 = "frames_probe_video"
+
+    fn session_open(
+        path: [u8],
+        mut out_handle: u64,
+        mut out_probe: FramesProbeRaw,
+        mut codec_buf: [u8],
+        mut out_codec_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+        mut out_bad_w: u32,
+        mut out_bad_h: u32,
+    ) -> i32 = "frames_session_open"
+
+    fn session_decode_at(
+        handle: u64,
+        target_ticks: i64,
+        mut out_meta: FramesFrameMeta,
+        mut y_buf: [u8],
+        mut u_buf: [u8],
+        mut v_buf: [u8],
+        mut err_buf: [u8],
+        mut out_bad_w: u32,
+        mut out_bad_h: u32,
+    ) -> i32 = "frames_session_decode_at"
+
+    fn session_seek_count(handle: u64) -> u64 = "frames_session_seek_count"
+    fn session_decoded_frame_count(handle: u64) -> u64 = "frames_session_decoded_frame_count"
+    fn session_destroy(handle: u64) = "frames_session_destroy"
+
+    fn async_open(
+        path: [u8],
+        mut out_handle: u64,
+        mut out_probe: FramesProbeRaw,
+        mut codec_buf: [u8],
+        mut out_codec_len: u64,
+        mut err_buf: [u8],
+        mut out_errno: i32,
+        mut out_bad_w: u32,
+        mut out_bad_h: u32,
+    ) -> i32 = "frames_async_open"
+
+    fn async_request_seek(handle: u64, target_ticks: i64) = "frames_async_request_seek"
+    fn async_request_frame(handle: u64, target_ticks: i64) = "frames_async_request_frame"
+    fn async_wait_settled(handle: u64, timeout_ms: u64) -> u32 = "frames_async_wait_settled"
+
+    fn async_try_take_newer(
+        handle: u64,
+        uploaded_seq: u64,
+        mut out_meta: FramesFrameMeta,
+        mut y_buf: [u8],
+        mut u_buf: [u8],
+        mut v_buf: [u8],
+        mut out_slot_id: u64,
+    ) -> u32 = "frames_async_try_take_newer"
+
+    fn async_recycle(handle: u64, slot_id: u64) = "frames_async_recycle"
+    fn async_stats(handle: u64, mut out_stats: FramesHandoffStatsRaw) = "frames_async_stats"
+    fn async_coalesced_seeks(handle: u64) -> u64 = "frames_async_coalesced_seeks"
+    fn async_wake_count(handle: u64) -> u64 = "frames_async_wake_count"
+    fn async_last_error(handle: u64, mut err_buf: [u8]) -> i64 = "frames_async_last_error"
+    fn async_has_failed(handle: u64) -> u32 = "frames_async_has_failed"
+    fn async_destroy(handle: u64) = "frames_async_destroy"
+
+    fn yuv420p_to_rgba8(
+        width: u32,
+        height: u32,
+        y_stride: u32,
+        uv_stride: u32,
+        color_space: u32,
+        color_range: u32,
+        y_plane: [u8],
+        u_plane: [u8],
+        v_plane: [u8],
+        mut rgba_out: [u8],
+    ) -> i32 = "frames_yuv420p_to_rgba8"
+
+    fn hash_bytes(data: [u8]) -> u64 = "frames_hash_bytes"
+
+    // Test helpers (prefixed `frames_test_`).
+    fn test_convert_solid(
+        pix_fmt_code: u32,
+        src_w: u32,
+        src_h: u32,
+        coded_w: u32,
+        coded_h: u32,
+        sar_num: i32,
+        sar_den: i32,
+        default_range: u32,
+        luma: u8,
+        mut out_meta: FramesFrameMeta,
+        mut y_buf: [u8],
+        mut u_buf: [u8],
+        mut v_buf: [u8],
+        mut out_bad_w: u32,
+        mut out_bad_h: u32,
+    ) -> i32 = "frames_test_convert_solid"
+
+    fn test_make_shifted_mkv(
+        src: [u8],
+        dst: [u8],
+        shift_secs: i64,
+        mut out_start_ticks: i64,
+    ) -> i32 = "frames_test_make_shifted_mkv"
+
+    fn test_make_long_h264_mp4(
+        dst: [u8],
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        total_frames: u64,
+    ) -> i32 = "frames_test_make_long_h264_mp4"
+
+    fn test_corrupt_tail_from_sec(
+        src: [u8],
+        dst: [u8],
+        from_sec: i64,
+        mut out_patched: u32,
+    ) -> i32 = "frames_test_corrupt_tail_from_sec"
+
+    fn test_mkfifo(path: [u8]) -> i32 = "frames_test_mkfifo"
+    fn test_symlink(target: [u8], link: [u8]) -> i32 = "frames_test_symlink"
+    fn test_realpath(path: [u8], mut out_buf: [u8]) -> i64 = "frames_test_realpath"
+}
+
+priv fn alloc_zero_bytes(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        v.push(0u8)
+        i += 1
+    }
+    v
+}
+
+priv fn c_err_string(buf: [u8]) -> str {
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 {
+        n += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(buf[i])
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "invalid utf-8 error" }
+}
+
+priv fn bytes_to_str(buf: [u8], len: u64) -> str {
+    let n = std.num.min(len, buf.len())
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(buf[i])
+    }
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "invalid utf-8" }
+}
+
+priv fn map_error(
+    rc: i32,
+    path: str,
+    target: zonda.time.Ticks,
+    err_buf: [u8],
+    err_no: i32,
+    bad_w: u32,
+    bad_h: u32,
+) -> FrameError {
+    let detail = c_err_string(err_buf)
+    if rc == STATUS_PATH_TRAVERSAL {
+        return FrameError.Doc(zonda.doc.DocError.PathTraversal { path: path.clone() })
+    }
+    if rc == STATUS_IO {
+        return FrameError.Io { path: path.clone(), errno: err_no, detail }
+    }
+    if rc == STATUS_OPEN_FAILED {
+        return FrameError.OpenFailed { path: path.clone(), message: detail }
+    }
+    if rc == STATUS_NO_VIDEO_STREAM {
+        return FrameError.NoVideoStream { path: path.clone() }
+    }
+    if rc == STATUS_SEEK_FAILED {
+        return FrameError.SeekFailed { target, message: detail }
+    }
+    if rc == STATUS_INVALID_DIMENSIONS {
+        return FrameError.InvalidDimensions { width: bad_w, height: bad_h }
+    }
+    if rc == STATUS_TIME_OVERFLOW {
+        return FrameError.Time(zonda.time.TimeError.Overflow)
+    }
+    if rc == STATUS_TIME_ZERO_DEN {
+        return FrameError.Time(zonda.time.TimeError.ZeroDenominator)
+    }
+    if rc == STATUS_FFMPEG_INIT {
+        return FrameError.FfmpegInit { message: detail }
+    }
+    FrameError.DecodeFailed { message: detail }
+}
+
+priv fn probe_from_raw(raw: FramesProbeRaw, codec_buf: [u8], codec_len: u64) -> VideoProbe {
+    let fps = zonda.time.FrameRate {
+        num: if raw.fps_num > 0 { raw.fps_num } else { 30u32 },
+        den: if raw.fps_den > 0 { raw.fps_den } else { 1u32 },
+    }
+    VideoProbe {
+        width: raw.width,
+        height: raw.height,
+        duration: zonda.time.Ticks.new(raw.duration_ticks),
+        frame_rate: fps,
+        is_yuv420p: raw.is_yuv420p != 0,
+        color_space: ColorSpace.from_u32(raw.color_space),
+        color_range: ColorRange.from_u32(raw.color_range),
+        codec_name: bytes_to_str(codec_buf, codec_len),
+        frame_count: raw.frame_count,
+    }
+}
+
+priv fn plane_sizes(width: u32, height: u32) -> (u64, u64) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let uv_w = (w + 1) / 2
+    let uv_h = (h + 1) / 2
+    (w * h, uv_w * uv_h)
+}
+
+/// Probes a video file's displayed dimensions (SAR + rotation applied), duration, frame rate,
+/// pixel format, color metadata, codec name, and frame count.
+pub fn probe_video(path: str) -> VideoProbe needs { FramesFfi } fails { FrameError } {
+    let pbytes = std.bytes.of_str(path)
+    let raw = FramesProbeRaw {}
+    let codec_buf = alloc_zero_bytes(128)
+    let codec_len: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+    let bad_w: u32 = 0
+    let bad_h: u32 = 0
+
+    let rc = FramesFfi.probe_video(
+        pbytes.view_of(),
+        mut raw,
+        mut codec_buf.items.slice_mut(0, 128),
+        mut codec_len,
+        mut err_buf.items.slice_mut(0, 512),
+        mut err_no,
+        mut bad_w,
+        mut bad_h,
+    )
+    if rc != STATUS_OK {
+        fail map_error(rc, path, zonda.time.ZERO, err_buf.view_of(), err_no, bad_w, bad_h)
+    }
+    probe_from_raw(raw, codec_buf.view_of(), codec_len)
+}
+
+/// Reusable synchronous FFmpeg video decoder session for deterministic random-access and
+/// sequential frame decoding. Linear: callers must call `close` to release FFmpeg resources.
+pub linear struct VideoDecoderSession {
+    handle: u64
+    path: str
+    probe_info: VideoProbe
+    err_buf: Vec<u8>
+}
+
+pub fn VideoDecoderSession.open(
+    path: str,
+) -> VideoDecoderSession needs { FramesFfi } fails { FrameError } {
+    let pbytes = std.bytes.of_str(path)
+    let handle: u64 = 0
+    let raw = FramesProbeRaw {}
+    let codec_buf = alloc_zero_bytes(128)
+    let codec_len: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+    let bad_w: u32 = 0
+    let bad_h: u32 = 0
+
+    let rc = FramesFfi.session_open(
+        pbytes.view_of(),
+        mut handle,
+        mut raw,
+        mut codec_buf.items.slice_mut(0, 128),
+        mut codec_len,
+        mut err_buf.items.slice_mut(0, 512),
+        mut err_no,
+        mut bad_w,
+        mut bad_h,
+    )
+    if rc != STATUS_OK {
+        fail map_error(rc, path, zonda.time.ZERO, err_buf.view_of(), err_no, bad_w, bad_h)
+    }
+    let probe_info = probe_from_raw(raw, codec_buf.view_of(), codec_len)
+    VideoDecoderSession {
+        handle,
+        path: path.clone(),
+        probe_info,
+        err_buf,
+    }
+}
+
+pub fn VideoDecoderSession.probe(s: VideoDecoderSession) -> VideoProbe {
+    s.probe_info.dup()
+}
+
+pub fn VideoDecoderSession.seek_count(s: VideoDecoderSession) -> u64 needs { FramesFfi } {
+    FramesFfi.session_seek_count(s.handle)
+}
+
+pub fn VideoDecoderSession.decoded_frame_count(s: VideoDecoderSession) -> u64 needs { FramesFfi } {
+    FramesFfi.session_decoded_frame_count(s.handle)
+}
+
+/// Decodes the exact planar `YUV420P` video frame active at `target` ticks.
+pub fn VideoDecoderSession.decode_at(
+    mut s: VideoDecoderSession,
+    target: zonda.time.Ticks,
+) -> VideoFrame needs { FramesFfi } fails { FrameError } {
+    if target.as_i64() < 0 {
+        fail FrameError.SeekFailed { target, message: "seek timestamp cannot be negative" }
+    }
+    let (y_len, uv_len) = plane_sizes(s.probe_info.width, s.probe_info.height)
+    let y_plane = alloc_zero_bytes(y_len)
+    let u_plane = alloc_zero_bytes(uv_len)
+    let v_plane = alloc_zero_bytes(uv_len)
+    let meta = FramesFrameMeta {}
+    let bad_w: u32 = 0
+    let bad_h: u32 = 0
+    s.err_buf[0] = 0
+
+    let rc = FramesFfi.session_decode_at(
+        s.handle,
+        target.as_i64(),
+        mut meta,
+        mut y_plane.items.slice_mut(0, y_len),
+        mut u_plane.items.slice_mut(0, uv_len),
+        mut v_plane.items.slice_mut(0, uv_len),
+        mut s.err_buf.items.slice_mut(0, 512),
+        mut bad_w,
+        mut bad_h,
+    )
+    if rc != STATUS_OK {
+        fail map_error(rc, s.path, target, s.err_buf.view_of(), 0, bad_w, bad_h)
+    }
+
+    VideoFrame {
+        seq: meta.seq,
+        pts: zonda.time.Ticks.new(meta.pts_ticks),
+        width: meta.width,
+        height: meta.height,
+        y_plane,
+        u_plane,
+        v_plane,
+        y_stride: meta.y_stride,
+        uv_stride: meta.uv_stride,
+        color_space: ColorSpace.from_u32(meta.color_space),
+        color_range: ColorRange.from_u32(meta.color_range),
+    }
+}
+
+pub fn VideoDecoderSession.close(move s: VideoDecoderSession) needs { FramesFfi } {
+    let VideoDecoderSession { handle, path: _, probe_info: _, err_buf: _ } = s
+    FramesFfi.session_destroy(handle)
+}
+
+/// Decodes a single planar `YUV420P` frame at `target` ticks (one-shot random access).
+pub fn decode_frame_at(
+    path: str,
+    target: zonda.time.Ticks,
+) -> VideoFrame needs { FramesFfi } fails { FrameError } {
+    if target.as_i64() < 0 {
+        fail FrameError.SeekFailed { target, message: "seek timestamp cannot be negative" }
+    }
+    let session = VideoDecoderSession.open(path)?
+    let res = try session.decode_at(target)
+    session.close()
+    match res {
+        .Ok(frame) => frame,
+        .Err(err) => fail err,
+    }
+}
+
+/// Token returned alongside a frame taken from `AsyncVideoDecoder.try_take_newer` so callers can
+/// return the C-side plane buffer to the 3-buffer pool via `recycle`.
+@derive(Copy, Eq, Show)
+pub struct HandoffLease {
+    pub slot_id: u64
+}
+
+/// Asynchronous FFmpeg video decoder with recycled 3-buffer planar `YUV420P` handoff,
+/// coalesced `pending_seek` mailbox, automatic `swscale` fallback, and wake counter.
+/// Linear: callers must call `stop` to join the worker thread and free resources.
+pub linear struct AsyncVideoDecoder {
+    handle: u64
+    probe_info: VideoProbe
+}
+
+pub fn AsyncVideoDecoder.open(
+    path: str,
+) -> AsyncVideoDecoder needs { FramesFfi } fails { FrameError } {
+    let pbytes = std.bytes.of_str(path)
+    let handle: u64 = 0
+    let raw = FramesProbeRaw {}
+    let codec_buf = alloc_zero_bytes(128)
+    let codec_len: u64 = 0
+    let err_buf = alloc_zero_bytes(512)
+    let err_no: i32 = 0
+    let bad_w: u32 = 0
+    let bad_h: u32 = 0
+
+    let rc = FramesFfi.async_open(
+        pbytes.view_of(),
+        mut handle,
+        mut raw,
+        mut codec_buf.items.slice_mut(0, 128),
+        mut codec_len,
+        mut err_buf.items.slice_mut(0, 512),
+        mut err_no,
+        mut bad_w,
+        mut bad_h,
+    )
+    if rc != STATUS_OK {
+        fail map_error(rc, path, zonda.time.ZERO, err_buf.view_of(), err_no, bad_w, bad_h)
+    }
+    AsyncVideoDecoder {
+        handle,
+        probe_info: probe_from_raw(raw, codec_buf.view_of(), codec_len),
+    }
+}
+
+pub fn AsyncVideoDecoder.probe(d: AsyncVideoDecoder) -> VideoProbe {
+    d.probe_info.dup()
+}
+
+pub fn AsyncVideoDecoder.request_seek(d: AsyncVideoDecoder, target: zonda.time.Ticks) needs { FramesFfi } {
+    FramesFfi.async_request_seek(d.handle, target.as_i64())
+}
+
+pub fn AsyncVideoDecoder.request_frame(d: AsyncVideoDecoder, target: zonda.time.Ticks) needs { FramesFfi } {
+    FramesFfi.async_request_frame(d.handle, target.as_i64())
+}
+
+pub fn AsyncVideoDecoder.wait_until_settled(d: AsyncVideoDecoder, timeout_ms: u64) -> bool needs { FramesFfi } {
+    FramesFfi.async_wait_settled(d.handle, timeout_ms) != 0
+}
+
+pub fn AsyncVideoDecoder.try_take_newer(
+    d: AsyncVideoDecoder,
+    uploaded_seq: u64,
+) -> Option<(VideoFrame, HandoffLease)> needs { FramesFfi } {
+    let (y_len, uv_len) = plane_sizes(d.probe_info.width, d.probe_info.height)
+    let y_plane = alloc_zero_bytes(y_len)
+    let u_plane = alloc_zero_bytes(uv_len)
+    let v_plane = alloc_zero_bytes(uv_len)
+    let meta = FramesFrameMeta {}
+    let slot_id: u64 = 0
+
+    let got = FramesFfi.async_try_take_newer(
+        d.handle,
+        uploaded_seq,
+        mut meta,
+        mut y_plane.items.slice_mut(0, y_len),
+        mut u_plane.items.slice_mut(0, uv_len),
+        mut v_plane.items.slice_mut(0, uv_len),
+        mut slot_id,
+    )
+    if got == 0 {
+        return .None
+    }
+    let frame = VideoFrame {
+        seq: meta.seq,
+        pts: zonda.time.Ticks.new(meta.pts_ticks),
+        width: meta.width,
+        height: meta.height,
+        y_plane,
+        u_plane,
+        v_plane,
+        y_stride: meta.y_stride,
+        uv_stride: meta.uv_stride,
+        color_space: ColorSpace.from_u32(meta.color_space),
+        color_range: ColorRange.from_u32(meta.color_range),
+    }
+    .Some((frame, HandoffLease { slot_id }))
+}
+
+pub fn AsyncVideoDecoder.recycle(d: AsyncVideoDecoder, lease: HandoffLease) needs { FramesFfi } {
+    FramesFfi.async_recycle(d.handle, lease.slot_id)
+}
+
+pub fn AsyncVideoDecoder.stats(d: AsyncVideoDecoder) -> HandoffStats needs { FramesFfi } {
+    let raw = FramesHandoffStatsRaw {}
+    FramesFfi.async_stats(d.handle, mut raw)
+    HandoffStats {
+        published_count: raw.published_count,
+        overwritten_count: raw.overwritten_count,
+        recycled_count: raw.recycled_count,
+        pool_len: raw.pool_len,
+    }
+}
+
+pub fn AsyncVideoDecoder.coalesced_seek_count(d: AsyncVideoDecoder) -> u64 needs { FramesFfi } {
+    FramesFfi.async_coalesced_seeks(d.handle)
+}
+
+pub fn AsyncVideoDecoder.wake_count(d: AsyncVideoDecoder) -> u64 needs { FramesFfi } {
+    FramesFfi.async_wake_count(d.handle)
+}
+
+pub fn AsyncVideoDecoder.last_error(d: AsyncVideoDecoder) -> Option<str> needs { FramesFfi } {
+    let buf = alloc_zero_bytes(512)
+    let len = FramesFfi.async_last_error(d.handle, mut buf.items.slice_mut(0, 512))
+    if len < 0 {
+        return .None
+    }
+    .Some(bytes_to_str(buf.view_of(), len.to_u64()))
+}
+
+pub fn AsyncVideoDecoder.has_failed(d: AsyncVideoDecoder) -> bool needs { FramesFfi } {
+    FramesFfi.async_has_failed(d.handle) != 0
+}
+
+pub fn AsyncVideoDecoder.stop(move d: AsyncVideoDecoder) needs { FramesFfi } {
+    let AsyncVideoDecoder { handle, probe_info: _ } = d
+    FramesFfi.async_destroy(handle)
+}
+
+/// FNV-1a 64-bit hash over a byte slice (used by oracle parity verification).
+pub fn hash_bytes(data: [u8]) -> u64 needs { FramesFfi } {
+    FramesFfi.hash_bytes(data)
+}

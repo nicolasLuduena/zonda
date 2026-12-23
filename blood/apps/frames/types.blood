@@ -1,0 +1,378 @@
+/// Core types, errors, display orientation/SAR geometry, and video probe metadata for `frames`.
+/// Ported from `crates/zonda-media/src/{decode.rs, display.rs, error.rs, handoff.rs}`.
+namespace frames
+
+/// Maximum canvas or frame pixel dimension accepted by Zonda (`zonda.doc.MAX_CANVAS_DIMENSION`).
+pub const MAX_CANVAS_DIMENSION: u32 = zonda.doc.MAX_CANVAS_DIMENSION
+
+/// Longest side that the sample aspect ratio may stretch a picture to.
+pub const MAX_STRETCHED_SIDE: u32 = 8192
+
+/// Most pixels that the sample aspect ratio may stretch a picture to (100 MB per frame).
+pub const MAX_STRETCHED_PIXELS: u64 = 67_108_864
+
+/// Most times that the sample aspect ratio may widen a picture.
+pub const MAX_STRETCH: u32 = 4096
+
+/// Maximum forward timestamp gap serviced sequentially without seeking or flushing (5 seconds).
+pub const FORWARD_DECODE_WINDOW_SECS: i64 = 5
+
+/// YUV color matrix standard carried by a decoded `VideoFrame`.
+@derive(Copy, Eq, Show)
+pub enum ColorSpace {
+    Bt709
+    Bt601
+}
+
+pub fn ColorSpace.as_str(cs: ColorSpace) -> str {
+    match cs {
+        .Bt709 => "bt709",
+        .Bt601 => "bt601",
+    }
+}
+
+pub fn ColorSpace.to_u32(cs: ColorSpace) -> u32 {
+    match cs {
+        .Bt709 => 0,
+        .Bt601 => 1,
+    }
+}
+
+pub fn ColorSpace.from_u32(v: u32) -> ColorSpace {
+    if v == 1 { ColorSpace.Bt601 } else { ColorSpace.Bt709 }
+}
+
+/// YUV signal quantization range carried by a decoded `VideoFrame`.
+@derive(Copy, Eq, Show)
+pub enum ColorRange {
+    Limited
+    Full
+}
+
+pub fn ColorRange.as_str(cr: ColorRange) -> str {
+    match cr {
+        .Limited => "limited",
+        .Full => "full",
+    }
+}
+
+pub fn ColorRange.to_u32(cr: ColorRange) -> u32 {
+    match cr {
+        .Limited => 0,
+        .Full => 1,
+    }
+}
+
+pub fn ColorRange.from_u32(v: u32) -> ColorRange {
+    if v == 1 { ColorRange.Full } else { ColorRange.Limited }
+}
+
+/// Structured errors returned by `frames` probing, geometry, handoff, and decoding.
+@derive(Eq, Show)
+pub enum FrameError {
+    Doc(zonda.doc.DocError)
+    Time(zonda.time.TimeError)
+    FfmpegInit { message: str }
+    OpenFailed { path: str, message: str }
+    NoVideoStream { path: str }
+    DecodeFailed { message: str }
+    SeekFailed { target: zonda.time.Ticks, message: str }
+    InvalidDimensions { width: u32, height: u32 }
+    Io { path: str, errno: i32, detail: str }
+}
+
+pub fn FrameError.message(e: FrameError) -> str {
+    match e {
+        .Doc(d) => d.message(),
+        .Time(t) => t.message(),
+        .FfmpegInit { message } => "failed to initialize FFmpeg runtime: $message",
+        .OpenFailed { path, message } => "failed to open media file $path: $message",
+        .NoVideoStream { path } => "no video stream found in $path",
+        .DecodeFailed { message } => "video decode failed: $message",
+        .SeekFailed { target, message } => "video seek to ${target.as_i64()} failed: $message",
+        .InvalidDimensions { width, height } => "invalid video dimensions ${width}x${height}",
+        .Io { path, detail, .. } => "I/O error at $path: $detail",
+    }
+}
+
+/// Probed container and video stream metadata returned by `probe_video`.
+@derive(Eq, Show)
+pub struct VideoProbe {
+    /// Displayed width: sample aspect ratio and rotation are already applied.
+    pub width: u32
+    /// Displayed height: rotation is already applied.
+    pub height: u32
+    pub duration: zonda.time.Ticks
+    pub frame_rate: zonda.time.FrameRate
+    pub is_yuv420p: bool
+    pub color_space: ColorSpace
+    pub color_range: ColorRange
+    /// Canonical lowercase FFmpeg codec identifier name (for example `"h264"`).
+    pub codec_name: str
+    /// Total number of video frames in the stream (probed from container index or packet count).
+    pub frame_count: u64
+}
+
+pub fn VideoProbe.dup(p: VideoProbe) -> VideoProbe {
+    VideoProbe {
+        width: p.width,
+        height: p.height,
+        duration: p.duration,
+        frame_rate: p.frame_rate,
+        is_yuv420p: p.is_yuv420p,
+        color_space: p.color_space,
+        color_range: p.color_range,
+        codec_name: p.codec_name.clone(),
+        frame_count: p.frame_count,
+    }
+}
+
+/// Turn or mirror that a container asks players to apply to the coded picture.
+/// Ported from `crates/zonda-media/src/display.rs`.
+@derive(Copy, Eq, Show, Default)
+pub struct Orientation {
+    /// Coded columns become displayed rows.
+    pub transpose: bool
+    /// Displayed axes read the coded columns from right to left.
+    pub reverse_columns: bool
+    /// Displayed axes read the coded rows from bottom to top.
+    pub reverse_rows: bool
+}
+
+pub fn Orientation.upright() -> Orientation {
+    Orientation { transpose: false, reverse_columns: false, reverse_rows: false }
+}
+
+priv fn uabs_i32(v: i32) -> u64 {
+    if v < 0 {
+        (0i64 - v.to_i64()).to_u64()
+    } else {
+        v.to_i64().to_u64()
+    }
+}
+
+priv fn dominates(major_a: i32, major_b: i32, minor_a: i32, minor_b: i32) -> bool {
+    let max_skew: u64 = 64
+    let ma = uabs_i32(major_a)
+    let mb = uabs_i32(major_b)
+    let na = uabs_i32(minor_a)
+    let nb = uabs_i32(minor_b)
+    let least = std.num.min(ma, mb)
+    let worst = std.num.max(na, nb)
+    least > 0 && worst * max_skew <= least
+}
+
+/// Reads a native-endian 32-bit signed integer at byte offset `off`.
+priv fn read_ne_i32(bytes: [u8], off: u64) -> i32 {
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    // Little-endian on Linux x86_64 / aarch64.
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).cast_signed()
+}
+
+/// Reads a container display matrix: row-major `[a b u; c d v; x y w]`.
+pub fn Orientation.from_display_matrix(bytes: [u8]) -> Orientation {
+    if bytes.len() < 20 {
+        return Orientation.upright()
+    }
+    let a = read_ne_i32(bytes, 0)
+    let b = read_ne_i32(bytes, 4)
+    let c = read_ne_i32(bytes, 12)
+    let d = read_ne_i32(bytes, 16)
+    if dominates(a, d, b, c) {
+        Orientation {
+            transpose: false,
+            reverse_columns: a < 0,
+            reverse_rows: d < 0,
+        }
+    } else if dominates(b, c, a, d) {
+        Orientation {
+            transpose: true,
+            reverse_columns: b < 0,
+            reverse_rows: c < 0,
+        }
+    } else {
+        Orientation.upright()
+    }
+}
+
+/// How a coded picture of a video stream is shown: scaled to square pixels, then turned.
+@derive(Copy, Eq, Show)
+pub struct DisplayGeometry {
+    pub square_width: u32
+    pub square_height: u32
+    pub orientation: Orientation
+}
+
+/// Computes `floor(sqrt(w))` for a 128-bit unsigned integer represented as `std.u64.Wide`.
+priv fn wide_isqrt(w: std.u64.Wide) -> u64 {
+    if w.hi == 0 && w.lo < 2 {
+        return w.lo
+    }
+    // Binary search over [1, u64::MAX]: exact and overflow-free.
+    let lo: u64 = 1
+    let hi: u64 = std.u64.MAX
+    let ans: u64 = 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let sq = mid.mul_wide(mid)
+        let le = sq.hi < w.hi || (sq.hi == w.hi && sq.lo <= w.lo)
+        if le {
+            ans = mid
+            if mid == std.u64.MAX {
+                break
+            }
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    ans
+}
+
+priv fn fit_stretched(width: u64, coded_width: u32, coded_height: u32) -> (u32, u32) {
+    let max_sat = coded_width.to_u64() * MAX_STRETCH.to_u64()
+    let max_stretch_u32 = if max_sat > std.u32.MAX.to_u64() { std.u32.MAX } else { max_sat.to_u32() }
+    let max_width = std.num.min(
+        std.num.max(std.num.max(MAX_STRETCHED_SIDE, coded_width), coded_height),
+        max_stretch_u32,
+    )
+    let coded_pixels = coded_width.to_u64() * coded_height.to_u64()
+    let max_pixels = std.num.max(MAX_STRETCHED_PIXELS, coded_pixels)
+    if width <= max_width.to_u64() && width * coded_height.to_u64() <= max_pixels {
+        return (width.to_u32(), coded_height)
+    }
+
+    let wide = std.num.max(width, 1u64)
+    let tall = std.num.max(coded_height.to_u64(), 1u64)
+    // `(max_pixels * wide) / tall` in 128-bit arithmetic.
+    let prod = max_pixels.mul_wide(wide)
+    // Quotient may exceed 64 bits if `wide` is huge; cap `q` cleanly since `fitted_width <= max_width`.
+    let q_hi = prod.hi / tall
+    let q_rem_hi = prod.hi % tall
+    let (q_lo, _) = try {
+        std.u64.div_rem_wide(std.u64.Wide { hi: q_rem_hi, lo: prod.lo }, tall)?
+    } catch {
+        std.DivByZero { .. } | std.Overflow { .. } => (std.u64.MAX, 0u64),
+    }
+    let widest = wide_isqrt(std.u64.Wide { hi: q_hi, lo: q_lo })
+    let fitted_width = std.num.max(1u64, std.num.min(widest, max_width.to_u64()))
+    let fh_prod = fitted_width.mul_wide(tall)
+    let (fh_q, _) = try {
+        std.u64.div_rem_wide(fh_prod, wide)?
+    } catch {
+        std.DivByZero { .. } | std.Overflow { .. } => (coded_height.to_u64(), 0u64),
+    }
+    let fitted_height = std.num.max(1u64, fh_q)
+    let fw_u32 = if fitted_width > max_width.to_u64() { max_width } else { fitted_width.to_u32() }
+    let fh_u32 = if fitted_height > std.u32.MAX.to_u64() { coded_height } else { fitted_height.to_u32() }
+    (fw_u32, fh_u32)
+}
+
+pub fn DisplayGeometry.new(
+    coded_width: u32,
+    coded_height: u32,
+    sar_num: i32,
+    sar_den: i32,
+    orientation: Orientation,
+) -> DisplayGeometry fails { FrameError } {
+    if coded_width == 0
+        || coded_height == 0
+        || coded_width > MAX_CANVAS_DIMENSION
+        || coded_height > MAX_CANVAS_DIMENSION
+    {
+        fail FrameError.InvalidDimensions { width: coded_width, height: coded_height }
+    }
+    let (num, den) = if sar_num > 0 && sar_den > 0 {
+        (sar_num.to_u64(), sar_den.to_u64())
+    } else {
+        (1u64, 1u64)
+    }
+    let stretched_width = std.num.max(1u64, (coded_width.to_u64() * num + den / 2) / den)
+    let (square_width, square_height) = fit_stretched(stretched_width, coded_width, coded_height)
+    DisplayGeometry { square_width, square_height, orientation }
+}
+
+/// Displayed `(width, height)`, which every probe result and decoded frame reports.
+pub fn DisplayGeometry.display_size(g: DisplayGeometry) -> (u32, u32) {
+    if g.orientation.transpose {
+        (g.square_height, g.square_width)
+    } else {
+        (g.square_width, g.square_height)
+    }
+}
+
+/// Copies a `width` x `height` plane into tightly packed `dst`, applying `orientation`.
+/// Pure Blood port of `crates/zonda-media/src/display.rs::copy_plane_oriented`.
+pub fn copy_plane_oriented(
+    src: [u8],
+    src_stride: u64,
+    width: u64,
+    height: u64,
+    orientation: Orientation,
+    mut dst: [u8],
+) fails { FrameError } {
+    if width == 0 || height == 0 || src_stride < width {
+        fail FrameError.DecodeFailed { message: "invalid plane size or stride" }
+    }
+    let src_len = try {
+        (height - 1).checked_mul(src_stride)?.checked_add(width)?
+    } catch {
+        std.Overflow { .. } => fail FrameError.DecodeFailed { message: "plane size overflow" },
+    }
+    if src.len() < src_len {
+        fail FrameError.DecodeFailed { message: "decoded plane is shorter than expected" }
+    }
+    let expected_dst = try {
+        width.checked_mul(height)?
+    } catch {
+        std.Overflow { .. } => fail FrameError.DecodeFailed { message: "plane size overflow" },
+    }
+    if dst.len() != expected_dst {
+        fail FrameError.DecodeFailed { message: "destination plane size differs from the frame size" }
+    }
+
+    if orientation.transpose {
+        let block_rows: u64 = 8
+        let first_row: u64 = 0
+        while first_row < height {
+            let rows = std.num.min(block_rows, height - first_row)
+            let dst_start = if orientation.reverse_rows {
+                height - first_row - rows
+            } else {
+                first_row
+            }
+            for row in 0..width {
+                let col = if orientation.reverse_columns { width - 1 - row } else { row }
+                let dst_row_base = row * height
+                for k in 0..rows {
+                    let s_idx = (first_row + k) * src_stride + col
+                    let d_col = if orientation.reverse_rows {
+                        dst_start + rows - 1 - k
+                    } else {
+                        dst_start + k
+                    }
+                    dst[dst_row_base + d_col] = src[s_idx]
+                }
+            }
+            first_row += block_rows
+        }
+    } else {
+        for row in 0..height {
+            let src_row = if orientation.reverse_rows { height - 1 - row } else { row }
+            let src_base = src_row * src_stride
+            let dst_base = row * width
+            if orientation.reverse_columns {
+                for x in 0..width {
+                    dst[dst_base + (width - 1 - x)] = src[src_base + x]
+                }
+            } else {
+                for x in 0..width {
+                    dst[dst_base + x] = src[src_base + x]
+                }
+            }
+        }
+    }
+}

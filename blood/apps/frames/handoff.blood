@@ -1,0 +1,233 @@
+/// Decoded planar YUV420P `VideoFrame`, RGBA8 conversion, and recycled 3-buffer `FrameHandoff`.
+/// Ported from `crates/zonda-media/src/handoff.rs`.
+namespace frames
+
+/// Maximum number of recycled frame buffers retained in `FrameHandoff`.
+pub const MAX_RECYCLED_BUFFERS: u64 = 3
+
+/// Planar `YUV420P` decoded video frame stored in tightly packed reusable byte planes.
+@derive(Show)
+pub struct VideoFrame {
+    pub seq: u64
+    pub pts: zonda.time.Ticks
+    pub width: u32
+    pub height: u32
+    pub y_plane: Vec<u8>
+    pub u_plane: Vec<u8>
+    pub v_plane: Vec<u8>
+    pub y_stride: u32
+    pub uv_stride: u32
+    pub color_space: ColorSpace
+    pub color_range: ColorRange
+}
+
+pub fn VideoFrame.empty() -> VideoFrame {
+    VideoFrame {
+        seq: 0,
+        pts: zonda.time.ZERO,
+        width: 0,
+        height: 0,
+        y_plane: [],
+        u_plane: [],
+        v_plane: [],
+        y_stride: 0,
+        uv_stride: 0,
+        color_space: ColorSpace.Bt709,
+        color_range: ColorRange.Limited,
+    }
+}
+
+priv fn resize_plane(mut plane: Vec<u8>, target_len: u64, fill: u8) {
+    let cur = plane.len()
+    if cur < target_len {
+        plane.reserve(target_len - cur)
+        let i = cur
+        while i < target_len {
+            plane.push(fill)
+            i += 1
+        }
+    } else if cur > target_len {
+        plane.truncate(target_len)
+    }
+}
+
+/// Resizes plane storage in place (reusing existing capacity when already allocated).
+pub fn VideoFrame.ensure_yuv420p_layout(mut f: VideoFrame, width: u32, height: u32) {
+    let uv_w = (width.to_u64() + 1) / 2
+    let uv_h = (height.to_u64() + 1) / 2
+    let y_len = width.to_u64() * height.to_u64()
+    let uv_len = uv_w * uv_h
+
+    f.width = width
+    f.height = height
+    f.y_stride = width
+    f.uv_stride = uv_w.to_u32()
+    resize_plane(mut f.y_plane, y_len, 0u8)
+    resize_plane(mut f.u_plane, uv_len, 128u8)
+    resize_plane(mut f.v_plane, uv_len, 128u8)
+}
+
+/// Validates YUV420P layout and converts this planar frame into tightly packed straight RGBA8
+/// pixels using the exact BT.709 / BT.601 limited/full-range equations of `handoff.rs`.
+pub fn VideoFrame.to_rgba8(f: VideoFrame) -> Vec<u8> needs { FramesFfi } fails { FrameError } {
+    let width = f.width
+    let height = f.height
+    if width == 0
+        || height == 0
+        || width > MAX_CANVAS_DIMENSION
+        || height > MAX_CANVAS_DIMENSION
+    {
+        fail FrameError.InvalidDimensions { width, height }
+    }
+
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let uv_w = (w + 1) / 2
+    let uv_h = (h + 1) / 2
+    let y_stride = f.y_stride.to_u64()
+    let uv_stride = f.uv_stride.to_u64()
+    if y_stride < w || uv_stride < uv_w {
+        fail FrameError.DecodeFailed {
+            message: "invalid YUV420P strides y=${y_stride} uv=${uv_stride} for ${width}x${height}",
+        }
+    }
+
+    let min_y_len = try {
+        (h - 1).checked_mul(y_stride)?.checked_add(w)?
+    } catch {
+        std.Overflow { .. } => fail FrameError.InvalidDimensions { width, height },
+    }
+    let min_uv_len = try {
+        (uv_h - 1).checked_mul(uv_stride)?.checked_add(uv_w)?
+    } catch {
+        std.Overflow { .. } => fail FrameError.InvalidDimensions { width, height },
+    }
+    if f.y_plane.len() < min_y_len
+        || f.u_plane.len() < min_uv_len
+        || f.v_plane.len() < min_uv_len
+    {
+        fail FrameError.DecodeFailed {
+            message: "YUV420P plane buffers are shorter than required for frame dimensions",
+        }
+    }
+
+    let total_bytes = try {
+        w.checked_mul(h)?.checked_mul(4u64)?
+    } catch {
+        std.Overflow { .. } => fail FrameError.InvalidDimensions { width, height },
+    }
+
+    let rgba: Vec<u8> = Vec.with_capacity(total_bytes)
+    let i: u64 = 0
+    while i < total_bytes {
+        rgba.push(0u8)
+        i += 1
+    }
+
+    let rc = FramesFfi.yuv420p_to_rgba8(
+        width,
+        height,
+        f.y_stride,
+        f.uv_stride,
+        f.color_space.to_u32(),
+        f.color_range.to_u32(),
+        f.y_plane.view_of(),
+        f.u_plane.view_of(),
+        f.v_plane.view_of(),
+        mut rgba.items.slice_mut(0, total_bytes),
+    )
+    if rc != 0 {
+        fail FrameError.DecodeFailed { message: "YUV420P to RGBA8 conversion failed" }
+    }
+    rgba
+}
+
+/// Telemetry snapshot for `FrameHandoff`.
+@derive(Copy, Eq, Show)
+pub struct HandoffStats {
+    pub published_count: u64
+    pub overwritten_count: u64
+    pub recycled_count: u64
+    pub pool_len: u64
+}
+
+/// Latest-wins recycled 3-buffer planar `YUV420P` frame handoff.
+pub struct FrameHandoff {
+    next_seq: u64
+    latest: Option<VideoFrame>
+    pool: Vec<VideoFrame>
+    published_count: u64
+    overwritten_count: u64
+    recycled_count: u64
+}
+
+pub fn FrameHandoff.new() -> FrameHandoff {
+    FrameHandoff {
+        next_seq: 1,
+        latest: .None,
+        pool: Vec.with_capacity(MAX_RECYCLED_BUFFERS),
+        published_count: 0,
+        overwritten_count: 0,
+        recycled_count: 0,
+    }
+}
+
+/// Checks out a recycled buffer from the 3-buffer pool (or allocates a fresh one during warmup).
+pub fn FrameHandoff.checkout_write_buffer(mut h: FrameHandoff) -> VideoFrame {
+    try {
+        let frame = h.pool.pop()?
+        h.recycled_count += 1
+        frame
+    } catch {
+        std.NotFound { .. } => VideoFrame.empty(),
+    }
+}
+
+/// Publishes a newly decoded frame as latest, recycling any unconsumed prior frame into the pool.
+pub fn FrameHandoff.publish(mut h: FrameHandoff, move frame: VideoFrame) -> u64 {
+    let seq = h.next_seq
+    h.next_seq += 1
+    frame.seq = seq
+    h.published_count += 1
+
+    let prev = std.mem.replace(mut h.latest, .Some(move frame))
+    if prev is .Some(previous) {
+        h.overwritten_count += 1
+        if h.pool.len() < MAX_RECYCLED_BUFFERS {
+            h.pool.push(move previous)
+        }
+    }
+    seq
+}
+
+/// Non-blockingly takes the latest decoded frame only if its monotonic sequence is newer than
+/// `uploaded_seq`, preventing redundant GPU uploads on repeated ticks.
+pub fn FrameHandoff.try_take_newer(mut h: FrameHandoff, uploaded_seq: u64) -> Option<VideoFrame> {
+    let is_newer = match h.latest {
+        .Some(f) => f.seq > uploaded_seq,
+        .None => false,
+    }
+    if is_newer {
+        std.mem.replace(mut h.latest, .None)
+    } else {
+        .None
+    }
+}
+
+/// Returns a consumed `VideoFrame` back to the bounded 3-buffer pool so subsequent decodes
+/// reuse its backing plane capacity with zero steady-state allocations.
+pub fn FrameHandoff.recycle(mut h: FrameHandoff, move frame: VideoFrame) {
+    if h.pool.len() < MAX_RECYCLED_BUFFERS {
+        h.pool.push(move frame)
+    }
+}
+
+/// Returns current handoff and recycling statistics.
+pub fn FrameHandoff.stats(h: FrameHandoff) -> HandoffStats {
+    HandoffStats {
+        published_count: h.published_count,
+        overwritten_count: h.overwritten_count,
+        recycled_count: h.recycled_count,
+        pool_len: h.pool.len(),
+    }
+}
