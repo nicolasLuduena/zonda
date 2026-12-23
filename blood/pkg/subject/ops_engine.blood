@@ -1,11 +1,108 @@
 // `zonda-engine`.
 namespace zonda.subject
 
-priv fn run_engine(op: str, a: std.json.Value) -> str fails { Fail } {
+priv fn run_engine(op: str, a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
     match op {
         "bus.timeline" => run_bus_timeline(a)?,
+        "store.seed" => run_store_seed(a)?,
+        "store.state" => run_store_state(a)?,
+        "store.commit" => run_store_commit(a)?,
+        "store.undo" => run_store_undo(a)?,
+        "store.redo" => run_store_redo(a)?,
         _ => fail unknown(op),
     }
+}
+
+priv fn json_text_arg(a: std.json.Value, key: str) -> str fails { Fail } {
+    let .Some(val) = a.get_view(key) else { fail missing(key) }
+    if val.as_str() is .Some(s) {
+        s
+    } else {
+        std.json.encode(val)
+    }
+}
+
+priv fn open_store(a: std.json.Value) -> zonda.engine.ProjectStore needs { std.sys.Fs } fails { Fail } {
+    let dir = text_arg(a, "dir")?
+    try {
+        zonda.engine.ProjectStore.open(dir)?
+    } catch {
+        ee => fail engine_fail(ee),
+    }
+}
+
+priv fn run_store_seed(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let dir = text_arg(a, "dir")?
+    let project_str = json_text_arg(a, "project")?
+    let project = try {
+        zonda.doc.Project.from_json_str(project_str)?
+    } catch {
+        de => fail engine_fail(zonda.engine.EngineError.Doc(de)),
+    }
+    try {
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    } catch {
+        err => fail Fail.BadRequest(err.kind.message()),
+    }
+    let _ = try {
+        zonda.doc.save_project_dir(dir, project)?
+    } catch {
+        de => fail engine_fail(zonda.engine.EngineError.Doc(de)),
+    }
+    let pretty = try {
+        project.to_json_pretty()?
+    } catch {
+        de => fail engine_fail(zonda.engine.EngineError.Doc(de)),
+    }
+    std.json.encode(pretty)
+}
+
+priv fn run_store_state(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let store = open_store(a)?
+    let project_text = try {
+        store.project().to_json_pretty()?
+    } catch {
+        de => fail engine_fail(zonda.engine.EngineError.Doc(de)),
+    }
+    let history_path = "${store.project_dir()}/${zonda.doc.INTERNALS_DIR_NAME}/${zonda.engine.UNDO_HISTORY_FILE_NAME}"
+    let history_json = try {
+        if std.sys.Fs.exists(history_path)? {
+            std.json.encode(std.sys.Fs.read_text(history_path)?)
+        } else {
+            "null"
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fail.BadRequest(kind.message()),
+        std.Malformed { .. } => fail Fail.BadRequest("undo_history.json is not UTF-8"),
+    }
+    "{\"project\":${std.json.encode(project_text)},\"revision\":${store.revision()},\"can_undo\":${store.can_undo()},\"can_redo\":${store.can_redo()},\"undo_len\":${store.undo_len()},\"redo_len\":${store.redo_len()},\"history\":$history_json}"
+}
+
+priv fn run_store_commit(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let tx_str = json_text_arg(a, "tx")?
+    let tx = try {
+        zonda.proto.Transaction.from_json_str(tx_str)?
+    } catch {
+        pe => fail engine_fail(zonda.engine.EngineError.Proto(pe)),
+    }
+    let store = open_store(a)?
+    let at = text_arg(a, "at")?
+    let res = try store.commit(tx, at)
+    run_diff_step(res)?
+}
+
+priv fn run_store_undo(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let store = open_store(a)?
+    let res = try store.undo()
+    run_diff_step(res)?
+}
+
+priv fn run_store_redo(a: std.json.Value) -> str needs { std.sys.Fs } fails { Fail } {
+    let store = open_store(a)?
+    let res = try store.redo()
+    run_diff_step(res)?
 }
 
 @derive(std.Json)

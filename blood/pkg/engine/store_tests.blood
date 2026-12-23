@@ -1,0 +1,547 @@
+// Disk-backed `ProjectStore` and `.zonda/undo_history.json` tests, ported from
+// `crates/zonda-engine/tests/acceptance_command_bus_and_undo_redo.rs` (:283, :465, :608)
+// plus D3 raw-entry preservation, rollback on history-write failure, eviction, and `history.db` invariance.
+namespace zonda.engine
+
+priv fn make_store_timed_project() -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let media_v1 = zonda.doc.SmartMedia {
+        id: "media-v1",
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/clip1.mp4",
+        sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        size_bytes: 1_048_576,
+        width: 1920,
+        height: 1080,
+        duration: .Some(zonda.time.Ticks.new(2_822_400_000)),
+    }
+    let clip1 = zonda.doc.Clip {
+        id: "clip-1",
+        name: "Opening Shot",
+        media_id: "media-v1",
+        timeline_in: zonda.time.Ticks.new(0),
+        duration: zonda.time.Ticks.new(1_411_200_000),
+        source_in: zonda.time.Ticks.new(0),
+        playback_rate: zonda.time.Rational.new(1, 1)?,
+        opacity: 1.0f32,
+        transform: zonda.doc.Transform2D {
+            x: 960.0f32,
+            y: 540.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+    }
+    let track_v1 = zonda.doc.Track {
+        id: "track-v1",
+        name: "Video 1",
+        kind: .Video,
+        visible: true,
+        clips: [move clip1],
+    }
+    let timeline = zonda.doc.Timeline {
+        width: 1920,
+        height: 1080,
+        background: zonda.doc.ColorRgba {
+            r: 0.0f32,
+            g: 0.0f32,
+            b: 0.0f32,
+            a: 1.0f32,
+        },
+        frame_rate: zonda.time.FrameRate.new(30, 1)?,
+        duration: zonda.time.Ticks.new(2_116_800_000),
+        tracks: [move track_v1],
+    }
+    let comp = zonda.doc.Composition {
+        id: "comp-main",
+        name: "Main Timeline",
+        body: .Timed { timeline: move timeline },
+    }
+    let project = zonda.doc.Project.new("Store Acceptance", "2026-12-15T10:00:00Z")?
+    project.media.insert("media-v1", move media_v1)
+    project.compositions.insert("comp-main", move comp)
+    project.validate()?
+    project
+}
+
+priv fn seed_store_project_dir(root: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, zonda.time.TimeError } {
+    let dir = "$root/$name"
+    std.sys.Fs.create_dir_mode(dir, 511u32)?
+    let project = make_store_timed_project()?
+    let _ = zonda.doc.save_project_dir(dir, project)?
+    zonda.doc.canonicalize_existing(dir)?
+}
+
+priv fn split_cmd(
+    clip_id: str,
+    split_at: i64,
+    new_clip_id: str,
+    new_clip_name: Option<str>,
+) -> zonda.proto.Command {
+    zonda.proto.Command.SplitClip {
+        composition_id: "comp-main",
+        track_id: "track-v1",
+        clip_id: clip_id.clone(),
+        split_at: zonda.time.Ticks.new(split_at),
+        new_clip_id: new_clip_id.clone(),
+        new_clip_name: new_clip_name.clone(),
+    }
+}
+
+test "invalid command in multi-command transaction rolls back atomically in memory and on disk" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "atomic-rollback")?
+        let store = ProjectStore.open(canonical_dir)?
+
+        // Commit one valid baseline split so .zonda/undo_history.json exists on disk.
+        let baseline_tx = zonda.proto.Transaction.single(
+            "Baseline split",
+            split_cmd("clip-1", 705_600_000, "clip-2", .Some("Right Half")),
+        )?
+        let _ = store.commit(baseline_tx, "2026-12-15T10:05:00Z")?
+
+        let doc_path = "$canonical_dir/zonda.json"
+        let history_path = "$canonical_dir/.zonda/undo_history.json"
+        let pre_project_json = store.project().to_json_pretty()?
+        let pre_revision = store.revision()
+        let pre_undo_len = store.undo_len()
+        let pre_redo_len = store.redo_len()
+        let pre_doc_bytes = std.sys.Fs.read(doc_path)?
+        let pre_history_bytes = std.sys.Fs.read(history_path)?
+
+        let failing_batches: Vec<zonda.proto.Transaction> = [
+            // Valid split + unknown clip id
+            zonda.proto.Transaction.new(
+                "Batch with unknown clip",
+                [
+                    split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+                    split_cmd("clip-does-not-exist", 500_000_000, "clip-x", .None),
+                ],
+            )?,
+            // Valid split + duplicate new clip id
+            zonda.proto.Transaction.new(
+                "Batch with duplicate clip id",
+                [
+                    split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+                    split_cmd("clip-2", 1_058_400_000, "clip-1b", .None),
+                ],
+            )?,
+            // Valid split + out-of-range split point on boundary
+            zonda.proto.Transaction.new(
+                "Batch with boundary split",
+                [
+                    split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+                    split_cmd("clip-2", 705_600_000, "clip-2b", .None),
+                ],
+            )?,
+            // Valid split + unknown track
+            zonda.proto.Transaction.new(
+                "Batch with missing track",
+                [
+                    split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+                    zonda.proto.Command.SplitClip {
+                        composition_id: "comp-main",
+                        track_id: "track-missing",
+                        clip_id: "clip-2",
+                        split_at: zonda.time.Ticks.new(1_058_400_000),
+                        new_clip_id: "clip-2b",
+                        new_clip_name: .None,
+                    },
+                ],
+            )?,
+        ]
+
+        for tx in failing_batches {
+            let res = try store.commit(tx, "2026-12-15T10:10:00Z")
+            assert res.is_err()
+            assert store.project().to_json_pretty()? == pre_project_json
+            assert store.revision() == pre_revision
+            assert store.undo_len() == pre_undo_len
+            assert store.redo_len() == pre_redo_len
+            assert std.sys.Fs.read(doc_path)? == pre_doc_bytes
+            assert std.sys.Fs.read(history_path)? == pre_history_bytes
+        }
+    }
+}
+
+test "deterministic on-disk undo and redo replay across single and multi-command split transactions" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "undo-redo-replay")?
+        let doc_path = "$canonical_dir/zonda.json"
+
+        let store = ProjectStore.open(canonical_dir)?
+        let s0_json = store.project().to_json_pretty()?
+        let s0_bytes = std.sys.Fs.read(doc_path)?
+
+        // TX 1 (single-command split)
+        let tx1 = zonda.proto.Transaction.single(
+            "Split opening clip",
+            split_cmd("clip-1", 705_600_000, "clip-2", .Some("Second Half")),
+        )?
+        let d1 = store.commit(tx1, "2026-12-15T10:01:00Z")?
+        assert d1.base_revision == 0 && d1.revision == 1 && d1.kind == .Commit
+        let s1_json = store.project().to_json_pretty()?
+        let s1_bytes = std.sys.Fs.read(doc_path)?
+        assert s1_bytes != s0_bytes
+
+        // TX 2 (multi-command split of both halves)
+        let tx2 = zonda.proto.Transaction.new(
+            "Subdivide both halves",
+            [
+                split_cmd("clip-1", 352_800_000, "clip-1b", .Some("Quarter Two")),
+                split_cmd("clip-2", 1_058_400_000, "clip-2b", .Some("Quarter Four")),
+            ],
+        )?
+        let d2 = store.commit(tx2, "2026-12-15T10:02:00Z")?
+        assert d2.base_revision == 1 && d2.revision == 2 && d2.kind == .Commit
+        let s2_json = store.project().to_json_pretty()?
+        let s2_bytes = std.sys.Fs.read(doc_path)?
+        assert s2_bytes != s1_bytes
+
+        // Reopen from disk to verify persisted history survives restarts.
+        let reopened = ProjectStore.open(canonical_dir)?
+        assert reopened.revision() == 2
+        assert reopened.undo_len() == 2
+        assert reopened.redo_len() == 0
+        assert reopened.project().to_json_pretty()? == s2_json
+
+        // Undo TX 2 -> exact S1.
+        let u1 = reopened.undo()?
+        assert u1.base_revision == 2 && u1.revision == 3 && u1.kind == .Undo
+        assert reopened.project().to_json_pretty()? == s1_json
+        assert std.sys.Fs.read(doc_path)? == s1_bytes
+
+        // Undo TX 1 -> exact S0.
+        let u2 = reopened.undo()?
+        assert u2.base_revision == 3 && u2.revision == 4 && u2.kind == .Undo
+        assert reopened.project().to_json_pretty()? == s0_json
+        assert std.sys.Fs.read(doc_path)? == s0_bytes
+
+        // Extra undo fails cleanly without advancing revision.
+        let extra_undo = try reopened.undo()
+        assert extra_undo is .Err(.NothingToUndo)
+        assert reopened.revision() == 4
+
+        // Redo TX 1 -> exact S1.
+        let r1 = reopened.redo()?
+        assert r1.base_revision == 4 && r1.revision == 5 && r1.kind == .Redo
+        assert reopened.project().to_json_pretty()? == s1_json
+        assert std.sys.Fs.read(doc_path)? == s1_bytes
+
+        // Redo TX 2 -> exact S2.
+        let r2 = reopened.redo()?
+        assert r2.base_revision == 5 && r2.revision == 6 && r2.kind == .Redo
+        assert reopened.project().to_json_pretty()? == s2_json
+        assert std.sys.Fs.read(doc_path)? == s2_bytes
+
+        // Extra redo fails cleanly without advancing revision.
+        let extra_redo = try reopened.redo()
+        assert extra_redo is .Err(.NothingToRedo)
+        assert reopened.revision() == 6
+
+        // Undo once then commit a new transaction -> redo stack clears and persists.
+        let _ = reopened.undo()?
+        assert reopened.can_redo()
+        let tx3 = zonda.proto.Transaction.single(
+            "Branch split",
+            split_cmd("clip-1", 235_200_000, "clip-branch", .None),
+        )?
+        let _ = reopened.commit(tx3, "2026-12-15T10:03:00Z")?
+        assert !reopened.can_redo()
+        assert reopened.redo_len() == 0
+
+        let after_branch = ProjectStore.open(canonical_dir)?
+        assert after_branch.revision() == 8
+        assert after_branch.undo_len() == 2
+        assert after_branch.redo_len() == 0
+    }
+}
+
+test "corrupt, oversized, deep, or symlinked undo_history.json is rejected without mutating zonda.json" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "corrupt-history")?
+        // First open creates .zonda/
+        let _ = ProjectStore.open(canonical_dir)?
+
+        let doc_path = "$canonical_dir/zonda.json"
+        let history_path = "$canonical_dir/.zonda/undo_history.json"
+        let initial_doc_bytes = std.sys.Fs.read(doc_path)?
+
+        // 1. Malformed history JSON fails cleanly.
+        std.sys.Fs.write(history_path, std.bytes.of_str("{not valid json"))?
+        let e1 = try ProjectStore.open(canonical_dir)
+        assert e1 is .Err(.MalformedHistoryJson { .. })
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+
+        // 2. Deeply nested history JSON fails pre-decode.
+        let deep = "${"[".repeat(10_000)}${"]".repeat(10_000)}"
+        std.sys.Fs.write(history_path, std.bytes.of_str(deep))?
+        let e2 = try ProjectStore.open(canonical_dir)
+        assert e2 is .Err(.Doc(.NestingTooDeep { .. }))
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+
+        // 3. Invalid UTF-8 in undo_history.json fails cleanly.
+        let bad_utf8: Vec<u8> = [0x7bu8, 0xffu8, 0xfeu8]
+        std.sys.Fs.write(history_path, bad_utf8)?
+        let e3 = try ProjectStore.open(canonical_dir)
+        assert e3 is .Err(.InvalidHistoryUtf8 { valid_up_to: 1, .. })
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+
+        // 4. Unsupported schema_version fails cleanly.
+        std.sys.Fs.write(
+            history_path,
+            std.bytes.of_str("{\"schema_version\":99,\"revision\":0,\"undo_stack\":[],\"redo_stack\":[]}\n"),
+        )?
+        let e4 = try ProjectStore.open(canonical_dir)
+        assert e4 is .Err(.UnsupportedHistoryVersion { found: 99, expected: 1 })
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+
+        // 5. Oversized undo_history.json fails pre-decode with custom limits.
+        std.sys.Fs.write(
+            history_path,
+            std.bytes.of_str("{\"schema_version\":1,\"revision\":0,\"undo_stack\":[],\"redo_stack\":[]}\n"),
+        )?
+        let e5 = try ProjectStore.open_with_limits(
+            canonical_dir,
+            zonda.doc.ParseLimits { max_bytes: 32, max_depth: 64 },
+        )
+        assert e5 is .Err(.Doc(.FileTooLarge { .. }))
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+
+        // 6. Symlinked undo_history.json escaping outside project is rejected.
+        let outside = "${td.path()}/outside-history.json"
+        std.sys.Fs.write(outside, std.bytes.of_str("{}"))?
+        std.sys.Fs.remove(history_path)?
+        std.sys.Fs.symlink(outside, history_path)?
+        let e6 = try ProjectStore.open(canonical_dir)
+        assert e6 is .Err(.Doc(.PathTraversal { .. }))
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+
+        // 7. Directory standing at undo_history.json is rejected as CorruptHistory.
+        std.sys.Fs.remove(history_path)?
+        std.sys.Fs.create_dir_mode(history_path, 511u32)?
+        let e7 = try ProjectStore.open(canonical_dir)
+        assert e7 is .Err(.CorruptHistory { .. })
+        assert std.sys.Fs.read(doc_path)? == initial_doc_bytes
+    }
+}
+
+test "unmodelled DiffOp.Raw entry survives a Blood commit byte for byte and refuses undo cleanly" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "raw-history")?
+        std.sys.Fs.create_dir_mode("$canonical_dir/.zonda", 511u32)?
+
+        let raw_entry_block = "    {\n      \"label\": \"Rust layer transform\",\n      \"forward_ops\": [\n        {\n          \"op\": \"layer_transformed\",\n          \"composition_id\": \"comp-static\",\n          \"page_id\": \"page-1\",\n          \"layer_id\": \"layer-a\",\n          \"old_transform\": {\n            \"x\": 14.0,\n            \"y\": 1e-7,\n            \"scale_x\": 1.0,\n            \"scale_y\": 1.0,\n            \"rotation_deg\": 0.0\n          },\n          \"new_transform\": {\n            \"x\": 20.1,\n            \"y\": 9.0,\n            \"scale_x\": 1.5,\n            \"scale_y\": 1.0,\n            \"rotation_deg\": -7.25\n          }\n        }\n      ],\n      \"previous_updated_at\": \"2026-12-15T09:59:00Z\",\n      \"next_updated_at\": \"2026-12-15T10:00:00Z\"\n    }"
+        let initial_history = "{\n  \"schema_version\": 1,\n  \"revision\": 1,\n  \"undo_stack\": [\n$raw_entry_block\n  ],\n  \"redo_stack\": []\n}\n"
+        let history_path = "$canonical_dir/.zonda/undo_history.json"
+        let doc_path = "$canonical_dir/zonda.json"
+        std.sys.Fs.write(history_path, std.bytes.of_str(initial_history))?
+
+        let store = ProjectStore.open(canonical_dir)?
+        assert store.revision() == 1
+        assert store.undo_len() == 1
+
+        // Commit a Blood SplitClip on top of the Rust unmodelled entry.
+        let tx = zonda.proto.Transaction.single(
+            "Blood split on top of Rust history",
+            split_cmd("clip-1", 705_600_000, "clip-2", .Some("Right")),
+        )?
+        let _ = store.commit(tx, "2026-12-15T10:01:00Z")?
+        assert store.revision() == 2
+        assert store.undo_len() == 2
+
+        let after_commit_history = std.sys.Fs.read_text(history_path)?
+        assert after_commit_history.contains(raw_entry_block)
+
+        // Undo the Blood commit -> succeeds and still preserves the raw entry byte for byte.
+        let _ = store.undo()?
+        assert store.revision() == 3
+        assert store.undo_len() == 1
+        assert store.redo_len() == 1
+        let after_undo_history = std.sys.Fs.read_text(history_path)?
+        assert after_undo_history.contains(raw_entry_block)
+
+        // Attempting to undo the unmodelled entry fails with Unsupported naming the label,
+        // without touching zonda.json or undo_history.json.
+        let pre_doc = std.sys.Fs.read(doc_path)?
+        let pre_hist = std.sys.Fs.read(history_path)?
+        let unsup = try store.undo()
+        assert unsup is .Err(.Unsupported { reason }) && reason.contains("Rust layer transform")
+        assert store.revision() == 3
+        assert store.undo_len() == 1
+        assert std.sys.Fs.read(doc_path)? == pre_doc
+        assert std.sys.Fs.read(history_path)? == pre_hist
+    }
+}
+
+test "history write failure restores previous zonda.json in place and leaves state unchanged" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "rollback-history-fail")?
+        let store = ProjectStore.open(canonical_dir)?
+
+        let baseline = zonda.proto.Transaction.single(
+            "Baseline split",
+            split_cmd("clip-1", 705_600_000, "clip-2", .Some("Right")),
+        )?
+        let _ = store.commit(baseline, "2026-12-15T10:01:00Z")?
+
+        let doc_path = "$canonical_dir/zonda.json"
+        let internals_dir = "$canonical_dir/.zonda"
+        let history_path = "$internals_dir/undo_history.json"
+        let pre_doc_bytes = std.sys.Fs.read(doc_path)?
+        let pre_history_bytes = std.sys.Fs.read(history_path)?
+
+        // Make .zonda/ read-only (0o555) so verify_history_write_target passes,
+        // save_project_dir writes the new zonda.json, and save_history_file fails with PermissionDenied,
+        // triggering best-effort rollback of zonda.json back to pre_doc_bytes.
+        let dir_fd = std.sys.Fs.open(internals_dir, .Read)?
+        defer std.sys.Fs.close_quiet(move dir_fd)
+        std.sys.set_file_mode(dir_fd, 365u32)?
+        defer {
+            let restore = try {
+                let fd = std.sys.Fs.open(internals_dir, .Read)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.set_file_mode(fd, 493u32)?
+            }
+            let _ = restore
+        }
+
+        let tx2 = zonda.proto.Transaction.single(
+            "Commit that must roll back zonda.json",
+            split_cmd("clip-1", 352_800_000, "clip-1b", .None),
+        )?
+        let err = try store.commit(tx2, "2026-12-15T10:02:00Z")
+        assert err is .Err(.Doc(.Io { kind: "PermissionDenied", .. }))
+
+        // Old zonda.json is restored byte for byte, undo_history.json is untouched,
+        // no temp files remain in project_dir, and in-memory state is unchanged.
+        assert std.sys.Fs.read(doc_path)? == pre_doc_bytes
+        assert std.sys.Fs.read(history_path)? == pre_history_bytes
+        assert store.revision() == 1
+        assert store.undo_len() == 1
+        let entries = std.sys.Fs.list(canonical_dir)?
+        assert entries.len() == 2
+    }
+}
+
+test "history eviction drops oldest undo entries to stay within max_bytes and fails when single entry exceeds limit" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "history-evict")?
+
+        let pad = "a".repeat(200)
+        let txs: Vec<(zonda.proto.Transaction, str)> = [
+            (zonda.proto.Transaction.single("Split 1 $pad", split_cmd("clip-1", 1_058_400_000, "clip-a", .None))?, "2026-12-15T10:01:00Z"),
+            (zonda.proto.Transaction.single("Split 2 $pad", split_cmd("clip-1", 705_600_000, "clip-b", .None))?, "2026-12-15T10:02:00Z"),
+            (zonda.proto.Transaction.single("Split 3 $pad", split_cmd("clip-1", 352_800_000, "clip-c", .None))?, "2026-12-15T10:03:00Z"),
+            (zonda.proto.Transaction.single("Split 4 $pad", split_cmd("clip-1", 176_400_000, "clip-d", .None))?, "2026-12-15T10:04:00Z"),
+            (zonda.proto.Transaction.single("Split 5 $pad", split_cmd("clip-1", 88_200_000, "clip-e", .None))?, "2026-12-15T10:05:00Z"),
+        ]
+
+        // Measure exact resulting zonda.json and full 5-entry undo_history.json sizes in memory.
+        let bus = CommandBus.new(make_store_timed_project()?)?
+        for item in txs {
+            let _ = bus.commit(item.0, item.1)?
+        }
+        let final_proj_len = bus.project().to_json_pretty()?.len()
+        let full_hist_len = PersistedHistory.new(bus.revision(), bus.undo_stack(), bus.redo_stack())?.to_json_pretty()?.len()
+        assert full_hist_len > final_proj_len + 200
+
+        let tight_limit = final_proj_len + 200
+        let limits = zonda.doc.ParseLimits { max_bytes: tight_limit, max_depth: 64 }
+
+        let store = ProjectStore.open_with_limits(canonical_dir, limits)?
+        for item in txs {
+            let _ = store.commit(item.0, item.1)?
+        }
+
+        let history_path = "$canonical_dir/.zonda/undo_history.json"
+        let hist_bytes = std.sys.Fs.read(history_path)?
+        assert hist_bytes.len() <= tight_limit
+        assert store.revision() == 5
+        assert store.undo_len() >= 1 && store.undo_len() < 5
+
+        // Reopening with the same tight limits succeeds and preserves the newest entry on top.
+        let reopened = ProjectStore.open_with_limits(canonical_dir, limits)?
+        assert reopened.revision() == 5
+        assert reopened.undo_len() == store.undo_len()
+        let top = reopened.undo_stack()[reopened.undo_len() - 1]
+        assert top.label == "Split 5 $pad"
+
+        // If even a single entry exceeds max_bytes (while zonda.json fits), commit fails with FileTooLarge
+        // without mutating zonda.json or creating undo_history.json.
+        let huge_tx = zonda.proto.Transaction.new(
+            "Multi split ${"y".repeat(2000)}",
+            [
+                split_cmd("clip-1", 1_058_400_000, "clip-x1", .None),
+                split_cmd("clip-1", 705_600_000, "clip-x2", .None),
+            ],
+        )?
+        let probe_bus = CommandBus.new(make_store_timed_project()?)?
+        let _ = probe_bus.commit(huge_tx, "2026-12-15T10:01:00Z")?
+        let single_proj_len = probe_bus.project().to_json_pretty()?.len()
+        let single_hist_len = PersistedHistory.new(
+            probe_bus.revision(),
+            probe_bus.undo_stack(),
+            probe_bus.redo_stack(),
+        )?.to_json_pretty()?.len()
+        assert single_hist_len > single_proj_len + 50
+
+        let too_small_dir = seed_store_project_dir(td.path(), "history-too-small")?
+        let tiny_limit = single_proj_len + 50
+        let tiny_store = ProjectStore.open_with_limits(
+            too_small_dir,
+            zonda.doc.ParseLimits { max_bytes: tiny_limit, max_depth: 64 },
+        )?
+        let pre_doc = std.sys.Fs.read("$too_small_dir/zonda.json")?
+        let fail_res = try tiny_store.commit(huge_tx, "2026-12-15T10:01:00Z")
+        assert fail_res is .Err(.Doc(.FileTooLarge { .. }))
+        assert std.sys.Fs.read("$too_small_dir/zonda.json")? == pre_doc
+        assert !std.sys.Fs.exists("$too_small_dir/.zonda/undo_history.json")?
+    }
+}
+
+test "history.db is never created or modified by open, commit, undo, redo, or failed commit" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_store")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = seed_store_project_dir(td.path(), "history-db-untouched")?
+        std.sys.Fs.create_dir_mode("$canonical_dir/.zonda", 511u32)?
+        let db_path = "$canonical_dir/.zonda/history.db"
+        let sentinel = std.bytes.of_str("SQLite format 3\0sentinel-bytes-untouched")
+        std.sys.Fs.write(db_path, sentinel)?
+
+        let store = ProjectStore.open(canonical_dir)?
+        assert std.sys.Fs.read(db_path)? == sentinel
+
+        let _ = store.commit(
+            zonda.proto.Transaction.single("Cut", split_cmd("clip-1", 705_600_000, "clip-2", .None))?,
+            "2026-12-15T10:01:00Z",
+        )?
+        assert std.sys.Fs.read(db_path)? == sentinel
+
+        let _ = store.undo()?
+        assert std.sys.Fs.read(db_path)? == sentinel
+
+        let _ = store.redo()?
+        assert std.sys.Fs.read(db_path)? == sentinel
+
+        let bad = try store.commit(
+            zonda.proto.Transaction.single("Bad", split_cmd("missing", 100, "x", .None))?,
+            "2026-12-15T10:02:00Z",
+        )
+        assert bad.is_err()
+        assert std.sys.Fs.read(db_path)? == sentinel
+    }
+}
