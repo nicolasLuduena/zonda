@@ -39,6 +39,12 @@ struct Feed {
     followers: Vec<u64> = [],
     /// The project's newest revision among the events passed on.
     revision: u64 = 0,
+    /// Per project, the newest revision this feed told of.
+    seen: Map<str, u64> = Map.new(),
+    /// Per project, the notice of a change of Blood's that is to be left out.
+    expected: Map<str, Notice> = Map.new(),
+    /// When it became `Live`.
+    live_at: u64 = 0,
     /// Per-turn stateful secret redactors holding back split secrets across WS chunks.
     redactors: Map<str, ChatStreamRedactor> = Map.new(),
 }
@@ -81,7 +87,7 @@ fn Front.join_feed(mut f: Front, i: u64, project: Option<str>) needs { std.sys.N
             return
         }
     }
-    let .Some((fd, connected)) = dial(f.port) else { f.unreachable(i); return }
+    let .Some((fd, connected)) = dial(f.rust) else { f.unreachable(i); return }
     let k: u64 = 0
     while k < f.feeds.len() && !(f.feeds[k].stage is .Free) { k += 1 }
     if k == f.feeds.len() { f.feeds.push(Feed {}) }
@@ -255,26 +261,27 @@ fn Front.read_feed(mut f: Front, k: u64) -> bool needs { std.sys.Net, std.sys.Po
         }
     }
     f.feeds[k].rx.consume(at)
+    f.share(k)
+    good
+}
+
+/// Moves the events of feed `k` on to its followers, and completes the upgrades of new ones.
+fn Front.share(mut f: Front, k: u64) needs { std.sys.Net, std.sys.Poll } {
     let followers = f.feeds[k].followers.clone()
     for i in followers {
         if !(f.clients[i].stage is .Waiting) { f.pump(i) } else if f.feeds[k].stage is .Live { f.greet(i) }
         f.settle(i)
         // The feed goes with its last follower.
-        if f.feeds[k].stage is .Free { return true }
+        if f.feeds[k].stage is .Free { return }
     }
     f.forget_seen(k)
-    good
 }
 
 /// One event of feed `k`. The first is the Rust daemon's hello to us; clients get our own.
 fn Front.event(mut f: Front, k: u64, payload: Vec<u8>) {
-    if f.feeds[k].stage is .Greeting { f.feeds[k].stage = .Live; return }
+    if f.feeds[k].stage is .Greeting { f.feeds[k].stage = .Live; f.feeds[k].live_at = f.now.ms; return }
     let kind = ws_event_type(payload)
-    if f.feeds[k].project is .Some(_) {
-        if kind is .Some("diff") || kind is .Some("resync_required") {
-            if revision_of(payload) is .Some(n) { f.feeds[k].revision = n }
-        }
-    }
+    if !f.feeds[k].is_news(kind, payload, f.now.ms) { return }
     if f.secret_cache.secrets.is_empty() && f.secret_cache.retired.is_empty() && f.feeds[k].redactors.len() == 0 {
         f.feeds[k].ring.push(http.ws_encode_frame(true, http.WS_OPCODE_TEXT, payload, .None))
         return
