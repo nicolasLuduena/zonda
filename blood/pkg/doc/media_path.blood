@@ -1,0 +1,111 @@
+// Safe Smart Media path resolution, ported from `crates/zonda-doc/src/media.rs`.
+namespace zonda.doc
+
+/// Validates and resolves any `SmartMedia` record to an existing regular file path on disk.
+///
+/// - `CopiedAsset` and `ReflinkedAsset` are resolved strictly inside canonical `<project>/assets/`.
+/// - `PathReference` must be an absolute, traversal-free regular file (never a symlink).
+pub fn resolve_smart_media_path(
+    project_dir: str,
+    media: SmartMedia,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    match media.storage {
+        .CopiedAsset | .ReflinkedAsset => {
+            resolve_project_asset_path(project_dir, media.asset_path)?
+        },
+        .PathReference => {
+            validate_path_reference(media.asset_path)?
+            let path = media.asset_path.clone()
+            let sym_meta = try { std.sys.Fs.stat(path)? } catch { err => fail io_error(path, err) }
+            if sym_meta.kind is .Symlink {
+                fail .PathTraversal { path: path.clone() }
+            }
+            if !(sym_meta.kind is .File) {
+                fail .InvalidField {
+                    field: "media.asset_path",
+                    reason: "path reference target must be a regular file",
+                }
+            }
+            canonicalize_existing(path)?
+        },
+    }
+}
+
+/// Splits a validated relative asset path into Rust `Path::components()` normal segments,
+/// collapsing repeated `/` and dropping interior `.` components.
+priv fn asset_path_segments(asset_rel_path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    let n = asset_rel_path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && asset_rel_path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && asset_rel_path.byte(i) != '/' { i += 1 }
+        let seg = "${asset_rel_path[start..i]}"
+        if seg == "." { continue }
+        segments.push(move seg)
+    }
+    segments
+}
+
+priv fn join_asset_segments(segments: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..segments.len() {
+        if i > 0 { out.push("/") }
+        out.push(segments[i].clone())
+    }
+    out
+}
+
+/// Validates and resolves a project-relative `assets/...` path strictly inside canonical `<project>/assets/`.
+pub fn resolve_project_asset_path(
+    project_dir: str,
+    asset_rel_path: str,
+) -> str needs { std.sys.Fs } fails { DocError } {
+    validate_no_traversal_str(project_dir)?
+    validate_relative_asset_path(asset_rel_path)?
+
+    let segments = asset_path_segments(asset_rel_path)
+    let rel = join_asset_segments(segments)
+
+    let canonical_project = canonicalize_existing(project_dir)?
+    if !path_is_dir(canonical_project) {
+        fail .NotADirectory { path: canonical_project.clone() }
+    }
+
+    let .Some(canonical_assets) =
+        verify_existing_child_within_root(canonical_project, ASSETS_DIR_NAME)?
+    else {
+        fail .Io {
+            path: join_path(canonical_project, rel),
+            kind: "NotFound",
+            detail: "assets directory missing",
+        }
+    }
+    if !path_is_dir(canonical_assets) {
+        fail .NotADirectory { path: canonical_assets.clone() }
+    }
+
+    // Walk segments after `assets/` checking each existing component against symlink escapes.
+    let current = canonical_assets.clone()
+    for i in 1..segments.len() {
+        let seg = segments[i].clone()
+        match verify_existing_child_within_root(current, seg)? {
+            .Some(next) => {
+                if !path_starts_with(next, canonical_assets) {
+                    fail .PathTraversal { path: asset_rel_path.clone() }
+                }
+                current = next
+            },
+            .None => {
+                fail .Io {
+                    path: join_path(current, seg),
+                    kind: "NotFound",
+                    detail: "asset file not found",
+                }
+            },
+        }
+    }
+    current
+}
