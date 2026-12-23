@@ -135,12 +135,14 @@ priv fn JsonReader.reject_wrong_type(mut r: JsonReader, expected: str) fails { D
     }
 }
 
-/// Validates and decodes a JSON string token, classifying EOF vs Syntax accurately.
+/// Validates and decodes a JSON string token, classifying EOF vs Syntax accurately
+/// and rejecting lone UTF-16 surrogates (matching `serde_json`).
 pub fn JsonReader.read_str(mut r: JsonReader) -> str fails { DocError } {
     r.skip_ws()
     if r.at >= r.src.len() { fail malformed(.Eof, "EOF while parsing a string") }
     if r.src.byte(r.at) != '"' { r.reject_wrong_type("a string")? }
     let start = r.at
+    validate_string_literal(r.src, start)?
     let pos = r.at
     let res = try std.json.get_str(r.src, mut pos)
     match res {
@@ -148,47 +150,81 @@ pub fn JsonReader.read_str(mut r: JsonReader) -> str fails { DocError } {
             r.at = pos
             s
         },
-        .Err(bad) => {
-            let class = classify_string_error(r.src, start)
-            fail malformed(class, bad.format())
-        },
+        .Err(bad) => fail malformed(.Syntax, bad.format()),
     }
 }
 
-/// Scans a malformed JSON string starting at `start` (`"`) to tell `Eof` from `Syntax`
-/// identically to `serde_json`.
-priv fn classify_string_error(src: str, start: u64) -> JsonErrorClass {
+/// Validates a JSON string literal starting at `start` (`"`) for RFC 8259 escapes,
+/// unescaped control bytes, EOF vs Syntax classification, and UTF-16 surrogate pairs.
+priv fn validate_string_literal(src: str, start: u64) fails { DocError } {
     let n = src.len()
     let i = start + 1
     while i < n {
         let b = src.byte(i)
-        if b == '"' { return .Syntax }
-        if b < 0x20 { return .Syntax }
+        if b == '"' { return () }
+        if b < 0x20 {
+            fail malformed(.Syntax, "control character in string at byte $i")
+        }
         if b == '\\' {
             i += 1
-            if i >= n { return .Eof }
+            if i >= n { fail malformed(.Eof, "EOF while parsing a string") }
             let esc = src.byte(i)
             match esc {
                 '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => { i += 1 },
                 'u' => {
                     i += 1
-                    for _ in 0..4u64 {
-                        if i >= n { return .Eof }
-                        if !is_hex_byte(src.byte(i)) { return .Syntax }
+                    let code = read_hex4(src, mut i)?
+                    if code >= 0xDC00 && code <= 0xDFFF {
+                        fail malformed(.Syntax, "lone trailing surrogate in hex escape")
+                    }
+                    if code >= 0xD800 && code <= 0xDBFF {
+                        if i >= n || src.byte(i) != '\\' {
+                            fail malformed(.Syntax, "lone leading surrogate in hex escape")
+                        }
                         i += 1
+                        if i >= n || src.byte(i) != 'u' {
+                            fail malformed(.Syntax, "lone leading surrogate in hex escape")
+                        }
+                        i += 1
+                        let low = read_hex4(src, mut i)?
+                        if low < 0xDC00 || low > 0xDFFF {
+                            fail malformed(.Syntax, "lone leading surrogate in hex escape")
+                        }
                     }
                 },
-                _ => return .Syntax,
+                _ => fail malformed(.Syntax, "invalid escape at byte $i"),
             }
         } else {
             i += 1
         }
     }
-    .Eof
+    fail malformed(.Eof, "EOF while parsing a string")
 }
 
-priv fn is_hex_byte(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+priv fn read_hex4(src: str, mut i: u64) -> u32 fails { DocError } {
+    let n = src.len()
+    let val: u32 = 0
+    for _ in 0..4u64 {
+        if i >= n { fail malformed(.Eof, "EOF while parsing unicode escape") }
+        let .Some(d) = hex_digit_val(src.byte(i)) else {
+            fail malformed(.Syntax, "invalid unicode escape at byte $i")
+        }
+        val = (val << 4) | d
+        i += 1
+    }
+    val
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
 }
 
 pub fn JsonReader.read_bool(mut r: JsonReader) -> bool fails { DocError } {

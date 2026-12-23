@@ -49,6 +49,66 @@ test "deliverable and shader transition helpers inspect raw sections accurately"
     assert p.has_shader_transitions("comp-a")
     assert !p.has_shader_transitions("comp-empty")
     assert !p.has_shader_transitions("comp-other")
+
+    // Absence of zonda.shader_effects or valid v1 without transitions returns false.
+    let no_ext = Project.from_json_str("{\"schema_version\":1,\"title\":\"None\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}")?
+    assert !no_ext.has_shader_transitions("c")
+    let empty_v1 = Project.from_json_str("{\"schema_version\":1,\"title\":\"V1\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1}}}")?
+    assert !empty_v1.has_shader_transitions("c")
+}
+
+test "has_shader_transitions fails closed on unparseable or unexpected ext shapes" {
+    let fail_closed_payloads = [
+        // Array-encoded AppliedShaderEffectsExt struct with a transition for "c".
+        "[1,{},{},{},{\"c\":[{\"id\":\"t\"}]}]",
+        // Malformed transitions entry (object instead of array).
+        "{\"schema_version\":1,\"transitions\":{\"c\":{\"id\":\"t\"}}}",
+        // Non-object transitions field.
+        "{\"schema_version\":1,\"transitions\":null}",
+        // Unknown key / missing schema_version.
+        "{\"bogus\":1}",
+        // Unsupported future schema_version.
+        "{\"schema_version\":2}",
+    ]
+    for payload in fail_closed_payloads {
+        let text = "{\"schema_version\":1,\"title\":\"FailClosed\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{\"zonda.shader_effects\":$payload}}"
+        let p = Project.from_json_str(text)?
+        assert p.has_shader_transitions("c")
+    }
+    // Also fail closed if an in-memory project has syntactically invalid raw JSON.
+    let p_raw = Project.new("RawBad", "2026-01-01T00:00:00Z")?
+    p_raw.ext.insert(SHADER_EFFECTS_EXT_NAMESPACE.clone(), "{not json")
+    assert p_raw.has_shader_transitions("c")
+}
+
+test "lone UTF-16 surrogates are rejected everywhere and valid pairs are accepted" {
+    let bad_inputs = [
+        "{\"schema_version\":1,\"title\":\"\\ud800\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"\\udc00\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"\\ud800x\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"\\ud800\\u0041\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"\\ud800\\ud800\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"Ok\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{\"\\ud800\":1,\"\\ud801\":2}}",
+        "{\"schema_version\":1,\"title\":\"Ok\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{\"\\ud800\":{\"id\":\"m1\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.png\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"size_bytes\":1,\"width\":1,\"height\":1}},\"ext\":{}}",
+        "{\"schema_version\":1,\"title\":\"Ok\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"transcripts\":{\"\\udc00\":{}},\"ext\":{}}",
+    ]
+    for input in bad_inputs {
+        let res = try Project.from_json_str(input)
+        assert res is .Err(.MalformedJson { class: .Syntax, .. })
+    }
+
+    let ok_pair = "{\"schema_version\":1,\"title\":\"Hi \\ud83d\\ude00 \\uD83D\\uDE00\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{\"\\ud83d\\ude00\":\"\\ud83d\\ude00\"}}"
+    let p = Project.from_json_str(ok_pair)?
+    assert p.title == "Hi 😀 😀"
+    assert p.ext.lookup("😀") == .Some("\"😀\"")
+}
+
+test "static composition rejects empty pages array" {
+    for pages in ["[]", "[   ]"] {
+        let text = "{\"schema_version\":1,\"title\":\"EmptyPages\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"compositions\":{\"c1\":{\"id\":\"c1\",\"name\":\"Static\",\"body\":{\"kind\":\"static\",\"pages\":$pages}}},\"ext\":{}}"
+        let res = try Project.from_json_str(text)
+        assert res is .Err(.InvalidField { field: "composition.pages", .. })
+    }
 }
 
 test "path validation rules match Rust Path components and traversal guards" {
