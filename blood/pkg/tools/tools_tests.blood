@@ -1,0 +1,433 @@
+// Unit tests ported from `crates/zonda-plugin/src/media_tool_general.rs`,
+// `crates/zonda-plugin/src/video_gen.rs`, `crates/zonda-plugin/src/media_tool.rs`,
+// and `crates/zonda-proto/src/video_gen.rs`.
+namespace zonda.tools
+
+priv fn parse_json_val(raw: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(raw)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out: str = ""
+    for _ in 0..count { out.push(s) }
+    out
+}
+
+priv fn sample_http_cfg(submit_url: str, poll_url: str) -> HttpAsyncBackendConfig {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer $${secret:TEST_KEY}")
+    HttpAsyncBackendConfig {
+        submit: HttpSubmitSpec {
+            url: submit_url.clone(),
+            method: .Post,
+            headers: headers.clone(),
+            body_template: parse_json_val("{\"prompt\":\"{prompt}\"}"),
+            job_id_path: .Some("id"),
+        },
+        poll: .Some(HttpPollSpec {
+            url_template: poll_url.clone(),
+            method: .Get,
+            headers,
+            interval_ms: DEFAULT_HTTP_POLL_INTERVAL_MS,
+            max_attempts: 4u32,
+            status_path: "status",
+            progress_path: .None,
+            succeeded_values: ["ok"],
+            failed_values: ["err"],
+            error_path: .None,
+        }),
+        result: HttpResultSpec {
+            result_url_path: .Some("url"),
+            result_base64_path: .None,
+            output_extension: "png",
+        },
+        timeout_ms: 30_000,
+        max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+        max_download_bytes: DEFAULT_HTTP_MAX_DOWNLOAD_BYTES,
+    }
+}
+
+priv fn http_video_manifest(body_template: std.json.Value) -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "test.video.http",
+        name: "Test Video HTTP",
+        version: "0.1.0",
+        description: .None,
+        kind: .VideoGen,
+        binary: "",
+        args_template: [],
+        timeout_ms: 30_000,
+        max_output_bytes: 1024 * 1024,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.HttpAsync(HttpAsyncBackendConfig {
+            submit: HttpSubmitSpec {
+                url: "https://api.example.com/v1/videos",
+                method: .Post,
+                headers: Map.new(),
+                body_template: body_template.clone(),
+                job_id_path: .None,
+            },
+            poll: .None,
+            result: HttpResultSpec {
+                result_url_path: .Some("url"),
+                result_base64_path: .None,
+                output_extension: "mp4",
+            },
+            timeout_ms: 30_000,
+            max_response_bytes: 1024 * 1024,
+            max_download_bytes: 10 * 1024 * 1024,
+        })),
+    }
+}
+
+test "rejects raw credentials in url query strings" {
+    let bad_urls: Vec<str> = [
+        "https://api.example.com/v1/gen?api_key=abc123",
+        "https://api.example.com/v1/gen?key=secretval",
+        "https://api.example.com/v1/gen?token=xyz987",
+        "https://api.example.com/v1/gen?access_token=tok123",
+        "https://api.example.com/v1/gen?secret=mysecret",
+        "https://api.example.com/v1/gen?q=sk-raw1234567890",
+    ]
+    for bad_url in bad_urls {
+        let res = try validate_http_endpoint_url(bad_url, HttpEndpointPolicy.strict())
+        assert res.is_err()
+    }
+    validate_http_endpoint_url(
+        "https://api.example.com/v1/gen?format=png&job_id=job-123",
+        HttpEndpointPolicy.strict(),
+    )?
+}
+
+test "endpoint url credential check covers every url part" {
+    let bad_urls: Vec<str> = [
+        "https://api.example.com/v1/token=abc123/gen",
+        "https://api.example.com/v1/gen;api%5Fkey=abc123",
+        "https://api.example.com/v1%2Fsk-raw1234567890/gen",
+        "https://api.example.com/v1/my-sk-raw1234567890/gen",
+        "https://api.example.com/v1/botsk-live-raw1234567890abcd/gen",
+        "https://api.example.com/v1/sk-SK-raw1234567890abcd/gen",
+        "https://api.example.com/v1/sk-SKraw1234567890/gen",
+        "https://api.example.com/v1/botAIzaRaw1234567890/gen",
+        "https://api.example.com/v1/Bearer%20abc123/gen",
+        "https://api.example.com/v1/gen?api%5Fkey=abc123",
+        "https://api.example.com/v1/gen?format=png;api_key=abc123",
+        "https://api.example.com/v1/gen?sk-raw1234567890",
+        "https://api.example.com/v1/gen?ghp_raw1234567890=1",
+        "https://api.example.com/v1/gen#sk-raw1234567890",
+        "https://api.example.com/v1/gen#access_token=abc123",
+    ]
+    for bad_url in bad_urls {
+        let res = try validate_http_endpoint_url(bad_url, HttpEndpointPolicy.strict())
+        assert res.is_err()
+    }
+    let glued = sample_http_cfg(
+        "https://api.example.com/v1/submit",
+        "https://api.example.com/v1/jobs/{job_id}sk-live-raw1234567890abcd",
+    )
+    let r = try glued.validate(HttpEndpointPolicy.strict())
+    assert r.is_err()
+}
+
+test "endpoint urls accept ordinary words locales and malformed escapes" {
+    let good_urls: Vec<str> = [
+        "https://api.example.com/sk-SK/v1/speech",
+        "https://api.example.com/sk-sk/v1/speech",
+        "https://api.example.com/v1/text-to-speech/sk-SK-LukasNeural",
+        "https://api.example.com/v1/task-3f2b8c1e-5d47-4a90-9c11-0a1b2c3d4e5f/gen",
+        "https://api.example.com/v1/gen?style=basic%20sketch",
+        "https://api.example.com/v1/modelver8_final/gen",
+        "https://api.example.com/v1/100%/gen%2",
+        "https://api.example.com/v1/%FF%FE/gen",
+    ]
+    for good_url in good_urls {
+        validate_http_endpoint_url(good_url, HttpEndpointPolicy.strict())?
+    }
+}
+
+test "rejects job_id and voice_id placeholder in scheme or authority" {
+    let bad_polls: Vec<str> = [
+        "https://{job_id}.evil.example/status",
+        "https://api.example.com:{job_id}/status",
+        "{job_id}://api.example.com/status",
+    ]
+    for bad_poll in bad_polls {
+        let cfg = sample_http_cfg("https://api.example.com/v1/submit", bad_poll)
+        let r = try cfg.validate(HttpEndpointPolicy.strict())
+        assert r.is_err()
+    }
+    let good = sample_http_cfg(
+        "https://api.example.com/v1/submit",
+        "https://api.example.com/v1/jobs/{job_id}?format=json",
+    )
+    good.validate(HttpEndpointPolicy.strict())?
+
+    let voice_path = sample_http_cfg(
+        "https://api.example.com/v1/text-to-speech/{voice_id}",
+        "https://api.example.com/v1/jobs/{job_id}",
+    )
+    voice_path.validate(HttpEndpointPolicy.strict())?
+    let voice_auth = sample_http_cfg(
+        "https://{voice_id}.evil.example/v1/tts",
+        "https://api.example.com/v1/jobs/{job_id}",
+    )
+    let vr = try voice_auth.validate(HttpEndpointPolicy.strict())
+    assert vr.is_err()
+}
+
+test "rejects forbidden http framing headers" {
+    let forbidden_headers: Vec<str> = [
+        "Host", "host", "Content-Length", "Transfer-Encoding", "Connection",
+    ]
+    for forbidden in forbidden_headers {
+        let cfg = sample_http_cfg(
+            "https://api.example.com/v1/submit",
+            "https://api.example.com/v1/jobs/{job_id}",
+        )
+        cfg.submit.headers.insert(forbidden.clone(), "override")
+        let r = try cfg.validate(HttpEndpointPolicy.strict())
+        assert r.is_err()
+    }
+}
+
+test "rejects secret and env refs in subprocess args_template" {
+    let bad_args: Vec<str> = [
+        "$${secret:MY_KEY}",
+        "$${env:MY_SECRET_ENV}",
+        "prefix-$${env:TOKEN}",
+    ]
+    for forbidden_arg in bad_args {
+        let cfg = SubprocessBackendConfig {
+            binary: "tool-bin",
+            args_template: ["--flag", forbidden_arg.clone()],
+            env: Map.new(),
+            timeout_ms: 10_000,
+            max_output_bytes: 1024 * 1024,
+            output_extension: .Some("png"),
+        }
+        let r = try cfg.validate()
+        assert r.is_err()
+    }
+}
+
+test "presigned download url passes download validation but fails manifest validation" {
+    let s3_presigned = "https://bucket.s3.us-east-1.amazonaws.com/renders/out.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20261220%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Security-Token=IQoJb3JpZ2luX2Vj&X-Amz-Signature=deadbeef"
+    let gcs_presigned = "https://storage.googleapis.com/zonda-renders/out.png?token=ephemeral-gcs-token-123&Expires=1893456000"
+    let presigned_urls: Vec<str> = [s3_presigned, gcs_presigned]
+
+    for url in presigned_urls {
+        let mres = try validate_http_endpoint_url(url, HttpEndpointPolicy.strict())
+        assert mres.is_err()
+        validate_http_download_url(url, HttpEndpointPolicy.strict())?
+        let parsed = parse_validated_download_url(url, HttpEndpointPolicy.strict())?
+        assert parsed.is_https
+        assert parsed.path_and_query.contains("?")
+    }
+
+    let bad_downloads: Vec<str> = [
+        "http://bucket.s3.amazonaws.com/out.png?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE",
+        "https://user:pass@bucket.s3.amazonaws.com/out.png?token=abc",
+        "https://169.254.169.254/latest/meta-data?token=abc",
+        "https://127.0.0.1/internal.png?token=abc",
+        "https://[64:ff9b::169.254.169.254]/meta?token=abc",
+    ]
+    for bad_download in bad_downloads {
+        let r = try validate_http_download_url(bad_download, HttpEndpointPolicy.strict())
+        assert r.is_err()
+    }
+}
+
+test "rejects oversized subprocess env values" {
+    let env: Map<str, str> = Map.new()
+    env.insert("SAFE_VAR", repeat_str("A", 4097))
+    let cfg = SubprocessBackendConfig {
+        binary: "tool-bin",
+        args_template: ["--out", "{output_path}"],
+        env,
+        timeout_ms: 10_000,
+        max_output_bytes: 1024 * 1024,
+        output_extension: .Some("png"),
+    }
+    let bad = try cfg.validate()
+    assert bad.is_err()
+
+    let ok_env: Map<str, str> = Map.new()
+    ok_env.insert("SAFE_VAR", repeat_str("A", 4096))
+    let ok_cfg = SubprocessBackendConfig {
+        binary: "tool-bin",
+        args_template: ["--out", "{output_path}"],
+        env: ok_env,
+        timeout_ms: 10_000,
+        max_output_bytes: 1024 * 1024,
+        output_extension: .Some("png"),
+    }
+    ok_cfg.validate()?
+}
+
+test "rejects non-mapped ipv4-in-ipv6 ssrf encodings" {
+    let forbidden_ips: Vec<str> = [
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::10.0.0.1",
+        "::127.0.0.1",
+        "::ffff:0:10.0.0.1",
+        "::ffff:169.254.169.254",
+        "2002:0a00:0001::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "2606:4700::5efe:169.254.169.254",
+        "2606:4700::200:5efe:10.0.0.1",
+        "3fff::1",
+        "100::1",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:20::1",
+    ]
+    for raw_ip in forbidden_ips {
+        let .Some(ip) = parse_ip_addr(raw_ip) else { assert false }
+        assert is_forbidden_endpoint_ip(ip, HttpEndpointPolicy.strict())
+        assert is_forbidden_endpoint_ip(ip, HttpEndpointPolicy.allow_loopback_for_tests())
+        let url = "https://[$raw_ip]/v1/submit"
+        let r = try validate_http_endpoint_url(url, HttpEndpointPolicy.strict())
+        assert r.is_err()
+    }
+
+    let bad_urls: Vec<str> = [
+        "https://[2606:4700::5efe:169.254.169.254]/latest/meta-data",
+        "https://[2606:4700::200:5efe:10.0.0.1]/",
+        "https://[3fff::1]/",
+        "https://[100::1]/",
+        "https://[2001:2::1]/",
+        "https://[2001:10::1]/",
+        "https://[2001:20::1]/",
+    ]
+    for bad_url in bad_urls {
+        let r = try validate_http_endpoint_url(bad_url, HttpEndpointPolicy.strict())
+        assert r.is_err()
+    }
+
+    let .Some(public_v6) = parse_ip_addr("2606:4700:4700::1111") else { assert false }
+    assert !is_forbidden_endpoint_ip(public_v6, HttpEndpointPolicy.strict())
+    validate_http_endpoint_url("https://[2606:4700:4700::1111]/", HttpEndpointPolicy.strict())?
+    validate_http_endpoint_url("https://[2606:4700:4700::1111]/v1/submit", HttpEndpointPolicy.strict())?
+}
+
+test "video_gen rejects stray closing brace before placeholder and static bound bypasses" {
+    let stray = http_video_manifest(parse_json_val("{\"prompt\":\"x } {prompt}\"}"))
+    let r1 = try validate_video_gen_manifest(stray, HttpEndpointPolicy.strict())
+    assert r1.is_err()
+    let r2 = try stray.validate_with_policy(HttpEndpointPolicy.strict())
+    assert r2.is_err()
+
+    let bad_bodies: Vec<str> = [
+        "{\"prompt\":\"{prompt}\",\"width\":\"999999 {prompt}\"}",
+        "{\"prompt\":\"{prompt}\",\"height\":\"$${env:EVIL}\"}",
+        "{\"prompt\":\"{prompt}\",\"duration_secs\":\"0 {prompt}\"}",
+        "{\"prompt\":\"{prompt}\",\"duration_secs\":\"$${env:EVIL}\"}",
+        "{\"prompt\":\"{prompt}\",\"aspect_ratio\":\"0:0 {prompt}\"}",
+        "{\"prompt\":\"{prompt}\",\"aspect_ratio\":\"$${env:EVIL}\"}",
+    ]
+    for bad_json in bad_bodies {
+        let m = http_video_manifest(parse_json_val(bad_json))
+        let a = try validate_video_gen_manifest(m, HttpEndpointPolicy.strict())
+        assert a.is_err()
+        let b = try m.validate_with_policy(HttpEndpointPolicy.strict())
+        assert b.is_err()
+    }
+
+    let valid = http_video_manifest(parse_json_val(
+        "{\"prompt\":\"{prompt}\",\"width\":1280,\"height\":720,\"duration_secs\":\"{duration_secs}\",\"aspect_ratio\":\"{aspect_ratio}\"}",
+    ))
+    validate_video_gen_manifest(valid, HttpEndpointPolicy.strict())?
+}
+
+test "subprocess video_gen requires explicit video output extension" {
+    let missing_ext = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "test.video.sub",
+        name: "Test Video Subprocess",
+        version: "0.1.0",
+        description: .None,
+        kind: .VideoGen,
+        binary: "",
+        args_template: [],
+        timeout_ms: 30_000,
+        max_output_bytes: 1024 * 1024,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .Some(.Subprocess(SubprocessBackendConfig {
+            binary: "mock-video-cli",
+            args_template: ["--out", "{output_path}"],
+            env: Map.new(),
+            timeout_ms: 30_000,
+            max_output_bytes: 1024 * 1024,
+            output_extension: .None,
+        })),
+    }
+    let r = try validate_video_gen_manifest(missing_ext, HttpEndpointPolicy.strict())
+    assert r.is_err()
+}
+
+test "audio_synth rejects legacy flat manifest without explicit backend" {
+    let flat_audio_synth = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "user.tts.legacy-flat",
+        name: "Flat AudioSynth",
+        version: "1.0.0",
+        description: .None,
+        kind: .AudioSynth,
+        binary: "piper-tts",
+        args_template: ["{audio_path}", "{output_path}"],
+        timeout_ms: 10_000,
+        max_output_bytes: 1024 * 1024,
+        output_format: .BinaryArtifact,
+        default_model_path: .None,
+        backend: .None,
+    }
+    let err = try flat_audio_synth.validate()
+    assert err is .Err(.InvalidField { field: "media_tool.backend", .. })
+
+    let flat_transcribe = MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: "user.whisper.legacy-flat",
+        name: "Flat Whisper",
+        version: "1.0.0",
+        description: .None,
+        kind: .Transcribe,
+        binary: "whisper-cli",
+        args_template: ["-f", "{audio_path}"],
+        timeout_ms: 10_000,
+        max_output_bytes: 1024 * 1024,
+        output_format: .WhisperJson,
+        default_model_path: .None,
+        backend: .None,
+    }
+    flat_transcribe.validate()?
+}
+
+test "video_gen request validates prompt nul and aspect ratio upper bound" {
+    let req = VideoGenRequest { prompt: "hello\0world" }
+    let r = try req.validate()
+    assert r.is_err()
+
+    let over = "${zonda.doc.MAX_CANVAS_DIMENSION + 1}:9"
+    let ar_bad = try validate_aspect_ratio(over)
+    assert ar_bad.is_err()
+    validate_aspect_ratio("16:9")?
+
+    let bad_paths: Vec<str> = ["assets\\..\\escape.mp4", "assets\\clip.mp4"]
+    for bad_path in bad_paths {
+        let res = VideoGenResult {
+            job_id: "media-job-1",
+            asset_id: "vid-1",
+            relative_path: bad_path.clone(),
+            duration_ticks: zonda.time.Ticks.new(705_600_000),
+            width: 640u32,
+            height: 360u32,
+            frame_rate: zonda.time.FrameRate { num: 24u32, den: 1u32 },
+            has_audio: true,
+        }
+        let rr = try res.validate()
+        assert rr.is_err()
+    }
+}

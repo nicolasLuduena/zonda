@@ -17,6 +17,7 @@ mod i18n;
 mod proto;
 mod proto_layout;
 mod time;
+mod tool;
 
 use std::error::Error;
 use std::fmt::Debug;
@@ -45,6 +46,7 @@ const TABLES: &[Table] = &[
     proto::OPS,
     proto_layout::OPS,
     time::OPS,
+    tool::OPS,
     FILES,
 ];
 

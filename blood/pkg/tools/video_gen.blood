@@ -1,0 +1,727 @@
+// Video generation manifest validation, placeholders, extensions, starter manifest, and
+// `VideoGenRequest` / `VideoGenResult` bounds, ported from `crates/zonda-plugin/src/video_gen.rs`
+// and `crates/zonda-proto/src/video_gen.rs`.
+namespace zonda.tools
+
+/// Maximum UTF-8 byte length permitted for a `VideoGenRequest.prompt`.
+pub const MAX_VIDEO_GEN_PROMPT_BYTES: u64 = 4_096
+
+/// Minimum allowed video duration in seconds for `VideoGenRequest.duration_secs`.
+pub const MIN_VIDEO_GEN_DURATION_SECS: i32 = 1i32
+
+/// Maximum allowed video duration in seconds for `VideoGenRequest.duration_secs`.
+pub const MAX_VIDEO_GEN_DURATION_SECS: i32 = 60i32
+
+/// Maximum UTF-8 byte length permitted for `VideoGenRequest.aspect_ratio`.
+pub const MAX_VIDEO_GEN_ASPECT_RATIO_BYTES: u64 = 32
+
+/// Built-in starter video_gen plugin/tool/secret IDs.
+pub const BUILTIN_VIDEO_GEN_STARTER_PLUGIN_ID: str = "zonda.builtin.video-gen-byok"
+pub const BUILTIN_VIDEO_GEN_STARTER_TOOL_ID: str = "zonda.tool.video-gen-byok"
+pub const BUILTIN_VIDEO_GEN_STARTER_SECRET_KEY: str = "VIDEO_GEN_API_KEY"
+
+/// Canonical braced manifest placeholders supported by `MediaToolKind.VideoGen` backends.
+pub fn video_gen_placeholders() -> Vec<str> {
+    [
+        "{prompt}",
+        "{reference_image_path}",
+        "{end_frame_path}",
+        "{aspect_ratio}",
+        "{duration_secs}",
+        "{seed}",
+        "{output_path}",
+    ]
+}
+
+/// Allowed video container output extensions for `MediaToolKind.VideoGen` manifests.
+pub fn allowed_video_output_extensions() -> Vec<str> {
+    ["mp4", "mov", "webm"]
+}
+
+/// Decodes and returns the built-in BYOK video_gen starter manifest from `zonda.data`.
+pub fn builtin_video_gen_starter_manifest() -> MediaToolManifest fails { ToolError } {
+    MediaToolManifest.from_json_str(zonda.data.BUILTIN_VIDEO_GEN_JSON)?
+}
+
+/// Validates `video_gen` manifest templates, static dimensions/durations/aspect ratios,
+/// and binary artifact output format. Called from `MediaToolManifest.validate_with_policy`
+/// for all `MediaToolKind.VideoGen` manifests.
+pub fn validate_video_gen_common_rules(manifest: MediaToolManifest) fails { ToolError } {
+    if manifest.output_format != .BinaryArtifact {
+        fail .InvalidField {
+            field: "media_tool.output_format",
+            reason: "video_gen manifest must declare output_format `binary_artifact`",
+        }
+    }
+
+    match manifest.effective_backend() {
+        .HttpAsync(cfg) => validate_video_body_template(cfg.submit.body_template, 0)?,
+        .Subprocess(cfg) => {
+            for arg in cfg.args_template {
+                validate_video_placeholders_in_str(arg, "media_tool.backend.args_template")?
+            }
+        },
+    }
+}
+
+/// Validates a declarative `MediaToolKind.VideoGen` manifest against `policy`, enforcing
+/// binary artifact output, allowed video container extensions (`mp4`/`mov`/`webm`), known
+/// video generation placeholders, and bounded static dimensions/durations/aspect ratios.
+pub fn validate_video_gen_manifest(
+    manifest: MediaToolManifest,
+    policy: HttpEndpointPolicy,
+) fails { ToolError } {
+    if manifest.kind != .VideoGen {
+        fail .InvalidField {
+            field: "media_tool.kind",
+            reason: "video_gen manifest must declare kind `video_gen`",
+        }
+    }
+    manifest.validate_with_policy(policy)?
+
+    match manifest.effective_backend() {
+        .HttpAsync(cfg) => {
+            validate_video_output_extension(
+                cfg.result.output_extension,
+                "media_tool.backend.result.output_extension",
+            )?
+        },
+        .Subprocess(cfg) => {
+            let .Some(ext) = cfg.output_extension else {
+                fail .InvalidField {
+                    field: "media_tool.backend.output_extension",
+                    reason: "video_gen subprocess backend must declare output_extension (mp4, mov, or webm)",
+                }
+            }
+            validate_video_output_extension(ext, "media_tool.backend.output_extension")?
+        },
+    }
+}
+
+priv fn validate_video_output_extension(ext: str, field: str) fails { ToolError } {
+    match ascii_lower(ext) {
+        "mp4" | "mov" | "webm" => {},
+        _ => fail .InvalidField {
+            field: field.clone(),
+            reason: "video_gen output_extension must be one of: mp4, mov, webm",
+        },
+    }
+}
+
+priv fn is_video_gen_placeholder(token: str) -> bool {
+    match token {
+        "{prompt}"
+        | "{reference_image_path}"
+        | "{end_frame_path}"
+        | "{aspect_ratio}"
+        | "{duration_secs}"
+        | "{seed}"
+        | "{output_path}" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_video_placeholders_in_str(s: str, field: str) fails { ToolError } {
+    let rest = s.clone()
+    loop {
+        let open_opt: Option<u64> = try { .Some(rest.find("{")?) } catch { std.NotFound => .None }
+        let .Some(open_idx) = open_opt else { break }
+        let prefix = "${rest[0..open_idx]}"
+        if prefix.contains("}") {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unmatched closing brace in video_gen template",
+            }
+        }
+        let is_dollar_ref = open_idx > 0 && rest.byte(open_idx - 1) == '$'
+        let after_open = "${rest[open_idx + 1..rest.len()]}"
+        let close_opt: Option<u64> = try {
+            .Some(after_open.find("}")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(close_rel) = close_opt else {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unclosed placeholder in video_gen template",
+            }
+        }
+        if !is_dollar_ref {
+            let token = "${rest[open_idx..open_idx + 1 + close_rel + 1]}"
+            if !is_video_gen_placeholder(token) {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "unsupported placeholder in video_gen manifest template",
+                }
+            }
+        }
+        rest = "${after_open[close_rel + 1..after_open.len()]}"
+    }
+    if rest.contains("}") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "unmatched closing brace in video_gen template",
+        }
+    }
+}
+
+priv fn validate_video_body_template(value: std.json.Value, depth: u64) fails { ToolError } {
+    if depth > 32 {
+        fail .NestingTooDeep { max_depth: 32 }
+    }
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {},
+        .Str { value: s } => {
+            validate_video_placeholders_in_str(s, "media_tool.backend.submit.body_template")?
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                validate_video_body_template(items[i], depth + 1)?
+            }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                let key_lower = ascii_lower(k)
+                match key_lower {
+                    "width" | "height" => validate_static_video_dimension(v)?,
+                    "duration_secs" | "duration" => validate_static_video_duration(v)?,
+                    "aspect_ratio" => validate_static_video_aspect_ratio(v)?,
+                    _ => {},
+                }
+                validate_video_body_template(v, depth + 1)?
+            }
+        },
+    }
+}
+
+priv fn json_exact_i64(value: std.json.Value) -> Option<i64> {
+    match value {
+        .Number { value: num } => {
+            if num.text == "-0" { return .None }
+            value.as_i64()
+        },
+        _ => .None,
+    }
+}
+
+priv fn validate_static_video_dimension(value: std.json.Value) fails { ToolError } {
+    match value {
+        .Number { .. } => {
+            let .Some(val) = json_exact_i64(value) else {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "video_gen static width/height must be an integer",
+                }
+            }
+            if val <= 0 || val > zonda.doc.MAX_CANVAS_DIMENSION.to_i64() {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "video_gen static width/height must be within 1..=MAX_CANVAS_DIMENSION",
+                }
+            }
+        },
+        _ => fail .InvalidField {
+            field: "media_tool.backend.submit.body_template",
+            reason: "video_gen static width/height must be a positive bounded integer",
+        },
+    }
+}
+
+priv fn validate_static_video_duration(value: std.json.Value) fails { ToolError } {
+    match value {
+        .Number { .. } => {
+            let .Some(val) = json_exact_i64(value) else {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "video_gen static duration_secs must be an integer",
+                }
+            }
+            if val < MIN_VIDEO_GEN_DURATION_SECS.to_i64()
+                || val > MAX_VIDEO_GEN_DURATION_SECS.to_i64()
+            {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "video_gen static duration_secs must be within 1..=60",
+                }
+            }
+        },
+        .Str { value: s } if s == "{duration_secs}" => {},
+        _ => fail .InvalidField {
+            field: "media_tool.backend.submit.body_template",
+            reason: "video_gen duration_secs must be an integer within 1..=60 or `{duration_secs}`",
+        },
+    }
+}
+
+priv fn validate_static_video_aspect_ratio(value: std.json.Value) fails { ToolError } {
+    match value {
+        .Str { value: s } if s == "{aspect_ratio}" => {},
+        .Str { value: s } => {
+            try {
+                validate_aspect_ratio(s)?
+            } catch {
+                _ => fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "video_gen static aspect_ratio must use valid W:H format",
+                },
+            }
+        },
+        _ => fail .InvalidField {
+            field: "media_tool.backend.submit.body_template",
+            reason: "video_gen aspect_ratio must be a W:H string or `{aspect_ratio}`",
+        },
+    }
+}
+
+/// Validates a `W:H` aspect ratio string with strictly positive bounded integer components.
+pub fn validate_aspect_ratio(ratio: str) fails { ToolError } {
+    if ratio.is_empty() || ratio.len() > MAX_VIDEO_GEN_ASPECT_RATIO_BYTES {
+        fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio must be a compact W:H ratio within 32 bytes",
+        }
+    }
+    for cp in ratio.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) || zonda.doc.is_control(cp) {
+            fail .InvalidField {
+                field: "video_gen.aspect_ratio",
+                reason: "aspect_ratio must be a compact W:H ratio within 32 bytes",
+            }
+        }
+    }
+    let .Some((lhs, rhs)) = split_once(ratio, ":") else {
+        fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio must use W:H format (for example 16:9)",
+        }
+    }
+    if rhs.contains(":") || lhs.is_empty() || rhs.is_empty() {
+        fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio components must be positive ASCII integers in W:H format",
+        }
+    }
+    for i in 0..lhs.len() {
+        if !is_ascii_digit(lhs.byte(i)) {
+            fail .InvalidField {
+                field: "video_gen.aspect_ratio",
+                reason: "aspect_ratio components must be positive ASCII integers in W:H format",
+            }
+        }
+    }
+    for i in 0..rhs.len() {
+        if !is_ascii_digit(rhs.byte(i)) {
+            fail .InvalidField {
+                field: "video_gen.aspect_ratio",
+                reason: "aspect_ratio components must be positive ASCII integers in W:H format",
+            }
+        }
+    }
+    let w = try {
+        std.num.parse_u64(lhs)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio width is out of range",
+        },
+    }
+    if w > 4_294_967_295u64 {
+        fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio width is out of range",
+        }
+    }
+    let h = try {
+        std.num.parse_u64(rhs)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio height is out of range",
+        },
+    }
+    if h > 4_294_967_295u64 {
+        fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio height is out of range",
+        }
+    }
+    if w == 0 || h == 0 || w > zonda.doc.MAX_CANVAS_DIMENSION.to_u64() || h > zonda.doc.MAX_CANVAS_DIMENSION.to_u64() {
+        fail .InvalidField {
+            field: "video_gen.aspect_ratio",
+            reason: "aspect_ratio dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+}
+
+/// Typed request parameters for invoking a `video_gen` Media Tool capability.
+@derive(Eq, Show)
+pub struct VideoGenRequest {
+    pub tool_id: Option<str> = .None
+    pub prompt: str
+    pub reference_image_asset_id: Option<str> = .None
+    pub end_frame_asset_id: Option<str> = .None
+    pub aspect_ratio: Option<str> = .None
+    pub duration_secs: Option<i32> = .None
+    pub seed: Option<u64> = .None
+    pub deliverable_id: Option<str> = .None
+    pub track_id: Option<str> = .None
+    pub timeline_start_ticks: Option<zonda.time.Ticks> = .None
+}
+
+pub fn VideoGenRequest.validate(req: VideoGenRequest) fails { ToolError } {
+    if req.tool_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "video_gen.tool_id")? } catch { e => fail .Doc(e) }
+    }
+    if zonda.doc.is_blank(req.prompt) {
+        fail .InvalidField {
+            field: "video_gen.prompt",
+            reason: "prompt cannot be empty or whitespace",
+        }
+    }
+    if req.prompt.len() > MAX_VIDEO_GEN_PROMPT_BYTES {
+        fail .InvalidField {
+            field: "video_gen.prompt",
+            reason: "prompt exceeds MAX_VIDEO_GEN_PROMPT_BYTES (4096 bytes)",
+        }
+    }
+    if zonda.doc.contains_nul(req.prompt) {
+        fail .InvalidField {
+            field: "video_gen.prompt",
+            reason: "prompt cannot contain NUL bytes",
+        }
+    }
+    if req.reference_image_asset_id is .Some(id) {
+        try {
+            zonda.doc.validate_identifier(id, "video_gen.reference_image_asset_id")?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    if req.end_frame_asset_id is .Some(id) {
+        try {
+            zonda.doc.validate_identifier(id, "video_gen.end_frame_asset_id")?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    if req.aspect_ratio is .Some(ratio) {
+        validate_aspect_ratio(ratio)?
+    }
+    if req.duration_secs is .Some(secs) {
+        if secs < MIN_VIDEO_GEN_DURATION_SECS || secs > MAX_VIDEO_GEN_DURATION_SECS {
+            fail .InvalidField {
+                field: "video_gen.duration_secs",
+                reason: "duration_secs must be within 1..=60",
+            }
+        }
+    }
+    if req.deliverable_id is .Some(id) {
+        try {
+            zonda.doc.validate_identifier(id, "video_gen.deliverable_id")?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    if req.track_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "video_gen.track_id")? } catch { e => fail .Doc(e) }
+    }
+    if req.timeline_start_ticks is .Some(ticks) {
+        if ticks.value < 0 {
+            fail .InvalidField {
+                field: "video_gen.timeline_start_ticks",
+                reason: "timeline_start_ticks cannot be negative",
+            }
+        }
+    }
+}
+
+pub fn VideoGenRequest.to_json_str(req: VideoGenRequest) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if req.tool_id is .Some(v) { w.field_str("tool_id", v) }
+    w.field_str("prompt", req.prompt)
+    if req.reference_image_asset_id is .Some(v) { w.field_str("reference_image_asset_id", v) }
+    if req.end_frame_asset_id is .Some(v) { w.field_str("end_frame_asset_id", v) }
+    if req.aspect_ratio is .Some(v) { w.field_str("aspect_ratio", v) }
+    if req.duration_secs is .Some(v) { w.field_i64("duration_secs", v.to_i64()) }
+    if req.seed is .Some(v) { w.field_u64("seed", v) }
+    if req.deliverable_id is .Some(v) { w.field_str("deliverable_id", v) }
+    if req.track_id is .Some(v) { w.field_str("track_id", v) }
+    if req.timeline_start_ticks is .Some(v) { w.field_i64("timeline_start_ticks", v.value) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn VideoGenRequest.from_json_str(text: str) -> VideoGenRequest fails { ToolError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try {
+        let req = read_video_gen_request(mut r)?
+        r.expect_eof()?
+        req
+    } catch {
+        zonda.doc.DocError.MalformedJson { class, detail } => fail .MalformedJson { class, detail },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn read_video_gen_request(
+    mut r: zonda.doc.JsonReader,
+) -> VideoGenRequest fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let tool_id: Option<str> = .None
+    let prompt: Option<str> = .None
+    let reference_image_asset_id: Option<str> = .None
+    let end_frame_asset_id: Option<str> = .None
+    let aspect_ratio: Option<str> = .None
+    let duration_secs: Option<i32> = .None
+    let seed: Option<u64> = .None
+    let deliverable_id: Option<str> = .None
+    let track_id: Option<str> = .None
+    let timeline_start_ticks: Option<zonda.time.Ticks> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "tool_id" => tool_id = read_opt_str(mut r)?,
+            "prompt" => prompt = .Some(r.read_str()?),
+            "reference_image_asset_id" => reference_image_asset_id = read_opt_str(mut r)?,
+            "end_frame_asset_id" => end_frame_asset_id = read_opt_str(mut r)?,
+            "aspect_ratio" => aspect_ratio = read_opt_str(mut r)?,
+            "duration_secs" => {
+                if try_read_null(mut r)? {
+                    duration_secs = .None
+                } else {
+                    let v = r.read_i64()?
+                    if v < -2_147_483_648 || v > 2_147_483_647 {
+                        fail zonda.doc.malformed(.Data, "duration_secs out of i32 range")
+                    }
+                    duration_secs = .Some(v.to_i32())
+                }
+            },
+            "seed" => {
+                if try_read_null(mut r)? { seed = .None } else { seed = .Some(r.read_u64()?) }
+            },
+            "deliverable_id" => deliverable_id = read_opt_str(mut r)?,
+            "track_id" => track_id = read_opt_str(mut r)?,
+            "timeline_start_ticks" => {
+                if try_read_null(mut r)? {
+                    timeline_start_ticks = .None
+                } else {
+                    timeline_start_ticks = .Some(zonda.time.Ticks.new(r.read_i64()?))
+                }
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(p) = prompt else { fail zonda.doc.malformed(.Data, "missing field `prompt`") }
+    VideoGenRequest {
+        tool_id,
+        prompt: p,
+        reference_image_asset_id,
+        end_frame_asset_id,
+        aspect_ratio,
+        duration_secs,
+        seed,
+        deliverable_id,
+        track_id,
+        timeline_start_ticks,
+    }
+}
+
+/// Structured output metadata produced by a completed `video_gen` Media Job.
+@derive(Eq, Show)
+pub struct VideoGenResult {
+    pub job_id: str
+    pub asset_id: str
+    pub relative_path: str
+    pub duration_ticks: zonda.time.Ticks
+    pub width: u32
+    pub height: u32
+    pub frame_rate: zonda.time.FrameRate
+    pub has_audio: bool
+    pub clip_id: Option<str> = .None
+    pub audio_clip_id: Option<str> = .None
+}
+
+pub fn VideoGenResult.validate(res: VideoGenResult) fails { ToolError } {
+    try {
+        zonda.doc.validate_identifier(res.job_id, "video_gen_result.job_id")?
+        zonda.doc.validate_identifier(res.asset_id, "video_gen_result.asset_id")?
+    } catch {
+        e => fail .Doc(e),
+    }
+
+    if zonda.doc.is_blank(res.relative_path)
+        || zonda.doc.contains_nul(res.relative_path)
+        || res.relative_path.contains("\\")
+        || res.relative_path.starts_with("/")
+    {
+        fail .InvalidField {
+            field: "video_gen_result.relative_path",
+            reason: "relative_path must be a non-empty project-relative POSIX path",
+        }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(res.relative_path) {
+        fail .PathTraversal { path: res.relative_path.clone() }
+    }
+    if res.duration_ticks.value <= 0 {
+        fail .InvalidField {
+            field: "video_gen_result.duration_ticks",
+            reason: "duration_ticks must be strictly positive",
+        }
+    }
+    if res.width == 0u32
+        || res.height == 0u32
+        || res.width > zonda.doc.MAX_CANVAS_DIMENSION
+        || res.height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidField {
+            field: "video_gen_result.dimensions",
+            reason: "width and height must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    try {
+        res.frame_rate.validate()?
+    } catch {
+        _ => fail .InvalidField {
+            field: "video_gen_result.frame_rate",
+            reason: "frame_rate must have positive numerator and denominator",
+        },
+    }
+    if res.clip_id is .Some(id) {
+        try {
+            zonda.doc.validate_identifier(id, "video_gen_result.clip_id")?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+    if res.audio_clip_id is .Some(id) {
+        try {
+            zonda.doc.validate_identifier(id, "video_gen_result.audio_clip_id")?
+        } catch {
+            e => fail .Doc(e),
+        }
+    }
+}
+
+pub fn VideoGenResult.to_json_str(res: VideoGenResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("job_id", res.job_id)
+    w.field_str("asset_id", res.asset_id)
+    w.field_str("relative_path", res.relative_path)
+    w.field_i64("duration_ticks", res.duration_ticks.value)
+    w.field_u64("width", res.width.to_u64())
+    w.field_u64("height", res.height.to_u64())
+    w.key("frame_rate")
+    w.begin_object()
+    w.field_u64("num", res.frame_rate.num.to_u64())
+    w.field_u64("den", res.frame_rate.den.to_u64())
+    w.end_object()
+    w.field_bool("has_audio", res.has_audio)
+    if res.clip_id is .Some(v) { w.field_str("clip_id", v) }
+    if res.audio_clip_id is .Some(v) { w.field_str("audio_clip_id", v) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn VideoGenResult.from_json_str(text: str) -> VideoGenResult fails { ToolError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try {
+        let res = read_video_gen_result(mut r)?
+        r.expect_eof()?
+        res
+    } catch {
+        zonda.doc.DocError.MalformedJson { class, detail } => fail .MalformedJson { class, detail },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn read_video_gen_result(
+    mut r: zonda.doc.JsonReader,
+) -> VideoGenResult fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let job_id: Option<str> = .None
+    let asset_id: Option<str> = .None
+    let relative_path: Option<str> = .None
+    let duration_ticks: Option<zonda.time.Ticks> = .None
+    let width: Option<u32> = .None
+    let height: Option<u32> = .None
+    let frame_rate: Option<zonda.time.FrameRate> = .None
+    let has_audio: Option<bool> = .None
+    let clip_id: Option<str> = .None
+    let audio_clip_id: Option<str> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "job_id" => job_id = .Some(r.read_str()?),
+            "asset_id" => asset_id = .Some(r.read_str()?),
+            "relative_path" => relative_path = .Some(r.read_str()?),
+            "duration_ticks" => duration_ticks = .Some(zonda.time.Ticks.new(r.read_i64()?)),
+            "width" => width = .Some(r.read_u32()?),
+            "height" => height = .Some(r.read_u32()?),
+            "frame_rate" => frame_rate = .Some(read_frame_rate(mut r)?),
+            "has_audio" => has_audio = .Some(r.read_bool()?),
+            "clip_id" => clip_id = read_opt_str(mut r)?,
+            "audio_clip_id" => audio_clip_id = read_opt_str(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(jid) = job_id else { fail zonda.doc.malformed(.Data, "missing field `job_id`") }
+    let .Some(aid) = asset_id else { fail zonda.doc.malformed(.Data, "missing field `asset_id`") }
+    let .Some(rp) = relative_path else { fail zonda.doc.malformed(.Data, "missing field `relative_path`") }
+    let .Some(dt) = duration_ticks else { fail zonda.doc.malformed(.Data, "missing field `duration_ticks`") }
+    let .Some(w) = width else { fail zonda.doc.malformed(.Data, "missing field `width`") }
+    let .Some(h) = height else { fail zonda.doc.malformed(.Data, "missing field `height`") }
+    let .Some(fr) = frame_rate else { fail zonda.doc.malformed(.Data, "missing field `frame_rate`") }
+    let .Some(ha) = has_audio else { fail zonda.doc.malformed(.Data, "missing field `has_audio`") }
+    VideoGenResult {
+        job_id: jid,
+        asset_id: aid,
+        relative_path: rp,
+        duration_ticks: dt,
+        width: w,
+        height: h,
+        frame_rate: fr,
+        has_audio: ha,
+        clip_id,
+        audio_clip_id,
+    }
+}
+
+priv fn read_frame_rate(
+    mut r: zonda.doc.JsonReader,
+) -> zonda.time.FrameRate fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let num: Option<u32> = .None
+    let den: Option<u32> = .None
+    let seen: Set<str> = Set.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "num" => num = .Some(r.read_u32()?),
+            "den" => den = .Some(r.read_u32()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(n) = num else { fail zonda.doc.malformed(.Data, "missing field `num`") }
+    let .Some(d) = den else { fail zonda.doc.malformed(.Data, "missing field `den`") }
+    zonda.time.FrameRate { num: n, den: d }
+}

@@ -1,0 +1,2076 @@
+// Declarative Media Tool manifests, Subprocess & HttpAsync backend configs, MediaProvenanceExt,
+// and manifest validation + strict JSON serialization/deserialization, ported from
+// `crates/zonda-plugin/src/media_tool_general.rs`, `media_tool.rs`, and `manifest.rs`.
+namespace zonda.tools
+
+/// Current declarative plugin manifest schema version.
+pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1u32
+
+/// Default maximum byte size allowed when loading untrusted plugin manifests (256 KiB).
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024
+
+/// Default maximum JSON container nesting depth allowed when loading untrusted plugin manifests.
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH: u64 = 32
+
+/// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
+pub const MEDIA_TOOL_MANIFEST_FILE_NAME: str = "tool.json"
+
+/// Default bounded execution timeout for an external Media Tool subprocess (5 minutes).
+pub const DEFAULT_MEDIA_TOOL_TIMEOUT_MS: u64 = 300_000
+
+/// Maximum allowed execution timeout for an external Media Tool subprocess (1 hour).
+pub const MAX_MEDIA_TOOL_TIMEOUT_MS: u64 = 3_600_000
+
+/// Default maximum stdout/JSON byte limit read from an external Media Tool subprocess (4 MiB).
+pub const DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024
+
+/// Hard upper bound on `max_output_bytes` configurable in a Media Tool manifest (16 MiB).
+pub const MAX_MEDIA_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+
+/// Default poll interval in milliseconds for `HttpAsync` Media Tools.
+pub const DEFAULT_HTTP_POLL_INTERVAL_MS: u64 = 1_000
+
+/// Minimum allowed poll interval in milliseconds for `HttpAsync` Media Tools.
+pub const MIN_HTTP_POLL_INTERVAL_MS: u64 = 10
+
+/// Maximum allowed poll interval in milliseconds for `HttpAsync` Media Tools (60 seconds).
+pub const MAX_HTTP_POLL_INTERVAL_MS: u64 = 60_000
+
+/// Default maximum poll attempts for `HttpAsync` Media Tools.
+pub const DEFAULT_HTTP_MAX_POLL_ATTEMPTS: u32 = 120u32
+
+/// Hard upper bound on `max_attempts` configurable on an `HttpAsync` poll specification.
+pub const MAX_HTTP_POLL_ATTEMPTS: u32 = 600u32
+
+/// Default maximum JSON response size (bytes) read from an `HttpAsync` submit/poll endpoint (4 MiB).
+pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024
+
+/// Hard upper bound on `max_response_bytes` for `HttpAsync` JSON responses (16 MiB).
+pub const MAX_HTTP_RESPONSE_BYTES: u64 = 16 * 1024 * 1024
+
+/// Default maximum downloaded media artifact size (bytes) for `HttpAsync` (64 MiB).
+pub const DEFAULT_HTTP_MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024
+
+/// Hard upper bound on `max_download_bytes` for `HttpAsync` artifact downloads (256 MiB).
+pub const MAX_HTTP_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024
+
+/// Namespaced key under `Project.ext` storing sanitized Media Tool provenance metadata.
+pub const MEDIA_PROVENANCE_EXT_NAMESPACE: str = "zonda.media_provenance"
+
+/// Current schema version for `MediaProvenanceExt`.
+pub const MEDIA_PROVENANCE_SCHEMA_VERSION: u32 = 1u32
+
+/// Canonical `sanitized_params` key linking a derived cutout/edited asset back to its source asset ID.
+pub const MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY: str = "source_asset_id"
+
+const MAX_SUBPROCESS_ENV_ENTRIES: u64 = 32
+const MAX_SUBPROCESS_ENV_VALUE_BYTES: u64 = 4096
+const MAX_HTTP_HEADERS: u64 = 32
+const MAX_HTTP_HEADER_VALUE_BYTES: u64 = 2048
+const MAX_POLL_STATUS_VALUES: u64 = 16
+const MAX_SUBPROCESS_ARGS: u64 = 64
+const MAX_SUBPROCESS_ARG_BYTES: u64 = 1024
+const MAX_OUTPUT_EXT_BYTES: u64 = 16
+const MAX_JSON_PATH_BYTES: u64 = 256
+const MAX_MEDIA_TOOL_ARGS: u64 = 64
+const MAX_MEDIA_TOOL_ARG_BYTES: u64 = 1024
+
+/// Supported raster file extensions for `MediaToolKind.ImageGen` outputs.
+pub fn image_gen_supported_extensions() -> Vec<str> {
+    ["png", "jpg", "jpeg", "webp"]
+}
+
+/// Returns `true` when `ext` is a supported `image_gen` raster extension (`png`, `jpg`, `jpeg`,
+/// or `webp`, matched ASCII case-insensitively without leading dots or control bytes).
+pub fn is_supported_image_gen_extension(ext: str) -> bool {
+    if ext.is_empty() || zonda.doc.contains_nul(ext) {
+        return false
+    }
+    let lower = ascii_lower(ext)
+    match lower {
+        "png" | "jpg" | "jpeg" | "webp" => true,
+        _ => false,
+    }
+}
+
+/// Supported audio container/codec file extensions for `MediaToolKind.AudioSynth` outputs.
+pub fn audio_synth_output_extensions() -> Vec<str> {
+    ["wav", "mp3", "flac", "m4a", "ogg"]
+}
+
+/// Canonical manifest placeholders supported by `MediaToolKind.AudioSynth` tools.
+pub fn audio_synth_placeholders() -> Vec<str> {
+    ["{text}", "{text_file_path}", "{language}", "{voice_id}", "{speed}", "{output_path}"]
+}
+
+/// Returns `true` when `ext` matches one of `audio_synth_output_extensions` (ASCII case-insensitive).
+pub fn is_supported_audio_synth_extension(ext: str) -> bool {
+    match ascii_lower(ext) {
+        "wav" | "mp3" | "flac" | "m4a" | "ogg" => true,
+        _ => false,
+    }
+}
+
+/// Pre-decode resource bounds enforced when parsing untrusted plugin manifests.
+@derive(Copy, Eq, Show)
+pub struct PluginParseLimits {
+    pub max_bytes: u64 = DEFAULT_MAX_PLUGIN_MANIFEST_BYTES
+    pub max_depth: u64 = DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH
+}
+
+pub fn PluginParseLimits.default() -> PluginParseLimits {
+    PluginParseLimits {
+        max_bytes: DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+        max_depth: DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+    }
+}
+
+/// Capability classification of a declarative Media Tool plugin.
+@derive(Copy, Eq, Show)
+pub enum MediaToolKind {
+    Transcribe
+    ImageGen
+    MatteSegment
+    AudioSynth
+    VideoGen
+    InpaintEdit
+}
+
+pub fn MediaToolKind.as_str(k: MediaToolKind) -> str {
+    match k {
+        .Transcribe => "transcribe",
+        .ImageGen => "image_gen",
+        .MatteSegment => "matte_segment",
+        .AudioSynth => "audio_synth",
+        .VideoGen => "video_gen",
+        .InpaintEdit => "inpaint_edit",
+    }
+}
+
+pub fn MediaToolKind.from_str(s: str) -> Option<MediaToolKind> {
+    match s {
+        "transcribe" => .Some(.Transcribe),
+        "image_gen" => .Some(.ImageGen),
+        "matte_segment" => .Some(.MatteSegment),
+        "audio_synth" => .Some(.AudioSynth),
+        "video_gen" => .Some(.VideoGen),
+        "inpaint_edit" => .Some(.InpaintEdit),
+        _ => .None,
+    }
+}
+
+/// Structured output schema expected from a Media Tool plugin.
+@derive(Copy, Eq, Show)
+pub enum MediaToolOutputFormat {
+    WhisperJson
+    BinaryArtifact
+}
+
+pub fn MediaToolOutputFormat.as_str(f: MediaToolOutputFormat) -> str {
+    match f {
+        .WhisperJson => "whisper_json",
+        .BinaryArtifact => "binary_artifact",
+    }
+}
+
+pub fn MediaToolOutputFormat.from_str(s: str) -> Option<MediaToolOutputFormat> {
+    match s {
+        "whisper_json" => .Some(.WhisperJson),
+        "binary_artifact" => .Some(.BinaryArtifact),
+        _ => .None,
+    }
+}
+
+/// Coarse execution backend kind for a generalized Media Tool.
+@derive(Copy, Eq, Show)
+pub enum MediaToolBackendKind {
+    Subprocess
+    HttpAsync
+}
+
+pub fn MediaToolBackendKind.as_str(k: MediaToolBackendKind) -> str {
+    match k {
+        .Subprocess => "subprocess",
+        .HttpAsync => "http_async",
+    }
+}
+
+pub fn MediaToolBackendKind.from_str(s: str) -> Option<MediaToolBackendKind> {
+    match s {
+        "subprocess" => .Some(.Subprocess),
+        "http_async" => .Some(.HttpAsync),
+        _ => .None,
+    }
+}
+
+/// Allowed HTTP methods for declarative `HttpAsync` Media Tool requests.
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Post
+    Put
+}
+
+pub fn HttpMethod.as_str(m: HttpMethod) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+    }
+}
+
+pub fn HttpMethod.from_str(s: str) -> Option<HttpMethod> {
+    match s {
+        "GET" => .Some(.Get),
+        "POST" => .Some(.Post),
+        "PUT" => .Some(.Put),
+        _ => .None,
+    }
+}
+
+/// Declarative local external-process Media Tool backend configuration.
+@derive(Eq)
+pub struct SubprocessBackendConfig {
+    pub binary: str
+    pub args_template: Vec<str>
+    pub env: Map<str, str>
+    pub timeout_ms: u64
+    pub max_output_bytes: u64
+    pub output_extension: Option<str> = .None
+}
+
+pub fn SubprocessBackendConfig.validate(cfg: SubprocessBackendConfig) fails { ToolError } {
+    validate_tool_binary(cfg.binary)?
+    validate_general_args_template(cfg.args_template)?
+    validate_subprocess_env(cfg.env)?
+
+    if cfg.timeout_ms == 0 || cfg.timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+        fail .InvalidField {
+            field: "media_tool.backend.timeout_ms",
+            reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+        }
+    }
+    if cfg.max_output_bytes == 0 || cfg.max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+        fail .InvalidField {
+            field: "media_tool.backend.max_output_bytes",
+            reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+        }
+    }
+    if cfg.output_extension is .Some(ext) {
+        validate_output_extension(ext, "media_tool.backend.output_extension")?
+    }
+}
+
+/// Declarative submit request specification for an `HttpAsync` Media Tool.
+@derive(Eq)
+pub struct HttpSubmitSpec {
+    pub url: str
+    pub method: HttpMethod = .Post
+    pub headers: Map<str, str>
+    pub body_template: std.json.Value
+    pub job_id_path: Option<str> = .None
+}
+
+/// Declarative async polling specification for an `HttpAsync` Media Tool.
+@derive(Eq)
+pub struct HttpPollSpec {
+    pub url_template: str
+    pub method: HttpMethod = .Post
+    pub headers: Map<str, str>
+    pub interval_ms: u64
+    pub max_attempts: u32
+    pub status_path: str
+    pub progress_path: Option<str> = .None
+    pub succeeded_values: Vec<str>
+    pub failed_values: Vec<str>
+    pub error_path: Option<str> = .None
+}
+
+/// Declarative result extraction specification for an `HttpAsync` Media Tool.
+@derive(Eq)
+pub struct HttpResultSpec {
+    pub result_url_path: Option<str> = .None
+    pub result_base64_path: Option<str> = .None
+    pub output_extension: str
+}
+
+/// Declarative HTTPS / async-poll BYOK Media Tool backend configuration.
+@derive(Eq)
+pub struct HttpAsyncBackendConfig {
+    pub submit: HttpSubmitSpec
+    pub poll: Option<HttpPollSpec> = .None
+    pub result: HttpResultSpec
+    pub timeout_ms: u64
+    pub max_response_bytes: u64
+    pub max_download_bytes: u64
+}
+
+pub fn HttpAsyncBackendConfig.validate(
+    cfg: HttpAsyncBackendConfig,
+    policy: HttpEndpointPolicy,
+) fails { ToolError } {
+    if cfg.submit.url.contains("{voice_id}") {
+        if split_once(cfg.submit.url, "://") is .Some((scheme, after_scheme)) {
+            let authority_end = find_any_3(after_scheme, '/', '?', '#')
+            let authority = "${after_scheme[0..authority_end]}"
+            if scheme.contains("{")
+                || scheme.contains("}")
+                || authority.contains("{")
+                || authority.contains("}")
+            {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.url",
+                    reason: "template placeholders such as {voice_id} are forbidden in URL scheme or authority",
+                }
+            }
+        }
+        let expanded_submit_url = cfg.submit.url.replace("{voice_id}", "voice-placeholder")
+        validate_http_endpoint_url(expanded_submit_url, policy)?
+    } else {
+        validate_http_endpoint_url(cfg.submit.url, policy)?
+    }
+    validate_http_headers(cfg.submit.headers, "media_tool.backend.submit.headers")?
+    validate_body_template(cfg.submit.body_template, 0)?
+    if cfg.submit.job_id_path is .Some(job_id_path) {
+        validate_json_path(job_id_path, "media_tool.backend.submit.job_id_path")?
+    }
+
+    if cfg.poll is .Some(poll_spec) {
+        if split_once(poll_spec.url_template, "://") is .Some((scheme, after_scheme)) {
+            let authority_end = find_any_3(after_scheme, '/', '?', '#')
+            let authority = "${after_scheme[0..authority_end]}"
+            if scheme.contains("{")
+                || scheme.contains("}")
+                || authority.contains("{")
+                || authority.contains("}")
+            {
+                fail .InvalidField {
+                    field: "media_tool.backend.poll.url_template",
+                    reason: "template placeholders such as {job_id} are forbidden in URL scheme or authority",
+                }
+            }
+        }
+        let expanded_url = poll_spec.url_template.replace("{job_id}", "job-placeholder")
+        validate_http_endpoint_url(expanded_url, policy)?
+        if poll_spec.url_template.contains("{job_id}") && cfg.submit.job_id_path.is_none() {
+            fail .InvalidField {
+                field: "media_tool.backend.submit.job_id_path",
+                reason: "submit.job_id_path is required when poll.url_template references {job_id}",
+            }
+        }
+        validate_http_headers(poll_spec.headers, "media_tool.backend.poll.headers")?
+        if poll_spec.interval_ms < MIN_HTTP_POLL_INTERVAL_MS
+            || poll_spec.interval_ms > MAX_HTTP_POLL_INTERVAL_MS
+        {
+            fail .InvalidField {
+                field: "media_tool.backend.poll.interval_ms",
+                reason: "poll.interval_ms must be within MIN_HTTP_POLL_INTERVAL_MS..=MAX_HTTP_POLL_INTERVAL_MS",
+            }
+        }
+        if poll_spec.max_attempts == 0u32 || poll_spec.max_attempts > MAX_HTTP_POLL_ATTEMPTS {
+            fail .InvalidField {
+                field: "media_tool.backend.poll.max_attempts",
+                reason: "poll.max_attempts must be within 1..=MAX_HTTP_POLL_ATTEMPTS",
+            }
+        }
+        validate_json_path(poll_spec.status_path, "media_tool.backend.poll.status_path")?
+        if poll_spec.progress_path is .Some(progress_path) {
+            validate_json_path(progress_path, "media_tool.backend.poll.progress_path")?
+        }
+        if poll_spec.error_path is .Some(error_path) {
+            validate_json_path(error_path, "media_tool.backend.poll.error_path")?
+        }
+        if poll_spec.succeeded_values.is_empty()
+            || poll_spec.succeeded_values.len() > MAX_POLL_STATUS_VALUES
+        {
+            fail .InvalidField {
+                field: "media_tool.backend.poll.succeeded_values",
+                reason: "poll.succeeded_values must contain between 1 and 16 values",
+            }
+        }
+        if poll_spec.failed_values.is_empty()
+            || poll_spec.failed_values.len() > MAX_POLL_STATUS_VALUES
+        {
+            fail .InvalidField {
+                field: "media_tool.backend.poll.failed_values",
+                reason: "poll.failed_values must contain between 1 and 16 values",
+            }
+        }
+        for val in poll_spec.succeeded_values {
+            if zonda.doc.is_blank(val) || zonda.doc.contains_nul(val) {
+                fail .InvalidField {
+                    field: "media_tool.backend.poll.status_values",
+                    reason: "poll status values cannot be empty or contain NUL",
+                }
+            }
+        }
+        for val in poll_spec.failed_values {
+            if zonda.doc.is_blank(val) || zonda.doc.contains_nul(val) {
+                fail .InvalidField {
+                    field: "media_tool.backend.poll.status_values",
+                    reason: "poll status values cannot be empty or contain NUL",
+                }
+            }
+        }
+    }
+
+    if cfg.result.result_url_path.is_none() && cfg.result.result_base64_path.is_none() {
+        fail .InvalidField {
+            field: "media_tool.backend.result",
+            reason: "result must specify result_url_path or result_base64_path",
+        }
+    }
+    if cfg.result.result_url_path is .Some(url_path) {
+        validate_json_path(url_path, "media_tool.backend.result.result_url_path")?
+    }
+    if cfg.result.result_base64_path is .Some(b64_path) {
+        validate_json_path(b64_path, "media_tool.backend.result.result_base64_path")?
+    }
+    validate_output_extension(
+        cfg.result.output_extension,
+        "media_tool.backend.result.output_extension",
+    )?
+
+    if cfg.timeout_ms == 0 || cfg.timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+        fail .InvalidField {
+            field: "media_tool.backend.timeout_ms",
+            reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+        }
+    }
+    if cfg.max_response_bytes == 0 || cfg.max_response_bytes > MAX_HTTP_RESPONSE_BYTES {
+        fail .InvalidField {
+            field: "media_tool.backend.max_response_bytes",
+            reason: "max_response_bytes must be within 1..=MAX_HTTP_RESPONSE_BYTES",
+        }
+    }
+    if cfg.max_download_bytes == 0 || cfg.max_download_bytes > MAX_HTTP_DOWNLOAD_BYTES {
+        fail .InvalidField {
+            field: "media_tool.backend.max_download_bytes",
+            reason: "max_download_bytes must be within 1..=MAX_HTTP_DOWNLOAD_BYTES",
+        }
+    }
+}
+
+/// Declarative execution backend for a Media Tool manifest.
+@derive(Eq)
+pub enum MediaToolBackend {
+    Subprocess(SubprocessBackendConfig)
+    HttpAsync(HttpAsyncBackendConfig)
+}
+
+pub fn MediaToolBackend.kind(b: MediaToolBackend) -> MediaToolBackendKind {
+    match b {
+        .Subprocess(_) => .Subprocess,
+        .HttpAsync(_) => .HttpAsync,
+    }
+}
+
+pub fn MediaToolBackend.validate(
+    b: MediaToolBackend,
+    policy: HttpEndpointPolicy,
+) fails { ToolError } {
+    match b {
+        .Subprocess(cfg) => cfg.validate()?,
+        .HttpAsync(cfg) => cfg.validate(policy)?,
+    }
+}
+
+/// Declarative Media Tool plugin manifest supporting local external processes and
+/// declarative HTTPS/async-poll BYOK backends.
+@derive(Eq)
+pub struct MediaToolManifest {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub kind: MediaToolKind
+    pub binary: str = ""
+    pub args_template: Vec<str>
+    pub timeout_ms: u64 = DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+    pub max_output_bytes: u64 = DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+    pub output_format: MediaToolOutputFormat = .WhisperJson
+    pub default_model_path: Option<str> = .None
+    pub backend: Option<MediaToolBackend> = .None
+}
+
+pub fn MediaToolManifest.validate(m: MediaToolManifest) fails { ToolError } {
+    m.validate_with_policy(HttpEndpointPolicy.strict())?
+}
+
+pub fn MediaToolManifest.validate_with_policy(
+    m: MediaToolManifest,
+    policy: HttpEndpointPolicy,
+) fails { ToolError } {
+    if m.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: m.schema_version,
+            expected: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        }
+    }
+    validate_plugin_identifier(m.id, "media_tool.id")?
+    try { zonda.doc.validate_label(m.name, "media_tool.name")? } catch { e => fail .Doc(e) }
+    try { zonda.doc.validate_label(m.version, "media_tool.version")? } catch { e => fail .Doc(e) }
+    if m.description is .Some(desc) {
+        if zonda.doc.contains_nul(desc) {
+            fail .InvalidField {
+                field: "media_tool.description",
+                reason: "description cannot contain NUL bytes",
+            }
+        }
+    }
+    if m.default_model_path is .Some(model_path) {
+        validate_model_path_str(model_path, "media_tool.default_model_path")?
+    }
+
+    match m.backend {
+        .Some(explicit_backend) => explicit_backend.validate(policy)?,
+        .None => {
+            validate_tool_binary(m.binary)?
+            validate_legacy_args_template(m.args_template)?
+            if m.timeout_ms == 0 || m.timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+                fail .InvalidField {
+                    field: "media_tool.timeout_ms",
+                    reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+                }
+            }
+            if m.max_output_bytes == 0 || m.max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+                fail .InvalidField {
+                    field: "media_tool.max_output_bytes",
+                    reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+                }
+            }
+        },
+    }
+
+    match m.kind {
+        .ImageGen => {
+            if m.output_format != .BinaryArtifact {
+                fail .InvalidField {
+                    field: "media_tool.output_format",
+                    reason: "image_gen media tools require binary_artifact output_format",
+                }
+            }
+            match m.backend {
+                .Some(.HttpAsync(cfg)) => {
+                    if !is_supported_image_gen_extension(cfg.result.output_extension) {
+                        fail .InvalidField {
+                            field: "media_tool.backend.result.output_extension",
+                            reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                        }
+                    }
+                },
+                .Some(.Subprocess(cfg)) => {
+                    if cfg.output_extension is .Some(ext) {
+                        if !is_supported_image_gen_extension(ext) {
+                            fail .InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+        },
+        .AudioSynth => {
+            if m.output_format != .BinaryArtifact {
+                fail .InvalidField {
+                    field: "media_tool.output_format",
+                    reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
+                }
+            }
+            match m.backend {
+                .Some(.Subprocess(cfg)) => {
+                    if cfg.output_extension is .Some(ext) {
+                        if !is_supported_audio_synth_extension(ext) {
+                            fail .InvalidField {
+                                field: "media_tool.backend.output_extension",
+                                reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                            }
+                        }
+                    }
+                },
+                .Some(.HttpAsync(cfg)) => {
+                    if !is_supported_audio_synth_extension(cfg.result.output_extension) {
+                        fail .InvalidField {
+                            field: "media_tool.backend.result.output_extension",
+                            reason: "AudioSynth HttpAsync output_extension must be one of wav, mp3, flac, m4a, ogg",
+                        }
+                    }
+                },
+                .None => {
+                    fail .InvalidField {
+                        field: "media_tool.backend",
+                        reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
+                    }
+                },
+            }
+        },
+        .VideoGen => validate_video_gen_common_rules(m)?,
+        .Transcribe | .MatteSegment | .InpaintEdit => {},
+    }
+}
+
+pub fn MediaToolManifest.effective_backend(m: MediaToolManifest) -> MediaToolBackend {
+    match m.backend {
+        .Some(explicit) => explicit.clone(),
+        .None => MediaToolBackend.Subprocess(SubprocessBackendConfig {
+            binary: m.binary.clone(),
+            args_template: m.args_template.clone(),
+            env: Map.new(),
+            timeout_ms: m.timeout_ms,
+            max_output_bytes: m.max_output_bytes,
+            output_extension: .None,
+        }),
+    }
+}
+
+pub fn MediaToolManifest.backend_kind(m: MediaToolManifest) -> MediaToolBackendKind {
+    match m.backend {
+        .Some(explicit) => explicit.kind(),
+        .None => .Subprocess,
+    }
+}
+
+pub fn MediaToolManifest.uses_output_file(m: MediaToolManifest) -> bool {
+    match m.effective_backend() {
+        .Subprocess(cfg) => {
+            for arg in cfg.args_template {
+                if arg.contains("{output_prefix}") || arg.contains("{output_path}") {
+                    return true
+                }
+            }
+            false
+        },
+        .HttpAsync(_) => false,
+    }
+}
+
+pub fn MediaToolManifest.from_json_bytes(bytes: [u8]) -> MediaToolManifest fails { ToolError } {
+    MediaToolManifest.from_json_bytes_with_policy(
+        bytes,
+        PluginParseLimits.default(),
+        HttpEndpointPolicy.strict(),
+    )?
+}
+
+pub fn MediaToolManifest.from_json_bytes_with_limits(
+    bytes: [u8],
+    limits: PluginParseLimits,
+) -> MediaToolManifest fails { ToolError } {
+    MediaToolManifest.from_json_bytes_with_policy(bytes, limits, HttpEndpointPolicy.strict())?
+}
+
+pub fn MediaToolManifest.from_json_bytes_with_policy(
+    bytes: [u8],
+    limits: PluginParseLimits,
+    policy: HttpEndpointPolicy,
+) -> MediaToolManifest fails { ToolError } {
+    if bytes.len() > limits.max_bytes {
+        fail .ManifestTooLarge { actual: bytes.len(), max: limits.max_bytes }
+    }
+    try {
+        zonda.doc.validate_json_depth(bytes, limits.max_depth)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth } => fail .NestingTooDeep { max_depth },
+        other => fail .Doc(other),
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 {
+            valid_up_to: at,
+            detail: "invalid utf-8 sequence at byte $at",
+        },
+    }
+    let r = zonda.doc.JsonReader.new(text)
+    let manifest = try {
+        let m = read_media_tool_manifest(mut r)?
+        r.expect_eof()?
+        m
+    } catch {
+        zonda.doc.DocError.MalformedJson { class, detail } => fail .MalformedJson { class, detail },
+        other => fail .Doc(other),
+    }
+    manifest.validate_with_policy(policy)?
+    manifest
+}
+
+pub fn MediaToolManifest.from_json_str(input: str) -> MediaToolManifest fails { ToolError } {
+    MediaToolManifest.from_json_bytes(std.bytes.of_str(input))?
+}
+
+pub fn MediaToolManifest.to_json_str(m: MediaToolManifest) -> str {
+    let w = std.json.Writer.new()
+    write_media_tool_manifest(m, mut w)
+    w.finish()
+}
+
+pub fn MediaToolManifest.to_json_pretty(m: MediaToolManifest) -> str fails { ToolError } {
+    let compact = m.to_json_str()
+    try {
+        std.json.format_pretty(compact)?
+    } catch {
+        bad => fail .MalformedJson { class: .Syntax, detail: bad.format() },
+    }
+}
+
+// ── Provenance extension (`Project.ext["zonda.media_provenance"]`) ────────────
+
+/// Sanitized provenance record for a single Smart Media asset produced by a Media Tool.
+@derive(Eq)
+pub struct MediaProvenanceEntry {
+    pub asset_id: str
+    pub relative_path: str
+    pub tool_id: str
+    pub tool_kind: MediaToolKind
+    pub backend_kind: MediaToolBackendKind
+    pub created_at: str
+    pub sanitized_params: Map<str, std.json.Value>
+    pub asset_sha256: str
+}
+
+pub fn MediaProvenanceEntry.source_asset_id(e: MediaProvenanceEntry) -> Option<str> {
+    match e.sanitized_params.get_view(MEDIA_PROVENANCE_SOURCE_ASSET_ID_KEY) {
+        .Some(.Str { value }) => .Some(value.clone()),
+        _ => .None,
+    }
+}
+
+pub fn MediaProvenanceEntry.validate(e: MediaProvenanceEntry) fails { ToolError } {
+    try {
+        zonda.doc.validate_identifier(e.asset_id, "media_provenance.asset_id")?
+    } catch {
+        err => fail .Doc(err),
+    }
+    if zonda.doc.is_blank(e.relative_path) || zonda.doc.contains_nul(e.relative_path) {
+        fail .InvalidField {
+            field: "media_provenance.relative_path",
+            reason: "relative_path cannot be empty or contain NUL",
+        }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(e.relative_path) {
+        fail .PathTraversal { path: e.relative_path.clone() }
+    }
+    if zonda.doc.is_blank(e.tool_id) || zonda.doc.contains_nul(e.tool_id) {
+        fail .InvalidField {
+            field: "media_provenance.tool_id",
+            reason: "tool_id cannot be empty",
+        }
+    }
+    if zonda.doc.is_blank(e.created_at) || zonda.doc.contains_nul(e.created_at) {
+        fail .InvalidField {
+            field: "media_provenance.created_at",
+            reason: "created_at cannot be empty",
+        }
+    }
+    if e.asset_sha256.len() != 64 {
+        fail .InvalidField {
+            field: "media_provenance.asset_sha256",
+            reason: "asset_sha256 must be a 64-character lowercase hex SHA-256 digest",
+        }
+    }
+    for i in 0..e.asset_sha256.len() {
+        let b = e.asset_sha256.byte(i)
+        let is_lower_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !is_lower_hex {
+            fail .InvalidField {
+                field: "media_provenance.asset_sha256",
+                reason: "asset_sha256 must be a 64-character lowercase hex SHA-256 digest",
+            }
+        }
+    }
+}
+
+/// Namespaced document stored at `Project.ext["zonda.media_provenance"]`.
+@derive(Eq)
+pub struct MediaProvenanceExt {
+    pub schema_version: u32 = MEDIA_PROVENANCE_SCHEMA_VERSION
+    pub entries: Map<str, MediaProvenanceEntry>
+}
+
+pub fn MediaProvenanceExt.default() -> MediaProvenanceExt {
+    MediaProvenanceExt {
+        schema_version: MEDIA_PROVENANCE_SCHEMA_VERSION,
+        entries: Map.new(),
+    }
+}
+
+pub fn MediaProvenanceExt.validate(ext: MediaProvenanceExt) fails { ToolError } {
+    if ext.schema_version != MEDIA_PROVENANCE_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: ext.schema_version,
+            expected: MEDIA_PROVENANCE_SCHEMA_VERSION,
+        }
+    }
+    for key in zonda.doc.sorted_keys(ext.entries) {
+        let .Some(entry) = ext.entries.get_view(key) else { continue }
+        if key != entry.asset_id {
+            fail .InvalidField {
+                field: "media_provenance.entries",
+                reason: "provenance entry map key must match entry.asset_id",
+            }
+        }
+        entry.validate()?
+    }
+}
+
+pub fn MediaProvenanceExt.to_json_str(ext: MediaProvenanceExt) -> str {
+    let w = std.json.Writer.new()
+    write_provenance_ext(ext, mut w)
+    w.finish()
+}
+
+pub fn MediaProvenanceExt.from_json_str(text: str) -> MediaProvenanceExt fails { ToolError } {
+    let r = zonda.doc.JsonReader.new(text)
+    let parsed = try {
+        let ext = read_provenance_ext(mut r)?
+        r.expect_eof()?
+        ext
+    } catch {
+        zonda.doc.DocError.MalformedJson { class, detail } => fail .MalformedJson { class, detail },
+        other => fail .Doc(other),
+    }
+    parsed.validate()?
+    parsed
+}
+
+/// Reads and validates `Project.ext["zonda.media_provenance"]` if present.
+pub fn read_media_provenance_ext(
+    project: zonda.doc.Project,
+) -> Option<MediaProvenanceExt> fails { ToolError } {
+    let .Some(raw) = project.ext.lookup(MEDIA_PROVENANCE_EXT_NAMESPACE) else {
+        return .None
+    }
+    .Some(MediaProvenanceExt.from_json_str(raw)?)
+}
+
+// ── Field validators (exact parity with Rust) ─────────────────────────────────
+
+pub fn validate_plugin_identifier(id: str, field: str) fails { ToolError } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { e => fail .Doc(e) }
+    if id.contains("..") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain parent-directory traversal segments",
+        }
+    }
+    for cp in id.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "identifier cannot contain whitespace",
+            }
+        }
+    }
+}
+
+priv fn validate_model_path_str(path_str: str, field: str) fails { ToolError } {
+    if zonda.doc.is_blank(path_str) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "model path cannot be empty or whitespace",
+        }
+    }
+    if zonda.doc.contains_nul(path_str) || zonda.doc.contains_control(path_str) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "model path cannot contain NUL or control characters",
+        }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(path_str) {
+        fail .PathTraversal { path: path_str.clone() }
+    }
+}
+
+pub fn validate_tool_binary(binary: str) fails { ToolError } {
+    if zonda.doc.is_blank(binary) {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "binary cannot be empty or whitespace",
+        }
+    }
+    if zonda.doc.contains_nul(binary) || zonda.doc.contains_control(binary) {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "binary cannot contain NUL or control characters",
+        }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(binary) {
+        fail .PathTraversal { path: binary.clone() }
+    }
+    for i in 0..binary.len() {
+        let b = binary.byte(i)
+        if b == ';'
+            || b == '|'
+            || b == '&'
+            || b == '$'
+            || b == '`'
+            || b == '<'
+            || b == '>'
+            || b == '('
+            || b == ')'
+            || b == '\''
+            || b == '"'
+        {
+            fail .InvalidField {
+                field: "media_tool.binary",
+                reason: "binary path cannot contain shell metacharacters",
+            }
+        }
+    }
+    if !binary.starts_with("/") {
+        for cp in binary.chars() {
+            if zonda.doc.is_unicode_whitespace(cp) {
+                fail .InvalidField {
+                    field: "media_tool.binary",
+                    reason: "relative binary name cannot contain whitespace (pass arguments in args_template)",
+                }
+            }
+        }
+    }
+    let .Some(file_name) = unix_path_file_name(binary) else {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "binary must resolve to a valid UTF-8 executable name",
+        }
+    }
+    let lower_name = ascii_lower(file_name)
+    if is_forbidden_shell_binary(lower_name) {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "shell interpreters are forbidden as Media Tool executables (ADR-0003)",
+        }
+    }
+}
+
+priv fn unix_path_file_name(path: str) -> Option<str> {
+    let last: Option<str> = .None
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        let seg = "${path[start..i]}"
+        if seg == "." { continue }
+        if seg == ".." { return .None }
+        last = .Some(seg)
+    }
+    last
+}
+
+priv fn is_forbidden_shell_binary(lower_name: str) -> bool {
+    match lower_name {
+        "sh"
+        | "bash"
+        | "zsh"
+        | "dash"
+        | "fish"
+        | "ksh"
+        | "csh"
+        | "tcsh"
+        | "ash"
+        | "env"
+        | "cmd"
+        | "cmd.exe"
+        | "powershell"
+        | "powershell.exe"
+        | "pwsh"
+        | "pwsh.exe" => true,
+        _ => false,
+    }
+}
+
+priv fn validate_output_extension(ext: str, field: str) fails { ToolError } {
+    if ext.is_empty() || ext.len() > MAX_OUTPUT_EXT_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "output_extension must be 1..=16 ASCII alphanumeric characters",
+        }
+    }
+    for i in 0..ext.len() {
+        if !is_ascii_alnum(ext.byte(i)) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "output_extension must contain only ASCII alphanumeric characters",
+            }
+        }
+    }
+}
+
+priv fn validate_json_path(path: str, field: str) fails { ToolError } {
+    if path.is_empty() || path.len() > MAX_JSON_PATH_BYTES || zonda.doc.contains_nul(path) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "JSON path must be non-empty and within 256 bytes",
+        }
+    }
+    for segment in path.split(".") {
+        if segment.is_empty() {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "JSON path segments must be non-empty ASCII identifiers or indices",
+            }
+        }
+        for i in 0..segment.len() {
+            let b = segment.byte(i)
+            if !is_ascii_alnum(b) && b != '_' && b != '-' {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "JSON path segments must be non-empty ASCII identifiers or indices",
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_secret_and_env_refs(value: str, field: str) -> bool fails { ToolError } {
+    let found_ref = false
+    let rest = value.clone()
+    loop {
+        let start_opt: Option<u64> = try {
+            .Some(rest.find("$${")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(start) = start_opt else { break }
+        let after = "${rest[start + 2..rest.len()]}"
+        let end_opt: Option<u64> = try {
+            .Some(after.find("}")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(end) = end_opt else {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unclosed `$${...}` secret/env reference",
+            }
+        }
+        let inner = "${after[0..end]}"
+        if inner.starts_with("secret:") {
+            let secret_key = "${inner[7..inner.len()]}"
+            validate_secret_key_name(secret_key)?
+            found_ref = true
+        } else if inner.starts_with("env:") {
+            let env_name = "${inner[4..inner.len()]}"
+            validate_env_var_name(env_name, field)?
+            found_ref = true
+        } else {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "unsupported `$${...}` reference scheme (only `$${secret:...}` and `$${env:...}` are allowed)",
+            }
+        }
+        rest = "${after[end + 1..after.len()]}"
+    }
+    found_ref
+}
+
+priv fn strip_secret_and_env_refs(value: str) -> str {
+    let out: str = ""
+    let rest = value.clone()
+    loop {
+        let start_opt: Option<u64> = try {
+            .Some(rest.find("$${")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        let .Some(start) = start_opt else { break }
+        out.push("${rest[0..start]}")
+        let after = "${rest[start + 2..rest.len()]}"
+        let end_opt: Option<u64> = try {
+            .Some(after.find("}")?)
+        } catch {
+            std.NotFound => .None,
+        }
+        if end_opt is .Some(end) {
+            rest = "${after[end + 1..after.len()]}"
+        } else {
+            rest = ""
+            break
+        }
+    }
+    out.push(rest)
+    out
+}
+
+priv fn validate_subprocess_env(env: Map<str, str>) fails { ToolError } {
+    if env.len() > MAX_SUBPROCESS_ENV_ENTRIES {
+        fail .InvalidField {
+            field: "media_tool.backend.env",
+            reason: "subprocess env cannot declare more than 32 entries",
+        }
+    }
+    for key in zonda.doc.sorted_keys(env) {
+        let .Some(val) = env.get_view(key) else { continue }
+        validate_env_var_name(key, "media_tool.backend.env")?
+        if val.len() > MAX_SUBPROCESS_ENV_VALUE_BYTES {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "subprocess env value exceeds maximum allowed byte length (4096 bytes)",
+            }
+        }
+        if zonda.doc.contains_nul(val) {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "subprocess env value cannot contain NUL bytes",
+            }
+        }
+        let has_ref = validate_secret_and_env_refs(val, "media_tool.backend.env")?
+        let remainder = strip_secret_and_env_refs(val)
+        if looks_like_raw_credential_value(remainder) {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "raw credential tokens are forbidden in manifests; use $${secret:...} or $${env:...}",
+            }
+        }
+        if is_sensitive_key_name(key) && !has_ref {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "credential environment variables must reference $${secret:...} or $${env:...}",
+            }
+        }
+    }
+}
+
+priv fn validate_http_headers(headers: Map<str, str>, field: str) fails { ToolError } {
+    if headers.len() > MAX_HTTP_HEADERS {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "HTTP headers cannot exceed 32 entries",
+        }
+    }
+    for name in zonda.doc.sorted_keys(headers) {
+        let .Some(val) = headers.get_view(name) else { continue }
+        let name_bad = name.is_empty() || name.len() > 128
+        if !name_bad {
+            for i in 0..name.len() {
+                let b = name.byte(i)
+                if !is_ascii_alnum(b) && b != '-' && b != '_' {
+                    name_bad = true
+                    break
+                }
+            }
+        }
+        if name_bad {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "invalid HTTP header name",
+            }
+        }
+        let name_lower = ascii_lower(name)
+        match name_lower {
+            "host" | "content-length" | "transfer-encoding" | "connection" => {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "HTTP framing headers (Host, Content-Length, Transfer-Encoding, Connection) are managed by Zonda and cannot be set in manifests",
+                }
+            },
+            _ => {},
+        }
+        if val.len() > MAX_HTTP_HEADER_VALUE_BYTES
+            || zonda.doc.contains_nul(val)
+            || val.contains("\r")
+            || val.contains("\n")
+        {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "HTTP header value exceeds bounds or contains CR/LF/NUL",
+            }
+        }
+        let has_ref = validate_secret_and_env_refs(val, field)?
+        let remainder = strip_secret_and_env_refs(val)
+        if looks_like_raw_credential_value(remainder) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "raw credential tokens are forbidden in HTTP headers; use $${secret:...} or $${env:...}",
+            }
+        }
+        if is_sensitive_key_name(name) {
+            if !has_ref {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "sensitive HTTP header must reference $${secret:...} or $${env:...}",
+                }
+            }
+            let trimmed_rem = trim_unicode_ws(remainder)
+            let allowed_prefix = trimmed_rem.is_empty()
+                || match ascii_lower(trimmed_rem) {
+                    "bearer" | "basic" | "token" | "key" => true,
+                    _ => false,
+                }
+            if !allowed_prefix {
+                fail .InvalidField {
+                    field: field.clone(),
+                    reason: "sensitive HTTP header cannot mix hardcoded literal credentials with secret refs",
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_body_template(value: std.json.Value, depth: u64) fails { ToolError } {
+    if depth > 32 {
+        fail .NestingTooDeep { max_depth: 32 }
+    }
+    match value {
+        .Null | .Bool { .. } | .Number { .. } => {},
+        .Str { value: s } => {
+            if zonda.doc.contains_nul(s) {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "body_template string cannot contain NUL bytes",
+                }
+            }
+            let _ = validate_secret_and_env_refs(s, "media_tool.backend.submit.body_template")?
+            let remainder = strip_secret_and_env_refs(s)
+            if looks_like_raw_credential_value(remainder) {
+                fail .InvalidField {
+                    field: "media_tool.backend.submit.body_template",
+                    reason: "raw credential tokens are forbidden in submit.body_template",
+                }
+            }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                validate_body_template(items[i], depth + 1)?
+            }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys[i]
+                let v = values[i]
+                if v is .Str { value: s } {
+                    let has_ref = validate_secret_and_env_refs(
+                        s,
+                        "media_tool.backend.submit.body_template",
+                    )?
+                    let is_param_placeholder = s.starts_with("{") && s.ends_with("}")
+                    if is_sensitive_key_name(k) && !has_ref && !is_param_placeholder {
+                        fail .InvalidField {
+                            field: "media_tool.backend.submit.body_template",
+                            reason: "credential-like fields in submit.body_template must use $${secret:...} or $${env:...}",
+                        }
+                    }
+                }
+                validate_body_template(v, depth + 1)?
+            }
+        },
+    }
+}
+
+priv fn validate_general_args_template(args_template: Vec<str>) fails { ToolError } {
+    if args_template.is_empty() || args_template.len() > MAX_SUBPROCESS_ARGS {
+        fail .InvalidField {
+            field: "media_tool.backend.args_template",
+            reason: "args_template must contain between 1 and 64 arguments",
+        }
+    }
+
+    for arg in args_template {
+        if arg.len() > MAX_SUBPROCESS_ARG_BYTES {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "args_template entry exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(arg) {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "args_template entry cannot contain NUL bytes",
+            }
+        }
+        if arg.contains("$${secret:") || arg.contains("$${env:") {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "$${secret:...} and $${env:...} references are forbidden in args_template (argv is process-list visible); pass them via backend.env",
+            }
+        }
+        let _ = validate_secret_and_env_refs(arg, "media_tool.backend.args_template")?
+        let without_refs = strip_secret_and_env_refs(arg)
+        if looks_like_raw_credential_value(without_refs) {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "raw credential tokens are forbidden in args_template; pass secrets via env $${secret:...}",
+            }
+        }
+
+        let rest = without_refs
+        loop {
+            let open_opt: Option<u64> = try { .Some(rest.find("{")?) } catch { std.NotFound => .None }
+            let .Some(open_idx) = open_opt else { break }
+            let after_open = "${rest[open_idx + 1..rest.len()]}"
+            let close_opt: Option<u64> = try {
+                .Some(after_open.find("}")?)
+            } catch {
+                std.NotFound => .None,
+            }
+            let .Some(close_rel) = close_opt else {
+                fail .InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "unclosed placeholder in args_template",
+                }
+            }
+            let name = "${after_open[0..close_rel]}"
+            let name_bad = name.is_empty() || name.len() > 64
+            if !name_bad {
+                for i in 0..name.len() {
+                    let b = name.byte(i)
+                    if !is_ascii_alnum(b) && b != '_' && b != '-' {
+                        name_bad = true
+                        break
+                    }
+                }
+            }
+            if name_bad {
+                fail .InvalidField {
+                    field: "media_tool.backend.args_template",
+                    reason: "invalid placeholder name in args_template",
+                }
+            }
+            rest = "${after_open[close_rel + 1..after_open.len()]}"
+        }
+        if rest.contains("}") {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "unmatched closing brace in args_template",
+            }
+        }
+    }
+}
+
+priv fn validate_legacy_args_template(args_template: Vec<str>) fails { ToolError } {
+    if args_template.is_empty() || args_template.len() > MAX_MEDIA_TOOL_ARGS {
+        fail .InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template must contain between 1 and 64 arguments",
+        }
+    }
+    let references_audio = false
+    let references_output_prefix = false
+    let references_output_path = false
+    for arg in args_template {
+        if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES {
+            fail .InvalidField {
+                field: "media_tool.args_template",
+                reason: "args_template entry exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(arg) {
+            fail .InvalidField {
+                field: "media_tool.args_template",
+                reason: "args_template entry cannot contain NUL bytes",
+            }
+        }
+        let rest = arg.clone()
+        loop {
+            let open_opt: Option<u64> = try { .Some(rest.find("{")?) } catch { std.NotFound => .None }
+            let .Some(open_idx) = open_opt else { break }
+            let after_open = "${rest[open_idx..rest.len()]}"
+            let close_opt: Option<u64> = try {
+                .Some(after_open.find("}")?)
+            } catch {
+                std.NotFound => .None,
+            }
+            let .Some(close_rel) = close_opt else {
+                fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unclosed placeholder in args_template",
+                }
+            }
+            let token = "${after_open[0..close_rel + 1]}"
+            match token {
+                "{audio_path}" => references_audio = true,
+                "{output_prefix}" => references_output_prefix = true,
+                "{output_path}" => references_output_path = true,
+                "{language}" | "{language_primary}" | "{model_path}" => {},
+                _ => fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {language_primary}, {model_path}, {output_prefix}, {output_path})",
+                },
+            }
+            rest = "${after_open[close_rel + 1..after_open.len()]}"
+        }
+        if rest.contains("}") {
+            fail .InvalidField {
+                field: "media_tool.args_template",
+                reason: "unmatched closing brace in args_template",
+            }
+        }
+    }
+    if !references_audio {
+        fail .InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template must reference {audio_path} at least once",
+        }
+    }
+    if references_output_prefix && references_output_path {
+        fail .InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template cannot combine both {output_prefix} and {output_path}",
+        }
+    }
+}
+
+// ── Strict JSON encoding & decoding (`deny_unknown_fields`) ──────────────────
+
+priv fn write_json_value(v: std.json.Value, mut w: std.json.Writer) {
+    match v {
+        .Null => w.null(),
+        .Bool { value } => w.bool(value),
+        .Number { value } => {
+            try { w.raw(value.text)? } catch { std.json.Bad { .. } => w.null() }
+        },
+        .Str { value } => w.str(value),
+        .List { items } => {
+            w.begin_array()
+            for i in 0..items.len() { write_json_value(items[i], mut w) }
+            w.end_array()
+        },
+        .Object { keys, values } => {
+            // Canonical BTreeMap-style sorted key emission matching `serde_json::Value`.
+            let pairs: Map<str, std.json.Value> = Map.new()
+            for i in 0..keys.len() {
+                pairs.insert(keys[i].clone(), values[i].clone())
+            }
+            w.begin_object()
+            for k in zonda.doc.sorted_keys(pairs) {
+                let .Some(val) = pairs.get_view(k) else { continue }
+                w.key(k)
+                write_json_value(val, mut w)
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_string_map(m: Map<str, str>, mut w: std.json.Writer) {
+    w.begin_object()
+    for k in zonda.doc.sorted_keys(m) {
+        let .Some(v) = m.get_view(k) else { continue }
+        w.field_str(k, v)
+    }
+    w.end_object()
+}
+
+priv fn write_string_vec(items: Vec<str>, mut w: std.json.Writer) {
+    w.begin_array()
+    for item in items { w.str(item) }
+    w.end_array()
+}
+
+priv fn write_media_tool_manifest(m: MediaToolManifest, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", m.schema_version.to_u64())
+    w.field_str("id", m.id)
+    w.field_str("name", m.name)
+    w.field_str("version", m.version)
+    w.key("description")
+    match m.description {
+        .Some(d) => w.str(d),
+        .None => w.null(),
+    }
+    w.field_str("kind", m.kind.as_str())
+    w.field_str("binary", m.binary)
+    w.key("args_template")
+    write_string_vec(m.args_template, mut w)
+    w.field_u64("timeout_ms", m.timeout_ms)
+    w.field_u64("max_output_bytes", m.max_output_bytes)
+    w.field_str("output_format", m.output_format.as_str())
+    w.key("default_model_path")
+    match m.default_model_path {
+        .Some(p) => w.str(p),
+        .None => w.null(),
+    }
+    if m.backend is .Some(b) {
+        w.key("backend")
+        write_backend(b, mut w)
+    }
+    w.end_object()
+}
+
+priv fn write_backend(b: MediaToolBackend, mut w: std.json.Writer) {
+    match b {
+        .Subprocess(cfg) => {
+            w.begin_object()
+            w.field_str("type", "subprocess")
+            w.field_str("binary", cfg.binary)
+            w.key("args_template")
+            write_string_vec(cfg.args_template, mut w)
+            w.key("env")
+            write_string_map(cfg.env, mut w)
+            w.field_u64("timeout_ms", cfg.timeout_ms)
+            w.field_u64("max_output_bytes", cfg.max_output_bytes)
+            if cfg.output_extension is .Some(ext) {
+                w.field_str("output_extension", ext)
+            }
+            w.end_object()
+        },
+        .HttpAsync(cfg) => {
+            w.begin_object()
+            w.field_str("type", "http_async")
+            w.key("submit")
+            write_submit_spec(cfg.submit, mut w)
+            if cfg.poll is .Some(poll) {
+                w.key("poll")
+                write_poll_spec(poll, mut w)
+            }
+            w.key("result")
+            write_result_spec(cfg.result, mut w)
+            w.field_u64("timeout_ms", cfg.timeout_ms)
+            w.field_u64("max_response_bytes", cfg.max_response_bytes)
+            w.field_u64("max_download_bytes", cfg.max_download_bytes)
+            w.end_object()
+        },
+    }
+}
+
+priv fn write_submit_spec(s: HttpSubmitSpec, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("url", s.url)
+    w.field_str("method", s.method.as_str())
+    w.key("headers")
+    write_string_map(s.headers, mut w)
+    w.key("body_template")
+    write_json_value(s.body_template, mut w)
+    if s.job_id_path is .Some(p) {
+        w.field_str("job_id_path", p)
+    }
+    w.end_object()
+}
+
+priv fn write_poll_spec(p: HttpPollSpec, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("url_template", p.url_template)
+    w.field_str("method", p.method.as_str())
+    w.key("headers")
+    write_string_map(p.headers, mut w)
+    w.field_u64("interval_ms", p.interval_ms)
+    w.field_u64("max_attempts", p.max_attempts.to_u64())
+    w.field_str("status_path", p.status_path)
+    if p.progress_path is .Some(pp) {
+        w.field_str("progress_path", pp)
+    }
+    w.key("succeeded_values")
+    write_string_vec(p.succeeded_values, mut w)
+    w.key("failed_values")
+    write_string_vec(p.failed_values, mut w)
+    if p.error_path is .Some(ep) {
+        w.field_str("error_path", ep)
+    }
+    w.end_object()
+}
+
+priv fn write_result_spec(res: HttpResultSpec, mut w: std.json.Writer) {
+    w.begin_object()
+    if res.result_url_path is .Some(p) {
+        w.field_str("result_url_path", p)
+    }
+    if res.result_base64_path is .Some(p) {
+        w.field_str("result_base64_path", p)
+    }
+    w.field_str("output_extension", res.output_extension)
+    w.end_object()
+}
+
+priv fn write_provenance_ext(ext: MediaProvenanceExt, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("schema_version", ext.schema_version.to_u64())
+    w.key("entries")
+    w.begin_object()
+    for k in zonda.doc.sorted_keys(ext.entries) {
+        let .Some(entry) = ext.entries.get_view(k) else { continue }
+        w.key(k)
+        w.begin_object()
+        w.field_str("asset_id", entry.asset_id)
+        w.field_str("relative_path", entry.relative_path)
+        w.field_str("tool_id", entry.tool_id)
+        w.field_str("tool_kind", entry.tool_kind.as_str())
+        w.field_str("backend_kind", entry.backend_kind.as_str())
+        w.field_str("created_at", entry.created_at)
+        w.key("sanitized_params")
+        w.begin_object()
+        for pk in zonda.doc.sorted_keys(entry.sanitized_params) {
+            let .Some(pv) = entry.sanitized_params.get_view(pk) else { continue }
+            w.key(pk)
+            write_json_value(pv, mut w)
+        }
+        w.end_object()
+        w.field_str("asset_sha256", entry.asset_sha256)
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+}
+
+priv fn read_json_value(mut r: zonda.doc.JsonReader) -> std.json.Value fails { zonda.doc.DocError } {
+    let raw = r.read_canonical_value()?
+    try {
+        std.json.decode<std.json.Value>(raw)?
+    } catch {
+        bad => fail zonda.doc.malformed(.Syntax, bad.format()),
+    }
+}
+
+priv fn read_string_vec(mut r: zonda.doc.JsonReader) -> Vec<str> fails { zonda.doc.DocError } {
+    r.begin_array()?
+    let out: Vec<str> = []
+    let first = true
+    while r.next_elem(first)? {
+        first = false
+        out.push(r.read_str()?)
+    }
+    out
+}
+
+priv fn read_string_map(mut r: zonda.doc.JsonReader) -> Map<str, str> fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let out: Map<str, str> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(k) {
+        first = false
+        let v = r.read_str()?
+        out.insert(move k, move v)
+    }
+    out
+}
+
+priv fn try_read_null(mut r: zonda.doc.JsonReader) -> bool fails { zonda.doc.DocError } {
+    if r.peek() is .Some('n') {
+        let _ = r.read_raw_value()?
+        return true
+    }
+    false
+}
+
+priv fn read_opt_str(mut r: zonda.doc.JsonReader) -> Option<str> fails { zonda.doc.DocError } {
+    if try_read_null(mut r)? { .None } else { .Some(r.read_str()?) }
+}
+
+priv fn read_media_tool_manifest(
+    mut r: zonda.doc.JsonReader,
+) -> MediaToolManifest fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let description: Option<str> = .None
+    let kind: Option<MediaToolKind> = .None
+    let binary: str = ""
+    let args_template: Vec<str> = []
+    let timeout_ms: u64 = DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+    let max_output_bytes: u64 = DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+    let output_format: MediaToolOutputFormat = .WhisperJson
+    let default_model_path: Option<str> = .None
+    let backend: Option<MediaToolBackend> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "schema_version" => schema_version = .Some(r.read_u32()?),
+            "id" => id = .Some(r.read_str()?),
+            "name" => name = .Some(r.read_str()?),
+            "version" => version = .Some(r.read_str()?),
+            "description" => description = read_opt_str(mut r)?,
+            "kind" => {
+                let s = r.read_str()?
+                let .Some(k) = MediaToolKind.from_str(s) else {
+                    fail zonda.doc.malformed(.Data, "unknown MediaToolKind `$s`")
+                }
+                kind = .Some(k)
+            },
+            "binary" => binary = r.read_str()?,
+            "args_template" => args_template = read_string_vec(mut r)?,
+            "timeout_ms" => timeout_ms = r.read_u64()?,
+            "max_output_bytes" => max_output_bytes = r.read_u64()?,
+            "output_format" => {
+                let s = r.read_str()?
+                let .Some(f) = MediaToolOutputFormat.from_str(s) else {
+                    fail zonda.doc.malformed(.Data, "unknown MediaToolOutputFormat `$s`")
+                }
+                output_format = f
+            },
+            "default_model_path" => default_model_path = read_opt_str(mut r)?,
+            "backend" => {
+                if try_read_null(mut r)? {
+                    backend = .None
+                } else {
+                    backend = .Some(read_backend(mut r)?)
+                }
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+
+    let .Some(sv) = schema_version else { fail zonda.doc.malformed(.Data, "missing field `schema_version`") }
+    let .Some(mid) = id else { fail zonda.doc.malformed(.Data, "missing field `id`") }
+    let .Some(mname) = name else { fail zonda.doc.malformed(.Data, "missing field `name`") }
+    let .Some(mver) = version else { fail zonda.doc.malformed(.Data, "missing field `version`") }
+    let .Some(mkind) = kind else { fail zonda.doc.malformed(.Data, "missing field `kind`") }
+
+    MediaToolManifest {
+        schema_version: sv,
+        id: mid,
+        name: mname,
+        version: mver,
+        description,
+        kind: mkind,
+        binary,
+        args_template,
+        timeout_ms,
+        max_output_bytes,
+        output_format,
+        default_model_path,
+        backend,
+    }
+}
+
+priv fn read_backend(mut r: zonda.doc.JsonReader) -> MediaToolBackend fails { zonda.doc.DocError } {
+    // Capture the raw object JSON first so we can inspect `"type"` regardless of key order,
+    // matching serde's internally tagged enum decoding (`#[serde(tag = "type")]`).
+    let raw = r.read_raw_value()?
+    let r1 = zonda.doc.JsonReader.new(raw)
+    r1.begin_object()?
+    let tag: Option<str> = .None
+    let first = true
+    while r1.next_key(first)? is .Some(key) {
+        first = false
+        if key == "type" {
+            tag = .Some(r1.read_str()?)
+        } else {
+            let _ = r1.read_raw_value()?
+        }
+    }
+    let .Some(kind_str) = tag else {
+        fail zonda.doc.malformed(.Data, "missing tag field `type`")
+    }
+    let r2 = zonda.doc.JsonReader.new(raw)
+    match kind_str {
+        "subprocess" => .Subprocess(read_subprocess_backend(mut r2)?),
+        "http_async" => .HttpAsync(read_http_async_backend(mut r2)?),
+        _ => fail zonda.doc.malformed(.Data, "unknown backend type `$kind_str`"),
+    }
+}
+
+priv fn read_subprocess_backend(
+    mut r: zonda.doc.JsonReader,
+) -> SubprocessBackendConfig fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let binary: Option<str> = .None
+    let args_template: Option<Vec<str>> = .None
+    let env: Map<str, str> = Map.new()
+    let timeout_ms: Option<u64> = .None
+    let max_output_bytes: Option<u64> = .None
+    let output_extension: Option<str> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "type" => { let _ = r.read_str()? },
+            "binary" => binary = .Some(r.read_str()?),
+            "args_template" => args_template = .Some(read_string_vec(mut r)?),
+            "env" => env = read_string_map(mut r)?,
+            "timeout_ms" => timeout_ms = .Some(r.read_u64()?),
+            "max_output_bytes" => max_output_bytes = .Some(r.read_u64()?),
+            "output_extension" => output_extension = read_opt_str(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(b) = binary else { fail zonda.doc.malformed(.Data, "missing field `binary`") }
+    let .Some(args) = args_template else { fail zonda.doc.malformed(.Data, "missing field `args_template`") }
+    let .Some(t) = timeout_ms else { fail zonda.doc.malformed(.Data, "missing field `timeout_ms`") }
+    let .Some(m) = max_output_bytes else { fail zonda.doc.malformed(.Data, "missing field `max_output_bytes`") }
+    SubprocessBackendConfig {
+        binary: b,
+        args_template: args,
+        env,
+        timeout_ms: t,
+        max_output_bytes: m,
+        output_extension,
+    }
+}
+
+priv fn read_http_async_backend(
+    mut r: zonda.doc.JsonReader,
+) -> HttpAsyncBackendConfig fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let submit: Option<HttpSubmitSpec> = .None
+    let poll: Option<HttpPollSpec> = .None
+    let result: Option<HttpResultSpec> = .None
+    let timeout_ms: Option<u64> = .None
+    let max_response_bytes: Option<u64> = .None
+    let max_download_bytes: Option<u64> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "type" => { let _ = r.read_str()? },
+            "submit" => submit = .Some(read_submit_spec(mut r)?),
+            "poll" => {
+                if try_read_null(mut r)? { poll = .None } else { poll = .Some(read_poll_spec(mut r)?) }
+            },
+            "result" => result = .Some(read_result_spec(mut r)?),
+            "timeout_ms" => timeout_ms = .Some(r.read_u64()?),
+            "max_response_bytes" => max_response_bytes = .Some(r.read_u64()?),
+            "max_download_bytes" => max_download_bytes = .Some(r.read_u64()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sub) = submit else { fail zonda.doc.malformed(.Data, "missing field `submit`") }
+    let .Some(res) = result else { fail zonda.doc.malformed(.Data, "missing field `result`") }
+    let .Some(t) = timeout_ms else { fail zonda.doc.malformed(.Data, "missing field `timeout_ms`") }
+    let .Some(mr) = max_response_bytes else { fail zonda.doc.malformed(.Data, "missing field `max_response_bytes`") }
+    let .Some(md) = max_download_bytes else { fail zonda.doc.malformed(.Data, "missing field `max_download_bytes`") }
+    HttpAsyncBackendConfig {
+        submit: sub,
+        poll,
+        result: res,
+        timeout_ms: t,
+        max_response_bytes: mr,
+        max_download_bytes: md,
+    }
+}
+
+priv fn read_submit_spec(mut r: zonda.doc.JsonReader) -> HttpSubmitSpec fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let url: Option<str> = .None
+    let method: HttpMethod = .Post
+    let headers: Map<str, str> = Map.new()
+    let body_template: std.json.Value = std.json.Value.Null
+    let job_id_path: Option<str> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "url" => url = .Some(r.read_str()?),
+            "method" => {
+                let s = r.read_str()?
+                let .Some(m) = HttpMethod.from_str(s) else {
+                    fail zonda.doc.malformed(.Data, "unknown HttpMethod `$s`")
+                }
+                method = m
+            },
+            "headers" => headers = read_string_map(mut r)?,
+            "body_template" => body_template = read_json_value(mut r)?,
+            "job_id_path" => job_id_path = read_opt_str(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(u) = url else { fail zonda.doc.malformed(.Data, "missing field `url`") }
+    HttpSubmitSpec { url: u, method, headers, body_template, job_id_path }
+}
+
+priv fn read_poll_spec(mut r: zonda.doc.JsonReader) -> HttpPollSpec fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let url_template: Option<str> = .None
+    let method: HttpMethod = .Post
+    let headers: Map<str, str> = Map.new()
+    let interval_ms: Option<u64> = .None
+    let max_attempts: Option<u32> = .None
+    let status_path: Option<str> = .None
+    let progress_path: Option<str> = .None
+    let succeeded_values: Option<Vec<str>> = .None
+    let failed_values: Option<Vec<str>> = .None
+    let error_path: Option<str> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "url_template" => url_template = .Some(r.read_str()?),
+            "method" => {
+                let s = r.read_str()?
+                let .Some(m) = HttpMethod.from_str(s) else {
+                    fail zonda.doc.malformed(.Data, "unknown HttpMethod `$s`")
+                }
+                method = m
+            },
+            "headers" => headers = read_string_map(mut r)?,
+            "interval_ms" => interval_ms = .Some(r.read_u64()?),
+            "max_attempts" => max_attempts = .Some(r.read_u32()?),
+            "status_path" => status_path = .Some(r.read_str()?),
+            "progress_path" => progress_path = read_opt_str(mut r)?,
+            "succeeded_values" => succeeded_values = .Some(read_string_vec(mut r)?),
+            "failed_values" => failed_values = .Some(read_string_vec(mut r)?),
+            "error_path" => error_path = read_opt_str(mut r)?,
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(ut) = url_template else { fail zonda.doc.malformed(.Data, "missing field `url_template`") }
+    let .Some(iv) = interval_ms else { fail zonda.doc.malformed(.Data, "missing field `interval_ms`") }
+    let .Some(ma) = max_attempts else { fail zonda.doc.malformed(.Data, "missing field `max_attempts`") }
+    let .Some(sp) = status_path else { fail zonda.doc.malformed(.Data, "missing field `status_path`") }
+    let .Some(sv) = succeeded_values else { fail zonda.doc.malformed(.Data, "missing field `succeeded_values`") }
+    let .Some(fv) = failed_values else { fail zonda.doc.malformed(.Data, "missing field `failed_values`") }
+    HttpPollSpec {
+        url_template: ut,
+        method,
+        headers,
+        interval_ms: iv,
+        max_attempts: ma,
+        status_path: sp,
+        progress_path,
+        succeeded_values: sv,
+        failed_values: fv,
+        error_path,
+    }
+}
+
+priv fn read_result_spec(mut r: zonda.doc.JsonReader) -> HttpResultSpec fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let result_url_path: Option<str> = .None
+    let result_base64_path: Option<str> = .None
+    let output_extension: Option<str> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "result_url_path" => result_url_path = read_opt_str(mut r)?,
+            "result_base64_path" => result_base64_path = read_opt_str(mut r)?,
+            "output_extension" => output_extension = .Some(r.read_str()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(ext) = output_extension else { fail zonda.doc.malformed(.Data, "missing field `output_extension`") }
+    HttpResultSpec {
+        result_url_path,
+        result_base64_path,
+        output_extension: ext,
+    }
+}
+
+priv fn read_provenance_ext(
+    mut r: zonda.doc.JsonReader,
+) -> MediaProvenanceExt fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let schema_version: Option<u32> = .None
+    let entries: Map<str, MediaProvenanceEntry> = Map.new()
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "schema_version" => schema_version = .Some(r.read_u32()?),
+            "entries" => {
+                r.begin_object()?
+                let ef = true
+                while r.next_key(ef)? is .Some(ek) {
+                    ef = false
+                    let ev = read_provenance_entry(mut r)?
+                    entries.insert(move ek, move ev)
+                }
+            },
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(sv) = schema_version else { fail zonda.doc.malformed(.Data, "missing field `schema_version`") }
+    MediaProvenanceExt { schema_version: sv, entries }
+}
+
+priv fn read_provenance_entry(
+    mut r: zonda.doc.JsonReader,
+) -> MediaProvenanceEntry fails { zonda.doc.DocError } {
+    r.begin_object()?
+    let asset_id: Option<str> = .None
+    let relative_path: Option<str> = .None
+    let tool_id: Option<str> = .None
+    let tool_kind: Option<MediaToolKind> = .None
+    let backend_kind: Option<MediaToolBackendKind> = .None
+    let created_at: Option<str> = .None
+    let sanitized_params: Map<str, std.json.Value> = Map.new()
+    let asset_sha256: Option<str> = .None
+    let seen: Set<str> = Set.new()
+
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        if !seen.insert(key.clone()) {
+            fail zonda.doc.malformed(.Data, "duplicate field `$key`")
+        }
+        match key {
+            "asset_id" => asset_id = .Some(r.read_str()?),
+            "relative_path" => relative_path = .Some(r.read_str()?),
+            "tool_id" => tool_id = .Some(r.read_str()?),
+            "tool_kind" => {
+                let s = r.read_str()?
+                let .Some(k) = MediaToolKind.from_str(s) else {
+                    fail zonda.doc.malformed(.Data, "unknown MediaToolKind `$s`")
+                }
+                tool_kind = .Some(k)
+            },
+            "backend_kind" => {
+                let s = r.read_str()?
+                let .Some(k) = MediaToolBackendKind.from_str(s) else {
+                    fail zonda.doc.malformed(.Data, "unknown MediaToolBackendKind `$s`")
+                }
+                backend_kind = .Some(k)
+            },
+            "created_at" => created_at = .Some(r.read_str()?),
+            "sanitized_params" => {
+                r.begin_object()?
+                let pf = true
+                while r.next_key(pf)? is .Some(pk) {
+                    pf = false
+                    let pv = read_json_value(mut r)?
+                    sanitized_params.insert(move pk, move pv)
+                }
+            },
+            "asset_sha256" => asset_sha256 = .Some(r.read_str()?),
+            _ => fail zonda.doc.malformed(.Data, "unknown field `$key`"),
+        }
+    }
+    let .Some(aid) = asset_id else { fail zonda.doc.malformed(.Data, "missing field `asset_id`") }
+    let .Some(rp) = relative_path else { fail zonda.doc.malformed(.Data, "missing field `relative_path`") }
+    let .Some(tid) = tool_id else { fail zonda.doc.malformed(.Data, "missing field `tool_id`") }
+    let .Some(tk) = tool_kind else { fail zonda.doc.malformed(.Data, "missing field `tool_kind`") }
+    let .Some(bk) = backend_kind else { fail zonda.doc.malformed(.Data, "missing field `backend_kind`") }
+    let .Some(ca) = created_at else { fail zonda.doc.malformed(.Data, "missing field `created_at`") }
+    let .Some(sha) = asset_sha256 else { fail zonda.doc.malformed(.Data, "missing field `asset_sha256`") }
+    MediaProvenanceEntry {
+        asset_id: aid,
+        relative_path: rp,
+        tool_id: tid,
+        tool_kind: tk,
+        backend_kind: bk,
+        created_at: ca,
+        sanitized_params,
+        asset_sha256: sha,
+    }
+}
