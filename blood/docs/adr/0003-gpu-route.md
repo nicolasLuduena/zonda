@@ -9,21 +9,31 @@ The canvas must show what Zonda's renderer draws, every refresh, without a trip 
 
 ## Decision
 
-The window owns the device and lends it. The host gains two calls (`vendor/blood/pkg/ui/linux/ui_linux.h`):
+The window owns the device and lends it. `ui` gains two calls for Linux windows (`vendor/blood/pkg/ui/window/linux_gpu.blood`):
 
-    uint64_t blood_linux_lend_gpu(uint64_t host, void **device, void **queue);
-    uint64_t blood_linux_show_texture(uint64_t host, uint64_t slot, void *view);
+    window.lend_gpu() -> Option<ui.LentGpu>          // { id, device, queue }
+    window.show_texture(slot, texture) -> bool       // a WGPUTexture, not a view
+
+`show_texture` is all a slot needs: nothing has to be uploaded to it first.
 
 - **Renderer.** It takes a device and a queue as parameters and never asks where they came from. It calls wgpu straight from Blood, with no C of ours.
-- **Device changes.** `lend_gpu` answers a number that is never reused, the same job as Rust's `DeviceKey`. A new number means: rebuild everything.
+- **Device changes.** `LentGpu.id` is never reused, the same job as Rust's `DeviceKey`. A new one means: rebuild everything.
+- **A lost device.** Ask `lend_gpu` before drawing each frame. Once the host knows that the device is gone, `lend_gpu` answers `.None`, uploads and `show_texture` answer `false`, and `present` answers 0 without submitting. The host does not make a new device: the app saves its state, closes the window and opens another, which has its own device.
+- **A bad image.** The host refuses it, answers `false` and keeps what the slot showed. That covers a texture that is too large, from another window, of the wrong kind or already destroyed. If the app destroys a texture while it is shown, the slot goes blank.
 - **Order.** The renderer submits to the lent queue before `present`; the texture is then in that frame. wgpu inserts the barriers. One texture is enough, and it can be drawn again at any time.
 - **Lifetime.** The host's bind group keeps the texture alive, and wgpu keeps that alive for frames in flight. To resize, make a new texture, show it, and drop the old one at once.
-- **Format.** Any filterable 2D format, premultiplied and sRGB-encoded, as `srgb_blend = true` gives. `Bgra8Unorm` and `Rgba16Float` are both tested.
+- **Format.** Any filterable 2D format, premultiplied and sRGB-encoded, as `srgb_blend = true` gives. `Bgra8Unorm` and `Rgba16Float` are both tested. The `*Srgb` formats are refused: sampling one decodes it, and the host's shader would decode it again.
+- **Large video.** The device takes at most 8,192 pixels a side. The media layer scales a larger video down while decoding, before the upload (8K, 7,680 wide, fits). The host only refuses it, as `zonda-render` does.
+- **Hidden windows.** A window that draws nothing submits nothing, so its uploads would wait in memory without end. The host submits them every 32 MB.
 - **Sharpness.** Size the image from `Window.pixel_size` so that one texel is one device pixel.
 
 ## Evidence
 
 `apps/gpu_route` draws the unmodified `shape.wgsl` this way. Its texture has the same bytes as `zonda-render`'s at three sizes in both formats, and `Bgra8Unorm` reaches the screen unchanged. A run of 1,000 frames makes one device, two submits per frame, and no readback.
+
+- `apps/gpu_route/parity/run` repeats the comparison with `zonda-render`. It needs the Rust toolchain.
+- `tools/blood test gpu_route` runs `host_test.c`, which makes each bad call above in a process of its own, with no window.
+- After 200, 400 and 600 frames of 1080p video sent to a window that draws nothing, the process holds 228 MB each time. Before the 32 MB rule it held 867, 1,380 and 2,022 MB.
 
 ## Rejected
 
@@ -34,8 +44,9 @@ The window owns the device and lends it. The host gains two calls (`vendor/blood
 
 ## Consequences
 
-- Each window has its own device, so two windows cannot share textures.
+- Each window has its own device, so two windows cannot share textures. They do share one `WGPUInstance`, which is what lets the host refuse the other's texture. A texture from an instance the app made itself still ends the program.
 - `ui` blends in linear light and the Rust UI in sRGB. An opaque canvas matches exactly; a see-through one will differ at its translucent pixels.
 - The device has wgpu's default limits: textures up to 8,192 pixels a side, and no optional features.
-- The host does not recover from a lost device, and neither does this route.
+- A real GPU loss can still end the program. wgpu-native v29 aborts when a submit, a poll or an acquire is the first call to notice it. The host asks just before each submit, which leaves a small gap, and the renderer's own submits have the same one. Closing the gap needs a change in wgpu-native. The tests lose the device on purpose, with `wgpuDeviceDestroy`; no real driver reset was tried.
+- A lost device is leaked when its window closes, because releasing it would abort too.
 - This is Linux only. macOS has its own call upstream; Windows has none.
