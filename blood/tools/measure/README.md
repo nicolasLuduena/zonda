@@ -14,6 +14,8 @@ Is it right, is it fast, and is the sound with the picture? Every tool explains 
 | `make-media DIR` | Makes the test clips. They stay out of git |
 | `offer` | Hands one file to another machine |
 
+`bench` and `sync` take `--film N`: the same clips as a composition of N video tracks, played by `player.Film` as the app does, with every picture drawn by `render`.
+
 A file of spans says `duration T`, then `span TIMELINE_IN DURATION SOURCE_IN PATH` for each clip, all in ticks (705,600,000 per second).
 
 They need FFmpeg, PipeWire, WirePlumber, Python 3, a C compiler and weston. If weston is not installed, unpack its package into a folder and set `ZONDA_WESTON` to that.

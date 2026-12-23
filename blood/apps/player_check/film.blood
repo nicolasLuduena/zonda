@@ -1,0 +1,121 @@
+/// The spans as a composition, played by `player.Film` as the app does. Takes the same scripts and logs the
+/// same lines as the player, so that `tools/measure` can judge both.
+namespace player_check
+
+/// The clips on `layers` tracks. The lowest fills the frame, the others lie on it at half its size, half
+/// seen through. Each has its sound.
+fn as_project(spans: Vec<player.Span>, duration: zonda.time.Ticks, layers: u64) -> zonda.doc.Project fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let p = zonda.doc.Project.new("Spans", "2026-12-15T00:00:00Z")?
+    let tracks: Vec<zonda.doc.Track> = []
+    for n in 0..layers {
+        let clips: Vec<zonda.doc.Clip> = []
+        for i in 0..spans.len() {
+            let place = zonda.doc.Transform2D { x: 960.0f32, y: 540.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 }
+            if n > 0 { place = zonda.doc.Transform2D { x: 480.0f32 * n.to_f32(), y: 400.0f32, scale_x: 0.5f32, scale_y: 0.5f32, rotation_deg: 0.0f32 } }
+            clips.push(zonda.doc.Clip {
+                id: "clip-$n-$i", name: "clip", media_id: "media-$i", timeline_in: spans[i].timeline_in, duration: spans[i].duration, source_in: spans[i].source_in
+                playback_rate: zonda.time.Rational.new(1, 1)?, opacity: if n > 0 { 0.5f32 } else { 1.0f32 }, transform: place
+            })
+        }
+        tracks.push(zonda.doc.Track { id: "track-$n", name: "track", kind: .Video, visible: true, clips })
+    }
+    for i in 0..spans.len() {
+        p.media.insert("media-$i", zonda.doc.SmartMedia {
+            id: "media-$i", kind: .Video, storage: .PathReference, asset_path: spans[i].path.clone(), sha256: zonda.doc.sha256_bytes("")
+            size_bytes: 1, width: 1920, height: 1080, duration: .None
+        })
+    }
+    p.compositions.insert("film", zonda.doc.Composition {
+        id: "film", name: "film"
+        body: .Timed { timeline: zonda.doc.Timeline {
+            width: 1920, height: 1080, background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255), frame_rate: zonda.time.FrameRate.new(60, 1)?, duration, tracks
+        } }
+    })
+    p
+}
+
+/// As `show`, for a film.
+fn show_film(o: Options, timeline: Timeline, sound: player.Sound, steps: Vec<Step>) -> u8
+    needs {
+        ui.WindowHost, player.Media, std.sys.Stdio, std.sys.Fs, std.sys.Clock
+        ui.LinuxGpu, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, std.Unsafe
+    } fails { zonda.doc.DocError, zonda.time.TimeError } {
+    let project = as_project(timeline.spans, timeline.duration, o.film)?
+    let sh = ui.Window.open(W, H, "player_check", ui.tokens.Theme.Dark, if o.offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} })
+    if !sh.is_open() { std.sys.Stdio.eprintln("player_check: no window"); return 1 }
+    defer sh.close()
+    let f = player.Film.open(project, "/", "film", SLOT, sound, false)?
+    defer f.close(mut sh)
+    f.play()
+    let app = App { length: timeline.duration.value }
+    let w = ui.Scene.open<Msg>(64, W, H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText { advance: 8.5 }
+    let bench = Bench {}
+    let began = ui.WindowHost.now_ns()
+    let deadline = began
+    let next: u64 = 0
+    let started: Option<u64> = .None
+    let logged: Option<(u64, i64)> = .None
+    let any = false
+    if o.offscreen { let _ = sh.post_event(ui.engine.EV_FOCUS, 0u32, 1, 0) }
+    loop {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        if !sh.poll_inputs(if app.playing || o.offscreen { 0 } else { 8 }, mut into, mut w, mut app, text) { break }
+        if std.mem.replace(mut app.want_play, .None) is .Some(on) { if on { f.play() } else { f.pause() } }
+        let going = true
+        while going && next < steps.len() && ui.WindowHost.now_ns() >= began + steps[next].at_ns {
+            let called = ui.WindowHost.now_ns()
+            match steps[next].act {
+                .Play => { f.play(); app.playing = true }
+                .Pause => { f.pause(); app.playing = false }
+                .Quit => going = false
+                .Seek { to } => f.seek(to)
+                .Spans { spans, at } => {
+                    project = as_project(spans, timeline.duration, o.film)?
+                    f.edit(project)?
+                    f.seek(at)
+                }
+            }
+            std.sys.Stdio.eprintln("call ${called} ${ui.WindowHost.now_ns() - called} ${steps[next].line}")
+            next += 1
+            any = false
+        }
+        if !going { break }
+        if o.offscreen {
+            deadline += REFRESH_NS
+            std.sys.Clock.sleep(std.time.nanos(deadline - std.num.min(deadline, ui.WindowHost.now_ns())))
+        }
+        let t0 = ui.WindowHost.now_ns()
+        w.input(mut app, ui.Input.Tick { now_ns: t0 })
+        let before = f.base
+        let uploads = f.stats().uploads
+        let drew = f.pump(project, player.FilmView.whole(W.to_u32(), (W * 9.0 / 16.0).to_u32()), mut sh, t0 + (if o.offscreen { 0 } else { REFRESH_NS * 2 }), REFRESH_NS)
+        if f.fault() is .Some(why) { std.sys.Stdio.eprintln("player_check: $why"); return 1 }
+        if o.log && drew && (!any || f.base != logged) {
+            let what = if f.base is .Some((clip, at)) { "${clip} ${at}" } else { "gap" }
+            std.sys.Stdio.eprintln("picture ${f.shown_ns} ${f.at % timeline.duration.value} $what")
+            logged = f.base
+            any = true
+        }
+        if o.log && f.started_ns != started && f.started_ns is .Some(ns) {
+            std.sys.Stdio.eprintln("start ${ns} ${f.position().value}${if f.has_sound() { "" } else { " silent" }}")
+        }
+        started = f.started_ns
+        app.sound = f.has_sound()
+        app.at = f.position().value
+        if drew || app.playing { w.invalidate() }
+        let t_drawn = ui.WindowHost.now_ns()
+        let kind = w.step(app, mut sh, text)
+        if kind is ui.engine.FrameKind.Idle { continue }
+        let t1 = ui.WindowHost.now_ns()
+        let gpu_us = sh.present(mut w, kind, app.playing)
+        if gpu_us == 0 || o.bench == 0 || f.started_ns is .None { continue }
+        let cut = if before is .Some(a) && f.base is .Some(b) { a.0 != b.0 } else { false }
+        // The film draws and uploads in one go: that is what counts as "upload" here.
+        bench.frame(if o.offscreen { t0 } else { ui.WindowHost.now_ns() }, (t1 - t0) + gpu_us * 1000, if f.stats().uploads > uploads { t_drawn - t0 } else { 0 }, f.at, cut, f.stats().late)
+        if bench.frames == WARMUP + o.bench { bench.report(f.stats().late, f.has_sound()); break }
+    }
+    if o.shot != "" { say(if sh.screenshot(o.shot) { "saved ${o.shot}" } else { "screenshot failed" }) }
+    0
+}
