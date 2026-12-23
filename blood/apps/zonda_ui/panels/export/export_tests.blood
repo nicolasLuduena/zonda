@@ -1,0 +1,949 @@
+/// Translated `acceptance_export_drawer` (without PDF #212) and `export_drawer_edge_cases`
+/// (including saved-PDF-opens-on-PNG-and-keeps-setting) for `zonda_ui.panels.export`.
+namespace zonda_ui.panels.export
+
+priv const MIXED_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Export Studio","created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+     "compositions":{
+       "comp-hero":{"id":"comp-hero","name":"Hero Graphic","body":{"kind":"static","pages":[{"id":"page-1","name":"Slide 1","width":128,"height":96,"background":{"r":0.08,"g":0.12,"b":0.25,"a":1.0},"layers":[]}]}},
+       "comp-reel":{"id":"comp-reel","name":"Launch Reel","body":{"kind":"timed","timeline":{"width":128,"height":96,"background":{"r":0.05,"g":0.06,"b":0.09,"a":1.0},"frame_rate":{"num":30,"den":1},"duration":352800000,"tracks":[]}}}},
+     "deliverables":{
+       "deliv-hero":{"id":"deliv-hero","name":"Hero Still","composition_id":"comp-hero","format":"png","width":128,"height":96},
+       "deliv-reel":{"id":"deliv-reel","name":"Launch Reel","composition_id":"comp-reel","format":"mp4","width":128,"height":96}}}
+    """
+
+priv const SAVED_PDF_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Print Deck","created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+     "compositions":{
+       "comp-deck":{"id":"comp-deck","name":"Deck","body":{"kind":"static","pages":[{"id":"page-1","name":"Slide 1","width":128,"height":96,"background":{"r":0.1,"g":0.1,"b":0.1,"a":1.0},"layers":[]}]}}},
+     "deliverables":{
+       "deliv-pdf":{"id":"deliv-pdf","name":"Legacy Print PDF","composition_id":"comp-deck","format":"pdf","width":128,"height":96}}}
+    """
+
+priv const EMPTY_DELIV_PROJECT_JSON: str = """
+    {"schema_version":1,"title":"Empty Studio","created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z",
+     "compositions":{},
+     "deliverables":{}}
+    """
+
+priv const PROJ_DIR: str = "/projects/ExportStudio"
+
+priv fn make_mirror(dir: str, json: str) -> zonda_ui.Mirror fails { zonda.doc.DocError } {
+    zonda_ui.Mirror {
+        project_dir: dir.clone()
+        revision: 3
+        can_undo: true
+        project: zonda.doc.Project.from_json_str(json)?
+        project_json: json.clone()
+    }
+}
+
+priv fn make_picture(move m: Option<zonda_ui.Mirror>, dir: str, title: str) -> zonda_ui.Picture {
+    zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: dir.clone(), title: title.clone() }]
+        mirror: move m
+        ws_live: true
+        commands_json: ""
+        enabled_commands: ["edit.undo"]
+    }
+}
+
+priv fn open_stage(launch: zonda_ui.LaunchConfig, move m: Option<zonda_ui.Mirror>, dir: str, title: str) -> probe.Stage<zonda_ui.Shell, zonda_ui.Msg>
+    fails { zonda.i18n.Error } {
+    let s = probe.Stage.open(zonda_ui.Shell.new(launch, true)?, zonda_ui.WINDOW_W, zonda_ui.WINDOW_H)
+    s.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: make_picture(move m, dir, title) })
+    s.scene.invalidate()
+    s.pass(0.1)
+    s
+}
+
+priv fn collect_tree_texts(t: probe.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in t.elements {
+        if e.text is .Some(v) && v != "" { out.push(v.clone()) }
+        if e.label is .Some(v) && v != "" { out.push(v.clone()) }
+        if e.help is .Some(v) && v != "" { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn sample_job(
+    job_id: str,
+    project_dir: str,
+    deliverable_id: str,
+    format: zonda.doc.ExportFormat,
+    progress: ExportJobProgress,
+    output_paths: Vec<str>,
+) -> ExportJobRecord {
+    ExportJobRecord {
+        job_id: job_id.clone()
+        project_dir: project_dir.clone()
+        deliverable_id: deliverable_id.clone()
+        deliverable_name: "Name $deliverable_id"
+        composition_id: "comp-1"
+        format
+        progress: progress.clone()
+        output_paths: output_paths.clone()
+        created_at: "2026-12-16T00:00:00Z"
+        updated_at: "2026-12-16T00:00:01Z"
+    }
+}
+
+priv fn contains_bidi_isolate(s: str) -> bool {
+    for ch in s.chars() {
+        if ch == 0x2068u32 || ch == 0x2069u32 { return true }
+    }
+    false
+}
+
+priv fn prog_queued(total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame: 0, total_frames, state: .Queued, error: .None }
+}
+
+priv fn prog_running(current_frame: u64, total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame, total_frames, state: .Running, error: .None }
+}
+
+priv fn prog_completed(total_frames: u64) -> ExportJobProgress {
+    ExportJobProgress { current_frame: total_frames, total_frames, state: .Completed, error: .None }
+}
+
+priv fn has_active_jobs(s: State) -> bool {
+    for j in s.jobs {
+        if !j.progress.is_terminal() { return true }
+    }
+    false
+}
+
+priv fn fmt_args_text(k: str, v: str) -> zonda.i18n.Args {
+    let a = zonda.i18n.Args.new()
+    a.text(k, v)
+    a
+}
+
+// ============================================================================
+// 1. acceptance_export_drawer: profiles (no PDF #212) + en/es Fluent i18n
+// ============================================================================
+
+test "export_profiles_and_fluent_i18n_localize_all_export_drawer_copy_in_en_and_es" {
+    let project = zonda.doc.Project.from_json_str(MIXED_PROJECT_JSON)?
+    let .Some(static_comp) = project.compositions.get_view("comp-hero") else { assert false; return }
+    let .Some(timed_comp) = project.compositions.get_view("comp-reel") else { assert false; return }
+
+    assert ExportTargetKind.from_composition_kind(static_comp.body) == .Static
+    assert ExportTargetKind.from_composition_kind(timed_comp.body) == .Timed
+    assert profiles_for_composition(timed_comp.body) == [ExportProfile.Mp4H264Aac]
+    // PDF omitted per #212: static compositions expose PNG, JPG, WebP only.
+    assert profiles_for_composition(static_comp.body) == [ExportProfile.Png, .Jpg, .Webp]
+
+    assert ExportProfile.Mp4H264Aac.format() == .Mp4
+    assert ExportProfile.Png.format() == .Png
+    assert ExportProfile.Jpg.format() == .Jpg
+    assert ExportProfile.Webp.format() == .Webp
+    assert ExportProfile.from_format(.Mp4) == .Some(.Mp4H264Aac)
+    assert ExportProfile.from_format(.Png) == .Some(.Png)
+    assert ExportProfile.from_format(.Jpg) == .Some(.Jpg)
+    assert ExportProfile.from_format(.Webp) == .Some(.Webp)
+    assert ExportProfile.from_format(.Pdf) is .None
+
+    assert ExportProfile.Mp4H264Aac.is_compatible_with(.Timed)
+    assert !ExportProfile.Mp4H264Aac.is_compatible_with(.Static)
+    for static_prof in [ExportProfile.Png, .Jpg, .Webp] {
+        assert static_prof.is_compatible_with(.Static)
+        assert !static_prof.is_compatible_with(.Timed)
+    }
+
+    assert ExportProfile.Mp4H264Aac.element_key() == "export-profile-mp4"
+    assert ExportProfile.Png.element_key() == "export-profile-png"
+    assert ExportProfile.Jpg.element_key() == "export-profile-jpg"
+    assert ExportProfile.Webp.element_key() == "export-profile-webp"
+    assert deliverable_item_key("deliv-hero") == "export-deliverable-item-deliv-hero"
+    assert deliverable_check_key("deliv-hero") == "export-deliverable-check-deliv-hero"
+    assert sanitize_key_segment("9:16") == "9-16"
+    assert sanitize_key_segment("Zonda.Brand..Studio/Ember") == "zonda.brand.studio-ember"
+    assert sanitize_key_segment("...") == "pack"
+
+    // Fluent catalog coverage in en and es (zero bidi isolates, distinct translations).
+    let en_cat = zonda.i18n.bundled()?
+    en_cat.set_locale("en")?
+    let es_cat = zonda.i18n.bundled()?
+    es_cat.set_locale("es")?
+    let empty_args = zonda.i18n.Args.new()
+
+    let required_translated_keys: Vec<str> = [
+        "export-open-button",
+        "export-open-tooltip",
+        "export-drawer-title",
+        "export-drawer-close",
+        "export-deliverables-heading",
+        "export-select-all",
+        "export-no-deliverables",
+        "export-no-project",
+        "export-profile-heading",
+        "export-profile-mp4-desc",
+        "export-profile-png-desc",
+        "export-profile-jpg-desc",
+        "export-profile-webp-desc",
+        "export-start-button",
+        "export-jobs-heading",
+        "export-jobs-empty",
+        export_job_state_key(.Queued),
+        export_job_state_key(.Running),
+        export_job_state_key(.Completed),
+        export_job_state_key(.Failed),
+        export_job_state_key(.Cancelled),
+        "export-cancel-button",
+        "export-reveal-button",
+    ]
+    for key in required_translated_keys {
+        let en = en_cat.format_key(key, empty_args)
+        let es = es_cat.format_key(key, empty_args)
+        assert en.trim() != "" && en != key
+        assert es.trim() != "" && es != key
+        assert !contains_bidi_isolate(en) && !contains_bidi_isolate(es)
+        assert en != es
+    }
+
+    for prof in [ExportProfile.Mp4H264Aac, .Png, .Jpg, .Webp] {
+        let key = prof.label_key()
+        let en = en_cat.format_key(key, empty_args)
+        let es = es_cat.format_key(key, empty_args)
+        assert en.trim() != "" && en != key
+        assert es.trim() != "" && es != key
+        assert !contains_bidi_isolate(en) && !contains_bidi_isolate(es)
+    }
+
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", 2i64)
+    let en_start_n = en_cat.format_key("export-start-selected-button", count_args)
+    let es_start_n = es_cat.format_key("export-start-selected-button", count_args)
+    assert en_start_n.contains("2") && es_start_n.contains("2") && en_start_n != es_start_n
+
+    let prog_args = zonda.i18n.Args.new()
+    prog_args.number("current", 12i64)
+    prog_args.number("total", 30i64)
+    prog_args.number("percent", 40i64)
+    let en_prog = en_cat.format_key("export-job-progress-frames", prog_args)
+    let es_prog = es_cat.format_key("export-job-progress-frames", prog_args)
+    assert en_prog.contains("12") && en_prog.contains("30") && en_prog.contains("40")
+    assert es_prog.contains("12") && es_prog.contains("30") && es_prog.contains("40")
+    assert en_prog != es_prog
+
+    let path_args = fmt_args_text("path", "exports/deliv-hero.png")
+    let en_rev = en_cat.format_key("export-reveal-ready", path_args)
+    let es_rev = es_cat.format_key("export-reveal-ready", path_args)
+    assert en_rev.contains("exports/deliv-hero.png") && es_rev.contains("exports/deliv-hero.png") && en_rev != es_rev
+
+    let reason_args = fmt_args_text("reason", "disk full")
+    let en_rev_err = en_cat.format_key("export-reveal-failed", reason_args)
+    let es_rev_err = es_cat.format_key("export-reveal-failed", reason_args)
+    assert en_rev_err.contains("disk full") && es_rev_err.contains("disk full") && en_rev_err != es_rev_err
+
+    let en_act_err = en_cat.format_key("export-action-failed", reason_args)
+    let es_act_err = es_cat.format_key("export-action-failed", reason_args)
+    assert en_act_err.contains("disk full") && es_act_err.contains("disk full") && en_act_err != es_act_err
+}
+
+// ============================================================================
+// 2. acceptance_export_drawer: path security, drawer state, monotonic jobs
+// ============================================================================
+
+test "export_path_helpers_and_drawer_state_enforce_security_selection_and_monotonic_jobs" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_export_state")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj_dir = std.path.join(td.path(), "drawer-state-proj")
+        let exports_dir = std.path.join(proj_dir, zonda.doc.EXPORTS_DIR_NAME)
+        std.sys.Fs.make_dir_all(exports_dir)?
+        let proj_canon = std.sys.Fs.resolve(proj_dir)?
+        let exports_canon = std.path.join(proj_canon, zonda.doc.EXPORTS_DIR_NAME)
+        let good_file = std.path.join(exports_canon, "deliv-hero.png")
+        std.sys.write_text(good_file, "fake-png-bytes")?
+        std.sys.write_text(std.path.join(proj_canon, "zonda.json"), MIXED_PROJECT_JSON)?
+
+        let outside_file = std.path.join(td.path(), "secret.txt")
+        std.sys.write_text(outside_file, "top-secret")?
+
+        // 1. Deterministic path display helper (no ephemeral tempdir prefix).
+        assert display_export_path_fs(proj_canon, good_file) == .Some("exports/deliv-hero.png")
+        assert display_export_path(proj_canon, good_file) == .Some("exports/deliv-hero.png")
+        assert display_export_path(proj_canon, std.path.join(std.path.join(exports_canon, "nested"), "slide-01.webp")) == .Some("exports/nested/slide-01.webp")
+        assert display_export_path_fs(proj_canon, outside_file) is .None
+        assert display_export_path_fs(proj_canon, "../escape.png") is .None
+        assert display_export_path_fs(proj_canon, std.path.join(proj_canon, "zonda.json")) is .None
+
+        // 2. Strict reveal path validator rejects outside, missing, traversal, and symlink-escaped paths.
+        let validated = validate_reveal_export_path(proj_canon, good_file)
+        assert validated == .Ok(std.sys.Fs.resolve(good_file)?)
+        assert validate_reveal_export_path(proj_canon, outside_file).is_err()
+        assert validate_reveal_export_path(proj_canon, std.path.join(exports_canon, "missing.png")).is_err()
+        assert validate_reveal_export_path(proj_canon, "../escape.png").is_err()
+        assert validate_reveal_export_path(proj_canon, std.path.join(proj_canon, "zonda.json")).is_err()
+
+        let sym_escape = std.path.join(exports_canon, "symlink-secret.png")
+        std.sys.Fs.symlink(outside_file, sym_escape)?
+        assert validate_reveal_export_path(proj_canon, sym_escape).is_err()
+
+        // 3. State sync, multi-deliverable selection, focus, and profile compatibility.
+        let project = zonda.doc.Project.from_json_str(MIXED_PROJECT_JSON)?
+        let state = State {}
+        state.sync_with_project(project, .Some("deliv-hero"))
+        assert state.focused_deliverable_id == .Some("deliv-hero")
+        assert state.is_deliverable_selected("deliv-hero")
+        assert !state.is_deliverable_selected("deliv-reel")
+        assert state.profile_for_deliverable("deliv-hero", project) == .Some(.Png)
+        assert state.profile_for_deliverable("deliv-reel", project) == .Some(.Mp4H264Aac)
+
+        // Profile switching respects CompositionKind strictly (WebP on static, no PDF #212).
+        assert state.set_profile_for_deliverable("deliv-hero", .Webp, project).is_ok()
+        assert state.profile_for_deliverable("deliv-hero", project) == .Some(.Webp)
+        assert state.set_profile_for_deliverable("deliv-hero", .Mp4H264Aac, project).is_err()
+        assert state.profile_for_deliverable("deliv-hero", project) == .Some(.Webp)
+        assert state.set_profile_for_deliverable("deliv-reel", .Png, project).is_err()
+        assert state.set_profile_for_deliverable("unknown-deliv", .Png, project).is_err()
+
+        // Multi-deliverable selection + planned_exports.
+        state.toggle_deliverable_selection("deliv-reel", project)
+        assert state.selected_deliverable_ids() == ["deliv-hero", "deliv-reel"]
+        assert state.planned_exports(project) == [("deliv-hero", ExportProfile.Webp), ("deliv-reel", ExportProfile.Mp4H264Aac)]
+        state.toggle_deliverable_selection("deliv-hero", project)
+        assert state.selected_deliverable_ids() == ["deliv-reel"]
+        state.select_all_deliverables(project)
+        assert state.selected_deliverable_ids() == ["deliv-hero", "deliv-reel"]
+        state.focus_deliverable("deliv-reel", project)
+        assert state.focused_deliverable_id == .Some("deliv-reel")
+
+        // 4. Progress percentage & monotonic bounded ExportJobRecord updates.
+        assert progress_percent(prog_queued(30)) == 0u8
+        assert progress_percent(prog_running(15, 30)) == 50u8
+        assert progress_percent(prog_running(99, 30)) == 100u8
+        assert progress_percent(prog_running(0, 0)) == 0u8
+        assert progress_percent(prog_completed(30)) == 100u8
+        assert progress_percent(prog_completed(0)) == 100u8
+
+        state.upsert_job(sample_job("job-1", proj_canon, "deliv-reel", .Mp4, prog_queued(30), []))
+        assert has_active_jobs(state)
+
+        state.upsert_job(sample_job("job-1", proj_canon, "deliv-reel", .Mp4, prog_running(12, 30), []))
+        assert has_active_jobs(state)
+        assert state.jobs[0].progress.current_frame == 12
+
+        // Stale Queued or backward Running frame must not regress Running(12/30).
+        state.upsert_job(sample_job("job-1", proj_canon, "deliv-reel", .Mp4, prog_queued(30), []))
+        assert state.jobs[0].progress.state == .Running && state.jobs[0].progress.current_frame == 12
+        state.upsert_job(sample_job("job-1", proj_canon, "deliv-reel", .Mp4, prog_running(5, 30), []))
+        assert state.jobs[0].progress.current_frame == 12
+
+        state.upsert_job(sample_job("job-1", proj_canon, "deliv-reel", .Mp4, prog_completed(30), [std.path.join(exports_canon, "deliv-reel.mp4")]))
+        assert !has_active_jobs(state)
+        assert state.jobs[0].progress.state == .Completed
+
+        // Stale Running event must NEVER regress a terminal Completed job.
+        state.upsert_job(sample_job("job-1", proj_canon, "deliv-reel", .Mp4, prog_running(20, 30), []))
+        assert state.jobs[0].progress.state == .Completed
+
+        // Bounded tracked jobs list capped at MAX_TRACKED_EXPORT_JOBS.
+        for i in 0u64..(MAX_TRACKED_EXPORT_JOBS + 20) {
+            state.upsert_job(sample_job("bulk-job-$i", proj_canon, "deliv-hero", .Png, prog_completed(1), []))
+        }
+        assert state.jobs.len() <= MAX_TRACKED_EXPORT_JOBS
+
+        state.set_reveal_outcome(.Some(.Ready("Output ready at exports/deliv-hero.png")))
+        assert state.reveal_outcome() is .Some(r) && r.message() == "Output ready at exports/deliv-hero.png"
+        state.close_drawer()
+        assert !state.open && state.reveal_outcome() is .None
+    }
+}
+
+// ============================================================================
+// 3. export_drawer_edge_cases: symlink exports dir, intermediate symlink, alias
+// ============================================================================
+
+test "validate_reveal_export_path_rejects_symlink_exports_dir_intermediate_symlink_and_unanchored_alias" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_export_edges")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        // Case 1: Symlinked `<project>/exports -> .` rejected (blocks revealing `zonda.json`).
+        let proj_dot = std.path.join(td.path(), "proj-dot")
+        std.sys.Fs.make_dir_all(proj_dot)?
+        std.sys.write_text(std.path.join(proj_dot, "zonda.json"), MIXED_PROJECT_JSON)?
+        let proj_dot_c = std.sys.Fs.resolve(proj_dot)?
+        std.sys.Fs.symlink(proj_dot_c, std.path.join(proj_dot_c, zonda.doc.EXPORTS_DIR_NAME))?
+        let err_dot = validate_reveal_export_path(proj_dot_c, std.path.join(std.path.join(proj_dot_c, zonda.doc.EXPORTS_DIR_NAME), "zonda.json"))
+        assert err_dot is .Err(msg) && msg.contains("symlink")
+
+        // Case 2: Symlinked `<project>/exports -> assets` rejected.
+        let proj_assets = std.path.join(td.path(), "proj-assets")
+        let assets_dir = std.path.join(proj_assets, "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+        std.sys.write_text(std.path.join(assets_dir, "secret.bin"), "secret")?
+        let proj_assets_c = std.sys.Fs.resolve(proj_assets)?
+        std.sys.Fs.symlink(std.path.join(proj_assets_c, "assets"), std.path.join(proj_assets_c, zonda.doc.EXPORTS_DIR_NAME))?
+        let err_assets = validate_reveal_export_path(proj_assets_c, std.path.join(std.path.join(proj_assets_c, zonda.doc.EXPORTS_DIR_NAME), "secret.bin"))
+        assert err_assets is .Err(msg) && msg.contains("symlink")
+
+        // Case 3: Genuine `<project>/exports/sub/hero.png`, intermediate symlink dir, and external alias.
+        let proj_real = std.path.join(td.path(), "proj-real")
+        let real_sub = std.path.join(std.path.join(proj_real, zonda.doc.EXPORTS_DIR_NAME), "sub")
+        std.sys.Fs.make_dir_all(real_sub)?
+        let proj_real_c = std.sys.Fs.resolve(proj_real)?
+        let real_sub_c = std.sys.Fs.resolve(real_sub)?
+        let real_file = std.path.join(real_sub_c, "hero.png")
+        std.sys.write_text(real_file, "pngdata")?
+
+        assert validate_reveal_export_path(proj_real_c, real_file) == .Ok(std.sys.Fs.resolve(real_file)?)
+
+        let inner_link = std.path.join(std.path.join(proj_real_c, zonda.doc.EXPORTS_DIR_NAME), "link_sub")
+        std.sys.Fs.symlink(real_sub_c, inner_link)?
+        let err_inner = validate_reveal_export_path(proj_real_c, std.path.join(inner_link, "hero.png"))
+        assert err_inner is .Err(msg) && msg.contains("symlink")
+
+        let ext_alias = std.path.join(td.path(), "ext_alias")
+        std.sys.Fs.symlink(real_sub_c, ext_alias)?
+        let err_ext = validate_reveal_export_path(proj_real_c, std.path.join(ext_alias, "hero.png"))
+        assert err_ext is .Err(msg) && msg.contains("anchored")
+    }
+}
+
+test "reveal_status_enum_tracks_ready_and_failed_outcomes" {
+    let state = State {}
+    assert state.reveal_outcome() is .None
+
+    state.set_reveal_outcome(.Some(.Ready("exports/hero.png")))
+    assert state.reveal_outcome() is .Some(r) && r.message() == "exports/hero.png" && !r.is_failed()
+
+    state.set_reveal_outcome(.Some(.Failed("symlink rejected")))
+    assert state.reveal_outcome() is .Some(r) && r.message() == "symlink rejected" && r.is_failed()
+}
+
+// ============================================================================
+// 4. Dropped feature #212: saved PDF opens on PNG and keeps saved setting
+// ============================================================================
+
+test "saved_pdf_deliverable_opens_on_png_and_keeps_setting" {
+    let project = zonda.doc.Project.from_json_str(SAVED_PDF_PROJECT_JSON)?
+    assert project.deliverables.get_view("deliv-pdf") is .Some(d) && d.format == .Pdf
+
+    // Unit state: opens cleanly on PNG without touching saved `zonda.json` format.
+    let state = State {}
+    state.sync_with_project(project, .Some("deliv-pdf"))
+    assert state.focused_deliverable_id == .Some("deliv-pdf")
+    assert state.profile_for_deliverable("deliv-pdf", project) == .Some(.Png)
+    assert state.planned_exports(project) == [("deliv-pdf", ExportProfile.Png)]
+    assert project.deliverables.get_view("deliv-pdf") is .Some(d) && d.format == .Pdf
+
+    // Full UI stage: opening Export drawer shows PNG selected, omits PDF, preserves saved `"pdf"`.
+    let m = make_mirror(PROJ_DIR, SAVED_PDF_PROJECT_JSON)?
+    let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-pdf") }, .Some(move m), PROJ_DIR, "Print Deck")?
+    stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+    let t = stage.tree()
+    assert t.warnings == []
+    assert t.find("export-drawer-panel") is .Some(_)
+    assert t.find("export-profile-png") is .Some(png) && png.selected
+    assert t.find("export-profile-jpg") is .Some(_)
+    assert t.find("export-profile-webp") is .Some(_)
+    assert t.find("export-profile-pdf") is .None
+    assert t.find("export-profile-mp4") is .None
+
+    // Switching profile in UI to WebP still leaves the saved project deliverable on `.Pdf`.
+    stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"export-profile-webp\"}]")?
+    let t2 = stage.tree()
+    assert t2.find("export-profile-webp") is .Some(w) && w.selected
+    assert stage.app.desk.mirror is .Some(mir) && mir.project.deliverables.get_view("deliv-pdf") is .Some(d) && d.format == .Pdf
+    assert stage.app.desk.mirror is .Some(mir) && mir.project.to_json_pretty()?.contains("\"format\": \"pdf\"")
+}
+
+// ============================================================================
+// 5. Headless UI flows: profiles, EN & ES i18n, jobs, multipage, cancel, error
+// ============================================================================
+
+test "headless_export_drawer_profiles_es_i18n_and_reveal" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live
+    } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_export_headless_reveal")?
+        defer std.test.TempDir.close_quiet(move td)
+        let proj_raw = std.path.join(td.path(), "ExportStudio")
+        let exports_raw = std.path.join(proj_raw, zonda.doc.EXPORTS_DIR_NAME)
+        std.sys.Fs.make_dir_all(exports_raw)?
+        let proj_dir = std.sys.Fs.resolve(proj_raw)?
+        let exports_dir = std.path.join(proj_dir, zonda.doc.EXPORTS_DIR_NAME)
+        let real_output = std.path.join(exports_dir, "deliv-hero.png")
+        std.sys.write_text(real_output, "fake-png-bytes")?
+
+        let m = make_mirror(proj_dir, MIXED_PROJECT_JSON)?
+        let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(move m), proj_dir, "Export Studio")?
+        // H2: Connecting with an open project fetches `/v1/exports/list` even while the drawer is closed.
+        let saw_initial_list = for e in stage.app.errands {
+            if e.ask is .Call { route: "/v1/exports/list", .. } { break true }
+        } else { false }
+        assert saw_initial_list
+        stage.app.errands.clear()
+
+        // Open drawer -> static deliverable focused -> PNG/JPG/WebP shown, no PDF, no MP4;
+        // entering `.Some(.Export)` also refreshes `/v1/exports/list`.
+        stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+        let saw_open_list = for e in stage.app.errands {
+            if e.ask is .Call { route: "/v1/exports/list", .. } { break true }
+        } else { false }
+        assert saw_open_list
+        stage.app.errands.clear()
+
+        let t_static = stage.tree()
+        assert t_static.warnings == []
+        for key in [
+            "btn-open-export-drawer",
+            "export-drawer-backdrop",
+            "export-drawer-panel",
+            "btn-close-export-drawer",
+            "export-deliverables-section",
+            "export-deliverable-item-deliv-hero",
+            "export-deliverable-check-deliv-hero",
+            "export-deliverable-item-deliv-reel",
+            "export-deliverable-check-deliv-reel",
+            "btn-export-select-all",
+            "export-profile-section",
+            "export-profile-png",
+            "export-profile-jpg",
+            "export-profile-webp",
+            "btn-start-export",
+            "export-jobs-section",
+            "export-jobs-empty-label",
+        ] {
+            assert t_static.find(key) is .Some(_)
+        }
+        assert t_static.find("export-profile-mp4") is .None
+        assert t_static.find("export-profile-pdf") is .None
+
+        // Click timed deliverable -> only MP4 shown.
+        stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"export-deliverable-item-deliv-reel\"}]")?
+        let t_timed = stage.tree()
+        assert t_timed.warnings == []
+        assert t_timed.find("export-profile-mp4") is .Some(_)
+        for forbidden in ["export-profile-png", "export-profile-jpg", "export-profile-webp", "export-profile-pdf"] {
+            assert t_timed.find(forbidden) is .None
+        }
+
+        // Switch back to static, trigger Start Export -> sends mutating POST /v1/exports/start.
+        stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"export-deliverable-item-deliv-hero\", \"hold\": 0.02}, {\"t\": 0.14, \"type\": \"tap\", \"key\": \"export-profile-png\", \"hold\": 0.02}, {\"t\": 0.22, \"type\": \"tap\", \"key\": \"btn-start-export\", \"hold\": 0.02}]")?
+        assert stage.app.errands.len() == 1
+        assert stage.app.errands[0].ask is .Call { route: "/v1/exports/start", edits: true, .. }
+        stage.app.errands.clear()
+
+        // Deliver live WS completion event -> job card, Completed badge, output path, reveal button.
+        let job_json = "{\"job_id\":\"job-hero-1\",\"project_dir\":${zonda_ui.json_text(proj_dir)},\"deliverable_id\":\"deliv-hero\",\"deliverable_name\":\"Hero Still\",\"composition_id\":\"comp-hero\",\"format\":\"png\",\"progress\":{\"current_frame\":1,\"total_frames\":1,\"state\":\"completed\"},\"output_paths\":[${zonda_ui.json_text(real_output)}],\"created_at\":\"2026-12-16T00:00:00Z\",\"updated_at\":\"2026-12-16T00:00:01Z\"}"
+        stage.app.take_in(.Live(.ExportJobEvent { project_dir: proj_dir.clone(), sequence: 1, job_json }))
+        stage.scene.invalidate()
+        stage.pass(0.1)
+
+        // Clicking Reveal emits `Ask.RevealExportPath`, which `Shell.pump` validates on disk via
+        // `validate_reveal_export_path` + `display_export_path_fs` and delivers `.RevealResult`.
+        stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-reveal-export-output-0\"}]")?
+        assert stage.app.errands.len() == 1
+        assert stage.app.errands[0].ask is .RevealExportPath { .. }
+
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "Export Reveal", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer {
+            stage.app.panels.canvas.release_image(mut sh)
+            sh.close()
+        }
+        let orders = std.sync.Channel.new<zonda_ui.Request>(8)
+        defer std.sync.Channel.release(move orders)
+        let news = std.sync.Channel.new<zonda_ui.News>(8)
+        defer std.sync.Channel.release(move news)
+        assert stage.app.pump_host(orders, news, mut sh)
+        stage.scene.invalidate()
+        stage.pass(0.1)
+
+        let t_rev = stage.tree()
+        assert t_rev.warnings == []
+        for key in [
+            "export-jobs-section",
+            "export-job-card-0",
+            "export-job-state-0",
+            "export-job-progress-0",
+            "export-job-bar-0",
+            "export-job-output-path-0",
+            "btn-reveal-export-output-0",
+            "export-reveal-status",
+        ] {
+            assert t_rev.find(key) is .Some(_)
+        }
+        assert stage.app.panels.export.reveal_outcome() is .Some(r) && !r.is_failed()
+        let rev_texts = collect_tree_texts(t_rev)
+        assert rev_texts.contains("Completed")
+        let saw_rel = for s in rev_texts { if s.contains("exports/deliv-hero.png") { break true } } else { false }
+        let leaked_abs = for s in rev_texts { if s.contains(proj_dir) { break true } } else { false }
+        assert saw_rel && !leaked_abs
+
+        // Spanish localization in rendered drawer tree.
+        let m_es = make_mirror(proj_dir, MIXED_PROJECT_JSON)?
+        let stage_es = open_stage(zonda_ui.LaunchConfig { locale: .Some("es"), deliverable: .Some("deliv-hero") }, .Some(move m_es), proj_dir, "Export Studio")?
+        stage_es.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+        let t_es = stage_es.tree()
+        assert t_es.warnings == []
+        let es_texts = collect_tree_texts(t_es)
+        let es_cat = zonda.i18n.bundled()?
+        es_cat.set_locale("es")?
+        let empty_args = zonda.i18n.Args.new()
+        for key in [
+            "export-open-button",
+            "export-drawer-title",
+            "export-deliverables-heading",
+            "export-profile-heading",
+            "export-start-button",
+            "export-jobs-heading",
+        ] {
+            assert es_texts.contains(es_cat.format_key(key, empty_args))
+        }
+    }
+}
+
+test "headless_export_drawer_renders_cancel_error_multipage_outputs_and_modal_isolation" {
+    let m = make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?
+    let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(move m), PROJ_DIR, "Export Studio")?
+    stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+    stage.app.errands.clear()
+
+    // 1. Multi-page static PNG export surfaces BOTH page output paths and BOTH reveal buttons.
+    let multipage_json = """
+        {"job_id":"job-multi","project_dir":"/projects/ExportStudio","deliverable_id":"deliv-hero",
+         "deliverable_name":"Multi-Page PNG","composition_id":"comp-hero","format":"png",
+         "progress":{"current_frame":2,"total_frames":2,"state":"completed"},
+         "output_paths":["/projects/ExportStudio/exports/deliv-hero-page-01.png","/projects/ExportStudio/exports/deliv-hero-page-02.png"],
+         "created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:01Z"}
+        """
+    stage.app.take_in(.Live(.ExportJobEvent { project_dir: PROJ_DIR, sequence: 1, job_json: multipage_json }))
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let t0 = stage.tree()
+    assert t0.warnings == []
+    for key in [
+        "export-job-output-path-0",
+        "btn-reveal-export-output-0",
+        "export-job-output-path-0-1",
+        "btn-reveal-export-output-0-1",
+    ] {
+        assert t0.find(key) is .Some(_)
+    }
+
+    // 2. Failing export renders `export-job-error-0` cleanly with zero warnings.
+    let failed_json = """
+        {"job_id":"job-fail","project_dir":"/projects/ExportStudio","deliverable_id":"deliv-reel",
+         "deliverable_name":"Audio Limit Guard","composition_id":"comp-reel","format":"mp4",
+         "progress":{"current_frame":0,"total_frames":30,"state":"failed","error":"audio mix exceeds frame limit"},
+         "output_paths":[],
+         "created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:02Z"}
+        """
+    stage.app.take_in(.Live(.ExportJobEvent { project_dir: PROJ_DIR, sequence: 2, job_json: failed_json }))
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let t1 = stage.tree()
+    assert t1.warnings == []
+    assert t1.find("export-job-error-0") is .Some(_)
+
+    // 3. Running long MP4 export renders `btn-cancel-export-job-0`; clicking sends `/v1/exports/cancel` with `edits: true`.
+    let running_json = """
+        {"job_id":"job-long","project_dir":"/projects/ExportStudio","deliverable_id":"deliv-reel",
+         "deliverable_name":"Long MP4","composition_id":"comp-reel","format":"mp4",
+         "progress":{"current_frame":5,"total_frames":600,"state":"running"},
+         "output_paths":[],
+         "created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:03Z"}
+        """
+    stage.app.take_in(.Live(.ExportJobEvent { project_dir: PROJ_DIR, sequence: 3, job_json: running_json }))
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let t2 = stage.tree()
+    assert t2.warnings == []
+    assert t2.find("btn-cancel-export-job-0") is .Some(_)
+
+    stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-cancel-export-job-0\"}]")?
+    assert stage.app.errands.len() == 1
+    assert stage.app.errands[0].ask is .Call { route: "/v1/exports/cancel", edits: true, .. }
+    stage.app.errands.clear()
+
+    // 4. After cancellation completes, `btn-cancel-export-job-0` disappears.
+    let cancelled_json = """
+        {"job_id":"job-long","project_dir":"/projects/ExportStudio","deliverable_id":"deliv-reel",
+         "deliverable_name":"Long MP4","composition_id":"comp-reel","format":"mp4",
+         "progress":{"current_frame":5,"total_frames":600,"state":"cancelled"},
+         "output_paths":[],
+         "created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:04Z"}
+        """
+    stage.app.take_in(.Live(.ExportJobEvent { project_dir: PROJ_DIR, sequence: 4, job_json: cancelled_json }))
+    stage.scene.invalidate()
+    stage.pass(0.1)
+    let t3 = stage.tree()
+    assert t3.warnings == []
+    assert t3.find("btn-cancel-export-job-0") is .None
+
+    // 5. Modal isolation: Ctrl+Z does not trigger background Undo while drawer is open; Escape closes it.
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"z\", \"ctrl\": true}]")?
+    assert stage.app.errands.is_empty()
+    stage.play("[{\"t\": 0.05, \"type\": \"key\", \"name\": \"Escape\"}]")?
+    assert stage.app.desk.overlay is .None
+}
+
+test "H1: Shell.pump_host reveal validates real files, rejects missing/symlink/dir/intermediate-symlink, and clears on reopen" {
+    provide {
+        ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live
+    } {
+        let td = std.test.TempDir.new_in("/tmp", "zonda_export_h1_reveal")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let proj_raw = std.path.join(td.path(), "proj-h1")
+        let sub_raw = std.path.join(std.path.join(proj_raw, zonda.doc.EXPORTS_DIR_NAME), "sub")
+        std.sys.Fs.make_dir_all(sub_raw)?
+        let proj_dir = std.sys.Fs.resolve(proj_raw)?
+        let exports_dir = std.path.join(proj_dir, zonda.doc.EXPORTS_DIR_NAME)
+        let sub_dir = std.path.join(exports_dir, "sub")
+
+        let good_file = std.path.join(sub_dir, "hero.png")
+        std.sys.write_text(good_file, "png-bytes")?
+        let missing_file = std.path.join(exports_dir, "missing.png")
+        let outside_file = std.path.join(td.path(), "secret.txt")
+        std.sys.write_text(outside_file, "secret")?
+        let sym_target = std.path.join(exports_dir, "sym-escape.png")
+        std.sys.Fs.symlink(outside_file, sym_target)?
+        let sym_dir = std.path.join(exports_dir, "link_sub")
+        std.sys.Fs.symlink(sub_dir, sym_dir)?
+        let via_sym_dir = std.path.join(sym_dir, "hero.png")
+
+        let m = make_mirror(proj_dir, MIXED_PROJECT_JSON)?
+        let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(move m), proj_dir, "Export Studio")?
+        stage.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+        stage.app.errands.clear()
+
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "H1 Reveal", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer {
+            stage.app.panels.canvas.release_image(mut sh)
+            sh.close()
+        }
+        let orders = std.sync.Channel.new<zonda_ui.Request>(8)
+        defer std.sync.Channel.release(move orders)
+        let news = std.sync.Channel.new<zonda_ui.News>(8)
+        defer std.sync.Channel.release(move news)
+        let cmds = ui.Cmds.new<zonda_ui.Msg>()
+
+        // 1. Real file under `<project>/exports/sub/hero.png` -> Ready with relative display path.
+        stage.app.on(zonda_ui.from_export(.RevealPath(good_file.clone())), mut cmds)
+        assert stage.app.pump_host(orders, news, mut sh)
+        assert stage.app.panels.export.reveal_outcome() is .Some(r1)
+            && !r1.is_failed()
+            && r1.message().contains("exports/sub/hero.png")
+            && !r1.message().contains(proj_dir)
+
+        // 2. Missing file under `<project>/exports/` -> Failed (fail-closed).
+        stage.app.on(zonda_ui.from_export(.RevealPath(missing_file.clone())), mut cmds)
+        assert stage.app.pump_host(orders, news, mut sh)
+        assert stage.app.panels.export.reveal_outcome() is .Some(r2) && r2.is_failed()
+
+        // 3. Non-regular directory under `<project>/exports/` -> Failed.
+        stage.app.on(zonda_ui.from_export(.RevealPath(sub_dir.clone())), mut cmds)
+        assert stage.app.pump_host(orders, news, mut sh)
+        assert stage.app.panels.export.reveal_outcome() is .Some(r3)
+            && r3.is_failed()
+            && r3.message().contains("regular file")
+
+        // 4. Symlink target under `<project>/exports/` -> Failed.
+        stage.app.on(zonda_ui.from_export(.RevealPath(sym_target.clone())), mut cmds)
+        assert stage.app.pump_host(orders, news, mut sh)
+        assert stage.app.panels.export.reveal_outcome() is .Some(r4)
+            && r4.is_failed()
+            && r4.message().contains("symlink")
+
+        // 5. Intermediate symlink directory inside `exports/` -> Failed.
+        stage.app.on(zonda_ui.from_export(.RevealPath(via_sym_dir.clone())), mut cmds)
+        assert stage.app.pump_host(orders, news, mut sh)
+        assert stage.app.panels.export.reveal_outcome() is .Some(r5)
+            && r5.is_failed()
+            && r5.message().contains("symlink")
+
+        // 6. Symlinked `<project>/exports -> .` directory -> Failed.
+        let sym_proj_raw = std.path.join(td.path(), "proj-sym-exports")
+        std.sys.Fs.make_dir_all(sym_proj_raw)?
+        let sym_proj = std.sys.Fs.resolve(sym_proj_raw)?
+        std.sys.write_text(std.path.join(sym_proj, "zonda.json"), MIXED_PROJECT_JSON)?
+        std.sys.Fs.symlink(sym_proj, std.path.join(sym_proj, zonda.doc.EXPORTS_DIR_NAME))?
+        let m_sym = make_mirror(sym_proj, MIXED_PROJECT_JSON)?
+        stage.app.take_in(.Opened(make_picture(.Some(move m_sym), sym_proj, "Sym Exports")))
+        stage.app.errands.clear()
+        stage.app.on(zonda_ui.from_export(.RevealPath(std.path.join(std.path.join(sym_proj, zonda.doc.EXPORTS_DIR_NAME), "zonda.json"))), mut cmds)
+        assert stage.app.pump_host(orders, news, mut sh)
+        assert stage.app.panels.export.reveal_outcome() is .Some(r6)
+            && r6.is_failed()
+            && r6.message().contains("symlink")
+
+        // 7. Closing and reopening Export drawer via OverlayChanged clears stale reveal_status and refreshes list.
+        stage.app.on(zonda_ui.Msg.Escape, mut cmds)
+        assert stage.app.desk.overlay is .None && stage.app.panels.export.reveal_outcome() is .None
+        stage.app.panels.export.set_reveal_outcome(.Some(.Ready("stale")))
+        stage.app.errands.clear()
+        stage.app.on(zonda_ui.Msg.Show(.Export), mut cmds)
+        assert stage.app.desk.overlay == .Some(.Export)
+        assert stage.app.panels.export.reveal_outcome() is .None
+        let refreshed_on_open = for e in stage.app.errands {
+            if e.ask is .Call { route: "/v1/exports/list", .. } { break true }
+        } else { false }
+        assert refreshed_on_open
+    }
+}
+
+test "H2 and L2: unconditional /v1/exports/list refresh and listed_project_dir reset on Err or Refused" {
+    let m1 = make_mirror(PROJ_DIR, MIXED_PROJECT_JSON)?
+    let stage = open_stage(zonda_ui.LaunchConfig { locale: .Some("en"), deliverable: .Some("deliv-hero") }, .Some(move m1), PROJ_DIR, "Export Studio")?
+    assert stage.app.desk.overlay is .None
+
+    // 1. Initial Connected with open project fetches `/v1/exports/list` even while drawer is closed.
+    let list_count_1: u64 = 0
+    for e in stage.app.errands {
+        if e.ask is .Call { route: "/v1/exports/list", .. } { list_count_1 += 1 }
+    }
+    assert list_count_1 == 1
+    assert stage.app.panels.export.listed_project_dir == .Some(PROJ_DIR)
+    stage.app.errands.clear()
+
+    // 2. ProjectChanged while drawer is closed fetches `/v1/exports/list` for the new project.
+    let other_dir = "/projects/SecondStudio"
+    let m2 = make_mirror(other_dir, MIXED_PROJECT_JSON)?
+    stage.app.take_in(.Opened(make_picture(.Some(move m2), other_dir, "Second Studio")))
+    let saw_proj_change_list = for e in stage.app.errands {
+        if e.ask is .Call { route: "/v1/exports/list", project_dir: .Some(p), .. } && p == other_dir { break true }
+    } else { false }
+    assert saw_proj_change_list
+    assert stage.app.panels.export.listed_project_dir == .Some(other_dir.clone())
+    stage.app.errands.clear()
+
+    // 3. EventsMissed while drawer is closed clears listed_project_dir and refreshes `/v1/exports/list`.
+    stage.app.take_in(.Missed)
+    let saw_missed_list = for e in stage.app.errands {
+        if e.ask is .Call { route: "/v1/exports/list", project_dir: .Some(p), .. } && p == other_dir { break true }
+    } else { false }
+    assert saw_missed_list
+    stage.app.errands.clear()
+
+    // 4. L2: TAG_LIST `.Err` clears `listed_project_dir` (and does not set desk.notice while drawer is closed).
+    let out = zonda_ui.Out.new()
+    hear(mut stage.app.panels.export, .Answer { tag: TAG_LIST, result: .Err("daemon busy") }, stage.app.desk, mut out)
+    assert stage.app.panels.export.listed_project_dir is .None
+    assert stage.app.desk.notice is .None
+
+    // Reconnecting now retries `/v1/exports/list` cleanly because `listed_project_dir` was cleared.
+    hear(mut stage.app.panels.export, .Connected, stage.app.desk, mut out)
+    assert stage.app.panels.export.listed_project_dir == .Some(other_dir.clone())
+
+    // 5. L2: TAG_LIST decode `.Err` clears `listed_project_dir`.
+    hear(mut stage.app.panels.export, .Answer { tag: TAG_LIST, result: .Ok("{not-json") }, stage.app.desk, mut out)
+    assert stage.app.panels.export.listed_project_dir is .None
+
+    // 6. L2: TAG_LIST `.Refused` clears `listed_project_dir` so transient refusal retries cleanly.
+    hear(mut stage.app.panels.export, .Connected, stage.app.desk, mut out)
+    assert stage.app.panels.export.listed_project_dir == .Some(other_dir.clone())
+    hear(mut stage.app.panels.export, .Refused { tag: TAG_LIST, project_dir: other_dir.clone() }, stage.app.desk, mut out)
+    assert stage.app.panels.export.listed_project_dir is .None
+}
+
+test "export_drawer_empty_states_and_strict_wire_codecs" {
+    // No project open -> `export-no-project-card`, disabled `btn-start-export`.
+    let stage_none = open_stage(zonda_ui.LaunchConfig { locale: .Some("en") }, .None, PROJ_DIR, "None")?
+    stage_none.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+    let tn = stage_none.tree()
+    assert tn.warnings == []
+    assert tn.find("export-no-project-card") is .Some(_)
+    assert tn.find("btn-start-export") is .Some(b) && b.disabled
+
+    // Open project with zero deliverables -> `export-no-deliverables-card`, disabled `btn-start-export`.
+    let m_empty = make_mirror(PROJ_DIR, EMPTY_DELIV_PROJECT_JSON)?
+    let stage_empty = open_stage(zonda_ui.LaunchConfig { locale: .Some("en") }, .Some(move m_empty), PROJ_DIR, "Empty Studio")?
+    stage_empty.play("[{\"t\": 0.05, \"type\": \"tap\", \"key\": \"btn-open-export-drawer\"}]")?
+    let te = stage_empty.tree()
+    assert te.warnings == []
+    assert te.find("export-no-deliverables-card") is .Some(_)
+    assert te.find("btn-start-export") is .Some(b) && b.disabled
+
+    // Strict JSON wire decoders enforce `deny_unknown_fields` and decode valid envelopes.
+    let list_ok = decode_export_job_list_envelope("{\"project_dir\":\"/p\",\"jobs\":[]}")
+    assert list_ok is .Ok((p, js)) && p == "/p" && js.is_empty()
+    assert decode_export_job_list_envelope("{\"project_dir\":\"/p\",\"jobs\":[],\"extra\":1}").is_err()
+
+    let start_ok = decode_export_job_envelope("""
+        {"project_dir":"/p","job":{"job_id":"j1","project_dir":"/p","deliverable_id":"d1",
+         "deliverable_name":"Hero","composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"state":"queued"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}}
+        """)
+    assert start_ok is .Ok((p, j)) && p == "/p" && j.job_id == "j1" && j.progress.state == .Queued
+
+    let cancel_ok = decode_export_cancel_envelope("""
+        {"project_dir":"/p","job_id":"j1","cancelled":true,"job":{"job_id":"j1","project_dir":"/p",
+         "deliverable_id":"d1","deliverable_name":"Hero","composition_id":"c1","format":"mp4",
+         "progress":{"current_frame":3,"total_frames":30,"state":"cancelled"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:01Z"}}
+        """)
+    assert cancel_ok is .Ok((p, j)) && p == "/p" && j.progress.state == .Cancelled
+    assert decode_export_cancel_envelope("{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"cancelled\":true,\"bogus\":1,\"job\":{}}").is_err()
+
+    // L1: Duplicate-field rejection across all 5 JSON decoders (matching Rust serde).
+    let valid_job = """
+        {"job_id":"j1","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"state":"queued"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """
+    // 1. ExportJobProgress duplicate fields
+    assert decode_export_job_record("""
+        {"job_id":"j1","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"current_frame":1,"total_frames":1,"state":"queued"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """).is_err()
+    assert decode_export_job_record("""
+        {"job_id":"j1","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"total_frames":2,"state":"queued"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """).is_err()
+    assert decode_export_job_record("""
+        {"job_id":"j1","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"state":"queued","state":"running"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """).is_err()
+    assert decode_export_job_record("""
+        {"job_id":"j1","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"state":"failed","error":"a","error":"b"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """).is_err()
+
+    // 2. ExportJobRecord duplicate fields
+    assert decode_export_job_record("""
+        {"job_id":"j1","job_id":"j2","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"state":"queued"},
+         "output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """).is_err()
+    assert decode_export_job_record("""
+        {"job_id":"j1","project_dir":"/p","deliverable_id":"d1","deliverable_name":"Hero",
+         "composition_id":"c1","format":"png",
+         "progress":{"current_frame":0,"total_frames":1,"state":"queued"},
+         "output_paths":[],"output_paths":[],"created_at":"2026-12-16T00:00:00Z","updated_at":"2026-12-16T00:00:00Z"}
+        """).is_err()
+
+    // 3. ExportJobEnvelope duplicate fields
+    assert decode_export_job_envelope("{\"project_dir\":\"/p\",\"project_dir\":\"/q\",\"job\":$valid_job}").is_err()
+    assert decode_export_job_envelope("{\"project_dir\":\"/p\",\"job\":$valid_job,\"job\":$valid_job}").is_err()
+
+    // 4. ExportJobListEnvelope duplicate fields
+    assert decode_export_job_list_envelope("{\"project_dir\":\"/p\",\"project_dir\":\"/q\",\"jobs\":[]}").is_err()
+    assert decode_export_job_list_envelope("{\"project_dir\":\"/p\",\"jobs\":[],\"jobs\":[]}").is_err()
+
+    // 5. ExportCancelEnvelope duplicate fields
+    assert decode_export_cancel_envelope("{\"project_dir\":\"/p\",\"project_dir\":\"/q\",\"job_id\":\"j1\",\"cancelled\":true,\"job\":$valid_job}").is_err()
+    assert decode_export_cancel_envelope("{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"job_id\":\"j2\",\"cancelled\":true,\"job\":$valid_job}").is_err()
+    assert decode_export_cancel_envelope("{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"cancelled\":true,\"cancelled\":false,\"job\":$valid_job}").is_err()
+    assert decode_export_cancel_envelope("{\"project_dir\":\"/p\",\"job_id\":\"j1\",\"cancelled\":true,\"job\":$valid_job,\"job\":$valid_job}").is_err()
+}
