@@ -54,8 +54,6 @@ fn plan_media_start(request: MediaJobStartRequest, folders: PluginFolders, defau
     let project = zonda.doc.load_project_dir(project_dir) ?? return .Pass_on
     if (try zonda.doc.validate_identifier(request.tool_id, "tool_id")).is_err() { return .Pass_on }
     let .Some(tool) = find_media_tool(request.tool_id, config_dir, project_dir, policy) else { return .Pass_on }
-    // Tools behind HTTP run in the Rust daemon. Here is where one that moves over stops passing.
-    if !(tool.backend_kind() is .Subprocess) { return .Pass_on }
     validate_generic_start(tool, request.params, policy)?
     if project.ext.get_view(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) is .Some(record) && record.len() > MAX_LOCAL_PROVENANCE_BYTES { return .Pass_on }
 
@@ -63,7 +61,7 @@ fn plan_media_start(request: MediaJobStartRequest, folders: PluginFolders, defau
         .Some(id) => .Some(input_media_path(project_dir, project, id)?),
         .None => .None,
     }
-    .Start(MediaJobSpec { project_dir, config_dir, tool, params: request.params.clone(), media_id: request.media_id.clone(), media_path })
+    .Start(MediaJobSpec { project_dir, config_dir, tool, params: request.params.clone(), media_id: request.media_id.clone(), media_path, policy })
 }
 
 fn input_media_path(project_dir: str, project: zonda.doc.Project, id: str) -> str needs { std.sys.Fs } fails { JobError } {
@@ -86,7 +84,7 @@ fn work_media_jobs(
     cancels: Vec<std.sync.Atomic<u64>>,
     rust: RustDaemon,
     waker: std.sys.Waker,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
     loop {
         let spec = jobs.recv() ?? return
         let outcome = run_media_job(spec, rust, commit_lock,
@@ -116,7 +114,7 @@ fn job_is_cancelled(cancels: Vec<std.sync.Atomic<u64>>, slot: u64, number: u64) 
 
 /// Runs one job from start to end. `stopped` says whether it was cancelled, `report` gets how far
 /// it is. No secret is in the outcome.
-fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
+fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
     if stopped() { return .Cancelled }
     let loaded = try zonda.secrets.UserSecretStore.load_from_config_dir(spec.config_dir)
     let store = match loaded {
@@ -130,8 +128,7 @@ fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Cha
         // Each kind of tool leaves its artifact at `files.artifact`; the rest is the same for all.
         let ran = match spec.tool.effective_backend() {
             .Subprocess(cfg) => execute_local_job(spec, cfg, store, mut secrets, mut files, stopped, report)?,
-            // [[plan_media_start]] passes these on.
-            .HttpAsync(_) => fail invalid_job("this tool does not run on this computer"),
+            .HttpAsync(cfg) => execute_https_job(spec, cfg, store, mut secrets, mut files, stopped, report)?,
         }
         if !ran || stopped() { JobOutcome.Cancelled } else {
             let max = job_artifact_limit(spec.tool)

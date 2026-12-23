@@ -1,0 +1,266 @@
+// Jobs of providers behind HTTP, with a provider that notes what it was asked. Certificates are
+// tested in `zonda.https_client`, and with the whole daemon in `live_https_jobs.py`.
+namespace zondad
+
+/// Prints its port, then answers by path until the test's process is gone. Every request goes to the file named by its argument.
+const PROVIDER: str = r#"
+import base64, http.server, json, os, struct, sys, threading, time, zlib
+c = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d))
+PNG = b'\x89PNG\r\n\x1a\n' + c(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0)) + c(b'IDAT', zlib.compress((b'\0' + b'\x10\x80\xf0' * 2) * 2)) + c(b'IEND', b'')
+polls = {}
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def say(self, status, body, **headers):
+        if not isinstance(body, bytes): body = (body if isinstance(body, str) else json.dumps(body)).encode()
+        self.send_response(status)
+        for k, v in headers.items(): self.send_header(k, v)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self): self.do('')
+    def do_POST(self): self.do(self.rfile.read(int(self.headers.get('Content-Length', 0))).decode())
+    def do(self, body):
+        auth = self.headers.get('Authorization', '')
+        with open(sys.argv[1], 'a') as f: f.write(json.dumps({'ask': f'{self.command} {self.path}', 'auth': auth, 'type': self.headers.get('Content-Type'), 'body': body}) + '\n')
+        base = f'http://127.0.0.1:{self.server.server_port}'
+        kind = self.path.strip('/')
+        if kind == 'art.png': return self.say(200, PNG)
+        if kind == 'b64': return self.say(200, {'data': 'data:image/png;base64,' + base64.b64encode(PNG).decode()})
+        if kind.startswith('jobs/'):
+            name = kind[5:]
+            polls[name] = n = polls.get(name, 0) + 1
+            if name == 'forever': return self.say(200, {'status': 'run', 'progress': 0.1})
+            if name == 'broken': return self.say(200, {'status': 'bad', 'error': 'no credit for ' + auth})
+            if name == 'mute': return self.say(200, {'status': 'bad'})
+            if name == 'odd': return self.say(200, {'state': 'done'})
+            return self.say(200, {'status': 'run', 'progress': 40} if n == 1 else {'status': 'done', 'url': base + '/art.png'})
+        if kind == 'badid': return self.say(200, {'id': '../../admin'})
+        if kind == 'noid': return self.say(200, {})
+        if kind == 'cut': return self.say(401, 'x' * 500 + auth)
+        if kind == 'json': return self.say(400, {'you': body, 'sent': auth})
+        if kind == 'meta': return self.say(200, {'url': 'http://169.254.169.254/latest/meta-data'})
+        if kind == 'private': return self.say(200, {'url': 'https://10.0.0.1/x.png'})
+        if kind == 'local': return self.say(200, {'url': 'file:///etc/passwd'})
+        if kind == 'big': return self.say(200, {'pad': 'x' * 70000})
+        if kind == 'bigart': return self.say(200, {'data': base64.b64encode(b'x' * 40000).decode()})
+        if kind == 'text': return self.say(200, {'data': base64.b64encode(b'no picture').decode()})
+        if kind == 'empty': return self.say(200, {'data': ''})
+        if kind == 'garbage': return self.say(200, 'it works')
+        if kind == 'deep': return self.say(200, '[' * 100 + ']' * 100)
+        if kind == 'away': return self.say(302, '', Location=base + '/b64')
+        if kind == 'hang': time.sleep(30)
+        self.say(200, {'id': kind})
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+s.daemon_threads = True
+parent = os.getppid()
+def leave_with_parent():
+    while os.getppid() == parent: time.sleep(0.5)
+    os._exit(0)
+threading.Thread(target=leave_with_parent, daemon=True).start()
+print(s.server_port, flush=True)
+s.serve_forever()
+"#
+
+struct Provider { base: str, log: str, root: str, config: str }
+
+/// Everything a test of this file needs: a provider, and a folder with the secret to use there.
+fn start_provider(root: str, secret: str) -> (std.sys.IoChild, Provider) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError, zonda.secrets.SecretError } {
+    let config = std.path.join(root, "config")
+    std.sys.Fs.create_dir_mode(config, 0o700u32)?
+    let secrets = zonda.secrets.UserSecretStore.load_from_config_dir(config)?
+    let _ = secrets.set_secret("JOB_KEY", secret)?
+    let _ = secrets.save_atomic(config)?
+    let script = std.path.join(root, "provider.py")
+    let log = std.path.join(root, "asked")
+    std.sys.Fs.write_atomic(script, std.bytes.of_str(PROVIDER))?
+    std.sys.Fs.write_atomic(log, [])?
+    let cmd = std.sys.command(PYTHON)
+    cmd.args = [script, log.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let said = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !std.bytes.ends_with(said.view_of(), b"\n") && std.sys.Clock.now() < until { let _ = try child.read_stdout_within(mut said, 50_000_000) }
+    let port = "${(said.to_str() ?? "").trim()}"
+    (move child, Provider { base: "http://127.0.0.1:${port}", log, root: root.clone(), config })
+}
+
+/// A tool of the provider: `path` starts a job, and unless `polls` is 0 it asks that often.
+fn provider_tool(p: Provider, path: str, polls: u32) -> zonda.tools.MediaToolManifest {
+    let tool = job_tool(.ImageGen, PYTHON, [])
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Authorization", "Bearer $${secret:JOB_KEY}")
+    let body = std.json.object()
+    body.push("prompt", std.json.Value.Str { value: "{prompt}" })
+    body.push("key", std.json.Value.Str { value: "$${secret:JOB_KEY}" })
+    body.push("size", std.json.Value.Str { value: "{size}" })
+    body.push("absent", std.json.Value.Str { value: "{absent}" })
+    tool.backend = .Some(.HttpAsync(zonda.tools.HttpAsyncBackendConfig {
+        submit: zonda.tools.HttpSubmitSpec { url: "${p.base}/${path}", method: .Post, headers: headers.clone(), body_template: body.finish(), job_id_path: .Some("id") },
+        poll: if polls == 0 { .None } else {
+            .Some(zonda.tools.HttpPollSpec {
+                url_template: "${p.base}/jobs/{job_id}", method: .Get, headers, interval_ms: 10, max_attempts: polls, status_path: "status",
+                progress_path: .Some("progress"), succeeded_values: ["done"], failed_values: ["bad"], error_path: .Some("error"),
+            })
+        },
+        result: zonda.tools.HttpResultSpec { result_url_path: .Some("url"), result_base64_path: .Some("data"), output_extension: "png" },
+        timeout_ms: 10_000, max_response_bytes: 65_536, max_download_bytes: 30_000,
+    }))
+    tool
+}
+
+fn provider_spec(p: Provider, name: str, tool: zonda.tools.MediaToolManifest) -> MediaJobSpec needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError } {
+    let params = text_params([("prompt", "a \"cat\" {size}")])
+    params.insert("size", std.json.Value.Number { value: std.json.Number { text: "512" } })
+    MediaJobSpec { project_dir: job_project(p.root, name)?, config_dir: p.config.clone(), tool: tool.clone(), params, policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests() }
+}
+
+fn set_backend(mut tool: zonda.tools.MediaToolManifest, change: |zonda.tools.HttpAsyncBackendConfig| -> zonda.tools.HttpAsyncBackendConfig) {
+    if tool.backend is .Some(.HttpAsync(cfg)) { tool.backend = .Some(.HttpAsync(change(cfg))) }
+}
+
+test "a provider's picture becomes an asset, whether it is named or sent along" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_https_good_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+
+        let polled = try_spec(provider_spec(p, "polled", provider_tool(p, "good", 5))?, "200 OK", "{\"revision\":3}", || false)?
+        assert polled.outcome is .Succeeded { revision: 3, .. } && polled.assets == 1 && polled.left == 0
+        assert polled.asked.contains("http_async") && !polled.asked.contains(JOB_SECRET)
+        let asked = std.sys.Fs.read_text(p.log)?.trim().split("\n")
+        assert asked.len() == 4
+        // The body keeps types, leaves out what is not there, and reads no placeholder in a value.
+        assert asked[0].contains("\"ask\": \"POST /good\"") && asked[0].contains("application/json") && asked[0].contains("Bearer ${JOB_SECRET}")
+        let body = std.json.Cursor.new(std.bytes.of_str(asked[0])).str_or("body", "")?
+        assert body == "{\"key\":\"${JOB_SECRET}\",\"prompt\":\"a \\\"cat\\\" {size}\",\"size\":512}"
+        assert asked[1].contains("\"GET /jobs/good\"") && asked[1].contains("Bearer") && asked[2].contains("\"GET /jobs/good\"")
+        // Whoever holds the file does not get the key.
+        assert asked[3].contains("\"GET /art.png\"") && !asked[3].contains("Bearer")
+
+        let sent = try_spec(provider_spec(p, "sent", provider_tool(p, "b64", 0))?, "200 OK", "{\"revision\":4}", || false)?
+        assert sent.outcome is .Succeeded { revision: 4, .. } && sent.assets == 1 && sent.left == 0
+    }
+}
+
+test "a provider that misbehaves changes nothing, leaves nothing and tells nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_https_bad_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let cases: Vec<(str, u32, str)> = [
+            ("broken", 3, "transport error: no credit for Bearer [REDACTED]"),
+            ("mute", 3, "transport error: provider reported failed status `bad`"),
+            ("odd", 3, "invalid media tool request: poll response missing string status at poll.status_path"),
+            ("forever", 3, "transport error: HttpAsync polling exceeded maximum attempts (3)"),
+            ("badid", 3, "invalid media tool request: provider returned unsafe remote job_id (allowed characters: [A-Za-z0-9._-])"),
+            ("noid", 3, "invalid media tool request: submit response missing string job_id at submit.job_id_path"),
+            ("noid", 0, "invalid media tool request: provider result missing configured result_url_path / result_base64_path"),
+            ("cut", 0, "HTTP request failed (status 401): ${std.text.repeat("x", 500)}"),
+            ("meta", 0, "plain http:// is forbidden"),
+            ("private", 0, "SSRF"),
+            ("local", 0, "https"),
+            ("big", 0, "request payload exceeds maximum allowed size (65537 bytes > 65536 bytes)"),
+            ("bigart", 0, "request payload exceeds maximum allowed size (40002 bytes > 30000 bytes)"),
+            ("text", 0, "image_gen output is not a valid"),
+            ("empty", 0, "invalid base64 payload"),
+            ("garbage", 0, "malformed JSON payload"),
+            ("deep", 0, "nesting depth"),
+            ("away", 0, "HTTP request failed (status 302): "),
+        ]
+        for (path, polls, expected) in cases {
+            let t = try_spec(provider_spec(p, "${path}-${polls}", provider_tool(p, path, polls))?, "", "", || false)?
+            let .Failed { reason } = t.outcome else { assert path == "failed"; return }
+            if !reason.contains(expected) { assert reason == expected }
+            assert !reason.contains("fake-") && t.assets == 0 && t.left == 0
+        }
+        // Nobody followed the redirect or the addresses.
+        assert !std.sys.Fs.read_text(p.log)?.contains("GET /b64")
+    }
+}
+
+test "a secret that a provider quotes back in its JSON is not shown, whatever its writer escapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        // Python escapes what is not ASCII. A key with a line end can only go in the body.
+        let secret = "fake-\"é/<key>&\nfake-second-line"
+        let td = std.test.TempDir.with_prefix("zondad_https_echo_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), secret)?
+        defer { std.sys.IoChild.abort(move child) }
+        let tool = provider_tool(p, "json", 0)
+        let refused = try_spec(provider_spec(p, "header", tool)?, "", "", || false)?
+        assert refused.outcome == .Failed { reason: "invalid media tool request: resolved HTTP header value contains forbidden CR/LF/NUL characters" }
+        set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| { let c = cfg.clone(); c.submit.headers = Map.new(); c })
+        let t = try_spec(provider_spec(p, "body", tool)?, "", "", || false)?
+        let .Failed { reason } = t.outcome else { assert false; return }
+        assert reason.starts_with("HTTP request failed (status 400): ") && reason.contains("[REDACTED]") && !reason.contains("fake-") && !reason.contains("line")
+    }
+    for (secret, seen) in [("a\"b", "a\\\"b"), ("a/b", "a\\/b"), ("é/b", "\\u00e9\\/b"), ("a<b&c", "a\\u003cb\\u0026c"), ("a\nb", "a\\nb"), ("a\nb", "a\nb"), ("a\"b", "a\\\\\\\"b")] {
+        assert zonda.secrets.redact_secrets_in_text("x ${seen} y", echoed_forms([secret.clone()])) == "x [REDACTED] y"
+    }
+}
+
+test "a job stops within moments when it is cancelled or its time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_https_stop_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        // While it waits for an answer, and between two questions.
+        for (path, polls) in [("hang", 0u32), ("forever", 1_000u32)] {
+            let tool = provider_tool(p, path, polls)
+            set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| {
+                let c = cfg.clone()
+                if c.poll is .Some(poll) { let slow = poll.clone(); slow.interval_ms = 9_000; c.poll = .Some(slow) }
+                c
+            })
+            let begun = std.sys.Clock.now()
+            let t = try_spec(provider_spec(p, path, tool)?, "", "", || std.sys.Clock.now() > begun + 300_000_000)?
+            assert t.outcome == .Cancelled && t.assets == 0 && t.left == 0
+            assert std.sys.Clock.now() - begun < 3_000_000_000
+        }
+        let tool = provider_tool(p, "hang", 0)
+        set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| { let c = cfg.clone(); c.timeout_ms = 300; c })
+        let begun = std.sys.Clock.now()
+        let late = try_spec(provider_spec(p, "late", tool)?, "", "", || false)?
+        assert late.outcome is .Failed { reason } && reason.starts_with("transport error: HTTP request timed out after ")
+        assert std.sys.Clock.now() - begun < 3_000_000_000
+    }
+}
+
+test "a picture goes along inside the body, and only when there is one" {
+    provide { std.sys.Host, std.tasks.PoolTasks, media_import.MediaImportFfi, zonda.https_client.HttpsFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_https_inline_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let (child, p) = start_provider(td.path(), JOB_SECRET)?
+        defer { std.sys.IoChild.abort(move child) }
+        let tool = provider_tool(p, "b64", 0)
+        set_backend(mut tool, |cfg: zonda.tools.HttpAsyncBackendConfig| {
+            let c = cfg.clone()
+            let body = std.json.object()
+            body.push("image", std.json.Value.Str { value: "data:image/png;base64,{input_image_base64}" })
+            c.submit.body_template = body.finish()
+            c
+        })
+        let spec = provider_spec(p, "inline", tool)?
+        let none = try_spec(spec, "", "", || false)?
+        assert none.outcome == .Failed { reason: "invalid media tool request: submit.body_template requires {input_image_base64} but no input image was provided" }
+        let source = std.path.join(td.path(), "source.png")
+        put_text(source, std.text.repeat("abc", 1_000_000))?
+        spec.media_path = .Some(source.clone())
+        let good = try_spec(spec, "200 OK", "{\"revision\":1}", || false)?
+        assert good.outcome is .Succeeded { .. }
+        assert std.sys.Fs.read_text(p.log)?.contains("data:image/png;base64,${std.text.repeat("YWJj", 1_000_000)}")
+        // Its asset record holds the caller's parameters and not the picture.
+        assert !good.asked.contains("YWJjYWJj")
+        put_text(source, "")?
+        assert try_spec(spec, "", "", || false)?.outcome is .Failed { .. }
+    }
+}
+
+test "certificates come from where the environment says, and from nowhere else then" {
+    assert certificates_in("junk\n${CERT_BEGIN}\nAA\n${CERT_END}\n-----BEGIN PRIVATE KEY-----\nBB\n${CERT_BEGIN}\nCC\n${CERT_END}")
+        == "${CERT_BEGIN}\nAA\n${CERT_END}\n${CERT_BEGIN}\nCC\n${CERT_END}\n"
+    assert certificates_in("${CERT_BEGIN}\nhalf") == "" && certificates_in("") == ""
+}

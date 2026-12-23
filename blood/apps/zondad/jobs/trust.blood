@@ -1,0 +1,45 @@
+/// Whom a provider's certificate may be signed by. `SSL_CERT_FILE` and `SSL_CERT_DIR` name other
+/// certificates than the system's, as they do for the Rust daemon, for example those of a company.
+namespace zondad
+
+const MAX_ROOTS_BYTES: u64 = 16 * 1024 * 1024
+const CERT_BEGIN: str = "-----BEGIN CERTIFICATE-----"
+const CERT_END: str = "-----END CERTIFICATE-----"
+
+/// The certificates to trust. When the variables name some, the system's don't count, and it is an
+/// error when none of them can be read.
+fn trusted_roots() -> zonda.https_client.TlsConfig needs { std.sys.Env, std.sys.Fs } fails { JobError } {
+    let paths: Vec<str> = []
+    let named = false
+    if std.sys.Env.var("SSL_CERT_FILE") is .Some(file) { named = true; paths.push(file) }
+    for dir in (std.sys.Env.var("SSL_CERT_DIR") ?? "").split(":") {
+        if dir == "" { continue }
+        named = true
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries { paths.push(std.path.join(dir, entry.name)) }
+    }
+    if !named { return zonda.https_client.TlsConfig.system() }
+    let pem = ""
+    for named_path in paths {
+        // Most entries of such a folder are links, which are followed here.
+        let path = std.sys.Fs.resolve(named_path) ?? continue
+        let stat = std.sys.Fs.stat(path) ?? continue
+        if !(stat.kind is .File) || stat.len > MAX_ROOTS_BYTES - pem.len() { continue }
+        let text = std.sys.Fs.read_text(path) ?? continue
+        pem.push(certificates_in(text))
+    }
+    if pem == "" { fail provider_error("TLS root certificate store is empty: no certificate in SSL_CERT_FILE or SSL_CERT_DIR") }
+    zonda.https_client.TlsConfig.with_custom_ca_pem(pem)
+}
+
+/// Only the certificates of a PEM file, which may also hold keys and comments.
+fn certificates_in(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let start = text.find_from(CERT_BEGIN, at) ?? return out
+        at = (text.find_from(CERT_END, start) ?? return out) + CERT_END.len()
+        out.push(text[start..at])
+        out.push("\n")
+    }
+}

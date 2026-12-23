@@ -869,3 +869,43 @@ test "request validation rejects zero timeout framing headers and raw credential
         assert r_stale is .Cancelled
     }
 }
+
+test "a stopped closure ends a request at once, and an error excerpt shows no part of a secret" {
+    provide { HttpsFfi, std.sys.Host, std.tasks.PoolTasks } {
+        let (child, h) = start_live_tls_server()?
+        defer {
+            child.abort()
+            cleanup_dir_quiet(h.tmp_dir)
+        }
+        let slow = HttpRequest {
+            url: "https://127.0.0.1:${h.port_valid_v4}/slow",
+            timeout_ms: 10_000,
+            max_response_bytes: 4096,
+            policy: zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests(),
+            tls: TlsConfig.with_custom_ca_pem(h.ca_pem),
+        }
+        let begun = std.sys.Clock.now()
+        assert send_bounded_http_request_until(slow, || std.sys.Clock.now() > begun + 60_000_000)? is .Cancelled
+        assert std.sys.Clock.now() - begun < 2_000_000_000
+        assert send_bounded_http_request_until(slow, || true)? is .Cancelled
+        // Stopped a little later each time: the lookup lets go of its thread, whichever ends first.
+        for i in 0u64..32 {
+            let from = std.sys.Clock.now()
+            assert send_bounded_http_request_until(slow, || std.sys.Clock.now() > from + i * 50_000)? is .Cancelled
+        }
+    }
+    let secret = "sk-é-0123456789"
+    let pad = std.text.repeat("x", HTTP_ERROR_EXCERPT_MAX_BYTES - 5)
+    // The limit goes through the secret, and once through one of its characters.
+    assert error_excerpt(std.bytes.of_str("${pad}${secret}"), [secret.clone()]) == pad
+    assert error_excerpt(std.bytes.of_str("xx${pad}${secret}"), [secret.clone()]) == "xx${pad}"
+    assert error_excerpt(std.bytes.of_str("xxx${pad}é"), []).starts_with("xxx${pad}")
+    assert error_excerpt(std.bytes.of_str("no ${secret}"), [secret.clone()]) == "no [REDACTED]"
+}
+
+test "errors read like the Rust daemon's" {
+    assert HttpsError.Timeout { timeout_ms: 5 }.message() == "transport error: HTTP request timed out after 5 ms"
+    assert HttpsError.PayloadTooLarge { actual: 3, max: 2 }.message() == "request payload exceeds maximum allowed size (3 bytes > 2 bytes)"
+    assert HttpsError.HttpStatus { status: 404u16, message: "no" }.message() == "HTTP request failed (status 404): no"
+    assert HttpsError.InvalidUtf8 { detail: "x" }.message() == "invalid UTF-8 in JSON payload: x"
+}
