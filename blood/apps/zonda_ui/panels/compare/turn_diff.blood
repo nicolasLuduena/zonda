@@ -1,0 +1,129 @@
+/// Which chat turn is being compared and how, and where its pictures and the divider go.
+/// Ported from `crates/zonda-ui/src/turn_diff.rs`; the receipt under a turn, from the same file, is in
+/// `panels/chat/turns_view.blood`.
+namespace zonda_ui.panels.compare
+
+pub const VIEWPORT_COMPARE_OVERLAY_KEY: str = "viewport-compare-overlay"
+pub const VIEWPORT_COMPARE_BAR_KEY: str = "viewport-compare-bar"
+pub const VIEWPORT_COMPARE_DIVIDER_KEY: str = "viewport-compare-divider"
+pub const VIEWPORT_COMPARE_TOGGLE_BTN_KEY: str = "viewport-compare-toggle-btn"
+pub const VIEWPORT_COMPARE_EXIT_BTN_KEY: str = "viewport-compare-exit-btn"
+pub const VIEWPORT_COMPARE_MODE_LABEL_KEY: str = "viewport-compare-mode-label"
+
+/// Where the divider starts, and how near it gets to either edge, as parts of the canvas's width.
+pub const DEFAULT_SPLIT_POSITION: f32 = 0.5
+pub const MIN_SPLIT_POSITION: f32 = 0.05
+pub const MAX_SPLIT_POSITION: f32 = 0.95
+
+@derive(Copy, Eq, Show)
+pub enum CompareViewMode { SplitWipe, Before, After }
+
+pub fn CompareViewMode.label_key(m: CompareViewMode) -> str {
+    match m {
+        .SplitWipe => "viewport-compare-split"
+        .Before => "viewport-compare-before"
+        .After => "viewport-compare-after"
+    }
+}
+
+/// The three views follow one another in a circle.
+pub fn CompareViewMode.next(m: CompareViewMode) -> CompareViewMode {
+    match m { .SplitWipe => .Before, .Before => .After, .After => .SplitWipe }
+}
+
+/// One turn being compared.
+@derive(Eq, Show)
+pub struct TurnCompareSession {
+    pub thread_id: str
+    pub turn_id: str
+    pub snapshot_link: zonda.chats.TurnSnapshotLink
+    pub mode: CompareViewMode = .SplitWipe
+    pub split_position: f32 = DEFAULT_SPLIT_POSITION
+    pub loading: bool = true
+    pub error: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct TurnCompareState { priv session: Option<TurnCompareSession> = .None }
+
+pub fn TurnCompareState.is_active(s: TurnCompareState) -> bool { s.session is .Some(_) }
+
+pub fn TurnCompareState.active(s: TurnCompareState) -> Option<TurnCompareSession> { s.session.clone() }
+
+/// Starts over with this turn: split in the middle, its pictures still to come.
+pub fn TurnCompareState.enter(mut s: TurnCompareState, thread_id: str, turn_id: str, link: zonda.chats.TurnSnapshotLink) {
+    s.session = .Some(TurnCompareSession { thread_id: thread_id.clone(), turn_id: turn_id.clone(), snapshot_link: link.clone() })
+}
+
+pub fn TurnCompareState.dismiss(mut s: TurnCompareState) { s.session = .None }
+
+/// A position that is no number changes nothing.
+pub fn TurnCompareState.set_split_position(mut s: TurnCompareState, at: f32) {
+    if !std.f32.is_finite(at) { return }
+    let .Some(one) = s.session.clone() else { return }
+    one.split_position = std.f32.clamp(at, MIN_SPLIT_POSITION, MAX_SPLIT_POSITION)
+    s.session = .Some(one)
+}
+
+pub fn TurnCompareState.set_mode(mut s: TurnCompareState, mode: CompareViewMode) {
+    let .Some(one) = s.session.clone() else { return }
+    one.mode = mode
+    s.session = .Some(one)
+}
+
+/// Goes on to the next view, and says which that is.
+pub fn TurnCompareState.toggle_before_after(mut s: TurnCompareState) -> Option<CompareViewMode> {
+    let .Some(one) = s.session.clone() else { return .None }
+    one.mode = one.mode.next()
+    let now = one.mode
+    s.session = .Some(one)
+    .Some(now)
+}
+
+/// Puts the divider under the pointer, which also brings the split view back. `canvas` is
+/// `[x, y, width, height]`; one without a width changes nothing.
+pub fn TurnCompareState.set_split_from_pointer_x(mut s: TurnCompareState, pointer_x: f32, canvas: [f32; 4]) {
+    let cx = canvas[0]
+    let cw = canvas[2]
+    if !std.f32.is_finite(pointer_x) || !std.f32.is_finite(cx) || !std.f32.is_finite(cw) || cw <= 0.0 { return }
+    s.set_mode(.SplitWipe)
+    s.set_split_position((pointer_x - cx) / cw)
+}
+
+/// Loading again forgets the last error.
+pub fn TurnCompareState.set_loading(mut s: TurnCompareState, loading: bool) {
+    let .Some(one) = s.session.clone() else { return }
+    one.loading = loading
+    if loading { one.error = .None }
+    s.session = .Some(one)
+}
+
+pub fn TurnCompareState.set_error(mut s: TurnCompareState, error: Option<str>) {
+    let .Some(one) = s.session.clone() else { return }
+    one.loading = false
+    one.error = error.clone()
+    s.session = .Some(one)
+}
+
+/// Rectangles are `[x, y, width, height]`, all in the coordinates of the canvas's slot.
+@derive(Copy, Eq, Show)
+pub struct CompareOverlayLayout {
+    pub canvas_rect: [f32; 4]
+    pub divider_x: f32
+    pub before_clip_rect: [f32; 4]
+    pub after_clip_rect: [f32; 4]
+}
+
+/// What is seen of the two pictures. They lie exactly on the canvas, zoomed and moved as it is.
+pub fn compute_compare_overlay_layout(vp: zonda_ui.panels.canvas.CanvasViewportTransform, mode: CompareViewMode, split_position: f32) -> CompareOverlayLayout {
+    let c = vp.fitted_rect
+    let ratio = if std.f32.is_finite(split_position) { std.f32.clamp(split_position, MIN_SPLIT_POSITION, MAX_SPLIT_POSITION) } else { DEFAULT_SPLIT_POSITION }
+    let before_w = match mode { .SplitWipe => c[2] * ratio, .Before => c[2], .After => 0.0 }
+    let divider_x = c[0] + before_w
+    CompareOverlayLayout {
+        canvas_rect: c
+        divider_x
+        before_clip_rect: [c[0], c[1], before_w, c[3]]
+        after_clip_rect: [divider_x, c[1], std.num.max(c[2] - before_w, 0.0), c[3]]
+    }
+}

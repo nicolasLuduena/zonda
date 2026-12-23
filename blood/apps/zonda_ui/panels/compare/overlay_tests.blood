@@ -1,0 +1,176 @@
+/// The two pictures and the divider in a window that can hold pictures, though nobody sees it. The
+/// snapshots are red and green, the live canvas is blue, so a screenshot says which side is which.
+namespace zonda_ui.panels.compare
+
+priv const RED: [u8; 4] = [255, 0, 0, 255]
+priv const GREEN: [u8; 4] = [0, 255, 0, 255]
+
+/// Hands new pictures to the window, draws, and reads what is on it.
+priv fn shot(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>, mut sh: ui.Window, dir: str) -> zonda.picture.RgbaImageBuffer needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError, zonda.picture.PictureError } {
+    let _ = s.app.panels.compare.sync_images(mut sh, s.app.desk)
+    s.scene.invalidate()
+    s.pass(0.05)
+    s.scene.invalidate()
+    let kind = s.scene.step_host(s.app, mut sh)
+    let _ = sh.present(mut s.scene, kind, false)
+    let at = std.path.join(dir, "shot.png")
+    assert sh.screenshot(at)
+    zonda.picture.decode_png_bytes(std.sys.Fs.read(at)?.view_of())?
+}
+
+/// The colour there: 'r', 'g', 'b', or '?' for any other.
+priv fn color_at(p: zonda.picture.RgbaImageBuffer, x: f64, y: f64) -> str {
+    let at = (y.to_u64() * p.width.to_u64() + x.to_u64()) * 4
+    let r = p.pixels[at]
+    let g = p.pixels[at + 1]
+    let b = p.pixels[at + 2]
+    if r > 200 && g < 60 && b < 60 { "r" } else if g > 200 && r < 60 && b < 60 { "g" } else if b > 200 && r < 60 && g < 60 { "b" } else { "?" }
+}
+
+priv fn close_to(a: f64, b: f64) -> bool { std.f64.abs(a - b) < 0.6 }
+
+/// Where the canvas is on the window: the height is the divider's, the width follows from 4:3.
+priv fn canvas_of(mut s: probe.Stage<zonda_ui.Shell, zonda_ui.Msg>) -> [f64; 4] fails { probe.Refused } {
+    let d = s.get(VIEWPORT_COMPARE_DIVIDER_KEY)?.rect
+    let w = d[3] * 4.0 / 3.0
+    [d[0] + 8.0 - w * session(s).split_position.to_f64(), d[1], w, d[3]]
+}
+
+test "the last turn: red from before on the left, the live canvas on the right, and the divider between" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-compare-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "compare", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer { sh.close() }
+        let s = window_at(2)?
+        compare(mut s)
+        // Until the picture is there, all of it is the live canvas.
+        let _ = shot(mut s, mut sh, dir)?
+        assert s.tree().find(VIEWPORT_COMPARE_DIVIDER_KEY) is .None
+        let all = asked(mut s)
+        answer(mut s, all[0].tag, .Ok(page_reply(DIR, 0, 320, 240, png(320, 240, RED)?.view_of())))
+        let split = shot(mut s, mut sh, dir)?
+        assert !s.app.panels.compare.before.image.is_none() && s.app.panels.compare.before.pixels is .None && s.tree().warnings == []
+        let c = canvas_of(mut s)?
+        let overlay = s.get(VIEWPORT_COMPARE_OVERLAY_KEY)?.rect
+        assert std.f64.abs(c[0] + c[2] / 2.0 - overlay[0] - overlay[2] / 2.0) < 1.0 && std.f64.abs(c[2] - overlay[2]) < 1.5
+        let y = c[1] + c[3] / 2.0
+        assert color_at(split, c[0] + 3.0, y) == "r" && color_at(split, c[0] + c[2] * 0.5 - 12.0, y) == "r"
+        assert color_at(split, c[0] + c[2] * 0.5 + 12.0, y) == "b" && color_at(split, c[0] + c[2] - 3.0, y) == "b"
+        assert color_at(split, c[0] + c[2] * 0.5, y) == "?"
+        assert s.get("viewport-compare-before-clip")?.rect[2] - c[2] * 0.5 < 0.6 && s.tree().find("viewport-compare-after-clip") is .None
+
+        // The pointer over the divider, and pulling it.
+        s.play("[{\"type\": \"move\", \"key\": \"viewport-compare-divider\"}]")?
+        assert zonda_ui.cursor(s.app, s.scene) == .ResizeEW
+        s.play("[{\"type\": \"move\", \"key\": \"viewport-compare-mode-label\"}]")?
+        assert zonda_ui.cursor(s.app, s.scene) == .Default
+        s.play("[{\"type\": \"drag\", \"key\": \"viewport-compare-divider\", \"dx\": 81.2, \"dur\": 0.1}]")?
+        assert std.f32.abs(session(s).split_position - 0.7) < 0.01 && s.app.panels.compare.drag_from is .None
+        let wide = shot(mut s, mut sh, dir)?
+        assert color_at(wide, c[0] + c[2] * 0.6, y) == "r" && color_at(wide, c[0] + c[2] * 0.75, y) == "b"
+        s.play("[{\"type\": \"drag\", \"key\": \"viewport-compare-divider\", \"dx\": -900, \"dur\": 0.1}]")?
+        assert session(s).split_position == MIN_SPLIT_POSITION
+
+        // Only before, then only after.
+        s.play("[{\"key\": \"viewport-compare-toggle-btn\"}]")?
+        let before = shot(mut s, mut sh, dir)?
+        assert color_at(before, c[0] + 3.0, y) == "r" && color_at(before, c[0] + c[2] - 3.0, y) == "r" && s.tree().find(VIEWPORT_COMPARE_DIVIDER_KEY) is .None
+        s.play("[{\"key\": \"viewport-compare-toggle-btn\"}]")?
+        let after = shot(mut s, mut sh, dir)?
+        assert color_at(after, c[0] + 3.0, y) == "b" && color_at(after, c[0] + c[2] - 3.0, y) == "b" && s.tree().find("viewport-compare-before-clip") is .None
+
+        // Leaving lets the picture go.
+        s.play("[{\"key\": \"viewport-compare-exit-btn\"}]")?
+        assert is_over(s) && !s.app.panels.compare.before.image.is_none()
+        assert s.app.panels.compare.sync_images(mut sh, s.app.desk) && s.app.panels.compare.before.image.is_none()
+        assert !s.app.panels.compare.sync_images(mut sh, s.app.desk)
+    }
+}
+
+test "an older turn: neither side is the live canvas, and a picture can come as a file" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let made = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-compare-old-${std.sys.Clock.now()}")
+        std.sys.Fs.make_dir_all(std.path.join(made, ".zonda/cache/qa"))?
+        defer { let _ = try std.sys.Fs.remove_tree(made) }
+        let dir = std.sys.Fs.resolve(made)?
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "compare", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        defer { sh.close() }
+        let s = window_at(5)?
+        s.app.take_in(.Opened(picture_of(dir, 5)?))
+        s.app.panels.chat.pane.select_loaded_thread(thread())
+        s.app.errands.clear()
+        compare(mut s)
+        assert s.app.errands.len() == 2
+        let tags: Vec<str> = []
+        for e in s.app.errands { if e.ask is .Call { tag, .. } { tags.push(tag.clone()) } }
+        answer(mut s, tags[0], .Ok(page_reply(dir, 0, 320, 240, png(320, 240, RED)?.view_of())))
+        // Half of it isn't shown.
+        let _ = shot(mut s, mut sh, dir)?
+        assert s.tree().find("viewport-compare-before-clip") is .None && s.tree().find(VIEWPORT_COMPARE_DIVIDER_KEY) is .None
+        let green = png(320, 240, GREEN)?
+        std.sys.Fs.write(std.path.join(dir, ".zonda/cache/qa/after.png"), green)?
+        answer(mut s, tags[1], .Ok(page_reply(dir, 0, 320, 240, green.view_of(), .Some(".zonda/cache/qa/after.png"))))
+        assert session(s).loading && s.app.panels.compare.after.on_disk is .Some(_)
+        let both = shot(mut s, mut sh, dir)?
+        assert !session(s).loading && s.app.panels.compare.after.on_disk is .None
+        let c = canvas_of(mut s)?
+        let y = c[1] + c[3] / 2.0
+        assert color_at(both, c[0] + c[2] * 0.25, y) == "r" && color_at(both, c[0] + c[2] * 0.75, y) == "g"
+
+        // Zoomed and moved, so that the canvas begins outside its slot: the split stays on it.
+        s.app.panels.canvas.zoom = 2.0
+        s.app.panels.canvas.pan_x = 60.0
+        s.app.panels.canvas.pan_y = -300.0
+        let near = shot(mut s, mut sh, dir)?
+        let o = s.get(VIEWPORT_COMPARE_OVERLAY_KEY)?.rect
+        let left = o[0] + o[2] / 2.0 - c[2] + 60.0
+        let top = o[1] + o[3] / 2.0 - c[3] - 300.0
+        assert s.tree().warnings == []
+        assert left < o[0] && top < o[1] && close_to(s.get(VIEWPORT_COMPARE_DIVIDER_KEY)?.rect[0] + 8.0, left + c[2])
+        let bottom = top + 2.0 * c[3]
+        assert color_at(near, left + c[2] - 12.0, bottom - 4.0) == "r" && color_at(near, left + c[2] + 12.0, bottom - 4.0) == "g"
+        assert color_at(near, o[0] + 2.0, bottom - 4.0) == "r" && color_at(near, left + c[2] - 12.0, bottom + 6.0) == "?" && color_at(near, o[0] - 6.0, bottom - 4.0) == "?"
+
+        // A file that isn't what the daemon said it wrote.
+        compare(mut s)
+        compare(mut s)
+        s.app.errands.clear()
+        let .Some((tag, _)) = s.app.panels.compare.before.asked.clone() else { assert false; return }
+        answer(mut s, tag, .Ok(page_reply(dir, 0, 320, 240, png(320, 240, RED)?.view_of(), .Some(".zonda/cache/qa/after.png"))))
+        let _ = shot(mut s, mut sh, dir)?
+        assert session(s).error is .Some(_) && s.app.panels.compare.before.key is .None
+        s.app.panels.compare.release_images(mut sh)
+        assert s.app.panels.compare.before.image.is_none() && s.app.panels.compare.after.image.is_none()
+    }
+}
+
+test "pictures go through the window's own requests and news" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.os.Libc, std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let sh = ui.Window.open(zonda_ui.WINDOW_W, zonda_ui.WINDOW_H, "compare", .Dark, .Headless { scale: .Scale1x })
+        assert sh.is_open()
+        let orders = std.sync.Channel.new<zonda_ui.Request>(64)
+        defer std.sync.Channel.release(move orders)
+        let news = std.sync.Channel.new<zonda_ui.News>(64)
+        defer std.sync.Channel.release(move news)
+        // As with a screen: asks are sent and not waited for.
+        let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { locale: .Some("en") }, false)?
+        defer { shell.panels.compare.release_images(mut sh); sh.close() }
+        let _ = news.send(.Connected { pid: 1u32, port: 2u16, picture: picture_of(DIR, 2)? })
+        assert shell.pump(orders, news, mut sh)
+        while orders.try_recv() is .Ok(_) {}
+        shell.panels.chat.pane.select_loaded_thread(thread())
+        let cmds = ui.Cmds.new<zonda_ui.Msg>()
+        shell.on(zonda_ui.from_chat(.ToggleCompareTurn { thread_id: "t1", turn_id: "turn-1" }), mut cmds)
+        let _ = shell.pump(orders, news, mut sh)
+        let id: u64 = 0
+        while orders.try_recv() is .Ok(r) { if r.order is .Call { route: "/v1/projects/render-frame", body } && (body ?? "").contains("snap-000001") { id = r.id } }
+        assert id != 0
+        let _ = news.send(.Done { id, outcome: .Ok(page_reply(DIR, 0, 320, 240, png(320, 240, RED)?.view_of())) })
+        assert shell.pump(orders, news, mut sh)
+        assert is_resolved(shell.panels.compare, shell.desk) && !shell.panels.compare.before.image.is_none()
+    }
+}
