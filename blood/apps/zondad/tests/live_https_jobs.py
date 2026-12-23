@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Runs jobs of an HTTPS provider in a real Blood zondad with a real Rust zondad behind it.
+"""Runs jobs of an HTTPS provider in a real Blood zondad.
 
-    live_https_jobs.py ZONDAD ZONDAD_RUST
+    live_https_jobs.py ZONDAD
 
 `ZT_LOOPBACK` stays unset, so the daemon has the strict rules that users get. That works without a
 network because the script moves into namespaces of its own (`unshare`), where a public address
 belongs to this computer and a DNS server of ours answers whatever a case needs: a private address,
-another one the second time, or nothing at all. Each case also runs as a typed request, which the
-Rust daemon carries out, so that both can be compared.
+another one the second time, or nothing at all. The cases also run as a typed request for a picture,
+which must end the same way.
 """
 import base64, http.client, json, os, pathlib, socket, ssl, struct, subprocess, sys, tempfile, threading, time, zlib
 
@@ -173,49 +173,45 @@ class Bench:
         (self.plugins / f"{name}.json").write_text(json.dumps({"schema_version": 1, "id": name, "name": name, "version": "1.0.0", "kind": "image_gen", "output_format": "binary_artifact", "backend": backend}))
         return name
 
-    def start(self, name, rust=False):
+    def start(self, name, typed=False):
         where = {"project_dir": self.project, "config_dir": str(self.config)}
-        if rust:
-            self.d.post("/v1/plugins/reload", where)
-            job = self.d.post("/v1/media-jobs/image-gen", where | {"request": {"tool_id": name, "prompt": "p"}})["job"]
-            assert not job["job_id"].startswith("media-job-local-"), job
-            return job["job_id"]
-        job = self.d.post("/v1/media-jobs/start", where | {"tool_id": name, "params": {"prompt": "p"}})["job"]
-        assert job["job_id"].startswith("media-job-local-") and job["backend_kind"] == "http_async", job
+        if typed: job = self.d.post("/v1/media-jobs/image-gen", where | {"request": {"tool_id": name, "prompt": "p"}})["job"]
+        else: job = self.d.post("/v1/media-jobs/start", where | {"tool_id": name, "params": {"prompt": "p"}})["job"]
+        assert job["backend_kind"] == "http_async", job
         return job["job_id"]
 
     def state(self, job): return self.d.post("/v1/media-jobs/get", {"project_dir": self.project, "job_id": job})["job"]["state"]
 
     def ended(self, job): return wait_for(f"{job} to end", 40, lambda: (s := self.state(job))["state"] in ("succeeded", "failed", "cancelled") and s)
 
-    def both(self, name): return self.ended(self.start(name)), self.ended(self.start(name, rust=True))
+    def both(self, name): return self.ended(self.start(name)), self.ended(self.start(name, typed=True))
 
 
 def cases(b, names, provider, listener):
-    ours, theirs = b.both(b.tool("good", "poll", poll=True))
-    check(ours["state"] == theirs["state"] == "succeeded", "a valid certificate on a public address: submit, poll and download work in both", (ours, theirs))
-    made = pathlib.Path(b.project, ours["relative_path"]).read_bytes()
+    plain, typed = b.both(b.tool("good", "poll", poll=True))
+    check(plain["state"] == typed["state"] == "succeeded", "a valid certificate on a public address: submit, poll and download work", (plain, typed))
+    made = pathlib.Path(b.project, plain["relative_path"]).read_bytes()
     check(made == PNG, "the asset is the provider's picture")
     check(set(provider.reached) == {PUBLIC}, "only the address that DNS gave was dialled", provider.reached)
-    # Both daemons send the same: a submit, three questions and a download.
+    # Both send the same: a submit, three questions and a download.
     half = len(provider.heard) // 2
     show = lambda heard: [(line, h.get("Host"), h.get("Authorization"), h.get("Content-Type"), h.get("Content-Length"), body) for line, h, body in heard]
-    check(half == 5 and show(provider.heard[:half]) == show(provider.heard[half:]), "the provider hears the same requests from both", show(provider.heard))
+    check(half == 5 and show(provider.heard[:half]) == show(provider.heard[half:]), "the provider hears the same requests twice", show(provider.heard))
     check(names.asked["good"] == 2 * 4, "each request looks its name up once", names.asked)
     check(provider.heard[4][1].get("Authorization") is None, "the download carries no key")
 
     for name, why in [("expired", "expired"), ("otherhost", "for another name"), ("stranger", "signed by a stranger")]:
         provider.heard.clear()
-        ours, theirs = b.both(b.tool(name, "b64"))
-        check(ours["state"] == theirs["state"] == "failed" and ours["reason"].startswith("transport error: TLS "), f"a certificate that is {why} is refused by both", (ours, theirs))
-        print(f"   blood: {ours['reason']}\n   rust:  {theirs['reason']}")
+        plain, typed = b.both(b.tool(name, "b64"))
+        check(plain == typed and plain["state"] == "failed" and plain["reason"].startswith("transport error: TLS "), f"a certificate that is {why} is refused", (plain, typed))
+        print(f"   {plain['reason']}")
         check(provider.heard == [], "and the provider heard nothing")
 
     provider.reached.clear()
     blocked = "invalid media tool request: resolved endpoint IP address is blocked by SSRF policy"
     for i, address in enumerate(PRIVATE):
-        ours, theirs = b.both(b.tool(f"private{i}", "b64"))
-        check(ours == theirs == {"state": "failed", "reason": blocked}, f"a public name for {address} is refused", (ours, theirs))
+        plain, typed = b.both(b.tool(f"private{i}", "b64"))
+        check(plain == typed == {"state": "failed", "reason": blocked}, f"a public name for {address} is refused", (plain, typed))
     check(b.both(b.tool("mixed", "b64"))[0].get("reason") == blocked, "one private address among public ones is enough")
     check(provider.reached == [], "nobody connected anywhere", provider.reached)
 
@@ -224,9 +220,9 @@ def cases(b, names, provider, listener):
     check(b.ended(b.start("rebind.b64")).get("reason") == blocked and provider.reached == [PUBLIC], "and refused once DNS says something private")
 
     for path in ("tometa", "toprivate"):
-        ours, theirs = b.both(b.tool("good", path))
-        check(ours == theirs and ours["state"] == "failed", f"a result at a private address is refused in the same words ({path})", (ours, theirs))
-        print(f"   {ours['reason']}")
+        plain, typed = b.both(b.tool("good", path))
+        check(plain == typed and plain["state"] == "failed", f"a result at a private address is refused ({path})", (plain, typed))
+        print(f"   {plain['reason']}")
     check(set(provider.reached) == {PUBLIC}, "nobody connected there", provider.reached)
 
     for path in ("cut", "quote"):
@@ -246,9 +242,9 @@ def cases(b, names, provider, listener):
 
 
 def main():
-    program, rust_program = map(os.path.abspath, sys.argv[1:3])
+    program = os.path.abspath(sys.argv[1])
     if os.environ.get("ZONDA_OWN_NAMESPACE") != "1":
-        os.execvpe("unshare", ["unshare", "--map-root-user", "--mount", "--net", sys.executable, __file__, program, rust_program], os.environ | {"ZONDA_OWN_NAMESPACE": "1"})
+        os.execvpe("unshare", ["unshare", "--map-root-user", "--mount", "--net", sys.executable, __file__, program], os.environ | {"ZONDA_OWN_NAMESPACE": "1"})
     with tempfile.TemporaryDirectory(prefix="zonda-live-https-") as tmp:
         root = pathlib.Path(tmp).resolve()
         run("ip", "link", "set", "lo", "up")
@@ -261,7 +257,7 @@ def main():
         config, runtime = root / "config", root / "run"
         (config / "plugins").mkdir(parents=True)
         config.chmod(0o700)
-        env = {"PATH": "/usr/bin", "HOME": tmp, "ZONDA_RUST_DAEMON_BIN": rust_program, "SSL_CERT_FILE": str(root / "trusted.crt")}
+        env = {"PATH": "/usr/bin", "HOME": tmp, "SSL_CERT_FILE": str(root / "trusted.crt")}
         log = open(root / "log", "w+")
         process = subprocess.Popen([program, "--runtime-dir", runtime, "--config-dir", config, "--projects-dir", root / "projects"], env=env, stdout=log, stderr=log)
         try:

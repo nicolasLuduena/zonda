@@ -30,11 +30,10 @@ def running(pid):
 
 
 class Daemon:
-    """Runs from `with` to its end, and is then gone, as is the Rust daemon it started."""
+    """Runs from `with` to its end, and is then gone."""
 
-    def __init__(self, program, rust, folder):
-        """`rust` is the program that a Blood daemon runs, and None when `program` is Rust's own."""
-        self.program, self.rust, self.folder = program, rust, folder
+    def __init__(self, program, folder):
+        self.program, self.folder = program, folder
         self.runtime = os.path.join(folder, "runtime")
         self.config = os.path.join(folder, "config")
         self.projects = os.path.join(folder, "projects")
@@ -45,8 +44,7 @@ class Daemon:
         self.log = open(os.path.join(self.folder, "daemon.log"), "wb")
         self.process = subprocess.Popen(
             [self.program, "--runtime-dir", self.runtime, "--config-dir", self.config, "--projects-dir", self.projects],
-            env={**os.environ, **({"ZONDA_RUST_DAEMON_BIN": self.rust} if self.rust else {})}, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
-        self.child = 0
+            stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
         try:
             until = time.monotonic() + 30
             while True:
@@ -58,10 +56,6 @@ class Daemon:
                     expect(self.process.poll() is None and time.monotonic() < until, "the daemon did not start")
                     time.sleep(0.02)
             self.port, self.token = found["port"], found["token"]
-            if self.rust:
-                with open(os.path.join(self.runtime, "rust", "daemon.json")) as f:
-                    inner = json.load(f)
-                self.child, self.child_token = inner["pid"], inner["token"]
         except BaseException:
             self.stop()
             raise
@@ -71,7 +65,6 @@ class Daemon:
         self.stop()
 
     def stop(self):
-        """Ends exactly the two processes that this object knows."""
         if self.process.poll() is None:
             self.process.send_signal(signal.SIGTERM)
             try:
@@ -79,26 +72,17 @@ class Daemon:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
-        until = time.monotonic() + 5
-        while self.child and running(self.child) and time.monotonic() < until:
-            time.sleep(0.02)
-        if self.child and running(self.child):
-            os.kill(self.child, signal.SIGKILL)
         self.log.close()
 
     def client(self):
-        return Client("127.0.0.1", self.port, self.token)
-
-    def rust_client(self):
-        """Asks the Rust daemon itself, which no client of Zonda does."""
-        return Client("127.0.0.2", self.port, self.child_token)
+        return Client(self.port, self.token)
 
 
 class Client:
     """One HTTP connection."""
 
-    def __init__(self, host, port, token):
-        self.host, self.port, self.token = host, port, token
+    def __init__(self, port, token):
+        self.port, self.token = port, token
         self.connection = None
         # The longest wait for an answer: how long, when it began, and what for.
         self.slowest = (0, 0, "")
@@ -106,7 +90,7 @@ class Client:
     def send(self, path, body):
         headers = {"Host": f"127.0.0.1:{self.port}", "Authorization": f"Bearer {self.token}", "Content-Type": "application/json"}
         if self.connection is None:
-            self.connection = http.client.HTTPConnection(self.host, self.port, timeout=60)
+            self.connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         self.asked = (time.monotonic(), path)
         # A request is never sent twice: the first one may have changed something.
         self.connection.request("POST", path, json.dumps(body), headers)
