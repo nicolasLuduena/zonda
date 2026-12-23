@@ -1,0 +1,120 @@
+#!/bin/bash
+# Plays one script on the Rust and on the Blood editor, without a screen, and lists how their element
+# trees differ. See harness/ui/README.md.
+#
+#   blood/tools/compare-ui scripts/ui-flows/layers-export.json
+#   blood/tools/compare-ui FLOW.json --app studio.main --at 2.8 --place 0.5 --size 1
+#
+#   --app NAME       the Blood program, such as studio.main (an empty window until there is an editor)
+#   --at TIME        when to compare (one second after the script); seconds or mark:NAME[+-S]
+#   --tree-at T1,T2  compare at these times too
+#   --fps N          frames per second (120)
+#   --scale N        pixels per point of the pictures, 1 or 2 (2)
+#   --place PT       how far apart two edges may be (0)
+#   --size PT        how different two widths or heights may be (0)
+#   --opacity N      how different two opacities may be (0)
+#   --accept FILE    differences that are meant to be there (harness/ui/accepted/FLOW.json, if any)
+#   --out DIR        where trees and pictures go
+#   --no-build       use what was built last time
+#   -- ARGS          more arguments for both editors
+#
+# Exit status 0 when nothing differs, 1 when something does, 2 when nothing could be compared.
+set -euo pipefail
+
+blood=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+rust=$(dirname "$blood")
+scratch=${ZONDA_HARNESS_SCRATCH:-$HOME/.cache/zonda/harness}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$scratch/target}
+bin=$scratch/bin
+
+broken() { echo "compare-ui: $*" >&2; exit 2; }
+usage() { sed -n '2,/^set -/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//'; }
+
+script= app= at= tree_at= fps=120 scale=2 place=0 size=0 opacity=0 accept= out= build=1
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h | --help) usage; exit 0 ;;
+        --no-build) build=0; shift; continue ;;
+        --) shift; break ;;
+        --app | --at | --tree-at | --fps | --scale | --place | --size | --opacity | --accept | --out)
+            [ $# -ge 2 ] || broken "$1 needs a value"
+            name=${1#--}
+            printf -v "${name//-/_}" %s "$2"
+            shift 2 ;;
+        -*) broken "$1? See compare-ui --help" ;;
+        *) [ -z "$script" ] || broken "one script at a time"; script=$1; shift ;;
+    esac
+done
+[ -n "$script" ] || { usage >&2; exit 2; }
+[ -f "$script" ] || broken "no script $script"
+flow=$(basename "$script" .json)
+if [ -n "$accept" ]; then
+    [ -f "$accept" ] || broken "no file $accept"
+elif [ -f "$blood/harness/ui/accepted/$flow.json" ]; then
+    accept=$blood/harness/ui/accepted/$flow.json
+fi
+out=${out:-$scratch/ui/$flow}
+
+# Two runs would share the folder and stop each other's daemons.
+mkdir -p "$bin" "$out"
+exec 9>"$out/lock"
+flock -n 9 || broken "another run is using $out; wait, or give --out"
+rm -rf "$out/a" "$out/b"
+mkdir -p "$out/a" "$out/b"
+
+# Prints what a build says only when it fails.
+quietly() { "$@" >"$out/build.log" 2>&1 || { cat "$out/build.log" >&2; broken "build failed: $*"; }; }
+if [ $build = 1 ]; then
+    (cd "$rust" && quietly cargo build --locked -p zonda-ui -p zondad)
+    (cd "$blood" && quietly tools/blood build probe_demo.main -o "$bin/probe_demo.main")
+    [ -z "$app" ] || (cd "$blood" && quietly tools/blood build "$app" -o "$bin/$app")
+fi
+
+stop_daemons() {
+    local side pid
+    for side in a b; do
+        [ -f "$out/$side/runtime/daemon.json" ] || continue
+        pid=$(grep -o '"pid":[ ]*[0-9]*' "$out/$side/runtime/daemon.json" | grep -o '[0-9]*' || true)
+        [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    done
+}
+trap stop_daemons EXIT
+
+flags=(--script "$script" --fps "$fps" --scale "$scale")
+[ -z "$at" ] || flags+=(--at "$at")
+[ -z "$tree_at" ] || flags+=(--tree-at "$tree_at")
+
+# play SIDE PROGRAM [FLAGS] -- [ARGS]: without a display, so that a window can't open by mistake, and
+# without the lock, which a daemon left behind would keep.
+play() {
+    local side=$1 program=$2
+    shift 2
+    env -u WAYLAND_DISPLAY -u DISPLAY timeout 180 "$program" --snap "$out/$side/snap.png" --tree "$out/$side/tree.json" \
+        "${flags[@]}" "$@" >"$out/$side/log" 2>&1 9>&- || { cat "$out/$side/log" >&2; broken "$program failed"; }
+    [ -s "$out/$side/tree.json" ] || broken "$program wrote no tree"
+}
+# The arguments of the editor itself: folders of its own, and one language.
+own() { args=(--runtime-dir "$out/$1/runtime" --config-dir "$out/$1/config" --projects-dir "$out/$1/projects" --locale en); }
+
+own a
+ZONDA_DAEMON_BIN=$CARGO_TARGET_DIR/debug/zondad play a "$CARGO_TARGET_DIR/debug/zonda-ui" -- "${args[@]}" "$@"
+# Both windows get the size that Rust chose.
+window=$(tr -d ' \n' <"$out/a/tree.json" | grep -o '"viewport":\[[0-9.]*,[0-9.]*\]' | sed 's/.*\[\(.*\),\(.*\)\]/\1x\2/')
+[ -n "$window" ] || broken "Rust's tree has no viewport"
+own b
+[ -n "$app" ] || args=(--empty)
+ZONDA_DAEMON_BIN=$CARGO_TARGET_DIR/debug/zondad play b "$bin/${app:-probe_demo.main}" --keep-going --size "$window" -- "${args[@]}" "$@"
+
+status=0
+for tree in "$out"/a/tree*.json; do
+    name=$(basename "$tree")
+    [ -s "$out/b/$name" ] || broken "the Blood side wrote no $name"
+    echo "$flow, $name: a is Rust, b is Blood (${app:-an empty window})"
+    result=0
+    "$bin/probe_demo.main" -- --compare "$tree" "$out/b/$name" --place "$place" --size "$size" --opacity "$opacity" \
+        ${accept:+--accept "$accept"} || result=$?
+    [ $result -le 1 ] || broken "the trees could not be compared"
+    [ $result = 0 ] || status=1
+done
+echo "trees and pictures: $out"
+exit $status

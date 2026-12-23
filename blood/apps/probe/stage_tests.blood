@@ -1,0 +1,131 @@
+/// The whole way through: names, the tree, the places a script aims at.
+namespace probe.stage_tests
+
+enum Msg { Text(str), Save, Row(u64), Toggle }
+
+struct Sheet { title: str = "", saved: u64 = 0, row: Option<u64> = .None, open: bool = false, twice: bool = false }
+
+impl ui.App<Msg> for Sheet {
+    fn draw(s: Self, mut v: ui.View<Msg>) {
+        v.col("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.field("f", "Title", s.title, ui.FieldSpec {}) { move t => Msg.Text(move t) }
+            probe.name(mut v, "field-title")
+            v.button("s", "Save", Msg.Save)
+            probe.name(mut v, "btn-save")
+            probe.note(mut v, .Help, "Writes the \"file\"")
+            probe.note(mut v, .Description, "One\ntwo")
+            if s.title == "" { v.describe(ui.DISABLED, "") }
+            v.scroll("l", ui.Box { w: .Fill, h: .Fixed { pt: 60.0 } }) { mut v =>
+                probe.name(mut v, "list")
+                for i in 0u64..6 {
+                    v.button_box("r$i", "Row $i", .Fill, .Fixed { pt: 30.0 }, ui.StyleId.none(), Msg.Row(i))
+                    probe.name(mut v, "row-$i")
+                }
+            }
+            v.row("wide", ui.Box { w: .Fixed { pt: 50.0 } }) { mut v =>
+                v.rect("bar", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 20.0 } })
+                probe.name(mut v, "a/b")
+            }
+            if s.twice { v.text("x", "again", ui.StyleId.none()); probe.name(mut v, "list") }
+            if s.open {
+                let fade = v.style(ui.Style { fade_exit: true, bg: .Some(ui.Color.srgb(9u8, 9u8, 9u8, 1.0)) })
+                v.rect("fading", ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 40.0 }, style: fade })
+                probe.name(mut v, "fading")
+            }
+        }
+    }
+    fn on(mut s: Self, msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Text(t) => s.title = t.clone()
+            .Save => s.saved += 1
+            .Row(i) => s.row = .Some(i)
+            .Toggle => s.open = !s.open
+        }
+    }
+}
+
+priv fn open() -> probe.Stage<Sheet, Msg> { probe.Stage.open(Sheet {}, 300.0, 240.0) }
+
+priv fn refusal(mut s: probe.Stage<Sheet, Msg>, script: str) -> str { try { s.play(script)?; "played" } catch { probe.Refused { why } => why } }
+
+test "a script types, clicks and presses keys by name" {
+    let s = open()
+    assert s.get("btn-save")?.disabled && s.get("btn-save")?.help == .Some("Writes the \"file\"")
+    s.play("[{\"key\": \"field-title\"}, {\"t\": 0.2, \"type\": \"type\", \"text\": \"Año 1\"}, {\"t\": 0.6, \"type\": \"key\", \"name\": \"Backspace\"}, {\"t\": 0.7, \"key\": \"btn-save\"}]")?
+    assert s.app.title == "Año " && s.app.saved == 1
+    let field = s.get("field-title")?
+    assert field.role == "textbox" && field.text == .Some("Año ") && field.label == .Some("Title")
+    assert s.get("btn-save")?.focused && !field.focused && !s.get("btn-save")?.disabled
+}
+
+test "an empty field has no text, though ui draws its label there" {
+    let s = open()
+    assert s.get("field-title")?.text == .Some("") && s.get("field-title")?.label == .Some("Title")
+}
+
+test "what is scrolled out of view can't be clicked until a wheel brings it in" {
+    let s = open()
+    assert s.tree().seen(s.get("row-5")?) is .None
+    assert refusal(mut s, "[{\"key\": \"row-5\"}]").starts_with("the element with key \"row-5\" is not shown: its box [0.0, ")
+    s.play("[{\"type\": \"wheel\", \"key\": \"list\", \"dy\": -500}, {\"t\": 1, \"key\": \"row-5\"}]")?
+    assert s.app.row == .Some(5)
+}
+
+test "a click lands in the middle of the part that shows" {
+    let s = open()
+    // Rows are 30 points high; after 45 points the second one shows its lower half.
+    s.play("[{\"type\": \"wheel\", \"key\": \"list\", \"dy\": -45}, {\"t\": 1, \"key\": \"list/row-1\"}]")?
+    assert s.app.row == .Some(1)
+    assert s.tree().seen(s.get("row-1")?) is .Some(part) && part[3] == 15.0
+}
+
+test "an element that isn't there is refused by name" {
+    let s = open()
+    assert refusal(mut s, "[{\"key\": \"nope\"}]") == "no element with key \"nope\""
+    assert refusal(mut s, "[{\"key\": \"nope\", \"wait_s\": 0.1}]") == "no element with key \"nope\" after 0.1 s"
+    assert (try { s.get("nope")?.role } catch { probe.Refused { why } => why }).starts_with("no element with key \"nope\", only field-title, btn-save, list, row-0")
+}
+
+test "a widget that is fading out is still in the tree, but not to a script" {
+    let s = open()
+    s.app.open = true
+    s.scene.invalidate()
+    s.pass(1.0)
+    assert !s.get("fading")?.exiting
+    s.app.open = false
+    s.scene.invalidate()
+    s.pass(0.03)
+    let found = false
+    for e in s.tree().elements { if e.name == .Some("fading") { found = e.exiting } }
+    assert found && s.tree().find("fading") is .None
+    s.pass(2.0)
+    for e in s.tree().elements { assert e.name != .Some("fading") }
+}
+
+test "two widgets of one name and a child wider than its parent are warnings" {
+    let s = open()
+    assert s.tree().warnings == ["overflow: #0/#3/#!a%2Fb 30.0pt past its parent"]
+    s.app.twice = true
+    s.scene.invalidate()
+    s.pass(0.0)
+    assert s.tree().warnings.contains("key: 2 elements are called \"list\"; a script finds the first")
+}
+
+test "a tree that was written reads back the same" {
+    let s = open()
+    s.play("[{\"key\": \"field-title\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"\\\"q\\\"\"}]")?
+    let t = s.tree()
+    let back = probe.Tree.parse(t.json())?
+    assert back.unread.len() == 0 && back.elements.len() == t.elements.len() && back.json() == t.json()
+}
+
+test "the same script gives the same tree every time" {
+    let first = ""
+    for i in 0u64..10 {
+        let s = open()
+        s.play("[{\"key\": \"field-title\"}, {\"t\": 0.1, \"type\": \"type\", \"text\": \"abc\"}, {\"t\": 0.5, \"type\": \"drag\", \"key\": \"list\", \"dy\": -20}]")?
+        let now = s.tree().json()
+        if i == 0 { first = now.clone() }
+        assert now == first
+    }
+}

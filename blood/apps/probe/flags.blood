@@ -1,0 +1,116 @@
+/// The command line that every app built on `probe` understands, as `zonda-ui` does.
+namespace probe
+
+/// Why a flag, a script or a tree can't be used, in a sentence for people.
+pub struct Refused { why: str }
+
+pub const HELP: str = """
+  --script FILE          play these taps, keys, drags and wheel turns (see harness/ui/README.md)
+  --snap FILE.png        save a picture
+  --tree FILE.json       save the element tree
+  --tree-at T1,T2        also at these times, to FILE.0.json, FILE.1.json
+  --at TIME              when to take the picture and the tree (one second after the script)
+  --out DIR              save every frame as DIR/frame_0000.png and on
+  --fps N                frames per second (60)
+  --scale N              pixels per point, 1 or 2 (2)
+  --size WxH             the window, in points
+  --settle               lay out again until nothing moves before saving
+  --keep-going           note a step whose element is missing in the tree's warnings, and go on
+A TIME is in seconds, or mark:NAME, mark:NAME+S or mark:NAME-S for a mark in the script.
+What isn't listed here goes to the app, and so does everything after --.
+"""
+
+/// A time as somebody asked for it.
+pub enum When { Seconds(f64), Mark(str) }
+
+/// What the command line asks for.
+pub struct Plan {
+    snap: str = ""
+    tree: str = ""
+    tree_at: Vec<When> = []
+    at: Option<When> = .None
+    out: str = ""
+    script: str = ""
+    fps: f64 = 60.0
+    scale: u64 = 2
+    size: Option<(f32, f32)> = .None
+    settle: bool = false
+    keep_going: bool = false
+    /// One of the flags above was there, so the app must not open a window.
+    headless: bool = false
+    /// The arguments for the app itself.
+    rest: Vec<str> = []
+}
+
+priv const WITH_VALUE: [str; 9] = ["--snap", "--tree", "--tree-at", "--at", "--out", "--script", "--fps", "--scale", "--size"]
+
+/// The plan of this process.
+pub fn plan() -> Plan needs { std.sys.Env } fails { Refused } { Plan.parse(std.os.args())? }
+
+pub fn Plan.parse(args: Vec<str>) -> Plan fails { Refused } {
+    let p = Plan {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--" {
+            for a in args.view_of()[i..args.len()] { p.rest.push(a.clone()) }
+            break
+        }
+        if flag == "--settle" { p.settle = true; p.headless = true; continue }
+        if flag == "--keep-going" { p.keep_going = true; p.headless = true; continue }
+        if !has(WITH_VALUE, flag) {
+            p.rest.push(move flag)
+            continue
+        }
+        if i >= args.len() { fail Refused { why: "$flag needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        p.headless = true
+        match flag {
+            "--snap" => p.snap = move value
+            "--tree" => p.tree = move value
+            "--out" => p.out = move value
+            "--script" => p.script = move value
+            "--at" => p.at = .Some(when(value, "--at is a time in seconds, 0 or more, or mark:NAME[+-S]")?)
+            "--tree-at" => p.tree_at = [when(t, "--tree-at times must be non-negative seconds or mark:NAME[+-S]")? for t in value.split(",")]
+            "--fps" => {
+                p.fps = number(value)?
+                if !(p.fps > 0.0) { fail Refused { why: "--fps is a number above 0: $value" } }
+            }
+            "--scale" => {
+                let n = number(value)?
+                if n != 1.0 && n != 2.0 { fail Refused { why: "--scale is 1 or 2 in the Blood version: $value" } }
+                p.scale = if n == 1.0 { 1 } else { 2 }
+            }
+            _ => p.size = .Some(size(value)?)
+        }
+    }
+    if p.tree_at.len() > 0 && p.tree == "" { fail Refused { why: "--tree-at needs --tree" } }
+    if p.settle && p.snap == "" && p.tree == "" && p.out == "" { fail Refused { why: "--settle needs --snap, --tree or --out" } }
+    p
+}
+
+fn has(names: [str], name: str) -> bool { for n in names { if n == name { return true } } else { false } }
+
+fn number(text: str) -> f64 fails { Refused } {
+    let n = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail Refused { why: "not a number: $text" } }
+    if !n.is_finite() { fail Refused { why: "not a number: $text" } }
+    n
+}
+
+priv fn size(text: str) -> (f32, f32) fails { Refused } {
+    let sides = text.split("x")
+    if sides.len() != 2 { fail Refused { why: "--size is WxH in points: $text" } }
+    let w = number(sides[0])?
+    let h = number(sides[1])?
+    if !(w >= 1.0 && h >= 1.0) { fail Refused { why: "--size is WxH in points: $text" } }
+    (w.to_f32(), h.to_f32())
+}
+
+priv fn when(text: str, rule: str) -> When fails { Refused } {
+    if text.starts_with("mark:") { return .Mark("${text[5..text.len()]}") }
+    let t = number(text) ?? 0.0 - 1.0
+    if t < 0.0 { fail Refused { why: "$rule: $text" } }
+    .Seconds(t)
+}

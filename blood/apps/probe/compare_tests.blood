@@ -1,0 +1,142 @@
+namespace probe
+
+priv const EXACT: Tolerance = Tolerance { place: 0.0, size: 0.0, opacity: 0.0 }
+
+/// A list with four rows, of which the last is half cut off, and a button beside it.
+priv fn sample() -> Tree {
+    let t = Tree { width: 400.0, height: 300.0 }
+    t.elements.push(Element { path: "#0", rect: [0.0, 0.0, 400.0, 300.0] })
+    t.elements.push(Element { path: "#0/list", name: .Some("list"), rect: [10.0, 10.0, 200.0, 100.0], clips: true })
+    for i in 0u64..4 {
+        let y = 10.0 + 30.0 * i.to_f64()
+        t.elements.push(Element { path: "#0/list/row-$i", name: .Some("row-$i"), role: "option", rect: [10.0, y, 200.0, if i == 3 { 20.0 } else { 30.0 }] })
+        t.elements.push(Element { path: "#0/list/row-$i/#0", role: "text", text: .Some("Layer $i"), rect: [14.0, y + 4.0, 60.0, 15.0] })
+    }
+    t.elements.push(Element { path: "#0/btn-save", name: .Some("btn-save"), role: "button", text: .Some("Save"), rect: [300.0, 10.0, 80.0, 30.0] })
+    t
+}
+
+priv fn row(i: u64) -> u64 { 2 + i * 2 }
+
+/// The differences, one a line.
+priv fn lines(b: Tree, by: Tolerance) -> str {
+    std.text.join(["${d.kind}: ${d.name}: ${d.what}" for d in compare(sample(), b, by).differences], "\n")
+}
+
+test "equal trees have no difference" {
+    let c = compare(sample(), sample(), EXACT)
+    assert c.differences.len() == 0 && c.a == 6 && c.b == 6 && c.both == 6 && c.close == 0
+    assert c.report([], EXACT).same
+}
+
+test "a moved element is reported by name" {
+    let t = sample()
+    t.elements[10].rect[0] = 303.0
+    assert lines(t, EXACT) == "moved: btn-save: 300.0, 10.0 -> 303.0, 10.0"
+}
+
+test "an element of another size is reported by name" {
+    let t = sample()
+    t.elements[10].rect[2] = 81.0
+    assert lines(t, EXACT) == "resized: btn-save: 80.0x30.0 -> 81.0x30.0"
+}
+
+test "a renamed element is reported once, with both names" {
+    let t = sample()
+    t.elements[10].name = .Some("btn-store")
+    t.elements[10].path = "#0/btn-store"
+    assert lines(t, EXACT) == "renamed: btn-save: is called btn-store"
+}
+
+test "a renamed element that also moved is one missing and one extra" {
+    let t = sample()
+    t.elements[10].name = .Some("btn-store")
+    t.elements[10].rect[1] = 90.0
+    assert lines(t, EXACT) == "missing: btn-save: button \"Save\" at 300.0, 10.0, 80.0x30.0\nextra: btn-store: button \"Save\" at 300.0, 90.0, 80.0x30.0"
+}
+
+test "an element that is cut off is reported by name, though its own box is the same" {
+    // The last row is 10 points longer than the list has room for.
+    let t = sample()
+    t.elements[1].clips = false
+    assert lines(t, EXACT) == "clipped: row-3: cut off at the bottom: 10.0 -> 0.0"
+}
+
+test "an element that scrolled out of view is reported as moved and as clipped" {
+    let t = sample()
+    t.elements[row(0)].rect[1] = 0.0 - 40.0
+    assert lines(t, EXACT) == "moved: row-0: 10.0, 10.0 -> 10.0, -40.0\nclipped: row-0: it shows -> nothing of it shows"
+}
+
+test "a reordered element is reported by name, and the ones it passed are not" {
+    let t = sample()
+    let text = t.elements.remove(row(0) + 1)?
+    let first = t.elements.remove(row(0))?
+    t.elements.insert(row(2), move first)?
+    t.elements.insert(row(2) + 1, move text)?
+    assert lines(t, EXACT) == "reordered: row-0: now comes after row-2 in list"
+}
+
+test "a missing, an extra and a repeated element are reported by name" {
+    let t = sample()
+    let _ = t.elements.pop()?
+    t.elements.push(Element { path: "#0/btn-new", name: .Some("btn-new"), rect: [0.0, 0.0, 5.0, 5.0] })
+    t.elements.push(Element { path: "#0/list", name: .Some("list"), rect: [0.0, 0.0, 5.0, 5.0] })
+    assert lines(t, EXACT) == "missing: btn-save: button \"Save\" at 300.0, 10.0, 80.0x30.0\nextra: btn-new: group at 0.0, 0.0, 5.0x5.0\nextra: list (2): group at 0.0, 0.0, 5.0x5.0"
+}
+
+test "text, state and parent are compared, also the text of nameless children" {
+    let t = sample()
+    t.elements[row(1) + 1].text = .Some("Layer one")
+    t.elements[10].disabled = true
+    t.elements[10].help = .Some("Saves")
+    t.elements[10].opacity = 0.5
+    t.elements[row(2)].path = "#0/row-2"
+    t.elements[row(2) + 1].path = "#0/row-2/#0"
+    assert lines(t, EXACT) == "text: row-1: \"Layer 1\" -> \"Layer one\"\nparent: row-2: in list -> in nothing named\nhelp: btn-save: none -> \"Saves\"\nopacity: btn-save: 1.0 -> 0.5\nstate: btn-save: disabled: false -> true"
+}
+
+test "a tolerance is kept to, and what it lets through is counted" {
+    let t = sample()
+    t.elements[10].rect = [300.5, 10.25, 81.0, 30.0]
+    let by = Tolerance { place: 0.5, size: 1.0, opacity: 0.0 }
+    let c = compare(sample(), t, by)
+    assert c.differences.len() == 0 && c.close == 3 && c.closest == 1.0
+    assert c.report([], by).text.contains("within it 3 numbers differ, by 1.0 at most")
+    assert lines(t, Tolerance { place: 0.49, ..by }) == "moved: btn-save: 300.0, 10.0 -> 300.5, 10.25"
+    assert lines(t, Tolerance { size: 0.99, ..by }) == "resized: btn-save: 80.0x30.0 -> 81.0x30.0"
+}
+
+test "what has no name, and fields nobody reads, are listed as not compared" {
+    let t = sample()
+    t.elements.push(Element { path: "#0/#9", text: .Some("Loose"), rect: [0.0, 0.0, 9.0, 9.0] })
+    t.unread = ["radius"]
+    let said = compare(sample(), t, EXACT).report([], EXACT).text
+    assert said.contains("not compared: a: 5 elements without a name, except for their text\n")
+    assert said.contains("not compared: b: text outside every named element: Loose\n")
+    assert said.contains("not compared: b: the fields radius\n")
+}
+
+test "warnings and the size of the window are compared" {
+    let t = sample()
+    t.width = 500.0
+    t.warnings = ["overflow: list 4.0pt past its parent"]
+    assert lines(t, EXACT) == "window: viewport: 400.0x300.0 -> 500.0x300.0\nwarning: overflow: list 4.0pt past its parent: only in b"
+}
+
+test "against an empty tree everything is missing, and an empty first tree proves nothing" {
+    let r = compare(sample(), Tree { width: 400.0, height: 300.0 }, EXACT).report([], EXACT)
+    assert !r.same && r.text.contains("all missing: none of the 6 named elements of a is in b") && r.text.contains("missing: row-3")
+    assert !compare(Tree {}, Tree {}, EXACT).report([], EXACT).same
+}
+
+test "an accepted difference needs a reason, is still printed, and can't outlive its cause" {
+    let t = sample()
+    t.elements[10].rect[0] = 303.0
+    let allow = accepted("[{\"kind\": \"moved\", \"name\": \"btn-save\", \"why\": \"the new font is wider\"}]")?
+    let r = compare(sample(), t, EXACT).report(allow, EXACT)
+    assert r.same && r.text.contains("accepted moved: btn-save: 300.0, 10.0 -> 303.0, 10.0 (because the new font is wider)")
+    let stale = compare(sample(), sample(), EXACT).report(allow, EXACT)
+    assert !stale.same && stale.text.contains("accepted but not there: moved: btn-save")
+    assert (try { accepted("[{\"kind\": \"moved\", \"name\": \"a\", \"why\": \" \"}]")?.len() } catch { Refused { .. } => 9 }) == 9
+}

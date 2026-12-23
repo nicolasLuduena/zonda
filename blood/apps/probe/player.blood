@@ -1,0 +1,100 @@
+/// Plays the events of a script against a scene. Each place is looked up when its event runs, in the
+/// frame that was shown last, as a person would.
+namespace probe
+
+@derive(Copy)
+struct Point { x: f64 = 0.0, y: f64 = 0.0 }
+
+struct Player {
+    events: Vec<Event>
+    next: u64 = 0
+    /// Notes a missing element in `missed` instead of failing.
+    keep_going: bool = false
+    missed: Vec<str> = []
+    /// The names of the elements so far, for those that fade out.
+    names: Map<u64, str> = Map.new()
+    pressed: Point = Point {}
+    pointer: Point = Point {}
+    /// Where the current drag is going.
+    goal: Option<Point> = .None
+    /// The last press found nothing, so what follows from it means nothing either.
+    lost: bool = false
+}
+
+/// The next event, if it is due at `t`.
+fn Player.due(mut p: Player, t: f64) -> Option<Event> {
+    if p.next >= p.events.len() || p.events[p.next].t > t + 0.000000001 { return .None }
+    let e = p.events[p.next].clone()
+    p.next += 1
+    .Some(e)
+}
+
+fn Player.tree<Msg>(mut p: Player, w: ui.Scene<Msg>) -> Tree { tree_of(w, mut p.names) }
+
+fn Player.act<A: ui.App<Msg>, Msg: std.Clone>(mut p: Player, e: Event, mut w: ui.Scene<Msg>, mut app: A) fails { Refused } {
+    try { p.carry_out(e.act, mut w, mut app)? } catch {
+        Refused { why } => {
+            if !p.keep_going { fail Refused { why } }
+            let note = "script: at ${e.t} s $why"
+            // A tap is a move and a press, and both miss.
+            if !p.missed.contains(note) { p.missed.push(move note) }
+        }
+    }
+}
+
+priv fn Player.carry_out<A: ui.App<Msg>, Msg: std.Clone>(mut p: Player, act: Act, mut w: ui.Scene<Msg>, mut app: A) fails { Refused } {
+    match act {
+        .Move(at) => if p.point(at, w)? is .Some(to) { p.go(to, mut w, mut app) }
+        .Down(at) => {
+            p.goal = .None
+            p.lost = true
+            let .Some(to) = p.point(at, w)? else { return }
+            p.lost = false
+            p.go(to, mut w, mut app)
+            p.pressed = to
+            w.input(mut app, ui.Input.Down { x: to.x.to_f32(), y: to.y.to_f32() })
+        }
+        .Up(at) => if p.point(at, w)? is .Some(to) {
+            p.go(to, mut w, mut app)
+            w.input(mut app, ui.Input.Up { x: to.x.to_f32(), y: to.y.to_f32() })
+        }
+        .Wheel { at, dx, dy, phase, precise } => if p.point(at, w)? is .Some(to) {
+            w.input(mut app, ui.Input.Wheel { x: to.x.to_f32(), y: to.y.to_f32(), dx: dx.to_f32(), dy: dy.to_f32(), phase, precise })
+        }
+        .Key { key, mods } => w.input(mut app, ui.Input.Key { key, mods })
+        .Wait { name, seconds } => if p.tree(w).find(name) is .None {
+            fail Refused { why: "no element with key \"$name\" after $seconds s" }
+        }
+    }
+}
+
+priv fn Player.go<A: ui.App<Msg>, Msg: std.Clone>(mut p: Player, to: Point, mut w: ui.Scene<Msg>, mut app: A) {
+    p.pointer = to
+    w.input(mut app, ui.Input.Move { x: to.x.to_f32(), y: to.y.to_f32() })
+}
+
+/// `.None` for a place that follows from a press that found nothing.
+priv fn Player.point<Msg>(mut p: Player, at: Spot, w: ui.Scene<Msg>) -> Option<Point> fails { Refused } {
+    match at {
+        .At { x, y } => .Some(Point { x: x, y: y })
+        .Pointer => .Some(p.pointer)
+        .On(name) => .Some(middle(p.tree(w), name)?)
+        _ if p.lost => .None
+        .Pressed => .Some(p.pressed)
+        .From { dx, dy } => .Some(Point { x: p.pressed.x + dx, y: p.pressed.y + dy })
+        .Toward { name, part } => {
+            if p.goal is .None { p.goal = .Some(middle(p.tree(w), name)?) }
+            let to = p.goal ?? p.pressed
+            .Some(Point { x: p.pressed.x + (to.x - p.pressed.x) * part, y: p.pressed.y + (to.y - p.pressed.y) * part })
+        }
+    }
+}
+
+/// The middle of what can be seen of an element.
+priv fn middle(t: Tree, name: str) -> Point fails { Refused } {
+    let .Some(e) = t.find(name) else { fail Refused { why: "no element with key \"$name\"" } }
+    let .Some(part) = t.seen(e) else {
+        fail Refused { why: "the element with key \"$name\" is not shown: its box [${e.rect[0]}, ${e.rect[1]}, ${e.rect[2]}, ${e.rect[3]}] (x, y, width, height) lies outside what is drawn of the window [0, 0, ${t.width}, ${t.height}]; scroll it into view first, or aim at a point with \"x\" and \"y\"" }
+    }
+    Point { x: part[0] + part[2] / 2.0, y: part[1] + part[3] / 2.0 }
+}

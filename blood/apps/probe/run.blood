@@ -1,0 +1,132 @@
+/// Runs an app without a screen, by a clock that advances one frame at a time, and saves what the
+/// command line asks for.
+namespace probe
+
+/// The window that the app would open. The usual size is that of the Rust version.
+pub struct Look {
+    title: str = "Zonda"
+    width: f32 = 1160.0
+    height: f32 = 720.0
+    theme: ui.tokens.Theme = .Dark
+}
+
+/// Not zero, which `ui` takes for "no time yet".
+const START_NS: u64 = 1_000_000_000
+
+priv struct Timeline { last: u64, snap: u64, out: Option<u64>, trees: Vec<u64> }
+
+/// When Rust takes the pictures and the trees, counted in frames.
+priv fn timeline(p: Plan, s: Script) -> Timeline fails { Refused } {
+    let trees = [frame(s.time(at)?, p.fps) for at in p.tree_at]
+    let out: Option<u64> = if p.out == "" { .None } else { .Some(frame(s.mark("end") ?? s.end + 1.0, p.fps)) }
+    let snap = match p.at {
+        .Some(at) => frame(s.time(at)?, p.fps)
+        .None => match out {
+            .Some(last) => last
+            .None => if s.events.len() == 0 && s.marks.len() == 0 { 0 } else { frame(s.end + 1.0, p.fps) }
+        }
+    }
+    let last = std.num.max(snap, out ?? 0)
+    for k in trees { last = std.num.max(last, k) }
+    Timeline { last, snap, out, trees: move trees }
+}
+
+priv fn frame(t: f64, fps: f64) -> u64 { (t * fps).round().to_u64() }
+
+/// Does what `plan` says and returns the exit status: 0, or 1 when the script or a file failed.
+///
+/// `feed` runs before every frame with the time in nanoseconds, for what the app does outside its
+/// view: take in what arrived, upload a picture, advance playback. It returns whether the window has
+/// to be drawn anew. The app must take the time from here only, or two runs will differ.
+pub fn run<A: ui.App<Msg>, Msg: std.Clone>(plan: Plan, look: Look, mut app: A, feed: |mut A, mut ui.Window, u64| -> bool) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    try {
+        let script = if plan.script == "" { Script {} } else { Script.parse(std.sys.Fs.read_text(plan.script)?)? }
+        let times = timeline(plan, script)?
+        if plan.out != "" { std.sys.Fs.make_dir_all(plan.out)? }
+        let (width, height) = plan.size ?? (look.width, look.height)
+        let mode = ui.SurfaceMode.Headless { scale: if plan.scale == 2 { .Retina2x } else { .Scale1x } }
+        let sh = ui.Window.open(width, height, look.title, look.theme, mode)
+        if !sh.is_open() { fail Refused { why: "no window without a screen could be opened" } }
+        defer sh.close()
+        let w = ui.Scene.open<Msg>(256, width, height)
+        let p = Player { events: script.events.clone(), keep_going: plan.keep_going }
+        // A script that starts at once needs something to aim at.
+        let k: u64 = 0
+        let begun = false
+        while k <= times.last {
+            let t = k.to_f64() / plan.fps
+            let now_ns = START_NS + (t * 1000000000.0).round().to_u64()
+            if !begun && p.next < p.events.len() && p.events[p.next].t <= 0.000000001 {
+                let stale = feed(mut app, mut sh, now_ns)
+                let _ = show(mut sh, mut w, mut app, now_ns, stale)
+            }
+            begun = true
+            while p.due(t) is .Some(e) {
+                if w.needs_routes_step() { let _ = show(mut sh, mut w, mut app, now_ns, false) }
+                if e.act is .Wait { name, seconds } {
+                    // The app's own work goes on by the real clock while the window's stands still.
+                    let until = std.sys.Clock.now() + (seconds * 1000000000.0).to_u64()
+                    while p.tree(w).find(name) is .None && std.sys.Clock.now() < until {
+                        std.sys.Clock.sleep(std.time.millis(5))
+                        let stale = feed(mut app, mut sh, now_ns)
+                        let _ = show(mut sh, mut w, mut app, now_ns, stale)
+                    }
+                }
+                try { p.act(e, mut w, mut app)? } catch { Refused { why } => fail Refused { why: "script: $why" } }
+            }
+            let stale = feed(mut app, mut sh, now_ns)
+            let _ = show(mut sh, mut w, mut app, now_ns, stale)
+            let dumped = times.out is .Some(end) && k <= end
+            if plan.settle && (k == times.snap || dumped || times.trees.contains(k)) {
+                for _i in 0u64..3 { if show(mut sh, mut w, mut app, now_ns, false) is .Idle { break } }
+            }
+            if dumped { picture(sh, std.path.join(plan.out, "frame_${four(k)}.png"))? }
+            if k == times.snap && plan.snap != "" { picture(sh, plan.snap)? }
+            if plan.tree != "" {
+                if k == times.snap { save_tree(mut p, w, plan, t, plan.tree)? }
+                for i in 0..times.trees.len() { if times.trees[i] == k { save_tree(mut p, w, plan, t, numbered(plan.tree, i))? } }
+            }
+            k += 1
+        }
+        for m in p.missed { std.sys.Stdio.eprintln(m) }
+        0u8
+    } catch {
+        Refused { why } => failed(why)
+        std.sys.IoError { path, .. } => failed("can't read or write $path")
+        std.Malformed { .. } => failed("${plan.script} isn't text")
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln(why); 1u8 }
+
+/// One frame: the clock, the view, the picture.
+priv fn show<A: ui.App<Msg>, Msg: std.Clone>(mut sh: ui.Window, mut w: ui.Scene<Msg>, mut app: A, now_ns: u64, stale: bool) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    w.input(mut app, ui.Input.Tick { now_ns })
+    if stale { w.invalidate() }
+    let kind = w.step_host(app, mut sh)
+    if !(kind is .Idle) { let _ = sh.present(mut w, kind, false) }
+    kind
+}
+
+priv fn picture(sh: ui.Window, path: str) needs { ui.WindowHost } fails { Refused } {
+    if !sh.screenshot(path) { fail Refused { why: "can't save the picture $path" } }
+}
+
+priv fn save_tree<Msg>(mut p: Player, w: ui.Scene<Msg>, plan: Plan, t: f64, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tree = p.tree(w)
+    tree.t = t
+    tree.scale = plan.scale.to_f64()
+    for m in p.missed { tree.warnings.push(m.clone()) }
+    std.sys.write_text(path, tree.json())?
+}
+
+/// `tree.json` and 0 give `tree.0.json`.
+fn numbered(path: str, i: u64) -> str {
+    if path.ends_with(".json") { "${path[0..path.len() - 5]}.$i.json" } else { "$path.$i.json" }
+}
+
+priv fn four(k: u64) -> str {
+    let digits = "$k"
+    if digits.len() >= 4 { digits } else { "${"0000"[digits.len()..4]}$digits" }
+}
