@@ -80,3 +80,39 @@ space while installing, the pending merge and your resolution are kept. Re-run
 complete the install, or run `blood/tools/vendor-blood abort` to restore the previous `vendor/blood`
 and `vendor/blood.commit` while keeping `.blood/` and `pkg/ui/linux/third_party/lib/`. Until then
 `vendor-blood diff` refuses, because `vendor/blood` may be missing or half updated.
+
+## `pkg/vendor/`: Blood's HTTP, TLS, JSON-RPC, Markdown, ANSI, image and SQLite packages
+
+`http`, `tls`, `tls.io`, `schedule`, `jsonrpc`, `md`, `ansi`, `image` and `bsqlite` (with the
+nested `http.tls` package) come from [anomalyco/blood](https://github.com/anomalyco/blood) at tag
+`v0.0.19` (commit `2d107f1`). They do not sit in `vendor/blood/` because they must be members of
+the pure workspace in `pkg/`, and Blood refuses workspace members outside its folder. The
+manifests `pkg/workspace.blood` and `workspace.blood` list them; `../tools/vendor-libs fetch`
+installs them and `../tools/vendor-libs diff` prints every difference from upstream apart from the
+omissions below (no output means they match).
+
+There are two Blood pins on purpose:
+
+- `vendor/blood/` stays at `fc0695b`, the commit our Linux window host patch builds on.
+- `pkg/vendor/` uses `v0.0.19` (`2d107f1`) because these packages must compile with the released
+  0.0.19 toolchain. At `fc0695b`, `http` uses `std.url.View`, which 0.0.19's standard library does
+  not have, so it does not compile. Moving either pin does not move the other.
+
+Left out: upstream's `*_tests.blood` files; the manifest fields that need them (`test_deps`,
+`test_caps`, `batches`, `unloaded`); and the `http/h3`, `http/refusals`, `image/cabi`,
+`bsqlite/cabi` and `bsqlite/oracle` directories. `http/h3` needs `quic`'s C TLS stack, and the
+`cabi` packages export C ABIs. The upstream licence files are kept as `pkg/vendor/LICENSE`,
+`pkg/vendor/THIRD-PARTY-NOTICES.md` and `pkg/vendor/UNICODE-LICENSE.txt`.
+
+| Package | Licence | Capabilities / other needs |
+|---|---|---|
+| `http` | MIT, © Anomaly | `.Net`, `.Fs`, `.Process`, `.Clock`, `.Random`, `.Scheduler` |
+| `http.tls` (`http/tls/`) | MIT, © Anomaly | Same as `http`; pure Blood, zero FFI |
+| `tls` | MIT, © Anomaly | `.Fs` in the manifest only, for `TrustStore.system()` via `std.sys.TlsRoots`; no other host call |
+| `tls.io` | MIT, © Anomaly | `.Net`, `.Fs` |
+| `schedule` | MIT, © Anomaly | `.Clock` for its effectful runners; the rest is pure math |
+| `jsonrpc` | MIT, © Anomaly | none (`caps: []`), pure |
+| `md` | MIT, © Anomaly | none (`caps: []`), pure |
+| `ansi` | MIT, © Anomaly | none (`caps: []`), pure |
+| `image` | MIT, © Anomaly; VP8/YUV parts follow image-rs 0.24.8 (MIT or Apache-2.0), per `THIRD-PARTY-NOTICES.md` | none (`caps: []`), pure |
+| `bsqlite` | MIT, © Anomaly | `.Fs`, `.Clock`, `.Stdio`; pure Blood (`compat/` holds C shim sources not built by the package) |
