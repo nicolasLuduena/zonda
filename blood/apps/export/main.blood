@@ -1,0 +1,412 @@
+/// Standalone CLI driver for `apps/export` parity verification and benchmarking:
+///   export static --project DIR (--deliverable ID | --composition ID) --format png|jpg|webp|pdf
+///                 [--out REL] [--out-dir DIR] [--guides safe-zones] [--policy all|builtin] [--json]
+///   export mp4 --project DIR [--deliverable ID | --composition ID]
+///              [--out REL] [--out-dir DIR] [--guides safe-zones] [--policy all|builtin] [--crf N] [--json]
+///   export render-frame --project DIR --t TICKS [--deliverable ID | --composition ID]
+///                       --out REL [--out-dir DIR] [--guides safe-zones] [--policy all|builtin]
+///   export bench-10min --project DIR --composition ID --out REL [--out-dir DIR] [--crf N]
+namespace export
+
+priv fn println_out(msg: str) needs { std.sys.Stdio } {
+    let line = "${msg}\n"
+    let b = std.bytes.of_str(line)
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+    } catch {
+        e => std.sys.Stdio.eprintln("stdout write failed: ${e.kind.message()}"),
+    }
+}
+
+priv fn println_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn parse_format_str(s: str) -> Option<zonda.doc.ExportFormat> {
+    if s == "png" { .Some(.Png) }
+    else if s == "jpg" || s == "jpeg" { .Some(.Jpg) }
+    else if s == "webp" { .Some(.Webp) }
+    else if s == "pdf" { .Some(.Pdf) }
+    else if s == "mp4" { .Some(.Mp4) }
+    else { .None }
+}
+
+priv fn parse_policy_str(s: str) -> Option<zonda.doc.EffectPolicy> {
+    if s == "all" { .Some(.All) }
+    else if s == "builtin" || s == "built_in" { .Some(.Built_in) }
+    else { .None }
+}
+
+priv fn parse_guides_str(s: str) -> Option<render.GuideOverlayConfig> {
+    if s == "safe-zones" || s == "safe_zones" {
+        .Some(render.GuideOverlayConfig.standard_safe_zones())
+    } else {
+        .None
+    }
+}
+
+priv fn format_static_json(report: StaticExportReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"target_id\":")
+    std.json.push_str_with(mut out, report.target_id, std.json.PutStrOptions {})
+    out.push_str(",\"format\":\"")
+    out.push_str(report.format.extension())
+    out.push_str("\",\"output_paths\":[")
+    let i: u64 = 0u64
+    while i < report.output_paths.len() {
+        if i > 0u64 { out.push_str(",") }
+        std.json.push_str_with(mut out, report.output_paths[i], std.json.PutStrOptions {})
+        i += 1u64
+    }
+    out.push_str("],\"page_count\":")
+    out.push_u64(report.page_dimensions.len())
+    out.push_str(",\"skipped_effects_count\":")
+    out.push_u64(report.skipped_effects.len())
+    out.push_str(",\"progress\":")
+    out.push_str(report.progress.to_json())
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn format_mp4_json(report: TimedMp4ExportReport) -> str {
+    let r = report.encode_report
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"output_path\":")
+    std.json.push_str_with(mut out, r.output_path, std.json.PutStrOptions {})
+    out.push_str(",\"width\":")
+    out.push_u64(r.width.to_u64())
+    out.push_str(",\"height\":")
+    out.push_u64(r.height.to_u64())
+    out.push_str(",\"frames_encoded\":")
+    out.push_u64(r.frames_encoded)
+    out.push_str(",\"encoder_name\":")
+    std.json.push_str_with(mut out, r.encoder_name, std.json.PutStrOptions {})
+    if r.audio_encoder_name is .Some(aenc) {
+        out.push_str(",\"audio_encoder_name\":")
+        std.json.push_str_with(mut out, aenc, std.json.PutStrOptions {})
+        out.push_str(",\"audio_samples_encoded\":")
+        out.push_u64(r.audio_samples_encoded)
+    }
+    out.push_str(",\"skipped_effects_count\":")
+    out.push_u64(report.skipped_effects.len())
+    out.push_str(",\"progress\":")
+    out.push_str(r.progress.to_json())
+    out.push_str("}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv struct CliOpts {
+    sub: str = ""
+    project: str = ""
+    deliverable: Option<str> = .None
+    composition: Option<str> = .None
+    format: Option<zonda.doc.ExportFormat> = .None
+    out_rel: Option<str> = .None
+    out_dir: Option<str> = .None
+    guides: Option<render.GuideOverlayConfig> = .None
+    policy: zonda.doc.EffectPolicy = .Built_in
+    time_ticks: i64 = 0i64
+    crf: u8 = DEFAULT_CRF
+    json: bool = false
+}
+
+priv fn parse_cli_opts(args: Vec<str>) -> Option<CliOpts> {
+    if args.is_empty() { return .None }
+    let o = CliOpts { sub: args[0].clone() }
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--project" && i + 1u64 < args.len() {
+            o.project = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--deliverable" && i + 1u64 < args.len() {
+            o.deliverable = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--composition" && i + 1u64 < args.len() {
+            o.composition = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--format" && i + 1u64 < args.len() {
+            o.format = parse_format_str(args[i + 1u64])
+            if o.format is .None { return .None }
+            i += 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            o.out_rel = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--out-dir" && i + 1u64 < args.len() {
+            o.out_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if a == "--guides" && i + 1u64 < args.len() {
+            o.guides = parse_guides_str(args[i + 1u64])
+            if o.guides is .None { return .None }
+            i += 2u64
+        } else if a == "--policy" && i + 1u64 < args.len() {
+            let .Some(pol) = parse_policy_str(args[i + 1u64]) else { return .None }
+            o.policy = pol
+            i += 2u64
+        } else if a == "--t" && i + 1u64 < args.len() {
+            let parsed: Option<i64> = try std.num.parse_i64(args[i + 1u64])
+            match parsed {
+                .Some(v) => o.time_ticks = v,
+                .None => return .None,
+            }
+            i += 2u64
+        } else if a == "--crf" && i + 1u64 < args.len() {
+            let parsed: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match parsed {
+                .Some(v) => {
+                    if v > 51u64 { return .None }
+                    o.crf = v.to_u8()
+                },
+                .None => return .None,
+            }
+            i += 2u64
+        } else if a == "--json" {
+            o.json = true
+            i += 1u64
+        } else {
+            return .None
+        }
+    }
+    if o.project.is_empty() { return .None }
+    .Some(o)
+}
+
+priv fn resolve_mp4_target(
+    project: zonda.doc.Project,
+    deliverable: Option<str>,
+    composition: Option<str>,
+) -> (str, Option<str>, str, u32, u32) fails { ExportError } {
+    if deliverable is .Some(_) && composition is .Some(_) {
+        fail ExportError.InvalidExportRequest {
+            reason: "cannot specify both --deliverable and --composition",
+        }
+    }
+    let (target_id, deliv_opt, comp_id, dims_opt) = if deliverable is .Some(did) {
+        let .Some(d) = project.deliverables.get_view(did) else {
+            fail ExportError.Doc(zonda.doc.DocError.MissingReference { kind: "deliverable", id: did.clone() })
+        }
+        (d.id.clone(), Option<str>.Some(d.id.clone()), d.composition_id.clone(), Option<(u32, u32)>.Some((d.width, d.height)))
+    } else if composition is .Some(cid) {
+        (cid.clone(), Option<str>.None, cid.clone(), Option<(u32, u32)>.None)
+    } else if project.deliverables.len() == 1u64 {
+        let keys = project.deliverables.keys_view()
+        let did = keys[0].clone()
+        let .Some(d) = project.deliverables.get_view(did) else {
+            fail ExportError.InvalidExportRequest { reason: "project has no deliverables" }
+        }
+        (d.id.clone(), Option<str>.Some(d.id.clone()), d.composition_id.clone(), Option<(u32, u32)>.Some((d.width, d.height)))
+    } else if project.deliverables.is_empty() && project.compositions.len() == 1u64 {
+        let keys = project.compositions.keys_view()
+        let cid = keys[0].clone()
+        (cid.clone(), Option<str>.None, cid, Option<(u32, u32)>.None)
+    } else {
+        fail ExportError.InvalidExportRequest {
+            reason: "specify --deliverable or --composition explicitly",
+        }
+    }
+
+    let .Some(comp) = project.compositions.get_view(comp_id) else {
+        fail ExportError.Doc(zonda.doc.DocError.MissingReference { kind: "composition", id: comp_id })
+    }
+    let tl = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail ExportError.Doc(zonda.doc.DocError.InvalidField {
+            field: "composition.body",
+            reason: "MP4 export requires a timed composition",
+        }),
+    }
+    let (w, h) = match dims_opt {
+        .Some(pair) => pair,
+        .None => (tl.width, tl.height),
+    }
+    (target_id, deliv_opt, comp_id, w, h)
+}
+
+priv fn run_cli() -> u8 needs {
+    ExportControl,
+    ExportFastFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    render.Wgpu, render.Memory, render.WgpuCallbacks,
+    text.TextFfi,
+    std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio
+} {
+    let args = std.os.args()
+    let .Some(opts) = parse_cli_opts(args) else {
+        println_err("usage: export <static|mp4|render-frame|bench-10min> --project DIR ...")
+        return 2u8
+    }
+
+    let proj_res = try zonda.doc.load_project_dir(opts.project)
+    let project = match proj_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            let ex = ExportError.Doc(e)
+            println_err("error [${ex.kind()}]: ${ex.message()}")
+            return 1u8
+        },
+    }
+
+    let gpu_res = try render.OffscreenGpu.new()
+    let gpu = match gpu_res {
+        .Ok(g) => g,
+        .Err(e) => {
+            let ex = ExportError.Render(e)
+            println_err("error [${ex.kind()}]: ${ex.message()}")
+            return 1u8
+        },
+    }
+    defer gpu.close()
+
+    if opts.sub == "static" {
+        let .Some(fmt) = opts.format else {
+            println_err("error: static export requires --format png|jpg|webp|pdf")
+            return 2u8
+        }
+        let req = StaticExportRequest {
+            project_dir: opts.project,
+            project: move project,
+            deliverable_id: opts.deliverable,
+            composition_id: opts.composition,
+            format: fmt,
+            base_rel_out: opts.out_rel,
+            out_dir: opts.out_dir,
+            guides: opts.guides,
+            effect_policy: opts.policy,
+        }
+        let res = try run_static_export(mut gpu, req)
+        match res {
+            .Ok(.Completed(report)) => {
+                if opts.json {
+                    println_out(format_static_json(report))
+                } else {
+                    println_out("Exported ${report.target_id} (${report.page_dimensions.len()} pages) -> ${report.output_paths.len()} files")
+                }
+                0u8
+            },
+            .Ok(.Cancelled { current_page, total_pages }) => {
+                println_err("cancelled at page ${current_page}/${total_pages}")
+                1u8
+            },
+            .Err(err) => {
+                println_err("error [${err.kind()}]: ${err.message()}")
+                1u8
+            },
+        }
+    } else if opts.sub == "mp4" || opts.sub == "bench-10min" {
+        let tgt_res = try resolve_mp4_target(project, opts.deliverable, opts.composition)
+        let (target_id, deliv_opt, comp_id, width, height) = match tgt_res {
+            .Ok(t) => t,
+            .Err(err) => {
+                println_err("error [${err.kind()}]: ${err.message()}")
+                return 1u8
+            },
+        }
+        let base_rel = match opts.out_rel {
+            .Some(r) => r,
+            .None => "${target_id}.mp4",
+        }
+        let rel_res = try zonda.doc.format_export_page_rel_path(base_rel, .Mp4, 0u64, 1u64)
+        let rel_out = match rel_res {
+            .Ok(r) => r,
+            .Err(e) => {
+                let ex = ExportError.Doc(e)
+                println_err("error [${ex.kind()}]: ${ex.message()}")
+                return 1u8
+            },
+        }
+        let start_ns = ExportFastFfi.monotonic_ns()
+        let rss_before = ExportFastFfi.vmrss_kb()
+        let req = TimedMp4ExportRequest {
+            project_dir: opts.project,
+            project: move project,
+            deliverable_id: deliv_opt,
+            composition_id: comp_id,
+            output_width: width,
+            output_height: height,
+            rel_out,
+            out_dir: opts.out_dir,
+            guides: opts.guides,
+            effect_policy: opts.policy,
+            crf: opts.crf,
+        }
+        let res = try run_timed_mp4_export(mut gpu, req)
+        let elapsed_ns = ExportFastFfi.monotonic_ns() - start_ns
+        let rss_after = ExportFastFfi.vmrss_kb()
+        let peak_rss = ExportFastFfi.vmhwm_kb()
+        match res {
+            .Ok(.Completed(report)) => {
+                if opts.sub == "bench-10min" {
+                    let elapsed_ms = elapsed_ns / 1_000_000u64
+                    let r = report.encode_report
+                    println_out(
+                        "BENCH frames=${r.frames_encoded} dims=${r.width}x${r.height} elapsed_ms=${elapsed_ms} rss_before_kb=${rss_before} rss_after_kb=${rss_after} peak_rss_kb=${peak_rss} audio_samples=${r.audio_samples_encoded} out=${r.output_path}"
+                    )
+                } else if opts.json {
+                    println_out(format_mp4_json(report))
+                } else {
+                    let r = report.encode_report
+                    println_out("Exported ${target_id} (${r.frames_encoded} frames, ${r.width}x${r.height}, ${r.encoder_name}) to ${r.output_path}")
+                }
+                0u8
+            },
+            .Ok(.Cancelled { current_frame, total_frames }) => {
+                println_err("cancelled at frame ${current_frame}/${total_frames}")
+                1u8
+            },
+            .Err(err) => {
+                println_err("error [${err.kind()}]: ${err.message()}")
+                1u8
+            },
+        }
+    } else if opts.sub == "render-frame" {
+        let .Some(rel_out) = opts.out_rel else {
+            println_err("error: render-frame requires --out REL")
+            return 2u8
+        }
+        let req = FrameRenderRequest {
+            project_dir: opts.project,
+            project: move project,
+            deliverable_id: opts.deliverable,
+            composition_id: opts.composition,
+            time: zonda.time.Ticks.new(opts.time_ticks),
+            guides: opts.guides,
+            effect_policy: opts.policy,
+        }
+        let res = try export_project_frame_png(mut gpu, req, rel_out, opts.out_dir)
+        match res {
+            .Ok(frame_res) => {
+                let path = match frame_res.output_path {
+                    .Some(p) => p,
+                    .None => "",
+                }
+                println_out("Rendered ${frame_res.image.width}x${frame_res.image.height} -> ${path}")
+                0u8
+            },
+            .Err(err) => {
+                println_err("error [${err.kind()}]: ${err.message()}")
+                1u8
+            },
+        }
+    } else {
+        println_err("error: unknown subcommand `${opts.sub}`")
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        NoopExportControl(),
+        ExportFastFfi,
+        frames.FramesFfi,
+        mix.MixFfi,
+        encode.EncodeFfi,
+        render.Wgpu, render.Memory, render.WgpuCallbacks,
+        text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles,
+        std.Unsafe,
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio
+    } {
+        run_cli()
+    }
+}
