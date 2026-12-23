@@ -1,0 +1,143 @@
+namespace timeline
+
+
+const FILM: Rate = Rate { num: 24000u32, den: 1001u32 }
+
+test "a pixel turned into a time and back is the same pixel at every zoom" {
+    for per_px in [1i64, 2, 3, 7, 999, 367_867, 5_880_000, 705_600_001, 9_000_000_000] {
+        for origin in [0i64, 1, 5_880_001, 705_600_000 * 7200 + 13] {
+            let s = Scale { origin, per_px }
+            for px in -50i64..4000 {
+                assert s.px(s.at(px)) == px
+                assert s.px(s.at(px) + per_px - 1) == px
+                assert s.px(s.at(px) - 1) == px - 1
+            }
+        }
+    }
+}
+
+test "fit shows the whole timeline and no more than a pixel per pixel of slack" {
+    for d in [1i64, 100, 705_600_000, 705_600_000 * 3601 + 7, 705_600_000 * 86400] {
+        for w in [1i64, 300, 1252, 3812] {
+            let s = fit_scale(d, w)
+            assert s.origin == 0 && s.at(w) >= d
+            assert s.per_px == 1 || (s.per_px - 1) * w < d
+        }
+    }
+    assert fit_scale(0, 0) == Scale { origin: 0, per_px: 1 }
+}
+
+test "zooming keeps the time under the pointer, also halfway through the glide" {
+    let s = Scale { origin: 12_345_678_901, per_px: 1_234_567 }
+    for px in [0i64, 1, 433, 1251] {
+        for to in [1i64, 294_294, 1_234_566, 2_000_003] {
+            let z = s.zoomed(px, to)
+            assert z.at(px) == s.at(px)
+            for t in [1i64, 250, 999] {
+                let mid = blend(s, z, t)
+                let off = mid.at(px) - s.at(px)
+                assert off.abs() <= px + 1 // rounding, a tick per pixel at most
+            }
+            assert blend(s, z, 1000) == z
+        }
+    }
+}
+
+test "the view never leaves the timeline" {
+    let s = Scale { origin: -5, per_px: 10 }
+    assert s.clamped(5000, 100).origin == 0
+    assert Scale { origin: 4500, per_px: 10 }.clamped(5000, 100).origin == 4000
+    assert Scale { origin: 4500, per_px: 100 }.clamped(5000, 100).origin == 0
+}
+
+priv fn expect_ruler(rate: Rate, per_px: i64, origin: i64) {
+    let r = ruler_for(rate, per_px, 60, 6)
+    let s = Scale { origin, per_px }
+    let marks = r.marks(s, 2000, std.i64.MAX)
+    let last_major: Option<i64> = .None
+    let last: Option<i64> = .None
+    for m in marks {
+        if last is .Some(p) { assert m.px - p >= 5 }
+        last = .Some(m.px)
+        if m.major {
+            if last_major is .Some(p) { assert m.px - p >= 59 }
+            last_major = .Some(m.px)
+        }
+        // Every mark is the start of a frame.
+        assert m.at % r.frame == 0
+        assert m.px == s.px(m.at)
+    }
+}
+
+test "ruler labels keep their distance at every zoom and frame rate" {
+    let rates = [FILM, Rate { num: 24u32, den: 1u32 }, Rate { num: 25u32, den: 1u32 }, Rate { num: 30000u32, den: 1001u32 }, Rate { num: 30u32, den: 1u32 }, Rate { num: 60u32, den: 1u32 }, Rate { num: 60000u32, den: 1001u32 }, Rate { num: 1u32, den: 2u32 }]
+    for rate in rates {
+        let per_px: i64 = 1000
+        while per_px < SECOND * 5000 {
+            expect_ruler(rate, per_px, 0)
+            expect_ruler(rate, per_px, SECOND * 3599 + 12345)
+            per_px = per_px * 5 / 4
+        }
+    }
+}
+
+test "a second starts at the first frame in it at 24000/1001" {
+    let r = ruler_for(FILM, 100_000, 60, 6)
+    assert r.major == Step.Frames(1)
+    let marks = r.marks(Scale { origin: 0, per_px: 100_000 }, 20_000, SECOND * 60)
+    // Second 1 begins at frame 24, a thousandth late; frame 23 is still in second 0.
+    assert marks[23].label(false) == "23f" && marks[24].label(false) == "00:01"
+    assert marks[24].at == 24 * FILM.frame_ticks()
+    assert ruler_for(FILM, 1_000_000, 60, 6).major == Step.Frames(4)
+    // After 1000 seconds and a bit the count is one frame short, and the marks still agree.
+    let far = Scale { origin: SECOND * 1000, per_px: 100_000 }
+    for m in r.marks(far, 20_000, SECOND * 2000) { assert m.frame < 24 && m.at >= m.second * SECOND }
+}
+
+test "ruler steps suit the zoom" {
+    let whole = Rate { num: 30u32, den: 1u32 }
+    assert ruler_for(whole, SECOND / 100, 60, 6) == Ruler { major: .Seconds(1), minor: .Frames(2), frame: 23_520_000, nominal: 30 }
+    assert ruler_for(whole, SECOND / 10, 60, 6).major == Step.Seconds(10)
+    assert ruler_for(whole, SECOND * 10, 60, 6).major == Step.Seconds(900)
+    assert ruler_for(whole, SECOND * 5000, 60, 6).major == Step.Seconds(345_600)
+}
+
+test "an empty timeline has no marks" {
+    let r = ruler_for(FILM, 1, 60, 6)
+    assert r.marks(Scale {}, 1000, 0).is_empty()
+}
+
+test "labels and timecodes" {
+    let m = Mark { px: 0, at: 0, major: true, second: 3725, frame: 0 }
+    assert m.label(true) == "1:02:05"
+    assert m.label(false) == "62:05"
+    assert Mark { frame: 12, ..m }.label(true) == "12f"
+    assert timecode(zonda.time.Ticks.new(0)) == "00:00:00.000"
+    assert timecode(zonda.time.Ticks.new(SECOND * 3725 + SECOND / 2)) == "01:02:05.500"
+    assert timecode(zonda.time.Ticks.new(SECOND - 1)) == "00:00:01.000"
+}
+
+test "each step shows exactly the next frame from any position at 24000/1001" {
+    let frame = FILM.frame_ticks()
+    assert frame == 29_429_400
+    let duration = zonda.time.Ticks.new(frame * 240 + 1000) // a sliver of a frame at the end
+    let last = last_frame(duration.value, frame)
+    assert last == 240
+    let at: i64 = 0
+    while at <= duration.value {
+        let shown = shown_frame(at, duration.value, frame)
+        let on = step_frame(zonda.time.Ticks.new(at), duration, FILM, 1).value
+        let back = step_frame(zonda.time.Ticks.new(at), duration, FILM, -1).value
+        if shown < last {
+            assert on == (shown + 1) * frame
+        } else {
+            assert on == at
+        }
+        assert back == std.num.max(shown - 1, 0) * frame
+        at += 1_234_567
+    }
+    // The last tick and the very end show the same frame, and step back to the same place.
+    assert step_frame(duration, duration, FILM, -1).value == 239 * frame
+    assert step_frame(duration, duration, FILM, 1) == duration
+    assert step_frame(zonda.time.Ticks.new(0), zonda.time.Ticks.new(0), FILM, 1).value == 0
+}

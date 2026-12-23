@@ -1,0 +1,317 @@
+/// The editor window as plain data. Its owner fills in the public fields of `Timeline` every
+/// refresh and carries out what `take_wishes` returns; projects, files and decoding stay outside.
+namespace timeline
+
+/// What the user asked for since the last refresh. The newest of each kind wins, so dragging
+/// along the ruler asks for one position a refresh however fast the mouse reports.
+pub struct Wishes {
+    /// Play (true) or pause (false).
+    pub playing: Option<bool> = .None
+    pub seek: Option<zonda.time.Ticks> = .None
+    /// The clip to select, or `.Some(.None)` to select nothing.
+    pub select: Option<Option<str>> = .None
+}
+
+/// The window's size in points, and how many device pixels a point has.
+@derive(Copy, Eq, Show)
+pub struct Room { pub width: f32, pub height: f32, pub px_per_pt: f32 = 1.0 }
+
+@derive(Copy, Eq, Show)
+enum Msg {
+    TogglePlay
+    GoTo(i64)
+    Step(i64)
+    /// Pointer places are points from the left edge of the ruler or the lane.
+    Scrub(f32)
+    ScrubEnd
+    Press(f32)
+    Point { at: Over, x: f32 }
+    Wheel { x: f32, dx: f32, dy: f32, along: bool, precise: bool }
+}
+
+@derive(Copy, Eq, Show)
+enum Over { Nothing, Ruler, Lane }
+
+/// Everything the ruler and lane drawing depends on; they are laid out again only when it changes.
+@derive(Copy, Eq)
+struct Laid { scale: Scale, room: Room, duration: i64, rate: Rate, clips: u64 }
+
+/// What the rest of the drawing depends on.
+struct Drawn { playhead: i64 = -1, playing: bool = false, message: str = "", selected: Option<str> = .None, hovered: Option<u64> = .None }
+
+struct Label { px: i64, text: str }
+
+pub struct Timeline {
+    pub duration: zonda.time.Ticks = zonda.time.ZERO
+    pub rate: Rate = Rate { num: 30u32, den: 1u32 }
+    pub playhead: zonda.time.Ticks = zonda.time.ZERO
+    pub playing: bool = false
+    /// The selected clip's id.
+    pub selected: Option<str> = .None
+    /// A sentence for the user, such as why something failed.
+    pub message: str = ""
+    /// The picture at the playhead and its size in pixels. It is drawn as large as fits.
+    pub picture: Option<ui.ImageId> = .None
+    pub picture_w: u32 = 1920u32
+    pub picture_h: u32 = 1080u32
+    /// In order and without overlaps. Replace them with `set_clips`.
+    priv clips: Vec<Clip> = []
+    priv clips_version: u64 = 0
+
+    priv wishes: Wishes = Wishes {}
+    priv room: Room = Room { width: 0.0, height: 0.0 }
+    priv scale: Scale = Scale {}
+    /// Where a zoom or scroll is heading; `scale` glides there.
+    priv goal: Scale = Scale {}
+    /// All of the timeline is in view, and stays so when the window or the duration changes.
+    priv fitted: bool = true
+    /// The pointer's pixel while it drags along the ruler; outside the track too.
+    priv scrub: Option<i64> = .None
+    priv over: Over = .Nothing
+    priv over_px: i64 = 0
+    priv hovered: Option<u64> = .None
+    priv now_ns: u64 = 0
+    priv last_playhead: i64 = 0
+
+    priv laid: Option<Laid> = .None
+    priv blocks: Vec<Block> = []
+    priv marks: Vec<Mark> = []
+    priv labels: Vec<Label> = []
+    priv drawn: Drawn = Drawn {}
+}
+
+const PAD: f32 = 14.0
+/// The narrowest a clip is drawn, and how far off a click may land and still hit such a clip.
+const TINY_PT: f32 = 3.0
+/// A ruler mark's smallest distance to the next.
+const MARK_PT: f32 = 6.0
+/// How wide one frame is at the closest zoom.
+const FRAME_PT: f32 = 80.0
+const GLIDE_NS: f64 = 45_000_000.0
+
+pub fn Timeline.set_clips(mut t: Timeline, move clips: Vec<Clip>) {
+    t.clips = move clips
+    t.clips_version += 1
+    t.hovered = .None
+}
+
+pub fn Timeline.take_wishes(mut t: Timeline) -> Wishes {
+    let w = t.wishes.clone()
+    t.wishes = Wishes {}
+    w
+}
+
+/// The pointer shape for where the pointer is.
+pub fn Timeline.cursor(t: Timeline) -> ui.PointerCursor {
+    if t.duration.value > 0 && (t.scrub is .Some(_) || t.over == .Ruler) { .ResizeEW } else { .Default }
+}
+
+fn to_px(pt: f32, room: Room) -> i64 { (pt * room.px_per_pt).round().to_i64() }
+
+/// Width of the ruler and the lane in device pixels.
+fn Timeline.track_px(t: Timeline) -> i64 {
+    std.num.max((((t.room.width - PAD * 2.0) * t.room.px_per_pt).floor()).to_i64(), 1)
+}
+
+fn Timeline.closest(t: Timeline) -> i64 {
+    std.num.min(closest_zoom(t.rate.frame_ticks(), to_px(FRAME_PT, t.room)), t.fit().per_px)
+}
+
+fn Timeline.fit(t: Timeline) -> Scale { fit_scale(t.duration.value, t.track_px()) }
+
+/// Lets the view move on: call it once a refresh, after filling in the fields and before drawing.
+/// Returns whether anything on screen changed.
+pub fn Timeline.refresh(mut t: Timeline, room: Room, now_ns: u64) -> bool {
+    let dt = std.num.min(now_ns.saturating_sub(t.now_ns), 50_000_000)
+    t.now_ns = now_ns
+    if room != t.room {
+        let old = t.room.px_per_pt
+        t.room = room
+        if room.px_per_pt != old {
+            // The same stretch of time stays in view when the window moves to a denser display.
+            t.goal.per_px = std.num.max((t.goal.per_px.to_f64() * (old / room.px_per_pt).to_f64()).round().to_i64(), 1)
+        }
+        t.settle_goal()
+        t.scale = t.goal
+    }
+    t.settle_goal()
+    if t.scrub is .Some(px) { t.scrub_on(px, dt) } else { t.follow() }
+    t.last_playhead = t.playhead.value
+    t.glide(dt)
+    let changed = t.lay_out()
+    t.hovered = if t.over == .Lane { t.clip_at_px(t.over_px) } else { .None }
+    let d = t.drawn
+    if d.playhead != t.playhead.value || d.playing != t.playing || d.message != t.message || d.selected != t.selected || d.hovered != t.hovered {
+        t.drawn = Drawn { playhead: t.playhead.value, playing: t.playing, message: t.message.clone(), selected: t.selected.clone(), hovered: t.hovered }
+        changed = true
+    }
+    changed
+}
+
+priv fn Timeline.settle_goal(mut t: Timeline) {
+    let fit = t.fit()
+    if t.goal.per_px >= fit.per_px { t.fitted = true }
+    t.goal = if t.fitted { fit } else { t.goal.clamped(t.duration.value, t.track_px()) }
+}
+
+/// Dragging past an end of the track pulls the timeline along, faster the further out.
+priv fn Timeline.scrub_on(mut t: Timeline, px: i64, dt: u64) {
+    let width = t.track_px()
+    let out = if px < 0 { px } else { std.num.max(px - width, 0) }
+    if out != 0 && !t.fitted {
+        let reach = to_px(200.0, t.room)
+        let speed = std.num.clamp(out, 0 - reach, reach) + (if out < 0 { 0 - 1 } else { 1 }) * to_px(6.0, t.room)
+        let by = (speed * t.goal.per_px).saturating_mul((dt / 1_000_000).to_i64()) / 60
+        t.goal.origin = t.goal.origin.saturating_add(by)
+        t.settle_goal()
+        t.scale = t.goal
+    }
+    t.seek_to(t.time_at(px))
+}
+
+/// The time at a pixel of the track. Past either end it is the time at that end.
+fn Timeline.time_at(t: Timeline, px: i64) -> i64 {
+    std.num.clamp(t.scale.at(std.num.clamp(px, 0, t.track_px())), 0, std.num.max(t.duration.value, 0))
+}
+
+/// Keeps the playhead in view: turns the page when playback runs off the right edge, and goes to
+/// it when it jumps.
+priv fn Timeline.follow(mut t: Timeline) {
+    if t.fitted || t.playhead.value == t.last_playhead { return }
+    let width = t.track_px()
+    let px = t.goal.px(t.playhead.value)
+    if px >= 0 && px < width { return }
+    let lead = if t.playing { width / 20 } else { width / 2 }
+    let from = t.goal
+    t.goal = Scale { origin: t.playhead.value.saturating_sub(lead * t.goal.per_px), ..t.goal }
+    t.settle_goal()
+    // A page glides; a jump across the timeline doesn't rush through all of it.
+    if (from.px(t.goal.origin)).abs() > width * 3 / 2 { t.scale = t.goal }
+}
+
+/// Moves the shown scale towards the goal.
+priv fn Timeline.glide(mut t: Timeline, dt: u64) {
+    if t.scale == t.goal { return }
+    let share = (1000.0 - (0.0 - dt.to_f64() / GLIDE_NS).exp() * 1000.0).to_i64()
+    let next = blend(t.scale, t.goal, share)
+    let px = t.goal.per_px
+    let close = (t.goal.origin - next.origin).abs() < px / 2 && (px - next.per_px).abs().saturating_mul(t.track_px()) < px
+    t.scale = if close || next == t.scale && share > 0 { t.goal } else { next }
+}
+
+/// Works out the blocks and the ruler for the current scale. Returns whether they changed.
+priv fn Timeline.lay_out(mut t: Timeline) -> bool {
+    let key = Laid { scale: t.scale, room: t.room, duration: t.duration.value, rate: t.rate, clips: t.clips_version }
+    if t.laid is .Some(old) && old == key { return false }
+    t.laid = .Some(key)
+    let width = t.track_px()
+    t.blocks = blocks_of(t.clips, t.scale, width, t.tiny_px())
+    let hours = t.duration.value >= SECOND * 3600
+    let label_px = to_px(label_width(t.duration.value) + 16.0, t.room)
+    t.marks = ruler_for(t.rate, t.scale.per_px, label_px, to_px(MARK_PT, t.room)).marks(t.scale, width, t.duration.value)
+    t.labels = []
+    let room_px = to_px(label_width(t.duration.value) + 6.0, t.room)
+    for m in t.marks {
+        // A label that would be cut at the right edge is left out.
+        if m.major && m.px + room_px <= width { t.labels.push(Label { px: m.px, text: m.label(hours) }) }
+    }
+    true
+}
+
+/// Points for the longest label in a timeline this long. The ruler's figures are all one width.
+fn label_width(duration: i64) -> f32 {
+    let hours = duration / (SECOND * 3600)
+    if hours >= 100 { 60.0 } else if hours >= 10 { 53.0 } else if hours >= 1 { 46.0 } else { 33.0 }
+}
+
+fn Timeline.tiny_px(t: Timeline) -> i64 { std.num.max(to_px(TINY_PT, t.room), 1) }
+
+fn Timeline.clip_at_px(t: Timeline, px: i64) -> Option<u64> {
+    clip_under(t.clips, t.blocks, t.scale, px, t.tiny_px(), t.tiny_px())
+}
+
+/// The playhead's place moves at once; the owner is told through `Wishes`.
+priv fn Timeline.seek_to(mut t: Timeline, at: i64) {
+    if at == t.playhead.value { return }
+    t.playhead = zonda.time.Ticks.new(at)
+    t.wishes.seek = .Some(t.playhead)
+}
+
+priv fn Timeline.set_playing(mut t: Timeline, on: bool) {
+    if t.playing == on { return }
+    t.playing = on
+    t.wishes.playing = .Some(on)
+}
+
+/// The pixel a pointer at `x` points is in.
+priv fn Timeline.pointer_px(t: Timeline, x: f32) -> i64 { (x * t.room.px_per_pt).floor().to_i64() }
+
+fn Timeline.update(mut t: Timeline, msg: Msg) {
+    match msg {
+        .TogglePlay => if t.duration.value > 0 { t.set_playing(!t.playing) }
+        .GoTo(at) => t.seek_to(std.num.clamp(at, 0, std.num.max(t.duration.value, 0)))
+        .Step(by) => {
+            t.set_playing(false)
+            t.seek_to(step_frame(t.playhead, t.duration, t.rate, by).value)
+        }
+        .Scrub(x) => {
+            if t.duration.value <= 0 { return }
+            t.set_playing(false)
+            let px = t.pointer_px(x)
+            t.scrub = .Some(px)
+            t.seek_to(t.time_at(px))
+        }
+        .ScrubEnd => t.scrub = .None
+        .Press(x) => {
+            let hit = t.clip_at_px(t.pointer_px(x))
+            t.selected = if hit is .Some(i) { .Some(t.clips[i].id.clone()) } else { .None }
+            t.wishes.select = .Some(t.selected.clone())
+        }
+        .Point { at, x } => {
+            t.over = at
+            t.over_px = t.pointer_px(x)
+        }
+        .Wheel { x, dx, dy, along, precise } => {
+            // A notch of a wheel is a small number of points; a touchpad already sends its own.
+            let gain: f32 = if precise { 1.0 } else { 4.0 }
+            if along || dx.abs() > dy.abs() {
+                t.scroll((if along && dx == 0.0 { dy } else { dx }) * gain)
+            } else {
+                t.zoom(t.pointer_px(x), dy)
+            }
+        }
+    }
+}
+
+priv fn Timeline.scroll(mut t: Timeline, points: f32) {
+    if t.fitted { return }
+    let by = to_px(points, t.room).saturating_mul(t.goal.per_px)
+    t.goal.origin = t.goal.origin.saturating_add(by)
+    t.keep_playhead()
+    t.settle_goal()
+}
+
+/// While it plays, scrolling and zooming stop where they would push the playhead out of view.
+priv fn Timeline.keep_playhead(mut t: Timeline) {
+    if !t.playing { return }
+    let edge = std.num.min(to_px(24.0, t.room), t.track_px() / 4)
+    let first = t.playhead.value.saturating_sub((t.track_px() - edge) * t.goal.per_px)
+    let last = t.playhead.value.saturating_sub(edge * t.goal.per_px)
+    t.goal.origin = std.num.clamp(t.goal.origin, first, last)
+}
+
+/// 48 points of wheel, two notches, double or halve what is in view.
+priv fn Timeline.zoom(mut t: Timeline, px: i64, dy: f32) {
+    if dy == 0.0 || t.duration.value <= 0 { return }
+    let fit = t.fit().per_px
+    let times = (std.num.clamp(dy, -480.0, 480.0).to_f64() * 0.6931471805599453 / 48.0).exp()
+    let to = (t.goal.per_px.to_f64() * times).round()
+    let per_px = if to >= fit.to_f64() { fit } else { std.num.max(to.to_i64(), t.closest()) }
+    if per_px == t.goal.per_px { return }
+    let anchor = std.num.clamp(px, 0, t.track_px())
+    // Taken from what is on screen, so what the pointer is on stays under it.
+    t.goal = Scale { origin: t.scale.at(anchor).saturating_sub(anchor.saturating_mul(per_px)), per_px }
+    t.fitted = per_px >= fit
+    t.keep_playhead()
+    t.settle_goal()
+}
