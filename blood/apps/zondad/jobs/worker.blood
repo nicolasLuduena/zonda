@@ -89,16 +89,30 @@ fn work_media_jobs(
 ) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
     loop {
         let spec = jobs.recv() ?? return
-        let outcome = run_media_job(spec, rust, commit_lock,
-            || job_is_cancelled(cancels, spec.slot, spec.number),
-            |value: f32| {
-                if done.len() < MAX_WAITING_REPORTS {
-                    let _ = done.send(Done.Job_progress { number: spec.number, value })
-                    waker.wake()
-                }
-            },
-        )
-        let _ = done.send(Done.Job_ended { number: spec.number, outcome })
+        let (outcome, voice_outcome): (JobOutcome, Option<VoiceOutcome>) = match spec.voice {
+            .Some(_) => run_media_job_full(spec, rust, commit_lock,
+                || job_is_cancelled(cancels, spec.slot, spec.number),
+                |value: f32| {
+                    if done.len() < MAX_WAITING_REPORTS {
+                        let _ = done.send(Done.Job_progress { number: spec.number, value })
+                        waker.wake()
+                    }
+                },
+            ),
+            .None => (
+                run_media_job(spec, rust, commit_lock,
+                    || job_is_cancelled(cancels, spec.slot, spec.number),
+                    |value: f32| {
+                        if done.len() < MAX_WAITING_REPORTS {
+                            let _ = done.send(Done.Job_progress { number: spec.number, value })
+                            waker.wake()
+                        }
+                    },
+                ),
+                .None,
+            ),
+        }
+        let _ = done.send(Done.Job_ended { number: spec.number, caller: spec.caller, outcome, voice_outcome })
         waker.wake()
     }
 }
@@ -117,28 +131,81 @@ fn job_is_cancelled(cancels: Vec<std.sync.Atomic<u64>>, slot: u64, number: u64) 
 /// Runs one job from start to end. `stopped` says whether it was cancelled, `report` gets how far
 /// it is. No secret is in the outcome.
 fn run_media_job(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> JobOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
-    if stopped() { return .Cancelled }
+    let (outcome, _) = run_media_job_full(spec, rust, commit_lock, stopped, report)
+    outcome
+}
+
+/// Runs one job from start to end, also returning the synchronous HTTP reply for `audio_synth`.
+pub fn run_media_job_full(spec: MediaJobSpec, rust: RustDaemon, commit_lock: std.sync.Channel<()>, stopped: || -> bool, report: |f32| -> ()) -> (JobOutcome, Option<VoiceOutcome>) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, media_import.MediaImportFfi } {
+    let is_voice = spec.voice is .Some(_)
+    if stopped() {
+        return (.Cancelled, if is_voice { .Some(.Err { status: 409, message: "audio_synth job was cancelled" }) } else { .None })
+    }
     let loaded = try zonda.secrets.UserSecretStore.load_from_config_dir(spec.config_dir)
     let store = match loaded {
         .Ok(store) => store,
-        .Err(e) => return .Failed { reason: e.message() },
+        .Err(e) => {
+            let msg = e.message()
+            return (.Failed { reason: msg.clone() }, if is_voice { .Some(.Err { status: 400, message: msg }) } else { .None })
+        }
     }
     let secrets = store.all_secret_values_for_redaction()
     report(0.0f32)
     let files = JobFiles {}
-    let result = try {
-        let ran = execute_local_job(spec, store, mut secrets, mut files, stopped, report)?
-        if !ran || stopped() { JobOutcome.Cancelled } else {
-            let max = job_artifact_limit(spec.tool)
-            // After this point the job finishes even when it is cancelled, like any edit under way.
-            let made = commit_artifact(spec, files.artifact, max, secrets, rust, commit_lock)?
-            JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision }
+    let result: Result<(JobOutcome, Option<VoiceOutcome>), VoiceError> = try {
+        let ran = try {
+            execute_local_job(spec, store, mut secrets, mut files, stopped, report)?
+        } catch {
+            je => fail map_job_error_for_voice(je, is_voice),
+        }
+        if !ran || stopped() {
+            (JobOutcome.Cancelled, if is_voice { .Some(.Err { status: 409, message: "audio_synth job was cancelled" }) } else { .None })
+        } else {
+            match spec.voice {
+                .Some(voice_spec) => {
+                    let made = import_and_commit_audio_synth_artifact(spec, voice_spec, files.artifact, secrets, rust, commit_lock)?
+                    (
+                        JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision },
+                        .Some(.Ok { json: made.response_json }),
+                    )
+                }
+                .None => {
+                    let max = job_artifact_limit(spec.tool)
+                    // After this point the job finishes even when it is cancelled, like any edit under way.
+                    let made = try { commit_artifact(spec, files.artifact, max, secrets, rust, commit_lock)? } catch {
+                        je => fail VoiceError.Transport { reason: je.message },
+                    }
+                    (JobOutcome.Succeeded { asset_id: made.asset_id, relative_path: made.relative_path, revision: made.revision }, .None)
+                }
+            }
         }
     }
     files.discard()
     match result {
-        .Ok(outcome) => outcome,
-        .Err(e) => if stopped() { .Cancelled } else { .Failed { reason: zonda.secrets.redact_secrets_in_text(e.message, secrets) } },
+        .Ok(pair) => pair,
+        .Err(err) => {
+            if stopped() {
+                (.Cancelled, if is_voice { .Some(.Err { status: 409, message: "audio_synth job was cancelled" }) } else { .None })
+            } else if is_voice {
+                let cleaned = redact_and_sanitize_audio_synth_error(err, secrets)
+                let msg = cleaned.message()
+                (.Failed { reason: msg.clone() }, .Some(.Err { status: cleaned.status(), message: msg }))
+            } else {
+                let redacted = zonda.secrets.redact_secrets_in_text(err.message(), secrets)
+                (.Failed { reason: redacted }, .None)
+            }
+        }
+    }
+}
+
+fn map_job_error_for_voice(je: JobError, is_voice: bool) -> VoiceError {
+    if !is_voice { return .Transport { reason: je.message.clone() } }
+    match je.status {
+        400 => .InvalidMediaToolRequest { reason: je.message.clone() },
+        409 => .TooManyActiveMediaJobs { limit: MAX_ACTIVE_MEDIA_JOBS },
+        413 => .MediaToolOutputTooLarge { tool_id: "audio_synth", max_bytes: 0 },
+        504 => .MediaToolTimeout { tool_id: "audio_synth", timeout_ms: 0 },
+        _ => .Transport { reason: je.message.clone() },
     }
 }
 

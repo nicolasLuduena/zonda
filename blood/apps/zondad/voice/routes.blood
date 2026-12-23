@@ -1,0 +1,317 @@
+/// Route ownership, Copy Doc safe bounded reading, tool discovery, request planning, and event
+/// loop integration for `POST /v1/media-tools/audio-synth`, ported from `handle_audio_synth` in
+/// `crates/zondad/src/server.rs` and `run_audio_synth_for_state` in `crates/zondad/src/media_job.rs`.
+namespace zondad
+
+pub const VOICE_SYNTH_PATH: str = "/v1/media-tools/audio-synth"
+
+/// Route group for voiceover synthesis (`POST /v1/media-tools/audio-synth`).
+pub fn voice() -> Group {
+    Group {
+        name: "voice",
+        paths: [VOICE_SYNTH_PATH],
+    }
+}
+
+/// Outcome of planning a `POST /v1/media-tools/audio-synth` request on a general worker.
+pub enum VoicePlan {
+    /// Hand off to the Rust daemon (e.g. `HttpAsync` cloud TTS tools or oversized provenance).
+    Pass_on,
+    /// Reject immediately with exact HTTP status and JSON error body.
+    Refuse(Reply),
+    /// Run as a tracked local `MediaJob` on the job worker pool, replying to the waiting HTTP client
+    /// once complete.
+    Start(MediaJobSpec),
+}
+
+/// Returns the effective HTTP endpoint policy for loading tool manifests (`ZT_LOOPBACK=1` enables
+/// loopback HTTP endpoints exclusively for integration tests, matching Rust replay contract).
+pub fn effective_voice_http_policy() -> zonda.tools.HttpEndpointPolicy needs { std.sys.Env } {
+    if (std.sys.Env.var("ZT_LOOPBACK") ?? "") == "1" {
+        zonda.tools.HttpEndpointPolicy.allow_loopback_for_tests()
+    } else {
+        zonda.tools.HttpEndpointPolicy.strict()
+    }
+}
+
+/// Discovers all valid `MediaToolManifest`s in precedence order (built-in -> `config_dir/plugins`
+/// -> `project_dir/plugins`, where later overrides earlier by `tool.id`).
+pub fn discover_media_tools(
+    config_dir: str,
+    project_dir: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> Map<str, zonda.tools.MediaToolManifest> needs { std.sys.Fs } {
+    let by_id: Map<str, zonda.tools.MediaToolManifest> = Map.new()
+    let whisper = zonda.tools.builtin_whisper_media_tool_manifest()
+    by_id.insert(whisper.id.clone(), whisper)
+    if (try zonda.tools.builtin_video_gen_starter_manifest()) is .Ok(starter) {
+        by_id.insert(starter.id.clone(), starter)
+    }
+    let limits = zonda.tools.PluginParseLimits.default()
+    for parent in [config_dir.clone(), project_dir.clone()] {
+        for path in tool_manifest_paths(parent, parent == project_dir) {
+            let bytes = read_bounded_regular_file(path, zonda.tools.DEFAULT_MAX_PLUGIN_MANIFEST_BYTES) ?? continue
+            let tool = zonda.tools.MediaToolManifest.from_json_bytes_with_policy(bytes, limits, policy) ?? continue
+            by_id.insert(tool.id.clone(), tool)
+        }
+    }
+    by_id
+}
+
+/// Resolves the target `AudioSynth` Media Tool: explicit `tool_id` (checking kind == `AudioSynth`),
+/// or deterministic lexicographically first `AudioSynth` tool when `tool_id` is `None`.
+pub fn resolve_audio_synth_tool(
+    tool_id: Option<str>,
+    config_dir: str,
+    project_dir: str,
+    policy: zonda.tools.HttpEndpointPolicy,
+) -> zonda.tools.MediaToolManifest needs { std.sys.Fs } fails { VoiceError } {
+    let all = discover_media_tools(config_dir, project_dir, policy)
+    match tool_id {
+        .Some(tid) => {
+            let .Some(found) = all.lookup(tid) else {
+                fail .Plugin { message: "media tool not found: ${tid}", status: 404 }
+            }
+            if !(found.kind is .AudioSynth) {
+                fail .InvalidMediaToolRequest {
+                    reason: "specified media tool is not of kind `audio_synth`",
+                }
+            }
+            found
+        }
+        .None => {
+            let ids: Vec<str> = []
+            for key in all.keys_view() {
+                if all.lookup(key) is .Some(t) && t.kind is .AudioSynth {
+                    ids.push(key.clone())
+                }
+            }
+            ids.sort_by { a, b => std.text.cmp(a, b) }
+            if ids.is_empty() {
+                fail .InvalidMediaToolRequest {
+                    reason: "no `audio_synth` Media Tool plugin is configured",
+                }
+            }
+            let .Some(first) = all.lookup(ids[0]) else {
+                fail .InvalidMediaToolRequest {
+                    reason: "no `audio_synth` Media Tool plugin is configured",
+                }
+            }
+            first
+        }
+    }
+}
+
+/// Safely reads and validates a canonical `docs/.../*.md` Copy Doc for voiceover synthesis with
+/// non-symlink / non-FIFO opening (`O_NONBLOCK | O_NOFOLLOW`) and a strict
+/// `MAX_AUDIO_SYNTH_TEXT_BYTES` ceiling. Returns `(content, normalized_rel_path)`.
+pub fn read_copy_doc_for_synth(
+    canonical_dir: str,
+    rel_path: str,
+) -> (str, str) needs { std.sys.Fs } fails { VoiceError } {
+    let normalized = try { zonda.doc.validate_copy_doc_path(rel_path)? } catch { de => fail .Doc(de) }
+    let resolved_path = try { zonda.doc.resolve_copy_doc_path(canonical_dir, normalized)? } catch { de => fail .Doc(de) }
+
+    // Open with O_NONBLOCK | O_NOFOLLOW and verify S_ISREG to prevent symlink/FIFO races.
+    let opened = try { zonda.doc.open_regular_file(resolved_path)? } catch { de => fail .Doc(de) }
+    let .Some((fd, stat)) = move opened else {
+        fail .Doc(.InvalidField {
+            field: "copy_doc.path",
+            reason: "Copy Doc target must be a regular file",
+        })
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    if stat.len > MAX_AUDIO_SYNTH_TEXT_BYTES {
+        fail .Doc(.FileTooLarge { actual: stat.len, max: MAX_AUDIO_SYNTH_TEXT_BYTES })
+    }
+    let cap = if stat.len < MAX_AUDIO_SYNTH_TEXT_BYTES { stat.len } else { MAX_AUDIO_SYNTH_TEXT_BYTES }
+    let buf = std.bytes.Bytes.with_capacity(cap)
+    let read_cap = MAX_AUDIO_SYNTH_TEXT_BYTES + 1
+    let total: u64 = 0
+    while total < read_cap {
+        let got = try { std.sys.Fs.read_some_max(fd, mut buf, read_cap - total)? } catch {
+            ioe => fail .Io {
+                path: resolved_path.clone(),
+                detail: ioe.kind.message(),
+                not_found: ioe.kind is .NotFound,
+            },
+        }
+        if got == 0 { break }
+        total += got
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    if bytes.len() > MAX_AUDIO_SYNTH_TEXT_BYTES {
+        fail .Doc(.FileTooLarge { actual: bytes.len(), max: MAX_AUDIO_SYNTH_TEXT_BYTES })
+    }
+
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { at } => fail .Proto(.InvalidUtf8 {
+            valid_up_to: at,
+            detail: "invalid utf-8 sequence at byte ${at}",
+        }),
+    }
+    if zonda.doc.is_blank(text) {
+        fail .InvalidMediaToolRequest {
+            reason: "Copy Doc is empty and cannot be synthesized to voiceover audio",
+        }
+    }
+    if zonda.doc.contains_nul(text) {
+        fail .InvalidMediaToolRequest {
+            reason: "Copy Doc content cannot contain NUL bytes",
+        }
+    }
+    (text, normalized)
+}
+
+/// Plans a `POST /v1/media-tools/audio-synth` request on a general worker thread.
+pub fn plan_voice_call(
+    body: [u8],
+    folders: PluginFolders,
+    default_config_dir: Option<str>,
+) -> VoicePlan needs { std.sys.Env, std.sys.Fs } {
+    let planned = try plan_voice_inner(body, folders, default_config_dir)
+    match planned {
+        .Ok(plan) => plan,
+        .Err(err) => .Refuse(err.to_reply()),
+    }
+}
+
+fn plan_voice_inner(
+    body: [u8],
+    folders: PluginFolders,
+    default_config_dir: Option<str>,
+) -> VoicePlan needs { std.sys.Env, std.sys.Fs } fails { VoiceError } {
+    let daemon_req = decode_audio_synth_daemon_request(body)?
+    let request = daemon_req.request
+    try { request.validate()? } catch { pe => fail .Proto(pe) }
+
+    try { zonda.doc.validate_no_traversal_str(daemon_req.project_dir)? } catch { de => fail .Doc(de) }
+    let canonical_dir = try { zonda.doc.canonicalize_existing(daemon_req.project_dir)? } catch { de => fail .Doc(de) }
+    let project = try { zonda.doc.load_project_dir(canonical_dir)? } catch { de => fail .Doc(de) }
+
+    let (resolved_text, source_copy_doc_path): (str, Option<str>) = match (request.text, request.copy_doc_path) {
+        (.Some(inline), .None) => (inline.clone(), .None),
+        (.None, .Some(rel_path)) => {
+            let (content, norm) = read_copy_doc_for_synth(canonical_dir, rel_path)?
+            (content, .Some(norm))
+        }
+        _ => {
+            fail .InvalidMediaToolRequest {
+                reason: "exactly one of `text` or `copy_doc_path` is required",
+            }
+        }
+    }
+
+    let config_dir = match daemon_req.config_dir {
+        .Some(raw) => {
+            try { zonda.doc.validate_no_traversal_str(raw)? } catch { de => fail .Doc(de) }
+            raw.clone()
+        }
+        .None => {
+            let remembered = folders.find(daemon_req.project_dir, canonical_dir)
+            if remembered is .Some(dir) {
+                dir
+            } else if default_config_dir is .Some(dir) {
+                try { zonda.doc.validate_no_traversal_str(dir)? } catch { de => fail .Doc(de) }
+                dir.clone()
+            } else {
+                return .Pass_on
+            }
+        }
+    }
+
+    let policy = effective_voice_http_policy()
+    let resolved_tool = resolve_audio_synth_tool(request.tool_id, config_dir, canonical_dir, policy)?
+
+    // Fail fast on invalid timeline placement before running any tool or handing off to Rust.
+    precheck_audio_synth_placement(project, request)?
+
+    // HttpAsync tools still run in the Rust daemon until HTTPS jobs move to Blood.
+    if !(resolved_tool.backend_kind() is .Subprocess) {
+        // Still pre-validate `{voice_id}` path segment security when present in submit.url.
+        if resolved_tool.effective_backend() is .HttpAsync(cfg) && cfg.submit.url.contains("{voice_id}") {
+            let encoded_voice = validate_url_path_voice_id(request.voice_id)?
+            let expanded = voice_replace_all(cfg.submit.url, "{voice_id}", encoded_voice)
+            validate_no_dot_url_path_segments(expanded)?
+        }
+        return .Pass_on
+    }
+
+    // Validate subprocess tool manifest and audio_synth output extension.
+    try { resolved_tool.validate_with_policy(policy)? } catch {
+        te => fail .Plugin { message: te.message(), status: 400 },
+    }
+    if project.ext.get_view(zonda.tools.MEDIA_PROVENANCE_EXT_NAMESPACE) is .Some(record)
+        && record.len() > MAX_LOCAL_PROVENANCE_BYTES
+    {
+        return .Pass_on
+    }
+
+    let params: Map<str, std.json.Value> = Map.new()
+    params.insert("text", .Str { value: resolved_text })
+    params.insert("language", .Str { value: request.language.clone() })
+    params.insert("voice_id", .Str { value: request.voice_id.clone() ?? "" })
+    params.insert("speed", clean_f32_json_value(request.speed ?? 1.0f32))
+
+    .Start(MediaJobSpec {
+        project_dir: canonical_dir,
+        config_dir,
+        tool: resolved_tool,
+        params,
+        voice: .Some(VoiceSynthJobSpec {
+            request,
+            source_copy_doc_path,
+        }),
+    })
+}
+
+priv fn voice_replace_all(haystack: str, needle: str, replacement: str) -> str {
+    if needle.is_empty() { return haystack.clone() }
+    let parts = haystack.split(needle)
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(replacement) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// Hands a `POST /v1/media-tools/audio-synth` request to a general worker for planning.
+fn Front.ask_voice_synth(mut f: Front, i: u64, move request: Request) needs { std.sys.Net, std.sys.Poll } {
+    if !(request.method is .Post) { f.hand_over(i, move request); return }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(request.body.view_of())
+    f.jobs.push(Job.Plan_voice {
+        who: f.name(i),
+        body,
+        folders: f.media.folders.clone(),
+        default_config_dir: f.default_config_dir.clone(),
+    })
+    f.clients[i].request = .Some(move request)
+}
+
+/// Carries out the planned `audio_synth` action: passes HttpAsync tools on to Rust, refuses
+/// invalid requests immediately, or starts a tracked local job and keeps client `i` waiting until
+/// the job finishes.
+fn Front.voice_planned(mut f: Front, i: u64, plan: VoicePlan) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    match plan {
+        .Pass_on => f.hand_over_waiting(i),
+        .Refuse(reply) => f.answer(i, reply),
+        .Start(planned) => {
+            let spec = planned.clone()
+            if f.stopping { f.answer(i, Reply.error(503, "the daemon is stopping")); return }
+            f.media.folders.remember(spec.project_dir, spec.config_dir)
+            spec.caller = f.name(i)
+            let added = try f.media.store.add(mut spec, zonda.secrets.now_rfc3339())
+            match added {
+                .Ok(record) => {
+                    f.clients[i].request = .None
+                    f.media.queue.push(spec)
+                    f.tell_job(record, 0)
+                }
+                .Err(e) => f.answer(i, Reply.error(e.status, e.message)),
+            }
+        }
+    }
+}
