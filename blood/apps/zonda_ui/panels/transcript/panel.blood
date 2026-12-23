@@ -1,15 +1,376 @@
-/// Words of the video: find, cut, tidy up.
-/// Not built yet (U12). README.md, "Panels", says how to fill this in.
+/// Transcript panel state, message handling, and daemon integration (U12).
+///
+/// Ported from `TranscriptHost for ShellState` and transcript lifecycle hooks in
+/// `crates/zonda-ui/src/shell.rs` and `dispatch_transcript_cut_cmd` in
+/// `crates/zonda-ui/src/daemon.rs`.
 namespace zonda_ui.panels.transcript
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_CUT_PREFIX: str = "transcript-cut-"
 
-@derive(Copy)
-pub enum Msg { Nothing }
+/// State held privately by the Transcript panel.
+pub struct State {
+    pub panel: TranscriptPanelState = TranscriptPanelState.new()
+    pub find_open: bool = false
+    pub find_query: str = ""
+    pub find_active_match: Option<u64> = .None
+    pub next_cut_request_id: u64 = 1u64
+    pub pending_cut: Option<(u64, str)> = .None
+    pub undo_pending: bool = false
+    /// Locally tracked playhead tick (updated on word clicks; U8 Player will later share a
+    /// canonical playhead / seek hook via `Desk` / `Ask`).
+    pub playhead: zonda.time.Ticks = zonda.time.ZERO
+    pub last_comp_id: Option<str> = .None
+}
 
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) { zonda_ui.stub(mut v, "transcript", "U12", desk) }
+pub enum Msg {
+    SelectTranscript(str)
+    ClickWord { index: u32, seek_tick: zonda.time.Ticks }
+    ToggleSpanExtend
+    SetCutMode(zonda.proto.TranscriptCutMode)
+    ClearSelection
+    DispatchCut
+    DispatchUndo
+    OpenFind
+    FindQueryChanged(str)
+    StepFind(bool)
+    CloseFind
+    Nothing
+}
 
-pub fn on(mut _s: State, _msg: Msg, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {}
+priv fn cut_tag(request_id: u64) -> str { "$TAG_CUT_PREFIX$request_id" }
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+/// Widget id of the in-pane find query input, for `cmds.focus(...)` when Ctrl+F opens Find.
+pub fn find_input_id() -> ui.Id {
+    ui.key("window")
+        .child("page")
+        .child("workspace-body")
+        .child("pane-slot-chat")
+        .child("slot-chat-content")
+        .child("transcript")
+        .child("transcript-panel")
+        .child("transcript-find-bar")
+        .child("inner")
+        .child("transcript-find-query")
+}
+
+priv fn decode_mirror_transcript_docs(m: zonda_ui.Mirror) -> Map<str, zonda.doc.TranscriptDocument> {
+    let docs = decode_transcript_docs(m.transcript_docs)
+    let no_ops: Vec<zonda.proto.DiffOp> = []
+    if transcript_docs_consistent_with_project(m.project, docs, no_ops) {
+        return docs
+    }
+    let consistent: Map<str, zonda.doc.TranscriptDocument> = Map.new()
+    for id in zonda.doc.sorted_keys(docs) {
+        let .Some(doc) = docs.lookup(id) else { continue }
+        let .Some(asset) = m.project.transcripts.get_view(id) else { continue }
+        if doc.id == asset.id
+            && doc.language == asset.language
+            && doc.words.len() == asset.word_count.to_u64()
+            && doc.duration() == asset.duration
+        {
+            consistent.insert(id.clone(), move doc)
+        }
+    }
+    consistent
+}
+
+/// Resolves the active `ActiveTranscriptView` for the currently open project mirror.
+pub fn active_view(s: State, desk: zonda_ui.Desk) -> Option<ActiveTranscriptView> {
+    let .Some(m) = desk.mirror else { return .None }
+    let docs = decode_mirror_transcript_docs(m)
+    resolve_active_transcript_view(
+        m.project,
+        docs,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+        s.panel,
+    )
+}
+
+/// Returns `true` when the active composition in `desk` is a timed composition.
+pub fn has_timed_composition(desk: zonda_ui.Desk) -> bool {
+    let .Some(m) = desk.mirror else { return false }
+    resolve_active_timed_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    ) is .Some(_)
+}
+
+/// Returns `(active_match_index, total_matches)` for the current find query.
+pub fn find_matches(s: State, desk: zonda_ui.Desk) -> (Option<u64>, u64) {
+    if !s.find_open || s.find_query.trim().is_empty() {
+        return (.None, 0u64)
+    }
+    let .Some(view) = active_view(s, desk) else { return (.None, 0u64) }
+    let total = transcript_find_match_indices(view, s.find_query).len()
+    let active: Option<u64> = match s.find_active_match {
+        .Some(idx) if idx < total => .Some(idx)
+        _ => .None
+    }
+    (active, total)
+}
+
+/// Reconciles `State` with the active mirror's transcript view and clamps the tracked playhead.
+priv fn reconcile(mut s: State, desk: zonda_ui.Desk) {
+    let .Some(m) = desk.mirror else {
+        s.panel.reconcile_with_view(.None, 0u32)
+        s.playhead = zonda.time.ZERO
+        s.last_comp_id = .None
+        return
+    }
+    let meta_opt = resolve_active_timed_composition(
+        m.project,
+        desk.layout.selection.selected_deliverable_id,
+        desk.composition_id,
+    )
+    let .Some(meta) = meta_opt else {
+        s.panel.reconcile_with_view(.None, 0u32)
+        s.playhead = zonda.time.ZERO
+        s.last_comp_id = .None
+        return
+    }
+    if s.last_comp_id != .Some(meta.composition_id.clone()) {
+        s.last_comp_id = .Some(meta.composition_id.clone())
+        s.playhead = zonda.time.ZERO
+    } else if s.playhead > meta.duration {
+        s.playhead = meta.duration
+    }
+    let docs = decode_mirror_transcript_docs(m)
+    let tr_view = resolve_active_transcript_view(
+        m.project,
+        docs,
+        desk.layout.selection.selected_deliverable_id,
+        .Some(meta.composition_id.clone()),
+        s.panel,
+    )
+    match tr_view {
+        .Some(v) => {
+            s.panel.reconcile_with_view(.Some(v.transcript_id.clone()), v.total_word_count)
+            if s.panel.last_seek_word_index() is .None && s.panel.last_seek_tick() is .None {
+                s.playhead = zonda.time.ZERO
+            }
+        }
+        .None => s.panel.reconcile_with_view(.None, 0u32)
+    }
+}
+
+pub fn on(
+    mut s: State,
+    msg: Msg,
+    desk: zonda_ui.Desk,
+    mut out: zonda_ui.Out,
+    mut cmds: ui.Cmds<zonda_ui.Msg>,
+) {
+    match msg {
+        .SelectTranscript(transcript_id) => {
+            s.panel.select_transcript(transcript_id)
+        }
+        .ClickWord { index, seek_tick } => {
+            let target_tick = if active_view(s, desk) is .Some(v) {
+                word_seek_target_tick(v, index) ?? seek_tick
+            } else {
+                seek_tick
+            }
+            let _ = s.panel.click_word(index, target_tick, false)
+            s.panel.set_notice(.None)
+            s.playhead = target_tick
+        }
+        .ToggleSpanExtend => {
+            let _ = s.panel.toggle_span_extend()
+        }
+        .SetCutMode(mode) => {
+            s.panel.set_cut_mode(mode)
+        }
+        .ClearSelection => {
+            s.panel.clear_selection()
+            s.panel.set_error(.None)
+            s.panel.set_notice(.None)
+        }
+        .DispatchCut => dispatch_cut(mut s, desk, mut out)
+        .DispatchUndo => dispatch_undo(mut s, desk, mut out)
+        .OpenFind => {
+            if !desk.has_blocking_modal() {
+                s.find_open = true
+                s.find_active_match = .None
+                cmds.focus(find_input_id())
+            }
+        }
+        .FindQueryChanged(query) => {
+            s.find_query = query.clone()
+        }
+        .StepFind(forward) => step_find(mut s, desk, forward)
+        .CloseFind => {
+            s.find_open = false
+            s.find_query = ""
+            s.find_active_match = .None
+        }
+        .Nothing => {}
+    }
+}
+
+priv fn step_find(mut s: State, desk: zonda_ui.Desk, forward: bool) {
+    let (_, total) = find_matches(s, desk)
+    if total == 0u64 {
+        s.find_active_match = .None
+        return
+    }
+    let next = match s.find_active_match {
+        .Some(current) if current < total => {
+            if forward {
+                (current + 1u64) % total
+            } else if current == 0u64 {
+                total - 1u64
+            } else {
+                current - 1u64
+            }
+        }
+        _ => if forward { 0u64 } else { total - 1u64 }
+    }
+    s.find_active_match = .Some(next)
+}
+
+priv fn dispatch_cut(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.panel.is_cut_pending() { return }
+    if !desk.is_connected() { return }
+    let .Some(m) = desk.mirror else { return }
+    let .Some(view) = active_view(s, desk) else { return }
+    let .Some(selection) = view.selection else {
+        let msg = localize_transcript_action_error(desk.i18n, .NoWordSpanSelected)
+        s.panel.set_error(.Some(msg))
+        return
+    }
+
+    let label_args = zonda.i18n.Args.new()
+    label_args.text("transcript", view.transcript_id)
+    label_args.number("start", selection.start_index().to_i64())
+    label_args.number("end", selection.end_index().to_i64())
+    let tx_label = desk.say_with("transcript-cut-tx-label", label_args)
+
+    let docs = decode_transcript_docs(m.transcript_docs)
+    let built = try build_transcript_cut_transaction(
+        m.project,
+        docs,
+        view.composition_id,
+        view.transcript_id,
+        view.cut_mode,
+        selection,
+        view.timeline_offset,
+        tx_label,
+    )
+    match move built {
+        .Ok(tx) => {
+            let encoded = try tx.to_json_pretty()
+            match move encoded {
+                .Ok(tx_json) => {
+                    let request_id = s.next_cut_request_id
+                    s.next_cut_request_id = if request_id == 18_446_744_073_709_551_615u64 {
+                        request_id
+                    } else {
+                        request_id + 1u64
+                    }
+                    s.panel.set_cut_pending(true)
+                    s.panel.set_error(.None)
+                    s.panel.set_notice(.None)
+                    s.pending_cut = .Some((request_id, m.project_dir.clone()))
+                    out.ask(.Edit { tag: cut_tag(request_id), transaction: move tx_json })
+                }
+                .Err(err) => {
+                    let msg = localize_transcript_action_error(desk.i18n, .Protocol { reason: "$err" })
+                    s.panel.set_notice(.None)
+                    s.panel.set_error(.Some(msg))
+                }
+            }
+        }
+        .Err(err) => {
+            let msg = localize_transcript_action_error(desk.i18n, err)
+            s.panel.set_notice(.None)
+            s.panel.set_error(.Some(msg))
+        }
+    }
+}
+
+priv fn dispatch_undo(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || desk.mirror is .None { return }
+    s.panel.set_error(.None)
+    s.panel.set_notice(.None)
+    s.undo_pending = true
+    out.ask(.Undo)
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.panel.reset()
+            s.find_open = false
+            s.find_query = ""
+            s.find_active_match = .None
+            s.pending_cut = .None
+            s.undo_pending = false
+            s.playhead = zonda.time.ZERO
+            s.last_comp_id = .None
+            reconcile(mut s, desk)
+        }
+        .Disconnected => {
+            s.find_open = false
+            s.find_query = ""
+            s.find_active_match = .None
+            s.panel.reset()
+            s.pending_cut = .None
+            s.undo_pending = false
+            s.playhead = zonda.time.ZERO
+            s.last_comp_id = .None
+        }
+        .Connected => {
+            s.panel.set_cut_pending(false)
+            s.pending_cut = .None
+            s.undo_pending = false
+            reconcile(mut s, desk)
+        }
+        .Synced { .. } => {
+            s.undo_pending = false
+            reconcile(mut s, desk)
+        }
+        .SelectionChanged => {
+            reconcile(mut s, desk)
+        }
+        .EventsMissed => {
+            s.undo_pending = false
+            s.panel.set_error(.None)
+            s.panel.set_notice(.None)
+            reconcile(mut s, desk)
+        }
+        .Answer { tag, result } => {
+            if s.pending_cut.clone() is .Some((pending_id, pending_dir)) && tag == cut_tag(pending_id) {
+                s.pending_cut = .None
+                s.panel.set_cut_pending(false)
+                if desk.is_open(pending_dir) {
+                    match result {
+                        .Ok(_) => {
+                            s.panel.clear_selection()
+                            s.panel.set_error(.None)
+                            s.panel.set_notice(.Some(desk.say("transcript-cut-applied-notice")))
+                        }
+                        .Err(reason) => {
+                            s.panel.set_notice(.None)
+                            let localized = localize_transcript_client_error(desk.i18n, reason)
+                            s.panel.set_error(.Some(desk.say_about("transcript-cut-failed", "reason", localized)))
+                            // Clear shell-level tx-dispatch-failed notice so only the panel error banner shows.
+                            out.ask(.Say(""))
+                        }
+                    }
+                }
+            }
+        }
+        .Refused { tag, .. } => {
+            if s.pending_cut.clone() is .Some((pending_id, _)) && tag == cut_tag(pending_id) {
+                s.pending_cut = .None
+                s.panel.set_cut_pending(false)
+            }
+            if tag == "undo" {
+                s.undo_pending = false
+            }
+        }
+        _ => {}
+    }
+}
