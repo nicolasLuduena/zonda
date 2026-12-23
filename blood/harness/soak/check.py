@@ -3,6 +3,7 @@
 The steps run twice, against Blood's daemon and against Rust's alone. Answers, events and files must
 be the same."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -285,7 +286,12 @@ def same_view(steps):
 def inherited(daemon):
     """The Rust daemon holds neither our lock nor any of our sockets."""
     def held(pid):
-        return {os.readlink(f"/proc/{pid}/fd/{n}") for n in os.listdir(f"/proc/{pid}/fd") if int(n) > 2}
+        found = set()
+        for n in os.listdir(f"/proc/{pid}/fd"):
+            # The daemon is at work, so one of them may close while we look.
+            with contextlib.suppress(FileNotFoundError):
+                if int(n) > 2: found.add(os.readlink(f"/proc/{pid}/fd/{n}"))
+        return found
     ours, theirs = held(daemon.process.pid), held(daemon.child)
     own = os.path.join(daemon.runtime, "daemon.lock")
     expect(own in ours and own not in theirs, "the Rust daemon holds our lock")
