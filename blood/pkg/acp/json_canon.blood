@@ -1,0 +1,782 @@
+namespace zonda.acp
+
+/// Matches Rust's `char::is_control` (Unicode General Category `Cc`).
+pub fn is_rust_control(c: u32) -> bool {
+    c <= 0x1Fu32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+/// Matches Rust's `char::is_whitespace` (Unicode `White_Space` property, 25 code points).
+pub fn is_rust_whitespace(c: u32) -> bool {
+    (c >= 0x09u32 && c <= 0x0Du32)
+        || c == 0x20u32
+        || c == 0x85u32
+        || c == 0xA0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+/// UTF-8 byte length of a Unicode scalar value.
+pub fn utf8_len(c: u32) -> u64 {
+    if c <= 0x7Fu32 { 1 }
+    else if c <= 0x7FFu32 { 2 }
+    else if c <= 0xFFFFu32 { 3 }
+    else { 4 }
+}
+
+/// Strips trailing ASCII spaces from `s`.
+pub fn trim_end_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' {
+        end -= 1
+    }
+    "${s[..end]}"
+}
+
+/// Encodes a `std.json.Value` canonically to match Rust `serde_json::to_string(&Value)`:
+/// object keys deduplicated (last wins) and sorted in UTF-8 byte order (`BTreeMap`), and numbers
+/// normalized to `u64` / `i64` / `f64`.
+pub fn encode_json_value_canonical(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_value_canonical(mut out, v)
+    out.into_str_lossy()
+}
+
+pub fn push_json_value_canonical(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => push_canonical_number(mut out, value.text),
+        .Str { value } => out.push_str(std.json.encode(value)),
+        .List { items } => {
+            out.push_byte('[')
+            let n = items.len()
+            for i in 0..n {
+                if i > 0 { out.push_byte(',') }
+                push_json_value_canonical(mut out, items.get(i))
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let n = std.num.min<u64>(keys.len(), values.len())
+            // Deduplicate keys (last value wins, matching serde_json's BTreeMap insert).
+            let last_idx: Map<str, u64> = Map.new()
+            for i in 0..n {
+                last_idx.insert(keys.get(i).clone(), i)
+            }
+            let sorted_keys: Vec<str> = []
+            for k in last_idx.keys_view() {
+                sorted_keys.push(k.clone())
+            }
+            sorted_keys.sort()
+            out.push_byte('{')
+            for i in 0..sorted_keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let key = sorted_keys[i]
+                let idx = last_idx.lookup(key) ?? 0
+                out.push_str(std.json.encode(key))
+                out.push_byte(':')
+                push_json_value_canonical(mut out, values.get(idx))
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn push_canonical_number(mut out: std.bytes.Bytes, text: str) {
+    // Rust `serde_json` parses lexical `-0` as `-0.0` (f64), never integer `0`.
+    if text == "-0" {
+        out.push_str("-0.0")
+        return ()
+    }
+    let is_float = text.contains(".") || text.contains("e") || text.contains("E")
+    if !is_float {
+        let u: Option<u64> = try std.num.parse_u64(text)
+        if u is .Some(n) {
+            out.push_str(std.json.encode(n))
+            return ()
+        }
+        let s: Option<i64> = try std.num.parse_i64(text)
+        if s is .Some(n) {
+            out.push_str(std.json.encode(n))
+            return ()
+        }
+    }
+    let f = try std.num.parse_f64(text)
+    match f {
+        .Ok(n) => {
+            if n == 0.0 && text.starts_with("-") {
+                out.push_str("-0.0")
+            } else {
+                out.push_str(std.json.encode(n))
+            }
+        },
+        .Err(_) => out.push_str(text),
+    }
+}
+
+/// Returns the number of leading valid UTF-8 bytes before the first invalid sequence (matching
+/// Rust's `std::str::Utf8Error::valid_up_to`), or `bytes.len` when the entire slice is valid UTF-8.
+pub fn utf8_valid_up_to(bytes: [u8]) -> u64 {
+    let n = bytes.len
+    let i: u64 = 0
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80u8 {
+            i += 1
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1 >= n { return i }
+            let b1 = bytes[i + 1]
+            if b1 < 0x80u8 || b1 > 0xBFu8 { return i }
+            i += 2
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2 >= n { return i }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            if b0 == 0xE0u8 && (b1 < 0xA0u8 || b1 > 0xBFu8) { return i }
+            if b0 == 0xEDu8 && (b1 < 0x80u8 || b1 > 0x9Fu8) { return i }
+            if b0 != 0xE0u8 && b0 != 0xEDu8 && (b1 < 0x80u8 || b1 > 0xBFu8) { return i }
+            if b2 < 0x80u8 || b2 > 0xBFu8 { return i }
+            i += 3
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3 >= n { return i }
+            let b1 = bytes[i + 1]
+            let b2 = bytes[i + 2]
+            let b3 = bytes[i + 3]
+            if b0 == 0xF0u8 && (b1 < 0x90u8 || b1 > 0xBFu8) { return i }
+            if b0 == 0xF4u8 && (b1 < 0x80u8 || b1 > 0x8Fu8) { return i }
+            if b0 != 0xF0u8 && b0 != 0xF4u8 && (b1 < 0x80u8 || b1 > 0xBFu8) { return i }
+            if b2 < 0x80u8 || b2 > 0xBFu8 { return i }
+            if b3 < 0x80u8 || b3 > 0xBFu8 { return i }
+            i += 4
+        } else {
+            return i
+        }
+    }
+    n
+}
+
+// --- Streaming JSON parser matching Rust `serde` + `serde_json` error precedence ---
+
+/// Default `serde_json` recursion limit (128: fails once container nesting depth reaches 128).
+const SERDE_JSON_RECURSION_LIMIT: u64 = 128
+
+/// One key-value entry buffered by an internally-tagged serde enum's map visitor.
+pub struct TaggedEntry {
+    pub key: str
+    pub value: std.json.Value
+}
+
+/// Content buffered by `parse_tagged_enum`, matching Rust serde's `TaggedContentVisitor`:
+/// - `Map`: JSON object with `tag_field` extracted and remaining entries preserved in order.
+/// - `Seq`: JSON array with element 0 as variant tag and remaining elements in `items`.
+pub enum TaggedContent {
+    Map { tag: str, entries: Vec<TaggedEntry> }
+    Seq { tag: str, items: Vec<std.json.Value> }
+}
+
+/// Result of `parse_tagged_enum`: the buffered tagged content plus the byte offset immediately
+/// after the parsed JSON value (for `check_trailing_json` after variant decoding succeeds).
+pub struct TaggedParseResult {
+    pub content: TaggedContent
+    pub end_pos: u64
+}
+
+priv struct JsonStream {
+    text: str
+    pos: u64
+    depth: u64
+}
+
+priv fn json_eof(reason: str) -> AcpError {
+    AcpError.MalformedJson { class: "json Eof", reason: reason.clone() }
+}
+
+priv fn json_syntax(reason: str) -> AcpError {
+    AcpError.MalformedJson { class: "json Syntax", reason: reason.clone() }
+}
+
+pub fn json_data(reason: str) -> AcpError {
+    AcpError.MalformedJson { class: "json Data", reason: reason.clone() }
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_ws(mut s: JsonStream) {
+    let n = s.text.len()
+    while s.pos < n && is_json_ws(s.text.byte(s.pos)) {
+        s.pos += 1
+    }
+}
+
+/// Checks that only JSON whitespace follows `pos` in `text`, matching `serde_json::Deserializer::end`.
+pub fn check_trailing_json(text: str, pos: u64) fails { AcpError } {
+    let n = text.len()
+    let i = pos
+    while i < n && is_json_ws(text.byte(i)) {
+        i += 1
+    }
+    if i < n {
+        fail json_syntax("trailing characters")
+    }
+}
+
+/// Parses an internally-tagged serde enum value from `text`, matching Rust `serde_json` streaming
+/// error precedence (`json Eof` vs `json Syntax` vs `json Data`) on both object and sequence forms.
+pub fn parse_tagged_enum(
+    text: str,
+    tag_field: str,
+    valid_tags: [str],
+) -> TaggedParseResult fails { AcpError } {
+    let s = JsonStream { text: text.clone(), pos: 0, depth: 0 }
+    skip_ws(mut s)
+    let n = s.text.len()
+    if s.pos >= n {
+        fail json_eof("EOF while parsing a value")
+    }
+    let b = s.text.byte(s.pos)
+    if b == '{' {
+        let content = parse_tagged_map(mut s, tag_field, valid_tags)?
+        return TaggedParseResult { content, end_pos: s.pos }
+    }
+    if b == '[' {
+        let content = parse_tagged_seq(mut s, tag_field, valid_tags)?
+        return TaggedParseResult { content, end_pos: s.pos }
+    }
+    if b == 'n' {
+        s.pos += 1
+        expect_ident(mut s, "ull")?
+        fail json_data("invalid type: null, expected internally tagged enum")
+    }
+    if b == 't' {
+        s.pos += 1
+        expect_ident(mut s, "rue")?
+        fail json_data("invalid type: boolean `true`, expected internally tagged enum")
+    }
+    if b == 'f' {
+        s.pos += 1
+        expect_ident(mut s, "alse")?
+        fail json_data("invalid type: boolean `false`, expected internally tagged enum")
+    }
+    if b == '"' {
+        let _ = parse_string(mut s)?
+        fail json_data("invalid type: string, expected internally tagged enum")
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let _ = parse_number(mut s)?
+        fail json_data("invalid type: number, expected internally tagged enum")
+    }
+    fail json_syntax("expected value")
+}
+
+priv fn parse_tagged_seq(
+    mut s: JsonStream,
+    tag_field: str,
+    valid_tags: [str],
+) -> TaggedContent fails { AcpError } {
+    enter_depth(mut s)?
+    s.pos += 1
+    skip_ws(mut s)
+    let n = s.text.len()
+    if s.pos >= n {
+        fail json_eof("EOF while parsing a list")
+    }
+    if s.text.byte(s.pos) == ']' {
+        s.pos += 1
+        s.depth -= 1
+        fail json_data("missing field `$tag_field`")
+    }
+    let tag = parse_tag_ident(mut s, valid_tags)?
+    let items: Vec<std.json.Value> = []
+    loop {
+        skip_ws(mut s)
+        if s.pos >= n {
+            fail json_eof("EOF while parsing a list")
+        }
+        let ch = s.text.byte(s.pos)
+        if ch == ']' {
+            s.pos += 1
+            s.depth -= 1
+            break
+        }
+        if ch == ',' {
+            s.pos += 1
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing a value")
+            }
+            if s.text.byte(s.pos) == ']' {
+                fail json_syntax("trailing comma")
+            }
+            items.push(parse_value(mut s)?)
+        } else {
+            fail json_syntax("expected `,` or `]`")
+        }
+    }
+    TaggedContent.Seq { tag, items }
+}
+
+priv fn parse_tagged_map(
+    mut s: JsonStream,
+    tag_field: str,
+    valid_tags: [str],
+) -> TaggedContent fails { AcpError } {
+    enter_depth(mut s)?
+    s.pos += 1
+    skip_ws(mut s)
+    let n = s.text.len()
+    if s.pos >= n {
+        fail json_eof("EOF while parsing an object")
+    }
+    if s.text.byte(s.pos) == '}' {
+        s.pos += 1
+        s.depth -= 1
+        fail json_data("missing field `$tag_field`")
+    }
+    let tag: Option<str> = .None
+    let entries: Vec<TaggedEntry> = []
+    loop {
+        if s.text.byte(s.pos) != '"' {
+            fail json_syntax("key must be a string")
+        }
+        let key = parse_string(mut s)?
+        if key == tag_field {
+            if tag.is_some() {
+                fail json_data("duplicate field `$tag_field`")
+            }
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing an object")
+            }
+            if s.text.byte(s.pos) != ':' {
+                fail json_syntax("expected `:`")
+            }
+            s.pos += 1
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing a value")
+            }
+            tag = .Some(parse_tag_ident(mut s, valid_tags)?)
+        } else {
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing an object")
+            }
+            if s.text.byte(s.pos) != ':' {
+                fail json_syntax("expected `:`")
+            }
+            s.pos += 1
+            let value = parse_value(mut s)?
+            entries.push(TaggedEntry { key, value })
+        }
+        skip_ws(mut s)
+        if s.pos >= n {
+            fail json_eof("EOF while parsing an object")
+        }
+        let ch = s.text.byte(s.pos)
+        if ch == '}' {
+            s.pos += 1
+            s.depth -= 1
+            break
+        }
+        if ch == ',' {
+            s.pos += 1
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing an object")
+            }
+            if s.text.byte(s.pos) == '}' {
+                fail json_syntax("trailing comma")
+            }
+        } else {
+            fail json_syntax("expected `,` or `}`")
+        }
+    }
+    let .Some(found_tag) = tag else {
+        fail json_data("missing field `$tag_field`")
+    }
+    TaggedContent.Map { tag: found_tag, entries }
+}
+
+priv fn parse_tag_ident(mut s: JsonStream, valid_tags: [str]) -> str fails { AcpError } {
+    skip_ws(mut s)
+    let n = s.text.len()
+    if s.pos >= n {
+        fail json_eof("EOF while parsing a value")
+    }
+    let b = s.text.byte(s.pos)
+    if b == '"' {
+        let tag = parse_string(mut s)?
+        let ok = for i in 0..valid_tags.len {
+            if tag == valid_tags[i] { break true }
+        } else { false }
+        if !ok {
+            fail json_data("unknown variant `$tag`")
+        }
+        return tag
+    }
+    if b == '{' {
+        fail json_data("invalid type: map, expected variant identifier")
+    }
+    if b == '[' {
+        fail json_data("invalid type: sequence, expected variant identifier")
+    }
+    if b == 'n' {
+        s.pos += 1
+        expect_ident(mut s, "ull")?
+        fail json_data("invalid type: null, expected variant identifier")
+    }
+    if b == 't' {
+        s.pos += 1
+        expect_ident(mut s, "rue")?
+        fail json_data("invalid type: boolean `true`, expected variant identifier")
+    }
+    if b == 'f' {
+        s.pos += 1
+        expect_ident(mut s, "alse")?
+        fail json_data("invalid type: boolean `false`, expected variant identifier")
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let _ = parse_number(mut s)?
+        fail json_data("invalid type: number, expected variant identifier")
+    }
+    fail json_syntax("expected value")
+}
+
+priv fn enter_depth(mut s: JsonStream) fails { AcpError } {
+    s.depth += 1
+    if s.depth >= SERDE_JSON_RECURSION_LIMIT {
+        fail json_syntax("recursion limit exceeded")
+    }
+}
+
+priv fn parse_value(mut s: JsonStream) -> std.json.Value fails { AcpError } {
+    skip_ws(mut s)
+    let n = s.text.len()
+    if s.pos >= n {
+        fail json_eof("EOF while parsing a value")
+    }
+    let b = s.text.byte(s.pos)
+    if b == 'n' {
+        s.pos += 1
+        expect_ident(mut s, "ull")?
+        return .Null
+    }
+    if b == 't' {
+        s.pos += 1
+        expect_ident(mut s, "rue")?
+        return .Bool { value: true }
+    }
+    if b == 'f' {
+        s.pos += 1
+        expect_ident(mut s, "alse")?
+        return .Bool { value: false }
+    }
+    if b == '"' {
+        return .Str { value: parse_string(mut s)? }
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return .Number { value: std.json.Number { text: parse_number(mut s)? } }
+    }
+    if b == '[' {
+        enter_depth(mut s)?
+        s.pos += 1
+        skip_ws(mut s)
+        let items: Vec<std.json.Value> = []
+        if s.pos >= n {
+            fail json_eof("EOF while parsing a list")
+        }
+        if s.text.byte(s.pos) == ']' {
+            s.pos += 1
+            s.depth -= 1
+            return .List { items: items.items }
+        }
+        loop {
+            items.push(parse_value(mut s)?)
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing a list")
+            }
+            let ch = s.text.byte(s.pos)
+            if ch == ']' {
+                s.pos += 1
+                s.depth -= 1
+                break
+            }
+            if ch == ',' {
+                s.pos += 1
+                skip_ws(mut s)
+                if s.pos >= n {
+                    fail json_eof("EOF while parsing a value")
+                }
+                if s.text.byte(s.pos) == ']' {
+                    fail json_syntax("trailing comma")
+                }
+            } else {
+                fail json_syntax("expected `,` or `]`")
+            }
+        }
+        return .List { items: items.items }
+    }
+    if b == '{' {
+        enter_depth(mut s)?
+        s.pos += 1
+        skip_ws(mut s)
+        let keys: Vec<str> = []
+        let values: Vec<std.json.Value> = []
+        if s.pos >= n {
+            fail json_eof("EOF while parsing an object")
+        }
+        if s.text.byte(s.pos) == '}' {
+            s.pos += 1
+            s.depth -= 1
+            return .Object { keys: keys.items, values: values.items }
+        }
+        loop {
+            if s.text.byte(s.pos) != '"' {
+                fail json_syntax("key must be a string")
+            }
+            let key = parse_string(mut s)?
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing an object")
+            }
+            if s.text.byte(s.pos) != ':' {
+                fail json_syntax("expected `:`")
+            }
+            s.pos += 1
+            let val = parse_value(mut s)?
+            keys.push(key)
+            values.push(val)
+            skip_ws(mut s)
+            if s.pos >= n {
+                fail json_eof("EOF while parsing an object")
+            }
+            let ch = s.text.byte(s.pos)
+            if ch == '}' {
+                s.pos += 1
+                s.depth -= 1
+                break
+            }
+            if ch == ',' {
+                s.pos += 1
+                skip_ws(mut s)
+                if s.pos >= n {
+                    fail json_eof("EOF while parsing an object")
+                }
+                if s.text.byte(s.pos) == '}' {
+                    fail json_syntax("trailing comma")
+                }
+            } else {
+                fail json_syntax("expected `,` or `}`")
+            }
+        }
+        return .Object { keys: keys.items, values: values.items }
+    }
+    fail json_syntax("expected value")
+}
+
+priv fn expect_ident(mut s: JsonStream, expected: str) fails { AcpError } {
+    let n = s.text.len()
+    for i in 0..expected.len() {
+        if s.pos >= n {
+            fail json_eof("EOF while parsing a value")
+        }
+        if s.text.byte(s.pos) != expected.byte(i) {
+            fail json_syntax("expected ident")
+        }
+        s.pos += 1
+    }
+}
+
+priv fn parse_string(mut s: JsonStream) -> str fails { AcpError } {
+    let n = s.text.len()
+    s.pos += 1 // consume opening '"'
+    let out = std.bytes.Bytes.new()
+    while s.pos < n {
+        let b = s.text.byte(s.pos)
+        if b == '"' {
+            s.pos += 1
+            return out.into_str_lossy()
+        }
+        if b < 0x20u8 {
+            fail json_syntax("control character found while parsing a string")
+        }
+        if b == '\\' {
+            s.pos += 1
+            if s.pos >= n {
+                fail json_eof("EOF while parsing a string")
+            }
+            let esc = s.text.byte(s.pos)
+            s.pos += 1
+            if esc == '"' { out.push_byte('"') }
+            else if esc == '\\' { out.push_byte('\\') }
+            else if esc == '/' { out.push_byte('/') }
+            else if esc == 'b' { out.push_byte(0x08u8) }
+            else if esc == 'f' { out.push_byte(0x0Cu8) }
+            else if esc == 'n' { out.push_byte('\n') }
+            else if esc == 'r' { out.push_byte('\r') }
+            else if esc == 't' { out.push_byte('\t') }
+            else if esc == 'u' {
+                let code = parse_hex4(mut s)?
+                if code >= 0xD800u32 && code <= 0xDBFFu32 {
+                    if s.pos >= n {
+                        fail json_eof("EOF while parsing a string")
+                    }
+                    if s.text.byte(s.pos) != '\\' {
+                        fail json_syntax("unexpected end of hex escape")
+                    }
+                    s.pos += 1
+                    if s.pos >= n {
+                        fail json_eof("EOF while parsing a string")
+                    }
+                    if s.text.byte(s.pos) != 'u' {
+                        fail json_syntax("unexpected end of hex escape")
+                    }
+                    s.pos += 1
+                    let low = parse_hex4(mut s)?
+                    if low < 0xDC00u32 || low > 0xDFFFu32 {
+                        fail json_syntax("lone leading surrogate in hex escape")
+                    }
+                    let scalar = 0x10000u32 + ((code - 0xD800u32) << 10) + (low - 0xDC00u32)
+                    push_utf8_scalar(mut out, scalar)
+                } else if code >= 0xDC00u32 && code <= 0xDFFFu32 {
+                    fail json_syntax("lone leading surrogate in hex escape")
+                } else {
+                    push_utf8_scalar(mut out, code)
+                }
+            } else {
+                fail json_syntax("invalid escape")
+            }
+        } else {
+            out.push_byte(b)
+            s.pos += 1
+        }
+    }
+    fail json_eof("EOF while parsing a string")
+}
+
+priv fn parse_hex4(mut s: JsonStream) -> u32 fails { AcpError } {
+    let n = s.text.len()
+    // Match `serde_json::decode_hex_escape`: require 4 remaining bytes before checking digits.
+    if s.pos + 4 > n {
+        fail json_eof("EOF while parsing a string")
+    }
+    let v: u32 = 0
+    for _ in 0u64..4 {
+        let b = s.text.byte(s.pos)
+        if !is_hex_digit(b) {
+            fail json_syntax("invalid escape")
+        }
+        v = (v << 4) | hex_val(b)
+        s.pos += 1
+    }
+    v
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn parse_number(mut s: JsonStream) -> str fails { AcpError } {
+    let n = s.text.len()
+    let start = s.pos
+    if s.pos < n && s.text.byte(s.pos) == '-' {
+        s.pos += 1
+        if s.pos >= n {
+            fail json_eof("EOF while parsing a value")
+        }
+    }
+    let has_nonzero_sig = false
+    let first = s.text.byte(s.pos)
+    if first == '0' {
+        s.pos += 1
+        if s.pos < n && s.text.byte(s.pos) >= '0' && s.text.byte(s.pos) <= '9' {
+            fail json_syntax("invalid number")
+        }
+    } else if first >= '1' && first <= '9' {
+        has_nonzero_sig = true
+        s.pos += 1
+        while s.pos < n && s.text.byte(s.pos) >= '0' && s.text.byte(s.pos) <= '9' {
+            s.pos += 1
+        }
+    } else {
+        fail json_syntax("invalid number")
+    }
+    if s.pos < n && s.text.byte(s.pos) == '.' {
+        s.pos += 1
+        if s.pos >= n {
+            fail json_eof("EOF while parsing a value")
+        }
+        let d = s.text.byte(s.pos)
+        if d < '0' || d > '9' {
+            fail json_syntax("invalid number")
+        }
+        while s.pos < n {
+            let dig = s.text.byte(s.pos)
+            if dig < '0' || dig > '9' { break }
+            if dig != '0' { has_nonzero_sig = true }
+            s.pos += 1
+        }
+    }
+    let exp_neg = false
+    if s.pos < n && (s.text.byte(s.pos) == 'e' || s.text.byte(s.pos) == 'E') {
+        s.pos += 1
+        if s.pos >= n {
+            fail json_eof("EOF while parsing a value")
+        }
+        let sign = s.text.byte(s.pos)
+        if sign == '+' || sign == '-' {
+            exp_neg = sign == '-'
+            s.pos += 1
+            if s.pos >= n {
+                fail json_eof("EOF while parsing a value")
+            }
+        }
+        let d = s.text.byte(s.pos)
+        if d < '0' || d > '9' {
+            fail json_syntax("invalid number")
+        }
+        while s.pos < n && s.text.byte(s.pos) >= '0' && s.text.byte(s.pos) <= '9' {
+            s.pos += 1
+        }
+    }
+    let num_text = "${s.text[start..s.pos]}"
+    // Validate f64 range (zero significands and negative-exponent underflows always fit f64).
+    let f = try std.num.parse_f64(num_text)
+    match f {
+        .Ok(v) => if !v.is_finite() { fail json_syntax("number out of range") },
+        .Err(_) => if has_nonzero_sig && !exp_neg { fail json_syntax("number out of range") },
+    }
+    num_text
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_u32() }
+    else { (b - 'A' + 10u8).to_u32() }
+}

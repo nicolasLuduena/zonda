@@ -1,0 +1,275 @@
+namespace zonda.acp
+
+/// Most options one request may offer; the rest are dropped.
+pub const MAX_PERMISSION_OPTIONS: u64 = 8
+
+/// Most requests one session may have waiting for an answer; the rest are declined.
+pub const MAX_PENDING_PERMISSIONS: u64 = 16
+
+const MAX_PERMISSION_ID_BYTES: u64 = 256
+const MAX_OPTION_NAME_CHARS: u64 = 80
+const MAX_TITLE_CHARS: u64 = 240
+
+/// What choosing an option means, as the agent declared it.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum PermissionOptionKind {
+    AllowOnce
+    AllowAlways
+    RejectOnce
+    RejectAlways
+}
+
+priv fn parse_permission_option_kind(raw: str) -> Option<PermissionOptionKind> {
+    match raw {
+        "allow_once" => .Some(.AllowOnce),
+        "allow_always" => .Some(.AllowAlways),
+        "reject_once" => .Some(.RejectOnce),
+        "reject_always" => .Some(.RejectAlways),
+        _ => .None,
+    }
+}
+
+/// One answer the agent offers to its own request.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct PermissionOption {
+    pub option_id: str
+    /// The agent's own wording for this option.
+    pub name: str
+    pub kind: PermissionOptionKind
+}
+
+/// An agent's question, waiting for a permission decision.
+@derive(Eq, Show)
+pub struct PermissionRequest {
+    /// Assigned by the session; names this request when answering it.
+    pub request_id: str
+    pub tool_call_id: str
+    /// What the agent wants to do, in its own words, when it said.
+    pub title: Option<str> = .None
+    pub kind: Option<str> = .None
+    pub options: Vec<PermissionOption>
+}
+
+pub fn PermissionRequest.encode_json(r: PermissionRequest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"request_id\":")
+    out.push_str(std.json.encode(r.request_id))
+    out.push_str(",\"tool_call_id\":")
+    out.push_str(std.json.encode(r.tool_call_id))
+    if r.title is .Some(t) {
+        out.push_str(",\"title\":")
+        out.push_str(std.json.encode(t))
+    }
+    if r.kind is .Some(k) {
+        out.push_str(",\"kind\":")
+        out.push_str(std.json.encode(k))
+    }
+    out.push_str(",\"options\":[")
+    for i in 0..r.options.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(r.options[i]))
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+/// The answer to a `PermissionRequest`.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "outcome", rename_all: "snake_case", deny_unknown_fields)
+pub enum PermissionDecision {
+    /// One of the options the request offered.
+    Selected { option_id: str }
+    /// No answer: the turn was cancelled, or nobody could be asked.
+    Cancelled
+}
+
+/// The `result` of the JSON-RPC response that carries this decision to the agent,
+/// matching Rust `serde_json::to_string(&decision.to_rpc_result())` (alphabetical keys).
+pub fn PermissionDecision.to_rpc_result(d: PermissionDecision) -> str {
+    match d {
+        .Selected { option_id } => "{\"outcome\":{\"optionId\":${std.json.encode(option_id)},\"outcome\":\"selected\"}}",
+        .Cancelled => "{\"outcome\":{\"outcome\":\"cancelled\"}}",
+    }
+}
+
+/// Decodes a `PermissionDecision` from untrusted JSON bytes, matching Rust's UTF-8 validation,
+/// `serde` internally-tagged enum (both object and sequence forms), and `serde_json` streaming
+/// error classification (`InvalidUtf8` / `MalformedJson`).
+pub fn PermissionDecision.from_json_bytes(bytes: [u8]) -> PermissionDecision fails { AcpError } {
+    let text = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => {
+            let valid_up_to = utf8_valid_up_to(bytes)
+            fail AcpError.InvalidUtf8 {
+                valid_up_to,
+                reason: "invalid UTF-8 at byte $valid_up_to",
+            }
+        },
+    }
+    let parsed = parse_tagged_enum(text, "outcome", ["selected", "cancelled"])?
+    let decision = match parsed.content {
+        .Map { tag, entries } => match tag {
+            // Rust `#[serde(tag = "outcome", deny_unknown_fields)]` ignores extra fields on
+            // internally-tagged unit variants in map form.
+            "cancelled" => PermissionDecision.Cancelled,
+            "selected" => {
+                let option_id: Option<str> = .None
+                for entry in entries {
+                    if entry.key == "option_id" {
+                        if option_id.is_some() {
+                            fail json_data("duplicate field `option_id`")
+                        }
+                        let .Some(s) = entry.value.as_str() else {
+                            fail json_data("expected string for `option_id`")
+                        }
+                        option_id = .Some(s)
+                    } else {
+                        fail json_data("unknown field `${entry.key}`")
+                    }
+                }
+                let .Some(id) = option_id else {
+                    fail json_data("missing field `option_id`")
+                }
+                PermissionDecision.Selected { option_id: id }
+            },
+            _ => fail json_data("unknown variant `$tag`"),
+        },
+        .Seq { tag, items } => match tag {
+            "cancelled" => {
+                if !items.is_empty() {
+                    fail json_data("invalid length ${items.len()}, expected 0 elements in sequence")
+                }
+                PermissionDecision.Cancelled
+            },
+            "selected" => {
+                if items.len() != 1 {
+                    fail json_data("invalid length ${items.len()}, expected 1 element in sequence")
+                }
+                let .Some(id) = items[0].as_str() else {
+                    fail json_data("expected string for `option_id`")
+                }
+                PermissionDecision.Selected { option_id: id }
+            },
+            _ => fail json_data("unknown variant `$tag`"),
+        },
+    }
+    check_trailing_json(text, parsed.end_pos)?
+    decision
+}
+
+/// One item of a prompt turn's stream: something the agent did, or something it asks.
+@derive(Eq)
+pub enum TurnItem {
+    Event(AgentEvent)
+    Permission(PermissionRequest)
+}
+
+/// Reads the `params` of a `session/request_permission` request. `.None` when the request names
+/// no tool call or offers no option this client understands, in which case it is declined.
+pub fn parse_permission_request(
+    params: std.json.Value,
+    request_id: str,
+) -> Option<PermissionRequest> {
+    let .Some(tool_call) = params.get_view("toolCall") else { return .None }
+    if !tool_call.is_object() { return .None }
+    let .Some(tc_id_val) = tool_call.get_view("toolCallId") else { return .None }
+    let .Some(tool_call_id) = tc_id_val.as_str() else { return .None }
+    if tool_call_id.is_empty() || tool_call_id.len() > MAX_PERMISSION_ID_BYTES {
+        return .None
+    }
+    let title: Option<str> = match tool_call.get_view("title") {
+        .Some(tv) => match tv.as_str() {
+            .Some(raw) => {
+                let cleaned = clean_text(raw, MAX_TITLE_CHARS)
+                if cleaned.is_empty() { .None } else { .Some(cleaned) }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let kind: Option<str> = match tool_call.get_view("kind") {
+        .Some(kv) => match kv.as_str() {
+            .Some(k) if k.len() <= MAX_PERMISSION_ID_BYTES => .Some(k),
+            _ => .None,
+        },
+        .None => .None,
+    }
+
+    let .Some(raw_options) = params.get_view("options") else { return .None }
+    if !raw_options.is_array() { return .None }
+
+    let options: Vec<PermissionOption> = []
+    for i in 0..raw_options.len() {
+        if options.len() >= MAX_PERMISSION_OPTIONS {
+            break
+        }
+        let .Some(raw) = raw_options.at_view(i) else { continue }
+        let .Some(id_val) = raw.get_view("optionId") else { continue }
+        let .Some(option_id) = id_val.as_str() else { continue }
+        if option_id.is_empty() || option_id.len() > MAX_PERMISSION_ID_BYTES {
+            continue
+        }
+        let .Some(kind_val) = raw.get_view("kind") else { continue }
+        let .Some(kind_raw) = kind_val.as_str() else { continue }
+        let .Some(opt_kind) = parse_permission_option_kind(kind_raw) else { continue }
+        let duplicate = for seen in options {
+            if seen.option_id == option_id { break true }
+        } else { false }
+        if duplicate {
+            continue
+        }
+        let name = match raw.get_view("name") {
+            .Some(nv) => match nv.as_str() {
+                .Some(raw_name) => clean_text(raw_name, MAX_OPTION_NAME_CHARS),
+                .None => "",
+            },
+            .None => "",
+        }
+        options.push(PermissionOption {
+            option_id,
+            name,
+            kind: opt_kind,
+        })
+    }
+    if options.is_empty() {
+        return .None
+    }
+
+    .Some(PermissionRequest {
+        request_id: request_id.clone(),
+        tool_call_id,
+        title,
+        kind,
+        options: move options,
+    })
+}
+
+/// One line of at most `max_chars`, without control characters.
+pub fn clean_text(raw: str, max_chars: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let truncated = false
+    let last_was_space = true
+    for raw_ch in raw.chars() {
+        let ch: u32 = raw_ch
+        let ch: u32 = if is_rust_whitespace(ch) { 0x20u32 } else { ch }
+        if is_rust_control(ch) || (ch == 0x20u32 && last_was_space) {
+            continue
+        }
+        if count >= max_chars {
+            truncated = true
+            break
+        }
+        last_was_space = ch == 0x20u32
+        std.text.push_scalar(mut out, ch)
+        if count < std.u64.MAX { count += 1 }
+    }
+    let trimmed = trim_end_spaces(out)
+    if truncated {
+        trimmed.push("…")
+    }
+    trimmed
+}
