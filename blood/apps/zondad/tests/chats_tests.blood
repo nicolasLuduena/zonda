@@ -30,6 +30,7 @@ fn Heard.is(h: Heard, status: u16, part: str) fails { Failure } {
 
 /// A person at a client of one project. They hear all events and get all answers.
 struct Talk {
+    chats: view std.sync.Mutex<Chats>,
     jobs: view std.sync.Channel<ChatJob>,
     done: view std.sync.Channel<Done>,
     project: str,
@@ -110,9 +111,35 @@ fn Talk.file(t: Talk, thread: str) -> str { "${t.project}/.zonda/chats/${thread}
 
 fn Talk.saved(t: Talk, thread: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(t.file(thread))? }
 
+/// Sends a prompt and stops it halfway: it has entered the chat's room and waits for the chat's
+/// file, which the test has until [[Talk.let_go]].
+fn Talk.half_prompt(mut t: Talk, thread: str) -> u64 needs { std.sys.Clock } fails { Failure } {
+    let name = file_name(t.project, thread)
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    loop {
+        let mine = t.chats.with { mut c => if c.files.contains(name) { false } else { c.files.push(name.clone()); true } }
+        if mine { break }
+        if std.sys.Clock.now() >= limit { fail Failure { message: "somebody keeps the chat's file" } }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+    let who = t.send(PROMPT_PATH, ",\"thread_id\":${quoted(thread)},\"prompt\":\"Too late\"")
+    loop {
+        let has_entered = t.chats.with { mut c => if c.find(t.project, thread) is .Some(i) { c.rooms[i].asker == who } else { false } }
+        if has_entered { break }
+        if std.sys.Clock.now() >= limit { fail Failure { message: "the prompt does not enter" } }
+        std.sys.Clock.sleep(std.time.millis(LOOK_AGAIN_MS))
+    }
+    who
+}
+
+fn Talk.let_go(t: Talk, thread: str) {
+    let name = file_name(t.project, thread)
+    t.chats.with { mut c => c.files = [f.clone() for f in c.files if f != name] }
+}
+
 /// What a test does with a [[Talk]]. A closure cannot run beside a task.
 @derive(Copy)
-enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill }
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill, Late_secret, Half_prompt, Stuck }
 
 fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
     match s {
@@ -127,6 +154,9 @@ fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails {
         .Unsaved => play_unsaved(mut t)?,
         .Token => play_token(mut t)?,
         .Changed_skill => play_changed_skill(mut t)?,
+        .Late_secret => play_late_secret(mut t)?,
+        .Half_prompt => play_half_prompt(mut t)?,
+        .Stuck => play_stuck(mut t)?,
     }
 }
 
@@ -147,19 +177,20 @@ fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.
     defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
     let outcome = scope {
         let host = fork { host_chats(chats, done, waker, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, 1, "", jobs) }
-        let talk = Talk { jobs, done, project, config: "${folder.path()}/config" }
+        let talk = Talk { chats, jobs, done, project, config: "${folder.path()}/config" }
         let said: Option<str> = try { scene.play(mut talk)?; .None } catch {
             Failure { message } => .Some(message),
             std.Malformed { .. } => .Some("text is not UTF-8"),
             std.sys.IoError { kind, .. } => .Some(kind.message()),
         }
+        let stopped_at = std.sys.Clock.now()
         let _ = jobs.send(.Stop)
         let last: Option<str> = try { while !talk.ended { talk.listen()? }; .None } catch { Failure { message } => .Some(message) }
         std.sync.Channel.close(jobs)
         std.tasks.Task.join_ok(move host)
-        (move said, move last, talk.turns)
+        (move said, move last, talk.turns, std.sys.Clock.now() - stopped_at)
     }
-    let (said, last, turns) = move outcome
+    let (said, last, turns, took) = move outcome
     for trouble in [said, last] {
         if trouble is .Some(message) {
             std.sys.Stdio.eprintln(message)
@@ -167,6 +198,7 @@ fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.
         }
     }
     sure(turns == 0, "every turn that began is over")?
+    sure(took < NAP_NS / 2, "the chats are closed without waiting for a keeper that sleeps")?
 }
 
 /// An agent that streams `parts[0]` for a prompt and then waits for the file `gate-1` in `folder`
@@ -199,7 +231,8 @@ while IFS= read -r line; do
       if [ -f "$dir/tools" ]; then can='"mcpCapabilities":{"http":true}'; else can=; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}\n' "$id" "$can" ;;
     *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id"
+      if [ -f "$dir/stuck" ]; then rm "$dir/stuck"; wait_for "$dir/never"; fi ;;
     *'"method":"session/prompt"'*)
       part=0
       while [ -f "$dir/part-$part" ]; do
@@ -291,6 +324,43 @@ fn play_secret(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoErro
     lacks(t.saved("chat")?, [start, rest])?
     // The agent itself gets what the person wrote.
     has(std.sys.Fs.read_text("${folder}/heard")?, ["Use ${KEY}"])?
+}
+
+test "a secret that is stored after a prompt was sent is not in the prompt that a reader gets" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Late_secret)? }
+    let old = "{\"project_dir\":\"/p\",\"thread\":{\"turns\":[{\"prompt\":\"Use ${KEY}\",\"status\":\"completed\"}]}}"
+    let clean = std.text.from_utf8_lossy(scrub_chat_http_body(GET_PATH, std.bytes.of_str(old), [KEY]))
+    assert clean.contains("\"prompt\":\"Use ${zonda.redact.REDACTED_VALUE}\"")
+}
+
+fn play_late_secret(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("Hello")]])?
+    t.start("chat", agent)?
+    t.prompt("chat", "Use ${KEY}")?.is(200, "turn-1")?
+    let _ = t.event("Hello")?
+    write_secret_store(t.config, "{\"openai\":\"${KEY}\"}")?
+    let shown = "\"prompt\":\"Use ${zonda.redact.REDACTED_VALUE}\""
+    let running = t.read("chat")?
+    has(running, [shown.clone(), "\"running\""])?
+    lacks(running, [KEY])?
+    open_gate(folder, 1)?
+    let _ = t.event("\"turn_completed\"")?
+    let ended = t.read("chat")?
+    has(ended, [shown.clone(), "\"completed\""])?
+    lacks(ended, [KEY])?
+    // The file as an earlier Zonda wrote it.
+    let left = try {
+        let store = zonda.chats.ChatStore.new(t.project)?
+        let chat = store.load_thread("chat")?
+        chat.turns[0].prompt = "Use ${KEY}"
+        let _ = store.save_thread(chat)?
+    }
+    if left is .Err(e) { fail Failure { message: e.message() } }
+    has(t.saved("chat")?, [KEY])?
+    let old = t.read("chat")?
+    has(old, [shown])?
+    lacks(old, [KEY])?
 }
 
 test "a secret that changes during a turn stays out of errors, and so does the new one" {
@@ -446,6 +516,70 @@ fn play_left(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, s
     t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Again\",\"program\":${quoted(next)}")?.is(200, "turn-2")?
     let _ = t.event("\"turn_completed\"")?
     lacks(std.sys.Fs.read_text("${folder}/heard")?, ["session/prompt"])?
+}
+
+test "an idle agent goes at once when its chat is closed, or the client leaves, while a prompt is prepared" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Half_prompt)? }
+}
+
+fn play_half_prompt(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("ready")]])?
+    open_gate(folder, 1)?
+    t.start("chat", agent)?
+    for round in ["leave", "close", "close and stop"] {
+        t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Go\",\"program\":${quoted(agent)}")?.is(200, "turn_id")?
+        let _ = t.event("\"turn_completed\"")?
+        sure(is_running(folder), "the agent waits for more, before: ${round}")?
+        let who = t.half_prompt("chat")?
+        if round == "leave" {
+            let _ = t.jobs.send(.Left { who })
+        } else {
+            // What `begin_close` does once it has the file, which the test has now.
+            let closing = t.chats.with { mut c => c.start_closing(t.project, "chat") }
+            sure(closing is .Starting { asker, .. } && asker == who, "the chat closes under the prompt")?
+        }
+        // The last one is for the daemon's end, which waits for all agents.
+        if round != "close and stop" {
+            let limit = std.sys.Clock.now() + NAP_NS / 6
+            while is_running(folder) && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(10)) }
+            sure(!is_running(folder), "the agent is gone soon after: ${round}")?
+        }
+        t.let_go("chat")
+    }
+}
+
+/// A clock that is fast, for what takes long.
+layer HurriedClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() * 5 }
+    fn wall() -> std.time.Timestamp { std.sys.Clock.wall() }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { std.sys.Clock.zone_offset(t)? }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(d) }
+}
+
+test "an agent that takes only half a prompt is replaced, and the next prompt reaches a new one whole" {
+    provide { Machine, std.tasks.PoolTasks } { provide { HurriedClock } { with_chats(.Stuck)? } }
+}
+
+fn play_stuck(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("fresh")]])?
+    open_gate(folder, 1)?
+    std.sys.write_text("${folder}/stuck", "")?
+    t.start("chat", agent)?
+    // More than a pipe holds.
+    let long = ""
+    for _ in 0..40_000 { long.push("0123456789") }
+    let refused = t.prompt("chat", long)?
+    sure(refused.status != 200, "the prompt is refused")?
+    has(refused.body, ["timed out writing ACP frame"])?
+    sure(!is_running(folder), "the agent that has half a message is gone")?
+    t.prompt("chat", "Again")?.is(200, "\"turn_id\":\"turn-1\"")?
+    let _ = t.event("\"turn_completed\"")?
+    let heard = std.sys.Fs.read_text("${folder}/heard")?
+    sure(heard.split("\"method\":\"initialize\"").len() == 3, "a second agent was started")?
+    has(heard, ["Again"])?
+    lacks(heard, ["0123456789"])?
 }
 
 test "a turn that cannot be saved is shown as failed with its text, and saved when that works again" {
