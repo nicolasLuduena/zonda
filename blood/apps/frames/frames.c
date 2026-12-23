@@ -32,6 +32,7 @@
 #include <libavutil/frame.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/rational.h>
 #include <libswscale/swscale.h>
@@ -874,6 +875,21 @@ static int frame_converter_scale(
     uint32_t *out_bad_h
 ) {
     enum AVPixelFormat src_fmt = (enum AVPixelFormat)av_frame->format;
+    if (!av_frame->data[0] || src_fmt == AV_PIX_FMT_NONE) {
+        set_err(err_buf, err_cap, "decoded frame has missing pixel data or format");
+        return FRAMES_ERR_DECODE_FAILED;
+    }
+    int nplanes = av_pix_fmt_count_planes(src_fmt);
+    if (nplanes <= 0 || nplanes > AV_NUM_DATA_POINTERS) {
+        set_err(err_buf, err_cap, "unsupported decoded frame pixel format");
+        return FRAMES_ERR_DECODE_FAILED;
+    }
+    for (int p = 0; p < nplanes; p++) {
+        if (!av_frame->data[p]) {
+            set_err(err_buf, err_cap, "decoded frame has missing plane data");
+            return FRAMES_ERR_DECODE_FAILED;
+        }
+    }
     uint32_t src_w = (uint32_t)av_frame->width;
     uint32_t src_h = (uint32_t)av_frame->height;
 
@@ -970,6 +986,10 @@ static int frame_converter_convert(
     }
 
     enum AVPixelFormat frame_fmt = (enum AVPixelFormat)av_frame->format;
+    if (!av_frame->data[0] || frame_fmt == AV_PIX_FMT_NONE) {
+        set_err(err_buf, err_cap, "decoded frame has missing pixel data or format");
+        return FRAMES_ERR_DECODE_FAILED;
+    }
     uint32_t color_space = (av_frame->colorspace == AVCOL_SPC_UNSPECIFIED)
                                ? conv->default_space
                                : map_color_space(av_frame->colorspace);
@@ -1359,10 +1379,16 @@ int32_t frames_session_open(
         &probe_src, &probe_data, codec_buf, codec_cap, out_codec_len, err_buf, err_cap
     );
     video_source_close(&probe_src);
+    free(path);
+    path = NULL;
     if (rc != FRAMES_OK) {
-        free(path);
         return rc;
     }
+
+    // Re-validate before the second open to close TOCTOU window (symlink/FIFO/type swap)
+    // and ensure display dimensions match `probe_data`.
+    rc = validate_regular_media_file(path_ptr, path_len, &path, err_buf, err_cap, out_errno);
+    if (rc != FRAMES_OK) return rc;
 
     VideoDecoderSession *s = calloc(1, sizeof(VideoDecoderSession));
     if (!s) {
@@ -1375,6 +1401,14 @@ int32_t frames_session_open(
     if (rc != FRAMES_OK) {
         free(s);
         return rc;
+    }
+    uint32_t reopened_w = 0;
+    uint32_t reopened_h = 0;
+    display_geometry_size(s->src.geometry, &reopened_w, &reopened_h);
+    if (reopened_w != probe_data.width || reopened_h != probe_data.height) {
+        session_free(s);
+        set_err(err_buf, err_cap, "media file display dimensions changed between probe and open");
+        return FRAMES_ERR_OPEN_FAILED;
     }
     s->pkt = av_packet_alloc();
     if (!s->pkt) {
@@ -1630,7 +1664,6 @@ enum DecodeReqKind {
 };
 
 typedef struct HandoffSlot {
-    uint64_t id;
     FramesFrameMeta meta;
     uint8_t *y_plane;
     size_t y_cap;
@@ -1641,7 +1674,7 @@ typedef struct HandoffSlot {
     uint8_t *v_plane;
     size_t v_cap;
     size_t v_len;
-    struct HandoffSlot *next; // for pool / checked-out lists
+    struct HandoffSlot *next; // for pool list
 } HandoffSlot;
 
 static void handoff_slot_free(HandoffSlot *slot) {
@@ -1706,11 +1739,9 @@ typedef struct AsyncVideoDecoder {
     // 3-buffer recycled FrameHandoff state
     pthread_mutex_t handoff_mu;
     uint64_t next_seq;
-    uint64_t next_slot_id;
     HandoffSlot *latest;
     HandoffSlot *pool_head;
     size_t pool_len;
-    HandoffSlot *checked_out_head;
     uint64_t published_count;
     uint64_t overwritten_count;
     uint64_t recycled_count;
@@ -1727,12 +1758,24 @@ static HandoffSlot *handoff_checkout(AsyncVideoDecoder *a) {
         pthread_mutex_unlock(&a->handoff_mu);
         return slot;
     }
-    uint64_t id = ++a->next_slot_id;
     pthread_mutex_unlock(&a->handoff_mu);
 
-    slot = calloc(1, sizeof(HandoffSlot));
-    if (slot) slot->id = id;
-    return slot;
+    return calloc(1, sizeof(HandoffSlot));
+}
+
+static void handoff_return_slot(AsyncVideoDecoder *a, HandoffSlot *slot) {
+    if (!slot) return;
+    HandoffSlot *to_free = NULL;
+    pthread_mutex_lock(&a->handoff_mu);
+    if (a->pool_len < MAX_RECYCLED_BUFFERS) {
+        slot->next = a->pool_head;
+        a->pool_head = slot;
+        a->pool_len++;
+    } else {
+        to_free = slot;
+    }
+    pthread_mutex_unlock(&a->handoff_mu);
+    if (to_free) handoff_slot_free(to_free);
 }
 
 static void handoff_publish(AsyncVideoDecoder *a, HandoffSlot *slot) {
@@ -1789,10 +1832,29 @@ static void *async_worker_main(void *arg) {
     uint8_t err_buf[512];
     err_buf[0] = '\0';
 
-    VideoSource src;
-    int rc = video_source_open(a->path, &src, err_buf, sizeof(err_buf), NULL, NULL);
+    char *validated_path = NULL;
+    int rc = validate_regular_media_file(
+        (const uint8_t *)a->path, strlen(a->path), &validated_path, err_buf, sizeof(err_buf), NULL
+    );
     if (rc != FRAMES_OK) {
         async_set_fatal_error(a, (const char *)err_buf);
+        return NULL;
+    }
+
+    VideoSource src;
+    rc = video_source_open(validated_path, &src, err_buf, sizeof(err_buf), NULL, NULL);
+    free(validated_path);
+    if (rc != FRAMES_OK) {
+        async_set_fatal_error(a, (const char *)err_buf);
+        return NULL;
+    }
+
+    uint32_t reopened_w = 0;
+    uint32_t reopened_h = 0;
+    display_geometry_size(src.geometry, &reopened_w, &reopened_h);
+    if (reopened_w != a->probe.width || reopened_h != a->probe.height) {
+        video_source_close(&src);
+        async_set_fatal_error(a, "media file display dimensions changed between probe and open");
         return NULL;
     }
 
@@ -2218,7 +2280,7 @@ uint32_t frames_async_wait_settled(uint64_t handle, uint64_t timeout_ms) {
             break;
         }
         int r = pthread_cond_timedwait(&a->mail_cv, &a->mail_mu, &deadline);
-        if (r == ETIMEDOUT) {
+        if (r != 0 && r != EINTR) {
             settled = (a->shutdown || a->has_fatal_error || (!a->has_pending && !a->in_flight))
                           ? 1u
                           : 0u;
@@ -2242,7 +2304,7 @@ uint32_t frames_async_try_take_newer(
     uint64_t *out_slot_id
 ) {
     if (out_slot_id) *out_slot_id = 0;
-    if (handle == 0) return 0u;
+    if (handle == 0 || !out_meta) return 0u;
     AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
 
     pthread_mutex_lock(&a->handoff_mu);
@@ -2251,49 +2313,33 @@ uint32_t frames_async_try_take_newer(
         return 0u;
     }
     HandoffSlot *slot = a->latest;
-    if (y_cap < slot->y_len || u_cap < slot->u_len || v_cap < slot->v_len) {
+    if (y_cap < slot->y_len || u_cap < slot->u_len || v_cap < slot->v_len ||
+        (slot->y_len > 0 && !y_buf) || (slot->u_len > 0 && !u_buf) ||
+        (slot->v_len > 0 && !v_buf)) {
         pthread_mutex_unlock(&a->handoff_mu);
         return 0u;
     }
     a->latest = NULL;
-    // Move slot to checked_out list until caller calls `frames_async_recycle` (or `destroy`).
-    slot->next = a->checked_out_head;
-    a->checked_out_head = slot;
-
-    *out_meta = slot->meta;
-    memcpy(y_buf, slot->y_plane, slot->y_len);
-    memcpy(u_buf, slot->u_plane, slot->u_len);
-    memcpy(v_buf, slot->v_plane, slot->v_len);
-    if (out_slot_id) *out_slot_id = slot->id;
     pthread_mutex_unlock(&a->handoff_mu);
+
+    // Copy planes outside `handoff_mu` so the worker thread is never stalled on memcpy,
+    // then immediately return `slot` to the bounded pool.
+    *out_meta = slot->meta;
+    if (slot->y_len > 0) memcpy(y_buf, slot->y_plane, slot->y_len);
+    if (slot->u_len > 0) memcpy(u_buf, slot->u_plane, slot->u_len);
+    if (slot->v_len > 0) memcpy(v_buf, slot->v_plane, slot->v_len);
+    if (out_slot_id) *out_slot_id = slot->meta.seq;
+
+    handoff_return_slot(a, slot);
     return 1u;
 }
 
 void frames_async_recycle(uint64_t handle, uint64_t slot_id) {
-    if (handle == 0 || slot_id == 0) return;
-    AsyncVideoDecoder *a = (AsyncVideoDecoder *)(uintptr_t)handle;
-
-    HandoffSlot *to_free = NULL;
-    pthread_mutex_lock(&a->handoff_mu);
-    HandoffSlot **pp = &a->checked_out_head;
-    while (*pp) {
-        if ((*pp)->id == slot_id) {
-            HandoffSlot *slot = *pp;
-            *pp = slot->next;
-            slot->next = NULL;
-            if (a->pool_len < MAX_RECYCLED_BUFFERS) {
-                slot->next = a->pool_head;
-                a->pool_head = slot;
-                a->pool_len++;
-            } else {
-                to_free = slot;
-            }
-            break;
-        }
-        pp = &(*pp)->next;
-    }
-    pthread_mutex_unlock(&a->handoff_mu);
-    if (to_free) handoff_slot_free(to_free);
+    // `frames_async_try_take_newer` copies planes into caller-owned buffers outside `handoff_mu`
+    // and immediately returns the C-side slot to `pool_head` (bounded by `MAX_RECYCLED_BUFFERS`),
+    // so `recycle` is a safe idempotent no-op kept for API compatibility.
+    (void)handle;
+    (void)slot_id;
 }
 
 void frames_async_stats(uint64_t handle, FramesHandoffStatsRaw *out_stats) {
@@ -2381,11 +2427,6 @@ void frames_async_destroy(uint64_t handle) {
         HandoffSlot *next = a->pool_head->next;
         handoff_slot_free(a->pool_head);
         a->pool_head = next;
-    }
-    while (a->checked_out_head) {
-        HandoffSlot *next = a->checked_out_head->next;
-        handoff_slot_free(a->checked_out_head);
-        a->checked_out_head = next;
     }
 
     pthread_mutex_destroy(&a->handoff_mu);

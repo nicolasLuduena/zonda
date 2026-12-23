@@ -1097,3 +1097,69 @@ test "async_decoder_triple_buffer_handoff_coalesced_seek_wakeup_and_swscale_fall
         assert conv.v_plane.len() == 32 * 32
     }
 }
+
+test "async_try_take_newer_recycles_without_calling_recycle_and_double_recycle_is_harmless" {
+    provide { FramesFfi, std.sys.SystemFs } {
+        let mp4 = test_fixture("v1_bt709_quads.mp4")
+        let dec = AsyncVideoDecoder.open(mp4)?
+        errdefer dec.stop()
+
+        let uploaded_seq: u64 = 0
+        let first_lease = HandoffLease { slot_id: 0 }
+        let last_lease = HandoffLease { slot_id: 0 }
+        for frame_idx in 0i64..12 {
+            let target = test_fps30().frame_to_ticks(frame_idx)?
+            dec.request_frame(target)
+            assert dec.wait_until_settled(5_000)
+            assert dec.last_error() is .None
+
+            let taken = dec.try_take_newer(uploaded_seq)
+            assert taken is .Some(_)
+            if taken is .Some((frame, lease)) {
+                assert frame.width == 128 && frame.height == 96
+                assert frame.pts == target
+                assert frame.seq > uploaded_seq
+                assert lease.slot_id > 0
+                if frame_idx == 0 {
+                    first_lease = lease
+                }
+                last_lease = lease
+                uploaded_seq = frame.seq
+                // Intentionally drop `lease` without calling `dec.recycle(lease)`.
+            }
+        }
+
+        let st_before = dec.stats()
+        assert st_before.published_count == 12
+        // Each frame after the first reuses the slot returned immediately by `try_take_newer`.
+        assert st_before.recycled_count >= 11
+        assert st_before.pool_len >= 1 && st_before.pool_len <= MAX_RECYCLED_BUFFERS
+
+        // Calling `recycle` twice on the same lease (and on older/arbitrary leases) is harmless.
+        dec.recycle(last_lease)
+        dec.recycle(last_lease)
+        dec.recycle(first_lease)
+        dec.recycle(first_lease)
+        dec.recycle(HandoffLease { slot_id: 999_999 })
+        let st_after_recycle = dec.stats()
+        assert st_after_recycle == st_before
+
+        // Subsequent decode still succeeds and recycles cleanly from the bounded pool.
+        let t_next = test_fps30().frame_to_ticks(15)?
+        dec.request_seek(t_next)
+        assert dec.wait_until_settled(5_000)
+        let taken_next = dec.try_take_newer(uploaded_seq)
+        assert taken_next is .Some(_)
+        if taken_next is .Some((frame_next, lease_next)) {
+            assert frame_next.pts == t_next
+            dec.recycle(lease_next)
+            dec.recycle(lease_next)
+        }
+        let st_final = dec.stats()
+        assert st_final.published_count == 13
+        assert st_final.recycled_count >= 12
+        assert st_final.pool_len >= 1 && st_final.pool_len <= MAX_RECYCLED_BUFFERS
+
+        dec.stop()
+    }
+}
