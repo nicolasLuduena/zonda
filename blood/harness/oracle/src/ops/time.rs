@@ -1,9 +1,40 @@
 //! `zonda-time`.
 
-use zonda_time::{TICKS_PER_SECOND, Ticks, TimeError};
+use zonda_time::{Rational, TICKS_PER_SECOND, Ticks, TimeError};
 
 use super::{Table, answer, bad, int, ok, text};
 use crate::{Args, Fail};
+
+/// A JSON form failure as the caller of the time types sees it: serde_json's own error, wrapped
+/// so the harness ignores its wording and compares only its class.
+#[derive(Debug)]
+enum TimeJsonError {
+    MalformedJson { source: serde_json::Error },
+}
+
+impl std::fmt::Display for TimeJsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TimeJsonError::MalformedJson { source } => write!(f, "malformed time JSON: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for TimeJsonError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            TimeJsonError::MalformedJson { source } => Some(source),
+        }
+    }
+}
+
+fn decode_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, TimeJsonError> {
+    serde_json::from_str(text).map_err(|source| TimeJsonError::MalformedJson { source })
+}
+
+fn encode_json<T: serde::Serialize>(value: &T) -> Result<String, TimeJsonError> {
+    serde_json::to_string(value).map_err(|source| TimeJsonError::MalformedJson { source })
+}
 
 pub const OPS: Table = &[
     ("time.ticks_per_second", |_| ok(TICKS_PER_SECOND)),
@@ -40,6 +71,21 @@ pub const OPS: Table = &[
     }),
     ("time.to_time_base", |a| {
         answer(ticks(a, "a")?.to_time_base(int(a, "num")?, int(a, "den")?))
+    }),
+    ("time.rational_new", |a| {
+        answer(Rational::new(int(a, "num")?, int(a, "den")?))
+    }),
+    ("time.rational_num", |a| {
+        answer(Rational::new(int(a, "num")?, int(a, "den")?).map(|r| r.num()))
+    }),
+    ("time.rational_den", |a| {
+        answer(Rational::new(int(a, "num")?, int(a, "den")?).map(|r| r.den()))
+    }),
+    ("time.rational_is_positive", |a| {
+        answer(Rational::new(int(a, "num")?, int(a, "den")?).map(|r| r.is_positive()))
+    }),
+    ("time.rational_json", |a| {
+        answer(decode_json::<Rational>(text(a, "text")?).and_then(|r| encode_json(&r)))
     }),
     ("time.error", |a| {
         let (x, y) = (int(a, "x")?, int(a, "y")?);

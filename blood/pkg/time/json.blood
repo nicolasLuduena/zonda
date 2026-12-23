@@ -1,0 +1,103 @@
+// The JSON forms of the time types, matching the serde implementations in `crates/zonda-time`.
+namespace zonda.time
+
+impl std.Json for Rational {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{\"num\":")
+        std.Json.to_json(x.num(), mut out, mut at)
+        std.json.put(mut out, mut at, ",\"den\":")
+        std.Json.to_json(x.den(), mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Rational fails { std.json.Bad } {
+        std.Json.from_json_at<Rational>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Rational fails { std.json.Bad } {
+        let value = json_value_at(bytes, mut at, depth)?
+        let (num, den) = match value {
+            .Object { keys, values } => rational_object(keys, values)?,
+            .List { items } => rational_list(items)?,
+            other => fail value_bad(0, "an object or array of two integers", other),
+        }
+        try {
+            Rational.new(num, den)?
+        } catch {
+            e => fail field_bad(0, "value", e.message(), .Number),
+        }
+    }
+    fn absent() -> Rational fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("value"), expected: "Rational", found: .Missing }
+    }
+}
+
+/// One complete JSON value beginning at or after `at`, advancing `at` past it.
+priv fn json_value_at(bytes: [u8], mut at: u64, depth: u64) -> std.json.Value fails { std.json.Bad } {
+    let start = std.json.skip_ws(bytes, at)
+    let end = start
+    std.json.skip_value_at(bytes, mut end, depth)?
+    let raw = bytes[start..end]
+    let value = try { std.json.decode_bytes<std.json.Value>(raw)? } catch { bad =>
+        fail shifted(bad, start)
+    }
+    at = end
+    value
+}
+
+priv fn shifted(bad: std.json.Bad, offset: u64) -> std.json.Bad {
+    std.json.Bad { at: bad.at + offset, field: bad.field.clone(), expected: bad.expected.clone(), found: bad.found }
+}
+
+priv fn value_bad(at: u64, expected: str, value: std.json.Value) -> std.json.Bad {
+    let found = match value {
+        .Null => std.json.Token.Null,
+        .Bool { value } => if value { std.json.Token.True } else { std.json.Token.False },
+        .Number { .. } => std.json.Token.Number,
+        .Str { .. } => std.json.Token.Str,
+        .List { .. } => std.json.Token.OpenList,
+        .Object { .. } => std.json.Token.Open,
+    }
+    std.json.Bad { at, field: .Some("value"), expected: expected.clone(), found }
+}
+
+priv fn field_bad(at: u64, field: str, expected: str, found: std.json.Token) -> std.json.Bad {
+    std.json.Bad { at, field: .Some(field.clone()), expected: expected.clone(), found }
+}
+
+priv fn json_i64(value: std.json.Value, field: str, at: u64) -> i64 fails { std.json.Bad } {
+    match value {
+        .Number { value: number } => match try { std.json.decode<i64>(number.text)? } {
+            .Ok(n) => n,
+            .Err(_) => fail field_bad(at, field, "i64", .Number),
+        },
+        other => fail value_bad(at, "i64", other),
+    }
+}
+
+priv fn rational_object(keys: buf<str>, values: buf<std.json.Value>) -> (i64, i64) fails { std.json.Bad } {
+    let num: Option<i64> = .None
+    let den: Option<i64> = .None
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let value = values[i].clone()
+        if key == "num" {
+            let .None = num else { fail field_bad(0, "num", "each field once", .Str) }
+            num = .Some(json_i64(value, "num", 0)?)
+        } else if key == "den" {
+            let .None = den else { fail field_bad(0, "den", "each field once", .Str) }
+            den = .Some(json_i64(value, "den", 0)?)
+        } else {
+            fail field_bad(0, key, "a known field", .Str)
+        }
+    }
+    let .Some(n) = num else { fail field_bad(0, "num", "field", .Missing) }
+    let .Some(d) = den else { fail field_bad(0, "den", "field", .Missing) }
+    (n, d)
+}
+
+priv fn rational_list(items: buf<std.json.Value>) -> (i64, i64) fails { std.json.Bad } {
+    if items.len() < 2 { fail field_bad(0, "value", "two fields", .Missing) }
+    if items.len() > 2 { fail field_bad(0, "value", "two fields", .CloseList) }
+    let n = json_i64(items[0].clone(), "num", 0)?
+    let d = json_i64(items[1].clone(), "den", 0)?
+    (n, d)
+}
