@@ -1,0 +1,97 @@
+// Acceptance tests translated from `crates/zonda-doc/tests/acceptance_project_persistence.rs`
+// (in-memory round trip, malformed JSON, oversized JSON, and nesting depth bounds).
+namespace zonda.doc
+
+test "project json pretty printed stable key order trailing newline and byte identical roundtrip" {
+    let project = Project.new("Summer Launch", "2026-12-15T10:00:00Z")?
+    assert project.schema_version == SCHEMA_VERSION
+    assert project.title == "Summer Launch"
+    assert project.created_at == "2026-12-15T10:00:00Z"
+    assert project.updated_at == "2026-12-15T10:00:00Z"
+
+    // Insert extension keys out of lexicographical order to verify deterministic key order.
+    let r_zeta = JsonReader.new("{\"z_key\":1,\"a_key\":2}")
+    project.ext.insert("zeta", r_zeta.read_canonical_value()?)
+    let r_alpha = JsonReader.new("\"first\"")
+    project.ext.insert("alpha", r_alpha.read_canonical_value()?)
+
+    let json_text = project.to_json_pretty()?
+    assert json_text.ends_with("\n")
+    assert !json_text.ends_with("\n\n")
+    assert json_text.contains("\n  \"schema_version\"")
+
+    // Top-level keys must appear in stable declaration order.
+    let idx_schema = json_text.find("\"schema_version\"")?
+    let idx_title = json_text.find("\"title\"")?
+    let idx_created = json_text.find("\"created_at\"")?
+    let idx_updated = json_text.find("\"updated_at\"")?
+    let idx_ext = json_text.find("\"ext\"")?
+    assert idx_schema < idx_title
+    assert idx_title < idx_created
+    assert idx_created < idx_updated
+    assert idx_updated < idx_ext
+
+    // Extension keys and nested object keys must appear in sorted deterministic order.
+    let idx_alpha = json_text.find("\"alpha\"")?
+    let idx_zeta = json_text.find("\"zeta\"")?
+    assert idx_alpha < idx_zeta
+    let idx_a_key = json_text.find("\"a_key\"")?
+    let idx_z_key = json_text.find("\"z_key\"")?
+    assert idx_a_key < idx_z_key
+
+    // Parse -> serialize must be byte-identical.
+    let reloaded = Project.from_json_str(json_text)?
+    let json_second = reloaded.to_json_pretty()?
+    assert json_text == json_second
+}
+
+test "untrusted malformed json returns structured error without panicking" {
+    let inputs: Vec<Vec<u8>> = [
+        std.bytes.of_str(""),
+        std.bytes.of_str("{not valid json"),
+        std.bytes.of_str("[]"),
+        [0xffu8, 0xfeu8, 0xfdu8],
+        std.bytes.of_str("{\"schema_version\": 999, \"title\": \"Future\", \"created_at\": \"2026-12-15T00:00:00Z\", \"updated_at\": \"2026-12-15T00:00:00Z\", \"ext\": {}}"),
+        std.bytes.of_str("{\"schema_version\": 1, \"title\": \"   \", \"created_at\": \"2026-12-15T00:00:00Z\", \"updated_at\": \"2026-12-15T00:00:00Z\", \"ext\": {}}"),
+        std.bytes.of_str("{\"schema_version\": 1, \"title\": \"Rogue\", \"created_at\": \"2026-12-15T00:00:00Z\", \"updated_at\": \"2026-12-15T00:00:00Z\", \"ext\": {}, \"unknown_field\": true}"),
+    ]
+    for input in inputs {
+        let res = try Project.from_json_bytes(input)
+        assert res.is_err()
+    }
+}
+
+test "untrusted oversized json rejected pre decode" {
+    let oversized: Vec<u8> = Vec.with_capacity(DEFAULT_MAX_JSON_BYTES + 1)
+    for _ in 0..(DEFAULT_MAX_JSON_BYTES + 1) { oversized.push(' ') }
+    let res = try Project.from_json_bytes(oversized)
+    assert res is .Err(.FileTooLarge { actual, max }) && actual > max
+
+    let small = "{\"schema_version\":1,\"title\":\"Custom Limit\",\"created_at\":\"2026-12-15T10:00:00Z\",\"updated_at\":\"2026-12-15T10:00:00Z\",\"ext\":{}}"
+    let custom = try Project.from_json_str_with_limits(small, ParseLimits { max_bytes: 16, max_depth: DEFAULT_MAX_JSON_DEPTH })
+    assert custom is .Err(.FileTooLarge { actual, max }) && actual > max
+}
+
+test "untrusted deeply nested json rejected pre decode and string braces ignored" {
+    // 1. Extreme nesting (10_000 levels) rejected without recursion overflow.
+    let extreme: Vec<u8> = Vec.with_capacity(20_000)
+    for _ in 0..10_000u64 { extreme.push('[') }
+    for _ in 0..10_000u64 { extreme.push(']') }
+    let extreme_err = try Project.from_json_bytes(extreme)
+    assert extreme_err is .Err(.NestingTooDeep { max_depth: DEFAULT_MAX_JSON_DEPTH })
+
+    // 2. Just over DEFAULT_MAX_JSON_DEPTH nested objects inside `ext`.
+    let nested = "{\"schema_version\":1,\"title\":\"Deep\",\"created_at\":\"2026-12-15T00:00:00Z\",\"updated_at\":\"2026-12-15T00:00:00Z\",\"ext\":{\"a\":"
+    for _ in 0..(DEFAULT_MAX_JSON_DEPTH + 1) { nested.push("{\"x\":") }
+    nested.push("0")
+    for _ in 0..(DEFAULT_MAX_JSON_DEPTH + 1) { nested.push("}") }
+    nested.push("}}")
+    let deep_err = try Project.from_json_str(nested)
+    assert deep_err is .Err(.NestingTooDeep { max_depth: DEFAULT_MAX_JSON_DEPTH })
+
+    // 3. Braces/brackets inside quoted JSON strings (including escaped quotes) must NOT count as nesting.
+    let tricky = "{\"schema_version\":1,\"title\":\"\\\"{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{[[\",\"created_at\":\"2026-12-15T00:00:00Z\",\"updated_at\":\"2026-12-15T00:00:00Z\",\"ext\":{}}"
+    validate_json_depth(std.bytes.of_str(tricky), DEFAULT_MAX_JSON_DEPTH)?
+    let parsed = Project.from_json_str(tricky)?
+    assert parsed.title.contains("{{{{")
+}
