@@ -1,0 +1,279 @@
+/// Compares two element trees by the names of their elements. The two versions nest their elements
+/// differently, so what has no name is compared through the named element around it: `words` is all
+/// text inside one, up to the next named one. Whatever isn't compared is counted or listed.
+namespace probe
+
+/// How far apart two numbers may be and still count as equal. There is no usual value on purpose.
+@derive(Copy)
+pub struct Tolerance {
+    /// Points between two left or two top edges.
+    place: f64
+    /// Points between two widths or two heights.
+    size: f64
+    opacity: f64
+}
+
+/// One difference. `name` is the element's, or what a warning or the window says.
+pub struct Difference { kind: str, name: str, what: str }
+
+pub struct Comparison {
+    /// How many names each tree has.
+    a: u64 = 0
+    b: u64 = 0
+    /// Names in both.
+    both: u64 = 0
+    differences: Vec<Difference> = []
+    /// Numbers that differ within the tolerance.
+    close: u64 = 0
+    /// The largest of those, in points.
+    closest: f64 = 0.0
+    /// What was in a tree but not compared, for people.
+    left_out: Vec<str> = []
+}
+
+/// An element with a name, and what matters about the tree around it.
+priv struct Named1 { e: Element, name: str, parent: str, words: str, seen: Option<[f64; 4]> }
+
+/// `a` is how it should be, `b` how it is.
+pub fn compare(a: Tree, b: Tree, by: Tolerance) -> Comparison {
+    let out = Comparison {}
+    let xs = named(a, "a", mut out)
+    let ys = named(b, "b", mut out)
+    out.a = xs.len()
+    out.b = ys.len()
+    if a.width != b.width || a.height != b.height {
+        out.add("window", "viewport", "${a.width}x${a.height} -> ${b.width}x${b.height}")
+    }
+    let pair_of: Vec<Option<u64>> = [find_named(ys, x.name) for x in xs]
+    let taken: Vec<bool> = [find_named(xs, y.name) is .Some(_) for y in ys]
+    for i in 0..xs.len() {
+        if pair_of[i] is .Some(k) { out.both += 1; compare_pair(xs[i], ys[k], by, mut out); continue }
+        // Gone here and new there, at the same place with the same words: it got another name.
+        let twin: Option<u64> = .None
+        let twins: u64 = 0
+        for k in 0..ys.len() { if !taken[k] && same_but_name(xs[i], ys[k], by) { twin = .Some(k); twins += 1 } }
+        if twins == 1 && twin is .Some(k) {
+            taken[k] = true
+            out.add("renamed", xs[i].name, "is called ${ys[k].name}")
+            continue
+        }
+        out.add("missing", xs[i].name, describe(xs[i]))
+    }
+    for k in 0..ys.len() { if !taken[k] { out.add("extra", ys[k].name, describe(ys[k])) } }
+    order(xs, ys, mut out)
+    for w in a.warnings { if !b.warnings.contains(w) { out.add("warning", w, "only in a") } }
+    for w in b.warnings { if !a.warnings.contains(w) { out.add("warning", w, "only in b") } }
+    out
+}
+
+priv fn Comparison.add(mut c: Comparison, kind: str, name: str, what: str) {
+    c.differences.push(Difference { kind: kind.clone(), name: name.clone(), what: what.clone() })
+}
+
+/// The elements with a name. A name that comes twice counts on: `row`, `row (2)`.
+priv fn named(t: Tree, side: str, mut out: Comparison) -> Vec<Named1> {
+    let list: Vec<Named1> = []
+    let at: Map<str, u64> = Map.new()
+    let times: Map<str, u64> = Map.new()
+    let nameless: u64 = 0
+    let loose = ""
+    for e in t.elements {
+        // The closest element around it that has a name.
+        let around: Option<u64> = .None
+        let end = e.path.len
+        while end > 0 {
+            end = try { e.path[0..end].rfind("/")? } catch { NotFound {} => 0 }
+            if end > 0 && at.get_cloned("${e.path[0..end]}") is .Some(k) { around = .Some(k); break }
+        }
+        if e.name is .Some(own) {
+            let n = (times.get_cloned(own) ?? 0) + 1
+            times.insert(own.clone(), n)
+            at.insert(e.path.clone(), list.len())
+            list.push(Named1 {
+                e: e.clone(), name: if n == 1 { own.clone() } else { "$own ($n)" }
+                parent: match around { .Some(k) => list[k].name.clone(), .None => "" }
+                words: trimmed(e.text), seen: t.seen(e)
+            })
+            continue
+        }
+        nameless += 1
+        let words = trimmed(e.text)
+        if words == "" { continue }
+        match around {
+            .Some(k) => list[k].words = if list[k].words == "" { move words } else { "${list[k].words} $words" }
+            .None => loose = if loose == "" { move words } else { "$loose | $words" }
+        }
+    }
+    if nameless > 0 { out.left_out.push("$side: $nameless elements without a name, except for their text") }
+    if loose != "" { out.left_out.push("$side: text outside every named element: $loose") }
+    if t.unread.len() > 0 { out.left_out.push("$side: the fields ${std.text.join(t.unread, ", ")}") }
+    list
+}
+
+priv fn trimmed(text: Option<str>) -> str { match text { .Some(t) => t.trim(), .None => "" } }
+
+priv fn find_named(list: Vec<Named1>, name: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn apart(a: f64, b: f64) -> f64 { ((a - b).abs() * 1000.0).round() / 1000.0 }
+
+priv fn same_but_name(x: Named1, y: Named1, by: Tolerance) -> bool {
+    x.e.role == y.e.role && x.words == y.words
+        && apart(x.e.rect[0], y.e.rect[0]) <= by.place && apart(x.e.rect[1], y.e.rect[1]) <= by.place
+        && apart(x.e.rect[2], y.e.rect[2]) <= by.size && apart(x.e.rect[3], y.e.rect[3]) <= by.size
+}
+
+priv fn describe(x: Named1) -> str {
+    let r = x.e.rect
+    let words = if x.words == "" { "" } else { " ${std.json.encode(x.words)}" }
+    "${x.e.role}$words at ${r[0]}, ${r[1]}, ${r[2]}x${r[3]}"
+}
+
+/// Whether two numbers differ by more than `most`. A smaller difference is counted.
+priv fn Comparison.differ(mut c: Comparison, a: f64, b: f64, most: f64) -> bool {
+    let by = apart(a, b)
+    if by > most { return true }
+    if by > 0.0 { c.close += 1; c.closest = std.num.max(c.closest, by) }
+    false
+}
+
+priv fn compare_pair(x: Named1, y: Named1, by: Tolerance, mut out: Comparison) {
+    let p = x.e.rect
+    let q = y.e.rect
+    let left = out.differ(p[0], q[0], by.place)
+    let top = out.differ(p[1], q[1], by.place)
+    let wide = out.differ(p[2], q[2], by.size)
+    let high = out.differ(p[3], q[3], by.size)
+    if left || top { out.add("moved", x.name, "${p[0]}, ${p[1]} -> ${q[0]}, ${q[1]}") }
+    if wide || high { out.add("resized", x.name, "${p[2]}x${p[3]} -> ${q[2]}x${q[3]}") }
+    cut(x, y, by, mut out)
+    if x.parent != y.parent { out.add("parent", x.name, "in ${place_name(x.parent)} -> in ${place_name(y.parent)}") }
+    if x.e.role != y.e.role { out.add("role", x.name, "${x.e.role} -> ${y.e.role}") }
+    if x.words != y.words { out.add("text", x.name, "${std.json.encode(x.words)} -> ${std.json.encode(y.words)}") }
+    said_differently("label", x.name, x.e.label, y.e.label, mut out)
+    said_differently("help", x.name, x.e.help, y.e.help, mut out)
+    said_differently("description", x.name, x.e.description, y.e.description, mut out)
+    if out.differ(x.e.opacity, y.e.opacity, by.opacity) { out.add("opacity", x.name, "${x.e.opacity} -> ${y.e.opacity}") }
+    for (what, was, is_now) in [
+        ("focusable", x.e.focusable, y.e.focusable), ("focused", x.e.focused, y.e.focused), ("focusVisible", x.e.focus_visible, y.e.focus_visible)
+        ("disabled", x.e.disabled, y.e.disabled), ("itemSelected", x.e.selected, y.e.selected), ("expanded", x.e.expanded, y.e.expanded)
+        ("checked", x.e.checked, y.e.checked), ("exiting", x.e.exiting, y.e.exiting), ("hover", x.e.hover, y.e.hover), ("press", x.e.press, y.e.press)
+    ] {
+        if was != is_now { out.add("state", x.name, "$what: $was -> $is_now") }
+    }
+}
+
+priv fn place_name(name: str) -> str { if name == "" { "nothing named" } else { name.clone() } }
+
+priv fn said_differently(what: str, name: str, a: Option<str>, b: Option<str>, mut out: Comparison) {
+    if a == b { return }
+    out.add(what, name, "${quoted(a)} -> ${quoted(b)}")
+}
+
+priv fn quoted(text: Option<str>) -> str { match text { .Some(t) => std.json.encode(t), .None => "none" } }
+
+/// How much is cut off at each edge. An element that moved, and is cut off as much, is only moved.
+priv fn cut(x: Named1, y: Named1, by: Tolerance, mut out: Comparison) {
+    match x.seen {
+        .None => if y.seen is .Some(_) { out.add("clipped", x.name, "nothing of it shows -> it shows") }
+        .Some(p) => match y.seen {
+            .None => out.add("clipped", x.name, "it shows -> nothing of it shows")
+            .Some(q) => {
+                let r = x.e.rect
+                let s = y.e.rect
+                let was = [p[0] - r[0], p[1] - r[1], r[0] + r[2] - p[0] - p[2], r[1] + r[3] - p[1] - p[3]]
+                let now = [q[0] - s[0], q[1] - s[1], s[0] + s[2] - q[0] - q[2], s[1] + s[3] - q[1] - q[3]]
+                let sides = ["left", "top", "right", "bottom"]
+                for i in 0u64..4 {
+                    if out.differ(was[i], now[i], by.place) { out.add("clipped", x.name, "cut off at the ${sides[i]}: ${apart(was[i], 0.0)} -> ${apart(now[i], 0.0)}") }
+                }
+            }
+        }
+    }
+}
+
+/// Elements in both trees that share a named parent must follow each other in the same order. Names
+/// the fewest elements whose move explains the change.
+priv fn order(xs: Vec<Named1>, ys: Vec<Named1>, mut out: Comparison) {
+    let parents: Vec<str> = []
+    for x in xs { if !parents.contains(x.parent) { parents.push(x.parent.clone()) } }
+    for parent in parents {
+        // Where the children of `parent`, in the order of `b`, are in `a`.
+        let was: Vec<u64> = []
+        let names: Vec<str> = []
+        for y in ys {
+            if y.parent != parent { continue }
+            let .Some(i) = find_named(xs, y.name) else { continue }
+            if xs[i].parent == parent { was.push(i); names.push(y.name.clone()) }
+        }
+        let kept = longest_rising(was)
+        for i in 0..was.len() {
+            if kept[i] { continue }
+            let after = if i == 0 { "now comes first" } else { "now comes after ${names[i - 1]}" }
+            out.add("reordered", names[i], "$after in ${place_name(parent)}")
+        }
+    }
+}
+
+/// Marks the members of a longest rising subsequence.
+priv fn longest_rising(v: Vec<u64>) -> Vec<bool> {
+    let n = v.len()
+    let best: Vec<u64> = [1u64 for _x in v]
+    let from: Vec<u64> = [i for i in 0..n]
+    let end: u64 = 0
+    for i in 0..n {
+        for k in 0..i { if v[k] < v[i] && best[k] + 1 > best[i] { best[i] = best[k] + 1; from[i] = k } }
+        if best[i] > best[end] { end = i }
+    }
+    let kept: Vec<bool> = [false for _x in v]
+    if n == 0 { return kept }
+    loop (i: u64 = end) {
+        kept[i] = true
+        if from[i] == i { break }
+        continue(from[i])
+    }
+    kept
+}
+
+/// A difference that is meant to be there, and why.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Accepted { kind: str, name: str, why: str }
+
+pub fn accepted(text: str) -> Vec<Accepted> fails { Refused } {
+    let list = try { std.json.decode<Vec<Accepted>>(text)? } catch {
+        std.json.Bad { .. } => fail Refused { why: "accepted differences are a list of {\"kind\", \"name\", \"why\"}" }
+    }
+    for a in list { if a.why.trim() == "" { fail Refused { why: "the accepted difference ${a.kind} ${a.name} needs a \"why\"" } } }
+    list
+}
+
+/// What to print about a comparison, and whether nothing is left to explain.
+pub struct Report { text: str, same: bool }
+
+/// Every difference is printed, an accepted one with its reason. One that no longer exists has to go
+/// from the list, or it would hide the next.
+pub fn Comparison.report(c: Comparison, allow: Vec<Accepted>, by: Tolerance) -> Report {
+    let lines = "a: ${c.a} named elements, b: ${c.b}, in both: ${c.both}\n"
+    lines.push("tolerance: place ${by.place} pt, size ${by.size} pt, opacity ${by.opacity}; within it ${c.close} numbers differ, by ${c.closest} at most\n")
+    for l in c.left_out { lines.push("not compared: $l\n") }
+    let used: Vec<bool> = [false for _a in allow]
+    let open: u64 = 0
+    let excused: u64 = 0
+    for d in c.differences {
+        let why: Option<str> = .None
+        for i in 0..allow.len() { if allow[i].kind == d.kind && allow[i].name == d.name { used[i] = true; why = .Some(allow[i].why.clone()) } }
+        lines.push("${if why is .Some(_) { "  accepted " } else { "  " }}${d.kind}: ${d.name}: ${d.what}")
+        if why is .Some(text) { excused += 1; lines.push(" (because $text)") } else { open += 1 }
+        lines.push("\n")
+    }
+    let stale: u64 = 0
+    for i in 0..allow.len() { if !used[i] { stale += 1; lines.push("  accepted but not there: ${allow[i].kind}: ${allow[i].name}\n") } }
+    if c.a > 0 && c.both == 0 && c.b == 0 { lines.push("all missing: none of the ${c.a} named elements of a is in b\n") }
+    if c.a == 0 { lines.push("a has no named element, so this says nothing\n") }
+    let same = open == 0 && stale == 0 && c.a > 0
+    lines.push("${if same { "SAME" } else { "DIFFERENT" }}: $open differences, $excused accepted, $stale accepted ones no longer there\n")
+    Report { text: move lines, same }
+}

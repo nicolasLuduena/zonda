@@ -1,0 +1,91 @@
+namespace probe
+
+priv fn refusal(text: str) -> str { try { let _ = Script.parse(text)?; "accepted" } catch { Refused { why } => why } }
+
+priv fn close(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 }
+
+test "a tap is a move, a press, and a release 80 ms later where the press was" {
+    for text in ["[{\"t\": 0.5, \"key\": \"btn\"}]", "{\"events\": [{\"t\": 0.5, \"type\": \"click\", \"key\": \"btn\"}]}"] {
+        let s = Script.parse(text)?
+        assert s.events.len() == 3 && close(s.end, 0.58)
+        assert s.events[0].act is .Move(a) && a is .On(k) && k == "btn"
+        assert s.events[1].act is .Down(_) && s.events[1].t == 0.5
+        assert s.events[2].act is .Up(b) && b is .Pressed
+    }
+}
+
+test "events are sorted by time and those of one time keep their order" {
+    let s = Script.parse("""
+        [{"t": 1, "type": "key", "name": "b"}, {"t": 1, "type": "key", "name": "a"}, {"type": "key", "name": "c"}]
+        """)?
+    let order = ""
+    for e in s.events { if e.act is .Key { key, .. } && key is .Char { ch } { order.push_scalar(ch) } }
+    assert order == "cba"
+}
+
+test "typing sends a key per letter, 35 ms apart unless told otherwise" {
+    let s = Script.parse("""
+        [{"t": 1, "type": "type", "text": "a é"}, {"t": 2, "type": "type", "text": "xy", "every": 0.5}]
+        """)?
+    assert s.events.len() == 5
+    assert s.events[1].act is .Key { key, .. } && key is .Space
+    assert s.events[2].act is .Key { key: accent, .. } && accent == ui.KeyIn.Char { ch: 233u32 }
+    assert close(s.events[2].t, 1.07) && close(s.events[4].t, 2.5)
+}
+
+test "a drag eases through 120 steps a second and ends at its goal" {
+    let s = Script.parse("""
+        [{"type": "drag", "key": "a", "dx": 100, "dur": 0.1}]
+        """)?
+    // The move, the press, 12 steps and the release.
+    assert s.events.len() == 15 && close(s.end, 0.12)
+    assert s.events[7].act is .Move(at) && at is .From { dx, .. } && close(dx, 50.0)
+    assert s.events[2].act is .Move(first) && first is .From { dx: d, .. } && d < 3.0
+    assert s.events[14].act is .Up(end) && end is .From { dx: all, .. } && all == 100.0
+}
+
+test "a wheel says how far the content moves, and ui how far the view does" {
+    let s = Script.parse("""
+        [{"type": "wheel", "key": "list", "dy": -40}, {"type": "wheel", "dx": 3, "precise": false}]
+        """)?
+    assert s.events.len() == 3 && s.events[0].act is .Move(_)
+    assert s.events[1].act is .Wheel { dy, precise, .. } && dy == 40.0 && precise
+    assert s.events[2].act is .Wheel { dx, at, precise: fine, .. } && dx == 0.0 - 3.0 && at is .Pointer && !fine
+}
+
+test "keys have the names of the Rust version, and Ctrl is what ui calls cmd" {
+    let s = Script.parse("""
+        [{"type": "key", "name": "ArrowLeft"}, {"type": "key", "name": "Left", "shift": true}, {"type": "key", "name": "z", "cmd": true}, {"type": "key", "name": "F5", "ctrl": true, "alt": true}]
+        """)?
+    assert s.events[0].act is .Key { key: a, .. } && a is .Left
+    assert s.events[1].act is .Key { key: b, mods: m } && b is .Left && m == (ui.Mods { shift: true })
+    assert s.events[2].act is .Key { key: c, mods: n } && c == ui.KeyIn.Char { ch: 122u32 } && n == (ui.Mods { cmd: true })
+    assert s.events[3].act is .Key { key: d, mods: o } && d == ui.KeyIn.F { n: 5u8 } && o == (ui.Mods { cmd: true, opt: true })
+}
+
+test "a time can be a mark, with seconds added or taken away" {
+    let s = Script.parse("""
+        [{"t": 2, "type": "mark", "name": "menu"}, {"t": 3, "type": "mark", "name": "step-1"}]
+        """)?
+    assert s.events.len() == 0 && s.end == 3.0
+    assert s.time(.Mark("menu"))? == 2.0 && s.time(.Mark("menu+0.5"))? == 2.5 && s.time(.Mark("menu-5"))? == 0.0
+    // Its own name wins over an offset.
+    assert s.time(.Mark("step-1"))? == 3.0 && s.time(.Mark("step-1-1e-1"))? == 2.9
+    assert s.time(.Seconds(7.0))? == 7.0
+    assert why_not(s, "nope") == "no mark \"nope\" in the script (marks: menu, step-1)"
+}
+
+priv fn why_not(s: Script, name: str) -> str { try { "${s.time(.Mark(name.clone()))?}" } catch { Refused { why } => why } }
+
+test "what the Blood version can't do is refused by name" {
+    assert refusal("nope") == "the script isn't a list of events"
+    assert refusal("[{\"type\": \"rotate\"}]") == "event 1: event type \"rotate\" isn't supported in the Blood version"
+    assert refusal("[{\"key\": \"a\"}, {\"key\": \"a\", \"button\": \"middle\"}]") == "event 2: \"button\" on \"tap\" isn't supported in the Blood version"
+    assert refusal("[{\"paste\": \"x\"}]") == "event 1: \"paste\" on \"tap\" isn't supported in the Blood version"
+    assert refusal("[{\"t\": -1}]") == "event 1: \"t\" must be between 0 and 86400 seconds: -1.0"
+    assert refusal("[{\"t\": \"soon\"}]") == "event 1: a value has the wrong type"
+    assert refusal("[{\"type\": \"key\", \"name\": \"Insert\"}]") == "event 1: unknown key \"Insert\", or one that `ui` doesn't have"
+    assert refusal("[{\"type\": \"wheel\", \"dy\": 1, \"shift\": true}]") == "event 1: a wheel with modifiers: `ui` doesn't pass them on"
+    assert refusal("[{\"type\": \"drag\", \"to\": \"b\", \"dx\": 1}]") == "event 1: drag takes either \"to\" or \"dx\"/\"dy\", not both"
+    assert refusal("[{\"type\": \"mark\"}]") == "event 1: a mark needs a \"name\""
+}

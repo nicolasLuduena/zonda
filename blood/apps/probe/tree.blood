@@ -1,0 +1,308 @@
+/// The element tree of one frame, as the Rust version writes it: a flat list in the order in which
+/// the elements were declared.
+namespace probe
+
+pub struct Element {
+    /// The way from the top: names where there are any, `#2` for the third child, `#p` where an
+    /// element leaves its parents' clips.
+    path: str
+    /// What `probe.name` said. It is called "key" in the file, as in Rust.
+    name: Option<str> = .None
+    role: str = "group"
+    /// x, y, width and height in points, as shown in this frame.
+    rect: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    text: Option<str> = .None
+    label: Option<str> = .None
+    help: Option<str> = .None
+    description: Option<str> = .None
+    opacity: f64 = 1.0
+    focusable: bool = false
+    focused: bool = false
+    focus_visible: bool = false
+    disabled: bool = false
+    selected: bool = false
+    expanded: bool = false
+    checked: bool = false
+    /// It cuts off what its children draw outside it.
+    clips: bool = false
+    /// It is gone and fading out.
+    exiting: bool = false
+    hover: bool = false
+    press: bool = false
+}
+
+pub struct Tree {
+    t: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    scale: f64 = 1.0
+    animating: bool = false
+    elements: Vec<Element> = []
+    warnings: Vec<str> = []
+    /// Fields of the file that this struct has no place for.
+    unread: Vec<str> = []
+}
+
+/// Two decimals, as the Rust version rounds.
+priv fn r2(v: f32) -> f64 { (v.to_f64() * 100.0).round() / 100.0 }
+
+priv fn rounded(r: ui.Rect) -> [f64; 4] { [r2(r.x), r2(r.y), r2(r.w), r2(r.h)] }
+
+/// A name in a path: written so that it can't pass for `#2`, `#p` or two names.
+fn segment(name: str) -> str {
+    if name == "" || name.starts_with("#") || name.contains("/") { "#!${name.replace("%", "%25").replace("/", "%2F")}" } else { name.clone() }
+}
+
+/// The tree of the frame shown last. `names` keeps the names of earlier frames, for what fades out.
+fn tree_of<Msg>(w: ui.Scene<Msg>, mut names: Map<u64, str>) -> Tree {
+    let d = w.slab.v.decl
+    let shown = w.slab.shown
+    let n = std.num.min(d.len(), shown.presented.len())
+    let out = Tree { width: r2(w.slab.v.vw), height: r2(w.slab.v.vh), animating: w.wants_frame_now() }
+    let children: Vec<u64> = [0u64 for _i in 0..n]
+    let tops: u64 = 0
+    for i in 0..n {
+        let up = d.parent[i]
+        let at = if up == ui.NO_NODE { tops += 1; tops - 1 } else { children[up.to_u64()] += 1; children[up.to_u64()] - 1 }
+        out.elements.push(Element {
+            path: "#$at", role: role_of(d.kind[i]), rect: rounded(shown.presented[i])
+            opacity: (shown.alpha[i].to_f64() * 1000.0).round() / 1000.0
+            clips: d.clips_children(i) || d.kind[i] is ui.engine.Kind.Scroll
+            hover: shown.state[i] & 1u8 != 0u8, press: shown.state[i] & 2u8 != 0u8
+            focused: !d.id[i].is_none() && d.id[i] == w.focused()
+            focus_visible: !d.id[i].is_none() && d.id[i] == w.focused() && w.focus_visible()
+            focusable: d.msg[i] is .Some(_)
+        })
+        if d.text_len[i] > 0u32 && d.kind[i] is .Text | .Button {
+            let from = d.text_at[i].to_u64()
+            out.elements[i].text = .Some(std.text.from_utf8_lossy(d.bytes.view_of()[from..from + d.text_len[i].to_u64()]))
+        }
+        if d.msg[i] is .Some(_) { out.elements[i].role = "button" }
+    }
+    for m in d.marks {
+        let i = m.node.to_u64()
+        if i >= n { continue }
+        if m.is_switch { out.elements[i].role = "switch" }
+        if m.is_dialog { out.elements[i].role = "dialog" }
+        if m.flags & ui.CHECKED != 0u8 { out.elements[i].checked = true }
+        if m.flags & ui.EXPANDED != 0u8 { out.elements[i].expanded = true }
+        if m.flags & ui.SELECTED != 0u8 { out.elements[i].selected = true }
+        if m.flags & ui.DISABLED != 0u8 {
+            for k in i..d.end[i].to_u64() { if k < n { out.elements[k].disabled = true; out.elements[k].focusable = false } }
+        }
+        if m.field_label is .Some(at) {
+            out.elements[i].label = .Some(std.text.from_utf8_lossy(d.bytes.view_of()[at.0.to_u64()..at.0.to_u64() + at.1.to_u64()]))
+        }
+    }
+    for f in w.slab.v.fields {
+        let i = f.node.to_u64()
+        if i >= n { continue }
+        out.elements[i].role = "textbox"
+        out.elements[i].focusable = !out.elements[i].disabled
+        // An empty field shows its label in place of its text.
+        if f.value_len == 0u32 { out.elements[i].text = .Some("") }
+    }
+    for s in said(d) {
+        if s.node >= n { continue }
+        match s.what {
+            NAME => {
+                if !d.id[s.node].is_none() { names.insert(d.id[s.node].bits, s.text.clone()) }
+                out.elements[s.node].name = .Some(s.text.clone())
+            }
+            1u8 => out.elements[s.node].role = s.text.clone()
+            2u8 => out.elements[s.node].label = .Some(s.text.clone())
+            3u8 => out.elements[s.node].help = .Some(s.text.clone())
+            _ => out.elements[s.node].description = .Some(s.text.clone())
+        }
+    }
+    // Parents come first, so their paths are ready.
+    for i in 0..n {
+        let own = match out.elements[i].name { .Some(name) => segment(name), .None => out.elements[i].path.clone() }
+        let up = d.parent[i]
+        let above = if up == ui.NO_NODE { "" } else { "${out.elements[up.to_u64()].path}/" }
+        out.elements[i].path = if d.is_overlay(i) { "$above#p/$own" } else { "$above$own" }
+    }
+    warn(d, n, mut out)
+    for i in shown.exiting_from.to_u64()..shown.presented.len() {
+        if i < n || !(shown.alpha[i] > 0.0) { continue }
+        let name = names.get_cloned(shown.id[i].bits)
+        let own = match name { .Some(text) => segment(text), .None => "#${i - n}" }
+        out.elements.push(Element {
+            path: "#exiting/$own", name, role: role_of(shown.kind[i]), rect: rounded(shown.presented[i]), exiting: true
+            opacity: (shown.alpha[i].to_f64() * 1000.0).round() / 1000.0
+        })
+    }
+    out
+}
+
+priv fn role_of(kind: ui.engine.Kind) -> str {
+    match kind {
+        .Text => "text", .Button => "button", .Icon => "icon", .List(_) => "list"
+        _ => "group"
+    }
+}
+
+/// Two widgets of one name, and what sticks out of its parent sideways, in Rust's words.
+priv fn warn(d: ui.engine.Decl, n: u64, mut out: Tree) {
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..n {
+        let .Some(name) = out.elements[i].name else { continue }
+        seen.insert(name.clone(), (seen.get_cloned(name) ?? 0) + 1)
+    }
+    seen.for_each { name, count => if count > 1 { out.warnings.push("key: $count elements are called \"$name\"; a script finds the first") } }
+    // Inside one that sticks out, everything may: only the outermost is worth a line.
+    let inside: u64 = 0
+    for i in 0..n {
+        let up = d.parent[i]
+        if up == ui.NO_NODE || i < inside || d.is_overlay(i) || out.elements[up.to_u64()].clips { continue }
+        let mine = out.elements[i].rect
+        let around = out.elements[up.to_u64()].rect
+        if mine[2] <= 8.0 && mine[3] <= 8.0 { continue }
+        let past = std.num.max(mine[0] + mine[2] - around[0] - around[2], around[0] - mine[0])
+        if past > 1.0 {
+            inside = d.end[i].to_u64()
+            out.warnings.push("overflow: ${out.elements[i].path} ${(past * 10.0).round() / 10.0}pt past its parent")
+        }
+    }
+}
+
+/// The first element that `name` means: its name, its path, or the end of a path such as `list/row`.
+pub fn Tree.find(t: Tree, name: str) -> Option<Element> {
+    for e in t.elements {
+        if e.exiting { continue }
+        if e.name is .Some(own) && own == name || e.path == name || name.contains("/") && e.path.ends_with("/$name") { return .Some(e.clone()) }
+    }
+    if !name.contains("/") { return .None }
+    // Unnamed parents in between don't count.
+    for e in t.elements {
+        if !e.exiting && e.name is .Some(_) && "/${named_path(e.path)}".ends_with("/$name") { return .Some(e.clone()) }
+    }
+    .None
+}
+
+fn named_path(path: str) -> str { std.text.join([p.clone() for p in path.split("/") if !p.starts_with("#") || p.starts_with("#!")], "/") }
+
+/// The part of an element that isn't cut off by a parent or the window, `.None` when nothing is left.
+pub fn Tree.seen(t: Tree, e: Element) -> Option<[f64; 4]> {
+    let left = std.num.max(e.rect[0], 0.0)
+    let top = std.num.max(e.rect[1], 0.0)
+    let right = std.num.min(e.rect[0] + e.rect[2], t.width)
+    let bottom = std.num.min(e.rect[1] + e.rect[3], t.height)
+    // Past the last `#p`, a parent cuts nothing off.
+    let free = overlay_part(e.path)
+    for up in t.elements {
+        if !up.clips || up.path.len >= e.path.len || up.path.len < free || !e.path.starts_with("${up.path}/") { continue }
+        left = std.num.max(left, up.rect[0])
+        top = std.num.max(top, up.rect[1])
+        right = std.num.min(right, up.rect[0] + up.rect[2])
+        bottom = std.num.min(bottom, up.rect[1] + up.rect[3])
+    }
+    if right > left && bottom > top { .Some([left, top, right - left, bottom - top]) } else { .None }
+}
+
+/// How long the path is up to and with its last `#p` or `#p3`.
+priv fn overlay_part(path: str) -> u64 {
+    let at: u64 = 0
+    let out: u64 = 0
+    for p in path.split("/") {
+        at += p.len + 1
+        if p == "#p" || p.starts_with("#p") && p.len > 2 && p.byte(2) >= 48u8 && p.byte(2) <= 57u8 { out = at }
+    }
+    out
+}
+
+/// The file, one element a line, so that a line-by-line comparison of two of them reads well.
+pub fn Tree.json(t: Tree) -> str {
+    let out = "{\n  \"t\": ${t.t},\n  \"viewport\": [${t.width}, ${t.height}],\n  \"scale\": ${t.scale},\n  \"animating\": ${t.animating},\n  \"elements\": ["
+    let first = true
+    for e in t.elements {
+        out.push(if first { "\n    " } else { ",\n    " })
+        first = false
+        out.push(e.json())
+    }
+    out.push("\n  ],\n  \"warnings\": [")
+    first = true
+    for w in t.warnings {
+        out.push(if first { "\n    " } else { ",\n    " })
+        first = false
+        out.push(std.json.encode(w))
+    }
+    out.push("\n  ]\n}\n")
+    out
+}
+
+priv fn Element.json(e: Element) -> str {
+    let out = "{\"path\": ${std.json.encode(e.path)}"
+    if e.name is .Some(v) { out.push(", \"key\": ${std.json.encode(v)}") }
+    out.push(", \"role\": ${std.json.encode(e.role)}, \"rect\": [${e.rect[0]}, ${e.rect[1]}, ${e.rect[2]}, ${e.rect[3]}]")
+    if e.text is .Some(v) { out.push(", \"text\": ${std.json.encode(v)}") }
+    if e.label is .Some(v) { out.push(", \"label\": ${std.json.encode(v)}") }
+    if e.help is .Some(v) { out.push(", \"help\": ${std.json.encode(v)}") }
+    if e.description is .Some(v) { out.push(", \"description\": ${std.json.encode(v)}") }
+    out.push(", \"opacity\": ${e.opacity}, \"focusable\": ${e.focusable}, \"focused\": ${e.focused}, \"focusVisible\": ${e.focus_visible}")
+    if e.disabled { out.push(", \"disabled\": true") }
+    if e.selected { out.push(", \"itemSelected\": true") }
+    if e.expanded { out.push(", \"expanded\": true") }
+    if e.checked { out.push(", \"checked\": true") }
+    if e.clips { out.push(", \"clips\": true") }
+    if e.exiting { out.push(", \"exiting\": true") }
+    if e.hover { out.push(", \"hover\": 1.0") }
+    if e.press { out.push(", \"press\": 1.0") }
+    out.push("}")
+    out
+}
+
+/// Reads the file of either version. What it has no place for is listed in `unread`.
+pub fn Tree.parse(text: str) -> Tree fails { Refused } {
+    try { read_tree(text)? } catch { std.json.Bad { .. } => fail Refused { why: "this isn't an element tree" } }
+}
+
+priv fn read_tree(text: str) -> Tree fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes)
+    let t = Tree { t: doc.field("t")?.as_f64()?, scale: doc.f64_or("scale", 1.0)?, animating: doc.bool_or("animating", false)? }
+    t.width = doc.field("viewport")?.index(0)?.as_f64()?
+    t.height = doc.field("viewport")?.index(1)?.as_f64()?
+    let list = doc.field("elements")?
+    while list.next_elem()? is .Some(item) { t.elements.push(read_element(item, mut t.unread)?) }
+    let warnings = doc.field("warnings")?
+    while warnings.next_elem()? is .Some(w) { t.warnings.push(w.as_str()?) }
+    while doc.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if !has(["t", "scale", "animating", "viewport", "elements", "warnings"], name) && !t.unread.contains(name) { t.unread.push(move name) }
+    }
+    t
+}
+
+priv fn read_element(item: std.json.Cursor, mut unread: Vec<str>) -> Element fails { std.json.Bad } {
+    let e = Element { path: "" }
+    let fields = item
+    while fields.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let v = f.value
+        match name {
+            "path" => e.path = v.as_str()?
+            "key" => e.name = .Some(v.as_str()?)
+            "role" => e.role = v.as_str()?
+            "rect" => for i in 0u64..4 { e.rect[i] = v.index(i)?.as_f64()? }
+            "text" => e.text = .Some(v.as_str()?)
+            "label" => e.label = .Some(v.as_str()?)
+            "help" => e.help = .Some(v.as_str()?)
+            "description" => e.description = .Some(v.as_str()?)
+            "opacity" => e.opacity = v.as_f64()?
+            "focusable" => e.focusable = v.as_bool()?
+            "focused" => e.focused = v.as_bool()?
+            "focusVisible" => e.focus_visible = v.as_bool()?
+            "disabled" => e.disabled = v.as_bool()?
+            "itemSelected" => e.selected = v.as_bool()?
+            "expanded" => e.expanded = v.as_bool()?
+            "checked" => e.checked = v.as_bool()?
+            "clips" => e.clips = v.as_bool()?
+            "exiting" => e.exiting = v.as_bool()?
+            "hover" => e.hover = v.as_f64()? > 0.0
+            "press" => e.press = v.as_f64()? > 0.0
+            _ => if !unread.contains(name) { unread.push(move name) }
+        }
+    }
+    e
+}

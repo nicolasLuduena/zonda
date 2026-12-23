@@ -1,0 +1,233 @@
+/// The scripts of the Rust version: JSON events that tap, type, drag and turn the wheel. What this
+/// can't do is refused, so that a script never passes without having been played.
+namespace probe
+
+/// A place in the window, looked up when the event runs.
+pub enum Spot {
+    /// Where the button last went down.
+    Pressed
+    /// So far from there.
+    From { dx: f64, dy: f64 }
+    /// `part` of the way from there to an element, measured once per drag.
+    Toward { name: str, part: f64 }
+    /// Where the pointer is.
+    Pointer
+    At { x: f64, y: f64 }
+    /// The middle of what can be seen of an element.
+    On(str)
+}
+
+pub enum Act {
+    Move(Spot)
+    Down(Spot)
+    Up(Spot)
+    Wheel { at: Spot, dx: f64, dy: f64, phase: ui.ScrollPhase, precise: bool }
+    Key { key: ui.KeyIn, mods: ui.Mods }
+    /// Stops the clock until an element is there, for as many seconds at most.
+    Wait { name: str, seconds: f64 }
+}
+
+pub struct Event { t: f64, act: Act }
+
+struct Named { name: str, t: f64 }
+
+pub struct Script {
+    events: Vec<Event> = []
+    marks: Vec<Named> = []
+    /// When the last event or mark is.
+    end: f64 = 0.0
+}
+
+priv const LONGEST: f64 = 86400.0
+priv const COMMON: [str; 3] = ["t", "type", "note"]
+priv const PLACE: [str; 4] = ["key", "x", "y", "wait_s"]
+priv const MODS: [str; 5] = ["shift", "ctrl", "alt", "logo", "cmd"]
+
+pub fn Script.parse(text: str) -> Script fails { Refused } {
+    try { read_script(text)? } catch {
+        std.json.Bad { .. } => fail Refused { why: "the script isn't a list of events" }
+        Refused { why } => fail Refused { why }
+    }
+}
+
+priv fn read_script(text: str) -> Script fails { Refused, std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes)
+    let list = if doc.kind()? is .Object { doc.field("events")? } else { doc }
+    let s = Script {}
+    let nth: u64 = 0
+    while list.next_elem()? is .Some(e) {
+        nth += 1
+        try { s.add(e)? } catch {
+            Refused { why } => fail Refused { why: "event $nth: $why" }
+            std.json.Bad { .. } => fail Refused { why: "event $nth: a value has the wrong type" }
+        }
+    }
+    // Stable, so events at the same time keep their order.
+    s.events.sort_by { a, b => if a.t < b.t { .Less } else if a.t > b.t { .Greater } else { .Equal } }
+    s
+}
+
+priv fn Script.put(mut s: Script, t: f64, move act: Act) {
+    s.events.push(Event { t, act: move act })
+    s.end = std.num.max(s.end, t)
+}
+
+/// Refuses what isn't known instead of dropping it, as Rust would.
+priv fn only(e: std.json.Cursor, kind: str, groups: Vec<Vec<str>>) fails { Refused, std.json.Bad } {
+    let rest = e
+    while rest.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        let known = false
+        for g in groups { if g.contains(name) { known = true } }
+        if !known { fail Refused { why: "\"$name\" on \"$kind\" isn't supported in the Blood version" } }
+    }
+}
+
+priv fn seconds(e: std.json.Cursor, name: str, usual: f64) -> f64 fails { Refused, std.json.Bad } {
+    let t = e.f64_or(name, usual)?
+    if !(t >= 0.0 && t <= LONGEST) { fail Refused { why: "\"$name\" must be between 0 and 86400 seconds: $t" } }
+    t
+}
+
+priv fn mods(e: std.json.Cursor) -> ui.Mods fails { std.json.Bad } {
+    // On Linux `ui` calls Ctrl `cmd` and Super `ctrl`.
+    ui.Mods {
+        cmd: e.bool_or("cmd", false)? || e.bool_or("ctrl", false)?, shift: e.bool_or("shift", false)?
+        opt: e.bool_or("alt", false)?, ctrl: e.bool_or("logo", false)?
+    }
+}
+
+priv fn Script.add(mut s: Script, e: std.json.Cursor) fails { Refused, std.json.Bad } {
+    let kind = e.str_or("type", "tap")?
+    let t = seconds(e, "t", 0.0)?
+    let known = COMMON.to_vec()
+    let place = PLACE.to_vec()
+    let name = e.opt_str("key")?
+    let spot: Spot = if name is .Some(k) { .On(k.clone()) }
+        else if e.opt_f64("x")? is .Some(x) && e.opt_f64("y")? is .Some(y) { .At { x, y } }
+        else { .Pressed }
+    let touches = kind == "tap" || kind == "click" || kind == "move" || kind == "down" || kind == "up" || kind == "drag" || kind == "wheel"
+    if touches && name is .Some(k) && e.opt_f64("wait_s")? is .Some(_) {
+        s.put(t, .Wait { name: k.clone(), seconds: seconds(e, "wait_s", 0.0)? })
+    }
+    match kind {
+        "tap" | "click" => {
+            only(e, kind, [move known, move place, ["hold"]])?
+            s.put(t, .Move(spot.clone()))
+            s.put(t, .Down(move spot))
+            s.put(t + seconds(e, "hold", 0.08)?, .Up(.Pressed))
+        }
+        "move" => { only(e, kind, [move known, move place])?; s.put(t, .Move(move spot)) }
+        "down" => { only(e, kind, [move known, move place])?; s.put(t, .Move(spot.clone())); s.put(t, .Down(move spot)) }
+        "up" => { only(e, kind, [move known, move place])?; s.put(t, .Up(move spot)) }
+        "drag" => { only(e, kind, [move known, move place, ["dur", "dx", "dy", "to"]])?; s.drag(e, t, move spot)? }
+        "type" => {
+            // A "key" here does nothing, in Rust as well: the text goes to what has the focus.
+            only(e, kind, [move known, ["text", "every", "key"]])?
+            let at = t
+            let every = seconds(e, "every", 0.035)?
+            let n: u64 = 0
+            for c in e.str_or("text", "")?.chars() {
+                s.put(at, .Key { key: ui.engine.mac_key(c.to_i32()), mods: ui.Mods {} })
+                n += 1
+                at = t + every * n.to_f64()
+            }
+        }
+        "key" => {
+            only(e, kind, [move known, ["name", "repeat"], MODS.to_vec()])?
+            s.put(t, .Key { key: key_named(e.str_or("name", "")?)?, mods: mods(e)? })
+        }
+        "wheel" => {
+            only(e, kind, [move known, move place, ["dx", "dy", "phase", "precise"], MODS.to_vec()])?
+            if mods(e)? != (ui.Mods {}) { fail Refused { why: "a wheel with modifiers: `ui` doesn't pass them on" } }
+            let phase: ui.ScrollPhase = match e.str_or("phase", "")? {
+                "" => .None, "began" => .Began, "moved" => .Changed, "ended" => .Ended
+                other => fail Refused { why: "unknown phase $other" }
+            }
+            let at: Spot = if spot is .Pressed { .Pointer } else { s.put(t, .Move(spot.clone())); move spot }
+            // Rust says how far the content moves, `ui` how far the view does.
+            s.put(t, .Wheel { at: move at, dx: 0.0 - e.f64_or("dx", 0.0)?, dy: 0.0 - e.f64_or("dy", 0.0)?, phase, precise: e.bool_or("precise", true)? })
+        }
+        "mark" => {
+            only(e, kind, [move known, ["name"]])?
+            let name = e.str_or("name", "")?
+            if name == "" { fail Refused { why: "a mark needs a \"name\"" } }
+            s.marks.push(Named { name: move name, t })
+            s.end = std.num.max(s.end, t)
+        }
+        other => fail Refused { why: "event type \"$other\" isn't supported in the Blood version" }
+    }
+}
+
+priv fn Script.drag(mut s: Script, e: std.json.Cursor, t: f64, move spot: Spot) fails { Refused, std.json.Bad } {
+    let asked = e.f64_or("dur", 0.3)?
+    if !(asked >= 0.0 && asked <= 600.0) { fail Refused { why: "drag \"dur\" must be between 0 and 600 seconds: $asked" } }
+    let dur = std.num.max(asked, 0.01)
+    let steps = std.num.clamp((dur * 120.0).ceil(), 1.0, 72000.0)
+    let to = e.opt_str("to")?
+    if to is .Some(name) {
+        if e.opt_f64("dx")? is .Some(_) || e.opt_f64("dy")? is .Some(_) { fail Refused { why: "drag takes either \"to\" or \"dx\"/\"dy\", not both" } }
+        if name == "" { fail Refused { why: "drag \"to\" must be a non-empty element key" } }
+    }
+    let dx = e.f64_or("dx", 0.0)?
+    let dy = e.f64_or("dy", 0.0)?
+    s.put(t, .Move(spot.clone()))
+    s.put(t, .Down(move spot))
+    for i in 1..=steps.to_u64() {
+        let part = i.to_f64() / steps
+        // The hand starts and stops gently.
+        let eased = part * part * (3.0 - 2.0 * part)
+        s.put(t + dur * part, .Move(part_way(to, dx, dy, eased)))
+    }
+    s.put(t + dur + 0.02, .Up(part_way(to, dx, dy, 1.0)))
+}
+
+priv fn part_way(to: Option<str>, dx: f64, dy: f64, part: f64) -> Spot {
+    match to {
+        .Some(name) => .Toward { name: name.clone(), part }
+        .None => .From { dx: dx * part, dy: dy * part }
+    }
+}
+
+/// The names of the Rust version: `Left` as well as `ArrowLeft`, or one character.
+priv fn key_named(name: str) -> ui.KeyIn fails { Refused } {
+    let key: Option<ui.KeyIn> = match name {
+        "Enter" => .Some(.Enter), "Tab" => .Some(.Tab), "Escape" => .Some(.Escape)
+        "Backspace" => .Some(.Backspace), "Delete" => .Some(.Delete)
+        "Home" => .Some(.Home), "End" => .Some(.End), "PageUp" => .Some(.PageUp), "PageDown" => .Some(.PageDown)
+        "Left" | "ArrowLeft" => .Some(.Left), "Right" | "ArrowRight" => .Some(.Right)
+        "Up" | "ArrowUp" => .Some(.Up), "Down" | "ArrowDown" => .Some(.Down)
+        _ => .None
+    }
+    if key is .Some(k) { return k }
+    for n in 1u8..=12u8 { if name == "F$n" { return .F { n } } }
+    let only: Option<u32> = .None
+    let count: u64 = 0
+    for c in name.chars() { only = .Some(c); count += 1 }
+    if count == 1 && only is .Some(c) { return ui.engine.mac_key(c.to_i32()) }
+    fail Refused { why: "unknown key \"$name\", or one that `ui` doesn't have" }
+}
+
+/// The time that `--at` or `--tree-at` means in this script.
+pub fn Script.time(s: Script, when: When) -> f64 fails { Refused } {
+    let spec = match when { .Seconds(t) => return t, .Mark(name) => name.clone() }
+    // A mark may itself be called "step-1".
+    if s.mark(spec) is .Some(t) { return t }
+    let bytes = std.bytes.of_str(spec)
+    for i in 1..bytes.len() {
+        if bytes[i] != 43u8 && bytes[i] != 45u8 { continue }
+        let .Some(by) = finite("${spec[i..spec.len()]}") else { continue }
+        let .Some(t) = s.mark("${spec[0..i]}") else { break }
+        return std.num.max(t + by, 0.0)
+    }
+    let names = std.text.join([m.name.clone() for m in s.marks], ", ")
+    fail Refused { why: "no mark \"$spec\" in the script (marks: ${if names == "" { "none" } else { names }})" }
+}
+
+priv fn finite(text: str) -> Option<f64> { try { Option<f64>.Some(number(text)?) } catch { Refused { .. } => .None } }
+
+fn Script.mark(s: Script, name: str) -> Option<f64> {
+    for m in s.marks { if m.name == name { return .Some(m.t) } }
+    .None
+}

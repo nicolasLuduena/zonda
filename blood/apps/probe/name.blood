@@ -1,0 +1,101 @@
+/// Names for widgets. `ui` keeps only a hash of a widget's key, so the name that a script or a test
+/// uses travels in the frame's own declaration: see docs/adr/0006.
+namespace probe
+
+/// What else a widget may say about itself in the tree, where `ui` has no word for it.
+@derive(Copy, Eq)
+pub enum Note {
+    /// In place of what `ui` would call it, in Rust's words: "menuitem", "slider", "tab".
+    Role
+    /// What a screen reader should say in place of the text.
+    Label
+    /// The tooltip.
+    Help
+    Description
+}
+
+/// Names the widget declared just before this call or, as the first thing inside a container, that
+/// container. A script then finds it as `"key": "btn-save"`.
+///
+///     v.button("save", tr("save"), Msg.Save)
+///     probe.name(mut v, "btn-save")
+///
+///     v.row("bar", ui.Box {}) { mut v =>
+///         probe.name(mut v, "toolbar")
+///     }
+///
+/// A widget of `apps/kit` names itself after its key.
+pub fn name<Msg>(mut v: ui.View<Msg>, name: str) {
+    if declared_last(v) is .Some(node) { attach(mut v, node, NAME, name) }
+}
+
+/// Adds `text` to the widget that `name` would name.
+pub fn note<Msg>(mut v: ui.View<Msg>, what: Note, text: str) {
+    if declared_last(v) is .Some(node) { attach(mut v, node, what.code(), text) }
+}
+
+/// Names the node with this id: one that a widget of `ui` declared inside itself, or, with
+/// `v.scope_id()`, the container that is open. Does nothing when `id` isn't there.
+pub fn name_id<Msg>(mut v: ui.View<Msg>, id: ui.Id, name: str) {
+    if v.decl.find(id) is .Some(node) { attach(mut v, node, NAME, name) }
+}
+
+const NAME: u8 = 0u8
+/// No text holds this byte, so nothing that `ui` or an app writes looks like one of ours.
+const TAG: u8 = 255u8
+/// The tag, what it is, and the length in three bytes.
+const HEAD: u64 = 5
+
+fn Note.code(n: Note) -> u8 { match n { .Role => 1u8, .Label => 2u8, .Help => 3u8, .Description => 4u8 } }
+
+/// After a container was closed the last node is somewhere inside it, so this climbs to the one that
+/// sits directly in what is open now.
+priv fn declared_last<Msg>(v: ui.View<Msg>) -> Option<u32> {
+    let n = v.decl.len()
+    if n == 0 { return .None }
+    let open = if v.open.len() > 0 { v.open[v.open.len() - 1] } else { ui.NO_NODE }
+    loop (node: u32 = (n - 1).to_u32()) {
+        let up = v.decl.parent[node.to_u64()]
+        if node == open || up == open || up == ui.NO_NODE { break .Some(node) }
+        continue(up)
+    }
+}
+
+/// A mark without flags and without a value says nothing to a screen reader, a field or the layout,
+/// but `ui` copies it, and the bytes, along with a part that it keeps from one frame to the next.
+priv fn attach<Msg>(mut v: ui.View<Msg>, node: u32, what: u8, text: str) {
+    // Somebody's empty value may point at the end of the bytes, so the tag must not come first.
+    v.decl.bytes.push(0u8)
+    let value_at = v.decl.bytes.len().to_u32()
+    let size = text.len.to_u32()
+    v.decl.bytes.push(TAG)
+    v.decl.bytes.push(what)
+    v.decl.bytes.push((size & 255u32).to_u8())
+    v.decl.bytes.push((size >> 8u32 & 255u32).to_u8())
+    v.decl.bytes.push((size >> 16u32 & 255u32).to_u8())
+    std.buf.push_str(mut v.decl.bytes.items, text)
+    let mark = ui.engine.Mark { node, flags: 0u8, value_at, value_len: 0u32 }
+    let at = v.decl.marks.len()
+    v.decl.marks.push(mark)
+    // `ui` reads the marks in the order of the nodes.
+    while at > 0 && v.decl.marks[at - 1].node > node {
+        v.decl.marks[at] = v.decl.marks[at - 1]
+        at -= 1
+    }
+    v.decl.marks[at] = mark
+    v.edit_gen = v.edit_gen.wrapping_add(1u64)
+}
+
+/// What the widgets of one frame said about themselves, in the order of their nodes.
+struct Said { node: u64, what: u8, text: str }
+
+fn said(d: ui.engine.Decl) -> Vec<Said> {
+    let out: Vec<Said> = []
+    for m in d.marks {
+        let at = m.value_at.to_u64()
+        if m.value_len != 0u32 || at + HEAD > d.bytes.len() || d.bytes[at] != TAG { continue }
+        let size = d.bytes[at + 2].to_u64() + d.bytes[at + 3].to_u64() * 256 + d.bytes[at + 4].to_u64() * 65536
+        out.push(Said { node: m.node.to_u64(), what: d.bytes[at + 1], text: std.text.from_utf8_lossy(d.bytes.view_of()[at + HEAD..at + HEAD + size]) })
+    }
+    out
+}
