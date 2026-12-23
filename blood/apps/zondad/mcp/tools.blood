@@ -8,10 +8,17 @@ namespace zondad
 
 /// Carries out `call`, and answers in the tool's own way also when it fails. Only what Blood must
 /// leave to the Rust daemon comes back as an error.
-fn Desk.use_tool(mut d: Desk, call: ToolCall, check: bool) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn Desk.use_tool(mut d: Desk, call: ToolCall, check: bool) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
     let made = try d.tool_result(call, check)
     match move made {
-        .Ok((text, change)) => (tool_answer(call.id, as_value(text, true)), change),
+        .Ok((answer, change)) => {
+            let ToolAnswer { structured, image } = answer
+            let reply = match image {
+                .Some(data) => tool_picture_answer(call.id, structured, data),
+                .None => tool_answer(call.id, as_value(structured, true)),
+            }
+            (reply, change)
+        }
         .Err(.NotOurs { reason }) => fail EditError.NotOurs { reason: reason.clone() },
         .Err(e) => (tool_refusal(call.id, tool_error(e)), .None),
     }
@@ -39,19 +46,22 @@ fn not_found(reason: str) -> EditError { EditError.Chat(.HostNotFound { reason: 
 /// An error in a file the agent asked for, which keeps its kind only as text.
 fn rejected(e: zonda.doc.DocError) -> EditError { EditError.Chat(.HostRejected { reason: e.message() }) }
 
+/// What a tool found or did, as JSON, and the change it made.
+struct ToolAnswer { structured: str, image: Option<str> = .None }
+
 /// What the tool found or did, as JSON, and the change it made.
-fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool) -> (str, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool) -> (ToolAnswer, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Process, std.sys.Stdio, render.Wgpu, render.Memory, render.WgpuCallbacks, text.TextFfi, frames.FramesFfi, std.Unsafe } fails { EditError } {
     d.open(call.project, check)?
     let folder = d.project.clone()
     match call.work {
         .Dispatch { tx } => {
             let diff = d.apply(.Commit { tx: tx.clone() })?
             let (_, change) = Change.of(folder, diff)?
-            return (diff_text(diff)?, .Some(change))
+            return (ToolAnswer { structured: diff_text(diff)? }, .Some(change))
         }
-        .Undo => { let (reply, change) = d.change(.Undo)?; return (reply.body, change) }
-        .Redo => { let (reply, change) = d.change(.Redo)?; return (reply.body, change) }
-        .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (reply.body, change) }
+        .Undo => { let (reply, change) = d.change(.Undo)?; return (ToolAnswer { structured: reply.body }, change) }
+        .Redo => { let (reply, change) = d.change(.Redo)?; return (ToolAnswer { structured: reply.body }, change) }
+        .Restore_snapshot { snapshot } => { let (reply, change) = d.change(.Restore { id: snapshot.clone() })?; return (ToolAnswer { structured: reply.body }, change) }
         _ => (),
     }
     let .Some(s) = d.session else { fail not_open() }
@@ -87,9 +97,23 @@ fn Desk.tool_result(mut d: Desk, call: ToolCall, check: bool) -> (str, Option<Ch
         .List_media => "${head},\"tool\":\"list_media\",\"media\":[${std.text.join(media_listed(folder, s.store.project()), ",")}]}",
         .Verify_media { media } => "${head},\"tool\":\"verify_media\",${media_verified(folder, s.store.project(), media)?}}",
         .Probe_media { media } => "${head},\"tool\":\"probe_media\",${media_probed(folder, s.store.project(), media)?}}",
+        .Render_frame { deliverable_id, target, show_safe_zones, snapshot_id } => {
+            let answer = render_frame_tool_answer(folder, s.store.project(), RenderFrameAsk {
+                deliverable_id: deliverable_id.clone(),
+                target,
+                show_safe_zones,
+                snapshot_id: snapshot_id.clone(),
+                project_dir: "",
+            })?
+            return (ToolAnswer { structured: answer.structured, image: answer.image }, .None)
+        }
+        .Inspect_layout_diagnostics { deliverable_id, target } => {
+            let (structured, _) = inspect_layout_answer(folder, s.store.project(), LayoutAsk { deliverable_id: deliverable_id.clone(), target })?
+            return (ToolAnswer { structured }, .None)
+        }
         _ => fail EditError.NotOurs { reason: "not a tool of Blood's" },
     }
-    (found, .None)
+    (ToolAnswer { structured: found }, .None)
 }
 
 // ---- Copy Docs and transcripts ----

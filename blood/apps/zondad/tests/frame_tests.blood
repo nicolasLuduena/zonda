@@ -1,0 +1,172 @@
+namespace zondad
+
+/// The MCP tool names `render_frame` and `inspect_layout_diagnostics` are Blood's.
+test "frame and layout tools belong to Blood, and their targets are read strictly" {
+    provide { Machine } {
+        assert tool_home("render_frame", "") is .Blood
+        assert tool_home("inspect_layout_diagnostics", "") is .Blood
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"target\":{\"kind\":\"page\",\"page_index\":2}}")?)?
+            is .Page { page_index: 2u64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"target\":{\"kind\":\"tick\",\"ticks\":352800000}}")?)?
+            is .Tick { ticks: 352800000i64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"target\":{\"page_index\":0}}")?)?
+            is .Page { page_index: 0u64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"target\":{\"ticks\":0}}")?)?
+            is .Tick { ticks: 0i64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"target\":{\"kind\":null,\"page_index\":0}}")?)?
+            is .Page { page_index: 0u64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"target\":{\"kind\":null,\"ticks\":0}}")?)?
+            is .Tick { ticks: 0i64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"page_index\":1}")?)?
+            is .Page { page_index: 1u64 }
+        assert parse_render_frame_target("render_frame", ToolArgs.read("{\"ticks\":0}")?)?
+            is .Tick { ticks: 0i64 }
+
+        let bad = [
+            ("{\"target\":{\"kind\":\"page\",\"page_index\":2},\"page_index\":0}", "specify either `target` or top-level `page_index`/`ticks`, not both"),
+            ("{\"page_index\":0,\"ticks\":0}", "specify either `page_index` or `ticks`, not both"),
+            ("{\"target\":{\"kind\":\"page\",\"page_index\":0,\"ticks\":0}}", "argument `target` cannot contain both `page_index` and `ticks`"),
+            ("{\"target\":{}}", "argument `target` must specify `page_index` or `ticks`"),
+            ("{\"target\":{\"kind\":\"frame\",\"page_index\":0}}", "unsupported `target.kind` `frame` (expected `page` or `tick`)"),
+            ("{\"target\":{\"kind\":5}}", "argument `target.kind` must be a string (`page` or `tick`)"),
+            ("{\"target\":{\"kind\":\"page\"}}", "page target requires integer `target.page_index`"),
+            ("{\"target\":{\"kind\":\"tick\"}}", "tick target requires exact integer `target.ticks`"),
+            ("{\"target\":{\"kind\":\"page\",\"page_index\":-1}}", "argument `target.page_index` must be a non-negative integer"),
+            ("{\"target\":{\"kind\":\"tick\",\"ticks\":12.5}}", "argument `target.ticks` must be an exact integer zonda-time tick (floats are rejected)"),
+            ("{\"target\":{\"kind\":\"page\",\"page_index\":0,\"extra\":1}}", "unexpected argument `extra`"),
+            ("{\"target\":[]}", "argument `target` must be a JSON object"),
+            ("{\"target\":{\"kind\":\"tick\",\"ticks\":-1}}", "argument `target.ticks` cannot be negative"),
+            ("{\"target\":{\"kind\":null,\"page_index\":0,\"ticks\":0}}", "argument `target` cannot contain both `page_index` and `ticks`"),
+        ]
+        for (args, message) in bad {
+            let got = try { parse_render_frame_target("render_frame", ToolArgs.read(args)?)?; "" } catch {
+                Failure { message: err } => err,
+            }
+            assert got == message
+        }
+        let missing = try { parse_render_frame_target("inspect_layout_diagnostics", ToolArgs.read("{}")?)?; "" } catch {
+            Failure { message: err } => err,
+        }
+        assert missing == "inspect_layout_diagnostics requires `target`, `page_index`, or `ticks`"
+        let fields = try { read_tool("7", "render_frame", ToolArgs.read("{\"deliverable_id\":\"d\",\"page_index\":0,\"show_safe_zones\":\"yes\"}")?, .Agent { project: "/p" })?; "" } catch {
+            Failure { message: err } => err,
+        }
+        assert fields == "argument `show_safe_zones` must be a boolean"
+        let snap = try { read_tool("7", "render_frame", ToolArgs.read("{\"deliverable_id\":\"d\",\"page_index\":0,\"snapshot_id\":3}")?, .Agent { project: "/p" })?; "" } catch {
+            Failure { message: err } => err,
+        }
+        assert snap == "argument `snapshot_id` must be a string"
+        let missing_id = try { read_tool("7", "inspect_layout_diagnostics", ToolArgs.read("{\"page_index\":0}")?, .Agent { project: "/p" })?; "" } catch {
+            Failure { message: err } => err,
+        }
+        assert missing_id == "missing required string argument `deliverable_id`"
+    }
+}
+
+/// `RenderFrameHttpRequest` decoding refuses unknown, duplicate and mistyped fields.
+test "the render-frame HTTP body is decoded as strictly as in Rust" {
+    let ask = decode_render_frame_http(std.bytes.of_str("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":2},\"show_safe_zones\":true,\"snapshot_id\":\"snap-000001\"}"))?
+    assert ask.project_dir == "/p" && ask.deliverable_id == "d" && ask.show_safe_zones
+    assert ask.target is .Page { page_index: 2u64 } && ask.snapshot_id == .Some("snap-000001")
+    let defaults = decode_render_frame_http(std.bytes.of_str("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"tick\",\"ticks\":-1}}"))?
+    assert !defaults.show_safe_zones && defaults.snapshot_id is .None
+    assert defaults.target is .Tick { ticks: -1i64 }
+    let null_snap = decode_render_frame_http(std.bytes.of_str("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"snapshot_id\":null}"))?
+    assert null_snap.snapshot_id is .None
+
+    let bad = [
+        ("{}", "missing field `project_dir`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\"}", "missing field `target`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"extra\":1}", "unknown field `extra`"),
+        ("{\"project_dir\":3,\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0}}", "expected a string"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":-1}}", "invalid type for `page_index`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":1.5}}", "invalid type for `page_index`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"tick\",\"ticks\":1.5}}", "invalid type for `ticks`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\"}}", "missing field `page_index`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"tick\"}}", "missing field `ticks`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"page_index\":0}}", "missing field `kind`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0,\"ticks\":1}}", "unknown field `ticks`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":[]}", "expected a map"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"frame\",\"page_index\":0}}", "unknown variant `frame`"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":null}", "expected a boolean"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"show_safe_zones\":\"yes\"}", "expected a boolean"),
+        ("{\"project_dir\":\"/p\",\"deliverable_id\":\"d\",\"target\":{\"kind\":\"page\",\"page_index\":0},\"snapshot_id\":4}", "expected a string"),
+        ("[]", "malformed JSON payload"),
+        ("", "malformed JSON payload"),
+    ]
+    for (body, words) in bad {
+        let got = try { decode_render_frame_http(std.bytes.of_str(body))?; "" } catch {
+            EditError.Refused { message, .. } => message,
+            e => std.text.show(e),
+        }
+        assert got.contains(words) && got.contains("malformed JSON payload")
+    }
+}
+
+/// A snapshot's QA file name includes every input that changes the picture.
+test "snapshot QA file names are deterministic and include the fonts" {
+    let none = text.ProjectFonts.none()
+    let target: zonda.acp.RenderFrameTarget = .Page { page_index: 2u64 }
+    let a = snapshot_qa_png_filename("snap-000001", "abc123", "deliv/a b", target, true, none)
+    let b = snapshot_qa_png_filename("snap-000001", "abc123", "deliv/a b", target, true, none)
+    assert a == b && a.starts_with("qa-snap-snap-000001-deliv_a_b-p2-safe-") && a.ends_with(".png")
+    let material = std.bytes.Bytes.new()
+    material.push_str("snap-000001")
+    material.push_byte(0u8)
+    material.push_str("abc123")
+    material.push_byte(0u8)
+    material.push_str("deliv/a b")
+    material.push_byte(0u8)
+    material.push_str("p2")
+    material.push_byte(0u8)
+    material.push_str("safe")
+    material.push_byte(0u8)
+    material.push_str(QA_BUNDLED_FACES)
+    let digest = zonda.doc.sha256_bytes(material.view_of())
+    assert a == "qa-snap-snap-000001-deliv_a_b-p2-safe-${digest[0..12]}.png"
+    assert snapshot_qa_png_filename("snap-000002", "abc123", "deliv/a b", target, true, none) != a
+    assert snapshot_qa_png_filename("snap-000001", "def456", "deliv/a b", target, true, none) != a
+    assert snapshot_qa_png_filename("snap-000001", "abc123", "deliv/a b", target, false, none) != a
+    assert snapshot_qa_png_filename("snap-000001", "abc123", "deliv/a b", .Tick { ticks: 0i64 }, true, none) != a
+    assert snapshot_qa_png_filename("snap-000001", "abc123", "other", target, true, none) != a
+}
+
+/// A cached QA picture is used only when its file is a regular in-cache PNG of the expected size.
+test "a cached QA picture must decode to the expected dimensions inside the cache" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_frame_cache_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let qa = std.path.join(std.sys.Fs.resolve(td.path())?, "qa")
+        std.sys.Fs.make_dir_all(qa)?
+        let pixels: Vec<u8> = [10u8, 20, 30, 255]
+        let img = render.RgbaImageBuffer.new(1u32, 1u32, move pixels)?
+        let png = render.encode_png_rgba8_bytes(img)?
+        std.sys.Fs.write(std.path.join(qa, "one.png"), png)?
+        assert validated_cached_png(qa, "one.png", 1u32, 1u32) is .Some(_)
+        assert validated_cached_png(qa, "one.png", 2u32, 1u32) is .None
+
+        let header_only: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1]
+        std.sys.Fs.write(std.path.join(qa, "head.png"), header_only)?
+        assert validated_cached_png(qa, "head.png", 1u32, 1u32) is .None
+
+        let outside = std.path.join(std.sys.Fs.resolve(td.path())?, "outside.png")
+        let pixels2: Vec<u8> = [1u8, 2, 3, 255]
+        let png2 = render.encode_png_rgba8_bytes(render.RgbaImageBuffer.new(1u32, 1u32, move pixels2)?)?
+        std.sys.Fs.write(outside, png2)?
+        std.sys.Fs.symlink(outside, std.path.join(qa, "link.png"))?
+        assert validated_cached_png(qa, "link.png", 1u32, 1u32) is .None
+        assert validated_cached_png(qa, "absent.png", 1u32, 1u32) is .None
+    }
+}
+
+/// Live renders get distinct file names under `.zonda/cache/qa/`.
+test "live QA file names are sanitized and distinct" {
+    provide { Machine } {
+        let target: zonda.acp.RenderFrameTarget = .Tick { ticks: 0i64 }
+        let one = qa_png_filename("deliv-1", target, false)?
+        let two = qa_png_filename("deliv-1", target, false)?
+        assert one != two
+        assert one.starts_with("qa-deliv-1-t0-clean-") && one.ends_with(".png")
+        assert qa_png_filename("a/../b c", .Page { page_index: 0u64 }, true)?.starts_with("qa-a____b_c-p0-safe-")
+    }
+}

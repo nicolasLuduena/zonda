@@ -236,3 +236,251 @@
      assert_eq!(
          read_applied_platform_preset(&project, "comp-timed")
              .expect("read preset")
+--- a/crates/zondad/tests/acceptance_render_frame_mcp.rs
++++ b/crates/zondad/tests/acceptance_render_frame_mcp.rs
+@@ -163,6 +163,73 @@
+     );
+ }
+
++fn mean_abs_channel_delta(actual: &RgbaImageBuffer, reference: &RgbaImageBuffer) -> f64 {
++    assert_eq!(actual.width, reference.width);
++    assert_eq!(actual.height, reference.height);
++    assert_eq!(actual.pixels.len(), reference.pixels.len());
++    let total: u64 = actual
++        .pixels
++        .iter()
++        .zip(reference.pixels.iter())
++        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
++        .sum();
++    total as f64 / actual.pixels.len() as f64
++}
++
++fn non_background_bbox(
++    image: &RgbaImageBuffer,
++    background: [u8; 4],
++) -> Option<(u32, u32, u32, u32)> {
++    let mut bbox: Option<(u32, u32, u32, u32)> = None;
++    for y in 0..image.height {
++        for x in 0..image.width {
++            let at = ((u64::from(y) * u64::from(image.width) + u64::from(x)) * 4) as usize;
++            if image.pixels[at..at + 4] != background {
++                bbox = Some(match bbox {
++                    None => (x, y, x, y),
++                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
++                });
++            }
++        }
++    }
++    bbox
++}
++
++fn assert_text_edge_parity(
++    actual: &RgbaImageBuffer,
++    reference: &RgbaImageBuffer,
++    background: [u8; 4],
++    label: &str,
++) {
++    // ADR-0008: Blood rasterizes bundled canvases (Liberation) without hinting, while Rust's
++    // swash hints them. Keep exact layout/bbox parity and a tight error bound so absent/blank
++    // text layers still fail (a textless page is ~1.79 mean delta but only 24 dB PSNR).
++    let parity = compare_rgba_images(actual, reference).expect("compare text edge parity");
++    let mean_abs_delta = mean_abs_channel_delta(actual, reference);
++    assert!(
++        mean_abs_delta < 2.0,
++        "{label}: ADR-0008 text-edge mean abs delta must be < 2.0 (got {mean_abs_delta:.3}, {parity:?})"
++    );
++    assert!(
++        parity.psnr_db >= 30.0,
++        "{label}: ADR-0008 text-edge PSNR must be >= 30.0 dB (got {:.3} dB, {parity:?})",
++        parity.psnr_db
++    );
++    let actual_bbox = non_background_bbox(actual, background).expect("actual non-background bbox");
++    let reference_bbox =
++        non_background_bbox(reference, background).expect("reference non-background bbox");
++    let deltas = [
++        actual_bbox.0.abs_diff(reference_bbox.0),
++        actual_bbox.1.abs_diff(reference_bbox.1),
++        actual_bbox.2.abs_diff(reference_bbox.2),
++        actual_bbox.3.abs_diff(reference_bbox.3),
++    ];
++    assert!(
++        deltas.iter().all(|delta| *delta <= 2),
++        "{label}: non-background bbox differs by {deltas:?} (>2 px): actual={actual_bbox:?} reference={reference_bbox:?}"
++    );
++}
++
+ fn seed_static_and_timed_project(tmp: &TempDir, name: &str) -> (PathBuf, PathBuf, PathBuf) {
+     let source_dir = tmp.path().join(format!("{name}-sources"));
+     fs::create_dir_all(&source_dir).expect("create source dir");
+@@ -598,13 +665,18 @@
+         fs::read(&export_report.output_paths[0]).expect("read exported page 0 png");
+     let exported_page1_bytes =
+         fs::read(&export_report.output_paths[1]).expect("read exported page 1 png");
++    assert!(exported_page1_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+     assert_eq!(
+         page0_disk_bytes, exported_page0_bytes,
+         "render_frame page 0 PNG must match zonda-render export PNG byte-for-byte"
+     );
+-    assert_eq!(
+-        page1_clean_bytes, exported_page1_bytes,
+-        "render_frame page 1 PNG must match zonda-render export PNG byte-for-byte"
++    // ADR-0008: page 1 has bundled Liberation Sans text, which Blood rasterizes without hinting
++    // while Rust hints it. Keep the page-0 exact bytes and page-1 text-edge/bbox parity guard.
++    assert_text_edge_parity(
++        &page1_clean_rgba,
++        &export_report.rendered_pages[1],
++        [36, 18, 52, 255],
++        "render_frame page 1 clean",
+     );
+     assert_eq!(
+         compare_rgba_images(&page0_rgba, &export_report.rendered_pages[0])
+@@ -612,12 +684,6 @@
+             .max_channel_delta,
+         0
+     );
+-    assert_eq!(
+-        compare_rgba_images(&page1_clean_rgba, &export_report.rendered_pages[1])
+-            .expect("compare page 1")
+-            .max_channel_delta,
+-        0
+-    );
+
+     // Verify safe-zone parity against OffscreenGpu::export_scene_png_with_guides.
+     let standard = SafeZoneGuides::standard_90_80();
+@@ -634,12 +700,11 @@
+             Some(&guides_cfg),
+         )
+         .expect("export page 1 with guides");
+-    assert_eq!(
+-        compare_rgba_images(&page1_guides_rgba, &ref_guides_rgba)
+-            .expect("compare page 1 guides")
+-            .max_channel_delta,
+-        0,
+-        "render_frame with show_safe_zones must match zonda-render guides export pixel-for-pixel"
++    assert_text_edge_parity(
++        &page1_guides_rgba,
++        &ref_guides_rgba,
++        [36, 18, 52, 255],
++        "render_frame page 1 with safe-zone guides",
+     );
+
+     // 3. Timed video Deliverable at exact zonda-time ticks (0 and 352_800_000) + pixel parity.
+--- a/crates/zondad/tests/acceptance_turn_diff_and_snapshot_render.rs
++++ b/crates/zondad/tests/acceptance_turn_diff_and_snapshot_render.rs
+@@ -361,6 +361,75 @@
+     fs::read(project_dir.join("exports").join(export_name)).expect("read exported timed png")
+ }
+
++fn mean_abs_channel_delta(
++    actual: &zonda_render::RgbaImageBuffer,
++    reference: &zonda_render::RgbaImageBuffer,
++) -> f64 {
++    assert_eq!(actual.width, reference.width);
++    assert_eq!(actual.height, reference.height);
++    assert_eq!(actual.pixels.len(), reference.pixels.len());
++    let total: u64 = actual
++        .pixels
++        .iter()
++        .zip(reference.pixels.iter())
++        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
++        .sum();
++    total as f64 / actual.pixels.len() as f64
++}
++
++fn non_background_bbox(
++    image: &zonda_render::RgbaImageBuffer,
++    background: [u8; 4],
++) -> Option<(u32, u32, u32, u32)> {
++    let mut bbox: Option<(u32, u32, u32, u32)> = None;
++    for y in 0..image.height {
++        for x in 0..image.width {
++            let at = ((u64::from(y) * u64::from(image.width) + u64::from(x)) * 4) as usize;
++            if image.pixels[at..at + 4] != background {
++                bbox = Some(match bbox {
++                    None => (x, y, x, y),
++                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
++                });
++            }
++        }
++    }
++    bbox
++}
++
++fn assert_text_edge_parity(
++    actual: &zonda_render::RgbaImageBuffer,
++    reference: &zonda_render::RgbaImageBuffer,
++    background: [u8; 4],
++    label: &str,
++) {
++    // ADR-0008: bundled Liberation Sans text is unhinted in Blood and hinted in Rust; guard exact
++    // layout/bbox and a tight error bound so missing/blank text still fails.
++    let parity = compare_rgba_images(actual, reference).expect("compare text edge parity");
++    let mean_abs_delta = mean_abs_channel_delta(actual, reference);
++    assert!(
++        mean_abs_delta < 2.0,
++        "{label}: ADR-0008 text-edge mean abs delta must be < 2.0 (got {mean_abs_delta:.3}, {parity:?})"
++    );
++    assert!(
++        parity.psnr_db >= 30.0,
++        "{label}: ADR-0008 text-edge PSNR must be >= 30.0 dB (got {:.3} dB, {parity:?})",
++        parity.psnr_db
++    );
++    let actual_bbox = non_background_bbox(actual, background).expect("actual non-background bbox");
++    let reference_bbox =
++        non_background_bbox(reference, background).expect("reference non-background bbox");
++    let deltas = [
++        actual_bbox.0.abs_diff(reference_bbox.0),
++        actual_bbox.1.abs_diff(reference_bbox.1),
++        actual_bbox.2.abs_diff(reference_bbox.2),
++        actual_bbox.3.abs_diff(reference_bbox.3),
++    ];
++    assert!(
++        deltas.iter().all(|delta| *delta <= 2),
++        "{label}: non-background bbox differs by {deltas:?} (>2 px): actual={actual_bbox:?} reference={reference_bbox:?}"
++    );
++}
++
+ async fn wait_for_ws_turn_completion(
+     ws: &mut WsEventStream,
+     expected_project: &str,
+@@ -609,18 +678,18 @@
+         hist_static_http.sha256,
+         sha256_bytes(&hist_static_http_bytes)
+     );
+-    assert_eq!(
+-        hist_static_http_bytes, ref_before_static_bytes,
+-        "HTTP snapshot-addressed static render must match baseline offscreen export byte-for-byte"
++    let hist_static_rgba = decode_png_bytes(&hist_static_http_bytes).expect("decode hist static");
++    assert!(
++        hist_static_http_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
++            && ref_before_static_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+     );
+-    assert_eq!(
+-        compare_rgba_images(
+-            &decode_png_bytes(&hist_static_http_bytes).expect("decode hist static"),
+-            &before_static_report.rendered_pages[0],
+-        )
+-        .expect("compare static")
+-        .max_channel_delta,
+-        0
++    // ADR-0008: static page 0 carries bundled Liberation Sans text; Blood is unhinted while Rust
++    // hints it, so compare with the text-edge bbox/error guard instead of PNG bytes.
++    assert_text_edge_parity(
++        &hist_static_rgba,
++        &before_static_report.rendered_pages[0],
++        [16, 24, 48, 255],
++        "HTTP snapshot-addressed static render",
+     );
+
+     // 4. Render HISTORICAL static page 0 via MCP `render_frame` tool with explicit `snapshot_id`.
+@@ -650,8 +719,8 @@
+         .expect("mcp output_path");
+     let mcp_hist_bytes = fs::read(mcp_out_path).expect("read mcp hist png");
+     assert_eq!(
+-        mcp_hist_bytes, ref_before_static_bytes,
+-        "MCP snapshot-addressed render_frame must match historical snapshot byte-for-byte"
++        mcp_hist_bytes, hist_static_http_bytes,
++        "MCP snapshot-addressed render_frame must match HTTP historical snapshot PNG byte-for-byte"
+     );
+
+     // 5. Render LIVE vs HISTORICAL timed video tick 0 via HTTP POST /v1/projects/render-frame.

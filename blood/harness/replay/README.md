@@ -75,11 +75,14 @@ When `--left-out` is set:
 1. Tests listed in [`skip.tsv`](./skip.tsv) (26 daemon tests, 2 CLI tests) are skipped via
    `--skip <test_name>`.
 2. For daemon runs, [`replay-adapt.patch`](./replay-adapt.patch) is applied with `--fuzz=0` to
-   fresh scratch copies of `zonda-mock-acp` and the six affected daemon test files (saving 20
-   tests from the skip list: allowing the 40 kept MCP tools, leaving the brand kit step out of two
-   whole agent turns, and planting test secrets through
-   `/v1/secrets/set` instead of `/v1/external-mcp/upsert`). If any hunk no longer fits, `run`
-   stops immediately with exit code 2.
+   fresh scratch copies of `zonda-mock-acp`, `chat_support`, and the eight affected daemon test
+   files (saving 20 tests from the skip list: allowing the 40 kept MCP tools, leaving the brand
+   kit step out of two whole agent turns, and planting test secrets through
+   `/v1/secrets/set` instead of `/v1/external-mcp/upsert`). The snapshot/static render checks in
+   `acceptance_render_frame_mcp` and `acceptance_turn_diff_and_snapshot_render` also use the
+   ADR-0008 bundled-font text-edge tolerance (bbox within 2 px, mean delta < 2, PSNR >= 30 dB)
+   while keeping non-text PNG byte checks strict. If any hunk no longer fits, `run` stops
+   immediately with exit code 2.
 
 Without `--left-out`, `replay-adapt.patch` is never applied and nothing in `skip.tsv` is skipped.
 
