@@ -10,7 +10,6 @@ pub fn decode_project_unvalidated(input: str) -> Project fails { DocError } {
 }
 
 /// Purely evaluates a static (`t = 0` fast path) or timed `Composition` at exact tick `t`.
-/// Timed composition evaluation is wired in Phase 2 Ticket D8.
 pub fn eval(
     project: Project,
     composition_id: str,
@@ -20,11 +19,11 @@ pub fn eval(
     let .Some(composition) = project.compositions.get_view(composition_id) else {
         fail .MissingReference { kind: "composition", id: composition_id.clone() }
     }
-    eval_composition_at_inner(project, composition, t, .None)?
+    let skipped: Vec<SkippedEffect> = []
+    eval_composition_at_inner(project, composition, t, .None, .All, mut skipped)?
 }
 
 /// Purely evaluates a `Deliverable` referencing a static or timed `Composition` at tick `t`.
-/// Timed composition evaluation is wired in Phase 2 Ticket D8.
 pub fn eval_deliverable_at(
     project: Project,
     deliverable_id: str,
@@ -37,11 +36,14 @@ pub fn eval_deliverable_at(
     let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else {
         fail .MissingReference { kind: "composition", id: deliverable.composition_id.clone() }
     }
+    let skipped: Vec<SkippedEffect> = []
     eval_composition_at_inner(
         project,
         composition,
         t,
         .Some((deliverable.width, deliverable.height)),
+        .All,
+        mut skipped,
     )?
 }
 
@@ -140,6 +142,8 @@ priv fn eval_composition_at_inner(
     composition: Composition,
     t: zonda.time.Ticks,
     output_override: Option<(u32, u32)>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
 ) -> EvaluatedFrame fails { DocError } {
     if t < zonda.time.ZERO {
         fail .InvalidField {
@@ -156,15 +160,11 @@ priv fn eval_composition_at_inner(
                     reason: "static composition is missing page 0",
                 }
             }
-            let scene = eval_page_inner(project, composition.id, pages[0], output_override)?
+            let scene = eval_page_inner(project, composition.id, pages[0], output_override, policy, mut skipped)?
             EvaluatedFrame.from_scene(scene)
         },
-        .Timed { .. } => {
-            // Phase 2 Ticket D8 (`eval_timeline.blood`) plugs timed evaluation in here.
-            fail .InvalidField {
-                field: "composition.body",
-                reason: "timed timeline evaluation is not yet ported (Phase 2 D8)",
-            }
+        .Timed { timeline } => {
+            eval_timed_timeline(project, composition.id, timeline, t, output_override, policy, mut skipped)?
         },
     }
 }
@@ -173,6 +173,17 @@ priv fn eval_composition_pages_inner(
     project: Project,
     composition: Composition,
     output_override: Option<(u32, u32)>,
+) -> Vec<EvaluatedScene> fails { DocError } {
+    let skipped: Vec<SkippedEffect> = []
+    eval_composition_pages_inner_with_policy(project, composition, output_override, .All, mut skipped)?
+}
+
+priv fn eval_composition_pages_inner_with_policy(
+    project: Project,
+    composition: Composition,
+    output_override: Option<(u32, u32)>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
 ) -> Vec<EvaluatedScene> fails { DocError } {
     let pages = match composition.body {
         .Static { pages } => {
@@ -191,7 +202,7 @@ priv fn eval_composition_pages_inner(
     }
     let evaluated: Vec<EvaluatedScene> = Vec.with_capacity(pages.len())
     for page in pages {
-        evaluated.push(eval_page_inner(project, composition.id, page, output_override)?)
+        evaluated.push(eval_page_inner(project, composition.id, page, output_override, policy, mut skipped)?)
     }
     evaluated
 }
@@ -201,6 +212,8 @@ priv fn eval_page_inner(
     composition_id: str,
     page: Page,
     output_override: Option<(u32, u32)>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
 ) -> EvaluatedScene fails { DocError } {
     let (output_width, output_height) = match output_override {
         .Some(dims) => dims,
@@ -320,7 +333,14 @@ priv fn eval_page_inner(
         }
 
         let filters = match shader_effects_ext {
-            .Some(ext) => ext.evaluate_layer_filters(composition_id, page.id, layer.id)?,
+            .Some(ext) => evaluate_layer_filters_with_policy(
+                ext,
+                composition_id,
+                page.id,
+                layer.id,
+                policy,
+                mut skipped,
+            )?,
             .None => [],
         }
         evaluated_layers.push(wrap_visual_source_with_filters(move visual_source, move filters))

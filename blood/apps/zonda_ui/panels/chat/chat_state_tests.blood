@@ -1,0 +1,996 @@
+/// Translated unit tests from `crates/zonda-ui/src/chat.rs` and
+/// `crates/zonda-ui/tests/acceptance_acp_chat_pane.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+priv fn unit_empty_thread(id: str) -> zonda.chats.ChatThread {
+    zonda.chats.ChatThread {
+        schema_version: 1u32,
+        id: id.clone(),
+        project_dir: "/projects/unit",
+        profile: .Mock,
+        title: .None,
+        preferences: zonda.chats.ChatThreadPreferences.default(),
+        created_at: "2026-12-15T00:00:00Z",
+        updated_at: "2026-12-15T00:00:00Z",
+        turns: [],
+    }
+}
+
+priv fn unit_permission_request(request_id: str) -> zonda.acp.PermissionRequest {
+    zonda.acp.PermissionRequest {
+        request_id: request_id.clone(),
+        tool_call_id: "tc-1",
+        title: .Some("Write notes.txt"),
+        kind: .Some("edit"),
+        options: [
+            zonda.acp.PermissionOption {
+                option_id: "allow",
+                name: "Allow",
+                kind: .AllowOnce,
+            },
+            zonda.acp.PermissionOption {
+                option_id: "reject",
+                name: "Reject",
+                kind: .RejectOnce,
+            },
+        ],
+    }
+}
+
+priv fn unit_make_config() -> zonda.acp.SessionConfigState {
+    zonda.acp.SessionConfigState {
+        options: [
+            zonda.acp.SessionConfigOption {
+                id: "model",
+                name: "Model",
+                description: .None,
+                category: .Model,
+                mechanism: .ConfigOption,
+                current_value: "sonnet-4",
+                options: [
+                    zonda.acp.SessionConfigChoice { value: "sonnet-4", name: "Sonnet 4", description: .None, group: .None },
+                    zonda.acp.SessionConfigChoice { value: "flash-lite", name: "Flash Lite", description: .None, group: .None },
+                ],
+            },
+            zonda.acp.SessionConfigOption {
+                id: "effort",
+                name: "Effort",
+                description: .None,
+                category: .ThoughtLevel,
+                mechanism: .ConfigOption,
+                current_value: "high",
+                options: [
+                    zonda.acp.SessionConfigChoice { value: "high", name: "High", description: .None, group: .None },
+                ],
+            },
+            zonda.acp.SessionConfigOption {
+                id: "mode",
+                name: "Mode",
+                description: .None,
+                category: .Mode,
+                mechanism: .ConfigOption,
+                current_value: "code",
+                options: [
+                    zonda.acp.SessionConfigChoice { value: "code", name: "Code", description: .None, group: .None },
+                    zonda.acp.SessionConfigChoice { value: "plan", name: "Plan", description: .None, group: .None },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn craft_png_dimension_bomb(width: u32, height: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(33)
+    for byte in PNG_SIGNATURE { b.push_byte(byte) }
+    b.push_u32_be(13u32)
+    for byte in PNG_IHDR_TAG { b.push_byte(byte) }
+    b.push_u32_be(width)
+    b.push_u32_be(height)
+    b.push_byte(8u8)
+    b.push_byte(6u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u32_be(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "sanitize_element_key_part handles edge cases" {
+    assert sanitize_element_key_part("tc-1-render-frame") == "tc-1-render-frame"
+    assert sanitize_element_key_part("a/b:c d") == "a-b-c-d"
+    assert sanitize_element_key_part("") == "item"
+    assert sanitize_element_key_part("x".repeat(200)).len() == MAX_KEY_PART_BYTES
+}
+
+test "headless payload sanitization strips ephemeral project dir" {
+    let dir = "/tmp/.tmpXYZ123/StudioQA"
+    let val = std.json.Value.parse("{\"output_path\":\"/tmp/.tmpXYZ123/StudioQA/.zonda/cache/qa/frame.png\"}")?
+    let sanitized = format_step_payload_sanitized(val, .Some(dir), true)
+    assert sanitized.contains("<project>/.zonda/cache/qa/frame.png")
+    assert !sanitized.contains(".tmpXYZ123")
+}
+
+test "extract previews handles structuredContent wrapper, multi-render, non-PNG filter, and clamp" {
+    let wrapped = std.json.Value.parse("{\"structuredContent\":{\"deliverable_id\":\"deliv-1\",\"relative_path\":\".zonda/cache/qa/f.png\",\"mime_type\":\"image/png\",\"width\":120,\"height\":80}}")?
+    let previews = extract_render_frame_previews(wrapped)
+    assert previews.len() == 1
+    assert previews[0].deliverable_id == .Some("deliv-1")
+    assert previews[0].width == .Some(120u32)
+
+    let multi = std.json.Value.parse("{\"renders\":[{\"deliverable_id\":\"deliv-poster\",\"composition_id\":\"comp-poster\",\"relative_path\":\".zonda/cache/qa/frame0.png\",\"width\":320,\"height\":240,\"mime_type\":\"image/png\",\"sha256\":\"deadbeef\"},{\"relative_path\":\".zonda/cache/qa/ignored.txt\",\"mime_type\":\"text/plain\"}]}")?
+    let extracted = extract_render_frame_previews(multi)
+    assert extracted.len() == 1
+    assert extracted[0].relative_path == .Some(".zonda/cache/qa/frame0.png")
+
+    let flood_b = std.bytes.Bytes.new()
+    flood_b.push_str("{\"renders\":[")
+    for i in 0u64..128u64 {
+        if i > 0 { flood_b.push_byte(',') }
+        flood_b.push_str("{\"relative_path\":\".zonda/cache/qa/frame_${i}.png\",\"mime_type\":\"image/png\"}")
+    }
+    flood_b.push_str("]}")
+    let clamped = extract_render_frame_previews(std.json.Value.parse(flood_b.into_str_lossy())?)
+    assert clamped.len() == MAX_PREVIEWS_PER_STEP
+}
+
+test "agent check is sent once and repeated only when it could change the answer" {
+    let state = new_chat_pane(.ClaudeCode)
+    let claude: zonda.chats.AgentProfileKind = .ClaudeCode
+    assert pane_agent_status(state, claude) is .None
+
+    assert state.begin_agent_check(claude, false)
+    assert pane_agent_status(state, claude) == .Some(.Checking)
+    assert !state.begin_agent_check(claude, false)
+    assert !state.begin_agent_check(claude, true)
+
+    state.set_agent_status(claude, .Ready)
+    assert !state.begin_agent_check(claude, false)
+    assert pane_agent_status(state, claude) == .Some(.Ready)
+    assert state.begin_agent_check(claude, true)
+    assert pane_agent_status(state, claude) == .Some(.Checking)
+
+    let problems: Vec<ChatAgentStatus> = [
+        .NotInstalled { program: "claude-agent-acp", package: .None },
+        .Failed { reason: "exited" },
+    ]
+    for problem in move problems {
+        state.set_agent_status(claude, move problem)
+        assert state.begin_agent_check(claude, false)
+    }
+
+    assert pane_agent_status(state, .Codex) is .None
+    assert state.begin_agent_check(.Codex, false)
+
+    assert !state.begin_agent_check(.Mock, true)
+    assert pane_agent_status(state, .Mock) is .None
+}
+
+test "agent status survives a project switch and bumps the revision" {
+    let state = new_chat_pane(.Codex)
+    let before = pane_revision(state)
+    state.set_agent_status(.Codex, .Ready)
+    assert pane_revision(state) != before
+
+    state.reset_for_project()
+    assert pane_agent_status(state, .Codex) == .Some(.Ready)
+}
+
+test "an install starts only where one is offered and is not interrupted" {
+    let state = new_chat_pane(.Codex)
+    let codex: zonda.chats.AgentProfileKind = .Codex
+
+    assert !state.begin_agent_install(codex)
+    let not_offered: Vec<ChatAgentStatus> = [
+        .Checking,
+        .Ready,
+        .Failed { reason: "exited" },
+        .NotInstalled { program: "codex-acp", package: .None },
+    ]
+    for st in not_offered {
+        state.set_agent_status(codex, st.clone())
+        assert !state.begin_agent_install(codex)
+        assert pane_agent_status(state, codex) == .Some(st.clone())
+    }
+
+    let offered: Vec<ChatAgentStatus> = [
+        .NotInstalled { program: "codex-acp", package: .Some("@agentclientprotocol/codex-acp@2.16.1") },
+        .NpmMissing,
+        .InstallFailed { reason: "network down" },
+    ]
+    for st in move offered {
+        state.set_agent_status(codex, move st)
+        assert state.begin_agent_install(codex)
+        assert pane_agent_status(state, codex) == .Some(.Installing)
+    }
+
+    assert !state.begin_agent_install(codex)
+    assert !state.begin_agent_check(codex, true)
+    assert pane_agent_status(state, codex) == .Some(.Installing)
+}
+
+test "every status has its own key and label" {
+    let statuses: Vec<ChatAgentStatus> = [
+        .Checking,
+        .Ready,
+        .NotInstalled { program: "gemini", package: .None },
+        .Failed { reason: "exited" },
+        .Installing,
+        .NpmMissing,
+        .InstallFailed { reason: "network down" },
+    ]
+    let keys: Set<str> = Set.new()
+    let labels: Set<str> = Set.new()
+    for st in statuses {
+        let _ = keys.insert(agent_status_as_key_str(st))
+        let _ = labels.insert(agent_status_label_key(st))
+    }
+    assert keys.len() == statuses.len()
+    assert labels.len() == statuses.len()
+}
+
+test "questions go when the thread shows that their turn ended" {
+    let running = unit_empty_thread("thread-1")
+    running.turns.push(zonda.chats.ChatTurn {
+        turn_id: "turn-1",
+        turn_index: 1u64,
+        prompt: "go",
+        assistant_text: "",
+        status: .Running,
+        started_at: "",
+    })
+    let ended = running.clone()
+    ended.turns[0].status = .Completed
+
+    // Mode 0: refresh_active_thread; Mode 1: apply_thread_snapshot
+    for mode in 0u64..2u64 {
+        let state = new_chat_pane(.Mock)
+        state.apply_thread_snapshot(running.clone(), .Some(1u64))
+        let _ = state.push_permission_request("thread-1", "turn-1", unit_permission_request("perm-1"))
+        let _ = state.push_permission_request("thread-2", "turn-1", unit_permission_request("perm-2"))
+        if mode == 0u64 {
+            let _ = state.refresh_active_thread(ChatThreadSnapshot { thread: running.clone(), live_sequence: .Some(2u64) })
+        } else {
+            state.apply_thread_snapshot(running.clone(), .Some(2u64))
+        }
+        assert pane_current_permission(state).is_some()
+        if mode == 0u64 {
+            let _ = state.refresh_active_thread(ChatThreadSnapshot { thread: ended.clone(), live_sequence: .None })
+        } else {
+            state.apply_thread_snapshot(ended.clone(), .None)
+        }
+        assert pane_current_permission(state).is_none()
+        assert pane_thread_has_pending_permission(state, "thread-2")
+    }
+}
+
+test "permission questions queue per thread and show oldest first" {
+    let state = new_chat_pane(.Mock)
+    assert state.push_permission_request("thread-1", "turn-1", unit_permission_request("perm-1"))
+    assert pane_current_permission(state).is_none()
+
+    state.select_loaded_thread(unit_empty_thread("thread-1"))
+    let before = pane_revision(state)
+    assert state.push_permission_request("thread-1", "turn-1", unit_permission_request("perm-2"))
+    assert pane_revision(state) != before
+    assert !state.push_permission_request("thread-1", "turn-1", unit_permission_request("perm-2"))
+    assert state.push_permission_request("thread-2", "turn-1", unit_permission_request("perm-1"))
+
+    assert pane_current_permission(state) is .Some(p1) && p1.request.request_id == "perm-1"
+    assert state.take_permission("thread-1", "perm-1").is_some()
+    assert state.take_permission("thread-1", "perm-1").is_none()
+    assert pane_current_permission(state) is .Some(p2) && p2.request.request_id == "perm-2"
+
+    assert state.take_permission("thread-1", "perm-2").is_some()
+    assert pane_current_permission(state).is_none()
+    state.select_loaded_thread(unit_empty_thread("thread-2"))
+    assert pane_current_permission(state) is .Some(p3) && p3.thread_id == "thread-2"
+}
+
+test "a turn that ends or a lost daemon leaves no question open" {
+    let state = new_chat_pane(.Mock)
+    state.select_loaded_thread(unit_empty_thread("thread-1"))
+    let _ = state.push_permission_request("thread-1", "turn-1", unit_permission_request("perm-1"))
+    let _ = state.push_permission_request("thread-2", "turn-7", unit_permission_request("perm-1"))
+
+    let _ = state.apply_agent_event("thread-2", "turn-7", 1u64, .TurnFailed { error: "agent exited" })
+    let _ = state.apply_agent_event("thread-1", "turn-0", 1u64, .TurnCompleted { stop_reason: .EndTurn })
+    assert pane_current_permission(state).is_some()
+    let _ = state.apply_agent_event("thread-1", "turn-1", 1u64, .TurnCompleted { stop_reason: .Cancelled })
+    assert pane_current_permission(state).is_none()
+    state.select_loaded_thread(unit_empty_thread("thread-2"))
+    assert pane_current_permission(state).is_none()
+
+    let _ = state.push_permission_request("thread-2", "turn-8", unit_permission_request("perm-2"))
+    state.clear_permissions("thread-2", .None)
+    assert pane_current_permission(state).is_none()
+
+    let _ = state.push_permission_request("thread-2", "turn-9", unit_permission_request("perm-3"))
+    state.mark_disconnected(.None)
+    assert pane_current_permission(state).is_none()
+
+    let _ = state.push_permission_request("thread-2", "turn-9", unit_permission_request("perm-4"))
+    state.reset_for_project()
+    state.select_loaded_thread(unit_empty_thread("thread-2"))
+    assert pane_current_permission(state).is_none()
+}
+
+test "permission option wording, primary answer, and daemon wire decoding" {
+    let req = unit_permission_request("perm-1")
+    for o in req.options {
+        assert !permission_uses_agent_wording(req, o)
+    }
+    req.options.push(zonda.acp.PermissionOption {
+        option_id: "allow_edits",
+        name: "Yes, and accept edits",
+        kind: .AllowOnce,
+    })
+    req.options.push(zonda.acp.PermissionOption {
+        option_id: "unnamed",
+        name: "",
+        kind: .AllowOnce,
+    })
+    let wording = [permission_uses_agent_wording(req, o) for o in req.options]
+    let expected_wording: Vec<bool> = [true, false, true, false]
+    assert wording == expected_wording
+
+    let kinds: Vec<zonda.acp.PermissionOptionKind> = [.AllowOnce, .AllowAlways, .RejectOnce, .RejectAlways]
+    let labels: Set<str> = Set.new()
+    let tooltips: Set<str> = Set.new()
+    for k in kinds {
+        let _ = labels.insert(permission_option_label_key(k))
+        let _ = tooltips.insert(permission_option_tooltip_key(k))
+    }
+    assert labels.len() == 4
+    assert tooltips.len() == 4
+
+    let r1 = unit_permission_request("perm-1")
+    assert permission_primary_option_index(r1) == .Some(0u64)
+
+    r1.options = [
+        zonda.acp.PermissionOption { option_id: "always", name: "always", kind: .AllowAlways },
+        zonda.acp.PermissionOption { option_id: "once", name: "once", kind: .AllowOnce },
+        zonda.acp.PermissionOption { option_id: "no", name: "no", kind: .RejectOnce },
+    ]
+    assert permission_primary_option_index(r1) == .Some(1u64)
+
+    r1.options = [
+        zonda.acp.PermissionOption { option_id: "no", name: "no", kind: .RejectOnce },
+        zonda.acp.PermissionOption { option_id: "once", name: "once", kind: .AllowOnce },
+    ]
+    assert permission_primary_option_index(r1) == .None
+
+    r1.options = [zonda.acp.PermissionOption { option_id: "always", name: "always", kind: .AllowAlways }]
+    assert permission_primary_option_index(r1) == .None
+    r1.options.clear()
+    assert permission_primary_option_index(r1) == .None
+
+    let full = decode_permission_request("{\"request_id\":\"perm-1\",\"tool_call_id\":\"tc-1\",\"title\":\"Write notes.txt\",\"kind\":\"edit\",\"options\":[{\"option_id\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"},{\"option_id\":\"never\",\"name\":\"Never\",\"kind\":\"reject_always\"}]}")?
+    assert full.title == .Some("Write notes.txt")
+    assert full.options[1].kind == .RejectAlways
+
+    let bare = decode_permission_request("{\"request_id\":\"perm-2\",\"tool_call_id\":\"tc-2\",\"options\":[{\"option_id\":\"allow\",\"name\":\"Allow\",\"kind\":\"allow_once\"}]}")?
+    assert bare.title.is_none() && bare.kind.is_none()
+}
+
+test "switching profile updates active profile even with loaded thread" {
+    let state = new_chat_pane(.ClaudeCode)
+    state.select_loaded_thread(unit_empty_thread("thread-1"))
+    assert pane_active_profile(state) == .Mock
+
+    state.set_selected_profile(.GeminiCli)
+    assert pane_active_profile(state) == .GeminiCli
+    assert state.active_thread() is .Some(t) && t.profile == .GeminiCli
+
+    state.set_selected_profile(.Codex)
+    assert pane_active_profile(state) == .Codex
+}
+
+test "mark_disconnected transitions running turn out of streaming" {
+    let state = new_chat_pane(.Mock)
+    state.select_loaded_thread(unit_empty_thread("thread-1"))
+    state.begin_optimistic_turn("thread-1", "turn-1", 1u64, "render qa", "2026-12-15T00:00:01Z")
+    state.set_cancel_requested(true)
+    assert pane_is_turn_running(state)
+
+    state.mark_disconnected(.Some("daemon connection closed"))
+    assert !pane_is_turn_running(state)
+    assert !pane_cancel_requested(state)
+    let .Some(thread) = state.active_thread() else { assert false; return }
+    let turn = thread.turns[0]
+    assert turn.status == .Failed
+    assert turn.stop_reason == .Some(.Error)
+    assert turn.error == .Some("daemon connection closed")
+}
+
+test "bounded payload formatter stops early on large unicode payload and matches pretty small json" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"items\":[")
+    let blob = "x".repeat(512)
+    for idx in 0u64..200u64 {
+        if idx > 0 { b.push_byte(',') }
+        b.push_str("{\"index\":${idx},\"caption\":\"🚀 Diseño creativo español — campaña Q2 con acentos y emojis ✨\",\"blob\":\"${blob}\"}")
+    }
+    b.push_str("]}")
+    let huge = std.json.Value.parse(b.into_str_lossy())?
+    let formatted = format_step_payload(huge)
+    assert formatted.len() <= MAX_FORMATTED_PAYLOAD_BYTES
+    assert formatted.ends_with("\n…")
+
+    let small = std.json.Value.parse("{\"b\":[\"ok\"],\"a\":1}")?
+    assert format_step_payload(small) == "{\n  \"a\": 1,\n  \"b\": [\n    \"ok\"\n  ]\n}"
+
+    // Escaping parity for control chars, quotes, backslashes, and multibyte UTF-8 in keys and values.
+    let esc_raw = "{\"a\\\"b\\\\c\":\"line1\\nline2\\t\\r\\b\\f\\u0000\\u001f🚀\"}"
+    let esc_val = std.json.Value.parse(esc_raw)?
+    let esc_fmt = format_step_payload(esc_val)
+    assert esc_fmt == "{\n  \"a\\\"b\\\\c\": \"line1\\nline2\\t\\r\\b\\f\\u0000\\u001f🚀\"\n}"
+
+    // Huge single string (200 KiB) streams directly into BoundedPayloadWriter within the 5,120-byte budget.
+    let huge_blob = "a\"b\\c\n".repeat(34_134u64) // ~204,804 bytes (> 200 KiB)
+    assert huge_blob.len() > 200_000u64
+    let huge_str_val = std.json.Value.Str { value: huge_blob.clone() }
+    let huge_str_fmt = format_step_payload(huge_str_val)
+    assert huge_str_fmt.len() <= MAX_FORMATTED_PAYLOAD_BYTES
+    assert huge_str_fmt.ends_with("\n…")
+    assert huge_str_fmt.starts_with("\"a\\\"b\\\\c\\n")
+
+    // Headless sanitization with a huge single string also stays bounded within MAX_FORMATTED_PAYLOAD_BYTES.
+    let huge_headless = format_step_payload_sanitized(
+        std.json.Value.Str { value: "/tmp/.tmpEphemeral/Proj/${huge_blob}" },
+        .Some("/tmp/.tmpEphemeral/Proj"),
+        true,
+    )
+    assert huge_headless.len() <= MAX_FORMATTED_PAYLOAD_BYTES
+    assert huge_headless.ends_with("\n…")
+    assert huge_headless.contains("<project>/")
+    assert !huge_headless.contains(".tmpEphemeral")
+}
+
+priv fn make_test_step(id: str) -> zonda.chats.ToolCallRecord {
+    zonda.chats.ToolCallRecord {
+        tool_call_id: id.clone(),
+        title: "step",
+        kind: .None,
+        status: .Completed,
+        raw_input: .None,
+        raw_output: .None,
+        text_offset: .None,
+    }
+}
+
+test "compute_unique_step_keys disambiguates reused and colliding tool call ids" {
+    let long_prefix = "a".repeat(64)
+    let turns: Vec<zonda.chats.ChatTurn> = [
+        zonda.chats.ChatTurn {
+            turn_id: "t1",
+            turn_index: 1u64,
+            prompt: "p1",
+            assistant_text: "",
+            steps: [
+                make_test_step("tc-1-render-frame"),
+                make_test_step("tc/1"),
+                make_test_step("tc:1"),
+                make_test_step("${long_prefix}-alpha"),
+                make_test_step("${long_prefix}-beta"),
+            ],
+            status: .Completed,
+            stop_reason: .Some(.EndTurn),
+            started_at: "",
+        },
+        zonda.chats.ChatTurn {
+            turn_id: "t2",
+            turn_index: 2u64,
+            prompt: "p2",
+            assistant_text: "",
+            steps: [make_test_step("tc-1-render-frame")],
+            status: .Completed,
+            stop_reason: .Some(.EndTurn),
+            started_at: "",
+        },
+    ]
+
+    let keys = compute_unique_step_keys(turns.view_of())
+    assert keys[0][0].element_key == "tc-1-render-frame"
+    assert keys[0][0].expand_key == "tc-1-render-frame"
+    assert keys[1][0].element_key == "tc-1-render-frame-1-0"
+    assert keys[1][0].expand_key == "tc-1-render-frame@1:0"
+
+    let el_set: Set<str> = Set.new()
+    let exp_set: Set<str> = Set.new()
+    for turn_keys in keys {
+        for k in turn_keys {
+            assert el_set.insert(k.element_key.clone())
+            assert exp_set.insert(k.expand_key.clone())
+        }
+    }
+    assert el_set.len() == 6
+    assert exp_set.len() == 6
+}
+
+test "bounded preview cache enforces hard pixel and failed caps and clears on project switch" {
+    let cache: BoundedPreviewCache<u32> = BoundedPreviewCache.new(4u64, 3u64)
+    for n in 0u32..10u32 {
+        let k = ChatPreviewKey {
+            project_dir: "/tmp/proj",
+            path_key: ".zonda/cache/qa/frame_${n}.png",
+            sha256: .None,
+        }
+        cache.mark_in_flight(k.clone())
+        cache.insert_pixel(move k, n)
+        assert preview_cache_pixel_len(cache) <= 4u64
+    }
+    assert preview_cache_pixel_len(cache) == 4u64
+    assert preview_cache_in_flight_len(cache) == 0u64
+    for n in 0u32..6u32 {
+        let k = ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/frame_${n}.png", sha256: .None }
+        assert preview_cache_get_pixel(cache, k).is_none()
+    }
+    for n in 6u32..10u32 {
+        let k = ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/frame_${n}.png", sha256: .None }
+        assert preview_cache_get_pixel(cache, k) is .Some(v) && v == n
+    }
+
+    for n in 100u32..108u32 {
+        let k = ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/frame_${n}.png", sha256: .None }
+        cache.insert_failed(move k)
+        assert preview_cache_failed_len(cache) <= 3u64
+    }
+    assert preview_cache_failed_len(cache) == 3u64
+    assert !preview_cache_is_failed(cache, ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/frame_100.png", sha256: .None })
+    assert preview_cache_is_failed(cache, ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/frame_107.png", sha256: .None })
+
+    cache.mark_in_flight(ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/frame_200.png", sha256: .None })
+    cache.clear_all()
+    assert preview_cache_pixel_len(cache) == 0u64
+    assert preview_cache_failed_len(cache) == 0u64
+    assert preview_cache_in_flight_len(cache) == 0u64
+}
+
+test "resolve_safe_preview_path and PNG IHDR bounds enforce containment and safety" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u9_preview")?
+        defer { let _ = try tmp.close() }
+        let project_dir = std.path.join(tmp.path(), "SafePreviewProj")
+        let qa_dir = std.path.join(project_dir, ".zonda/cache/qa")
+        let assets_dir = std.path.join(project_dir, "assets")
+        let outside_dir = std.path.join(tmp.path(), "outside")
+        std.sys.Fs.make_dir_all(qa_dir)?
+        std.sys.Fs.make_dir_all(assets_dir)?
+        std.sys.Fs.make_dir_all(outside_dir)?
+
+        let png_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+        let valid_png = std.path.join(qa_dir, "valid.png")
+        std.sys.Fs.write(valid_png, png_bytes)?
+        let non_png = std.path.join(qa_dir, "notes.txt")
+        std.sys.write_text(non_png, "not a png")?
+        let asset_png = std.path.join(assets_dir, "logo.png")
+        std.sys.Fs.write(asset_png, png_bytes)?
+        let outside_png = std.path.join(outside_dir, "secret.png")
+        std.sys.Fs.write(outside_png, png_bytes)?
+        let fake_dir_png = std.path.join(qa_dir, "dir_as_file.png")
+        std.sys.Fs.make_dir_all(fake_dir_png)?
+        let escape_link = std.path.join(qa_dir, "escape_symlink.png")
+        std.sys.Fs.symlink(outside_png, escape_link)?
+        let intra_file_link = std.path.join(qa_dir, "intra_file_link.png")
+        std.sys.Fs.symlink(valid_png, intra_file_link)?
+        let cache_dir = std.path.join(project_dir, ".zonda/cache")
+        let sub_link = std.path.join(cache_dir, "sub_link")
+        std.sys.Fs.symlink(qa_dir, sub_link)?
+
+        let canonical_proj = std.sys.Fs.resolve(project_dir)?
+        let canonical_valid = std.sys.Fs.resolve(valid_png)?
+
+        let ok_ref = RenderFramePreviewRef {
+            relative_path: .Some(".zonda/cache/qa/valid.png"),
+            mime_type: .Some("image/png"),
+        }
+        assert resolve_safe_preview_path(project_dir, ok_ref)? == canonical_valid
+        // Project dir with trailing slash still resolves valid previews cleanly.
+        assert resolve_safe_preview_path("${project_dir}/", ok_ref)? == canonical_valid
+
+        // Relative output_path must be rejected as InvalidPath.
+        let rel_out = RenderFramePreviewRef {
+            output_path: .Some(".zonda/cache/qa/valid.png"),
+            mime_type: .Some("image/png"),
+        }
+        let r1 = try resolve_safe_preview_path(project_dir, rel_out)
+        assert r1 is .Err(.InvalidPath { .. })
+
+        // Intra-cache file symlink and directory symlinks (plain, `.` segment, leading `./`, `//`, output_path).
+        let intra_symlink_refs: Vec<RenderFramePreviewRef> = [
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/intra_file_link.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/./cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some("./.zonda/cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda//cache/sub_link/valid.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/./sub_link//valid.png") },
+            RenderFramePreviewRef { output_path: .Some("${canonical_proj}/.zonda/./cache//sub_link/valid.png") },
+        ]
+        for sym_ref in intra_symlink_refs {
+            let res = try resolve_safe_preview_path(project_dir, sym_ref)
+            assert res is .Err(.InvalidPath { .. })
+            let res_trailing_proj = try resolve_safe_preview_path("${project_dir}/", sym_ref)
+            assert res_trailing_proj is .Err(.InvalidPath { .. })
+        }
+
+        // Trailing slashes on file paths (both real and via symlink) must be rejected.
+        let trailing_refs: Vec<RenderFramePreviewRef> = [
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/sub_link/valid.png/") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/valid.png/") },
+            RenderFramePreviewRef { output_path: .Some("${canonical_proj}/.zonda/cache/sub_link/valid.png/") },
+        ]
+        for tr_ref in trailing_refs {
+            let res = try resolve_safe_preview_path(project_dir, tr_ref)
+            assert res.is_err()
+        }
+
+        // Traversal, outside cache, non-PNG, dir masquerading as PNG, symlink escape all rejected.
+        let bad_refs: Vec<RenderFramePreviewRef> = [
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/../../outside/secret.png") },
+            RenderFramePreviewRef { relative_path: .Some("assets/logo.png") },
+            RenderFramePreviewRef { output_path: .Some(outside_png) },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/notes.txt") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/dir_as_file.png") },
+            RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/escape_symlink.png") },
+        ]
+        for bad in bad_refs {
+            let res = try resolve_safe_preview_path(project_dir, bad)
+            assert res.is_err()
+        }
+
+        // PNG dimension bomb rejected pre-decode.
+        let bomb = craft_png_dimension_bomb(65535u32, 65535u32)
+        let bomb_res = try validate_png_ihdr_bounds(bomb.view_of())
+        assert bomb_res is .Err(.DimensionsOutOfBounds { width: 65535u32, height: 65535u32 })
+    }
+}
+
+test "chat pane state and preview cache mutators monotonically bump revision" {
+    let state = new_chat_pane(.Mock)
+    let prev = pane_revision(state)
+
+    state.set_selected_profile(.ClaudeCode)
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.set_preferred_thread_id(.Some("thr-1"))
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.set_threads([zonda.chats.ChatThreadSummary {
+        id: "thr-1",
+        profile: .ClaudeCode,
+        title: .Some("Campaign"),
+        turn_count: 0u64,
+        created_at: "2026-12-16T00:00:00Z",
+        updated_at: "2026-12-16T00:00:00Z",
+    }])
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.set_active_skills([ActiveSkillBadge { id: "social-reels", name: "Social Reels", source: "project" }])
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.set_chat_error(.Some("temporary error"))
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.set_cancel_requested(true)
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.select_loaded_thread(unit_empty_thread("thr-1"))
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.begin_optimistic_turn("thr-1", "turn-1", 1u64, "Build reel", "2026-12-16T00:00:01Z")
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    assert state.apply_agent_event("thr-1", "turn-1", 1u64, .MessageChunk { text: "Working..." })
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    assert !state.apply_agent_event("thr-1", "turn-1", 1u64, .MessageChunk { text: "dup" })
+    assert pane_revision(state) == prev
+
+    let _ = state.toggle_step_expanded("tc-1")
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.mark_disconnected(.Some("offline"))
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.clear_active_thread()
+    assert pane_revision(state) > prev; prev = pane_revision(state)
+
+    state.reset_for_project()
+    assert pane_revision(state) > prev
+
+    let cache: BoundedPreviewCache<u32> = BoundedPreviewCache.new(4u64, 2u64)
+    let cprev = preview_cache_revision(cache)
+    cache.insert_pixel(ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/1.png", sha256: .None }, 1u32)
+    assert preview_cache_revision(cache) > cprev; cprev = preview_cache_revision(cache)
+    cache.insert_failed(ChatPreviewKey { project_dir: "/tmp/proj", path_key: ".zonda/cache/qa/2.png", sha256: .None })
+    assert preview_cache_revision(cache) > cprev; cprev = preview_cache_revision(cache)
+    cache.clear_all()
+    assert preview_cache_revision(cache) > cprev
+}
+
+test "session config helpers, staged attachments, legacy serde, opencode profile, and background permissions" {
+    let config = unit_make_config()
+    assert config.model_option() is .Some(m) && m.id == "model"
+    assert config.effort_option() is .Some(e) && e.id == "effort"
+    assert config.mode_option() is .Some(md) && md.id == "mode"
+    assert config.find_option("effort").is_some()
+    assert config.find_option("missing").is_none()
+
+    let state = new_chat_pane(.Mock)
+    assert state.active_session_config().is_none()
+    let before = pane_revision(state)
+    state.apply_agent_status_config(
+        .Mock,
+        .Some(config.clone()),
+        .Some(zonda.acp.PromptCapabilities { image: true, audio: false, embedded_context: true }),
+    )
+    assert pane_revision(state) > before
+    assert state.active_session_config() is .Some(c1) && c1.model_option() is .Some(mo) && mo.current_value == "sonnet-4"
+    let caps = pane_active_prompt_capabilities(state)
+    assert caps.image && caps.embedded_context && !caps.audio
+
+    state.apply_session_config_update(config)
+    assert state.thread_session_config.is_some()
+    assert state.apply_config_choice("model", "flash-lite")
+    assert state.active_session_config() is .Some(c2) && c2.model_option() is .Some(mo2) && mo2.current_value == "flash-lite"
+    assert !state.apply_config_choice("unknown-option", "x")
+    assert !state.apply_config_choice("model", "invalid-value")
+    assert state.active_session_config() is .Some(c3) && c3.model_option() is .Some(mo3) && mo3.current_value == "flash-lite"
+
+    assert state.apply_config_choice("mode", "plan")
+    state.set_fallback_permission_policy(.AutoApprove)
+    assert pane_active_fallback_policy(state) == .AutoApprove
+    assert pane_active_preferences(state).fallback_permission_policy == .AutoApprove
+
+    // Staged attachments
+    assert !state.can_submit_prompt("   ")
+    assert state.can_submit_prompt("hello")
+    let paths: Vec<str> = []
+    for i in 0u64..16u64 { paths.push("/tmp/manual-${i}.png") }
+    state.stage_local_files(paths.view_of()[..2])
+    let rev_before = pane_revision(state)
+    state.stage_local_files(paths.view_of()[..2])
+    assert pane_revision(state) == rev_before
+    assert pane_staged_attachments(state).len == 2
+    state.stage_local_files(paths.view_of()[2..])
+    assert pane_staged_attachments(state).len == MAX_ATTACHMENTS
+
+    let second = new_chat_pane(.Mock)
+    second.stage_project_asset(.SmartMedia { asset_id: "media-hero", name: "hero.png", kind_label: "Image" })
+    second.stage_project_asset(.SmartMedia { asset_id: "media-hero", name: "hero.png", kind_label: "Image" })
+    second.stage_project_asset(.CopyDoc { doc_id: "copy-brief", title: "Brief", path: "docs/brief.md" })
+    assert pane_staged_attachments(second).len == 2
+    assert staged_attachment_kind_tag(pane_staged_attachments(second)[0]) == "Image"
+    assert staged_attachment_display_name(pane_staged_attachments(second)[1]) == "Brief"
+    assert staged_attachment_kind_tag(pane_staged_attachments(second)[1]) == "copy-doc"
+    assert second.remove_staged_attachment(0u64).is_some()
+    assert pane_staged_attachments(second).len == 1
+    assert second.remove_staged_attachment(99u64).is_none()
+    assert second.can_submit_prompt("   ")
+    second.clear_staged_attachments()
+    assert pane_staged_attachments(second).len == 0
+    assert !second.can_submit_prompt("   ")
+
+    // Legacy thread JSON without new fields
+    let legacy: zonda.chats.ChatThread = std.json.decode<zonda.chats.ChatThread>(
+        "{\"schema_version\":1,\"id\":\"thread-1\",\"project_dir\":\"/tmp/proj\",\"profile\":\"mock\",\"title\":null,\"created_at\":\"2026-12-15T00:00:00Z\",\"updated_at\":\"2026-12-15T00:00:00Z\",\"turns\":[{\"turn_id\":\"turn-1\",\"turn_index\":1,\"prompt\":\"hello\",\"assistant_text\":\"hi\",\"status\":\"completed\",\"started_at\":\"2026-12-15T00:00:00Z\"}]}"
+    )?
+    assert legacy.preferences == zonda.chats.ChatThreadPreferences.default()
+    assert legacy.turns[0].attachments.is_empty()
+    assert zonda.acp.FallbackPermissionPolicy.decode_json("\"future_policy\"") == .Ask
+    assert zonda.acp.FallbackPermissionPolicy.decode_json("null") == .Ask
+
+    // OpenCode profile wire & CLI roundtrip
+    assert ALL_PROFILES.len == 5
+    assert profile_as_str(.OpenCode) == "opencode"
+    assert profile_from_cli_arg("opencode") == .Some(.OpenCode)
+    assert profile_label_key(.OpenCode) == "chat-agent-opencode"
+    let wire_profile = std.json.encode(zonda.chats.AgentProfileKind.OpenCode)
+    assert wire_profile == "\"opencode\""
+    assert std.json.decode<zonda.chats.AgentProfileKind>(wire_profile)? == .OpenCode
+
+    // Background pending permissions
+    let bg = new_chat_pane(.Mock)
+    assert !bg.has_pending_permissions()
+    assert pane_next_pending_permission(bg).is_none()
+    assert bg.push_permission_request("thread-bg", "turn-1", unit_permission_request("req-1"))
+    assert bg.has_pending_permissions()
+    assert pane_thread_has_pending_permission(bg, "thread-bg")
+    assert !pane_thread_has_pending_permission(bg, "thread-other")
+    assert pane_next_pending_permission(bg) is .Some(np) && np.thread_id == "thread-bg"
+
+    // Thread ID allocation produces valid thread IDs and avoids colliding with existing threads
+    let collided0 = allocate_thread_id(0u64, 42u64, 1234u64)
+    let collided1 = allocate_thread_id(1u64, 42u64, 1234u64)
+    bg.set_threads([
+        zonda.chats.ChatThreadSummary {
+            id: collided0.clone(),
+            profile: .Mock,
+            title: .Some("Persisted 0"),
+            turn_count: 1u64,
+            created_at: "2026-12-16T00:00:00Z",
+            updated_at: "2026-12-16T00:00:00Z",
+        },
+        zonda.chats.ChatThreadSummary {
+            id: collided1.clone(),
+            profile: .Mock,
+            title: .Some("Persisted 1"),
+            turn_count: 1u64,
+            created_at: "2026-12-16T00:00:01Z",
+            updated_at: "2026-12-16T00:00:01Z",
+        },
+    ])
+    let tid = bg.ensure_preferred_thread_id(42u64, 1234u64)
+    assert tid.starts_with("chat-")
+    assert tid.len() == 21u64
+    assert zonda.chats.validate_thread_id(tid)? == tid
+    assert tid != collided0
+    assert tid != collided1
+    assert tid == allocate_thread_id(2u64, 42u64, 1234u64)
+}
+
+test "streaming reducer, dedup, step toggles, preview job collection, and turn transitions" {
+    let state = new_chat_pane(.Mock)
+    state.select_loaded_thread(unit_empty_thread("thread-1"))
+    state.begin_optimistic_turn("thread-1", "turn-1", 1u64, "[mcp-render-frame]", "2026-12-16T00:00:10Z")
+    assert pane_is_turn_running(state)
+
+    assert state.apply_agent_event(
+        "thread-1",
+        "turn-1",
+        1u64,
+        .ToolCall(zonda.acp.ToolCallStep {
+            tool_call_id: "tc-1-render-frame",
+            title: "Visual QA render_frame via MCP",
+            kind: .Some("read"),
+            status: .InProgress,
+            raw_input: .Some(std.json.Value.parse("{\"deliverable_id\":\"deliv-poster\"}")?),
+        }),
+    )
+    assert !state.apply_agent_event("thread-1", "turn-1", 1u64, .MessageChunk { text: "DUPLICATE" })
+    assert !state.apply_agent_event("thread-1", "turn-1", 0u64, .MessageChunk { text: "STALE" })
+    assert !state.apply_agent_event("thread-other", "turn-1", 2u64, .MessageChunk { text: "WRONG" })
+
+    assert state.apply_agent_event("thread-1", "turn-1", 2u64, .ThoughtChunk { text: "Checking cover slide contrast." })
+    assert state.apply_agent_event(
+        "thread-1",
+        "turn-1",
+        3u64,
+        .ToolCallUpdate(zonda.acp.ToolCallUpdate {
+            tool_call_id: "tc-1-render-frame",
+            title: .None,
+            status: .Some(.Completed),
+            raw_output: .Some(std.json.Value.parse("{\"renders\":[{\"deliverable_id\":\"deliv-poster\",\"composition_id\":\"comp-poster\",\"relative_path\":\".zonda/cache/qa/deliv-poster_page0.png\",\"width\":320,\"height\":240,\"mime_type\":\"image/png\",\"sha256\":\"abc123\"}]}")?),
+        }),
+    )
+    assert state.apply_agent_event("thread-1", "turn-1", 4u64, .MessageChunk { text: "Rendered " })
+    assert state.apply_agent_event("thread-1", "turn-1", 5u64, .MessageChunk { text: "1 visual QA frame." })
+    assert state.apply_agent_event("thread-1", "turn-1", 6u64, .TurnCompleted { stop_reason: .EndTurn })
+    assert !pane_is_turn_running(state)
+
+    let .Some(thread) = state.active_thread() else { assert false; return }
+    assert thread.turns[0].assistant_text == "Rendered 1 visual QA frame."
+    assert thread.turns[0].thought_text == .Some("Checking cover slide contrast.")
+    assert thread.turns[0].status == .Completed
+    assert thread.turns[0].stop_reason == .Some(.EndTurn)
+
+    assert !pane_is_step_expanded(state, "tc-1-render-frame")
+    assert state.toggle_step_expanded("tc-1-render-frame")
+    assert pane_is_step_expanded(state, "tc-1-render-frame")
+    assert !state.toggle_step_expanded("tc-1-render-frame")
+
+    let jobs = state.collect_preview_jobs("/projects/unit")
+    assert jobs.len() == 1
+    assert jobs[0].preview.relative_path == .Some(".zonda/cache/qa/deliv-poster_page0.png")
+
+    // Turn 2: TurnFailed
+    state.begin_optimistic_turn("thread-1", "turn-2", 2u64, "fail turn", "2026-12-16T00:01:00Z")
+    assert state.apply_agent_event("thread-1", "turn-2", 1u64, .TurnFailed { error: "agent exited unexpectedly" })
+    assert !pane_is_turn_running(state)
+    let .Some(t_after2) = state.active_thread() else { assert false; return }
+    assert t_after2.turns[1].status == .Failed
+    assert t_after2.turns[1].error == .Some("agent exited unexpectedly")
+
+    // Turn 3: Cancelled
+    state.begin_optimistic_turn("thread-1", "turn-3", 3u64, "[slow] cancel", "2026-12-16T00:02:00Z")
+    assert state.apply_agent_event("thread-1", "turn-3", 1u64, .TurnCompleted { stop_reason: .Cancelled })
+    assert !pane_is_turn_running(state)
+    let .Some(t_after3) = state.active_thread() else { assert false; return }
+    assert t_after3.turns[2].status == .Cancelled
+    assert t_after3.turns[2].stop_reason == .Some(.Cancelled)
+}
+
+test "downscale_rgba_if_needed, decode_preview_job, disambiguate_element_key, attachments restore, and receipts" {
+    // 1. Downscaling edge cases
+    let (z_w, z_h, z_px) = downscale_rgba_if_needed(0u32, 10u32, [], MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT)
+    assert z_w == 0u32 && z_h == 0u32 && z_px.is_empty()
+
+    let small_px: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 255u8]
+    let (s_w, s_h, s_px) = downscale_rgba_if_needed(2u32, 2u32, small_px.view_of(), MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT)
+    assert s_w == 2u32 && s_h == 2u32 && s_px == small_px
+
+    let big_px: Vec<u8> = Vec.with_capacity(720u64 * 480u64 * 4u64)
+    for _ in 0u64..720u64 * 480u64 {
+        big_px.push(10u8); big_px.push(20u8); big_px.push(30u8); big_px.push(255u8)
+    }
+    let (d_w, d_h, d_px) = downscale_rgba_if_needed(720u32, 480u32, big_px.view_of(), MAX_THUMB_WIDTH, MAX_THUMB_HEIGHT)
+    assert d_w == 360u32 && d_h == 240u32 && d_px.len() == 360u64 * 240u64 * 4u64
+
+    // 2. End-to-end decode_preview_job on a real encoded PNG, corrupt PNG, and dimension bomb
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda_u9_decode")?
+        defer { let _ = try tmp.close() }
+        let proj = std.path.join(tmp.path(), "DecodeProj")
+        let qa = std.path.join(proj, ".zonda/cache/qa")
+        std.sys.Fs.make_dir_all(qa)?
+
+        let png = zonda.picture.encode_png_bytes(zonda.picture.RgbaImageBuffer { width: 2u32, height: 2u32, pixels: small_px })?
+        std.sys.Fs.write(std.path.join(qa, "good.png"), png)?
+        let corrupt_bytes: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 67u8, 79u8, 82u8, 82u8, 85u8, 80u8, 84u8]
+        std.sys.Fs.write(std.path.join(qa, "corrupt.png"), corrupt_bytes)?
+        std.sys.Fs.write(std.path.join(qa, "bomb.png"), craft_png_dimension_bomb(65535u32, 65535u32))?
+
+        let ok_res = decode_preview_job(ChatPreviewJob {
+            key: ChatPreviewKey { project_dir: proj.clone(), path_key: ".zonda/cache/qa/good.png" },
+            preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/good.png"), mime_type: .Some("image/png") },
+        })
+        assert !ok_res.failed && ok_res.width == 2u32 && ok_res.height == 2u32 && ok_res.rgba.len() == 16u64
+
+        let bad_res = decode_preview_job(ChatPreviewJob {
+            key: ChatPreviewKey { project_dir: proj.clone(), path_key: ".zonda/cache/qa/corrupt.png" },
+            preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/corrupt.png"), mime_type: .Some("image/png") },
+        })
+        assert bad_res.failed && bad_res.error.is_some()
+
+        let bomb_res = decode_preview_job(ChatPreviewJob {
+            key: ChatPreviewKey { project_dir: proj, path_key: ".zonda/cache/qa/bomb.png" },
+            preview: RenderFramePreviewRef { relative_path: .Some(".zonda/cache/qa/bomb.png"), mime_type: .Some("image/png") },
+        })
+        assert bomb_res.failed && bomb_res.error is .Some(msg) && msg.contains("65535x65535")
+    }
+
+    // 3. disambiguate_element_key
+    let used: Set<str> = Set.new()
+    assert disambiguate_element_key(mut used, "tc/1", 0u64) == "tc-1"
+    assert disambiguate_element_key(mut used, "tc:1", 1u64) == "tc-1-1"
+    assert disambiguate_element_key(mut used, "tc 1", 1u64) == "tc-1-1-2"
+
+    // 4. Optimistic attachments, restore_pending_attachments, turn receipts, and WS config scoping
+    let pane = new_chat_pane(.Mock)
+    pane.select_loaded_thread(unit_empty_thread("t-1"))
+    pane.begin_optimistic_turn("t-1", "turn-1", 1u64, "Go", "2026-12-22T00:00:00Z")
+    let att: Vec<zonda.chats.ChatAttachmentRecord> = [zonda.chats.ChatAttachmentRecord {
+        name: "hero.png",
+        mime_type: "image/png",
+        size_bytes: 128u64,
+        source_kind: .LocalFile,
+        block_kind: .Image,
+    }]
+    assert pane.fill_optimistic_turn_attachments("turn-1", att.clone())
+    assert !pane.fill_optimistic_turn_attachments("turn-1", att)
+
+    pane.stage_local_files(["/tmp/new.png"])
+    pane.restore_pending_attachments([
+        .LocalFile { path: "/tmp/old.png", name: "old.png" },
+        .LocalFile { path: "/tmp/new.png", name: "new.png" },
+    ])
+    assert pane_staged_attachments(pane).len == 2
+    assert staged_attachment_display_name(pane_staged_attachments(pane)[0]) == "old.png"
+    assert staged_attachment_display_name(pane_staged_attachments(pane)[1]) == "new.png"
+
+    let link = zonda.chats.TurnSnapshotLink {
+        pre_snapshot_id: "snap-pre",
+        post_snapshot_id: "snap-post",
+        pre_revision: 1u64,
+        post_revision: 2u64,
+    }
+    let diff = zonda.chats.TurnDiffSummary.default()
+    assert pane.apply_turn_receipt("t-1", "turn-1", link, diff)
+    assert !pane.apply_turn_receipt("t-1", "turn-1", link, diff)
+
+    assert pane.accepts_ws_session_config_update()
+    pane.set_selected_profile(.Codex)
+    assert !pane.accepts_ws_session_config_update()
+    pane.sync_active_thread_profile(.Codex)
+    assert pane.accepts_ws_session_config_update()
+}

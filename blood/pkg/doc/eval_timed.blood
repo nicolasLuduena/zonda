@@ -1,0 +1,887 @@
+// Pure timed Composition evaluation — tracks, animated captions, timed shapes, clip filters,
+// clip-to-clip transitions, and active audio clips — plus `EffectPolicy`-aware entry points.
+// Ported from `crates/zonda-doc/src/eval.rs` (lines 565–1218 and 1556–1647).
+namespace zonda.doc
+
+@derive(Eq, Hash)
+priv struct EvalClipKey {
+    track_id: str
+    clip_id: str
+}
+
+priv struct ActiveClipTransition {
+    binding: ClipTransitionBinding
+    from_track_idx: u64
+    from_clip_idx: u64
+    to_track_idx: u64
+    to_clip_idx: u64
+    overlap_start: zonda.time.Ticks
+    overlap_duration: zonda.time.Ticks
+    elapsed_ticks: zonda.time.Ticks
+}
+
+priv struct CaptionPhraseGroup {
+    start: u64
+    end: u64
+    style: CaptionStyle
+}
+
+/// Purely evaluates any static or timed `Composition` at exact tick `t` under `policy`.
+///
+/// Use `EffectPolicy.All` to match frozen Rust 100%, or `EffectPolicy.Built_in` in the app to
+/// skip custom/file-stored shaders as if absent and collect `skipped_effects`.
+pub fn eval_with_policy(
+    project: Project,
+    composition_id: str,
+    t: zonda.time.Ticks,
+    policy: EffectPolicy,
+) -> EvaluatedFrameWithSkipped fails { DocError } {
+    project.validate()?
+    let .Some(composition) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    let skipped: Vec<SkippedEffect> = []
+    let frame = eval_composition_at_inner(project, composition, t, .None, policy, mut skipped)?
+    EvaluatedFrameWithSkipped {
+        frame: move frame,
+        skipped_effects: move skipped,
+    }
+}
+
+/// Purely evaluates a `Deliverable` referencing any static or timed `Composition` at exact tick
+/// `t` under `policy`.
+pub fn eval_deliverable_at_with_policy(
+    project: Project,
+    deliverable_id: str,
+    t: zonda.time.Ticks,
+    policy: EffectPolicy,
+) -> EvaluatedFrameWithSkipped fails { DocError } {
+    project.validate()?
+    let .Some(deliverable) = project.deliverables.get_view(deliverable_id) else {
+        fail .MissingReference { kind: "deliverable", id: deliverable_id.clone() }
+    }
+    let .Some(composition) = project.compositions.get_view(deliverable.composition_id) else {
+        fail .MissingReference { kind: "composition", id: deliverable.composition_id.clone() }
+    }
+    let skipped: Vec<SkippedEffect> = []
+    let frame = eval_composition_at_inner(
+        project,
+        composition,
+        t,
+        .Some((deliverable.width, deliverable.height)),
+        policy,
+        mut skipped,
+    )?
+    EvaluatedFrameWithSkipped {
+        frame: move frame,
+        skipped_effects: move skipped,
+    }
+}
+
+/// Purely evaluates page 0 of a static `Composition` at `t = 0` under `policy`.
+pub fn eval_static_composition_with_policy(
+    project: Project,
+    composition_id: str,
+    policy: EffectPolicy,
+) -> EvaluatedSceneWithSkipped fails { DocError } {
+    let res = eval_static_composition_pages_with_policy(project, composition_id, policy)?
+    if res.scenes.is_empty() {
+        fail .InvalidField {
+            field: "composition.pages",
+            reason: "static composition is missing page 0",
+        }
+    }
+    // Re-evaluate only page 0's skipped effects cleanly so multi-page skipped items aren't mixed.
+    let skipped: Vec<SkippedEffect> = []
+    let .Some(composition) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    let scene = match composition.body {
+        .Static { pages } => eval_page_inner(project, composition.id, pages[0], .None, policy, mut skipped)?,
+        .Timed { .. } => fail .InvalidField {
+            field: "composition.body",
+            reason: "timed compositions must be evaluated with eval(doc, id, t)",
+        },
+    }
+    EvaluatedSceneWithSkipped {
+        scene: move scene,
+        skipped_effects: move skipped,
+    }
+}
+
+/// Purely evaluates all ordered `Page`s of a static `Composition` at `t = 0` under `policy`.
+pub fn eval_static_composition_pages_with_policy(
+    project: Project,
+    composition_id: str,
+    policy: EffectPolicy,
+) -> EvaluatedPagesWithSkipped fails { DocError } {
+    project.validate()?
+    let .Some(composition) = project.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    let skipped: Vec<SkippedEffect> = []
+    let scenes = eval_composition_pages_inner_with_policy(project, composition, .None, policy, mut skipped)?
+    EvaluatedPagesWithSkipped {
+        scenes: move scenes,
+        skipped_effects: move skipped,
+    }
+}
+
+priv fn eval_timed_timeline(
+    project: Project,
+    composition_id: str,
+    timeline: Timeline,
+    t: zonda.time.Ticks,
+    output_override: Option<(u32, u32)>,
+    policy: EffectPolicy,
+    mut skipped: Vec<SkippedEffect>,
+) -> EvaluatedFrame fails { DocError } {
+    let (output_width, output_height) = match output_override {
+        .Some(dims) => dims,
+        .None => (timeline.width, timeline.height),
+    }
+    let caption_styles_ext = read_caption_styles_ext(project)?
+    let shader_effects_ext = read_shader_effects_ext(project)?
+    let evaluated_layers: Vec<EvaluatedLayer> = []
+
+    // Collect active clip-to-clip transitions at tick `t` (both tracks must be visible).
+    let transition_emit_map: Map<EvalClipKey, ActiveClipTransition> = Map.new()
+    let transition_skip_set: Set<EvalClipKey> = Set.new()
+
+    if shader_effects_ext is .Some(shader_ext) {
+        if shader_ext.transitions.get_view(composition_id) is .Some(comp_transitions) {
+            for tr in comp_transitions.view_of() {
+                if !tr.enabled { continue }
+                let .Some(from_idx) = find_track_idx_opt(timeline.tracks, tr.from_track_id) else {
+                    continue
+                }
+                let .Some(to_idx) = find_track_idx_opt(timeline.tracks, tr.to_track_id) else {
+                    continue
+                }
+                let from_track = timeline.tracks[from_idx]
+                let to_track = timeline.tracks[to_idx]
+                if !from_track.visible || !to_track.visible { continue }
+                if !is_transition_visual_kind(from_track.kind)
+                    || !is_transition_visual_kind(to_track.kind)
+                {
+                    continue
+                }
+                let .Some(from_clip_idx) = find_clip_idx_opt(from_track.clips, tr.from_clip_id) else {
+                    continue
+                }
+                let .Some(to_clip_idx) = find_clip_idx_opt(to_track.clips, tr.to_clip_id) else {
+                    continue
+                }
+                let from_clip = from_track.clips[from_clip_idx]
+                let to_clip = to_track.clips[to_clip_idx]
+                let overlap_res = try ClipTransitionBinding.overlap_range(from_clip, to_clip)
+                let overlap = match overlap_res {
+                    .Ok(r) => r,
+                    .Err(_) => continue,
+                }
+                if !overlap.contains(t) { continue }
+
+                let from_key = EvalClipKey {
+                    track_id: from_track.id.clone(),
+                    clip_id: from_clip.id.clone(),
+                }
+                let to_key = EvalClipKey {
+                    track_id: to_track.id.clone(),
+                    clip_id: to_clip.id.clone(),
+                }
+                if transition_skip_set.contains(from_key)
+                    || transition_skip_set.contains(to_key)
+                    || transition_emit_map.contains(from_key)
+                    || transition_emit_map.contains(to_key)
+                {
+                    continue
+                }
+
+                if policy is .Built_in {
+                    let asset_opt = shader_ext.shaders.get_view(tr.shader_id)
+                    let is_builtin = match asset_opt {
+                        .Some(asset) => classify_builtin_shader(asset).is_some(),
+                        .None => false,
+                    }
+                    if !is_builtin {
+                        let sk_kind: ShaderKind = match asset_opt {
+                            .Some(asset) => asset.kind,
+                            .None => .Transition,
+                        }
+                        skipped.push(SkippedEffect {
+                            role: .Transition,
+                            binding_id: tr.id.clone(),
+                            shader_id: tr.shader_id.clone(),
+                            kind: sk_kind,
+                        })
+                        continue
+                    }
+                }
+
+                let elapsed_ticks = try { t.checked_sub(overlap.start)? } catch { te => fail .Time(te) }
+                let overlap_duration = try {
+                    overlap.end.checked_sub(overlap.start)?
+                } catch {
+                    te => fail .Time(te),
+                }
+                let (emit_key, skip_key) = if to_idx >= from_idx {
+                    (move to_key, move from_key)
+                } else {
+                    (move from_key, move to_key)
+                }
+                let _ = transition_skip_set.insert(move skip_key)
+                transition_emit_map.insert(
+                    move emit_key,
+                    ActiveClipTransition {
+                        binding: tr.clone(),
+                        from_track_idx: from_idx,
+                        from_clip_idx,
+                        to_track_idx: to_idx,
+                        to_clip_idx,
+                        overlap_start: overlap.start,
+                        overlap_duration,
+                        elapsed_ticks,
+                    },
+                )
+            }
+        }
+    }
+
+    for track in timeline.tracks {
+        if !track.visible { continue }
+
+        if track.kind is .Caption {
+            let styled_binding: Option<CaptionTrackStyle> = match caption_styles_ext {
+                .Some(cap_ext) => cap_ext.track_style(composition_id, track.id),
+                .None => .None,
+            }
+            if styled_binding is .Some(track_binding)
+                && (track_binding.track_style.is_some() || track_binding.clip_styles.len() > 0)
+            {
+                if eval_styled_caption_track(
+                    project,
+                    track.id,
+                    track.clips,
+                    track_binding,
+                    t,
+                    timeline.width,
+                    timeline.height,
+                )? is .Some(layer) {
+                    evaluated_layers.push(move layer)
+                }
+                continue
+            }
+        }
+
+        for clip in track.clips {
+            let range = clip.timeline_range()?
+            if !range.contains(t) { continue }
+
+            let clip_key = EvalClipKey {
+                track_id: track.id.clone(),
+                clip_id: clip.id.clone(),
+            }
+            if transition_skip_set.contains(clip_key) { continue }
+
+            if transition_emit_map.get_view(clip_key) is .Some(active_tr) {
+                if shader_effects_ext is .Some(shader_ext) {
+                    let from_track = timeline.tracks[active_tr.from_track_idx]
+                    let from_clip = from_track.clips[active_tr.from_clip_idx]
+                    let to_track = timeline.tracks[active_tr.to_track_idx]
+                    let to_clip = to_track.clips[active_tr.to_clip_idx]
+
+                    let from_source = eval_timed_clip_visual_source(
+                        project,
+                        from_track.id,
+                        from_track.kind,
+                        from_clip,
+                        t,
+                        timeline.width,
+                        timeline.height,
+                    )?
+                    let to_source = eval_timed_clip_visual_source(
+                        project,
+                        to_track.id,
+                        to_track.kind,
+                        to_clip,
+                        t,
+                        timeline.width,
+                        timeline.height,
+                    )?
+                    let from_filters = evaluate_clip_filters_with_policy(
+                        shader_ext,
+                        composition_id,
+                        from_track.id,
+                        from_clip.id,
+                        policy,
+                        mut skipped,
+                    )?
+                    let to_filters = evaluate_clip_filters_with_policy(
+                        shader_ext,
+                        composition_id,
+                        to_track.id,
+                        to_clip.id,
+                        policy,
+                        mut skipped,
+                    )?
+                    let shader_pass = evaluate_transition_pass_with_policy(
+                        shader_ext,
+                        active_tr.binding,
+                        policy,
+                    )?
+                    let progress_bps = progress_bps_from_ticks(
+                        active_tr.elapsed_ticks,
+                        active_tr.overlap_duration,
+                    )
+                    let progress = progress_f32_from_ticks(
+                        active_tr.elapsed_ticks,
+                        active_tr.overlap_duration,
+                    )
+
+                    evaluated_layers.push(.Transition(EvaluatedTransitionLayer {
+                        transition_id: active_tr.binding.id.clone(),
+                        from: EvaluatedTransitionInput {
+                            source: move from_source,
+                            filters: move from_filters,
+                        },
+                        to: EvaluatedTransitionInput {
+                            source: move to_source,
+                            filters: move to_filters,
+                        },
+                        shader: move shader_pass,
+                        overlap_start: active_tr.overlap_start,
+                        overlap_duration: active_tr.overlap_duration,
+                        elapsed_ticks: active_tr.elapsed_ticks,
+                        progress_bps,
+                        progress,
+                    }))
+                    continue
+                }
+            }
+
+            let source = eval_timed_clip_visual_source(
+                project,
+                track.id,
+                track.kind,
+                clip,
+                t,
+                timeline.width,
+                timeline.height,
+            )?
+            let filters = match shader_effects_ext {
+                .Some(ext) => evaluate_clip_filters_with_policy(
+                    ext,
+                    composition_id,
+                    track.id,
+                    clip.id,
+                    policy,
+                    mut skipped,
+                )?,
+                .None => [],
+            }
+            evaluated_layers.push(wrap_visual_source_with_filters(move source, move filters))
+        }
+    }
+
+    // Evaluate active visible timed Shape overlays in author order on top of tracks.
+    for timed_shape in project.timed_shapes_for(composition_id) {
+        if !timed_shape.visible { continue }
+        let range = timed_shape.timeline_range()?
+        if !range.contains(t) { continue }
+
+        let resolved_shape = timed_shape.shape.clone()
+        if timed_shape.fill_variable is .Some(fill_var_id) {
+            let color = resolve_color_variable_str(project, fill_var_id)?
+            resolved_shape.fill = .Solid(color)
+        }
+        if timed_shape.stroke_variable is .Some(stroke_var_id) {
+            let color = resolve_color_variable_str(project, stroke_var_id)?
+            if resolved_shape.stroke is .Some(st) {
+                resolved_shape.stroke = .Some(ShapeStroke {
+                    color,
+                    width: st.width,
+                })
+            }
+        }
+        resolved_shape.validate()?
+
+        evaluated_layers.push(.Shape(EvaluatedShapeLayer {
+            layer_id: timed_shape.id.clone(),
+            shape: move resolved_shape,
+            transform: timed_shape.transform,
+            opacity: timed_shape.opacity,
+        }))
+    }
+
+    // Evaluate active unmuted audio clips on explicit AudioTracks for this timed Composition.
+    for audio_track in project.audio_tracks_for(composition_id) {
+        if audio_track.muted { continue }
+
+        for clip in audio_track.clips {
+            if clip.muted { continue }
+            let range = clip.timeline_range()?
+            if !range.contains(t) { continue }
+
+            let offset = try { t.checked_sub(clip.timeline_in)? } catch { te => fail .Time(te) }
+            let scaled_offset = try {
+                offset.checked_mul_rational(clip.playback_rate)?
+            } catch {
+                te => fail .Time(te),
+            }
+            let source_time = try {
+                clip.source_in.checked_add(scaled_offset)?
+            } catch {
+                te => fail .Time(te),
+            }
+
+            let effective_gain = audio_track.gain * clip.gain
+            if !is_finite_f32(effective_gain) || effective_gain < 0.0f32 {
+                fail .InvalidField {
+                    field: "audio_clip.gain",
+                    reason: "effective audio gain must be finite and non-negative",
+                }
+            }
+
+            let .Some(media) = project.media.get_view(clip.media_id) else {
+                fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() }
+            }
+
+            evaluated_layers.push(.Audio(EvaluatedAudioLayer {
+                track_id: audio_track.id.clone(),
+                clip_id: clip.id.clone(),
+                media_id: media.id.clone(),
+                storage: media.storage,
+                asset_path: media.asset_path.clone(),
+                source_time,
+                timeline_in: clip.timeline_in,
+                duration: clip.duration,
+                source_in: clip.source_in,
+                playback_rate: clip.playback_rate,
+                effective_gain,
+            }))
+        }
+    }
+
+    EvaluatedFrame {
+        time: t,
+        composition_id: composition_id.clone(),
+        page_id: .None,
+        canvas_width: timeline.width,
+        canvas_height: timeline.height,
+        output_width,
+        output_height,
+        background: timeline.background,
+        layers: move evaluated_layers,
+    }
+}
+
+priv fn eval_styled_caption_track(
+    project: Project,
+    track_id: str,
+    clips: Vec<Clip>,
+    track_binding: CaptionTrackStyle,
+    t: zonda.time.Ticks,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Option<EvaluatedLayer> fails { DocError } {
+    if clips.is_empty() { return .None }
+
+    // Sort deterministically by exact timeline_in (with clip id tie-breaker).
+    let ordered = clips.clone()
+    ordered.sort_by(|a, b| {
+        match a.timeline_in.cmp(b.timeline_in) {
+            .Equal => if a.id < b.id { .Less } else if a.id > b.id { .Greater } else { .Equal },
+            ord => ord,
+        }
+    })
+
+    // First check whether an exact clip contains `t`.
+    let active_pos: Option<u64> = .None
+    for idx in 0..ordered.len() {
+        let range = ordered[idx].timeline_range()?
+        if range.contains(t) {
+            active_pos = .Some(idx)
+            break
+        }
+    }
+
+    if active_pos is .Some(pos) {
+        let active_clip = ordered[pos]
+        if track_binding.style_for_clip(active_clip.id) is .None {
+            // Track has only clip-level overrides for other clips; preserve unstyled Text fallback.
+            let .Some(transcript) = project.transcripts.get_view(active_clip.media_id) else {
+                fail .MissingReference { kind: "transcript", id: active_clip.media_id.clone() }
+            }
+            let font_size = clamp_f32(canvas_height.to_f32() * 0.045f32, MIN_FONT_SIZE, MAX_FONT_SIZE)
+            let max_width = clamp_f32(canvas_width.to_f32() * 0.90f32, 1.0f32, canvas_width.to_f32())
+            return .Some(.Text(EvaluatedTextLayer {
+                layer_id: active_clip.id.clone(),
+                text: active_clip.name.clone(),
+                language: transcript.language.clone(),
+                style: TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size,
+                    font_weight: 700,
+                    color: ColorRgba.from_u8(255, 255, 255, 255),
+                    alignment: .Center,
+                    max_width: .Some(max_width),
+                },
+                transform: active_clip.transform,
+                opacity: active_clip.opacity,
+            }))
+        }
+
+        let groups = partition_caption_phrase_groups(ordered, track_binding)?
+        for group in groups {
+            if pos >= group.start && pos < group.end {
+                let layer = build_evaluated_caption_layer(
+                    project,
+                    track_id,
+                    ordered,
+                    group.start,
+                    group.end,
+                    group.style,
+                    .Some(pos - group.start),
+                    t,
+                    canvas_width,
+                    canvas_height,
+                )?
+                return .Some(.Caption(move layer))
+            }
+        }
+        return .None
+    }
+
+    // No clip directly contains `t`; keep the phrase visible without flicker during short
+    // inter-word gaps (<= max_gap_ticks) inside an already-partitioned styled phrase.
+    let groups = partition_caption_phrase_groups(ordered, track_binding)?
+    for group in groups {
+        if group.start >= group.end { continue }
+        let first = ordered[group.start]
+        let last = ordered[group.end - 1]
+        let last_end = last.timeline_range()?.end
+        if t >= first.timeline_in && t < last_end {
+            let layer = build_evaluated_caption_layer(
+                project,
+                track_id,
+                ordered,
+                group.start,
+                group.end,
+                group.style,
+                .None,
+                t,
+                canvas_width,
+                canvas_height,
+            )?
+            return .Some(.Caption(move layer))
+        }
+    }
+
+    .None
+}
+
+priv fn partition_caption_phrase_groups(
+    ordered: Vec<Clip>,
+    track_binding: CaptionTrackStyle,
+) -> Vec<CaptionPhraseGroup> fails { DocError } {
+    let groups: Vec<CaptionPhraseGroup> = []
+    let idx: u64 = 0
+
+    while idx < ordered.len() {
+        let first_clip = ordered[idx]
+        let .Some(style) = track_binding.style_for_clip(first_clip.id) else {
+            idx += 1
+            continue
+        }
+
+        let max_words: u64 = if style.max_words_per_line < 1 {
+            1
+        } else {
+            style.max_words_per_line.to_u64()
+        }
+        let max_gap = style.max_gap_ticks ?? DEFAULT_CAPTION_MAX_GAP_TICKS
+        let group_start = idx
+        let prev_end = first_clip.timeline_range()?.end
+        let group_media_id = first_clip.media_id
+        idx += 1
+
+        while idx < ordered.len() && (idx - group_start) < max_words {
+            let next_clip = ordered[idx]
+            if next_clip.media_id != group_media_id { break }
+            let .Some(next_style) = track_binding.style_for_clip(next_clip.id) else { break }
+            if next_style != style { break }
+            let gap = try { next_clip.timeline_in.checked_sub(prev_end)? } catch { te => fail .Time(te) }
+            if gap > max_gap { break }
+            prev_end = next_clip.timeline_range()?.end
+            idx += 1
+        }
+
+        groups.push(CaptionPhraseGroup {
+            start: group_start,
+            end: idx,
+            style: move style,
+        })
+    }
+
+    groups
+}
+
+priv fn build_evaluated_caption_layer(
+    project: Project,
+    track_id: str,
+    ordered: Vec<Clip>,
+    group_start: u64,
+    group_end: u64,
+    style: CaptionStyle,
+    active_word_index: Option<u64>,
+    t: zonda.time.Ticks,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> EvaluatedCaptionLayer fails { DocError } {
+    if group_start >= group_end {
+        fail .InvalidField {
+            field: "track.clips",
+            reason: "caption phrase group cannot be empty",
+        }
+    }
+    let phrase_len = group_end - group_start
+    let anchor_idx = match active_word_index {
+        .Some(i) if i < phrase_len => group_start + i,
+        _ => group_start,
+    }
+    let anchor_clip = ordered[anchor_idx]
+
+    let .Some(transcript) = project.transcripts.get_view(anchor_clip.media_id) else {
+        fail .MissingReference { kind: "transcript", id: anchor_clip.media_id.clone() }
+    }
+
+    let text_parts: Vec<str> = Vec.with_capacity(phrase_len)
+    let full_text_len: u64 = 0
+    let words: Vec<EvaluatedCaptionWord> = Vec.with_capacity(phrase_len)
+
+    for word_idx in 0..phrase_len {
+        let clip = ordered[group_start + word_idx]
+        if word_idx > 0 {
+            full_text_len += 1
+        }
+        let byte_start = full_text_len
+        full_text_len += clip.name.len()
+        let byte_end = full_text_len
+        if full_text_len > MAX_TEXT_LAYER_BYTES {
+            fail .TextTooLong {
+                actual: full_text_len,
+                max: MAX_TEXT_LAYER_BYTES,
+            }
+        }
+        text_parts.push(clip.name.clone())
+
+        let clip_range = clip.timeline_range()?
+        let (state, elapsed_ticks, progress_bps, progress, scale, color, font_weight) =
+            if active_word_index == .Some(word_idx) {
+                let elapsed = try {
+                    t.checked_sub(clip.timeline_in)?
+                } catch {
+                    te => fail .Time(te),
+                }
+                let bps = progress_bps_from_ticks(elapsed, clip.duration)
+                let prog = progress_f32_from_ticks(elapsed, clip.duration)
+                let sc = style.scale_curve.evaluate(prog)
+                (
+                    CaptionWordState.Active,
+                    elapsed,
+                    bps,
+                    prog,
+                    sc,
+                    style.active_color,
+                    style.active_font_weight,
+                )
+            } else if t >= clip_range.end {
+                (
+                    CaptionWordState.Spoken,
+                    clip.duration,
+                    10_000u16,
+                    1.0f32,
+                    style.scale_curve.base_scale,
+                    style.spoken_color,
+                    style.font_weight,
+                )
+            } else {
+                (
+                    CaptionWordState.Upcoming,
+                    zonda.time.ZERO,
+                    0u16,
+                    0.0f32,
+                    style.scale_curve.base_scale,
+                    style.base_color,
+                    style.font_weight,
+                )
+            }
+
+        words.push(EvaluatedCaptionWord {
+            clip_id: clip.id.clone(),
+            word_index: word_idx,
+            text: clip.name.clone(),
+            byte_start,
+            byte_end,
+            state,
+            timeline_in: clip.timeline_in,
+            duration: clip.duration,
+            elapsed_ticks,
+            progress_bps,
+            progress,
+            scale,
+            color,
+            font_weight,
+        })
+    }
+
+    let full_text = std.text.join(text_parts, " ")
+    let font_size = style.font_size
+        ?? clamp_f32(canvas_height.to_f32() * 0.055f32, MIN_FONT_SIZE, MAX_FONT_SIZE)
+    let max_width: Option<f32> = match style.max_width {
+        .Some(mw) => .Some(mw),
+        .None => .Some(clamp_f32(canvas_width.to_f32() * 0.88f32, 1.0f32, canvas_width.to_f32())),
+    }
+    let active_clip_id: Option<str> = match active_word_index {
+        .Some(_) => .Some(anchor_clip.id.clone()),
+        .None => .None,
+    }
+
+    EvaluatedCaptionLayer {
+        track_id: track_id.clone(),
+        active_clip_id: move active_clip_id,
+        active_word_index,
+        full_text: move full_text,
+        language: transcript.language.clone(),
+        mode: style.mode,
+        font_family: style.font_family.clone(),
+        font_size,
+        alignment: style.alignment,
+        max_width,
+        base_color: style.base_color,
+        active_color: style.active_color,
+        spoken_color: style.spoken_color,
+        background_pill: style.background_pill,
+        outline: style.outline,
+        shadow: style.shadow,
+        words: move words,
+        transform: anchor_clip.transform,
+        opacity: anchor_clip.opacity,
+    }
+}
+
+priv fn eval_timed_clip_visual_source(
+    project: Project,
+    track_id: str,
+    kind: TrackKind,
+    clip: Clip,
+    t: zonda.time.Ticks,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> EvaluatedVisualSource fails { DocError } {
+    let offset = try { t.checked_sub(clip.timeline_in)? } catch { te => fail .Time(te) }
+    let scaled_offset = try {
+        offset.checked_mul_rational(clip.playback_rate)?
+    } catch {
+        te => fail .Time(te),
+    }
+    let source_time = try {
+        clip.source_in.checked_add(scaled_offset)?
+    } catch {
+        te => fail .Time(te),
+    }
+
+    match kind {
+        .Video => {
+            let .Some(media) = project.media.get_view(clip.media_id) else {
+                fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() }
+            }
+            .Video(EvaluatedVideoLayer {
+                track_id: track_id.clone(),
+                clip_id: clip.id.clone(),
+                media_id: media.id.clone(),
+                storage: media.storage,
+                asset_path: media.asset_path.clone(),
+                source_time,
+                source_width: media.width,
+                source_height: media.height,
+                transform: clip.transform,
+                opacity: clip.opacity,
+            })
+        },
+        .Overlay => {
+            let .Some(media) = project.media.get_view(clip.media_id) else {
+                fail .MissingReference { kind: "smart_media", id: clip.media_id.clone() }
+            }
+            .Image(EvaluatedImageLayer {
+                layer_id: clip.id.clone(),
+                media_id: media.id.clone(),
+                asset_path: media.asset_path.clone(),
+                source_width: media.width,
+                source_height: media.height,
+                transform: clip.transform,
+                opacity: clip.opacity,
+            })
+        },
+        .Caption => {
+            let .Some(transcript) = project.transcripts.get_view(clip.media_id) else {
+                fail .MissingReference { kind: "transcript", id: clip.media_id.clone() }
+            }
+            let font_size = clamp_f32(canvas_height.to_f32() * 0.045f32, MIN_FONT_SIZE, MAX_FONT_SIZE)
+            let max_width = clamp_f32(canvas_width.to_f32() * 0.90f32, 1.0f32, canvas_width.to_f32())
+            .Text(EvaluatedTextLayer {
+                layer_id: clip.id.clone(),
+                text: clip.name.clone(),
+                language: transcript.language.clone(),
+                style: TextStyle {
+                    font_family: "Liberation Sans",
+                    font_size,
+                    font_weight: 700,
+                    color: ColorRgba.from_u8(255, 255, 255, 255),
+                    alignment: .Center,
+                    max_width: .Some(max_width),
+                },
+                transform: clip.transform,
+                opacity: clip.opacity,
+            })
+        },
+    }
+}
+
+priv fn find_track_idx_opt(tracks: Vec<Track>, track_id: str) -> Option<u64> {
+    for i in 0..tracks.len() {
+        if tracks[i].id == track_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_clip_idx_opt(clips: Vec<Clip>, clip_id: str) -> Option<u64> {
+    for i in 0..clips.len() {
+        if clips[i].id == clip_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_transition_visual_kind(kind: TrackKind) -> bool {
+    match kind {
+        .Video | .Overlay => true,
+        .Caption => false,
+    }
+}
+
+priv fn resolve_color_variable_str(
+    project: Project,
+    var_id: str,
+) -> ColorRgba fails { DocError } {
+    let .Some(variable) = project.variables.get_view(var_id) else {
+        fail .MissingReference { kind: "variable", id: var_id.clone() }
+    }
+    match variable.value {
+        .Color(color) => color,
+        other => fail .VariableTypeMismatch {
+            variable_id: var_id.clone(),
+            expected: .Color,
+            actual: other.value_type(),
+        },
+    }
+}

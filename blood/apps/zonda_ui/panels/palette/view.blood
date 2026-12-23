@@ -1,0 +1,243 @@
+/// Command Palette overlay view (U16).
+///
+/// Exact Direction C visual & structural port of `crates/zonda-ui/src/palette_view.rs`:
+/// a square 580pt `role="dialog"` centered at `pt(72.0)` on a click-to-close modal scrim backdrop,
+/// with a plain search `field`, a 7-slot results list (`palette-item-{0..6}`), shortcut keycaps,
+/// and a footer with navigation hints and localized match count.
+namespace zonda_ui.panels.palette
+
+pub const PALETTE_DIALOG_W: f32 = 580.0
+pub const MAX_VISIBLE_PALETTE_ITEMS: u64 = 7
+
+/// Stable `ui.Id` of the Command Palette search input inside `frame.blood`'s `"window" -> "palette"` scope.
+pub fn input_id() -> ui.Id {
+    ui.key("window")
+        .child("palette")
+        .child("command-palette-backdrop")
+        .child("center")
+        .child("command-palette-dialog")
+        .child("command-palette-search-row")
+        .child("command-palette-input")
+}
+
+/// Renders the Command Palette overlay.
+pub fn view(mut v: ui.View<Msg>, s: State, desk: zonda_ui.Desk) {
+    let t = desk.theme
+    let dialog_label = desk.say("palette-dialog-label")
+    let placeholder = desk.say("palette-search-placeholder")
+    let no_results = desk.say("palette-no-results")
+    let footer_hints = desk.say("palette-footer-hints")
+    let disabled_badge = desk.say("palette-disabled-badge")
+
+    let matches: Vec<PaletteMatch> = if s.palette.is_open() {
+        [m.clone() for m in s.palette.filtered()]
+    } else {
+        filter_palette_items(build_items(s, desk).view_of(), "")
+    }
+    let selected: u64 = if s.palette.is_open() { s.palette.selected_index() } else { 0u64 }
+    let query = if s.palette.is_open() { s.palette.query() } else { "" }
+
+    let count_args = zonda.i18n.Args.new()
+    count_args.number("count", matches.len().cast_signed())
+    let results_count = desk.say_with("palette-results-count", count_args)
+
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(t.scrim)
+    })
+    v.stack("command-palette-backdrop", ui.Box { w: .Fill, h: .Fill, style: scrim_st }) { mut v =>
+        probe.name(mut v, "command-palette-backdrop")
+        v.key(.Escape, ui.Mods {}, Msg.Close)
+        v.key(.Down, ui.Mods {}, Msg.MoveDown)
+        v.key(.Up, ui.Mods {}, Msg.MoveUp)
+        v.key(.Enter, ui.Mods {}, Msg.ConfirmSelected)
+
+        // Click outside the 580pt dialog dismisses the palette without entering Tab order.
+        let catch_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("scrim-click", ui.Box { w: .Fill, h: .Fill, style: catch_st })
+        v.decorative()
+        v.on_input { move ev =>
+            match ev.kind {
+                .Down { button: .Left, clicks: _ } => .Send(Msg.Close)
+                _ => .Pass
+            }
+        }
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { pad: ui.Insets { top: 72.0 } }) }) { mut v =>
+            let dialog_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(t.bg_surface)
+                radius: kit.RADIUS_SQUARE
+                corners: .Sharp
+            })
+            v.col("command-palette-dialog", ui.Box { w: .Fixed { pt: PALETTE_DIALOG_W }, h: .Hug, style: dialog_st }) { mut v =>
+                let dlg = v.scope_id()
+                v.describe_dialog()
+                probe.name_id(mut v, dlg, "command-palette-dialog")
+                probe.note_id(mut v, dlg, .Label, dialog_label)
+
+                search_row(mut v, query, placeholder, t)
+                results_list(mut v, matches.view_of(), selected, no_results, disabled_badge, t)
+                footer_row(mut v, footer_hints, results_count, t)
+            }
+        }
+    }
+}
+
+priv fn search_row(mut v: ui.View<Msg>, query: str, placeholder: str, t: kit.Theme) {
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg_input)
+        pad: ui.Insets.xy(16.0, 0.0)
+    })
+    v.row("command-palette-search-row", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, style: row_st }) { mut v =>
+        probe.name(mut v, "command-palette-search-row")
+        let field_st = v.style(ui.Style {
+            font: kit.sans(12.5, ui.FACE_REGULAR)
+            bg: .Some(t.bg_input)
+            hover_bg: .Some(t.bg_input)
+            pressed_bg: .Some(t.bg_input)
+            border_w: 0.0
+            border: .None
+            color: .Some(if query == "" { t.text_muted } else { t.text_primary })
+            caret_ink: .Some(t.accent_amber)
+            corners: .Sharp
+            pad: ui.Insets.xy(0.0, 10.0)
+        })
+        v.field("command-palette-input", placeholder, query, ui.FieldSpec { w: .Fill, h: .Fill, style: field_st }) { move text =>
+            Msg.QueryChanged(move text)
+        }
+        probe.name(mut v, "command-palette-input")
+        v.on_key(.Escape, ui.Mods {}, Msg.Close)
+        v.on_key(.Down, ui.Mods {}, Msg.MoveDown)
+        v.on_key(.Up, ui.Mods {}, Msg.MoveUp)
+        v.on_key(.Enter, ui.Mods {}, Msg.ConfirmSelected)
+        zonda_ui.keep_undo_keys(mut v, Msg.Nothing)
+    }
+}
+
+priv fn results_list(
+    mut v: ui.View<Msg>,
+    matches: [PaletteMatch],
+    selected: u64,
+    no_results: str,
+    disabled_badge: str,
+    t: kit.Theme,
+) {
+    v.col("command-palette-results", ui.Box { w: .Fill, h: .Hug, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 4.0) }) }) { mut v =>
+        probe.name(mut v, "command-palette-results")
+        if matches.len() == 0 {
+            v.row("command-palette-empty", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, justify: .Center }) { mut v =>
+                probe.name(mut v, "command-palette-empty")
+                let empty_st = v.style(ui.Style { font: kit.sans(12.0, ui.FACE_REGULAR), color: .Some(t.text_muted) })
+                v.text("label", no_results, empty_st)
+            }
+            return
+        }
+
+        let total = matches.len()
+        let window_start: u64 = if total <= MAX_VISIBLE_PALETTE_ITEMS || selected < MAX_VISIBLE_PALETTE_ITEMS {
+            0u64
+        } else {
+            selected + 1 - MAX_VISIBLE_PALETTE_ITEMS
+        }
+        let window_end = std.num.min(window_start + MAX_VISIBLE_PALETTE_ITEMS, total)
+
+        for slot_idx in 0u64..(window_end - window_start) {
+            let item_idx = window_start + slot_idx
+            result_row(mut v, slot_idx, item_idx, matches[item_idx].item, item_idx == selected, disabled_badge, t)
+        }
+    }
+}
+
+priv fn result_row(
+    mut v: ui.View<Msg>,
+    slot_idx: u64,
+    item_idx: u64,
+    item: PaletteItem,
+    is_selected: bool,
+    disabled_badge: str,
+    t: kit.Theme,
+) {
+    let bg = if is_selected { t.bg_surface_raised } else { t.bg_surface }
+    let row_st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(t.bg_surface_hover)
+        pressed_bg: .Some(bg)
+        corners: .Sharp
+        pad: ui.Insets { left: 6.0, right: 14.0, top: 0.0, bottom: 0.0 }
+    })
+    v.row("palette-item-$slot_idx", ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, gap: 8.0, align: .Center, justify: .SpaceBetween, style: row_st }) { mut v =>
+        v.on_click(Msg.ClickItem(item_idx))
+        probe.name(mut v, "palette-item-$slot_idx")
+        probe.note(mut v, .Role, "option")
+        probe.note(mut v, .Label, item.title)
+        v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+
+        // Left group: hidden bar + 72pt category + 312pt title/subtitle column.
+        v.row("palette-item-left-$slot_idx", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            probe.name(mut v, "palette-item-left-$slot_idx")
+            v.rect("palette-item-bar-$slot_idx", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } })
+            probe.name(mut v, "palette-item-bar-$slot_idx")
+            v.decorative()
+
+            v.row("palette-item-cat-$slot_idx", ui.Box { w: .Fixed { pt: 72.0 }, h: .Hug, align: .Center }) { mut v =>
+                probe.name(mut v, "palette-item-cat-$slot_idx")
+                zonda_ui.line(mut v, "cat", item.category, kit.sans(11.0, ui.FACE_MEDIUM), t.text_muted, 72.0)
+            }
+
+            let title_color = if !item.enabled {
+                t.text_muted
+            } else if is_selected {
+                t.text_primary
+            } else {
+                t.text_secondary
+            }
+            v.col("palette-item-labels-$slot_idx", ui.Box { w: .Fixed { pt: 312.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+                probe.name(mut v, "palette-item-labels-$slot_idx")
+                zonda_ui.line(mut v, "title", item.title, kit.sans(12.5, if is_selected { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }), title_color, 312.0)
+                if item.subtitle is .Some(sub) {
+                    zonda_ui.line(mut v, "subtitle", sub, kit.mono_tabular(10.5), t.text_muted, 312.0)
+                }
+            }
+        }
+
+        // Right slot: disabled badge, ghost shortcut keycaps, or 1x1 hidden spacer.
+        if !item.enabled {
+            v.row("palette-item-disabled-$slot_idx", ui.Box { w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                probe.name(mut v, "palette-item-disabled-$slot_idx")
+                let font = kit.sans(11.0, ui.FACE_MEDIUM)
+                let look = v.style(ui.Style { font, color: .Some(t.text_muted) })
+                zonda_ui.unbroken(mut v, "badge", disabled_badge, font, look)
+            }
+        } else if item.shortcut is .Some(sc) {
+            let caps = shortcut_keycaps(sc)
+            v.row("palette-item-shortcut-$slot_idx", ui.Box { w: .Hug, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                probe.name(mut v, "palette-item-shortcut-$slot_idx")
+                let font = kit.mono_tabular(10.5)
+                let cap_st = v.style(ui.Style { font, color: .Some(t.text_muted), pad: ui.Insets.xy(3.0, 1.0) })
+                for ci in 0u64..caps.len() {
+                    zonda_ui.unbroken(mut v, "cap-$ci", caps[ci], font, cap_st)
+                }
+            }
+        } else {
+            v.rect("palette-item-spacer-$slot_idx", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 1.0 } })
+            probe.name(mut v, "palette-item-spacer-$slot_idx")
+            v.decorative()
+        }
+    }
+}
+
+priv fn footer_row(mut v: ui.View<Msg>, footer_hints: str, results_count: str, t: kit.Theme) {
+    v.col("command-palette-footer", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 } }) { mut v =>
+        probe.name(mut v, "command-palette-footer")
+        zonda_ui.hairline(mut v, "line", t)
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .SpaceBetween, style: v.style(ui.Style { pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
+            zonda_ui.line(mut v, "hints", footer_hints, kit.sans(11.0, ui.FACE_REGULAR), t.text_muted, 360.0)
+            let count_font = kit.sans(11.0, ui.FACE_MEDIUM)
+            let count_st = v.style(ui.Style { font: count_font, color: .Some(t.text_secondary) })
+            zonda_ui.unbroken(mut v, "count", results_count, count_font, count_st)
+        }
+    }
+}
