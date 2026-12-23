@@ -1,0 +1,502 @@
+// Comparison generators for `doc.eval_timed` and `doc.eval_audio_plan` (Phase 2 Ticket D8).
+//
+// Exercises timed composition evaluation (`eval`, `eval_deliverable_at`) across Video, Overlay,
+// Caption (unstyled + Karaoke/WordHighlight/Pop styled + per-clip overrides + short/long gaps +
+// UTF-8 words), TimedShapeLayer (with Color variable bindings), AudioTrack/AudioClip (gains,
+// mute, playback rates), clip filters (chained/disabled), and clip-to-clip transitions (both
+// track orders, stale/disabled/hidden-track transitions), plus `eval_audio_plan` and every
+// `DocError` kind reachable from pure timed/audio evaluation.
+namespace zonda.compare
+
+const ET_SHA: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+const ET_MS: i64 = 705_600
+const ET_WGSL_FILTER: str = "fn fs_filter() {}"
+const ET_WGSL_FILTER_SHA: str = "eafac0ee97ad677d3c5e8f93c90ad3fe313574a7a46b1fb36a02b5d322846225"
+const ET_WGSL_TR: str = "fn fs_transition() {}"
+const ET_WGSL_TR_SHA: str = "92ef3e99e3ff1b0a5e8c78fd5aa0222f89f1b43b11b3b7c86f4c763a02a5b661"
+
+priv fn doc_eval_timed_ops() -> Vec<Op> {
+    [
+        Op { name: "doc.eval_timed", ported: true, cases: 5000, least_ok: 40 },
+        Op { name: "doc.eval_audio_plan", ported: true, cases: 5000, least_ok: 40 },
+    ]
+}
+
+priv fn generate_doc_eval_timed(op: str, mut r: std.rand.Rng) -> str {
+    match op {
+        "doc.eval_timed" => et_generate_timed_case(mut r),
+        "doc.eval_audio_plan" => et_generate_audio_plan_case(mut r),
+        _ => "{}",
+    }
+}
+
+priv fn et_wrap_timed(project_json: str, mode: str, id: str, t: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project", project_json)
+    w.field_str("mode", mode)
+    w.field_str("id", id)
+    w.field_i64("t", t)
+    w.end_object()
+    w.finish()
+}
+
+priv fn et_wrap_audio(project_json: str, id: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("project", project_json)
+    w.field_str("id", id)
+    w.end_object()
+    w.finish()
+}
+
+priv fn et_generate_timed_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 580 {
+        et_valid_timed_case(mut r)
+    } else if roll < 680 {
+        et_missing_ref_timed_case(mut r)
+    } else if roll < 790 {
+        et_invalid_field_timed_case(mut r)
+    } else if roll < 835 {
+        et_type_mismatch_timed_case(mut r)
+    } else if roll < 865 {
+        et_unsupported_target_case(mut r, false)
+    } else if roll < 890 {
+        et_invalid_project_name_case(mut r, false)
+    } else if roll < 915 {
+        et_path_traversal_case(mut r, false)
+    } else if roll < 935 {
+        et_text_too_long_case(mut r, false)
+    } else if roll < 950 {
+        et_var_string_too_long_case(mut r, false)
+    } else if roll < 965 {
+        et_bad_schema_version_case(mut r, false)
+    } else if roll < 975 {
+        et_nesting_too_deep_case(mut r, false)
+    } else if roll < 983 {
+        et_wgsl_too_large_case(mut r, false)
+    } else if roll < 990 {
+        et_time_error_case(mut r, false)
+    } else {
+        et_malformed_json_case(mut r, false)
+    }
+}
+
+priv fn et_generate_audio_plan_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 580 {
+        et_valid_audio_plan_case(mut r)
+    } else if roll < 680 {
+        et_missing_ref_audio_case(mut r)
+    } else if roll < 800 {
+        et_invalid_field_audio_case(mut r)
+    } else if roll < 840 {
+        et_type_mismatch_audio_case(mut r)
+    } else if roll < 865 {
+        et_unsupported_target_case(mut r, true)
+    } else if roll < 890 {
+        et_invalid_project_name_case(mut r, true)
+    } else if roll < 915 {
+        et_path_traversal_case(mut r, true)
+    } else if roll < 935 {
+        et_text_too_long_case(mut r, true)
+    } else if roll < 950 {
+        et_var_string_too_long_case(mut r, true)
+    } else if roll < 965 {
+        et_bad_schema_version_case(mut r, true)
+    } else if roll < 975 {
+        et_nesting_too_deep_case(mut r, true)
+    } else if roll < 983 {
+        et_wgsl_too_large_case(mut r, true)
+    } else if roll < 990 {
+        et_time_error_case(mut r, true)
+    } else {
+        et_malformed_json_case(mut r, true)
+    }
+}
+
+priv fn et_pick_rate(mut r: std.rand.Rng) -> str {
+    match r.below(4) {
+        0 => "{\"num\":1,\"den\":1}",
+        1 => "{\"num\":2,\"den\":1}",
+        2 => "{\"num\":1,\"den\":2}",
+        _ => "{\"num\":3,\"den\":2}",
+    }
+}
+
+priv fn et_pick_tick(mut r: std.rand.Rng, edges: Vec<i64>) -> i64 {
+    let roll = r.below(10)
+    if roll < 7 && !edges.is_empty() {
+        let base = edges[r.below(edges.len())]
+        let delta: i64 = match r.below(5) {
+            0 => -1,
+            1 => 0,
+            2 => 1,
+            3 => 17,
+            _ => -17,
+        }
+        let candidate = base + delta
+        if candidate < 0 { 0 } else { candidate }
+    } else {
+        (r.below(3500)).to_i64() * ET_MS + (r.below(1000)).to_i64()
+    }
+}
+
+priv fn et_caption_style_json(mut r: std.rand.Rng) -> str {
+    let mode = ep_pick(["karaoke", "word_highlight", "pop"], mut r)
+    let easing = ep_pick(["linear", "ease_out_cubic", "ease_out_back", "spring_pop"], mut r)
+    let align = ep_pick(["start", "center", "end", "left", "right"], mut r)
+    let max_words = ep_pick(["1", "2", "3", "4"], mut r)
+    let peak_at = ep_pick(["0.25", "0.5", "1.0"], mut r)
+    let font_size_part = if r.below(2) == 0 { ",\"font_size\":26.0" } else { "" }
+    let max_width_part = if r.below(2) == 0 { ",\"max_width\":300.0" } else { "" }
+    let max_gap_part = match r.below(3) {
+        0 => ",\"max_gap_ticks\":${150 * ET_MS}",
+        1 => ",\"max_gap_ticks\":${500 * ET_MS}",
+        _ => "",
+    }
+    let pill_part = match r.below(3) {
+        0 => ",\"background_pill\":{\"scope\":\"phrase\",\"color\":{\"r\":0.1,\"g\":0.1,\"b\":0.2,\"a\":0.8},\"padding_x\":8.0,\"padding_y\":4.0,\"corner_radius\":6.0}",
+        1 => ",\"background_pill\":{\"scope\":\"active_word\",\"color\":{\"r\":0.9,\"g\":0.2,\"b\":0.2,\"a\":0.9},\"padding_x\":6.0,\"padding_y\":3.0,\"corner_radius\":4.0}",
+        _ => "",
+    }
+    let outline_part = if r.below(2) == 0 {
+        ",\"outline\":{\"color\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"width_px\":2.0}"
+    } else {
+        ""
+    }
+    let shadow_part = if r.below(2) == 0 {
+        ",\"shadow\":{\"color\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":0.7},\"offset_x\":1.0,\"offset_y\":2.0,\"blur_px\":2.0}"
+    } else {
+        ""
+    }
+    "{\"mode\":\"$mode\",\"font_family\":\"Liberation Sans\"$font_size_part,\"font_weight\":700,\"active_font_weight\":700,\"alignment\":\"$align\"$max_width_part,\"max_words_per_line\":$max_words$max_gap_part,\"base_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"active_color\":{\"r\":1.0,\"g\":0.8,\"b\":0.1,\"a\":1.0},\"spoken_color\":{\"r\":0.8,\"g\":0.9,\"b\":1.0,\"a\":1.0},\"scale_curve\":{\"base_scale\":1.0,\"peak_scale\":1.25,\"settle_scale\":1.1,\"peak_at\":$peak_at,\"easing\":\"$easing\"}$pill_part$outline_part$shadow_part}"
+}
+
+priv fn et_valid_timed_case(mut r: std.rand.Rng) -> str {
+    let dur = 3_000i64 * ET_MS
+    let edges: Vec<i64> = [
+        0,
+        250 * ET_MS,
+        300 * ET_MS,
+        450 * ET_MS,
+        500 * ET_MS,
+        750 * ET_MS,
+        1_000 * ET_MS,
+        1_100 * ET_MS,
+        1_500 * ET_MS,
+        1_800 * ET_MS,
+        2_000 * ET_MS,
+        2_400 * ET_MS,
+        dur,
+    ]
+
+    let v1_vis = r.below(5) != 0
+    let o1_vis = r.below(5) != 0
+    let o2_vis = r.below(5) != 0
+    let cap_vis = r.below(5) != 0
+    let rate_v1 = et_pick_rate(mut r)
+    let rate_v2 = et_pick_rate(mut r)
+    let tr_v1 = ep_transform_json(mut r)
+    let tr_o1 = ep_transform_json(mut r)
+    let tr_o2 = ep_transform_json(mut r)
+    let bg = ep_color_json(mut r)
+    let v_storage = if r.below(3) == 0 { "path_reference" } else { "copied_asset" }
+    let v_path = if v_storage == "path_reference" { "/opt/media/v1.mp4" } else { "assets/v1.mp4" }
+
+    let media_json = "\"m-vid\":{\"id\":\"m-vid\",\"kind\":\"video\",\"storage\":\"$v_storage\",\"asset_path\":\"$v_path\",\"sha256\":\"$ET_SHA\",\"size_bytes\":2048,\"width\":320,\"height\":180,\"duration\":${10_000 * ET_MS}},\"m-img-a\":{\"id\":\"m-img-a\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.png\",\"sha256\":\"$ET_SHA\",\"size_bytes\":256,\"width\":128,\"height\":96},\"m-img-b\":{\"id\":\"m-img-b\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/b.png\",\"sha256\":\"$ET_SHA\",\"size_bytes\":256,\"width\":128,\"height\":96},\"m-aud\":{\"id\":\"m-aud\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.wav\",\"sha256\":\"$ET_SHA\",\"size_bytes\":4096,\"width\":0,\"height\":0}"
+
+    let tx_json = "\"tx-1\":{\"id\":\"tx-1\",\"language\":\"es\",\"asset_path\":\"assets/transcripts/tx-1.json\",\"sha256\":\"$ET_SHA\",\"size_bytes\":256,\"word_count\":4,\"duration\":${2_400 * ET_MS}},\"tx-2\":{\"id\":\"tx-2\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tx-2.json\",\"sha256\":\"$ET_SHA\",\"size_bytes\":128,\"word_count\":1,\"duration\":${400 * ET_MS}}"
+
+    let fill_col = ep_color_json(mut r)
+    let stroke_col = ep_color_json(mut r)
+    let vars_json = "\"c.fill\":{\"id\":\"c.fill\",\"value\":{\"type\":\"color\",\"value\":$fill_col}},\"c.stroke\":{\"id\":\"c.stroke\",\"value\":{\"type\":\"color\",\"value\":$stroke_col}}"
+
+    // Deliberately list caption clips out of timeline order to exercise deterministic sorting!
+    let cap_clips = "[{\"id\":\"cap-2\",\"name\":\"español!\",\"media_id\":\"tx-1\",\"timeline_in\":${750 * ET_MS},\"duration\":${350 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":160.0,\"y\":140.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"cap-0\",\"name\":\"¡Diseño\",\"media_id\":\"tx-1\",\"timeline_in\":0,\"duration\":${300 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":160.0,\"y\":140.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"cap-1\",\"name\":\"rápido\",\"media_id\":\"tx-1\",\"timeline_in\":${450 * ET_MS},\"duration\":${300 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.9,\"transform\":{\"x\":160.0,\"y\":140.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"cap-3\",\"name\":\"¿Quién?\",\"media_id\":\"tx-1\",\"timeline_in\":${1_800 * ET_MS},\"duration\":${400 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":160.0,\"y\":140.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"cap-4\",\"name\":\"Next\",\"media_id\":\"tx-2\",\"timeline_in\":${2_400 * ET_MS},\"duration\":${400 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":160.0,\"y\":140.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]"
+
+    let tr_v = "{\"id\":\"tr-v\",\"name\":\"Video\",\"kind\":\"video\",\"visible\":$v1_vis,\"clips\":[{\"id\":\"vc-1\",\"name\":\"V1\",\"media_id\":\"m-vid\",\"timeline_in\":0,\"duration\":${1_000 * ET_MS},\"source_in\":${250 * ET_MS},\"playback_rate\":$rate_v1,\"opacity\":1.0,\"transform\":$tr_v1},{\"id\":\"vc-2\",\"name\":\"V2\",\"media_id\":\"m-vid\",\"timeline_in\":${1_500 * ET_MS},\"duration\":${1_000 * ET_MS},\"source_in\":0,\"playback_rate\":$rate_v2,\"opacity\":0.85,\"transform\":$tr_v1}]}"
+    let tr_oa = "{\"id\":\"tr-oa\",\"name\":\"Overlay A\",\"kind\":\"overlay\",\"visible\":$o1_vis,\"clips\":[{\"id\":\"oc-a\",\"name\":\"A\",\"media_id\":\"m-img-a\",\"timeline_in\":0,\"duration\":${1_500 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":$tr_o1}]}"
+    let tr_ob = "{\"id\":\"tr-ob\",\"name\":\"Overlay B\",\"kind\":\"overlay\",\"visible\":$o2_vis,\"clips\":[{\"id\":\"oc-b\",\"name\":\"B\",\"media_id\":\"m-img-b\",\"timeline_in\":${500 * ET_MS},\"duration\":${1_500 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":0.9,\"transform\":$tr_o2}]}"
+    let tr_cap = "{\"id\":\"tr-cap\",\"name\":\"Captions\",\"kind\":\"caption\",\"visible\":$cap_vis,\"clips\":$cap_clips}"
+
+    // Timed shapes (visible + hidden, with/without stroke and color variables).
+    let shp_stroke = r.below(2) == 0
+    let shp_geom = ep_shape_content_json(mut r, shp_stroke)
+    // `ep_shape_content_json` includes `"kind":"shape",` which TimedShapeLayer.shape does not have;
+    // build a clean ShapeLayer object directly.
+    let _ = shp_geom
+    let stroke_part = if shp_stroke { ",\"stroke\":{\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"width\":2.0}" } else { "" }
+    let fv_part = if r.below(2) == 0 { ",\"fill_variable\":\"c.fill\"" } else { "" }
+    let sv_part = if r.below(2) == 0 { ",\"stroke_variable\":\"c.stroke\"" } else { "" }
+    let shapes_json = "\"ct\":[{\"id\":\"ts-1\",\"name\":\"Bar\",\"timeline_in\":${250 * ET_MS},\"duration\":${1_500 * ET_MS},\"visible\":true,\"locked\":false,\"opacity\":0.8,\"transform\":$tr_o1,\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":120.0,\"height\":24.0,\"corner_radius\":4.0},\"fill\":{\"kind\":\"solid\",\"r\":0.2,\"g\":0.4,\"b\":0.8,\"a\":1.0}$stroke_part}$fv_part$sv_part},{\"id\":\"ts-hid\",\"name\":\"Hidden\",\"timeline_in\":0,\"duration\":$dur,\"visible\":false,\"locked\":false,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"shape\":{\"geometry\":{\"primitive\":\"ellipse\",\"width\":20.0,\"height\":20.0},\"fill\":{\"kind\":\"none\"}}}]"
+
+    // Audio tracks (unmuted + muted track + muted clip + varying playback rates and gains).
+    let a_rate = et_pick_rate(mut r)
+    let t_gain = ep_pick(["0.0", "0.5", "0.8", "1.0", "2.0"], mut r)
+    let c_gain = ep_pick(["0.0", "0.5", "1.0", "1.5", "3.0"], mut r)
+    let a_muted = if r.below(4) == 0 { "true" } else { "false" }
+    let audio_json = "\"ct\":[{\"id\":\"at-1\",\"name\":\"Voice\",\"gain\":$t_gain,\"muted\":$a_muted,\"clips\":[{\"id\":\"ac-1\",\"name\":\"A1\",\"media_id\":\"m-aud\",\"timeline_in\":0,\"duration\":${1_500 * ET_MS},\"source_in\":${250 * ET_MS},\"playback_rate\":$a_rate,\"gain\":$c_gain,\"muted\":false},{\"id\":\"ac-m\",\"name\":\"Muted\",\"media_id\":\"m-aud\",\"timeline_in\":${1_500 * ET_MS},\"duration\":${500 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":true}]},{\"id\":\"at-2\",\"name\":\"Bed\",\"gain\":0.5,\"muted\":false,\"clips\":[{\"id\":\"ac-2\",\"name\":\"A2\",\"media_id\":\"m-vid\",\"timeline_in\":${500 * ET_MS},\"duration\":${2_000 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":2,\"den\":1},\"gain\":1.25,\"muted\":false}]}]"
+
+    // Extensions: caption styles + shader effects (filters + transitions in both track directions).
+    let ext_parts: Vec<str> = []
+    let cap_mode = r.below(4)
+    if cap_mode == 1 {
+        let st = et_caption_style_json(mut r)
+        ext_parts.push("\"zonda.caption_styles\":{\"schema_version\":1,\"tracks\":{\"ct\":{\"tr-cap\":{\"track_style\":{\"preset_id\":\"p1\",\"style\":$st}}}}}")
+    } else if cap_mode == 2 {
+        // Clip-level override only on cap-1 and cap-2, leaving cap-0/cap-3/cap-4 unstyled!
+        let st1 = et_caption_style_json(mut r)
+        let st2 = et_caption_style_json(mut r)
+        ext_parts.push("\"zonda.caption_styles\":{\"schema_version\":1,\"tracks\":{\"ct\":{\"tr-cap\":{\"clip_styles\":{\"cap-1\":{\"style\":$st1},\"cap-2\":{\"style\":$st2}}}}}}")
+    } else if cap_mode == 3 {
+        // Track style + clip override on cap-1 (forces phrase break on style change!).
+        let st1 = et_caption_style_json(mut r)
+        let st2 = et_caption_style_json(mut r)
+        ext_parts.push("\"zonda.caption_styles\":{\"schema_version\":1,\"tracks\":{\"ct\":{\"tr-cap\":{\"track_style\":{\"style\":$st1},\"clip_styles\":{\"cap-1\":{\"style\":$st2}}}}}}")
+    }
+
+    let fx_mode = r.below(4)
+    if fx_mode > 0 {
+        let tr_enabled = if fx_mode == 3 { "false" } else { "true" }
+        // Alternate transition direction: `tr-oa -> tr-ob` (to_idx > from_idx) vs `tr-ob -> tr-oa` (from_idx > to_idx).
+        let (f_tr, f_cl, t_tr, t_cl) = if r.below(2) == 0 {
+            ("tr-oa", "oc-a", "tr-ob", "oc-b")
+        } else {
+            ("tr-ob", "oc-b", "tr-oa", "oc-a")
+        }
+        // Also optionally include a stale non-overlapping transition (vc-1 vs vc-2 don't overlap)!
+        let extra_stale = if r.below(3) == 0 {
+            ",{\"id\":\"tr-stale\",\"from_track_id\":\"tr-v\",\"from_clip_id\":\"vc-1\",\"to_track_id\":\"tr-v\",\"to_clip_id\":\"vc-2\",\"shader_id\":\"sh-tr\",\"enabled\":true}"
+        } else {
+            ""
+        }
+        ext_parts.push("\"zonda.shader_effects\":{\"schema_version\":1,\"shaders\":{\"sh-f\":{\"id\":\"sh-f\",\"name\":\"F\",\"kind\":\"filter\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"$ET_WGSL_FILTER\"},\"sha256\":\"$ET_WGSL_FILTER_SHA\",\"params\":[{\"name\":\"gain\",\"slot\":0,\"component\":0,\"default\":{\"type\":\"float\",\"value\":1.0},\"min\":0.0,\"max\":4.0}]},\"sh-file\":{\"id\":\"sh-file\",\"name\":\"File\",\"kind\":\"filter\",\"source\":{\"storage\":\"asset_file\",\"path\":\"assets/f.wgsl\"}},\"sh-tr\":{\"id\":\"sh-tr\",\"name\":\"Tr\",\"kind\":\"transition\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"$ET_WGSL_TR\"},\"params\":[{\"name\":\"soft\",\"slot\":0,\"component\":0,\"default\":{\"type\":\"float\",\"value\":0.1},\"min\":0.0,\"max\":0.5}]}},\"clip_filters\":{\"ct\":{\"tr-oa\":{\"oc-a\":[{\"id\":\"fb-off\",\"shader_id\":\"sh-f\",\"enabled\":false},{\"id\":\"fb-on\",\"shader_id\":\"sh-f\",\"enabled\":true,\"params\":{\"gain\":{\"type\":\"float\",\"value\":1.75}}}]},\"tr-v\":{\"vc-1\":[{\"id\":\"fb-v\",\"shader_id\":\"sh-file\",\"enabled\":true}]}}},\"transitions\":{\"ct\":[{\"id\":\"tr-ab\",\"from_track_id\":\"$f_tr\",\"from_clip_id\":\"$f_cl\",\"to_track_id\":\"$t_tr\",\"to_clip_id\":\"$t_cl\",\"shader_id\":\"sh-tr\",\"enabled\":$tr_enabled,\"params\":{\"soft\":{\"type\":\"float\",\"value\":0.2}}}$extra_stale]}}")
+    }
+
+    let ext_json = std.text.join(ext_parts, ",")
+    let deliv_w: u64 = if r.below(2) == 0 { 640 } else { 320 }
+    let deliv_h: u64 = if r.below(2) == 0 { 360 } else { 180 }
+
+    let project = "{\"schema_version\":1,\"title\":\"Timed Gen\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"media\":{$media_json},\"transcripts\":{$tx_json},\"variables\":{$vars_json},\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"Timed\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":320,\"height\":180,\"background\":$bg,\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$dur,\"tracks\":[$tr_v,$tr_oa,$tr_ob,$tr_cap]}}}},\"audio_tracks\":{$audio_json},\"timed_shapes\":{$shapes_json},\"deliverables\":{\"dt\":{\"id\":\"dt\",\"name\":\"Out\",\"composition_id\":\"ct\",\"format\":\"mp4\",\"width\":$deliv_w,\"height\":$deliv_h}},\"ext\":{$ext_json}}"
+
+    let t = et_pick_tick(mut r, edges)
+    if r.below(3) == 0 {
+        et_wrap_timed(project, "eval_deliverable_at", "dt", t)
+    } else {
+        et_wrap_timed(project, "eval", "ct", t)
+    }
+}
+
+priv fn et_valid_audio_plan_case(mut r: std.rand.Rng) -> str {
+    let dur = (1_000i64 + r.below(4_000).to_i64()) * ET_MS
+    let v1_vis = r.below(3) != 0
+    let v2_vis = r.below(2) == 0
+    let v_storage = if r.below(3) == 0 { "path_reference" } else { "copied_asset" }
+    let v_path = if v_storage == "path_reference" { "/opt/media/v.mp4" } else { "assets/v.mp4" }
+    let r1 = et_pick_rate(mut r)
+    let r2 = et_pick_rate(mut r)
+
+    let media_json = "\"mv\":{\"id\":\"mv\",\"kind\":\"video\",\"storage\":\"$v_storage\",\"asset_path\":\"$v_path\",\"sha256\":\"$ET_SHA\",\"size_bytes\":1024,\"width\":128,\"height\":96},\"mi\":{\"id\":\"mi\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/i.png\",\"sha256\":\"$ET_SHA\",\"size_bytes\":128,\"width\":64,\"height\":64},\"ma\":{\"id\":\"ma\",\"kind\":\"audio\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/a.wav\",\"sha256\":\"$ET_SHA\",\"size_bytes\":2048,\"width\":0,\"height\":0}"
+    let tx_json = "\"tx\":{\"id\":\"tx\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tx.json\",\"sha256\":\"$ET_SHA\",\"size_bytes\":64,\"word_count\":1,\"duration\":${500 * ET_MS}}"
+
+    let tracks = "[{\"id\":\"tv1\",\"name\":\"V1\",\"kind\":\"video\",\"visible\":$v1_vis,\"clips\":[{\"id\":\"cv1\",\"name\":\"C1\",\"media_id\":\"mv\",\"timeline_in\":0,\"duration\":${500 * ET_MS},\"source_in\":${100 * ET_MS},\"playback_rate\":$r1,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]},{\"id\":\"tv2\",\"name\":\"V2\",\"kind\":\"video\",\"visible\":$v2_vis,\"clips\":[{\"id\":\"cv2\",\"name\":\"C2\",\"media_id\":\"mv\",\"timeline_in\":${250 * ET_MS},\"duration\":${500 * ET_MS},\"source_in\":0,\"playback_rate\":$r2,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]},{\"id\":\"to1\",\"name\":\"O1\",\"kind\":\"overlay\",\"visible\":true,\"clips\":[{\"id\":\"co1\",\"name\":\"Img\",\"media_id\":\"mi\",\"timeline_in\":0,\"duration\":${500 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]},{\"id\":\"tc1\",\"name\":\"Cap\",\"kind\":\"caption\",\"visible\":true,\"clips\":[{\"id\":\"cc1\",\"name\":\"Hi\",\"media_id\":\"tx\",\"timeline_in\":0,\"duration\":${500 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]"
+
+    let audio_mode = r.below(4)
+    let audio_section = match audio_mode {
+        0 => "",
+        1 => {
+            // Only muted explicit track -> `has_explicit_audio_tracks: true`, 0 explicit spans!
+            "\"audio_tracks\":{\"ct\":[{\"id\":\"at-muted\",\"name\":\"M\",\"gain\":1.0,\"muted\":true,\"clips\":[{\"id\":\"acm\",\"name\":\"CM\",\"media_id\":\"ma\",\"timeline_in\":0,\"duration\":${500 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]},"
+        },
+        _ => {
+            let tg = ep_pick(["0.0", "0.25", "0.8", "1.0", "4.0"], mut r)
+            let cg = ep_pick(["0.0", "0.5", "1.0", "2.0", "4.0"], mut r)
+            let cm = if r.below(3) == 0 { "true" } else { "false" }
+            let ar = et_pick_rate(mut r)
+            "\"audio_tracks\":{\"ct\":[{\"id\":\"at-1\",\"name\":\"A1\",\"gain\":$tg,\"muted\":false,\"clips\":[{\"id\":\"ac-1\",\"name\":\"AC1\",\"media_id\":\"ma\",\"timeline_in\":0,\"duration\":${500 * ET_MS},\"source_in\":${50 * ET_MS},\"playback_rate\":$ar,\"gain\":$cg,\"muted\":$cm},{\"id\":\"ac-2\",\"name\":\"AC2\",\"media_id\":\"mv\",\"timeline_in\":${500 * ET_MS},\"duration\":${400 * ET_MS},\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":0.75,\"muted\":false}]}]},"
+        },
+    }
+
+    let project = "{\"schema_version\":1,\"title\":\"Audio Plan Gen\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"media\":{$media_json},\"transcripts\":{$tx_json},\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"Timed\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":$dur,\"tracks\":$tracks}}}},$audio_section\"ext\":{}}"
+    et_wrap_audio(project, "ct")
+}
+
+priv fn et_base_timed_project(extra: str) -> str {
+    "{\"schema_version\":1,\"title\":\"Base Timed\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",$extra\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":${1_000 * ET_MS},\"tracks\":[]}}}},\"deliverables\":{\"dt\":{\"id\":\"dt\",\"name\":\"DT\",\"composition_id\":\"ct\",\"format\":\"mp4\",\"width\":128,\"height\":96}},\"ext\":{}}"
+}
+
+priv fn et_missing_ref_timed_case(mut r: std.rand.Rng) -> str {
+    match r.below(6) {
+        0 => et_wrap_timed(et_base_timed_project(""), "eval", "missing-comp", 0),
+        1 => et_wrap_timed(et_base_timed_project(""), "eval_deliverable_at", "missing-deliv", 0),
+        2 => {
+            let proj = "{\"schema_version\":1,\"title\":\"NoMedia\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1000,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"C\",\"media_id\":\"ghost\",\"timeline_in\":0,\"duration\":500,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}},\"ext\":{}}"
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+        3 => {
+            let proj = "{\"schema_version\":1,\"title\":\"NoTx\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1000,\"tracks\":[{\"id\":\"t1\",\"name\":\"Cap\",\"kind\":\"caption\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"Hi\",\"media_id\":\"ghost-tx\",\"timeline_in\":0,\"duration\":500,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}},\"ext\":{}}"
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+        4 => {
+            let proj = et_base_timed_project("\"timed_shapes\":{\"ct\":[{\"id\":\"s1\",\"name\":\"S\",\"timeline_in\":0,\"duration\":500,\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":10.0,\"height\":10.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"none\"}},\"fill_variable\":\"c.ghost\"}]},")
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+        _ => {
+            let proj = "{\"schema_version\":1,\"title\":\"NoShader\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1000,\"tracks\":[]}}}},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1,\"clip_filters\":{\"ct\":{\"t1\":{\"c1\":[{\"id\":\"b1\",\"shader_id\":\"ghost-sh\"}]}}}}}}"
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+    }
+}
+
+priv fn et_missing_ref_audio_case(mut r: std.rand.Rng) -> str {
+    match r.below(3) {
+        0 => et_wrap_audio(et_base_timed_project(""), "missing-comp"),
+        1 => {
+            let proj = et_base_timed_project("\"audio_tracks\":{\"ct\":[{\"id\":\"at1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ac1\",\"name\":\"C\",\"media_id\":\"ghost-audio\",\"timeline_in\":0,\"duration\":500,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]},")
+            et_wrap_audio(proj, "ct")
+        },
+        _ => {
+            let proj = et_base_timed_project("\"audio_tracks\":{\"ghost-comp\":[]},")
+            et_wrap_audio(proj, "ct")
+        },
+    }
+}
+
+priv fn et_invalid_field_timed_case(mut r: std.rand.Rng) -> str {
+    match r.below(6) {
+        0 => {
+            let neg_t = match r.below(3) {
+                0 => -1i64,
+                1 => -ET_MS,
+                _ => std.i64.MIN,
+            }
+            et_wrap_timed(et_base_timed_project(""), "eval", "ct", neg_t)
+        },
+        1 => et_wrap_timed(et_base_timed_project(""), "eval_deliverable_at", "dt", -1),
+        2 => {
+            // Overlapping clips on same track.
+            let proj = "{\"schema_version\":1,\"title\":\"Overlap\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"media\":{\"m1\":{\"id\":\"m1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v.mp4\",\"sha256\":\"$ET_SHA\",\"size_bytes\":10,\"width\":64,\"height\":64}},\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":2000,\"tracks\":[{\"id\":\"t1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"c1\",\"name\":\"A\",\"media_id\":\"m1\",\"timeline_in\":0,\"duration\":1000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"c2\",\"name\":\"B\",\"media_id\":\"m1\",\"timeline_in\":500,\"duration\":1000,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}},\"ext\":{}}"
+            et_wrap_timed(proj, "eval", "ct", 500)
+        },
+        3 => {
+            // Bad audio track gain (> MAX_AUDIO_GAIN).
+            let proj = et_base_timed_project("\"audio_tracks\":{\"ct\":[{\"id\":\"at1\",\"name\":\"A\",\"gain\":9.0,\"muted\":false,\"clips\":[]}]},")
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+        4 => {
+            // Bad caption style scale (> 4.0).
+            let proj = "{\"schema_version\":1,\"title\":\"BadCap\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1000,\"tracks\":[]}}}},\"ext\":{\"zonda.caption_styles\":{\"schema_version\":1,\"tracks\":{\"ct\":{\"t1\":{\"track_style\":{\"style\":{\"mode\":\"pop\",\"font_family\":\"Sans\",\"font_weight\":700,\"active_font_weight\":700,\"alignment\":\"center\",\"max_words_per_line\":3,\"base_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"active_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"spoken_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"scale_curve\":{\"base_scale\":1.0,\"peak_scale\":9.0,\"settle_scale\":1.0,\"peak_at\":0.5,\"easing\":\"linear\"}}}}}}}}"
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+        _ => {
+            // Filter shader referenced as transition.
+            let proj = "{\"schema_version\":1,\"title\":\"BadKind\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":1000,\"tracks\":[]}}}},\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1,\"shaders\":{\"f\":{\"id\":\"f\",\"name\":\"F\",\"kind\":\"filter\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"$ET_WGSL_FILTER\"}}},\"transitions\":{\"ct\":[{\"id\":\"tr1\",\"from_track_id\":\"t1\",\"from_clip_id\":\"c1\",\"to_track_id\":\"t2\",\"to_clip_id\":\"c2\",\"shader_id\":\"f\"}]}}}}"
+            et_wrap_timed(proj, "eval", "ct", 0)
+        },
+    }
+}
+
+priv fn et_invalid_field_audio_case(mut r: std.rand.Rng) -> str {
+    match r.below(4) {
+        0 | 1 => et_wrap_audio(ep_minimal_static_project(""), "c1"),
+        2 => {
+            let proj = et_base_timed_project("\"audio_tracks\":{\"ct\":[{\"id\":\"at1\",\"name\":\"A\",\"gain\":-0.5,\"muted\":false,\"clips\":[]}]},")
+            et_wrap_audio(proj, "ct")
+        },
+        _ => {
+            let proj = et_base_timed_project("\"media\":{\"mi\":{\"id\":\"mi\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/i.png\",\"sha256\":\"$ET_SHA\",\"size_bytes\":10,\"width\":16,\"height\":16}},\"audio_tracks\":{\"ct\":[{\"id\":\"at1\",\"name\":\"A\",\"gain\":1.0,\"muted\":false,\"clips\":[{\"id\":\"ac1\",\"name\":\"C\",\"media_id\":\"mi\",\"timeline_in\":0,\"duration\":100,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"gain\":1.0,\"muted\":false}]}]},")
+            et_wrap_audio(proj, "ct")
+        },
+    }
+}
+
+priv fn et_type_mismatch_timed_case(mut r: std.rand.Rng) -> str {
+    let field = if r.below(2) == 0 { "fill_variable" } else { "stroke_variable" }
+    let proj = et_base_timed_project("\"variables\":{\"v1\":{\"id\":\"v1\",\"value\":{\"type\":\"scalar\",\"value\":1.0}}},\"timed_shapes\":{\"ct\":[{\"id\":\"s1\",\"name\":\"S\",\"timeline_in\":0,\"duration\":500,\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":10.0,\"height\":10.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"none\"}},\"$field\":\"v1\"}]},")
+    et_wrap_timed(proj, "eval", "ct", 0)
+}
+
+priv fn et_type_mismatch_audio_case(mut r: std.rand.Rng) -> str {
+    let field = if r.below(2) == 0 { "fill_variable" } else { "stroke_variable" }
+    let proj = et_base_timed_project("\"variables\":{\"v1\":{\"id\":\"v1\",\"value\":{\"type\":\"string\",\"value\":\"red\"}}},\"timed_shapes\":{\"ct\":[{\"id\":\"s1\",\"name\":\"S\",\"timeline_in\":0,\"duration\":500,\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"shape\":{\"geometry\":{\"primitive\":\"rect\",\"width\":10.0,\"height\":10.0,\"corner_radius\":0.0},\"fill\":{\"kind\":\"none\"}},\"$field\":\"v1\"}]},")
+    et_wrap_audio(proj, "ct")
+}
+
+priv fn et_unsupported_target_case(mut _r: std.rand.Rng, is_audio: bool) -> str {
+    let proj = ep_minimal_static_project("\"variables\":{\"v1\":{\"id\":\"v1\",\"value\":{\"type\":\"color\",\"value\":{\"r\":1.0,\"g\":0.0,\"b\":0.0,\"a\":1.0}}}},\"variable_bindings\":[{\"composition_id\":\"c1\",\"page_id\":\"p1\",\"layer_id\":\"l-shp\",\"property\":\"text_color\",\"variable_id\":\"v1\"}],")
+    if is_audio { et_wrap_audio(proj, "c1") } else { et_wrap_timed(proj, "eval", "c1", 0) }
+}
+
+priv fn et_invalid_project_name_case(mut r: std.rand.Rng, is_audio: bool) -> str {
+    let title = if r.below(2) == 0 { "   " } else { "bad\\u0000title" }
+    let proj = "{\"schema_version\":1,\"title\":\"$title\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"ext\":{}}"
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_path_traversal_case(mut _r: std.rand.Rng, is_audio: bool) -> str {
+    let proj = et_base_timed_project("\"media\":{\"m1\":{\"id\":\"m1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/../escape.mp4\",\"sha256\":\"$ET_SHA\",\"size_bytes\":1,\"width\":1,\"height\":1}},")
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_text_too_long_case(mut r: std.rand.Rng, is_audio: bool) -> str {
+    if !is_audio && r.below(2) == 0 {
+        // Trigger TextTooLong specifically inside `build_evaluated_caption_layer`!
+        // 3 words of 22,000 bytes each => 66,002 bytes > MAX_TEXT_LAYER_BYTES (65,536).
+        let chunk = "a".repeat(22_000u64)
+        let proj = "{\"schema_version\":1,\"title\":\"BigCap\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"transcripts\":{\"tx\":{\"id\":\"tx\",\"language\":\"en\",\"asset_path\":\"assets/transcripts/tx.json\",\"sha256\":\"$ET_SHA\",\"size_bytes\":10,\"word_count\":3,\"duration\":300}},\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":128,\"height\":96,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":300,\"tracks\":[{\"id\":\"tc\",\"name\":\"Cap\",\"kind\":\"caption\",\"visible\":true,\"clips\":[{\"id\":\"c0\",\"name\":\"$chunk\",\"media_id\":\"tx\",\"timeline_in\":0,\"duration\":100,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"c1\",\"name\":\"$chunk\",\"media_id\":\"tx\",\"timeline_in\":100,\"duration\":100,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}},{\"id\":\"c2\",\"name\":\"$chunk\",\"media_id\":\"tx\",\"timeline_in\":200,\"duration\":100,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}},\"ext\":{\"zonda.caption_styles\":{\"schema_version\":1,\"tracks\":{\"ct\":{\"tc\":{\"track_style\":{\"style\":{\"mode\":\"karaoke\",\"font_family\":\"Sans\",\"font_weight\":700,\"active_font_weight\":700,\"alignment\":\"center\",\"max_words_per_line\":4,\"base_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"active_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"spoken_color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"scale_curve\":{\"base_scale\":1.0,\"peak_scale\":1.1,\"settle_scale\":1.0,\"peak_at\":0.5,\"easing\":\"linear\"}}}}}}}}"
+        return et_wrap_timed(proj, "eval", "ct", 50)
+    }
+    let big = "a".repeat(65_537u64)
+    let proj = "{\"schema_version\":1,\"title\":\"LongText\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"c1\":{\"id\":\"c1\",\"name\":\"C1\",\"body\":{\"kind\":\"static\",\"pages\":[{\"id\":\"p1\",\"name\":\"P1\",\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"layers\":[{\"id\":\"t1\",\"name\":\"T\",\"visible\":true,\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0},\"content\":{\"kind\":\"text\",\"text\":\"$big\",\"language\":\"en\",\"style\":{\"font_family\":\"sans-serif\",\"font_size\":16.0,\"font_weight\":400,\"color\":{\"r\":1.0,\"g\":1.0,\"b\":1.0,\"a\":1.0},\"alignment\":\"start\"}}}]}]}}},\"ext\":{}}"
+    if is_audio { et_wrap_audio(proj, "c1") } else { et_wrap_timed(proj, "eval", "c1", 0) }
+}
+
+priv fn et_var_string_too_long_case(mut _r: std.rand.Rng, is_audio: bool) -> str {
+    let big = "a".repeat(65_537u64)
+    let proj = et_base_timed_project("\"variables\":{\"v.big\":{\"id\":\"v.big\",\"value\":{\"type\":\"string\",\"value\":\"$big\"}}},")
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_bad_schema_version_case(mut r: std.rand.Rng, is_audio: bool) -> str {
+    let proj = if r.below(2) == 0 {
+        "{\"schema_version\":99,\"title\":\"BadVer\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"ext\":{}}"
+    } else {
+        "{\"schema_version\":1,\"title\":\"BadCapVer\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"ext\":{\"zonda.caption_styles\":{\"schema_version\":99,\"tracks\":{}}}}"
+    }
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_nesting_too_deep_case(mut _r: std.rand.Rng, is_audio: bool) -> str {
+    let open = "[".repeat(66u64)
+    let close = "]".repeat(66u64)
+    let proj = "{\"schema_version\":1,\"title\":\"Deep\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"ext\":{\"org.example.deep\":${open}0${close}}}"
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_wgsl_too_large_case(mut _r: std.rand.Rng, is_audio: bool) -> str {
+    let big = "a".repeat(65_537u64)
+    let proj = "{\"schema_version\":1,\"title\":\"BigWgsl\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"ext\":{\"zonda.shader_effects\":{\"schema_version\":1,\"shaders\":{\"s1\":{\"id\":\"s1\",\"name\":\"S\",\"kind\":\"filter\",\"source\":{\"storage\":\"inline\",\"wgsl\":\"//$big\"}}}}}}"
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_time_error_case(mut r: std.rand.Rng, is_audio: bool) -> str {
+    let proj = if r.below(2) == 0 {
+        // Time.Overflow on clip timeline_in + duration.
+        "{\"schema_version\":1,\"title\":\"Overflow\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"media\":{\"m1\":{\"id\":\"m1\",\"kind\":\"video\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/v.mp4\",\"sha256\":\"$ET_SHA\",\"size_bytes\":10,\"width\":64,\"height\":64}},\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":30,\"den\":1},\"duration\":9223372036854775807,\"tracks\":[{\"id\":\"tr1\",\"name\":\"V\",\"kind\":\"video\",\"visible\":true,\"clips\":[{\"id\":\"cl1\",\"name\":\"C\",\"media_id\":\"m1\",\"timeline_in\":9223372036854775800,\"duration\":100,\"source_in\":0,\"playback_rate\":{\"num\":1,\"den\":1},\"opacity\":1.0,\"transform\":{\"x\":0.0,\"y\":0.0,\"scale_x\":1.0,\"scale_y\":1.0,\"rotation_deg\":0.0}}]}]}}}},\"ext\":{}}"
+    } else {
+        // Time.NonPositiveFrameRate on frame_rate num = 0.
+        "{\"schema_version\":1,\"title\":\"ZeroFps\",\"created_at\":\"2026-12-23T00:00:00Z\",\"updated_at\":\"2026-12-23T00:00:00Z\",\"compositions\":{\"ct\":{\"id\":\"ct\",\"name\":\"CT\",\"body\":{\"kind\":\"timed\",\"timeline\":{\"width\":64,\"height\":64,\"background\":{\"r\":0.0,\"g\":0.0,\"b\":0.0,\"a\":1.0},\"frame_rate\":{\"num\":0,\"den\":1},\"duration\":1000,\"tracks\":[]}}}},\"ext\":{}}"
+    }
+    if is_audio { et_wrap_audio(proj, "ct") } else { et_wrap_timed(proj, "eval", "ct", 0) }
+}
+
+priv fn et_malformed_json_case(mut r: std.rand.Rng, is_audio: bool) -> str {
+    let raw = match r.below(3) {
+        0 => "{not valid json",
+        1 => "{\"schema_version\":\"wrong-type\"}",
+        _ => "{\"schema_version\":1",
+    }
+    if is_audio { et_wrap_audio(raw, "ct") } else { et_wrap_timed(raw, "eval", "ct", 0) }
+}

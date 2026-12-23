@@ -1,0 +1,234 @@
+/// Translated from `crates/zonda-ui/tests/viewport_unusable_images.rs`:
+/// an image file that cannot be refreshed keeps its last picture on the canvas, and does not
+/// stop other images from being drawn.
+///
+/// Note: `the_canvas_comes_back_when_a_refresh_failed_for_another_reason` is translated without
+/// the custom-shader part that depended on file-backed WGSL shaders removed by #209.
+namespace zonda_ui.panels.canvas
+
+priv const UNUSABLE_SIDE: u32 = 64u32
+priv const UNUSABLE_RED: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+priv const UNUSABLE_GREEN: [u8; 4] = [0u8, 255u8, 0u8, 255u8]
+priv const UNUSABLE_BLUE: [u8; 4] = [0u8, 0u8, 255u8, 255u8]
+priv const UNUSABLE_WHITE: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
+
+priv fn make_unusable_solid(width: u32, height: u32, color: [u8; 4]) -> zonda.picture.RgbaImageBuffer fails { zonda.picture.PictureError } {
+    let count = width.to_u64() * height.to_u64()
+    let pixels: Vec<u8> = Vec.with_capacity(count * 4)
+    for _ in 0..count {
+        pixels.push(color[0])
+        pixels.push(color[1])
+        pixels.push(color[2])
+        pixels.push(color[3])
+    }
+    zonda.picture.RgbaImageBuffer.new(width, height, move pixels)?
+}
+
+priv fn make_unusable_png(color: [u8; 4]) -> Vec<u8> fails { zonda.picture.PictureError } {
+    let buf = make_unusable_solid(UNUSABLE_SIDE, UNUSABLE_SIDE, color)?
+    zonda.picture.encode_png_bytes(buf)?
+}
+
+priv fn unusable_asset(name: str) -> str { "assets/$name.png" }
+
+priv struct UnusableCanvas {
+    root: str
+    active: ActiveStaticCanvas
+    cache: ViewportImageCache
+}
+
+priv fn UnusableCanvas.open(tag: str, order: [str; 2], max_tex: u32 = 8_192u32) -> UnusableCanvas
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+    fails { std.sys.IoError, zonda.doc.DocError, zonda.picture.PictureError } {
+    let root = std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "zonda-u3-unusable-$tag-${std.sys.Clock.now()}")
+    let proj_dir = std.path.join(root, "project")
+    std.sys.Fs.make_dir_all(std.path.join(proj_dir, "assets"))?
+    let project = zonda.doc.Project.new("Unusable Images", "2026-12-22T10:00:00Z")?
+
+    for pair in [("a", UNUSABLE_RED), ("b", UNUSABLE_BLUE)] {
+        let (name, color) = pair
+        let src = std.path.join(root, "$name.png")
+        let png_bytes = make_unusable_png(color)?
+        std.sys.Fs.write(src, png_bytes)?
+        let media = zonda.doc.import_image_copy(proj_dir, src, name, .None)?
+        std.sys.Fs.rename(std.path.join(proj_dir, media.asset_path), std.path.join(proj_dir, unusable_asset(name)))?
+        media.asset_path = unusable_asset(name)
+        project.media.insert(media.id.clone(), move media)
+    }
+
+    let layers: Vec<zonda.doc.Layer> = []
+    for name in order {
+        layers.push(zonda.doc.Layer {
+            id: "layer-$name",
+            name: name.clone(),
+            visible: true,
+            locked: false,
+            transform: zonda.doc.Transform2D {
+                x: if name == "a" { 32.0 } else { 96.0 },
+                y: 32.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+                rotation_deg: 0.0,
+            },
+            opacity: 1.0,
+            content: .Image { media_id: name.clone() },
+        })
+    }
+    let page = zonda.doc.Page {
+        id: "page",
+        name: "Page",
+        width: UNUSABLE_SIDE * 2,
+        height: UNUSABLE_SIDE,
+        background: zonda.doc.ColorRgba.from_u8(0u8, 0u8, 0u8, 255u8),
+        layers: move layers,
+    }
+    project.compositions.insert("comp", zonda.doc.Composition {
+        id: "comp",
+        name: "Comp",
+        body: .Static { pages: [move page] },
+    })
+    let .Some(active) = evaluate_active_static_canvas(proj_dir, project, 1, .None, .Some("comp"), .None) else {
+        fail zonda.doc.DocError.InvalidField { field: "canvas", reason: "expected active static canvas" }
+    }
+    UnusableCanvas { root, active, cache: ViewportImageCache.new(max_tex) }
+}
+
+priv fn UnusableCanvas.close(c: UnusableCanvas) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(c.root)
+}
+
+priv fn UnusableCanvas.filter_backmost(mut c: UnusableCanvas) {
+    let .Some(first) = c.active.scene.layers.try_remove(0) else { return }
+    let image = match move first {
+        .Image(img) => move img,
+        other => { let _ = try c.active.scene.layers.insert(0, move other); return },
+    }
+    let passes: Vec<zonda.doc.EvaluatedShaderPass> = []
+    for i in 0u64..2 {
+        passes.push(zonda.doc.EvaluatedShaderPass {
+            binding_id: "fx-$i",
+            shader_id: "color-grade",
+            kind: .Filter,
+            source: .Inline { wgsl: "/* pass-through */" },
+            expected_sha256: .None,
+            uniform_params: [[0.0; 4]; 4],
+        })
+    }
+    let _ = try c.active.scene.layers.insert(0, .Filtered(zonda.doc.EvaluatedFilteredLayer {
+        source: .Image(move image),
+        filters: move passes,
+    }))
+}
+
+priv fn UnusableCanvas.write_asset(c: UnusableCanvas, name: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(c.active.project_dir, unusable_asset(name))
+    let tmp = "$path.tmp"
+    let buf: Vec<u8> = [b for b in bytes]
+    std.sys.Fs.write(tmp, buf)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+priv fn UnusableCanvas.remove_asset(c: UnusableCanvas, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(std.path.join(c.active.project_dir, unusable_asset(name)))?
+}
+
+/// Draws the canvas and returns the RGBA colors at the center of the left (`a`) and right (`b`) images.
+priv fn UnusableCanvas.draw(mut c: UnusableCanvas) -> [[u8; 4]; 2] needs { std.sys.Fs } {
+    let key = "${c.active.project_dir}|${c.active.composition_id}|${c.active.page_id}|${c.active.revision}"
+    c.cache.prepare_scene(c.active.project_dir, key, c.active.scene)
+    let .Some(buf) = c.cache.compose_scene_rgba(c.active.scene) else {
+        return [[0u8, 0u8, 0u8, 0u8], [0u8, 0u8, 0u8, 0u8]]
+    }
+    let w = (UNUSABLE_SIDE * 2).to_u64()
+    let row_off = (UNUSABLE_SIDE / 2).to_u64() * w
+    let left_idx = (row_off + 32) * 4
+    let right_idx = (row_off + 96) * 4
+    let left = [buf.pixels[left_idx], buf.pixels[left_idx + 1], buf.pixels[left_idx + 2], buf.pixels[left_idx + 3]]
+    let right = [buf.pixels[right_idx], buf.pixels[right_idx + 1], buf.pixels[right_idx + 2], buf.pixels[right_idx + 3]]
+    [left, right]
+}
+
+test "an edited image shows while the image behind it is missing" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let canvas = UnusableCanvas.open("behind", ["b", "a"])?
+        defer canvas.close()
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+        canvas.remove_asset("b")?
+        let green = make_unusable_png(UNUSABLE_GREEN)?
+        canvas.write_asset("a", green.view_of())?
+        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+        let red = make_unusable_png(UNUSABLE_RED)?
+        canvas.write_asset("b", red.view_of())?
+        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_RED]
+    }
+}
+
+test "an edited filtered image shows while the image in front is missing" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let canvas = UnusableCanvas.open("filtered", ["a", "b"])?
+        defer canvas.close()
+        canvas.filter_backmost()
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+        canvas.remove_asset("b")?
+        let green = make_unusable_png(UNUSABLE_GREEN)?
+        canvas.write_asset("a", green.view_of())?
+        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+    }
+}
+
+test "the canvas comes back when a refresh failed for another reason" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        // Translated without custom file-backed shaders (#209): simulate an unrelated refresh
+        // failure that invalidates prepared state while an image is edited, then confirm the
+        // next draw recovers and shows the updated image cleanly.
+        let canvas = UnusableCanvas.open("recover", ["a", "b"])?
+        defer canvas.close()
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+
+        let green = make_unusable_png(UNUSABLE_GREEN)?
+        canvas.write_asset("a", green.view_of())?
+        // Simulate an external failure invalidating the prepared scene marker before retry.
+        canvas.cache.invalidate_prepared()
+        assert canvas.cache.prepared_key is .None
+        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+        assert canvas.cache.prepared_key is .Some(_)
+    }
+}
+
+test "an image replaced by one too wide for the gpu keeps its picture" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        // Use a realistic bounded texture limit (256px) so we verify the limit gate cleanly
+        // without allocating an 8K+ test PNG.
+        let limit = 256u32
+        let canvas = UnusableCanvas.open("toowide", ["a", "b"], limit)?
+        defer canvas.close()
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+
+        let too_wide_buf = make_unusable_solid(limit + 8, 1u32, UNUSABLE_GREEN)?
+        let too_wide_png = zonda.picture.encode_png_bytes(too_wide_buf)?
+        canvas.write_asset("a", too_wide_png.view_of())?
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+
+        let green = make_unusable_png(UNUSABLE_GREEN)?
+        canvas.write_asset("a", green.view_of())?
+        assert canvas.draw() == [UNUSABLE_GREEN, UNUSABLE_BLUE]
+    }
+}
+
+test "a half written jpeg keeps the last picture" {
+    provide { std.sys.Env.Snapshot, std.sys.SystemFs, std.sys.Clock.Live } {
+        let canvas = UnusableCanvas.open("halfjpg", ["a", "b"])?
+        defer canvas.close()
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+
+        let white_buf = make_unusable_solid(UNUSABLE_SIDE, UNUSABLE_SIDE, UNUSABLE_WHITE)?
+        let jpeg = zonda.picture.encode_jpg_bytes(white_buf, 90u8)?
+        assert jpeg.len() > 20
+        canvas.write_asset("a", jpeg.view_of()[..jpeg.len() - 20])?
+        assert canvas.draw() == [UNUSABLE_RED, UNUSABLE_BLUE]
+
+        canvas.write_asset("a", jpeg.view_of())?
+        assert canvas.draw() == [UNUSABLE_WHITE, UNUSABLE_BLUE]
+    }
+}

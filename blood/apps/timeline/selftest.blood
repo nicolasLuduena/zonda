@@ -1,5 +1,6 @@
-/// `--selftest`: keys and pointer go in through the queue a real window fills, and each check
-/// reads what the clock, the view or the picture did. The clock is stepped, so times are exact.
+/// `--selftest`: keys and pointer go in through the queue a real window fills, and each check reads
+/// what the player, the view, the picture or the project folder did. It works on any project whose
+/// files play. The clock is stepped, so times are exact; only decoding and saving take the time they take.
 namespace timeline
 
 const KEY_SPACE: i32 = 32
@@ -7,6 +8,7 @@ const KEY_LEFT: i32 = 0xF702
 const KEY_RIGHT: i32 = 0xF703
 const KEY_HOME: i32 = 0xF729
 const KEY_END: i32 = 0xF72B
+const KEY_ESCAPE: i32 = 27
 
 @derive(Copy)
 struct Checker { now: u64, failed: u64 = 0, done: u64 = 0 }
@@ -18,7 +20,7 @@ fn Checker.expect(mut c: Checker, what: str, ok: bool) needs { std.sys.Stdio } {
 }
 
 /// `count` refreshes of 1/120 second.
-fn Checker.pass(mut c: Checker, mut s: Stage, count: u64) needs { ui.WindowHost } {
+fn Checker.pass(mut c: Checker, mut s: Stage, count: u64) needs { ui.WindowHost, player.Media } {
     for _i in 0..count {
         let _ = s.listen(0)
         c.now += REFRESH_NS
@@ -26,14 +28,37 @@ fn Checker.pass(mut c: Checker, mut s: Stage, count: u64) needs { ui.WindowHost 
     }
 }
 
+/// Refreshes until the playhead's picture is there, for ten seconds at most.
+fn Checker.settle(mut c: Checker, mut s: Stage) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    for _i in 0u64..5000 {
+        c.pass(mut s, 1)
+        if !s.playback.waiting() {
+            c.pass(mut s, 1)
+            return true
+        }
+        let _ = Sleep.us(2000u32)
+    }
+    false
+}
+
+/// Refreshes until the clock of a player that was told to play runs.
+fn Checker.running(mut c: Checker, mut s: Stage) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    for _i in 0u64..5000 {
+        c.pass(mut s, 1)
+        if s.playback.asked is .None && s.playback.player.started_ns is .Some(_) { return true }
+        let _ = Sleep.us(2000u32)
+    }
+    false
+}
+
 fn Stage.post(s: Stage, kind: u32, x: i32, y: i32) needs { ui.WindowHost } { let _ = s.sh.post_event(kind, 0u32, x * 16, y * 16) }
 
-fn Checker.press(mut c: Checker, mut s: Stage, code: i32, mods: u32 = 0u32) needs { ui.WindowHost } {
+fn Checker.press(mut c: Checker, mut s: Stage, code: i32, mods: u32 = 0u32) needs { ui.WindowHost, player.Media } {
     let _ = s.sh.post_event(ui.engine.EV_KEY, mods, code, 0)
     c.pass(mut s, 2)
 }
 
-fn Checker.click(mut c: Checker, mut s: Stage, x: i32, y: i32) needs { ui.WindowHost } {
+fn Checker.click(mut c: Checker, mut s: Stage, x: i32, y: i32) needs { ui.WindowHost, player.Media } {
     for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { s.post(kind, x, y) }
     c.pass(mut s, 2)
 }
@@ -42,92 +67,195 @@ fn Checker.click(mut c: Checker, mut s: Stage, x: i32, y: i32) needs { ui.Window
 fn Stage.ruler_y(s: Stage) -> i32 { (s.w.slab.v.vh - DOCK_H + 1.0 + GAP + BUTTONS_H + GAP + 12.0).to_i32() }
 fn Stage.lane_y(s: Stage) -> i32 { s.ruler_y() + 40 }
 
-fn Stage.selected(s: Stage, clip: u64) -> bool { if s.demo.selected is .Some(id) { id == s.demo.clips[clip].id } else { false } }
+fn Stage.selected(s: Stage, clip: u64) -> bool { if s.view.selected is .Some(id) { id == s.view.clips[clip].id } else { false } }
+
+fn Stage.pixels(s: Stage) -> Vec<u8> needs { ui.WindowHost } {
+    let size = s.sh.pixel_size()
+    let bytes = std.Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
+    let _ = s.sh.read_pixels(mut bytes)
+    bytes
+}
 
 /// Whether a device pixel is amber.
 fn Stage.amber_at(s: Stage, x: i32, y: i32) -> bool needs { ui.WindowHost } {
-    let size = s.sh.pixel_size()
-    let bytes = std.Vec.filled<u8>(size.w.to_u64() * size.h.to_u64() * 4, 0u8)
-    if s.sh.read_pixels(mut bytes) == 0 { return false }
-    let p = (y.to_u64() * size.w.to_u64() + x.to_u64()) * 4
+    let bytes = s.pixels()
+    let p = (y.to_u64() * s.sh.pixel_size().w.to_u64() + x.to_u64()) * 4
     bytes[p] == 0x3Bu8 && bytes[p + 1] == 0xA4u8 && bytes[p + 2] == 0xE7u8
 }
 
-fn selftest(mut s: Stage) -> bool needs { ui.WindowHost, std.sys.Stdio } {
-    let c = Checker { now: s.demo.from_ns }
-    let frame = s.demo.rate.frame_ticks()
-    let duration = s.demo.duration
+/// How many of the pixels of the canvas differ between two pictures of the window, in thousandths.
+fn Stage.changed(s: Stage, a: [u8], b: [u8]) -> u64 needs { ui.WindowHost } {
+    let r = s.view.canvas_rect(s.w.slab.v.vh - DOCK_H)
+    let ppp = s.view.room.px_per_pt
+    let (x0, y0) = ((r.x * ppp).to_u64(), (r.y * ppp).to_u64())
+    let (w, h) = ((r.w * ppp).to_u64(), (r.h * ppp).to_u64())
+    let row = s.sh.pixel_size().w.to_u64()
+    let n: u64 = 0
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            let p = (y * row + x) * 4
+            if a[p] != b[p] || a[p + 1] != b[p + 1] || a[p + 2] != b[p + 2] { n += 1 }
+        }
+    }
+    n * 1000 / std.num.max(w * h, 1)
+}
+
+/// Whether the player shows what belongs at the playhead: nothing in a gap, or that clip's last
+/// picture that starts at or before it, given that pictures come at least ten a second.
+fn Stage.right_picture(s: Stage) -> bool needs { player.Media } {
+    let p = s.playback.player
+    let t = p.position().value
+    if t != std.num.min(s.playback.at, p.schedule.duration - 1) { return false }
+    match p.showing {
+        .None => false
+        .Some(.Black) => p.schedule.at(t) is .None && s.view.picture is .None
+        .Some(.Frame { turn, at }) => {
+            let behind = p.schedule.source_time(turn, t) - at
+            p.schedule.at(t) == .Some(turn) && behind >= 0 && behind < SECOND / 10
+        }
+    }
+}
+
+/// The middle of clip `i`, as a key or a click can't ask for it but the view can.
+fn Checker.visit(mut c: Checker, mut s: Stage, clip: u64) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    let it = s.view.clips[clip].clone()
+    s.view.update(.GoTo(it.start.value + it.length.value / 2))
+    c.settle(mut s)
+}
+
+fn selftest(mut s: Stage, folder: str) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio, std.sys.Fs } {
+    let c = Checker { now: ui.WindowHost.now_ns() }
+    let frame = s.view.rate.frame_ticks()
+    let duration = s.view.duration.value
+    let clips = s.view.clips.len()
     let left = PAD.to_i32()
     // The scale counts device pixels, the pointer points.
     let dense = (s.sh.pixel_size().w.to_f32() / s.w.slab.v.vw).round().to_i32()
     let ruler = s.ruler_y()
     let lane = s.lane_y()
-    c.pass(mut s, 3)
-    c.expect("nothing moves before a key is pressed", s.demo.at == 0 && !s.demo.playing)
+    let opened = c.settle(mut s)
+    c.expect("the project opens on its first picture and waits", opened && s.playback.at == 0 && !s.playback.playing && s.right_picture())
 
     c.press(mut s, KEY_SPACE)
-    c.pass(mut s, 59)
-    c.expect("Space plays: half a second later the playhead is there", s.demo.playing && (s.demo.at - SECOND / 2).abs() < SECOND / 100)
+    let started = c.running(mut s)
+    let from = s.playback.at
+    c.pass(mut s, 60)
+    c.expect("Space plays: half a second later the playhead is that much further", started && s.playback.playing && (s.playback.at - from - SECOND / 2).abs() < SECOND / 100)
     c.press(mut s, KEY_SPACE, ui.engine.MOD_REPEAT)
-    c.expect("holding Space down doesn't stop it", s.demo.playing)
+    c.expect("holding Space down doesn't stop it", s.playback.playing)
     c.press(mut s, KEY_SPACE)
-    let held = s.demo.at
+    let held = s.playback.at
     c.pass(mut s, 30)
-    c.expect("Space again holds the picture", !s.demo.playing && s.demo.at == held)
+    c.expect("Space again holds the picture", !s.playback.playing && s.playback.at == held && held > from)
 
     let shown = held / frame
     c.press(mut s, KEY_RIGHT)
-    c.expect("Right shows the next frame", s.demo.at == (shown + 1) * frame)
+    c.expect("Right shows the next frame", s.playback.at == (shown + 1) * frame)
     c.press(mut s, KEY_LEFT)
     c.press(mut s, KEY_LEFT)
-    c.expect("Left twice shows the one before", s.demo.at == (shown - 1) * frame)
+    c.expect("Left twice shows the one before", s.playback.at == (shown - 1) * frame)
     let _ = s.sh.post_event(ui.engine.EV_KEY, 0u32, KEY_RIGHT, 0)
     let _ = s.sh.post_event(ui.engine.EV_KEY, 0u32, KEY_RIGHT, 0)
     c.pass(mut s, 2)
-    c.expect("two presses within one refresh are two frames", s.demo.at == (shown + 1) * frame)
+    c.expect("two presses within one refresh are two frames", s.playback.at == (shown + 1) * frame)
     c.press(mut s, KEY_END)
-    c.expect("End goes to the end", s.demo.at == duration)
+    c.expect("End goes to the end", s.playback.at == duration)
+    c.expect("and shows the last picture", c.settle(mut s) && s.playback.at == duration && s.right_picture())
     c.press(mut s, KEY_RIGHT)
-    c.expect("Right at the end stays there", s.demo.at == duration)
+    c.expect("Right at the end stays there", s.playback.at == duration)
     c.press(mut s, KEY_LEFT)
-    c.expect("Left from the end shows the last frame but one", s.demo.at == (last_frame(duration, frame) - 1) * frame)
+    c.expect("Left from the end shows the last frame but one", s.playback.at == (last_frame(duration, frame) - 1) * frame)
     c.press(mut s, KEY_HOME)
-    c.expect("Home goes to the start", s.demo.at == 0)
+    c.expect("Home goes to the start", s.playback.at == 0)
+    c.expect("and shows the first picture", c.settle(mut s) && s.right_picture())
 
     c.click(mut s, left + 400, ruler)
-    c.expect("a click on the ruler seeks to that very pixel", s.demo.at == s.view.scale.at(400 * dense.to_i64()))
+    c.expect("a click on the ruler seeks to that very pixel", s.playback.at == s.view.scale.at(400 * dense.to_i64()))
     c.expect("the playhead is drawn there", s.amber_at((left + 400) * dense, lane * dense) && s.amber_at((left + 402) * dense - 1, lane * dense) && !s.amber_at((left + 400) * dense - 1, lane * dense))
     c.expect("the pointer shows that the ruler can be dragged", s.view.cursor() == ui.PointerCursor.ResizeEW)
+    c.expect("the picture of that place follows", c.settle(mut s) && s.right_picture())
 
     c.press(mut s, KEY_SPACE)
     s.post(ui.engine.EV_MOVE, left + 300, ruler)
     s.post(ui.engine.EV_DOWN, left + 300, ruler)
     c.pass(mut s, 3)
-    c.expect("taking hold of the ruler pauses", !s.demo.playing && s.demo.at == s.view.scale.at(300 * dense.to_i64()))
+    c.expect("taking hold of the ruler pauses", !s.playback.playing && s.playback.at == s.view.scale.at(300 * dense.to_i64()))
+    let seeks = s.playback.seeks
+    for i in 1i32..=200 {
+        s.post(ui.engine.EV_MOVE, left + 300 + i * 2, ruler)
+        c.pass(mut s, 1)
+    }
+    let asked = s.playback.seeks - seeks
+    c.expect("a fast drag seeks no faster than pictures come: ${asked} seeks for 200 moves", asked > 0 && asked < 200 && s.playback.at == s.view.scale.at(700 * dense.to_i64()))
+    c.expect("and ends on the picture under the pointer", c.settle(mut s) && s.right_picture())
     s.post(ui.engine.EV_MOVE, left + 620, 90)
     c.pass(mut s, 2)
-    c.expect("the drag goes on over the picture", s.demo.at == s.view.scale.at(620 * dense.to_i64()))
+    c.expect("the drag goes on over the picture", s.playback.at == s.view.scale.at(620 * dense.to_i64()))
     s.post(ui.engine.EV_MOVE, 4000, -50)
     c.pass(mut s, 2)
-    c.expect("dragged out of the window on the right it stops at the end", s.demo.at == duration)
+    c.expect("dragged out of the window on the right it stops at the end", s.playback.at == duration)
     s.post(ui.engine.EV_MOVE, -300, ruler)
     c.pass(mut s, 2)
-    c.expect("and on the left at the start", s.demo.at == 0)
+    c.expect("and on the left at the start", s.playback.at == 0)
     s.post(ui.engine.EV_UP, -300, ruler)
     s.post(ui.engine.EV_MOVE, left + 500, ruler)
     c.pass(mut s, 2)
-    c.expect("once let go, the pointer moves alone", s.demo.at == 0 && !s.demo.playing)
+    c.expect("once let go, the pointer moves alone", s.playback.at == 0 && !s.playback.playing)
 
-    let second = s.demo.clips[1].clone()
-    let x0 = s.view.scale.px(second.start.value).to_i32()
-    c.click(mut s, left + (x0 + dense - 1) / dense, lane)
-    c.expect("a click on a clip's first point selects it", s.selected(1))
-    c.click(mut s, left + (x0 - 1) / dense, lane)
-    c.expect("one point to the left is the clip before", s.selected(0))
-    c.click(mut s, left + s.view.scale.px(s.demo.clips[3].start.value).to_i32() / dense + 1, lane)
-    c.expect("the two-frame clip can be clicked", s.selected(3))
-    c.click(mut s, left + s.view.scale.px(s.demo.clips[4].end()).to_i32() / dense + 4, lane)
-    c.expect("a click on empty space selects nothing", s.demo.selected == .None && s.demo.at == 0)
+    // Every clip that is wide enough to aim at.
+    let picked: u64 = 0
+    let aimed: u64 = 0
+    for i in 0..clips {
+        let it = s.view.clips[i].clone()
+        let x0 = s.view.scale.px(it.start.value).to_i32()
+        if x0 / dense + 12 > s.view.scale.px(it.end()).to_i32() / dense || aimed == 20 { continue }
+        aimed += 1
+        c.click(mut s, left + x0 / dense + 6, lane)
+        if s.selected(i) { picked += 1 }
+    }
+    c.expect("a click on a clip selects it: ${picked} of ${aimed}", aimed > 0 && picked == aimed && s.playback.at == 0)
+    if clips > 1 && s.view.clips[0].end() == s.view.clips[1].start.value {
+        let x0 = s.view.scale.px(s.view.clips[1].start.value).to_i32()
+        c.click(mut s, left + (x0 + dense - 1) / dense, lane)
+        let after = s.selected(1)
+        c.click(mut s, left + (x0 - 1) / dense, lane)
+        c.expect("the second clip begins at its first point, and one to the left is the first clip", after && s.selected(0))
+    }
+    for i in 1..clips {
+        let gap = (s.view.scale.px(s.view.clips[i - 1].end()).to_i32() / dense, s.view.scale.px(s.view.clips[i].start.value).to_i32() / dense)
+        if gap.1 - gap.0 < 12 { continue }
+        c.click(mut s, left + (gap.0 + gap.1) / 2, lane)
+        c.expect("a click on empty space selects nothing", s.view.selected == .None)
+        break
+    }
+
+    let pictures: Vec<u64> = []
+    let lost: Option<u64> = .None
+    for i in 0..clips {
+        let it = s.view.clips[i]
+        if it.missing { lost = .Some(lost ?? i) } else if !it.other_speed && pictures.len() < 2 { pictures.push(i) }
+    }
+    if pictures.len() == 2 {
+        let there = c.visit(mut s, pictures[0]) && s.right_picture()
+        let one = s.pixels()
+        there = there && c.visit(mut s, pictures[1]) && s.right_picture()
+        let two = s.pixels()
+        let parts = s.changed(one, two)
+        c.expect("another clip is another picture: ${parts / 10}% of it changed", there && parts > 200)
+        // From just before the end of a clip into what follows.
+        let end = s.view.clips[pictures[0]].end()
+        s.view.update(.GoTo(end - SECOND / 4))
+        let _ = c.settle(mut s)
+        c.press(mut s, KEY_SPACE)
+        let _ = c.running(mut s)
+        c.pass(mut s, 60)
+        c.expect("playback goes on across the end of a clip", s.playback.at > end && s.playback.at < end + SECOND / 2)
+        c.press(mut s, KEY_SPACE)
+    }
+    if lost is .Some(i) {
+        let there = c.visit(mut s, i)
+        c.expect("a clip without its file says so on black", there && s.view.picture is .None && s.view.notice().len() == 2 && s.view.notice()[0].starts_with("Zonda can't find"))
+    }
 
     let under = s.view.scale.at(600 * dense.to_i64())
     s.post(ui.engine.EV_MOVE, left + 600, lane)
@@ -149,21 +277,197 @@ fn selftest(mut s: Stage) -> bool needs { ui.WindowHost, std.sys.Stdio } {
     c.pass(mut s, 60)
     c.expect("Home brings the start into view", s.view.scale.origin == 0)
     c.press(mut s, KEY_SPACE)
-    let seen = true
+    let seen = c.running(mut s)
+    let far = false
     for _i in 0u64..1800 {
         c.pass(mut s, 1)
-        let px = s.view.scale.px(s.demo.at)
+        let px = s.view.scale.px(s.playback.at)
         seen = seen && px >= 0 && px < s.view.track_px()
+        far = far || s.view.scale.origin > 0
     }
-    c.expect("15 seconds of playback keep the playhead in view", seen && s.demo.playing && s.view.scale.origin > 0)
+    c.expect("15 seconds of playback keep the playhead in view", seen && far && s.playback.playing)
 
     let buttons = ruler - 34
     c.click(mut s, left + 30, buttons)
-    c.expect("the Pause button pauses", !s.demo.playing)
+    c.expect("the Pause button pauses", !s.playback.playing)
     c.press(mut s, KEY_SPACE)
-    c.expect("Space after the button plays, once", s.demo.playing)
+    c.expect("Space after the button plays, once", s.playback.playing)
     c.click(mut s, left + 98, buttons)
-    c.expect("Rewind starts over and plays on", s.demo.playing && s.demo.at < SECOND / 10)
+    c.expect("Rewind starts over and plays on", s.playback.playing && s.playback.at < SECOND / 10 && c.running(mut s))
+    c.press(mut s, KEY_SPACE)
+    c.edit_checks(mut s, folder)
     say("${c.done - c.failed} of ${c.done} checks passed")
     c.failed == 0
+}
+
+/// Refreshes until every edit has its answer, for a minute at least: a busy disk was seen to take 14
+/// seconds for one save.
+fn Checker.answered(mut c: Checker, mut s: Stage) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    for _i in 0u64..30_000 {
+        c.pass(mut s, 1)
+        if s.awaited == 0 { return true }
+        let _ = Sleep.us(2000u32)
+    }
+    false
+}
+
+/// A key that writes `ch`.
+fn Checker.letter(mut c: Checker, mut s: Stage, ch: u32) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    let _ = s.sh.post_event(ui.engine.EV_TEXT, 0u32, 0, ch.to_i32())
+    c.pass(mut s, 1)
+    c.answered(mut s)
+}
+
+/// Ctrl+Z, or with Shift. `ui` calls Ctrl `cmd`, bit 1; Shift is bit 2.
+fn Checker.undo(mut c: Checker, mut s: Stage, redo: bool = false) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    let _ = s.sh.post_event(ui.engine.EV_KEY, if redo { 3u32 } else { 1u32 }, 122, 0)
+    c.pass(mut s, 1)
+    c.answered(mut s)
+}
+
+/// Whether the player shows the frame at the dragged edge.
+fn Stage.right_edge(s: Stage) -> bool needs { player.Media } {
+    let p = s.playback.player
+    let .Some(peek) = s.playback.peek else { return false }
+    if p.position() != zonda.time.Ticks.new(peek.at) { return false }
+    let .Some(.Frame { turn, at }) = p.showing else { return false }
+    let behind = p.schedule.source_time(turn, peek.at) - at
+    p.schedule.at(peek.at) == .Some(turn) && behind >= 0 && behind < SECOND / 10
+}
+
+/// The point just inside an edge of clip `i`.
+fn Stage.edge_x(s: Stage, i: u64, side: Side) -> i32 {
+    let ppp = s.view.room.px_per_pt
+    let c = s.view.clips[i]
+    PAD.to_i32() + (if side == .Start { (s.view.scale.px(c.start.value).to_f32() / ppp).to_i32() + 2 } else { (s.view.scale.px(c.end()).to_f32() / ppp).to_i32() - 2 })
+}
+
+/// Drags an edge of clip `i` by `by` points in ten moves and holds it there.
+fn Checker.drag(mut c: Checker, mut s: Stage, i: u64, side: Side, by: i32) needs { ui.WindowHost, player.Media } {
+    let x = s.edge_x(i, side)
+    let y = s.lane_y()
+    s.post(ui.engine.EV_MOVE, x, y)
+    s.post(ui.engine.EV_DOWN, x, y)
+    for step in 1i32..=10 {
+        s.post(ui.engine.EV_MOVE, x + by * step / 10, y)
+        c.pass(mut s, 1)
+    }
+}
+
+fn Checker.drop(mut c: Checker, mut s: Stage) -> bool needs { ui.WindowHost, player.Media, Sleep } {
+    // Where the pointer is doesn't matter: the edge is where it was dragged to last.
+    let x = if s.view.drag is .Some(d) { PAD.to_i32() + d.x.to_i32() } else { 0 }
+    s.post(ui.engine.EV_UP, x, s.lane_y())
+    c.pass(mut s, 1)
+    c.answered(mut s)
+}
+
+fn saved(folder: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("$folder/zonda.json")
+    read ?? ""
+}
+
+/// Cuts and trims by key, button and pointer, undoes it all and does it again. Every edit is in the
+/// folder when its answer comes. At the end each change is printed, for `same-as-rust`.
+fn Checker.edit_checks(mut c: Checker, mut s: Stage, folder: str) needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio, std.sys.Fs } {
+    let i = s.view.clips.len()
+    for n in 0..s.view.clips.len() {
+        let it = s.view.clips[n]
+        if it.length.value >= SECOND * 4 && !it.missing && !it.other_speed && !it.unmeasured { i = n; break }
+    }
+    if i == s.view.clips.len() || s.view.locked != "" { say("--   no clip here that can be edited and lasts four seconds"); return }
+    // Everything in view, and still.
+    let frame = s.view.rate.frame_ticks()
+    s.wheel(0.5, 24 * 40)
+    c.pass(mut s, 100)
+    let before = s.view.clips.clone()
+    let bytes = saved(folder)
+    let it = before[i].clone()
+    let quarter = it.length.value / 4
+
+    s.view.update(.GoTo(it.start.value + quarter))
+    let ready = c.settle(mut s)
+    c.press(mut s, KEY_SPACE)
+    ready = ready && c.running(mut s)
+    let (cue, seeks) = (s.playback.player.cue, s.playback.seeks)
+    let from = s.playback.at
+    let start = c.now
+    let cut = c.letter(mut s, 's')
+    let ran = (c.now - start).to_i64() * (SECOND / 1000) / 1_000_000
+    c.expect("S while it plays cuts the clip at the playhead's frame", ready && cut && s.view.clips.len() == before.len() + 1 && s.view.clips[i].end() == s.view.clips[i + 1].start.value && (s.view.clips[i].end() - from).abs() <= frame && s.view.clips[i].end() % frame == 0)
+    c.expect("and the player isn't even told: same cue, no seek, no other spans, the clock runs on", s.playback.playing && s.playback.player.cue == cue && s.playback.seeks == seeks && s.playback.restarts == 0 && (s.playback.at - from - ran).abs() <= SECOND / 100)
+    c.expect("the new half is selected, and the cut is saved", s.selected(i + 1) && saved(folder) != bytes && saved(folder).contains(s.view.clips[i + 1].id))
+    c.press(mut s, KEY_SPACE)
+
+    s.view.update(.GoTo(s.view.clips[i + 1].start.value))
+    let _ = c.settle(mut s)
+    let edits = s.done.len()
+    let _ = c.letter(mut s, 's')
+    c.expect("S where a clip starts says that there is nothing to cut", s.done.len() == edits && s.view.message != "" && !s.view.can(.Split))
+
+    let gone = s.view.clips[i + 1].end()
+    let stays = s.playback.at
+    c.drag(mut s, i + 1, .End, -80)
+    let held = s.view.clips[i + 1].end()
+    let shows = c.settle(mut s) && s.right_edge()
+    c.expect("dragging the end of a clip shows the last frame that is left, and saves nothing yet", held < gone && held % frame == 0 && shows && s.done.len() == edits && s.playback.at == stays)
+    let dropped = c.drop(mut s)
+    c.expect("letting go is one edit", dropped && s.done.len() == edits + 1 && s.view.clips[i + 1].end() == held && s.view.drag is .None)
+    c.expect("and the picture goes back to the playhead", c.settle(mut s) && s.playback.at == stays && s.right_picture())
+
+    let first = s.view.clips[i].start.value
+    c.drag(mut s, i, .Start, 60)
+    held = s.view.clips[i].start.value
+    shows = c.settle(mut s) && s.right_edge()
+    dropped = c.drop(mut s)
+    c.expect("the start of a clip is dragged the same way", held > first && shows && dropped && s.done.len() == edits + 2 && s.view.clips[i].start.value == held)
+
+    let was = saved(folder)
+    c.drag(mut s, i, .Start, 60)
+    let moved = s.view.clips[i].start.value > held
+    c.press(mut s, KEY_ESCAPE)
+    let back = s.view.clips[i].start.value == held
+    let _ = c.drop(mut s)
+    c.expect("Escape puts a dragged edge back and saves nothing", moved && back && s.view.clips[i].start.value == held && s.done.len() == edits + 2 && saved(folder) == was && c.settle(mut s) && s.right_picture())
+
+    c.drag(mut s, i + 1, .End, 400)
+    let open = s.view.clips[i + 1].end()
+    dropped = c.drop(mut s)
+    let limit = if i + 1 < before.len() { before[i + 1].start.value } else { s.view.duration.value }
+    c.expect("an end pulled out stops at the next clip or where the media ends", dropped && s.view.clips[i + 1].end() == open && open > gone - 80 * s.view.scale.per_px && open <= limit && s.done.len() == edits + 3)
+
+    let right = s.view.clips[i + 1].clone()
+    s.view.update(.GoTo(right.start.value + right.length.value / 4))
+    let to = s.view.cut_place()
+    let trimmed = c.letter(mut s, '[') && s.view.clips[i + 1].start.value == to && s.view.clips[i + 1].end() == right.end()
+    c.expect("[ trims the start to the playhead", trimmed)
+    s.view.update(.GoTo(right.start.value + right.length.value * 3 / 4))
+    let until = s.view.cut_place()
+    trimmed = c.letter(mut s, ']') && s.view.clips[i + 1].start.value == to && s.view.clips[i + 1].end() == until
+    c.expect("] trims the end to the playhead", trimmed && s.done.len() == edits + 5)
+
+    s.view.update(.GoTo(to + (until - to) / 2))
+    let (left, buttons) = (PAD.to_i32(), s.ruler_y() - 34)
+    c.click(mut s, left + 365, buttons)
+    c.expect("the Split button cuts", c.answered(mut s) && s.done.len() == edits + 6 && s.view.clips.len() == before.len() + 2)
+    c.click(mut s, left + 549, buttons)
+    c.expect("the Undo button takes that back", c.answered(mut s) && s.view.clips.len() == before.len() + 1)
+    c.click(mut s, left + 603, buttons)
+    c.expect("the Redo button does it again", c.answered(mut s) && s.view.clips.len() == before.len() + 2 && !s.view.can(.Redo))
+
+    let all = saved(folder)
+    let made = edits + 6
+    let undone = true
+    for _n in 0..made { undone = c.undo(mut s) && undone }
+    c.expect("Ctrl+Z ${made} times brings back the project as it was", undone && s.done.len() == edits + 8 + made && s.view.clips == before && bytes != "" && saved(folder) == bytes)
+    let sent = s.done.len()
+    let nothing_left = !s.view.can(.Undo)
+    let _ = c.undo(mut s)
+    if nothing_left { c.expect("then Undo is off and says why", s.done.len() == sent && s.view.message.starts_with(if s.view.undo is .Nothing { "There is nothing to undo" } else { "Zonda can't undo" })) }
+    for _n in 0..made { undone = c.undo(mut s, true) && undone }
+    c.expect("Ctrl+Shift+Z ${made} times does it all again", undone && s.done.len() == sent + made && saved(folder) == all && !s.view.can(.Redo) && c.settle(mut s) && s.right_picture())
+    for diff in s.done {
+        let text = try diff.to_json_pretty()
+        if text is .Ok(json) { say("diff ${json.replace("\n", " ")}") }
+    }
 }

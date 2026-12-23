@@ -1,0 +1,281 @@
+/// Dragging an edge of a clip, and what the editing buttons and keys do. An edge moves in the view
+/// alone until the button is let go; only then is there an edit.
+namespace timeline
+
+/// An editing button or key.
+@derive(Copy, Eq, Show)
+enum Act { Split, TrimIn, TrimOut, Undo, Redo }
+
+/// Why an act can't run now.
+struct Cannot { why: str }
+
+/// An edge being dragged.
+struct Drag {
+    side: Side
+    clip: u64
+    /// The clip as it is in the project.
+    was: Clip
+    /// Where the edge can go.
+    from: i64
+    until: i64
+    /// The pointer's place in points, also outside the lane.
+    x: f32
+    /// Pixels from the edge to the pointer that took hold of it.
+    grip: i64
+    /// The pointer moved far enough to mean a drag and not a click.
+    moved: bool = false
+    /// It was let go and the edit is on its way. The clip stays as it was dragged until the answer.
+    sent: bool = false
+}
+
+/// What the picture shows while an edge is dragged: the frame at the edge, at `at`. The clip's edge is
+/// at `edge` in the project and can go as far as `reach`, where the project may have nothing to show.
+@derive(Copy, Eq, Show)
+pub struct Peek { at: i64, side: Side, edge: i64, reach: i64 }
+
+/// How near the pointer has to be to an edge to take hold of it, and how near an edge has to come to
+/// something to jump there.
+const EDGE_PT: f32 = 6.0
+const SNAP_PT: f32 = 7.0
+const CLICK_PT: f32 = 2.0
+
+/// The edge that a press at pixel `px` would take hold of. A clip keeps the middle third to click on.
+fn Timeline.edge_at(t: Timeline, px: i64) -> Option<(u64, Side)> {
+    let near = to_px(EDGE_PT, t.room)
+    let found: Option<(u64, Side)> = .None
+    let best = near + 1
+    for b in t.blocks {
+        if b.tiny { continue }
+        let inside = std.num.min(near, (b.x1 - b.x0) / 3)
+        // Where two clips touch, each edge is taken from its own side.
+        let start = if px >= b.x0 { if px < b.x0 + inside { px - b.x0 } else { best } } else { b.x0 - px }
+        let end = if px < b.x1 { if px >= b.x1 - inside { b.x1 - 1 - px } else { best } } else { px - b.x1 + 1 }
+        if px >= b.x0 && px < b.x1 {
+            if start < best && start <= end { return .Some((b.clip, .Start)) }
+            return if end < best { .Some((b.clip, .End)) } else { .None }
+        }
+        if start > 0 && start < best { best = start; found = .Some((b.clip, .Start)) }
+        if end > 0 && end < best { best = end; found = .Some((b.clip, .End)) }
+    }
+    found
+}
+
+/// Why clip `i` can't be edited at all, or "".
+fn Timeline.fixed(t: Timeline, i: u64) -> str {
+    if t.locked != "" { return t.locked.clone() }
+    if t.clips[i].unmeasured { return "The project doesn't say how long the media of \"${shortened(t.clips[i].name, 32)}\" is, so Zonda can't cut it." }
+    ""
+}
+
+/// A press in the lane: takes hold of an edge, or selects a clip or nothing.
+fn Timeline.press(mut t: Timeline, x: f32) {
+    let px = t.pointer_px(x)
+    let edge = if t.drag is .None { t.edge_at(px) } else { Option<(u64, Side)>.None }
+    let hit = if edge is .Some(e) { Option<u64>.Some(e.0) } else { t.clip_at_px(px) }
+    t.selected = if hit is .Some(i) { .Some(t.clips[i].id.clone()) } else { .None }
+    t.wishes.select = .Some(t.selected.clone())
+    let .Some((i, side)) = edge else { return }
+    t.message = t.fixed(i)
+    if t.message != "" { return }
+    let c = t.clips[i].clone()
+    let (from, until) = t.room_for(i, side)
+    let at = if side == .Start { c.start.value } else { c.end() }
+    t.drag = .Some(Drag { side, clip: i, was: c, from, until, x, grip: px - t.scale.px(at) })
+}
+
+/// Where that edge of clip `i` can go. It leaves the clip a frame, and media that ends within a frame
+/// is used up to that frame.
+priv fn Timeline.room_for(t: Timeline, i: u64, side: Side) -> (i64, i64) {
+    let c = t.clips[i]
+    let frame = t.rate.frame_ticks()
+    if side == .Start {
+        let beside = if i == 0 { 0 } else { t.clips[i - 1].end() }
+        let first = if c.first == beside { c.first } else { (c.first + frame - 1) / frame * frame }
+        return (std.num.min(first, c.start.value), std.num.max(c.end() - frame, c.start.value))
+    }
+    let beside = if i + 1 == t.clips.len() { t.duration.value } else { t.clips[i + 1].start.value }
+    let last = if c.last == beside { c.last } else { c.last / frame * frame }
+    (std.num.min(c.start.value + frame, c.end()), std.num.max(last, c.end()))
+}
+
+/// Where an edge goes that is dragged to `at`: to the playhead, the clip beside it or its old place if
+/// one of them is near, else to the nearest frame.
+fn Timeline.snapped(t: Timeline, d: Drag, at: i64) -> i64 {
+    let frame = t.rate.frame_ticks()
+    let best = std.num.clamp((std.num.max(at, 0) + frame / 2) / frame * frame, d.from, d.until)
+    let off = to_px(SNAP_PT, t.room).saturating_mul(t.scale.per_px)
+    let old = if d.side == .Start { d.was.start.value } else { d.was.end() }
+    for to in [t.cut_place(), d.from, d.until, old] {
+        if to < d.from || to > d.until || (to - at).abs() > off { continue }
+        off = (to - at).abs()
+        best = to
+    }
+    best
+}
+
+/// Moves the dragged edge to under the pointer.
+fn Timeline.drag_to(mut t: Timeline, x: f32) {
+    let .Some(d) = t.drag.clone() else { return }
+    if d.sent { return }
+    d.x = x
+    let old = if d.side == .Start { d.was.start.value } else { d.was.end() }
+    let px = t.pointer_px(x) - d.grip
+    if !d.moved && (px - t.scale.px(old)).abs() < to_px(CLICK_PT, t.room) { return }
+    let to = t.snapped(d, t.scale.at(px))
+    let c = t.clips[d.clip]
+    let start = if d.side == .Start { to } else { c.start.value }
+    let end = if d.side == .Start { c.end() } else { to }
+    if !d.moved || start != c.start.value || end != c.end() {
+        t.set_playing(false)
+        d.moved = true
+        t.clips[d.clip].start = zonda.time.Ticks.new(start)
+        t.clips[d.clip].length = zonda.time.Ticks.new(end - start)
+        t.clips_version += 1
+        let frame = t.rate.frame_ticks()
+        // Of an end that is the last frame before it.
+        let at = if d.side == .Start { start } else { std.num.max((end - 1) / frame * frame, start) }
+        t.peek = .Some(at)
+        t.wishes.peek = .Some(.Some(Peek { at, side: d.side, edge: old, reach: if d.side == .Start { d.from } else { d.until } }))
+    }
+    t.drag = .Some(d)
+}
+
+/// The button is let go at `x`: here the one edit is made, if the edge moved.
+fn Timeline.drop_edge(mut t: Timeline, x: f32) {
+    t.drag_to(x)
+    let .Some(d) = t.drag.clone() else { return }
+    if d.sent { return }
+    let c = t.clips[d.clip]
+    if c.start == d.was.start && c.length == d.was.length { t.end_drag(); return }
+    t.wishes.edits.push(.Trim { clip: c.id.clone(), side: d.side, to: if d.side == .Start { c.start.value } else { c.end() } })
+    t.drag = .Some(Drag { sent: true, ..d })
+}
+
+/// Puts the clip back as it is in the project, and the picture back to the playhead.
+fn Timeline.end_drag(mut t: Timeline) {
+    let .Some(d) = t.drag.clone() else { return }
+    if d.moved {
+        t.clips[d.clip] = d.was
+        t.clips_version += 1
+    }
+    t.forget_drag()
+}
+
+fn Timeline.forget_drag(mut t: Timeline) {
+    t.drag = .None
+    if t.peek is .None { return }
+    t.peek = .None
+    t.wishes.peek = .Some(.None)
+}
+
+/// Whether an edge is in the user's hand. Everything else waits until it is let go.
+fn Timeline.dragging(t: Timeline) -> bool { if t.drag is .Some(d) { !d.sent } else { false } }
+
+/// Where a cut at the playhead goes: to the start of the frame that is shown, so that this frame is the
+/// first after the cut.
+fn Timeline.cut_place(t: Timeline) -> i64 {
+    if t.playhead == t.duration { return t.duration.value }
+    let frame = t.rate.frame_ticks()
+    t.playhead.value / frame * frame
+}
+
+/// The edit that `act` makes now, or why there is none.
+fn Timeline.plan(t: Timeline, act: Act) -> Edit fails { Cannot } {
+    match act {
+        .Undo => return if_ready(t.undo, .Undo, "undo")?
+        .Redo => return if_ready(t.redo, .Redo, "redo")?
+        _ => {}
+    }
+    if t.clips.is_empty() { fail Cannot { why: "There is no clip to cut yet." } }
+    if t.locked != "" { fail Cannot { why: t.locked.clone() } }
+    let to = t.cut_place()
+    let .Some(i) = clip_at(t.clips, std.num.min(t.playhead.value, t.duration.value - 1)) else { return t.plan_in_gap(act, to)? }
+    let c = t.clips[i]
+    if t.fixed(i) != "" { fail Cannot { why: t.fixed(i) } }
+    let clip = c.id.clone()
+    let (starts, ends) = (to <= c.start.value, to >= c.end())
+    match act {
+        .Split => {
+            if starts { fail Cannot { why: "The clip starts here already, so there is nothing to cut." } }
+            if ends { fail Cannot { why: "The clip ends here already, so there is nothing to cut." } }
+            .Split { clip, at: to }
+        }
+        .TrimIn => {
+            if starts { fail Cannot { why: "The clip starts here already." } }
+            if ends { fail Cannot { why: "Trimmed to the playhead, nothing would be left of the clip." } }
+            .Trim { clip, side: .Start, to }
+        }
+        _ => {
+            if ends { fail Cannot { why: "The clip ends here already." } }
+            if starts { fail Cannot { why: "Trimmed to the playhead, nothing would be left of the clip." } }
+            .Trim { clip, side: .End, to }
+        }
+    }
+}
+
+/// With the playhead on empty space, trimming makes the selected clip longer, up to there.
+priv fn Timeline.plan_in_gap(t: Timeline, act: Act, to: i64) -> Edit fails { Cannot } {
+    let .Some(i) = t.selected_clip() else { fail Cannot { why: "There is no clip under the playhead." } }
+    if act == .Split { fail Cannot { why: "There is no clip under the playhead." } }
+    if t.fixed(i) != "" { fail Cannot { why: t.fixed(i) } }
+    let c = t.clips[i]
+    let name = shortened(c.name, 32)
+    let side: Side = if act == .TrimIn { .Start } else { .End }
+    if side == .Start && to > c.start.value { fail Cannot { why: "Trimmed to the playhead, nothing would be left of \"$name\"." } }
+    if side == .End && to < c.end() { fail Cannot { why: "Trimmed to the playhead, nothing would be left of \"$name\"." } }
+    let (from, until) = t.room_for(i, side)
+    if to < from || to > until { fail Cannot { why: "\"$name\" can't reach the playhead: another clip is in between, or its media file is too short." } }
+    if to == (if side == .Start { c.start.value } else { c.end() }) { fail Cannot { why: "\"$name\" ${if side == .Start { "starts" } else { "ends" }} here already." } }
+    .Trim { clip: c.id.clone(), side, to }
+}
+
+priv fn if_ready(p: Past, move edit: Edit, verb: str) -> Edit fails { Cannot } {
+    match p {
+        .Ready => edit
+        .Nothing => fail Cannot { why: "There is nothing to $verb." }
+        .Foreign { label } => fail Cannot { why: "Zonda can't $verb \"${shortened(label, 60)}\" in this window yet." }
+    }
+}
+
+fn Timeline.selected_clip(t: Timeline) -> Option<u64> {
+    let .Some(id) = t.selected else { return .None }
+    for i in 0..t.clips.len() { if t.clips[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether the button for `act` looks like it does something.
+fn Timeline.can(t: Timeline, act: Act) -> bool { !t.dragging() && try { t.plan(act)? } is .Ok(_) }
+
+/// A press on the button or the key. When there is nothing to do, a sentence says why.
+fn Timeline.act(mut t: Timeline, act: Act) {
+    if t.dragging() { return }
+    let plan = try { t.plan(act)? }
+    match plan {
+        .Ok(edit) => { t.message = ""; t.wishes.edits.push(edit.clone()) }
+        .Err(no) => t.message = no.why.clone()
+    }
+}
+
+/// Shows what the project has become. Clips that an edit made or changed are selected, if there are any
+/// (`touched`).
+fn Timeline.show(mut t: Timeline, now: Now, touched: Option<str>) {
+    let cut = now.cut
+    t.duration = cut.duration
+    t.rate = cut.rate
+    t.aside = cut.left_out.clone()
+    t.locked = cut.locked.clone()
+    t.canvas_w = cut.width
+    t.canvas_h = cut.height
+    t.backdrop = cut.backdrop
+    t.undo = now.undo.clone()
+    t.redo = now.redo.clone()
+    t.set_clips(cut.clips.clone())
+    if touched is .Some(id) { t.selected = .Some(id.clone()) }
+    if t.selected_clip() is .None { t.selected = .None }
+}
+
+/// An edit was not made, for this reason.
+fn Timeline.refuse(mut t: Timeline, why: Vec<str>) {
+    if !t.dragging() { t.end_drag() }
+    t.message = std.text.join(why, " ")
+}

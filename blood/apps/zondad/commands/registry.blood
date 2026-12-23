@@ -1,0 +1,878 @@
+/// Daemon command registry, descriptor validation, dynamic enabled/disabled state, and
+/// per-pack Platform Preset commands, ported from `crates/zondad/src/commands.rs`
+/// (omitting dropped Brand Kit commands per #214).
+namespace zondad
+
+/// Schema version for `GET /v1/commands` responses.
+pub const COMMAND_REGISTRY_SCHEMA_VERSION: u32 = 1
+
+pub const MAX_COMMAND_KEY_LEN: u64 = 128
+pub const MAX_COMMAND_KEYWORDS: u64 = 32
+pub const MAX_COMMAND_KEYWORD_BYTES: u64 = 128
+pub const MAX_COMMAND_ARG_DEFAULT_BYTES: u64 = 512
+pub const MAX_PACK_ID_BYTES: u64 = 128
+pub const MAX_PACK_NAME_BYTES: u64 = 256
+pub const MAX_DYNAMIC_PACK_COMMANDS_PER_KIND: u64 = 128
+
+/// Validation or registration error for a [[CommandDescriptor]].
+@derive(Eq, Show)
+pub struct CommandError {
+    pub field: str,
+    pub reason: str,
+}
+
+pub fn CommandError.message(err: CommandError) -> str {
+    "invalid command descriptor field `${err.field}`: ${err.reason}"
+}
+
+/// Typed argument kinds advertised by [[CommandArgSpec]].
+@derive(Copy, Eq, Show)
+pub enum CommandArgKind {
+    String,
+    Path,
+    Bcp47Locale,
+}
+
+pub fn CommandArgKind.as_str(kind: CommandArgKind) -> str {
+    match kind {
+        .String => "string",
+        .Path => "path",
+        .Bcp47Locale => "bcp47_locale",
+    }
+}
+
+pub fn parse_command_arg_kind(raw: str) -> CommandArgKind fails { CommandError } {
+    match raw {
+        "string" => .String,
+        "path" => .Path,
+        "bcp47_locale" => .Bcp47Locale,
+        _ => fail CommandError {
+            field: "args.kind",
+            reason: "unknown argument kind `${raw}`",
+        },
+    }
+}
+
+/// Structured argument metadata advertised for a registered command.
+@derive(Eq, Show)
+pub struct CommandArgSpec {
+    pub name: str,
+    pub label_key: str,
+    pub kind: CommandArgKind,
+    pub required: bool,
+    pub default_value: Option<str> = .None,
+}
+
+pub fn CommandArgSpec.validate(spec: CommandArgSpec) fails { CommandError } {
+    if !is_valid_identifier(spec.name) {
+        fail CommandError {
+            field: "args.name",
+            reason: "argument name must be a non-empty lowercase ASCII identifier",
+        }
+    }
+    if zonda.doc.is_blank(spec.label_key) || spec.label_key.len() > MAX_COMMAND_KEY_LEN {
+        fail CommandError {
+            field: "args.label_key",
+            reason: "argument label_key must be non-empty and within length bounds",
+        }
+    }
+    if spec.default_value is .Some(val) {
+        if val.len() > MAX_COMMAND_ARG_DEFAULT_BYTES || zonda.doc.contains_nul(val) {
+            fail CommandError {
+                field: "args.default_value",
+                reason: "argument default_value exceeds byte bounds or contains NUL",
+            }
+        }
+    }
+}
+
+/// Extensible descriptor for an executable command advertised by `zondad`.
+@derive(Eq, Show)
+pub struct CommandDescriptor {
+    pub id: str,
+    pub title_key: str,
+    pub category_key: str,
+    pub keywords: Vec<str> = [],
+    pub shortcut: Option<str> = .None,
+    pub enabled: bool,
+    pub requires_project: bool,
+    pub args: Vec<CommandArgSpec> = [],
+}
+
+pub fn CommandDescriptor.validate(desc: CommandDescriptor) fails { CommandError } {
+    if !is_valid_command_id(desc.id) {
+        fail CommandError {
+            field: "id",
+            reason: "command id must use lowercase ASCII letters, digits, '.', '_', or '-' without '..'",
+        }
+    }
+    if zonda.doc.is_blank(desc.title_key) || desc.title_key.len() > MAX_COMMAND_KEY_LEN {
+        fail CommandError {
+            field: "title_key",
+            reason: "title_key must be non-empty and within length bounds",
+        }
+    }
+    if zonda.doc.is_blank(desc.category_key) || desc.category_key.len() > MAX_COMMAND_KEY_LEN {
+        fail CommandError {
+            field: "category_key",
+            reason: "category_key must be non-empty and within length bounds",
+        }
+    }
+    if desc.keywords.len() > MAX_COMMAND_KEYWORDS {
+        fail CommandError {
+            field: "keywords",
+            reason: "keywords exceed maximum allowed count",
+        }
+    }
+    for kw in desc.keywords {
+        if zonda.doc.is_blank(kw) || kw.len() > MAX_COMMAND_KEYWORD_BYTES || zonda.doc.contains_nul(kw) {
+            fail CommandError {
+                field: "keywords",
+                reason: "keywords must be non-empty, NUL-free, and within byte bounds",
+            }
+        }
+    }
+    if desc.shortcut is .Some(sc) {
+        if zonda.doc.is_blank(sc) {
+            fail CommandError {
+                field: "shortcut",
+                reason: "shortcut cannot be empty when present",
+            }
+        }
+    }
+    for arg in desc.args {
+        arg.validate()?
+    }
+}
+
+/// One searchable Project advertised alongside commands by `GET /v1/commands`.
+@derive(Eq, Show)
+pub struct SearchableProject {
+    pub path: str,
+    pub title: str,
+    pub last_opened: str,
+    pub is_active: bool,
+}
+
+/// Authenticated response returned by `GET /v1/commands`.
+@derive(Eq, Show)
+pub struct CommandRegistryResponse {
+    pub schema_version: u32,
+    pub active_project: Option<str>,
+    pub commands: Vec<CommandDescriptor>,
+    pub projects: Vec<SearchableProject>,
+}
+
+/// Minimal Platform Preset fields needed to synthesize per-pack commands.
+@derive(Eq, Show)
+pub struct PlatformPresetSummary {
+    pub id: str,
+    pub name: str,
+    pub aspect_ratio: str,
+    pub width: u32,
+    pub height: u32,
+    pub platforms: Vec<str>,
+}
+
+/// Plugin metadata consumed by [[CommandRegistry.snapshot_with_plugins]].
+@derive(Eq, Show)
+pub struct PluginCommandSnapshot {
+    pub platform_presets: Vec<PlatformPresetSummary> = [],
+    pub has_matte_segment_tool: bool = false,
+}
+
+/// Active project and history capabilities passed into command snapshot evaluation.
+@derive(Eq, Show)
+pub struct CommandState {
+    pub active_project: Option<str> = .None,
+    pub has_composition: bool = false,
+    pub can_undo: bool = false,
+    pub can_redo: bool = false,
+}
+
+/// Extensible daemon command registry holding validated [[CommandDescriptor]] entries.
+pub struct CommandRegistry {
+    commands: Map<str, CommandDescriptor>,
+}
+
+pub fn CommandRegistry.new() -> CommandRegistry {
+    CommandRegistry { commands: Map.new() }
+}
+
+/// Populates the baseline built-in commands from `zonda.data` (which already omits dropped
+/// `brand_kit.apply` per #214).
+pub fn CommandRegistry.with_builtin_commands() -> CommandRegistry {
+    let reg = CommandRegistry.new()
+    let raw = zonda.data.builtin_commands()
+    let decoded = try decode_command_descriptor_list(raw)
+    if decoded is .Ok(list) {
+        for desc in move list {
+            if (try reg.register(move desc)) is .Err(_) {
+                continue
+            }
+        }
+    }
+    reg
+}
+
+/// Registers a new validated [[CommandDescriptor]], rejecting duplicates or malformed metadata.
+pub fn CommandRegistry.register(mut reg: CommandRegistry, move descriptor: CommandDescriptor) fails { CommandError } {
+    descriptor.validate()?
+    if reg.commands.contains(descriptor.id) {
+        fail CommandError {
+            field: "id",
+            reason: "command id is already registered",
+        }
+    }
+    let key = descriptor.id.clone()
+    reg.commands.insert(move key, move descriptor)
+}
+
+/// Returns registered descriptors in deterministic sorted ID order.
+pub fn CommandRegistry.descriptors(reg: CommandRegistry) -> Vec<CommandDescriptor> {
+    sorted_descriptors_from_map(reg.commands)
+}
+
+/// Produces a dynamic [[CommandRegistryResponse]] reflecting active project state,
+/// Undo/Redo availability, and searchable Projects (without plugin packs).
+priv fn command_registry_snapshot(
+    reg: CommandRegistry,
+    active_project: Option<str>,
+    can_undo: bool,
+    can_redo: bool,
+    projects: Vec<SearchableProject>,
+) -> CommandRegistryResponse {
+    let has_composition = active_project.is_some()
+    reg.snapshot_with_plugins(
+        CommandState {
+            active_project: active_project.clone(),
+            has_composition,
+            can_undo,
+            can_redo,
+        },
+        projects,
+        .None,
+    )
+}
+
+/// Produces a dynamic [[CommandRegistryResponse]] reflecting active project/composition state,
+/// Undo/Redo availability, searchable Projects, and concrete per-pack Platform Preset commands
+/// (omitting Brand Kit commands per #214).
+pub fn CommandRegistry.snapshot_with_plugins(
+    reg: CommandRegistry,
+    state: CommandState,
+    projects: Vec<SearchableProject>,
+    plugins: Option<PluginCommandSnapshot>,
+) -> CommandRegistryResponse {
+    let has_active = state.active_project.is_some()
+    let has_projects = !projects.is_empty()
+    let has_matte = match plugins {
+        .Some(p) => p.has_matte_segment_tool,
+        .None => false,
+    }
+
+    let merged: Map<str, CommandDescriptor> = Map.new()
+    for desc in reg.descriptors() {
+        let next = desc.clone()
+        next.enabled = match next.id {
+            "edit.undo" => has_active && state.can_undo,
+            "edit.redo" => has_active && state.can_redo,
+            "project.switch" => has_projects,
+            "platform_preset.apply" => has_active && state.has_composition,
+            "layer.remove_background" => has_active && has_matte,
+            _ => next.enabled && (!next.requires_project || has_active),
+        }
+        let key = next.id.clone()
+        merged.insert(move key, move next)
+    }
+
+    if plugins is .Some(plugin_snap) {
+        let sorted_presets: Vec<PlatformPresetSummary> = []
+        for preset in plugin_snap.platform_presets {
+            sorted_presets.push(preset.clone())
+        }
+        sorted_presets.sort_by { a, b => compare_presets(a, b) }
+
+        let added_presets: u64 = 0
+        for preset in sorted_presets {
+            if added_presets >= MAX_DYNAMIC_PACK_COMMANDS_PER_KIND {
+                break
+            }
+            if !is_valid_pack_id(preset.id) {
+                continue
+            }
+            let .Some(cmd_id) = allocate_unique_command_id(merged, "platform_preset.apply.", preset.id) else {
+                continue
+            }
+            let bounded_name = truncate_utf8_bytes(preset.name, MAX_PACK_NAME_BYTES)
+            if zonda.doc.is_blank(bounded_name) || zonda.doc.contains_nul(bounded_name) {
+                continue
+            }
+            let bounded_ratio = truncate_utf8_bytes(preset.aspect_ratio, MAX_PACK_ID_BYTES)
+            let dims = "${preset.width}x${preset.height}"
+            let kw_raw: Vec<str> = [
+                "platform",
+                "preset",
+                "apply",
+                "aspect",
+                "ratio",
+                "resize",
+                "preajuste",
+                "plataforma",
+                "aplicar",
+                preset.id.clone(),
+                bounded_ratio,
+                bounded_name.clone(),
+                dims.clone(),
+            ]
+            let plat_limit = std.num.min<u64>(preset.platforms.len(), MAX_COMMAND_KEYWORDS)
+            for idx in 0..plat_limit {
+                kw_raw.push(truncate_utf8_bytes(preset.platforms[idx], MAX_COMMAND_KEYWORD_BYTES))
+            }
+            let keywords = dedup_non_empty_keywords(kw_raw)
+            let desc = CommandDescriptor {
+                id: cmd_id.clone(),
+                title_key: "cmd-platform-preset-apply-item",
+                category_key: "cmd-category-platform-preset",
+                keywords: move keywords,
+                shortcut: .None,
+                enabled: has_active && state.has_composition,
+                requires_project: true,
+                args: [
+                    CommandArgSpec {
+                        name: "preset_id",
+                        label_key: "cmd-arg-preset-id",
+                        kind: .String,
+                        required: true,
+                        default_value: .Some(preset.id.clone()),
+                    },
+                    CommandArgSpec {
+                        name: "preset_name",
+                        label_key: "cmd-arg-preset-name",
+                        kind: .String,
+                        required: false,
+                        default_value: .Some(bounded_name),
+                    },
+                    CommandArgSpec {
+                        name: "dimensions",
+                        label_key: "cmd-arg-preset-dimensions",
+                        kind: .String,
+                        required: false,
+                        default_value: .Some(dims),
+                    },
+                ],
+            }
+            if (try desc.validate()).is_ok() {
+                merged.insert(move cmd_id, move desc)
+                added_presets += 1
+            }
+        }
+    }
+
+    let proj_out: Vec<SearchableProject> = []
+    for p in projects {
+        proj_out.push(p.clone())
+    }
+    CommandRegistryResponse {
+        schema_version: COMMAND_REGISTRY_SCHEMA_VERSION,
+        active_project: state.active_project.clone(),
+        commands: sorted_descriptors_from_map(merged),
+        projects: move proj_out,
+    }
+}
+
+/// Serializes [[CommandRegistryResponse]] as compact JSON matching Rust's serde output.
+pub fn CommandRegistryResponse.to_json(resp: CommandRegistryResponse) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("schema_version", resp.schema_version.to_u64())
+    match resp.active_project {
+        .Some(path) => w.field_str("active_project", path),
+        .None => w.field_null("active_project"),
+    }
+    w.key("commands")
+    w.begin_array()
+    for desc in resp.commands {
+        write_command_descriptor(desc, mut w)
+    }
+    w.end_array()
+    w.key("projects")
+    w.begin_array()
+    for proj in resp.projects {
+        w.begin_object()
+        w.field_str("path", proj.path)
+        w.field_str("title", proj.title)
+        w.field_str("last_opened", proj.last_opened)
+        w.field_bool("is_active", proj.is_active)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn write_command_descriptor(desc: CommandDescriptor, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("id", desc.id)
+    w.field_str("title_key", desc.title_key)
+    w.field_str("category_key", desc.category_key)
+    w.key("keywords")
+    w.begin_array()
+    for kw in desc.keywords {
+        w.str(kw)
+    }
+    w.end_array()
+    if desc.shortcut is .Some(sc) {
+        w.field_str("shortcut", sc)
+    }
+    w.field_bool("enabled", desc.enabled)
+    w.field_bool("requires_project", desc.requires_project)
+    w.key("args")
+    w.begin_array()
+    for arg in desc.args {
+        w.begin_object()
+        w.field_str("name", arg.name)
+        w.field_str("label_key", arg.label_key)
+        w.field_str("kind", arg.kind.as_str())
+        w.field_bool("required", arg.required)
+        if arg.default_value is .Some(val) {
+            w.field_str("default_value", val)
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+/// Sanitizes a pack ID into a safe command ID suffix segment, matching Rust's
+/// `sanitize_command_id_segment`.
+pub fn sanitize_command_id_segment(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_dot = false
+    for cp in raw.chars() {
+        let lower: u32 = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+        if (lower >= 97u32 && lower <= 122u32)
+            || (lower >= 48u32 && lower <= 57u32)
+            || lower == 95u32
+            || lower == 45u32
+        {
+            out.push_byte(lower.to_u8())
+            prev_dot = false
+        } else if lower == 46u32 {
+            if !prev_dot {
+                out.push_byte('.')
+                prev_dot = true
+            }
+        } else {
+            out.push_byte('-')
+            prev_dot = false
+        }
+    }
+    let text = out.to_str() ?? ""
+    let start: u64 = 0
+    let end = text.len()
+    while start < end && text.byte(start) == '.' { start += 1 }
+    while end > start && text.byte(end - 1) == '.' { end -= 1 }
+    if start == end {
+        "pack"
+    } else {
+        "${text[start..end]}"
+    }
+}
+
+/// Allocates a unique command ID under `prefix` without exceeding [[MAX_COMMAND_KEY_LEN]] and
+/// without overwriting existing keys on exhaustion (`2..=999`).
+pub fn allocate_unique_command_id(
+    existing: Map<str, CommandDescriptor>,
+    prefix: str,
+    raw_id: str,
+) -> Option<str> {
+    let seg = sanitize_command_id_segment(raw_id)
+    let max_seg_len = if MAX_COMMAND_KEY_LEN > prefix.len() { MAX_COMMAND_KEY_LEN - prefix.len() } else { 0 }
+    // `seg` is pure ASCII, so byte prefix == char prefix.
+    let base_len = std.num.min<u64>(seg.len(), max_seg_len)
+    let base_seg = "${seg[0..base_len]}"
+    let candidate = "${prefix}${base_seg}"
+    if !existing.contains(candidate) {
+        return .Some(candidate)
+    }
+    for suffix_idx: u32 in 2..1000 {
+        let suffix = "-${suffix_idx}"
+        let used = prefix.len() + suffix.len()
+        let trunc_len = if MAX_COMMAND_KEY_LEN > used { MAX_COMMAND_KEY_LEN - used } else { 0 }
+        let take = std.num.min<u64>(base_seg.len(), trunc_len)
+        let next = "${prefix}${base_seg[0..take]}${suffix}"
+        if !existing.contains(next) {
+            return .Some(next)
+        }
+    }
+    .None
+}
+
+/// Validates a dynamic pack ID (Platform Preset ID) before synthesizing commands.
+pub fn is_valid_pack_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_PACK_ID_BYTES {
+        return false
+    }
+    if id.contains("..") || id.starts_with(".") || id.ends_with(".") {
+        return false
+    }
+    if id.contains("/") || id.contains("\\") {
+        return false
+    }
+    for cp in id.chars() {
+        if zonda.doc.is_unicode_whitespace(cp) || zonda.doc.is_control(cp) || cp == 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Truncates `raw` to at most `max_bytes` UTF-8 bytes without splitting a scalar value.
+pub fn truncate_utf8_bytes(raw: str, max_bytes: u64) -> str {
+    if raw.len() <= max_bytes {
+        return raw.clone()
+    }
+    let end = raw.floor_char_boundary(max_bytes)
+    "${raw[0..end]}"
+}
+
+/// Deduplicates keywords case-insensitively while enforcing [[MAX_COMMAND_KEYWORDS]] and
+/// [[MAX_COMMAND_KEYWORD_BYTES]].
+pub fn dedup_non_empty_keywords(items: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for raw in items {
+        if out.len() >= MAX_COMMAND_KEYWORDS {
+            break
+        }
+        let first_trimmed = unicode_trim(raw)
+        let bounded = truncate_utf8_bytes(first_trimmed, MAX_COMMAND_KEYWORD_BYTES)
+        let trimmed = unicode_trim(bounded)
+        if trimmed.is_empty() || zonda.doc.contains_nul(trimmed) {
+            continue
+        }
+        let lower = lowercase_dedup_key(trimmed)
+        if seen.insert(move lower) {
+            out.push(move trimmed)
+        }
+    }
+    out
+}
+
+pub fn is_valid_command_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_COMMAND_KEY_LEN || id.contains("..") {
+        return false
+    }
+    let first = id.byte(0)
+    if !(first >= 'a' && first <= 'z') {
+        return false
+    }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_valid_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_COMMAND_KEY_LEN {
+        return false
+    }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn preset_canonical_rank(id: str) -> u64 {
+    match id {
+        "9:16" => 0,
+        "4:5" => 1,
+        "1:1" => 2,
+        "16:9" => 3,
+        _ => 4,
+    }
+}
+
+priv fn compare_presets(a: PlatformPresetSummary, b: PlatformPresetSummary) -> std.Ordering {
+    let ra = preset_canonical_rank(a.id)
+    let rb = preset_canonical_rank(b.id)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    compare_str_lex(a.id, b.id)
+}
+
+fn compare_str_lex(a: str, b: str) -> std.Ordering {
+    let n = std.num.min<u64>(a.len(), b.len())
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sorted_descriptors_from_map(m: Map<str, CommandDescriptor>) -> Vec<CommandDescriptor> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort_by { a, b => compare_str_lex(a, b) }
+    let out: Vec<CommandDescriptor> = []
+    for k in keys {
+        if m.lookup(k) is .Some(desc) {
+            out.push(move desc)
+        }
+    }
+    out
+}
+
+priv fn unicode_trim(s: str) -> str {
+    let start: u64 = 0
+    let n = s.len()
+    while start < n {
+        let dec = std.text.decode_char(s, start)
+        if dec.len == 0 || !zonda.doc.is_unicode_whitespace(dec.c) {
+            break
+        }
+        start += dec.len
+    }
+    let end = n
+    while end > start {
+        let prev = s.floor_char_boundary(end - 1)
+        let dec = std.text.decode_char(s, prev)
+        if dec.len == 0 || !zonda.doc.is_unicode_whitespace(dec.c) {
+            break
+        }
+        end = prev
+    }
+    "${s[start..end]}"
+}
+
+priv fn lowercase_dedup_key(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        let lower: u32 = if cp >= 0x41u32 && cp <= 0x5Au32 {
+            cp + 32u32
+        } else if (cp >= 0xC0u32 && cp <= 0xD6u32) || (cp >= 0xD8u32 && cp <= 0xDEu32) {
+            cp + 32u32
+        } else {
+            cp
+        }
+        push_utf8_cp(mut out, lower)
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn push_utf8_cp(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        buf.push_byte((0xC0 | (cp >> 6)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        buf.push_byte((0xE0 | (cp >> 12)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        buf.push_byte((0xF0 | (cp >> 18)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        buf.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn decode_command_descriptor_list(text: str) -> Vec<CommandDescriptor> fails { CommandError } {
+    let r = zonda.doc.JsonReader.new(text)
+    try { r.begin_array()? } catch { _ => fail CommandError { field: "commands", reason: "expected array" } }
+    let out: Vec<CommandDescriptor> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { _ => fail CommandError { field: "commands", reason: "malformed array" } }
+        if !more { break }
+        first = false
+        out.push(decode_command_descriptor(mut r)?)
+    }
+    try { r.expect_eof()? } catch { _ => fail CommandError { field: "commands", reason: "trailing content" } }
+    out
+}
+
+priv fn decode_command_descriptor(mut r: zonda.doc.JsonReader) -> CommandDescriptor fails { CommandError } {
+    try { r.begin_object()? } catch { _ => fail CommandError { field: "command", reason: "expected object" } }
+    let id: Option<str> = .None
+    let title_key: Option<str> = .None
+    let category_key: Option<str> = .None
+    let keywords: Vec<str> = []
+    let shortcut: Option<str> = .None
+    let enabled: Option<bool> = .None
+    let requires_project: Option<bool> = .None
+    let args: Vec<CommandArgSpec> = []
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { _ => fail CommandError { field: "command", reason: "malformed object" } }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "id" => {
+                let v = try { r.read_str()? } catch { _ => fail CommandError { field: "id", reason: "expected string" } }
+                id = .Some(v)
+            },
+            "title_key" => {
+                let v = try { r.read_str()? } catch { _ => fail CommandError { field: "title_key", reason: "expected string" } }
+                title_key = .Some(v)
+            },
+            "category_key" => {
+                let v = try { r.read_str()? } catch { _ => fail CommandError { field: "category_key", reason: "expected string" } }
+                category_key = .Some(v)
+            },
+            "keywords" => {
+                keywords = decode_str_array(mut r, "keywords")?
+            },
+            "shortcut" => {
+                if r.peek() is .Some('n') {
+                    let raw = try { r.read_raw_value()? } catch { _ => fail CommandError { field: "shortcut", reason: "expected string or null" } }
+                    if raw != "null" { fail CommandError { field: "shortcut", reason: "expected string or null" } }
+                    shortcut = .None
+                } else {
+                    let v = try { r.read_str()? } catch { _ => fail CommandError { field: "shortcut", reason: "expected string" } }
+                    shortcut = .Some(v)
+                }
+            },
+            "enabled" => {
+                let v = try { r.read_bool()? } catch { _ => fail CommandError { field: "enabled", reason: "expected bool" } }
+                enabled = .Some(v)
+            },
+            "requires_project" => {
+                let v = try { r.read_bool()? } catch { _ => fail CommandError { field: "requires_project", reason: "expected bool" } }
+                requires_project = .Some(v)
+            },
+            "args" => {
+                args = decode_command_args(mut r)?
+            },
+            _ => fail CommandError { field: "command", reason: "unknown field `${key}`" },
+        }
+    }
+    let .Some(id_v) = id else { fail CommandError { field: "id", reason: "missing field" } }
+    let .Some(title_v) = title_key else { fail CommandError { field: "title_key", reason: "missing field" } }
+    let .Some(cat_v) = category_key else { fail CommandError { field: "category_key", reason: "missing field" } }
+    let .Some(en_v) = enabled else { fail CommandError { field: "enabled", reason: "missing field" } }
+    let .Some(req_v) = requires_project else { fail CommandError { field: "requires_project", reason: "missing field" } }
+    CommandDescriptor {
+        id: id_v,
+        title_key: title_v,
+        category_key: cat_v,
+        keywords: move keywords,
+        shortcut: move shortcut,
+        enabled: en_v,
+        requires_project: req_v,
+        args: move args,
+    }
+}
+
+priv fn decode_command_args(mut r: zonda.doc.JsonReader) -> Vec<CommandArgSpec> fails { CommandError } {
+    try { r.begin_array()? } catch { _ => fail CommandError { field: "args", reason: "expected array" } }
+    let out: Vec<CommandArgSpec> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { _ => fail CommandError { field: "args", reason: "malformed array" } }
+        if !more { break }
+        first = false
+        out.push(decode_command_arg(mut r)?)
+    }
+    out
+}
+
+priv fn decode_command_arg(mut r: zonda.doc.JsonReader) -> CommandArgSpec fails { CommandError } {
+    try { r.begin_object()? } catch { _ => fail CommandError { field: "args", reason: "expected object" } }
+    let name: Option<str> = .None
+    let label_key: Option<str> = .None
+    let kind: Option<CommandArgKind> = .None
+    let required: Option<bool> = .None
+    let default_value: Option<str> = .None
+    let first = true
+    loop {
+        let next = try { r.next_key(first)? } catch { _ => fail CommandError { field: "args", reason: "malformed object" } }
+        let .Some(key) = next else { break }
+        first = false
+        match key {
+            "name" => {
+                let v = try { r.read_str()? } catch { _ => fail CommandError { field: "args.name", reason: "expected string" } }
+                name = .Some(v)
+            },
+            "label_key" => {
+                let v = try { r.read_str()? } catch { _ => fail CommandError { field: "args.label_key", reason: "expected string" } }
+                label_key = .Some(v)
+            },
+            "kind" => {
+                let v = try { r.read_str()? } catch { _ => fail CommandError { field: "args.kind", reason: "expected string" } }
+                kind = .Some(parse_command_arg_kind(v)?)
+            },
+            "required" => {
+                let v = try { r.read_bool()? } catch { _ => fail CommandError { field: "args.required", reason: "expected bool" } }
+                required = .Some(v)
+            },
+            "default_value" => {
+                if r.peek() is .Some('n') {
+                    let raw = try { r.read_raw_value()? } catch { _ => fail CommandError { field: "args.default_value", reason: "expected string or null" } }
+                    if raw != "null" { fail CommandError { field: "args.default_value", reason: "expected string or null" } }
+                    default_value = .None
+                } else {
+                    let v = try { r.read_str()? } catch { _ => fail CommandError { field: "args.default_value", reason: "expected string" } }
+                    default_value = .Some(v)
+                }
+            },
+            _ => fail CommandError { field: "args", reason: "unknown field `${key}`" },
+        }
+    }
+    let .Some(n_v) = name else { fail CommandError { field: "args.name", reason: "missing field" } }
+    let .Some(l_v) = label_key else { fail CommandError { field: "args.label_key", reason: "missing field" } }
+    let .Some(k_v) = kind else { fail CommandError { field: "args.kind", reason: "missing field" } }
+    let .Some(req_v) = required else { fail CommandError { field: "args.required", reason: "missing field" } }
+    CommandArgSpec {
+        name: n_v,
+        label_key: l_v,
+        kind: k_v,
+        required: req_v,
+        default_value: move default_value,
+    }
+}
+
+priv fn decode_str_array(mut r: zonda.doc.JsonReader, field: str) -> Vec<str> fails { CommandError } {
+    try { r.begin_array()? } catch { _ => fail CommandError { field: field.clone(), reason: "expected array" } }
+    let out: Vec<str> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { _ => fail CommandError { field: field.clone(), reason: "malformed array" } }
+        if !more { break }
+        first = false
+        let v = try { r.read_str()? } catch { _ => fail CommandError { field: field.clone(), reason: "expected string" } }
+        out.push(move v)
+    }
+    out
+}

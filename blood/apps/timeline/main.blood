@@ -1,17 +1,18 @@
-/// `timeline`: the editor window on made-up data.
+/// `timeline FOLDER`: opens a Zonda project in a window, plays its first video track and edits it.
+/// Every edit is saved at once.
 ///
-///   timeline                         a window: Space, Home, End, Left, Right, the mouse and its wheel
-///   ... --clips N                    how many clips (8)
-///   ... --missing N                  clip N has lost its media
-///   ... --rate 30000 1001            frames per second (24000 1001)
-///   ... --message "TEXT"             the line of text under the tracks
+///   timeline FOLDER                  a window: Space, Home, End, Left, Right, the mouse and its wheel;
+///                                    S cuts, [ and ] trim to the playhead, Ctrl+Z, Ctrl+Shift+Z
+///   ... --mute | --no-sound | --sound   muted sound still sets the clock; off-screen there is none
 ///   ... --size W H  --scale 2        points, and device pixels per point off-screen
 ///   ... --at MS --zoom N --select N --play   how it starts: position, wheel notches, clip
-///   timeline --shot out.png          off-screen, one picture
-///   timeline --close-after N         a window that closes after N refreshes
-///   timeline --bench 600 [--window]  what a refresh costs, off-screen at 120 Hz or in a window
-///   timeline --selftest              off-screen: keys and pointer, checked
-///   timeline --record | ffmpeg -f rawvideo -pix_fmt bgra -s 1280x800 -r 60 -i - out.mp4
+///   timeline FOLDER --shot out.png   off-screen, one picture
+///   timeline FOLDER --close-after N  a window that closes after N refreshes
+///   timeline FOLDER --bench 600 [--window]   what a refresh costs, off-screen at 120 Hz or in a window
+///   ... --cuts                       the same while clips are cut. It edits the folder: give it a copy
+///   timeline FOLDER --selftest       off-screen: keys and pointer, checked. It edits the folder too,
+///                                    and prints each change (`same-as-rust`)
+///   timeline FOLDER --sources T.txt  no window: what is on at each tick in T.txt (`sources.blood`)
 namespace timeline
 
 const REFRESH_NS: u64 = 8333333
@@ -20,10 +21,8 @@ const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1u32 }
 extern service Sleep { fn us(n: u32) -> i32 = "usleep" }
 
 struct Options {
-    clips: u64 = 8
-    missing: u64 = 0
-    rate: Rate = Rate { num: 24000u32, den: 1001u32 }
-    message: str = ""
+    folder: str = ""
+    sound: Option<player.Sound> = .None
     w: f32 = 1280.0
     h: f32 = 800.0
     double: bool = false
@@ -35,11 +34,12 @@ struct Options {
     refreshes: u64 = 0
     bench: u64 = 0
     window: bool = false
+    cuts: bool = false
     selftest: bool = false
-    record: bool = false
+    sources: str = ""
 }
 
-fn Options.offscreen(o: Options) -> bool { o.shot != "" || o.bench > 0 && !o.window || o.selftest || o.record }
+fn Options.offscreen(o: Options) -> bool { o.shot != "" || o.bench > 0 && !o.window || o.selftest }
 
 fn number(i: u64) -> Option<u64> needs { std.sys.Env } {
     let .Some(arg) = std.sys.Env.arg(i) else { return .None }
@@ -53,12 +53,18 @@ fn parse() -> Option<Options> needs { std.sys.Env } {
         i += 1
         if arg == "--play" { o.play = true; continue }
         if arg == "--window" { o.window = true; continue }
-        if arg == "--record" { o.record = true; continue }
+        if arg == "--cuts" { o.cuts = true; continue }
+        if arg == "--sound" { o.sound = .Some(.On); continue }
+        if arg == "--mute" { o.sound = .Some(.Muted); continue }
+        if arg == "--no-sound" { o.sound = .Some(.Off); continue }
         if arg == "--selftest" { o.selftest = true; continue }
-        if arg == "--message" { o.message = std.sys.Env.arg(i)? }
-        else if arg == "--shot" { o.shot = std.sys.Env.arg(i)? }
-        else if arg == "--clips" { o.clips = number(i)? }
-        else if arg == "--missing" { o.missing = number(i)? }
+        if !arg.starts_with("--") {
+            if o.folder != "" { return .None }
+            o.folder = arg
+            continue
+        }
+        if arg == "--shot" { o.shot = std.sys.Env.arg(i)? }
+        else if arg == "--sources" { o.sources = std.sys.Env.arg(i)? }
         else if arg == "--scale" { o.double = number(i)? == 2 }
         else if arg == "--at" { o.at_ms = number(i)? }
         else if arg == "--zoom" { o.zoom = number(i)? }
@@ -66,19 +72,17 @@ fn parse() -> Option<Options> needs { std.sys.Env } {
         else if arg == "--close-after" { o.refreshes = number(i)? }
         else if arg == "--bench" { o.bench = number(i)? }
         else if arg == "--size" { o.w = number(i)?.to_f32(); o.h = number(i + 1)?.to_f32(); i += 1 }
-        else if arg == "--rate" { o.rate = Rate { num: number(i)?.to_u32(), den: number(i + 1)?.to_u32() }; i += 1 }
         else { return .None }
         i += 1
     }
-    if o.rate.num == 0 || o.rate.den == 0 { return .None }
-    .Some(o)
+    if o.folder == "" { .None } else { .Some(o) }
 }
 
 /// To standard output, or to standard error when that is closed.
 fn say(line: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out("${line}\n")? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(line) } }
 
 /// The modifiers held down. Linux reports a wheel without them, so they are added here; and a held
-/// Space would otherwise start and stop playback over and over.
+/// key would otherwise start and stop playback, or cut, over and over.
 @derive(Copy)
 struct Held { mods: u32 = 0u32 }
 
@@ -90,6 +94,7 @@ fn Held.passed(mut h: Held, ev: ui.engine.HostEvent) -> Option<ui.engine.HostEve
             h.mods = ev.mods & 15u32
             if ev.a == 32 && ev.mods & ui.engine.MOD_REPEAT != 0u32 { return .None }
         }
+        ui.engine.EV_TEXT => if ev.mods & ui.engine.MOD_REPEAT != 0u32 { return .None }
         ui.engine.EV_SCROLL => return .Some(ui.engine.HostEvent { mods: ev.mods | h.mods, ..ev })
         _ => {}
     }
@@ -97,45 +102,113 @@ fn Held.passed(mut h: Held, ev: ui.engine.HostEvent) -> Option<ui.engine.HostEve
 }
 
 /// The window, the view and what feeds it.
-struct Stage {
+linear struct Stage {
     sh: ui.Window
     w: ui.Scene<Msg>
     ev: buf<ui.engine.HostEvent>
     held: Held = Held {}
     view: Timeline
-    demo: Demo
+    playback: Playback
+    orders: std.sync.Sink<Order>
+    news: std.sync.Receiver<News>
+    /// Edits that were sent and not answered yet, and the last answer's `era`.
+    awaited: u64 = 0
+    era: u64 = 0
+    /// What the edits so far did, for the self-test.
+    done: Vec<zonda.proto.DocumentDiff> = []
+    offscreen: bool
 }
 
 /// What one refresh cost, in nanoseconds.
 @derive(Copy)
-struct Cost { window: u64 = 0, picture: u64 = 0, submit: u64 = 0, drew: bool = false }
+struct Cost { window: u64 = 0, picture: u64 = 0, submit: u64 = 0, uploaded: bool = false, drew: bool = false }
 
 const TEXT_SIZE: ui.OutlineText = ui.OutlineText { advance: 8.5 }
 
-fn Stage.open(o: Options) -> Option<Stage> needs { ui.WindowHost } {
+fn Stage.open(o: Options, now: Now, problem: Vec<str>, move playback: Playback, orders: std.sync.Sink<Order>, news: std.sync.Receiver<News>) -> Option<Stage> needs { ui.WindowHost, player.Media } {
     let mode = if o.offscreen() {
         ui.SurfaceMode.Headless { scale: if o.double { .Retina2x } else { .Scale1x } }
     } else {
         ui.SurfaceMode.Standard { min_w_pt: 480.0, min_h_pt: 320.0 }
     }
-    let sh = ui.Window.open(o.w, o.h, "Zonda", ui.tokens.Theme.Dark, mode)
-    if !sh.is_open() { return .None }
+    let cut = now.cut
+    let title = if cut.title == "" { "Zonda" } else { "${cut.title} – Zonda" }
+    let sh = ui.Window.open(o.w, o.h, title, ui.tokens.Theme.Dark, mode)
+    // Binds the slot in ui's render plan; from here the player replaces its texture on the GPU.
+    if !sh.is_open() || !sh.upload_external(SLOT, "\u{0}\u{0}\u{0}\u{1}", 1, 1, .Rgba8) {
+        playback.player.close()
+        if sh.is_open() { sh.close() }
+        return .None
+    }
     // A posted event stops the host's own scripted input for off-screen runs.
     if o.offscreen() { let _ = sh.post_event(ui.engine.EV_FOCUS, 0u32, 1, 0) }
     let w = ui.Scene.open<Msg>(64, o.w, o.h)
     w.reserve_paint(4096)
     w.reserve_paint_text(1024)
-    let demo = Demo.new(o.rate, if o.selftest { 8 } else { o.clips }, o.missing)
-    demo.message = o.message.clone()
-    demo.at = std.num.min(o.at_ms.to_i64() * (SECOND / 1000), demo.duration)
-    if o.select > 0 { demo.selected = .Some("clip-${o.select - 1}") }
-    demo.playing = o.play
-    demo.from_at = demo.at
-    demo.from_ns = ui.WindowHost.now_ns()
-    let view = Timeline { picture_w: PICTURE_W.to_u32(), picture_h: PICTURE_H.to_u32() }
-    view.set_clips(demo.clips.clone())
+    let view = Timeline { problem: problem.clone() }
+    view.show(now, .None)
+    if o.select > 0 && o.select <= cut.clips.len() { view.selected = .Some(cut.clips[o.select - 1].id.clone()) }
+    if o.at_ms > 0 { playback.go(std.num.min(o.at_ms.to_i64().saturating_mul(SECOND / 1000), cut.duration.value), 0) }
+    if o.play && cut.duration.value > 0 { playback.playing = true; playback.player.play() }
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
-    .Some(Stage { sh: move sh, w: move w, ev: move ev, view: move view, demo: move demo })
+    .Some(Stage {
+        sh: move sh, w: move w, ev: move ev, view: move view, playback: move playback,
+        orders: orders.share(), news: news.share(), era: now.era, offscreen: o.offscreen(),
+    })
+}
+
+fn Stage.close(move s: Stage) needs { ui.WindowHost, player.Media } {
+    let Stage { sh, playback, orders, news, .. } = move s
+    playback.player.close()
+    sh.close()
+    orders.release()
+    news.release()
+}
+
+/// Takes in what has become of the edits.
+fn Stage.hear(mut s: Stage) needs { player.Media } fails { player.BadSpans } {
+    loop {
+        let .Ok(one) = s.news.try_recv() else { return }
+        s.awaited = s.awaited.saturating_sub(1)
+        match one {
+            .Edited { now, diff } => {
+                s.become(now, touched_by(diff))?
+                s.done.push(diff.clone())
+            }
+            .Found(now) => {
+                s.become(now, .None)?
+                s.view.message = "Another program changed this project, so Zonda opened it again. Your edit was not made."
+            }
+            .Refused(why) => s.view.refuse(why.lines)
+            .Lost(why) => {
+                // Nobody answers any more.
+                s.awaited = 0
+                s.become(nothing(), .None)?
+                s.view.problem = why.lines.clone()
+            }
+            .Dropped => s.view.refuse([])
+        }
+    }
+}
+
+priv fn Stage.become(mut s: Stage, now: Now, touched: Option<str>) needs { player.Media } fails { player.BadSpans } {
+    s.era = now.era
+    s.view.show(now, touched)
+    s.playback.show(now.cut)?
+}
+
+/// The clip to select after an edit: the right half of a cut, or else the clip that changed.
+priv fn touched_by(diff: zonda.proto.DocumentDiff) -> Option<str> {
+    let touched: Option<str> = .None
+    for op in diff.ops {
+        match op {
+            .ClipSplit { right_clip, .. } => touched = .Some(right_clip.id.clone())
+            .ClipSplitReverted { clip_id, .. } => touched = .Some(clip_id.clone())
+            .ClipTrimmed { clip_id, .. } => touched = .Some(clip_id.clone())
+            _ => {}
+        }
+    }
+    touched
 }
 
 /// Hands waiting keys and pointer moves to the view. Returns false when the window closes.
@@ -156,17 +229,26 @@ fn Stage.listen(mut s: Stage, wait_ms: u64) -> bool needs { ui.WindowHost } {
 }
 
 /// One refresh: the data in, the wishes out, the picture, the window.
-fn Stage.refresh(mut s: Stage, now_ns: u64) -> Cost needs { ui.WindowHost } {
+fn Stage.refresh(mut s: Stage, now_ns: u64) -> Cost needs { ui.WindowHost, player.Media } {
     let cost = Cost {}
     let t0 = ui.WindowHost.now_ns()
-    s.demo.carry_out(s.view.take_wishes(), now_ns)
-    s.demo.tick(now_ns)
-    s.demo.fill(mut s.view)
-    if s.demo.draw_picture() {
-        let _ = s.sh.upload_external(SLOT, s.demo.pixels, PICTURE_W, PICTURE_H, .Rgba8)
-        s.view.picture = .Some(ui.ImageId.external(SLOT))
-        s.w.invalidate()
+    try {
+        s.hear()?
+        let wishes = s.view.take_wishes()
+        s.playback.carry_out(wishes, now_ns)?
+        for edit in wishes.edits {
+            s.awaited += 1
+            let _ = s.orders.send(Order { edit: edit.clone(), era: s.era })
+        }
+    } catch {
+        // The project was checked when it was read, so this is a mistake in Zonda.
+        why => s.view.message = "Zonda can't play this timeline: ${why}."
     }
+    // Until a window's display reports its timing: a frame drawn now waits out two refreshes.
+    let took = s.playback.refresh(s.sh, now_ns, now_ns + (if s.offscreen { 0 } else { REFRESH_NS * 2 }))
+    s.playback.fill(mut s.view)
+    // While it plays every refresh is presented, as the display reports its timing only then.
+    if took > 0 || s.playback.playing { s.w.invalidate() }
     let t1 = ui.WindowHost.now_ns()
     s.w.input(mut s.view, ui.Input.Tick { now_ns })
     let width = s.w.slab.v.vw
@@ -176,48 +258,113 @@ fn Stage.refresh(mut s: Stage, now_ns: u64) -> Cost needs { ui.WindowHost } {
     let kind = s.w.step(s.view, mut s.sh, TEXT_SIZE)
     let t2 = ui.WindowHost.now_ns()
     cost.picture = t1 - t0
+    cost.uploaded = took > 0
     cost.window = t2 - t1
     if kind is ui.engine.FrameKind.Idle { return cost }
     // Presenting may wait for the display, so its own share is what the host reports.
-    let gpu_us = s.sh.present(mut s.w, kind, s.demo.playing)
+    let gpu_us = s.sh.present(mut s.w, kind, s.playback.playing)
     cost.submit = gpu_us * 1000
     cost.drew = gpu_us > 0
     cost
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, Sleep, std.sys.SystemEnv, std.sys.SystemStdio } {
+    provide { ui.WindowHost, player.Media, Sleep, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let .Some(o) = parse() else {
-            std.sys.Stdio.eprintln("usage: timeline [--clips N] [--missing N] [--rate NUM DEN] [--message TEXT] [--size W H] [--scale 2] [--at MS] [--zoom N] [--select N] [--play] [--shot out.png | --bench N [--window] | --selftest | --record]")
+            std.sys.Stdio.eprintln("usage: timeline FOLDER [--sound | --mute | --no-sound] [--size W H] [--scale 2] [--at MS] [--zoom N] [--select N] [--play] [--shot out.png | --bench N [--window] [--cuts] | --selftest | --sources T.txt]")
             return 2
         }
-        let .Some(s) = Stage.open(o) else {
-            std.sys.Stdio.eprintln("timeline: no window")
-            return 1
-        }
-        let ok = s.run(o)
-        s.sh.close()
-        if ok { 0 } else { 1 }
+        start(o)
     }
 }
 
-fn Stage.run(mut s: Stage, o: Options) -> bool needs { ui.WindowHost, Sleep, std.sys.Stdio } {
-    if o.selftest { return selftest(mut s) }
-    if o.record { return record(mut s) }
-    if o.bench > 0 { return bench(mut s, o.bench, !o.window) }
-    if o.shot != "" {
-        let now = s.demo.from_ns
-        for i in 0u64..80 {
-            if i == 2 { s.wheel(0.5, 0 - o.zoom.to_i32() * 24) }
-            if !s.listen(0) { return false }
-            now += REFRESH_NS
-            let _ = s.refresh(now)
+/// A window with a sentence in it, for a folder that can't be shown.
+fn empty_cut() -> Cut {
+    Cut {
+        title: "", composition: "", rate: Rate { num: 30u32, den: 1u32 }, duration: zonda.time.ZERO, width: 1920u32, height: 1080u32, backdrop: BLACK,
+        clips: [], track: zonda.doc.Track { id: "", name: "", kind: .Video, visible: true, clips: [] }, spans: [], left_out: "", locked: "",
+    }
+}
+
+priv fn nothing() -> Now { Now { cut: empty_cut(), revision: 0, undo: .Nothing, redo: .Nothing, era: 0 } }
+
+fn start(o: Options) -> u8 needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if o.sources != "" {
+        let cut = try { read_cut(o.folder)? } catch { why => { for line in why.lines { std.sys.Stdio.eprintln(line) }; return 1 } }
+        return if print_sources(cut, o.sources) { 0 } else { 1 }
+    }
+    let orders = std.sync.Channel.unbounded<Order>()
+    defer { std.sync.Channel.release(move orders) }
+    let news = std.sync.Channel.unbounded<News>()
+    defer { std.sync.Channel.release(move news) }
+    scope {
+        let side = fork { serve(o.folder, orders, news) }
+        let status = news.with_receiver { heard =>
+            let sent = orders.sink()
+            let status = show(o, sent, heard)
+            sent.release()
+            status
         }
+        // The last edits are still saved.
+        orders.close()
+        std.tasks.Task.join_ok(move side)
+        while news.try_recv() is .Ok(last) {
+            if last is .Refused(why) { for line in why.lines { std.sys.Stdio.eprintln(line) }; status = 1 }
+        }
+        status
+    }
+}
+
+/// The other thread.
+priv fn serve(folder: str, orders: std.sync.Channel<Order>, news: std.sync.Channel<News>) needs { std.sys.Fs, std.sys.Clock } {
+    orders.with_receiver { from =>
+        let to = news.sink()
+        work(folder, from, to)
+        to.release()
+    }
+}
+
+/// Opens the window on what the worker finds in the folder.
+fn show(o: Options, orders: std.sync.Sink<Order>, news: std.sync.Receiver<News>) -> u8 needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio, std.sys.Fs } {
+    let heard = try news.recv()
+    let .Ok(first) = heard else { return 1 }
+    let problem: Vec<str> = []
+    let now = match first {
+        .Found(now) => now.clone()
+        .Lost(why) => { problem = why.lines.clone(); nothing() }
+        _ => nothing()
+    }
+    for line in problem { std.sys.Stdio.eprintln(line) }
+    // Someone looking at a window reads the sentence there. A check or a measurement has failed.
+    if !problem.is_empty() && (o.selftest || o.bench > 0) { return 1 }
+    let playback = try { Playback.open(now.cut, o.sound ?? (if o.offscreen() { player.Sound.Off } else { player.Sound.On }))? } catch {
+        // The project was checked when it was read, so this is a mistake in Zonda.
+        why => { std.sys.Stdio.eprintln("Zonda can't play this timeline: ${why}."); return 1 }
+    }
+    let .Some(s) = Stage.open(o, now, problem, move playback, orders, news) else {
+        std.sys.Stdio.eprintln("Zonda can't open a window here. It needs a Wayland or X11 desktop and a graphics driver.")
+        return 1
+    }
+    let ok = s.run(o)
+    s.close()
+    if ok { 0 } else { 1 }
+}
+
+fn Stage.run(mut s: Stage, o: Options) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio, std.sys.Fs } {
+    if o.selftest { return selftest(mut s, o.folder) }
+    if o.bench > 0 { return if o.cuts { bench_cuts(mut s, o.bench) } else { bench(mut s, o.bench) } }
+    if o.shot != "" {
+        let c = Checker { now: ui.WindowHost.now_ns() }
+        c.pass(mut s, 2)
+        s.wheel(0.5, 0 - o.zoom.to_i32() * 24)
+        c.pass(mut s, 80)
+        c.settle(mut s)
         return s.sh.screenshot(o.shot)
     }
     let seen: u64 = 0
     let busy = true
-    while s.listen(if busy { 0 } else { 50 }) {
+    // Drawing waits for the display. With nothing to draw but a picture on its way, look again soon.
+    while s.listen(if busy { 0 } else if s.playback.waiting() || s.awaited > 0 { 2 } else { 50 }) {
         if seen == 2 && o.zoom > 0 { s.wheel(0.5, 0 - o.zoom.to_i32() * 24) }
         let cost = s.refresh(ui.WindowHost.now_ns())
         busy = cost.drew

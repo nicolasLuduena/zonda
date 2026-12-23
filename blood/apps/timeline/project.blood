@@ -1,0 +1,205 @@
+/// A project folder as this window needs it: the clips to draw, the spans to play, and sentences for
+/// what can't be shown.
+namespace timeline
+
+/// Why there is nothing to show: what is wrong, and then what helps or the detail.
+@derive(Eq, Show)
+struct Trouble { lines: Vec<str> }
+
+struct Cut {
+    title: str
+    /// The id of the composition that is shown.
+    composition: str
+    rate: Rate
+    duration: zonda.time.Ticks
+    width: u32
+    height: u32
+    backdrop: ui.Color
+    clips: Vec<Clip>
+    /// The track that is drawn and played.
+    track: zonda.doc.Track
+    /// What the player gets: files that are there, at speed 1.
+    spans: Vec<player.Span>
+    /// One line about the parts that are left out, or "".
+    left_out: str
+    /// Why no clip here can be edited, or "".
+    locked: str
+}
+
+/// What the window needs of `project`, which was read from the folder `dir`.
+fn cut_of(dir: str, project: zonda.doc.Project) -> Cut needs { std.sys.Fs } fails { Trouble } {
+    let .Some(id) = timed_composition(project) else { fail Trouble { lines: nothing_timed(project) } }
+    let .Some(timeline) = timeline_of(project, id) else { fail Trouble { lines: nothing_timed(project) } }
+    let track = if timeline.first_video_track() is .Some(i) {
+        timeline.tracks[i].clone()
+    } else {
+        zonda.doc.Track { id: "", name: "", kind: .Video, visible: true, clips: [] }
+    }
+    let paths = found_media(dir, project, track)
+    // The file lists clips in the order they were added.
+    let ordered = track.clips.clone()
+    ordered.sort_by(|a, b| a.timeline_in.cmp(b.timeline_in))
+    let clips: Vec<Clip> = []
+    for i in 0..ordered.len() {
+        let c = ordered[i]
+        let media = if project.media.get_view(c.media_id) is .Some(m) { m.duration } else { Option<zonda.time.Ticks>.None }
+        let (first, last) = reach(ordered, i, timeline.duration.value, media)
+        clips.push(Clip {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            start: c.timeline_in,
+            length: c.duration,
+            missing: !paths.contains(c.media_id),
+            other_speed: !plain_speed(c.playback_rate),
+            first, last,
+            unmeasured: media is .None,
+        })
+    }
+    let spans = try { track.video_spans()? } catch { e => fail Trouble { lines: sentences(e, dir) } }
+    let playable: Vec<player.Span> = []
+    for s in spans {
+        if !plain_speed(s.playback_rate) { continue }
+        let .Some(path) = paths.lookup(s.media_id) else { continue }
+        playable.push(player.Span { path, timeline_in: s.timeline_in, duration: s.duration, source_in: s.source_in })
+    }
+    let bg = timeline.background
+    Cut {
+        title: project.title.clone(),
+        locked: if project.has_shader_transitions(id) { "This timeline has transitions between its clips. Zonda can't edit those here yet." } else { "" },
+        rate: Rate { num: timeline.frame_rate.num, den: timeline.frame_rate.den },
+        duration: timeline.duration,
+        width: timeline.width,
+        height: timeline.height,
+        backdrop: ui.Color.srgb(channel(bg.r), channel(bg.g), channel(bg.b), 1.0),
+        left_out: left_out(project, id, timeline, track),
+        clips,
+        track,
+        spans: playable,
+        composition: id,
+    }
+}
+
+priv fn channel(x: f32) -> u8 { (x * 255.0).round().to_u8() }
+
+fn plain_speed(rate: zonda.time.Rational) -> bool { rate.num() == rate.den() }
+
+priv fn timeline_of(p: zonda.doc.Project, id: str) -> Option<zonda.doc.Timeline> {
+    let .Some(comp) = p.compositions.get_view(id) else { return .None }
+    match comp.body {
+        .Timed { timeline } => .Some(timeline.clone()),
+        .Static { .. } => .None,
+    }
+}
+
+/// The composition the Rust window opens: that of the first deliverable, or else the first one. If
+/// that one has no timeline, the first that has.
+priv fn timed_composition(p: zonda.doc.Project) -> Option<str> {
+    if p.first_deliverable_composition_id() is .Some(id) && timeline_of(p, id) is .Some(_) { return .Some(id) }
+    for id in zonda.doc.sorted_keys(p.compositions) {
+        if timeline_of(p, id) is .Some(_) { return .Some(id.clone()) }
+    }
+    .None
+}
+
+priv fn nothing_timed(p: zonda.doc.Project) -> Vec<str> {
+    let name = shortened(p.title, 40)
+    if p.compositions.len() == 0 { return ["\"$name\" is still empty.", "Add a video to it to see a timeline here."] }
+    ["\"$name\" has no timeline to play.", "It only has still pages, which this window can't show yet."]
+}
+
+/// The files of the track's media that are where the project says.
+priv fn found_media(dir: str, p: zonda.doc.Project, track: zonda.doc.Track) -> Map<str, str> needs { std.sys.Fs } {
+    let paths: Map<str, str> = Map.new()
+    let tried: Set<str> = Set.new()
+    for c in track.clips {
+        if !tried.insert(c.media_id.clone()) { continue }
+        let .Some(media) = p.media.get_view(c.media_id) else { continue }
+        // Whatever keeps the file from being used, for the user it isn't there.
+        let found = try zonda.doc.resolve_smart_media_path(dir, media)
+        if found is .Ok(path) { paths.insert(c.media_id.clone(), path.clone()) }
+    }
+    paths
+}
+
+priv fn counted(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+/// Names what the project has that this window neither shows nor plays. Hidden tracks and muted ones
+/// are not missed.
+priv fn left_out(p: zonda.doc.Project, id: str, timeline: zonda.doc.Timeline, shown: zonda.doc.Track) -> str {
+    let videos: u64 = 0
+    let overlays: u64 = 0
+    let captions = false
+    for t in timeline.tracks {
+        if !t.visible || t.clips.is_empty() || t.id == shown.id { continue }
+        match t.kind {
+            .Video => videos += 1
+            .Overlay => overlays += 1
+            .Caption => captions = true
+        }
+    }
+    let sounds: u64 = 0
+    for t in p.audio_tracks_for(id) { if !t.muted && !t.clips.is_empty() { sounds += 1 } }
+    let shapes: u64 = 0
+    for s in p.timed_shapes_for(id) { if s.visible { shapes += 1 } }
+    let speeds: u64 = 0
+    let placed: u64 = 0
+    let faded: u64 = 0
+    for c in shown.clips {
+        if !plain_speed(c.playback_rate) { speeds += 1; continue }
+        if p.media.get_view(c.media_id) is .Some(m) && !fills_canvas(c.transform, m.width, m.height, timeline) { placed += 1 }
+        if c.opacity < 1.0f32 { faded += 1 }
+    }
+    let effects = p.has_shader_transitions(id)
+    if p.ext.lookup(zonda.doc.SHADER_EFFECTS_EXT_NAMESPACE) is .Some(raw) && raw.contains("\"shader_id\"") { effects = true }
+
+    let parts: Vec<str> = []
+    if videos > 0 { parts.push(counted(videos, "more video track", "more video tracks")) }
+    if overlays > 0 { parts.push(counted(overlays, "overlay track", "overlay tracks")) }
+    if captions { parts.push("captions") }
+    if sounds > 0 { parts.push(counted(sounds, "audio track", "audio tracks")) }
+    if shapes > 0 { parts.push(counted(shapes, "shape", "shapes")) }
+    if speeds > 0 { parts.push(counted(speeds, "clip at another speed", "clips at another speed")) }
+    if placed > 0 { parts.push("the placement of ${counted(placed, "clip", "clips")}") }
+    if faded > 0 { parts.push("the opacity of ${counted(faded, "clip", "clips")}") }
+    if effects { parts.push("effects") }
+    if parts.is_empty() { return "" }
+    let list = ""
+    for i in 0..parts.len() {
+        if i > 0 { list.push(if i + 1 == parts.len() { " and " } else { ", " }) }
+        list.push(parts[i])
+    }
+    "In the project, but not shown or heard here yet: $list."
+}
+
+/// Whether a clip's picture is upright, in the middle and as large as fits, which is how it is drawn
+/// here. `x` and `y` are the picture's centre on the canvas.
+priv fn fills_canvas(t: zonda.doc.Transform2D, media_w: u32, media_h: u32, timeline: zonda.doc.Timeline) -> bool {
+    let (w, h) = (timeline.width.to_f32(), timeline.height.to_f32())
+    if t.rotation_deg != 0.0f32 || (t.x - w / 2.0).abs() > 1.0 || (t.y - h / 2.0).abs() > 1.0 { return false }
+    let fit = std.num.min(w / std.num.max(media_w, 1u32).to_f32(), h / std.num.max(media_h, 1u32).to_f32())
+    let off_w = (t.scale_x - fit).abs() * media_w.to_f32()
+    let off_h = (t.scale_y - fit).abs() * media_h.to_f32()
+    off_w <= 2.0 && off_h <= 2.0
+}
+
+/// What went wrong with the folder, for people.
+fn sentences(e: zonda.doc.DocError, folder: str) -> Vec<str> {
+    match e {
+        .Io { path, kind, detail } => {
+            if kind == "NotFound" { return ["There is no folder \"$folder\".", "Check the name, or whether its disk is connected."] }
+            if kind == "PermissionDenied" { return ["Zonda isn't allowed to open \"$path\".", "Change who may read and write it, then try again."] }
+            ["Zonda can't open \"$path\".", "The system says: $detail."]
+        }
+        .NotADirectory { .. } => ["\"$folder\" is a file, not a project folder.", "Open the folder that holds zonda.json."]
+        .MissingProjectFile { .. } => ["\"$folder\" is not a Zonda project.", "A project folder holds a file named zonda.json."]
+        .PathTraversal { .. } => ["\"$folder\" has a link in it that leads out of the project.", "Zonda doesn't follow those, to keep other files safe."]
+        .UnsupportedSchemaVersion { found, expected } => if found > expected {
+            ["This project was made by a newer Zonda.", "Update Zonda to open it."]
+        } else {
+            ["This project was made by a Zonda too old for this one to read."]
+        }
+        .FileTooLarge { .. } => ["The project file is too large for Zonda to open."]
+        .MalformedJson { class: .Data, detail } => ["The project file zonda.json holds something this Zonda doesn't know.", "It may come from a newer Zonda. In detail: $detail."]
+        _ => ["The project file zonda.json is damaged, so Zonda can't open it.", "What is wrong in it: ${e.message()}."]
+    }
+}

@@ -1,0 +1,103 @@
+namespace timeline
+
+const HEAD: str = "\"schema_version\": 1, \"title\": \"Trip\", \"created_at\": \"2026-01-01T00:00:00Z\", \"updated_at\": \"2026-01-01T00:00:00Z\", \"ext\": {}"
+
+/// `length` is in tenths of a second. Without one the project doesn't say how long the file is.
+fn media_json(id: str, length: i64 = 0) -> str {
+    let long = if length > 0 { ", \"duration\": ${length * (SECOND / 10)}" } else { "" }
+    "\"$id\": {\"id\": \"$id\", \"kind\": \"video\", \"storage\": \"copied_asset\", \"asset_path\": \"assets/$id.mp4\", \"sha256\": \"${"0".repeat(64)}\", \"size_bytes\": 1, \"width\": 160, \"height\": 90$long}"
+}
+
+/// A clip of media `id`, in tenths of a second, at speed `num`.
+fn clip_json(name: str, id: str, start: i64, length: i64, source: i64, num: i64 = 1, x: str = "80.0") -> str {
+    let s = SECOND / 10
+    "{\"id\": \"$name\", \"name\": \"$name\", \"media_id\": \"$id\", \"timeline_in\": ${start * s}, \"duration\": ${length * s}, \"source_in\": ${source * s}, \"playback_rate\": {\"num\": $num, \"den\": 1}, \"opacity\": 1.0, \"transform\": {\"x\": $x, \"y\": 45.0, \"scale_x\": 1.0, \"scale_y\": 1.0, \"rotation_deg\": 0.0}}"
+}
+
+fn track_json(id: str, visible: bool, clips: str) -> str { "{\"id\": \"$id\", \"name\": \"$id\", \"kind\": \"video\", \"visible\": $visible, \"clips\": [$clips]}" }
+
+/// Ten seconds at 160 by 90.
+fn timed_json(id: str, tracks: str) -> str {
+    "\"$id\": {\"id\": \"$id\", \"name\": \"$id\", \"body\": {\"kind\": \"timed\", \"timeline\": {\"width\": 160, \"height\": 90, \"background\": {\"r\": 1.0, \"g\": 0.5, \"b\": 0.0, \"a\": 1.0}, \"frame_rate\": {\"num\": 25, \"den\": 1}, \"duration\": ${10 * SECOND}, \"tracks\": [$tracks]}}}"
+}
+
+priv const PAGE: str = "\"a-poster\": {\"id\": \"a-poster\", \"name\": \"Poster\", \"body\": {\"kind\": \"static\", \"pages\": [{\"id\": \"p\", \"name\": \"P\", \"width\": 10, \"height\": 10, \"background\": {\"r\": 0.0, \"g\": 0.0, \"b\": 0.0, \"a\": 1.0}, \"layers\": []}]}}"
+
+/// Reads a project of these compositions, with files for media `a` and `b` but none for `gone`.
+priv fn written(dir: str, compositions: str) -> Result<Cut, Trouble> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/assets")?
+    std.sys.write_text("$dir/assets/a.mp4", "a")?
+    std.sys.write_text("$dir/assets/b.mp4", "b")?
+    std.sys.write_text("$dir/zonda.json", "{$HEAD, \"media\": {${media_json("a")}, ${media_json("b")}, ${media_json("gone")}}, \"compositions\": {$compositions}}")?
+    try read_cut(dir)
+}
+
+test "a project becomes clips in order, and spans without the cuts that change nothing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let clips = "${clip_json("c", "b", 50, 20, 3)}, ${clip_json("a", "a", 0, 20, 5)}, ${clip_json("b", "a", 20, 30, 25)}"
+        let cut = (written(dir.path(), "$PAGE, ${timed_json("main", track_json("v", true, clips))}")?)?
+        assert cut.title == "Trip" && cut.left_out == "" && cut.width == 160u32 && cut.rate.num == 25u32
+        assert cut.clips.len() == 3 && cut.clips[0].id == "a" && cut.clips[1].id == "b" && cut.clips[2].id == "c"
+        assert !cut.clips[0].missing && !cut.clips[0].other_speed
+        assert cut.spans.len() == 2
+        assert cut.spans[0].path.ends_with("/assets/a.mp4") && cut.spans[0].duration.value == 5 * SECOND && cut.spans[0].source_in.value == SECOND / 2
+        assert cut.spans[1].path.ends_with("/assets/b.mp4") && cut.spans[1].timeline_in.value == 5 * SECOND
+    }
+}
+
+test "a lost file leaves a marked clip and a gap, and the rest still plays" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let clips = "${clip_json("x", "a", 0, 20, 0)}, ${clip_json("y", "gone", 20, 20, 0)}, ${clip_json("z", "b", 40, 20, 0)}"
+        let cut = (written(dir.path(), timed_json("main", track_json("v", true, clips)))?)?
+        assert !cut.clips[0].missing && cut.clips[1].missing && !cut.clips[2].missing
+        assert cut.spans.len() == 2 && cut.spans[1].timeline_in.value == 4 * SECOND
+    }
+}
+
+test "what isn't played is named in one line" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let first = track_json("v", true, "${clip_json("x", "a", 0, 20, 0, 2)}, ${clip_json("y", "a", 20, 20, 0, 1, "10.0")}")
+        let hidden = track_json("h", false, clip_json("w", "a", 0, 5, 0))
+        let more = track_json("m", true, clip_json("z", "b", 0, 5, 0))
+        let cut = (written(dir.path(), timed_json("main", "$hidden, $first, $more"))?)?
+        assert cut.track.id == "v" && cut.clips[0].other_speed && cut.spans.len() == 1
+        assert cut.left_out == "In the project, but not shown or heard here yet: 1 more video track, 1 clip at another speed and the placement of 1 clip."
+    }
+}
+
+test "a folder that can't be shown gets sentences" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.test.TempDir.with_prefix("zonda-timeline")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let gone = try read_cut("$at/nowhere")
+        assert gone is .Err(t) && t.lines[0] == "There is no folder \"$at/nowhere\"."
+        let bare = try read_cut(at)
+        assert bare is .Err(t) && t.lines[0] == "\"$at\" is not a Zonda project."
+        let pages = written(at, PAGE)?
+        assert pages is .Err(t) && t.lines[0] == "\"Trip\" has no timeline to play."
+        let empty = written(at, "")?
+        assert empty is .Err(t) && t.lines[0] == "\"Trip\" is still empty."
+        let file = try read_cut("$at/zonda.json")
+        assert file is .Err(t) && t.lines[0] == "\"$at/zonda.json\" is a file, not a project folder."
+        std.sys.write_text("$at/zonda.json", "{\"schema_version\"")?
+        let broken = try read_cut(at)
+        assert broken is .Err(t) && t.lines[0] == "The project file zonda.json is damaged, so Zonda can't open it."
+        std.sys.write_text("$at/zonda.json", "{\"schema_version\": 9, \"title\": \"Trip\"}")?
+        let strange = try read_cut(at)
+        assert strange is .Err(t) && t.lines[0] == "The project file zonda.json holds something this Zonda doesn't know."
+        std.sys.write_text("$at/zonda.json", "{\"schema_version\": 9, \"title\": \"Trip\", \"created_at\": \"x\", \"updated_at\": \"x\", \"media\": {}, \"compositions\": {}, \"ext\": {}}")?
+        let newer = try read_cut(at)
+        assert newer is .Err(t) && t.lines[0] == "This project was made by a newer Zonda."
+        // A path with `..` in it is as good as any.
+        assert written(at, timed_json("main", track_json("v", true, "")))? is .Ok(cut) && cut.clips.is_empty()
+        let round = try read_cut("$at/assets/..")
+        assert round is .Ok(cut) && cut.title == "Trip"
+    }
+}

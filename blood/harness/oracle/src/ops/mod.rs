@@ -7,12 +7,15 @@ mod chats;
 mod doc;
 mod doc_captions;
 mod doc_copy;
+mod doc_eval_page;
+mod doc_eval_timed;
 mod doc_layers;
 mod doc_media;
 mod doc_variables;
 mod engine;
 mod i18n;
 mod proto;
+mod proto_layout;
 mod time;
 
 use std::error::Error;
@@ -32,12 +35,15 @@ const TABLES: &[Table] = &[
     doc::OPS,
     doc_captions::OPS,
     doc_copy::OPS,
+    doc_eval_page::OPS,
+    doc_eval_timed::OPS,
     doc_layers::OPS,
     doc_media::OPS,
     doc_variables::OPS,
     engine::OPS,
     i18n::OPS,
     proto::OPS,
+    proto_layout::OPS,
     time::OPS,
     FILES,
 ];

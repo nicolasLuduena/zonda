@@ -61,6 +61,7 @@ impl ui.App<Msg> for Shell {
     fn draw(s: Self, mut v: ui.View<Msg>) { view(s, mut v) }
 
     fn on(mut s: Self, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        let was_palette = s.desk.overlay == .Some(.Palette)
         match msg {
             .ToggleSwitcher => s.desk.switcher_open = !s.desk.switcher_open
             .SetMode(mode) => s.desk.layout.set_mode(mode)
@@ -79,6 +80,14 @@ impl ui.App<Msg> for Shell {
             .Panel(m) => s.panels.on(m, s.desk, mut s.out, mut cmds)
         }
         s.settle()
+        let is_palette = s.desk.overlay == .Some(.Palette)
+        if !was_palette && is_palette {
+            s.out.speak_for(.Palette)
+            zonda_ui.panels.palette.on_open(mut s.panels.palette, s.desk, mut s.out, mut cmds)
+            s.settle()
+        } else if was_palette && !is_palette {
+            zonda_ui.panels.palette.on_close(mut s.panels.palette, mut cmds)
+        }
     }
 }
 
@@ -88,21 +97,28 @@ fn Shell.set_locale(mut s: Shell, tag: str) {
     if set is .Ok(_) { s.tell(.None, .LocaleChanged) }
 }
 
+priv fn Shell.set_overlay(mut s: Shell, now: Option<Overlay>) {
+    let was = s.desk.overlay
+    if was == now { return }
+    s.desk.overlay = now
+    s.tell(.None, .OverlayChanged { was, now })
+}
+
 fn Shell.show(mut s: Shell, one: Overlay) {
     if one is .TimeTravel | .VideoGen && s.desk.mirror is .None { return }
-    s.desk.overlay = .Some(one)
+    s.set_overlay(.Some(one))
 }
 
 /// The palette covers everything, so while it is open only its own key works.
 priv fn Shell.toggle(mut s: Shell, one: Overlay) {
-    if s.desk.overlay == .Some(one) { s.desk.overlay = .None; return }
+    if s.desk.overlay == .Some(one) { s.set_overlay(.None); return }
     if s.desk.has_blocking_modal() && !s.desk.has_open_drawer() { return }
     s.show(one)
 }
 
 /// Closes the topmost thing that Escape closes.
 fn Shell.escape(mut s: Shell) {
-    if s.desk.overlay is .Some(_) { s.desk.overlay = .None }
+    if s.desk.overlay is .Some(_) { s.set_overlay(.None) }
     else if s.desk.over_canvas is .Some(_) { s.desk.over_canvas = .None }
     else { s.dragging = .None }
 }
@@ -130,7 +146,7 @@ fn Shell.on_splitter(mut s: Shell, handle: zonda.layout.SplitterHandle, event: k
 
 /// Does what the panels asked for, as far as it needs no one else. What the panels say to that is
 /// done too, a few rounds at most, so that two of them can't keep each other busy for ever.
-priv fn Shell.settle(mut s: Shell) {
+fn Shell.settle(mut s: Shell) {
     for _ in 0u64..8 {
         let asks = s.out.take()
         if asks.is_empty() { return }
@@ -138,21 +154,32 @@ priv fn Shell.settle(mut s: Shell) {
     }
 }
 
-priv fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
+fn Shell.do_ask(mut s: Shell, from: PanelId, move ask: Ask) {
     match ask {
         .Show(one) => s.show(one)
         .CoverCanvas(one) => s.desk.over_canvas = .Some(one)
         .Close => s.escape()
         .ShowTab(tab) => s.desk.layout.selection.active_chat_tab = tab
         .ShowSection(section) => s.desk.layout.selection.active_resource_section = section
-        .SelectDeliverable(id) => s.desk.layout.selection.selected_deliverable_id = id.clone()
-        .SelectComposition { id, page_id } => { s.desk.composition_id = id.clone(); s.desk.page_id = page_id.clone() }
+        .SelectDeliverable(id) => {
+            if s.desk.layout.selection.selected_deliverable_id != id {
+                s.desk.layout.selection.selected_deliverable_id = id.clone()
+                s.tell(.None, .SelectionChanged)
+            }
+        }
+        .SelectComposition { id, page_id } => {
+            if s.desk.composition_id != id || s.desk.page_id != page_id {
+                s.desk.composition_id = id.clone()
+                s.desk.page_id = page_id.clone()
+                s.tell(.None, .SelectionChanged)
+            }
+        }
         .SelectLayer(id) => s.desk.layout.selection.selected_layer_id = id.clone()
         .SetMode(mode) => s.desk.layout.set_mode(mode)
         .SetLocale(tag) => s.set_locale(tag)
         .Say(text) => s.desk.notice = if text == "" { .None } else { .Some(Notice { text: text.clone() }) }
         .SayRefused { project_dir, keeps_draft } => s.show_refused(project_dir, keeps_draft)
-        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } =>
+        .Call { .. } | .Edit { .. } | .Undo | .Redo | .NewProject { .. } | .OpenProject { .. } | .PickFolder { .. } | .PickFiles { .. } | .ReadClipboard { .. } =>
             s.errands.push(Errand { from, ask: move ask })
     }
 }
@@ -164,7 +191,7 @@ priv fn Shell.tell(mut s: Shell, to: Option<PanelId>, event: Event) {
 
 /// What happens between two frames: takes in the news, sends what was asked for, looks after the
 /// system's dialog. Says whether the window has to be drawn anew.
-pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop } {
+pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.sync.Channel<News>, mut sh: ui.Window) -> bool needs { std.sys.Clock, ui.LinuxDesktop, ui.WindowHost, std.sys.Fs } {
     let changed = false
     // Every notice that is there now has been on screen.
     if s.desk.notice is .Some(n) && !n.seen { s.desk.notice = .Some(Notice { text: n.text.clone(), refused_for: n.refused_for.clone(), keeps_draft: n.keeps_draft, seen: true }) }
@@ -173,11 +200,13 @@ pub fn Shell.pump(mut s: Shell, orders: std.sync.Channel<Request>, news: std.syn
         changed = s.take_waiting(news) || changed
         s.settle()
         if s.errands.is_empty() { break }
-        for errand in move std.mem.replace(mut s.errands, []) { s.run(move errand, orders, sh) }
+        for errand in move std.mem.replace(mut s.errands, []) { changed = s.run(move errand, orders, sh) || changed }
         if !s.desk.headless { break }
         changed = s.wait_for(news, HEADLESS_ACTION_NS) || changed
     }
-    s.watch_dialog(sh) || changed
+    let dialog_changed = s.watch_dialog(sh)
+    let img_changed = s.panels.canvas.sync_image(mut sh)
+    dialog_changed || img_changed || changed
 }
 
 /// Whether it is worth looking again soon.
@@ -203,7 +232,7 @@ priv fn Shell.wait_for(mut s: Shell, news: std.sync.Channel<News>, limit_ns: u64
     }
 }
 
-priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) needs { ui.LinuxDesktop } {
+priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Request>, sh: ui.Window) -> bool needs { ui.LinuxDesktop, ui.WindowHost } {
     let from = errand.from
     let open = s.desk.project_dir()
     match errand.ask {
@@ -215,8 +244,16 @@ priv fn Shell.run(mut s: Shell, move errand: Errand, orders: std.sync.Channel<Re
         .OpenProject { path } => s.order(orders, from, "open-project", .None, true, .OpenProject { path: path.clone() })
         .PickFolder { tag, title } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), can_choose_files: false, can_choose_directories: true })
         .PickFiles { tag, title, extensions, many } => s.pick(sh, from, tag, ui.OpenFileOptions { title: .Some(title.clone()), allows_multiple: many, allowed_extensions: extensions.clone() })
+        .ReadClipboard { tag } => {
+            if sh.clipboard_read() is .Some(text) {
+                s.tell(.Some(from), .Clipboard { tag: tag.clone(), text: move text })
+                s.settle()
+                return true
+            }
+        }
         _ => {}
     }
+    false
 }
 
 priv fn Shell.order(mut s: Shell, orders: std.sync.Channel<Request>, from: PanelId, tag: str, project_dir: Option<str>, edits: bool, move order: Order) {
@@ -282,6 +319,7 @@ fn Shell.take_in(mut s: Shell, move news: News) {
         .Missed => s.tell(.None, .EventsMissed)
         .Done { id, outcome } => s.done(id, move outcome)
     }
+    s.settle()
 }
 
 priv fn Shell.adopt(mut s: Shell, move picture: Picture) {

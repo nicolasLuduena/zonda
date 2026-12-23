@@ -1,0 +1,1210 @@
+/// Pure UI state machine for the ACP Chat Pane (threads, active agent/Skills, streaming turns,
+/// resync, late-event & unreadable-count handling, permissions, session config, staged attachments,
+/// collapsible tool-call step cards, and preview job collection).
+/// Ported from `ChatPaneState` in `crates/zonda-ui/src/chat.rs` (`3b04b1d`).
+namespace zonda_ui.panels.chat
+
+@derive(Eq, Hash, Show)
+priv struct TurnSeqKey {
+    thread_id: str
+    turn_id: str
+}
+
+/// Pure UI state machine for the ACP Chat Pane.
+pub struct ChatPaneState {
+    priv selected_profile_val: zonda.chats.AgentProfileKind = .ClaudeCode
+    priv preferred_thread_id_val: Option<str> = .None
+    priv threads_val: Vec<zonda.chats.ChatThreadSummary> = []
+    priv unreadable_chats_val: Vec<zonda.chats.UnreadableChat> = []
+    priv more_unreadable_chats: u64 = 0
+    priv active_thread_val: Option<zonda.chats.ChatThread> = .None
+    /// Daemon profile of the loaded active thread, preserved across local profile switches so
+    /// stale WebSocket config updates can be scoped to the profile they belong to.
+    priv active_thread_origin_profile: Option<zonda.chats.AgentProfileKind> = .None
+    priv active_skills_val: Vec<ActiveSkillBadge> = []
+    priv expanded_steps: Set<str> = Set.new()
+    priv last_sequences: Map<TurnSeqKey, u64> = Map.new()
+    /// What the pane shows of the active thread may differ from what the daemon has: a turn ended
+    /// or an event went missing.
+    priv needs_refresh: bool = false
+    priv cancel_requested_val: bool = false
+    priv chat_error_val: Option<str> = .None
+    priv agent_status_map: Map<str, ChatAgentStatus> = Map.new()
+    /// Latest session configuration reported by each agent profile (keyed by `profile_as_str`).
+    pub session_config: Map<str, zonda.acp.SessionConfigState> = Map.new()
+    /// Live session configuration of the active thread, when the daemon reported one.
+    pub thread_session_config: Option<zonda.acp.SessionConfigState> = .None
+    /// Latest prompt content capabilities reported by each agent profile (keyed by `profile_as_str`).
+    pub prompt_capabilities: Map<str, zonda.acp.PromptCapabilities> = Map.new()
+    /// Attachments staged in the composer, in insertion order.
+    pub staged_attachments_val: Vec<StagedChatAttachment> = []
+    /// Whether a file drag is currently hovering the composer drop target.
+    pub drop_hovered_val: bool = false
+    priv fallback_permission_policy: zonda.acp.FallbackPermissionPolicy = .Ask
+    /// Questions agents are waiting on, oldest first.
+    priv pending_permissions: Vec<ChatPermissionPrompt> = []
+    priv id_counter: u64 = 0
+    priv rev: u64 = 0
+}
+
+priv fn new_chat_pane(initial_profile: zonda.chats.AgentProfileKind) -> ChatPaneState {
+    ChatPaneState { selected_profile_val: initial_profile }
+}
+
+priv fn pane_revision(s: ChatPaneState) -> u64 { s.rev }
+
+@overflow(wrap)
+priv fn ChatPaneState.bump_revision(mut s: ChatPaneState) {
+    s.rev = s.rev + 1u64
+}
+
+priv fn pane_active_profile(s: ChatPaneState) -> zonda.chats.AgentProfileKind {
+    s.selected_profile_val
+}
+
+pub fn ChatPaneState.selected_profile(s: ChatPaneState) -> zonda.chats.AgentProfileKind {
+    s.selected_profile_val
+}
+
+pub fn ChatPaneState.set_selected_profile(mut s: ChatPaneState, profile: zonda.chats.AgentProfileKind) {
+    s.selected_profile_val = profile
+    s.thread_session_config = .None
+    if s.active_thread_val is .Some(thread) {
+        let updated = thread.clone()
+        updated.profile = profile
+        s.active_thread_val = .Some(move updated)
+    }
+    s.bump_revision()
+}
+
+/// Active session configuration: the live thread's options when known, otherwise the
+/// selected profile's latest advertised options.
+pub fn ChatPaneState.active_session_config(s: ChatPaneState) -> Option<zonda.acp.SessionConfigState> {
+    if s.thread_session_config is .Some(cfg) {
+        return .Some(cfg.clone())
+    }
+    s.session_config.lookup(profile_as_str(s.selected_profile_val))
+}
+
+/// Prompt content capabilities advertised by the selected profile (fail-closed default).
+priv fn pane_active_prompt_capabilities(s: ChatPaneState) -> zonda.acp.PromptCapabilities {
+    s.prompt_capabilities.lookup(profile_as_str(s.selected_profile_val)) ?? zonda.acp.PromptCapabilities {}
+}
+
+/// Fallback permission policy for the active thread.
+priv fn pane_active_fallback_policy(s: ChatPaneState) -> zonda.acp.FallbackPermissionPolicy {
+    s.fallback_permission_policy
+}
+
+/// Effective composer preferences for the active thread or the next new thread.
+priv fn pane_active_preferences(s: ChatPaneState) -> zonda.chats.ChatThreadPreferences {
+    let config = s.active_session_config()
+    let model_id: Option<str> = match config {
+        .Some(cfg) => match cfg.model_option() {
+            .Some(opt) if !opt.current_value.is_empty() => .Some(opt.current_value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let effort_id: Option<str> = match config {
+        .Some(cfg) => match cfg.effort_option() {
+            .Some(opt) if !opt.current_value.is_empty() => .Some(opt.current_value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let mode_id: Option<str> = match config {
+        .Some(cfg) => match cfg.mode_option() {
+            .Some(opt) if !opt.current_value.is_empty() => .Some(opt.current_value.clone()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+    let stored_model: Option<str> = match s.active_thread_val {
+        .Some(t) => t.preferences.model_id.clone(),
+        .None => .None,
+    }
+    let stored_effort: Option<str> = match s.active_thread_val {
+        .Some(t) => t.preferences.effort_id.clone(),
+        .None => .None,
+    }
+    let stored_mode: Option<str> = match s.active_thread_val {
+        .Some(t) => t.preferences.mode_id.clone(),
+        .None => .None,
+    }
+    zonda.chats.ChatThreadPreferences {
+        model_id: if model_id.is_some() { model_id } else { stored_model },
+        effort_id: if effort_id.is_some() { effort_id } else { stored_effort },
+        mode_id: if mode_id.is_some() { mode_id } else { stored_mode },
+        fallback_permission_policy: s.fallback_permission_policy,
+    }
+}
+
+/// Applies the session configuration and prompt capabilities returned with an agent status
+/// check. `.None` configuration clears any previously advertised options for that profile.
+fn ChatPaneState.apply_agent_status_config(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+    config: Option<zonda.acp.SessionConfigState>,
+    capabilities: Option<zonda.acp.PromptCapabilities>,
+) {
+    let key = profile_as_str(profile)
+    match config {
+        .Some(cfg) => {
+            s.session_config.insert(key.clone(), cfg.clone())
+            if s.selected_profile_val == profile
+                && s.active_thread_origin_profile == .Some(profile)
+                && s.active_thread_val is .Some(thread) {
+                let effective = cfg.clone()
+                overlay_thread_preferences_on_config(mut effective, thread.preferences)
+                s.thread_session_config = .Some(move effective)
+            }
+        }
+        .None => {
+            let _ = s.session_config.remove(key.clone())
+            if s.selected_profile_val == profile
+                && s.active_thread_origin_profile == .Some(profile) {
+                s.thread_session_config = .None
+            }
+        }
+    }
+    if capabilities is .Some(caps) {
+        s.prompt_capabilities.insert(key, caps)
+    }
+    s.bump_revision()
+}
+
+/// Applies a live session configuration update for the active thread.
+fn ChatPaneState.apply_session_config_update(
+    mut s: ChatPaneState,
+    config: zonda.acp.SessionConfigState,
+) {
+    if s.active_thread_val is .Some(thread) {
+        let updated = thread.clone()
+        if config.model_option() is .Some(opt) && !opt.current_value.is_empty() {
+            updated.preferences.model_id = .Some(opt.current_value.clone())
+        }
+        if config.effort_option() is .Some(opt) && !opt.current_value.is_empty() {
+            updated.preferences.effort_id = .Some(opt.current_value.clone())
+        }
+        if config.mode_option() is .Some(opt) && !opt.current_value.is_empty() {
+            updated.preferences.mode_id = .Some(opt.current_value.clone())
+        }
+        s.active_thread_val = .Some(move updated)
+    }
+    s.thread_session_config = .Some(config.clone())
+    s.bump_revision()
+}
+
+/// Optimistically applies a picked configuration choice by option id and value.
+fn ChatPaneState.apply_config_choice(
+    mut s: ChatPaneState,
+    option_id: str,
+    value: str,
+) -> bool {
+    let .Some(config) = s.active_session_config() else { return false }
+    let found_cat: Option<zonda.acp.SessionConfigCategory> = .None
+    for i in 0..config.options.len() {
+        if config.options[i].id == option_id {
+            let has_choice = for choice in config.options[i].options {
+                if choice.value == value { break true }
+            } else { false }
+            if !has_choice { return false }
+            config.options[i].current_value = value.clone()
+            found_cat = .Some(config.options[i].category)
+            break
+        }
+    }
+    let .Some(category) = found_cat else { return false }
+    s.thread_session_config = .Some(move config)
+    if s.active_thread_val is .Some(thread) {
+        let updated = thread.clone()
+        match category {
+            .Model => updated.preferences.model_id = .Some(value.clone()),
+            .ThoughtLevel => updated.preferences.effort_id = .Some(value.clone()),
+            .Mode => updated.preferences.mode_id = .Some(value.clone()),
+            .Other => {}
+        }
+        s.active_thread_val = .Some(move updated)
+    }
+    s.bump_revision()
+    true
+}
+
+/// Sets the fallback permission policy used when an agent advertises no modes.
+fn ChatPaneState.set_fallback_permission_policy(
+    mut s: ChatPaneState,
+    policy: zonda.acp.FallbackPermissionPolicy,
+) {
+    let thread_changed = s.active_thread_val is .Some(t) && t.preferences.fallback_permission_policy != policy
+    if s.fallback_permission_policy != policy || thread_changed {
+        s.fallback_permission_policy = policy
+        if s.active_thread_val is .Some(thread) {
+            let updated = thread.clone()
+            updated.preferences.fallback_permission_policy = policy
+            s.active_thread_val = .Some(move updated)
+        }
+        s.bump_revision()
+    }
+}
+
+/// Staged composer attachments.
+priv fn pane_staged_attachments(s: ChatPaneState) -> [StagedChatAttachment] {
+    s.staged_attachments_val.view_of()
+}
+
+/// Whether a file drag is hovering the composer drop target.
+priv fn pane_drop_hovered(s: ChatPaneState) -> bool { s.drop_hovered_val }
+
+/// Updates the composer drop-hover highlight.
+fn ChatPaneState.set_drop_hovered(mut s: ChatPaneState, hovered: bool) {
+    if s.drop_hovered_val != hovered {
+        s.drop_hovered_val = hovered
+        s.bump_revision()
+    }
+}
+
+priv fn file_name_of_path(path: str) -> str {
+    let base = zonda_ui.folder_name(path)
+    let trimmed = "${base.trim()}"
+    if !trimmed.is_empty() { trimmed } else { "${path.trim()}" }
+}
+
+/// Stages local filesystem attachments, deduplicating by path and capping at `MAX_ATTACHMENTS`.
+fn ChatPaneState.stage_local_files(mut s: ChatPaneState, paths: [str]) {
+    let changed = false
+    for path in paths {
+        if s.staged_attachments_val.len() >= MAX_ATTACHMENTS { break }
+        let name = file_name_of_path(path)
+        if name.is_empty() { continue }
+        let candidate = StagedChatAttachment.LocalFile { path: path.clone(), name }
+        let exists = for item in s.staged_attachments_val {
+            if same_staged_attachment(item, candidate) { break true }
+        } else { false }
+        if !exists {
+            s.staged_attachments_val.push(move candidate)
+            changed = true
+        }
+    }
+    if changed { s.bump_revision() }
+}
+
+/// Stages a project Smart Media or Copy Doc asset, deduplicating and capping at `MAX_ATTACHMENTS`.
+fn ChatPaneState.stage_project_asset(mut s: ChatPaneState, asset: ProjectAttachableAsset) {
+    if s.staged_attachments_val.len() >= MAX_ATTACHMENTS { return }
+    let candidate = asset.into_staged()
+    let exists = for item in s.staged_attachments_val {
+        if same_staged_attachment(item, candidate) { break true }
+    } else { false }
+    if exists { return }
+    s.staged_attachments_val.push(move candidate)
+    s.bump_revision()
+}
+
+/// Removes the staged attachment at `idx`, returning it when present.
+fn ChatPaneState.remove_staged_attachment(mut s: ChatPaneState, idx: u64) -> Option<StagedChatAttachment> {
+    if idx >= s.staged_attachments_val.len() { return .None }
+    let removed = s.staged_attachments_val.try_remove(idx)
+    if removed.is_some() { s.bump_revision() }
+    removed
+}
+
+/// Clears all staged composer attachments and any drag hover state.
+fn ChatPaneState.clear_staged_attachments(mut s: ChatPaneState) {
+    if s.staged_attachments_val.is_empty() && !s.drop_hovered_val { return }
+    s.staged_attachments_val.clear()
+    s.drop_hovered_val = false
+    s.bump_revision()
+}
+
+/// Whether the composer can submit with `text`: prompts may be attachments-only.
+fn ChatPaneState.can_submit_prompt(s: ChatPaneState, text: str) -> bool {
+    !zonda.doc.is_blank(text) || !s.staged_attachments_val.is_empty()
+}
+
+/// Last known reachability of `profile`; `.None` until it has been checked.
+priv fn pane_agent_status(s: ChatPaneState, profile: zonda.chats.AgentProfileKind) -> Option<ChatAgentStatus> {
+    s.agent_status_map.lookup(profile_as_str(profile))
+}
+
+fn ChatPaneState.set_agent_status(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+    move status: ChatAgentStatus,
+) {
+    s.agent_status_map.insert(profile_as_str(profile), move status)
+    s.bump_revision()
+}
+
+/// Marks `profile` as being checked and returns true when a check should be sent.
+fn ChatPaneState.begin_agent_check(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+    force: bool,
+) -> bool {
+    if profile == .Mock { return false }
+    match s.agent_status_map.get_view(profile_as_str(profile)) {
+        .Some(.Checking) | .Some(.Installing) => return false,
+        .Some(.Ready) if !force => return false,
+        _ => {}
+    }
+    s.set_agent_status(profile, .Checking)
+    true
+}
+
+/// Marks `profile` as being installed and returns true when an install should be sent.
+fn ChatPaneState.begin_agent_install(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+) -> bool {
+    let offered = match s.agent_status_map.lookup(profile_as_str(profile)) {
+        .Some(st) => st.offers_install(),
+        .None => false,
+    }
+    if !offered { return false }
+    s.set_agent_status(profile, .Installing)
+    true
+}
+
+/// The oldest question the agent of the thread on screen is waiting on.
+priv fn pane_current_permission(s: ChatPaneState) -> Option<ChatPermissionPrompt> {
+    let .Some(thread) = s.active_thread_val else { return .None }
+    for prompt in s.pending_permissions {
+        if prompt.thread_id == thread.id {
+            return .Some(prompt.clone())
+        }
+    }
+    .None
+}
+
+/// Whether any thread currently has an unanswered agent permission request.
+pub fn ChatPaneState.has_pending_permissions(s: ChatPaneState) -> bool {
+    !s.pending_permissions.is_empty()
+}
+
+/// Returns the oldest pending permission across all threads, preferring the active thread.
+priv fn pane_next_pending_permission(s: ChatPaneState) -> Option<ChatPermissionPrompt> {
+    if pane_current_permission(s) is .Some(p) { return .Some(p) }
+    if !s.pending_permissions.is_empty() {
+        return .Some(s.pending_permissions[0].clone())
+    }
+    .None
+}
+
+/// Whether `thread_id` has an unanswered agent permission request.
+priv fn pane_thread_has_pending_permission(s: ChatPaneState, thread_id: str) -> bool {
+    for prompt in s.pending_permissions {
+        if prompt.thread_id == thread_id { return true }
+    }
+    false
+}
+
+/// Queues a question an agent is waiting on. Returns false for one already queued, or
+/// when too many are waiting.
+fn ChatPaneState.push_permission_request(
+    mut s: ChatPaneState,
+    thread_id: str,
+    turn_id: str,
+    request: zonda.acp.PermissionRequest,
+) -> bool {
+    let known = for prompt in s.pending_permissions {
+        if prompt.thread_id == thread_id && prompt.request.request_id == request.request_id {
+            break true
+        }
+    } else { false }
+    if known || s.pending_permissions.len() >= MAX_PENDING_PERMISSIONS {
+        return false
+    }
+    s.pending_permissions.push(ChatPermissionPrompt {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        request: request.clone(),
+    })
+    s.bump_revision()
+    true
+}
+
+/// Removes a question once it has been answered, returning it.
+fn ChatPaneState.take_permission(
+    mut s: ChatPaneState,
+    thread_id: str,
+    request_id: str,
+) -> Option<ChatPermissionPrompt> {
+    for i in 0..s.pending_permissions.len() {
+        if s.pending_permissions[i].thread_id == thread_id
+            && s.pending_permissions[i].request.request_id == request_id {
+            let prompt = s.pending_permissions.try_remove(i)
+            s.bump_revision()
+            return prompt
+        }
+    }
+    .None
+}
+
+/// Drops every question of `thread_id`, or only those of `turn_id` when given.
+fn ChatPaneState.clear_permissions(
+    mut s: ChatPaneState,
+    thread_id: str,
+    turn_id: Option<str>,
+) {
+    let before = s.pending_permissions.len()
+    let i: u64 = 0
+    while i < s.pending_permissions.len() {
+        let p = s.pending_permissions[i]
+        let keep = p.thread_id != thread_id || (turn_id is .Some(turn) && p.turn_id != turn)
+        if keep {
+            i += 1
+        } else {
+            let _ = s.pending_permissions.try_remove(i)
+        }
+    }
+    if s.pending_permissions.len() != before {
+        s.bump_revision()
+    }
+}
+
+fn ChatPaneState.preferred_thread_id(s: ChatPaneState) -> Option<str> {
+    s.preferred_thread_id_val.clone()
+}
+
+fn ChatPaneState.set_preferred_thread_id(mut s: ChatPaneState, thread_id: Option<str>) {
+    s.preferred_thread_id_val = thread_id.clone()
+    s.bump_revision()
+}
+
+priv fn pane_threads(s: ChatPaneState) -> [zonda.chats.ChatThreadSummary] {
+    s.threads_val.view_of()
+}
+
+pub fn ChatPaneState.set_threads(mut s: ChatPaneState, move threads: Vec<zonda.chats.ChatThreadSummary>) {
+    if s.active_thread_val is .Some(active) {
+        for summary in threads {
+            if summary.id == active.id {
+                s.active_thread_origin_profile = .Some(summary.profile)
+                break
+            }
+        }
+    }
+    s.threads_val = move threads
+    s.bump_revision()
+}
+
+/// Chat files of the project that could not be read, so they are missing from `pane_threads`.
+priv fn pane_unreadable_chats(s: ChatPaneState) -> [zonda.chats.UnreadableChat] {
+    s.unreadable_chats_val.view_of()
+}
+
+priv fn pane_unreadable_chat_count(s: ChatPaneState) -> u64 {
+    let n = s.unreadable_chats_val.len()
+    if std.u64.MAX - n < s.more_unreadable_chats { std.u64.MAX } else { n + s.more_unreadable_chats }
+}
+
+fn ChatPaneState.set_listing(mut s: ChatPaneState, move listing: ChatListing) {
+    let ChatListing { threads, unreadable, more_unreadable } = move listing
+    s.unreadable_chats_val = move unreadable
+    s.more_unreadable_chats = more_unreadable
+    s.set_threads(move threads)
+}
+
+/// Lists a thread the daemon just returned, for when the list itself could not be refreshed.
+fn ChatPaneState.list_thread(mut s: ChatPaneState, thread: zonda.chats.ChatThread) {
+    let summary = zonda.chats.ChatThreadSummary {
+        id: thread.id.clone(),
+        profile: thread.profile,
+        title: thread.title.clone(),
+        turn_count: thread.turns.len(),
+        created_at: thread.created_at.clone(),
+        updated_at: thread.updated_at.clone(),
+    }
+    let updated = for i in 0..s.threads_val.len() {
+        if s.threads_val[i].id == thread.id {
+            s.threads_val[i] = summary.clone()
+            break true
+        }
+    } else { false }
+    if !updated {
+        let next: Vec<zonda.chats.ChatThreadSummary> = Vec.with_capacity(s.threads_val.len() + 1)
+        next.push(move summary)
+        for existing in s.threads_val {
+            next.push(existing.clone())
+        }
+        s.threads_val = move next
+    }
+    s.bump_revision()
+}
+
+/// Records the daemon-confirmed profile of the active thread after a prompt submission.
+fn ChatPaneState.sync_active_thread_profile(
+    mut s: ChatPaneState,
+    profile: zonda.chats.AgentProfileKind,
+) {
+    if s.active_thread_val is .Some(thread) {
+        let updated = thread.clone()
+        updated.profile = profile
+        s.active_thread_val = .Some(move updated)
+    }
+    s.active_thread_origin_profile = .Some(profile)
+}
+
+/// Whether a profile-less WebSocket config update is scoped to the selected profile.
+fn ChatPaneState.accepts_ws_session_config_update(s: ChatPaneState) -> bool {
+    if s.active_thread_origin_profile is .Some(origin) {
+        return origin == s.selected_profile_val
+    }
+    if s.active_thread_val.is_some() {
+        return true
+    }
+    if s.preferred_thread_id_val is .Some(preferred) {
+        for summary in s.threads_val {
+            if summary.id == preferred {
+                return summary.profile == s.selected_profile_val
+            }
+        }
+    }
+    true
+}
+
+priv fn ChatPaneState.has_thread_id(s: ChatPaneState, id: str) -> bool {
+    if s.active_thread_val is .Some(active) && active.id == id {
+        return true
+    }
+    for summary in s.threads_val {
+        if summary.id == id { return true }
+    }
+    false
+}
+
+/// Returns the preferred thread id, allocating a fresh valid id when none exists yet
+/// and advancing past any identifier already present in `threads_val` or the active thread.
+@overflow(wrap)
+fn ChatPaneState.ensure_preferred_thread_id(mut s: ChatPaneState, entropy: u64 = 0, pid: u64 = 0) -> str {
+    if s.preferred_thread_id_val is .Some(existing) {
+        return existing.clone()
+    }
+    let allocated = ""
+    let max_attempts = s.threads_val.len() + 2u64
+    let attempt: u64 = 0
+    while attempt < max_attempts {
+        let counter = s.id_counter
+        s.id_counter = s.id_counter + 1u64
+        let candidate = allocate_thread_id(counter, entropy, pid)
+        if !s.has_thread_id(candidate) {
+            allocated = move candidate
+            break
+        }
+        attempt += 1u64
+    }
+    if allocated.is_empty() {
+        let counter = s.id_counter
+        s.id_counter = s.id_counter + 1u64
+        allocated = allocate_thread_id(counter, entropy, pid)
+    }
+    s.preferred_thread_id_val = .Some(allocated.clone())
+    s.bump_revision()
+    allocated
+}
+
+priv fn pane_active_skills(s: ChatPaneState) -> [ActiveSkillBadge] {
+    s.active_skills_val.view_of()
+}
+
+pub fn ChatPaneState.set_active_skills(mut s: ChatPaneState, move skills: Vec<ActiveSkillBadge>) {
+    s.active_skills_val = move skills
+    s.bump_revision()
+}
+
+pub fn ChatPaneState.active_thread(s: ChatPaneState) -> Option<zonda.chats.ChatThread> {
+    s.active_thread_val.clone()
+}
+
+priv fn pane_chat_error(s: ChatPaneState) -> Option<str> {
+    s.chat_error_val.clone()
+}
+
+pub fn ChatPaneState.set_chat_error(mut s: ChatPaneState, err: Option<str>) {
+    s.chat_error_val = err.clone()
+    s.bump_revision()
+}
+
+priv fn pane_cancel_requested(s: ChatPaneState) -> bool {
+    s.cancel_requested_val
+}
+
+fn ChatPaneState.set_cancel_requested(mut s: ChatPaneState, requested: bool) {
+    s.cancel_requested_val = requested
+    s.bump_revision()
+}
+
+fn ChatPaneState.reset_for_project(mut s: ChatPaneState) {
+    s.threads_val.clear()
+    s.unreadable_chats_val.clear()
+    s.more_unreadable_chats = 0
+    s.needs_refresh = false
+    s.active_thread_val = .None
+    s.active_thread_origin_profile = .None
+    s.thread_session_config = .None
+    s.active_skills_val.clear()
+    s.expanded_steps = Set.new()
+    s.last_sequences = Map.new()
+    s.pending_permissions.clear()
+    s.staged_attachments_val.clear()
+    s.drop_hovered_val = false
+    s.fallback_permission_policy = .Ask
+    s.cancel_requested_val = false
+    s.chat_error_val = .None
+    s.bump_revision()
+}
+
+/// Transitions any locally streaming turn out of `Running` when the daemon disconnects so the
+/// UI never remains permanently stuck in `Streaming…`.
+fn ChatPaneState.mark_disconnected(mut s: ChatPaneState, reason: Option<str>) {
+    s.cancel_requested_val = false
+    s.last_sequences = Map.new()
+    s.pending_permissions.clear()
+    if s.active_thread_val is .Some(thread) {
+        let updated = thread.clone()
+        for i in 0..updated.turns.len() {
+            if updated.turns[i].status == .Running {
+                updated.turns[i].status = .Failed
+                updated.turns[i].stop_reason = .Some(.Error)
+                if updated.turns[i].error.is_none() {
+                    updated.turns[i].error = reason.clone()
+                }
+            }
+        }
+        s.active_thread_val = .Some(move updated)
+    }
+    s.bump_revision()
+}
+
+fn ChatPaneState.clear_active_thread(mut s: ChatPaneState) {
+    s.active_thread_val = .None
+    s.active_thread_origin_profile = .None
+    s.thread_session_config = .None
+    s.expanded_steps = Set.new()
+    s.cancel_requested_val = false
+    s.chat_error_val = .None
+    s.bump_revision()
+}
+
+fn ChatPaneState.select_loaded_thread(mut s: ChatPaneState, move thread: zonda.chats.ChatThread) {
+    let same_thread = s.active_thread_val is .Some(existing) && existing.id == thread.id
+    let was_preferred_thread = s.preferred_thread_id_val == .Some(thread.id.clone())
+    if !same_thread {
+        s.expanded_steps = Set.new()
+        s.cancel_requested_val = false
+        if !was_preferred_thread {
+            s.thread_session_config = .None
+        }
+    }
+    s.fallback_permission_policy = thread.preferences.fallback_permission_policy
+    let thread_profile = thread.profile
+    let preferences = thread.preferences.clone()
+    if same_thread && s.thread_session_config is .Some(cfg) {
+        let effective = cfg.clone()
+        overlay_thread_preferences_on_config(mut effective, preferences)
+        s.thread_session_config = .Some(move effective)
+    } else if s.session_config.lookup(profile_as_str(thread_profile)) is .Some(base) {
+        let effective = base.clone()
+        overlay_thread_preferences_on_config(mut effective, preferences)
+        s.thread_session_config = .Some(move effective)
+    } else if s.thread_session_config is .Some(cfg) {
+        let effective = cfg.clone()
+        overlay_thread_preferences_on_config(mut effective, preferences)
+        s.thread_session_config = .Some(move effective)
+    }
+    s.selected_profile_val = thread_profile
+    s.active_thread_origin_profile = .Some(thread_profile)
+    s.preferred_thread_id_val = .Some(thread.id.clone())
+    s.active_thread_val = .Some(move thread)
+    s.chat_error_val = .None
+    s.bump_revision()
+}
+
+/// Shows `thread` as read from the daemon and goes on with the stream from there: events up to
+/// `live_sequence` are in `thread` already and are ignored when they arrive. When the pane is
+/// further along than that, it keeps the running turn it shows. `.None` means that no turn is
+/// running, so `thread` is all there is.
+fn ChatPaneState.apply_thread_snapshot(
+    mut s: ChatPaneState,
+    move thread: zonda.chats.ChatThread,
+    live_sequence: Option<u64>,
+) {
+    s.take_over_running_turn(mut thread, live_sequence)
+    s.drop_questions_of_ended_turns(thread)
+    s.select_loaded_thread(move thread)
+}
+
+/// Like `apply_thread_snapshot` for the thread on screen, but keeps what the person
+/// chose in the composer and any error shown. Returns `false` for another thread.
+fn ChatPaneState.refresh_active_thread(
+    mut s: ChatPaneState,
+    move snapshot: ChatThreadSnapshot,
+) -> bool {
+    let ChatThreadSnapshot { thread, live_sequence } = move snapshot
+    let matches_active = s.active_thread_val is .Some(active) && active.id == thread.id
+    if !matches_active { return false }
+    s.take_over_running_turn(mut thread, live_sequence)
+    s.drop_questions_of_ended_turns(thread)
+    if s.active_thread_val is .Some(active) {
+        let updated = active.clone()
+        updated.turns = thread.turns.clone()
+        updated.title = thread.title.clone()
+        updated.updated_at = thread.updated_at.clone()
+        s.active_thread_val = .Some(move updated)
+    }
+    s.bump_revision()
+    true
+}
+
+/// The end of a turn takes its questions away, but this client may have missed that.
+priv fn ChatPaneState.drop_questions_of_ended_turns(mut s: ChatPaneState, thread: zonda.chats.ChatThread) {
+    let i: u64 = 0
+    while i < s.pending_permissions.len() {
+        let prompt = s.pending_permissions[i]
+        let keep = if prompt.thread_id != thread.id {
+            true
+        } else {
+            for turn in thread.turns {
+                if turn.turn_id == prompt.turn_id && turn.status == .Running {
+                    break true
+                }
+            } else { false }
+        }
+        if keep {
+            i += 1
+        } else {
+            let _ = s.pending_permissions.try_remove(i)
+        }
+    }
+}
+
+priv fn ChatPaneState.take_over_running_turn(
+    mut s: ChatPaneState,
+    mut thread: zonda.chats.ChatThread,
+    live_sequence: Option<u64>,
+) {
+    let running_idx: Option<u64> = .None
+    let idx = thread.turns.len()
+    while idx > 0 {
+        idx -= 1
+        if thread.turns[idx].status == .Running {
+            running_idx = .Some(idx)
+            break
+        }
+    }
+    let .Some(sequence) = live_sequence else {
+        s.cancel_requested_val = false
+        return
+    }
+    let .Some(r_idx) = running_idx else {
+        s.cancel_requested_val = false
+        return
+    }
+    let key = TurnSeqKey {
+        thread_id: thread.id.clone(),
+        turn_id: thread.turns[r_idx].turn_id.clone(),
+    }
+    let is_behind = s.last_sequences.lookup(key) is .Some(shown_seq) && shown_seq > sequence
+    let shown_turn: Option<zonda.chats.ChatTurn> = if is_behind && s.active_thread_val is .Some(active) && active.id == thread.id {
+        for t in active.turns {
+            if t.turn_id == thread.turns[r_idx].turn_id {
+                break .Some(t.clone())
+            }
+        } else { .None }
+    } else { .None }
+
+    match move shown_turn {
+        .Some(shown) => thread.turns[r_idx] = move shown,
+        .None => s.last_sequences.insert(move key, sequence),
+    }
+}
+
+/// Whether the active thread has to be read from the daemon again. Asking clears the need.
+fn ChatPaneState.take_refresh_request(mut s: ChatPaneState) -> bool {
+    let was = s.needs_refresh
+    s.needs_refresh = false
+    was
+}
+
+priv fn pane_is_turn_running(s: ChatPaneState) -> bool {
+    let .Some(thread) = s.active_thread_val else { return false }
+    for turn in thread.turns {
+        if turn.status == .Running { return true }
+    }
+    false
+}
+
+/// Inserts or reconciles a running optimistic turn for `thread_id`.
+fn ChatPaneState.begin_optimistic_turn(
+    mut s: ChatPaneState,
+    thread_id: str,
+    turn_id: str,
+    turn_index: u64,
+    prompt: str,
+    started_at: str,
+) {
+    let .Some(active) = s.active_thread_val else { return }
+    if active.id != thread_id { return }
+    s.cancel_requested_val = false
+    s.chat_error_val = .None
+    let updated = active.clone()
+    let found = for i in 0..updated.turns.len() {
+        if updated.turns[i].turn_id == turn_id {
+            updated.turns[i].prompt = prompt.clone()
+            updated.turns[i].turn_index = turn_index
+            if updated.turns[i].started_at.is_empty() {
+                updated.turns[i].started_at = started_at.clone()
+            }
+            break true
+        }
+    } else { false }
+    if found {
+        s.active_thread_val = .Some(move updated)
+        s.bump_revision()
+        return
+    }
+    updated.turns.push(zonda.chats.ChatTurn {
+        turn_id: turn_id.clone(),
+        turn_index,
+        prompt: prompt.clone(),
+        assistant_text: "",
+        thought_text: .None,
+        steps: [],
+        attachments: [],
+        status: .Running,
+        stop_reason: .None,
+        error: .None,
+        started_at: started_at.clone(),
+        completed_at: .None,
+        snapshot_link: .None,
+        diff_summary: .None,
+    })
+    let new_turn_count = updated.turns.len()
+    s.active_thread_val = .Some(move updated)
+    for i in 0..s.threads_val.len() {
+        if s.threads_val[i].id == thread_id {
+            s.threads_val[i].turn_count = new_turn_count
+            break
+        }
+    }
+    s.bump_revision()
+}
+
+/// Fills optimistic attachment metadata on `turn_id` when the persisted turn has not yet
+/// synced its attachment records back from disk. Leaves authoritative records untouched.
+fn ChatPaneState.fill_optimistic_turn_attachments(
+    mut s: ChatPaneState,
+    turn_id: str,
+    move attachments: Vec<zonda.chats.ChatAttachmentRecord>,
+) -> bool {
+    if attachments.is_empty() { return false }
+    let .Some(active) = s.active_thread_val else { return false }
+    let updated = active.clone()
+    let applied = for i in 0..updated.turns.len() {
+        if updated.turns[i].turn_id == turn_id {
+            if !updated.turns[i].attachments.is_empty() { return false }
+            updated.turns[i].attachments = move attachments
+            break true
+        }
+    } else { false }
+    if !applied { return false }
+    s.active_thread_val = .Some(move updated)
+    s.bump_revision()
+    true
+}
+
+/// Restores pending attachments on failed send, merging with any newly staged ones in order
+/// and respecting `MAX_ATTACHMENTS`.
+fn ChatPaneState.restore_pending_attachments(
+    mut s: ChatPaneState,
+    move pending: Vec<StagedChatAttachment>,
+) {
+    if pending.is_empty() { return }
+    let newly_staged = std.mem.replace(mut s.staged_attachments_val, [])
+    let merged: Vec<StagedChatAttachment> = []
+    for attachment in move pending {
+        if merged.len() >= MAX_ATTACHMENTS { break }
+        let dup = for item in merged {
+            if same_staged_attachment(item, attachment) { break true }
+        } else { false }
+        if !dup { merged.push(move attachment) }
+    }
+    for attachment in move newly_staged {
+        if merged.len() >= MAX_ATTACHMENTS { break }
+        let dup = for item in merged {
+            if same_staged_attachment(item, attachment) { break true }
+        } else { false }
+        if !dup { merged.push(move attachment) }
+    }
+    s.staged_attachments_val = move merged
+    s.bump_revision()
+}
+
+/// Attaches a persisted `TurnSnapshotLink` and `TurnDiffSummary` to an existing turn in
+/// the active thread (for live Turn Receipt rendering right as a mutating turn finishes).
+fn ChatPaneState.apply_turn_receipt(
+    mut s: ChatPaneState,
+    thread_id: str,
+    turn_id: str,
+    snapshot_link: zonda.chats.TurnSnapshotLink,
+    diff_summary: zonda.chats.TurnDiffSummary,
+) -> bool {
+    let .Some(active) = s.active_thread_val else { return false }
+    if active.id != thread_id { return false }
+    let updated = active.clone()
+    let changed = for i in 0..updated.turns.len() {
+        if updated.turns[i].turn_id == turn_id {
+            if updated.turns[i].snapshot_link == .Some(snapshot_link.clone())
+                && updated.turns[i].diff_summary == .Some(diff_summary.clone()) {
+                return false
+            }
+            updated.turns[i].snapshot_link = .Some(snapshot_link.clone())
+            updated.turns[i].diff_summary = .Some(diff_summary.clone())
+            break true
+        }
+    } else { false }
+    if !changed { return false }
+    s.active_thread_val = .Some(move updated)
+    s.bump_revision()
+    true
+}
+
+/// Applies an ordered streaming `AgentEvent` to the active thread.
+///
+/// Returns `true` when state changed; ignores events for other threads, duplicate/stale
+/// sequence numbers and anything that arrives for a turn that has already ended.
+fn ChatPaneState.apply_agent_event(
+    mut s: ChatPaneState,
+    thread_id: str,
+    turn_id: str,
+    sequence: u64,
+    event: zonda.acp.AgentEvent,
+) -> bool {
+    // A turn that has ended is no longer waiting on any question, whichever thread is
+    // on screen.
+    if event is .TurnCompleted { .. } | .TurnFailed { .. } {
+        s.clear_permissions(thread_id, .Some(turn_id.clone()))
+    }
+    let .Some(active) = s.active_thread_val else { return false }
+    if active.id != thread_id { return false }
+    if sequence == 0u64 { return false }
+
+    let known_idx: Option<u64> = .None
+    for i in 0..active.turns.len() {
+        if active.turns[i].turn_id == turn_id {
+            known_idx = .Some(i)
+            break
+        }
+    }
+    if known_idx is .Some(idx) && active.turns[idx].status != .Running {
+        return false
+    }
+
+    let is_known_turn = known_idx.is_some()
+    let seq_key = TurnSeqKey { thread_id: thread_id.clone(), turn_id: turn_id.clone() }
+    let last_seq: u64 = s.last_sequences.lookup(seq_key) ?? 0u64
+    if sequence <= last_seq { return false }
+    let expected_next: u64 = if last_seq == std.u64.MAX { std.u64.MAX } else { last_seq + 1u64 }
+    if !is_known_turn || sequence > expected_next {
+        s.needs_refresh = true
+    }
+    s.last_sequences.insert(move seq_key, sequence)
+
+    if event is .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } {
+        return false
+    }
+
+    let updated = active.clone()
+    let turn_idx: u64 = match known_idx {
+        .Some(idx) => idx,
+        .None => {
+            let next_index = updated.turns.len() + 1u64
+            updated.turns.push(zonda.chats.ChatTurn {
+                turn_id: turn_id.clone(),
+                turn_index: next_index,
+                prompt: "",
+                assistant_text: "",
+                thought_text: .None,
+                steps: [],
+                attachments: [],
+                status: .Running,
+                stop_reason: .None,
+                error: .None,
+                started_at: "",
+                completed_at: .None,
+                snapshot_link: .None,
+                diff_summary: .None,
+            })
+            updated.turns.len() - 1u64
+        }
+    }
+
+    match event {
+        .MessageChunk { text } => {
+            updated.turns[turn_idx].assistant_text.push(text)
+        }
+        .ThoughtChunk { text } => {
+            match updated.turns[turn_idx].thought_text {
+                .Some(existing) => {
+                    let combined = existing.clone()
+                    combined.push(text)
+                    updated.turns[turn_idx].thought_text = .Some(move combined)
+                }
+                .None => updated.turns[turn_idx].thought_text = .Some(text.clone()),
+            }
+        }
+        .ToolCall(step) => {
+            let canon_input: Option<std.json.Value> = match step.raw_input {
+                .Some(v) => .Some(canonicalize_json_value(v)),
+                .None => .None,
+            }
+            let existing_idx: Option<u64> = .None
+            for i in 0..updated.turns[turn_idx].steps.len() {
+                if updated.turns[turn_idx].steps[i].tool_call_id == step.tool_call_id {
+                    existing_idx = .Some(i)
+                    break
+                }
+            }
+            match existing_idx {
+                .Some(si) => {
+                    updated.turns[turn_idx].steps[si].title = step.title.clone()
+                    if step.kind is .Some(k) {
+                        updated.turns[turn_idx].steps[si].kind = .Some(k.clone())
+                    }
+                    updated.turns[turn_idx].steps[si].status = step.status
+                    if canon_input.is_some() {
+                        updated.turns[turn_idx].steps[si].raw_input = move canon_input
+                    }
+                }
+                .None => {
+                    if updated.turns[turn_idx].steps.len() < MAX_STEPS_PER_TURN {
+                        let offset = updated.turns[turn_idx].assistant_text.len()
+                        updated.turns[turn_idx].steps.push(zonda.chats.ToolCallRecord {
+                            tool_call_id: step.tool_call_id.clone(),
+                            title: step.title.clone(),
+                            kind: step.kind.clone(),
+                            status: step.status,
+                            raw_input: move canon_input,
+                            raw_output: .None,
+                            text_offset: .Some(offset),
+                        })
+                    }
+                }
+            }
+        }
+        .ToolCallUpdate(upd) => {
+            let canon_output: Option<std.json.Value> = match upd.raw_output {
+                .Some(v) => .Some(canonicalize_json_value(v)),
+                .None => .None,
+            }
+            let existing_idx: Option<u64> = .None
+            for i in 0..updated.turns[turn_idx].steps.len() {
+                if updated.turns[turn_idx].steps[i].tool_call_id == upd.tool_call_id {
+                    existing_idx = .Some(i)
+                    break
+                }
+            }
+            match existing_idx {
+                .Some(si) => {
+                    if upd.title is .Some(t) {
+                        updated.turns[turn_idx].steps[si].title = t.clone()
+                    }
+                    if upd.status is .Some(st) {
+                        updated.turns[turn_idx].steps[si].status = st
+                    }
+                    if canon_output.is_some() {
+                        updated.turns[turn_idx].steps[si].raw_output = move canon_output
+                    }
+                }
+                .None => {
+                    if updated.turns[turn_idx].steps.len() < MAX_STEPS_PER_TURN {
+                        let offset = updated.turns[turn_idx].assistant_text.len()
+                        updated.turns[turn_idx].steps.push(zonda.chats.ToolCallRecord {
+                            tool_call_id: upd.tool_call_id.clone(),
+                            title: upd.title.clone() ?? upd.tool_call_id.clone(),
+                            kind: .None,
+                            status: upd.status ?? .InProgress,
+                            raw_input: .None,
+                            raw_output: move canon_output,
+                            text_offset: .Some(offset),
+                        })
+                    }
+                }
+            }
+        }
+        .TurnCompleted { stop_reason } => {
+            updated.turns[turn_idx].stop_reason = .Some(stop_reason)
+            updated.turns[turn_idx].status = match stop_reason {
+                .Cancelled => .Cancelled,
+                .Error => .Failed,
+                .EndTurn | .MaxTokens | .Refusal => .Completed,
+            }
+            s.cancel_requested_val = false
+            s.needs_refresh = true
+        }
+        .TurnFailed { error } => {
+            updated.turns[turn_idx].status = .Failed
+            updated.turns[turn_idx].stop_reason = .Some(.Error)
+            updated.turns[turn_idx].error = .Some(error.clone())
+            s.cancel_requested_val = false
+            s.needs_refresh = true
+            s.chat_error_val = .Some(error.clone())
+        }
+        .ConfigOptionsUpdated { .. } | .CurrentModeUpdated { .. } => {}
+    }
+
+    let new_turn_count = updated.turns.len()
+    s.active_thread_val = .Some(move updated)
+    for i in 0..s.threads_val.len() {
+        if s.threads_val[i].id == thread_id {
+            s.threads_val[i].turn_count = new_turn_count
+            break
+        }
+    }
+    s.bump_revision()
+    true
+}
+
+priv fn pane_is_step_expanded(s: ChatPaneState, tool_call_id: str) -> bool {
+    s.expanded_steps.contains(tool_call_id)
+}
+
+/// Toggles the expanded state of `tool_call_id` and returns the new expanded state (`true` = expanded).
+fn ChatPaneState.toggle_step_expanded(mut s: ChatPaneState, tool_call_id: str) -> bool {
+    let expanded = if s.expanded_steps.contains(tool_call_id) {
+        let _ = s.expanded_steps.remove(tool_call_id)
+        false
+    } else {
+        let _ = s.expanded_steps.insert(tool_call_id.clone())
+        true
+    }
+    s.bump_revision()
+    expanded
+}
+
+/// Purely collects deduplicated `ChatPreviewJob`s for all `render_frame` visual QA captures
+/// referenced by the active thread (zero filesystem I/O on the UI thread).
+fn ChatPaneState.collect_preview_jobs(s: ChatPaneState, project_dir: str) -> Vec<ChatPreviewJob> {
+    let jobs: Vec<ChatPreviewJob> = []
+    let seen: Set<ChatPreviewKey> = Set.new()
+    let .Some(thread) = s.active_thread_val else { return jobs }
+
+    for turn in thread.turns {
+        for step in turn.steps {
+            let .Some(raw_output) = step.raw_output else { continue }
+            for preview in extract_render_frame_previews(raw_output) {
+                let .Some(path_key) = preview.path_key() else { continue }
+                let key = ChatPreviewKey {
+                    project_dir: project_dir.clone(),
+                    path_key,
+                    sha256: preview.sha256.clone(),
+                }
+                if seen.insert(key.clone()) {
+                    jobs.push(ChatPreviewJob { key: move key, preview: preview.clone() })
+                }
+            }
+        }
+    }
+    jobs
+}

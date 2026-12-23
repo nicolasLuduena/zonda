@@ -1,0 +1,49 @@
+namespace timeline
+
+/// Clips of media `a`, which lasts ten seconds, in tenths of a second: name, start, length, source, speed.
+priv fn project_of(clips: [(str, i64, i64, i64, i64)]) -> zonda.doc.Project fails { zonda.doc.DocError } {
+    let parts: Vec<str> = []
+    for c in clips { parts.push(clip_json(c.0, "a", c.1, c.2, c.3, c.4)) }
+    zonda.doc.Project.from_json_str("{$HEAD, \"media\": {${media_json("a", 100)}}, \"compositions\": {${timed_json("main", track_json("v", true, std.text.join(parts, ", ")))}}}")?
+}
+
+priv fn command_of(change: Change) -> Option<(str, zonda.proto.Command)> {
+    if change is .Commit(tx) && tx.commands.len() == 1 { .Some((tx.label.clone(), tx.commands[0].clone())) } else { .None }
+}
+
+test "the new half of a cut gets the first free number" {
+    let p = project_of([("a", 0, 10, 0, 1), ("a-part-2", 10, 10, 10, 1), ("a-part-4", 20, 10, 20, 1)])?
+    assert next_clip_id(p, "main", "a") == "a-part-3"
+    assert next_clip_id(p, "main", "a-part-2") == "a-part-2-part-2"
+    assert next_clip_id(p, "main", "b") == "b-part-2"
+}
+
+test "a cut and a trim are the commands the Rust window sends" {
+    let p = project_of([("a", 10, 20, 20, 1), ("fast", 40, 20, 20, 2)])?
+    let cut = command_of(change_for(p, "main", "v", .Split { clip: "a", at: 15 * TENTH })?)
+    assert cut is .Some(c) && c.0 == "Split clip"
+    assert cut is .Some((_, .SplitClip { split_at, new_clip_id, new_clip_name, .. })) && split_at.value == 15 * TENTH && new_clip_id == "a-part-2" && new_clip_name is .None
+    let start = command_of(change_for(p, "main", "v", .Trim { clip: "a", side: .Start, to: 5 * TENTH })?)
+    assert start is .Some(c) && c.0 == "Trim clip in"
+    assert start is .Some((_, .TrimClip { timeline_in, duration, source_in, .. })) && timeline_in.value == 5 * TENTH && duration.value == 25 * TENTH && source_in.value == 15 * TENTH
+    let end = command_of(change_for(p, "main", "v", .Trim { clip: "a", side: .End, to: 35 * TENTH })?)
+    assert end is .Some(c) && c.0 == "Trim clip out"
+    assert end is .Some((_, .TrimClip { timeline_in, duration, source_in, .. })) && timeline_in.value == 10 * TENTH && duration.value == 25 * TENTH && source_in.value == 20 * TENTH
+    // At double speed a second on the timeline is two of the media.
+    let fast = command_of(change_for(p, "main", "v", .Trim { clip: "fast", side: .Start, to: 45 * TENTH })?)
+    assert fast is .Some((_, .TrimClip { source_in, .. })) && source_in.value == 30 * TENTH
+}
+
+test "an edge reaches to the clip beside it, or as far as there is media" {
+    let p = project_of([("a", 10, 20, 5, 1), ("b", 40, 20, 20, 1), ("fast", 60, 10, 10, 2)])?
+    let .Some(timeline) = timeline_of(p, "main") else { assert false; return }
+    let clips = timeline.tracks[0].clips
+    let media: Option<zonda.time.Ticks> = .Some(zonda.time.Ticks.new(100 * TENTH))
+    let all = timeline.duration.value
+    assert reach(clips, 0, all, media) == (5 * TENTH, 40 * TENTH)
+    assert reach(clips, 1, all, media) == (30 * TENTH, 60 * TENTH)
+    assert reach(clips, 2, all, media) == (60 * TENTH, 100 * TENTH)
+    assert reach(clips, 2, all, .Some(zonda.time.Ticks.new(50 * TENTH))) == (60 * TENTH, 80 * TENTH)
+    // Without a length there is no telling, so it stays.
+    assert reach(clips, 1, all, .None) == (40 * TENTH, 60 * TENTH)
+}

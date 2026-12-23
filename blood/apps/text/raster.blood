@@ -1,0 +1,295 @@
+/// Turns glyph outlines into coverage, with the arithmetic of the Rust `zeno` crate
+/// (`raster.rs` and `mask.rs`, alpha format, non-zero fill), so an equal outline gives equal bytes.
+namespace text
+
+@derive(Copy)
+struct Point { x: f32, y: f32 }
+@derive(Copy)
+enum Step { Move(Point), Line(Point), Quad { c: Point, to: Point }, Cubic { a: Point, b: Point, to: Point }, Close }
+
+/// Coverage from 0 to 255, rows from the top. `top` counts up from the baseline.
+pub struct Mask { pub left: i32, pub top: i32, pub w: u32, pub h: u32, pub alpha: Vec<u8> }
+
+@derive(Copy)
+struct Box { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+/// Around every point, the ones off the curve too.
+fn bounds(steps: [Step]) -> Box {
+    let b = Box { x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: std.f32.NEG_INFINITY, y1: std.f32.NEG_INFINITY }
+    for step in steps {
+        match step {
+            .Move(p) => b.hold(p)
+            .Line(p) => b.hold(p)
+            .Quad { c, to } => { b.hold(c); b.hold(to) }
+            .Cubic { a, b: second, to } => { b.hold(a); b.hold(second); b.hold(to) }
+            .Close => {}
+        }
+    }
+    b
+}
+
+fn Box.hold(mut b: Box, p: Point) {
+    b.x0 = std.f32.min(b.x0, p.x)
+    b.y0 = std.f32.min(b.y0, p.y)
+    b.x1 = std.f32.max(b.x1, p.x)
+    b.y1 = std.f32.max(b.y1, p.y)
+}
+
+/// The caller has checked that the outline has points and fits a texture.
+fn rasterize(steps: [Step]) -> Mask {
+    let b = bounds(steps)
+    let x0 = std.f32.floor(b.x0)
+    let y0 = std.f32.floor(b.y0)
+    let w = (std.f32.ceil(b.x1) - x0).to_u32()
+    let h = (std.f32.ceil(b.y1) - y0).to_u32()
+    let r = Raster { w: w.to_i32(), h: h.to_i32(), dx: -x0, dy: -y0, heads: Vec.filled(h.to_u64(), -1i32) }
+    for step in steps {
+        match step {
+            .Move(p) => {
+                r.close()
+                let to = r.fixed(p)
+                r.enter(to.x >> 8, to.y >> 8)
+                r.at = to
+                r.start = to
+            }
+            .Line(p) => r.line(r.fixed(p))
+            .Quad { c, to } => r.quad(r.fixed(c), r.fixed(to))
+            .Cubic { a, b: second, to } => r.cubic(r.fixed(a), r.fixed(second), r.fixed(to))
+            .Close => r.close()
+        }
+    }
+    r.close()
+    r.keep()
+    Mask { left: x0.to_i32(), top: y0.to_i32() + h.to_i32(), w, h, alpha: r.sweep() }
+}
+
+/// 24.8 fixed point, y up.
+@derive(Copy)
+struct Fixed { x: i32, y: i32 }
+/// The part of a pixel's edge an outline covers. Each row is a list ordered by `x`.
+@derive(Copy)
+struct Cell { x: i32, cover: i32, area: i32, next: i32 }
+
+struct Raster {
+    w: i32, h: i32
+    dx: f32, dy: f32
+    heads: Vec<i32>
+    cells: Vec<Cell> = []
+    start: Fixed = Fixed { x: 0, y: 0 }
+    at: Fixed = Fixed { x: 0, y: 0 }
+    x: i32 = 0, y: i32 = 0
+    cover: i32 = 0, area: i32 = 0
+    outside: bool = true
+}
+
+fn Raster.fixed(r: Raster, p: Point) -> Fixed { Fixed { x: ((p.x + r.dx) * 256.0).to_i32(), y: ((p.y + r.dy) * 256.0).to_i32() } }
+
+fn Raster.close(mut r: Raster) { r.line(r.start) }
+
+/// Stores what the current pixel has gathered.
+@overflow(wrap)
+fn Raster.keep(mut r: Raster) {
+    if r.outside || (r.area == 0 && r.cover == 0) { return }
+    let row = r.y.to_u64()
+    let last: i32 = -1
+    let i = r.heads[row]
+    while i != -1 {
+        let c = r.cells[i.to_u64()]
+        if c.x > r.x { break }
+        if c.x == r.x {
+            r.cells[i.to_u64()] = Cell { x: c.x, cover: c.cover + r.cover, area: c.area + r.area, next: c.next }
+            return
+        }
+        last = i
+        i = c.next
+    }
+    let new = r.cells.len().to_i32()
+    if last == -1 { r.heads[row] = new } else { r.cells[last.to_u64()].next = new }
+    r.cells.push(Cell { x: r.x, cover: r.cover, area: r.area, next: i })
+}
+
+fn Raster.enter(mut r: Raster, x: i32, y: i32) {
+    r.keep()
+    r.area = 0
+    r.cover = 0
+    r.x = std.num.max(x, -1)
+    r.y = y
+    r.outside = y >= r.h || y < 0 || x >= r.w
+}
+
+/// `a * b` in 0.24 fixed point; neither is negative.
+fn part(a: i32, b: i32) -> i32 { ((a.to_u64() * b.to_u64()) >> 24).to_i32() }
+
+@overflow(wrap)
+fn Raster.line(mut r: Raster, to: Fixed) {
+    let from = r.at
+    r.at = to
+    let ex = from.x >> 8
+    let ey = from.y >> 8
+    let ex2 = to.x >> 8
+    let ey2 = to.y >> 8
+    if (ey >= r.h && ey2 >= r.h) || (ey < 0 && ey2 < 0) { return }
+    let fx = from.x & 255
+    let fy = from.y & 255
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    if ex != ex2 || ey != ey2 {
+        if dy == 0 {
+            r.enter(ex2, ey2)
+            return
+        }
+        if dx == 0 {
+            let step: i32 = if dy > 0 { 1 } else { -1 }
+            let edge: i32 = if dy > 0 { 256 } else { 0 }
+            while ey != ey2 {
+                r.cover += edge - fy
+                r.area += (edge - fy) * fx * 2
+                fy = 256 - edge
+                ey += step
+                r.enter(ex, ey)
+            }
+        } else {
+            let prod = dx * fy - dy * fx
+            let per_x: i32 = if ex != ex2 { 0xffffff / dx } else { 0 }
+            let per_y: i32 = if ey != ey2 { 0xffffff / dy } else { 0 }
+            let wide = dx * 256
+            let tall = dy * 256
+            while ex != ex2 || ey != ey2 {
+                let fx2: i32 = 0
+                let fy2: i32 = 0
+                let next_fx: i32 = 0
+                let next_fy: i32 = 0
+                if prod <= 0 && prod - wide > 0 {
+                    fy2 = part(-prod, -per_x)
+                    prod -= tall
+                    next_fx = 256
+                    next_fy = fy2
+                    ex -= 1
+                } else if prod - wide <= 0 && prod - wide + tall > 0 {
+                    prod -= wide
+                    fx2 = part(-prod, per_y)
+                    fy2 = 256
+                    next_fx = fx2
+                    ey += 1
+                } else if prod - wide + tall <= 0 && prod + tall >= 0 {
+                    prod += tall
+                    fx2 = 256
+                    fy2 = part(prod, per_x)
+                    next_fy = fy2
+                    ex += 1
+                } else {
+                    fx2 = part(prod, -per_y)
+                    prod += wide
+                    next_fx = fx2
+                    next_fy = 256
+                    ey -= 1
+                }
+                r.cover += fy2 - fy
+                r.area += (fy2 - fy) * (fx + fx2)
+                fx = next_fx
+                fy = next_fy
+                r.enter(ex, ey)
+            }
+        }
+    }
+    let end_fy = to.y & 255
+    r.cover += end_fy - fy
+    r.area += (end_fy - fy) * (fx + (to.x & 255))
+}
+
+fn Raster.misses(r: Raster, low: i32, high: i32) -> bool { low >> 8 >= r.h || high >> 8 < 0 }
+fn half(a: i32, b: i32) -> i32 { (a + b) >> 1 }
+
+fn Raster.quad(mut r: Raster, c: Fixed, to: Fixed) {
+    let from = r.at
+    if r.misses(std.num.min(to.y, std.num.min(c.y, from.y)), std.num.max(to.y, std.num.max(c.y, from.y))) {
+        r.at = to
+        return
+    }
+    let d = std.num.max(std.i32.abs(from.x + to.x - 2 * c.x), std.i32.abs(from.y + to.y - 2 * c.y))
+    let depth: u32 = 0
+    while d > 64 { d >>= 2; depth += 1 }
+    r.split_quad(from, c, to, depth)
+}
+
+fn Raster.split_quad(mut r: Raster, from: Fixed, c: Fixed, to: Fixed, depth: u32) {
+    if depth == 0 { r.line(to); return }
+    let near = Fixed { x: half(c.x, from.x), y: half(c.y, from.y) }
+    let far = Fixed { x: half(to.x, c.x), y: half(to.y, c.y) }
+    let mid = Fixed { x: (to.x + 2 * c.x + from.x) >> 2, y: (to.y + 2 * c.y + from.y) >> 2 }
+    r.split_quad(from, near, mid, depth - 1)
+    r.split_quad(mid, far, to, depth - 1)
+}
+
+/// How many ends of one cubic `zeno` has room to keep waiting.
+const MAX_WAITING: u32 = 41
+
+fn Raster.cubic(mut r: Raster, a: Fixed, b: Fixed, to: Fixed) {
+    let from = r.at
+    let low = std.num.min(std.num.min(from.y, to.y), std.num.min(a.y, b.y))
+    let high = std.num.max(std.num.max(from.y, to.y), std.num.max(a.y, b.y))
+    if r.misses(low, high) { r.at = to; return }
+    if !r.split_cubic(from, a, b, to, 0) { r.line(to) }
+}
+
+fn bends(p0: i32, p1: i32, p2: i32, p3: i32) -> bool {
+    std.i32.abs(2 * p0 - 3 * p1 + p3) > 128 || std.i32.abs(p0 - 3 * p2 + 2 * p3) > 128
+}
+
+/// Draws from the start of the curve. False when it ran out of room.
+fn Raster.split_cubic(mut r: Raster, p0: Fixed, p1: Fixed, p2: Fixed, p3: Fixed, waiting: u32) -> bool {
+    if !bends(p3.x, p2.x, p1.x, p0.x) && !bends(p3.y, p2.y, p1.y, p0.y) { r.line(p3); return true }
+    if waiting == MAX_WAITING { return false }
+    let near = Fixed { x: half(p1.x, p0.x), y: half(p1.y, p0.y) }
+    let far = Fixed { x: half(p3.x, p2.x), y: half(p3.y, p2.y) }
+    let near2 = Fixed { x: (p2.x + 2 * p1.x + p0.x) >> 2, y: (p2.y + 2 * p1.y + p0.y) >> 2 }
+    let far2 = Fixed { x: (p3.x + 2 * p2.x + p1.x) >> 2, y: (p3.y + 2 * p2.y + p1.y) >> 2 }
+    let mid = Fixed { x: (p3.x + 3 * p2.x + 3 * p1.x + p0.x) >> 3, y: (p3.y + 3 * p2.y + 3 * p1.y + p0.y) >> 3 }
+    r.split_cubic(p0, near, near2, mid, waiting + 1) && r.split_cubic(mid, far2, far, p3, waiting)
+}
+
+@overflow(wrap)
+fn coverage(c: i32) -> u8 {
+    let v = c >> 9
+    if v < 0 { v = -v - 1 }
+    if v > 255 { 255 } else { v.to_u8() }
+}
+
+/// Adds the cells up from left to right.
+@overflow(wrap)
+fn Raster.sweep(r: Raster) -> Vec<u8> {
+    let w = r.w.to_u64()
+    let out: Vec<u8> = Vec.filled(w * r.h.to_u64(), 0u8)
+    let row: u64 = 0
+    while row < r.heads.len() {
+        let line = (r.heads.len() - 1 - row) * w
+        let x: i32 = 0
+        let cover: i32 = 0
+        let i = r.heads[row]
+        while i != -1 {
+            let c = r.cells[i.to_u64()]
+            if cover != 0 { fill(mut out, line, x, c.x, coverage(cover)) }
+            cover += c.cover * 512
+            let area = cover - c.area
+            if area != 0 && c.x >= 0 { out[line + c.x.to_u64()] = coverage(area) }
+            x = c.x + 1
+            i = c.next
+        }
+        if cover != 0 { fill(mut out, line, x, r.w, coverage(cover)) }
+        row += 1
+    }
+    out
+}
+
+fn fill(mut out: Vec<u8>, line: u64, from: i32, to: i32, value: u8) {
+    let x = from
+    while x < to { out[line + x.to_u64()] = value; x += 1 }
+}
+
+test "a square covers the pixels it covers" {
+    // Counterclockwise, for which zeno rounds a half down.
+    let square: Vec<Step> = [Step.Move(Point { x: 0.5, y: 0.0 }), .Line(Point { x: 2.0, y: 0.0 }), .Line(Point { x: 2.0, y: 2.0 }), .Line(Point { x: 0.5, y: 2.0 }), .Close]
+    let m = rasterize(square.view_of())
+    assert m.w == 2 && m.h == 2 && m.left == 0 && m.top == 2
+    assert m.alpha == [127u8, 255, 127, 255]
+}

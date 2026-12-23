@@ -1,19 +1,320 @@
-/// The history drawer: snapshots, restore.
-/// Not built yet (U17). README.md, "Panels", says how to fill this in.
+/// Time Travel Snapshot drawer (U17): state machine, event handling, and daemon integration.
+/// Talks to `zondad` via `/v1/projects/snapshots/list`, `/create`, and `/restore`.
 namespace zonda_ui.panels.time_travel
 
-@derive(Copy)
-pub struct State {}
+priv const TAG_LIST: str = "time-travel-list"
+priv const TAG_CREATE: str = "time-travel-create"
+priv const TAG_RESTORE: str = "time-travel-restore"
 
-@derive(Copy)
-pub enum Msg { Close }
-
-pub fn view(mut v: ui.View<Msg>, _s: State, desk: zonda_ui.Desk) {
-    zonda_ui.stub_drawer(mut v, "time-travel-drawer", "U17", desk, Msg.Close)
+/// State held privately by the Time Travel drawer panel.
+pub struct State {
+    pub snapshots: Vec<TimeTravelSnapshot> = []
+    pub filter: SnapshotFilter = .All
+    pub visible_limit: u64 = INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+    pub selected_snapshot_id: Option<str> = .None
+    pub label_input: str = ""
+    pub notice: Option<str> = .None
+    pub error: Option<str> = .None
+    pub list_in_flight: bool = false
+    pub restore_in_flight: bool = false
+    pub pending_restore_id: Option<str> = .None
+    pub fetched_for: Option<str> = .None
 }
 
-pub fn on(mut _s: State, msg: Msg, _desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
-    match msg { .Close => out.ask(.Close) }
+pub fn State.close_drawer(mut s: State) {
+    s.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+    s.error = .None
 }
 
-pub fn hear(mut _s: State, _event: zonda_ui.Event, _desk: zonda_ui.Desk, mut _out: zonda_ui.Out) {}
+pub fn State.set_snapshots(mut s: State, move snapshots: Vec<TimeTravelSnapshot>) {
+    s.snapshots = move snapshots
+    if s.selected_snapshot_id is .Some(selected) {
+        let still_there = for snap in s.snapshots {
+            if snap.snapshot_id == selected { break true }
+        } else {
+            false
+        }
+        if !still_there { s.selected_snapshot_id = .None }
+    }
+}
+
+pub fn State.insert_newest_snapshot(mut s: State, move snapshot: TimeTravelSnapshot) {
+    let next: Vec<TimeTravelSnapshot> = Vec.with_capacity(s.snapshots.len() + 1)
+    let id = snapshot.snapshot_id.clone()
+    next.push(move snapshot)
+    for existing in move std.mem.replace(mut s.snapshots, []) {
+        if existing.snapshot_id != id { next.push(move existing) }
+    }
+    s.snapshots = move next
+}
+
+pub fn State.visible_snapshots(s: State) -> Vec<TimeTravelSnapshot> {
+    let out: Vec<TimeTravelSnapshot> = []
+    for snap in s.snapshots {
+        if s.filter.matches(snap.kind) { out.push(snap.clone()) }
+    }
+    out
+}
+
+/// Expands the rendered drawer window by `INITIAL_DRAWER_VISIBLE_SNAPSHOTS` rows.
+pub fn State.show_more(mut s: State) {
+    let max_u64 = 18_446_744_073_709_551_615u64
+    if s.visible_limit > max_u64 - INITIAL_DRAWER_VISIBLE_SNAPSHOTS {
+        s.visible_limit = max_u64
+    } else {
+        s.visible_limit += INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+    }
+}
+
+/// Returns how many snapshots match the current filter beyond `visible_limit`.
+pub fn State.remaining_hidden_count(s: State) -> u64 {
+    let matching: u64 = 0
+    for snap in s.snapshots {
+        if s.filter.matches(snap.kind) { matching += 1 }
+    }
+    if matching > s.visible_limit { matching - s.visible_limit } else { 0 }
+}
+
+/// Returns `(total, named, auto)` snapshot counts across all loaded entries.
+pub fn State.counts(s: State) -> (u64, u64, u64) {
+    let named: u64 = 0
+    let auto: u64 = 0
+    for snap in s.snapshots {
+        match snap.kind {
+            .Named => named += 1
+            .Auto => auto += 1
+        }
+    }
+    (s.snapshots.len(), named, auto)
+}
+
+pub fn State.set_filter(mut s: State, filter: SnapshotFilter) {
+    s.filter = filter
+    s.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+}
+
+pub fn State.select_snapshot(mut s: State, snapshot_id: str) {
+    s.selected_snapshot_id = .Some(snapshot_id.clone())
+}
+
+pub fn State.set_notice(mut s: State, notice: Option<str>) {
+    if notice is .Some(_) { s.error = .None }
+    s.notice = notice.clone()
+}
+
+pub fn State.set_error(mut s: State, error: Option<str>) {
+    if error is .Some(_) { s.notice = .None }
+    s.error = error.clone()
+}
+
+pub fn State.clear_for_project_switch(mut s: State) {
+    s.snapshots.clear()
+    s.visible_limit = INITIAL_DRAWER_VISIBLE_SNAPSHOTS
+    s.selected_snapshot_id = .None
+    s.label_input = ""
+    s.notice = .None
+    s.error = .None
+    s.list_in_flight = false
+    s.restore_in_flight = false
+    s.pending_restore_id = .None
+    s.fetched_for = .None
+}
+
+pub enum Msg {
+    Close
+    LabelChanged(str)
+    Create
+    Filter(SnapshotFilter)
+    Select(str)
+    Restore(str)
+    ShowMore
+    Undo
+    Redo
+    Nothing
+}
+
+pub fn list_request_body(project_dir: str) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)}}"
+}
+
+pub fn create_request_body(project_dir: str, label: str) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"label\":${zonda_ui.json_text(label)}}"
+}
+
+pub fn restore_request_body(project_dir: str, snapshot_id: str) -> str {
+    "{\"project_dir\":${zonda_ui.json_text(project_dir)},\"snapshot_id\":${zonda_ui.json_text(snapshot_id)}}"
+}
+
+priv fn request_list(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if !desk.is_connected() || !desk.is_command_enabled("snapshot.open") { return }
+    let .Some(dir) = desk.project_dir() else { return }
+    s.list_in_flight = true
+    s.fetched_for = .Some(dir.clone())
+    out.call_project(desk, TAG_LIST, "/v1/projects/snapshots/list", .Some(list_request_body(dir)))
+}
+
+priv fn fail_with(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out, template_key: str, reason: str) {
+    let localized = localize_client_error_reason(desk.i18n, reason)
+    let msg = desk.say_about(template_key, "reason", localized)
+    s.set_error(.Some(msg.clone()))
+    out.ask(.Say(msg))
+}
+
+pub fn on(mut s: State, msg: Msg, desk: zonda_ui.Desk, mut out: zonda_ui.Out, mut _cmds: ui.Cmds<zonda_ui.Msg>) {
+    match msg {
+        .Close => {
+            s.close_drawer()
+            out.ask(.Close)
+        }
+        .LabelChanged(text) => s.label_input = text.clone()
+        .Create => trigger_create(mut s, desk, mut out)
+        .Filter(filter) => s.set_filter(filter)
+        .Select(id) => s.select_snapshot(id)
+        .Restore(id) => trigger_restore(mut s, id, desk, mut out)
+        .ShowMore => s.show_more()
+        .Undo => {
+            if !desk.is_command_enabled("edit.undo") { return }
+            s.set_error(.None)
+            s.set_notice(.None)
+            out.ask(.Say(""))
+            out.ask(.Undo)
+        }
+        .Redo => {
+            if !desk.is_command_enabled("edit.redo") { return }
+            s.set_error(.None)
+            s.set_notice(.None)
+            out.ask(.Say(""))
+            out.ask(.Redo)
+        }
+        .Nothing => {}
+    }
+}
+
+priv fn trigger_create(mut s: State, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    let .Some(m) = desk.mirror else { return }
+    let raw = s.label_input.clone()
+    let label = if raw.trim().is_empty() && !has_control_char(raw) {
+        let args = zonda.i18n.Args.new()
+        args.text("rev", "${m.revision}")
+        desk.say_with("time-travel-default-label", args)
+    } else if checkpoint_label_error_key(raw) is .Some(err_key) {
+        let reason = desk.say(err_key)
+        let msg = desk.say_about("time-travel-invalid-label", "reason", reason)
+        s.set_error(.Some(msg.clone()))
+        out.ask(.Say(msg))
+        return
+    } else {
+        raw.trim().clone()
+    }
+    s.set_error(.None)
+    s.label_input = ""
+    out.call_project_edit(desk, TAG_CREATE, "/v1/projects/snapshots/create", .Some(create_request_body(m.project_dir, label)))
+}
+
+priv fn trigger_restore(mut s: State, snapshot_id: str, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    if s.restore_in_flight { return }
+    let .Some(dir) = desk.project_dir() else {
+        fail_with(mut s, desk, mut out, "time-travel-restore-failed", "time-travel-err-no-active-project")
+        return
+    }
+    if snapshot_id_error_key(snapshot_id) is .Some(err_key) {
+        fail_with(mut s, desk, mut out, "time-travel-restore-failed", err_key)
+        return
+    }
+    s.set_error(.None)
+    s.set_notice(.None)
+    out.ask(.Say(""))
+    s.restore_in_flight = true
+    s.pending_restore_id = .Some(snapshot_id.clone())
+    out.call_project_edit(desk, TAG_RESTORE, "/v1/projects/snapshots/restore", .Some(restore_request_body(dir, snapshot_id)))
+}
+
+pub fn hear(mut s: State, event: zonda_ui.Event, desk: zonda_ui.Desk, mut out: zonda_ui.Out) {
+    match event {
+        .ProjectChanged => {
+            s.clear_for_project_switch()
+            request_list(mut s, desk, mut out)
+        }
+        .Connected => {
+            if desk.project_dir() is .Some(dir) && s.fetched_for != .Some(dir) && !s.list_in_flight {
+                request_list(mut s, desk, mut out)
+            }
+        }
+        .Disconnected => {
+            s.list_in_flight = false
+            s.restore_in_flight = false
+            s.pending_restore_id = .None
+            s.fetched_for = .None
+        }
+        .EventsMissed => {
+            request_list(mut s, desk, mut out)
+        }
+        .Live { event: ws_ev } => {
+            if ws_ev is .TurnReceiptUpdated { .. } {
+                request_list(mut s, desk, mut out)
+            }
+        }
+        .Refused { tag, .. } => {
+            if tag == TAG_LIST { s.list_in_flight = false }
+            if tag == TAG_RESTORE {
+                s.restore_in_flight = false
+                s.pending_restore_id = .None
+            }
+        }
+        .Answer { tag, result } => {
+            if tag == TAG_LIST {
+                s.list_in_flight = false
+                match result {
+                    .Ok(body) => match parse_snapshot_list_response(body) {
+                        .Ok(resp) => {
+                            if desk.is_open(resp.project_dir) {
+                                s.set_snapshots(move resp.snapshots)
+                            }
+                        }
+                        .Err(reason) => fail_with(mut s, desk, mut out, "time-travel-fetch-failed", reason)
+                    }
+                    .Err(reason) => fail_with(mut s, desk, mut out, "time-travel-fetch-failed", reason)
+                }
+            } else if tag == TAG_CREATE {
+                match result {
+                    .Ok(body) => match parse_snapshot_create_response(body) {
+                        .Ok(resp) => {
+                            if desk.is_open(resp.project_dir) {
+                                let label = resp.snapshot.label.clone()
+                                let snap_id = resp.snapshot.snapshot_id.clone()
+                                s.insert_newest_snapshot(move resp.snapshot)
+                                s.select_snapshot(snap_id)
+                                s.set_notice(.Some(desk.say_about("time-travel-created-notice", "label", label)))
+                                out.ask(.Say(""))
+                            }
+                        }
+                        .Err(reason) => fail_with(mut s, desk, mut out, "time-travel-create-failed", reason)
+                    }
+                    .Err(reason) => fail_with(mut s, desk, mut out, "time-travel-create-failed", reason)
+                }
+            } else if tag == TAG_RESTORE {
+                s.restore_in_flight = false
+                let snap_id = std.mem.replace(mut s.pending_restore_id, .None) ?? ""
+                match result {
+                    .Ok(_) => {
+                        let label = snap_id.clone()
+                        for snap in s.snapshots {
+                            if snap.snapshot_id == snap_id { label = snap.label.clone(); break }
+                        }
+                        s.set_notice(.Some(desk.say_about("time-travel-restored-notice", "label", label)))
+                        out.ask(.Say(""))
+                        // Re-open the active project so `bridge.blood` synchronously refreshes
+                        // mirror revision, project JSON, copy docs, missing media, and enabled
+                        // commands (`edit.undo` / `edit.redo`) without racing the WS diff in
+                        // headless scripts.
+                        if desk.project_dir() is .Some(dir) {
+                            out.ask(.OpenProject { path: dir })
+                        }
+                    }
+                    .Err(reason) => fail_with(mut s, desk, mut out, "time-travel-restore-failed", reason)
+                }
+            }
+        }
+        _ => {}
+    }
+}

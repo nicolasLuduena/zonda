@@ -1,0 +1,72 @@
+namespace timeline
+
+/// Ten seconds of nothing: no file is opened and no sound made.
+priv fn quiet() -> Playback needs { player.Media } fails { player.BadSpans } {
+    Playback.open(Cut { duration: zonda.time.Ticks.new(10 * SECOND), ..empty_cut() }, .Off)?
+}
+
+priv fn wish(to: i64) -> Wishes { Wishes { seek: .Some(zonda.time.Ticks.new(to)) } }
+
+test "the position asked for is reported at once, the very end too" {
+    provide { player.Media } {
+        let p = quiet()?
+        p.carry_out(wish(10 * SECOND), 5)?
+        assert p.at == 10 * SECOND && p.asked == .Some(10 * SECOND) && p.waiting()
+        p.carry_out(Wishes { playing: .Some(true) }, 6)?
+        assert p.playing && p.player.playing && p.at == 10 * SECOND
+        p.carry_out(Wishes { playing: .Some(false) }, 7)?
+        assert !p.playing && !p.player.playing && p.at == 10 * SECOND
+        p.player.close()
+    }
+}
+
+priv fn piece(path: str, start: i64, length: i64, source: i64) -> player.Span {
+    player.Span { path: path.clone(), timeline_in: zonda.time.Ticks.new(start * SECOND), duration: zonda.time.Ticks.new(length * SECOND), source_in: zonda.time.Ticks.new(source * SECOND) }
+}
+
+test "the player is told of new spans only when they differ" {
+    provide { player.Media } {
+        let one = Cut { duration: zonda.time.Ticks.new(10 * SECOND), spans: [piece("/nowhere/a.mp4", 0, 6, 1)], ..empty_cut() }
+        let p = Playback.open(one, .Off)?
+        p.at = 3 * SECOND
+        // A plain cut: other clips, the same spans.
+        p.show(one)?
+        assert p.restarts == 0
+        let two = Cut { spans: [piece("/nowhere/a.mp4", 0, 5, 1)], ..one.clone() }
+        p.show(two)?
+        assert p.restarts == 1 && p.at == 3 * SECOND && p.player.position().value == 3 * SECOND
+        // Without anything left to play the player goes silent, and it comes back.
+        p.show(Cut { spans: [], ..one.clone() })?
+        assert p.at == 3 * SECOND && p.given.is_empty()
+        p.show(one)?
+        assert p.given == one.spans
+        // A shorter timeline keeps the playhead on it.
+        p.show(Cut { spans: [], duration: zonda.time.Ticks.new(2 * SECOND), ..one.clone() })?
+        assert p.at == 2 * SECOND
+        p.player.close()
+    }
+}
+
+test "while an edge is dragged the player has the clip at its longest, and afterwards what it had" {
+    provide { player.Media } {
+        let one = Cut { duration: zonda.time.Ticks.new(10 * SECOND), spans: [piece("/nowhere/a.mp4", 2, 3, 1), piece("/nowhere/b.mp4", 7, 1, 0)], ..empty_cut() }
+        let p = Playback.open(one, .Off)?
+        p.go(9 * SECOND, 1)
+        let peek = Peek { at: 4 * SECOND, side: .End, edge: 5 * SECOND, reach: 6 * SECOND }
+        p.carry_out(Wishes { peek: .Some(.Some(peek)) }, 2)?
+        assert p.restarts == 1 && p.given[0] == piece("/nowhere/a.mp4", 2, 4, 1) && p.spans == one.spans
+        for at in 1i64..=5 { p.carry_out(Wishes { peek: .Some(.Some(Peek { at: at * SECOND, ..peek })) }, 3)? }
+        // A seek for each place, as fast as pictures come, and no more spans.
+        assert p.restarts == 1 && p.asked == .Some(5 * SECOND) && p.at == 9 * SECOND
+        p.carry_out(Wishes { peek: .Some(.None) }, 4)?
+        assert p.restarts == 2 && p.given == one.spans && p.at == 9 * SECOND
+        // The start of a clip takes its place in the media along.
+        assert stretched(one.spans, Peek { at: 0, side: .Start, edge: 2 * SECOND, reach: SECOND })[0] == piece("/nowhere/a.mp4", 1, 4, 0)
+        // An edge that can only go inward changes nothing: a seek is enough.
+        p.carry_out(Wishes { peek: .Some(.Some(Peek { reach: 5 * SECOND, ..peek })) }, 5)?
+        assert p.restarts == 2 && p.asked == .Some(4 * SECOND)
+        p.carry_out(Wishes { peek: .Some(.None) }, 6)?
+        assert p.restarts == 2 && p.asked == .Some(9 * SECOND)
+        p.player.close()
+    }
+}

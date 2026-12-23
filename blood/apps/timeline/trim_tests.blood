@@ -1,0 +1,234 @@
+namespace timeline
+
+priv const FRAME: i64 = SECOND / 25
+
+/// 100 seconds over 1000 pixels at 25 frames a second: `a` from 0 to 10 s, `b` from 10 to 30 s with
+/// media up to 40 s, and `c` from 50 to 60 s with media from 45 to 70 s. The playhead is at 20 s.
+priv fn three() -> Timeline {
+    let t = Timeline { duration: zonda.time.Ticks.new(100 * SECOND), rate: Rate { num: 25u32, den: 1u32 }, playhead: zonda.time.Ticks.new(20 * SECOND) }
+    let clips: Vec<Clip> = []
+    for c in [("a", 0i64, 10i64, 0i64, 10i64), ("b", 10, 20, 10, 40), ("c", 50, 10, 45, 70)] {
+        clips.push(Clip {
+            id: c.0.clone(), name: "Clip ${c.0}", start: zonda.time.Ticks.new(c.1 * SECOND), length: zonda.time.Ticks.new(c.2 * SECOND),
+            first: c.3 * SECOND, last: c.4 * SECOND,
+        })
+    }
+    t.set_clips(move clips)
+    draw_once(mut t)
+    t
+}
+
+priv fn draw_once(mut t: Timeline) {
+    let now = t.now_ns + 8_000_000
+    let _ = t.refresh(Room { width: 1028.0, height: 600.0 }, now)
+}
+
+priv fn drag(mut t: Timeline, from: f32, to: f32) {
+    t.update(.Press(from))
+    t.update(.Point { at: .Lane, x: to })
+    draw_once(mut t)
+}
+
+priv fn give_up(mut t: Timeline) {
+    t.update(.GiveUp)
+    draw_once(mut t)
+}
+
+/// The start and the end of clip `i`, in frames.
+priv fn frames(t: Timeline, i: u64) -> (i64, i64) { (t.clips[i].start.value / FRAME, t.clips[i].end() / FRAME) }
+
+test "an edge is taken from both sides, and where two clips touch each from its own" {
+    let t = three()
+    assert t.edge_at(99) == .Some((0, .End)) && t.edge_at(94) == .Some((0, .End)) && t.edge_at(93) == .None
+    assert t.edge_at(100) == .Some((1, .Start)) && t.edge_at(105) == .Some((1, .Start)) && t.edge_at(106) == .None
+    assert t.edge_at(305) == .Some((1, .End)) && t.edge_at(306) == .None
+    assert t.edge_at(494) == .Some((2, .Start)) && t.edge_at(493) == .None
+    t.update(.Point { at: .Lane, x: 497.0 })
+    assert t.cursor() == .ResizeEW
+    t.update(.Point { at: .Lane, x: 550.0 })
+    assert t.cursor() == .Default
+    // However narrow a clip is, its middle is for clicking on.
+    t.clips[2].length = zonda.time.Ticks.new(SECOND)
+    t.clips_version += 1
+    draw_once(mut t)
+    assert t.edge_at(502) == .Some((2, .Start)) && t.edge_at(505) == .None && t.edge_at(507) == .Some((2, .End))
+}
+
+test "dragging an edge moves it by whole frames, shows its frame, and is one edit when let go" {
+    let t = three()
+    t.playing = true
+    drag(mut t, 299.0, 279.0)
+    assert t.dragging() && frames(t, 1) == (250, 700)
+    let w = t.take_wishes()
+    assert w.playing == .Some(false) && w.edits.is_empty() && w.seek is .None && w.select == .Some(.Some("b"))
+    // The last frame that is left.
+    assert w.peek == .Some(.Some(Peek { at: 699 * FRAME, side: .End, edge: 30 * SECOND, reach: 40 * SECOND }))
+    assert t.playhead.value == 20 * SECOND
+    // Resting asks for nothing more.
+    draw_once(mut t)
+    assert t.take_wishes().peek is .None
+    t.update(.Point { at: .Lane, x: 260.0 })
+    t.update(.Point { at: .Lane, x: 250.0 })
+    let moved = t.take_wishes()
+    assert moved.edits.is_empty() && moved.peek is .Some(.Some(p)) && p.at == t.clips[1].end() - FRAME
+    t.update(.Release(249.0))
+    let last = t.take_wishes()
+    assert last.edits == [.Trim { clip: "b", side: .End, to: 25 * SECOND }] && frames(t, 1) == (250, 625)
+    // It stays like this until the answer, and letting go again is nothing.
+    t.update(.Release(200.0))
+    draw_once(mut t)
+    assert t.take_wishes().edits.is_empty() && frames(t, 1) == (250, 625) && !t.dragging()
+    t.refuse(["No."])
+    assert frames(t, 1) == (250, 750) && t.message == "No." && t.take_wishes().peek == .Some(.None)
+}
+
+test "Escape puts the clip and the picture back and makes no edit" {
+    let t = three()
+    drag(mut t, 500.0, 530.0)
+    assert frames(t, 2) == (1325, 1500) && t.take_wishes().peek is .Some(.Some(_))
+    // Nothing else happens while the edge is in the hand.
+    t.update(.Do(.Split))
+    t.update(.TogglePlay)
+    t.update(.GoTo(0))
+    assert t.take_wishes().edits.is_empty() && t.playhead.value == 20 * SECOND && !t.can(.Split)
+    t.update(.GiveUp)
+    t.update(.Point { at: .Lane, x: 540.0 })
+    t.update(.Release(540.0))
+    let w = t.take_wishes()
+    assert frames(t, 2) == (1250, 1500) && w.edits.is_empty() && w.peek == .Some(.None) && t.drag is .None
+}
+
+test "a click on an edge, or a drag back to where it was, is no edit" {
+    let t = three()
+    t.update(.Press(500.0))
+    t.update(.Release(501.0))
+    assert t.selected == .Some("c") && frames(t, 2) == (1250, 1500)
+    drag(mut t, 500.0, 540.0)
+    t.update(.Release(500.0))
+    let w = t.take_wishes()
+    assert w.edits.is_empty() && w.peek == .Some(.None) && frames(t, 2) == (1250, 1500)
+}
+
+test "an edge jumps to the playhead, to the clip beside it and to where its media ends, and stops there" {
+    let t = three()
+    for x in [193.0f32, 197.0, 200.0, 206.0] {
+        drag(mut t, 299.0, x)
+        assert frames(t, 1) == (250, 500)
+        give_up(mut t)
+    }
+    drag(mut t, 299.0, 220.0)
+    assert frames(t, 1).1 > 500
+    // At most to the end of the media; at least a frame is left.
+    t.update(.Point { at: .Lane, x: 900.0 })
+    assert frames(t, 1) == (250, 1000)
+    t.update(.Point { at: .Lane, x: 20.0 })
+    assert frames(t, 1) == (250, 251)
+    give_up(mut t)
+    // The clip beside it, when there is enough media.
+    t.clips[1].last = 50 * SECOND
+    drag(mut t, 299.0, 494.0)
+    assert t.clips[1].end() == t.clips[2].start.value
+    give_up(mut t)
+    drag(mut t, 500.0, 300.0)
+    assert frames(t, 2) == (1125, 1500)
+}
+
+test "media that ends within a frame is used up to that frame, a neighbour is met exactly" {
+    let t = three()
+    t.clips[2].last = 70 * SECOND - 5
+    t.clips[2].first = 45 * SECOND + 5
+    drag(mut t, 599.0, 900.0)
+    assert t.clips[2].end() == 70 * SECOND - FRAME
+    give_up(mut t)
+    drag(mut t, 500.0, 300.0)
+    assert t.clips[2].start.value == 45 * SECOND + FRAME
+    give_up(mut t)
+    t.clips[1].length = zonda.time.Ticks.new(35 * SECOND + 5)
+    drag(mut t, 500.0, 300.0)
+    assert t.clips[2].start.value == t.clips[1].end()
+}
+
+test "S, [ and ] cut at the start of the frame that is shown" {
+    let t = three()
+    t.playhead = zonda.time.Ticks.new(20 * SECOND + FRAME - 1)
+    t.update(.Do(.Split))
+    t.update(.Do(.TrimIn))
+    t.update(.Do(.TrimOut))
+    assert t.take_wishes().edits == [
+        .Split { clip: "b", at: 20 * SECOND },
+        .Trim { clip: "b", side: .Start, to: 20 * SECOND },
+        .Trim { clip: "b", side: .End, to: 20 * SECOND },
+    ]
+    // At the very end it is the end.
+    t.clips[2].length = zonda.time.Ticks.new(50 * SECOND)
+    t.playhead = t.duration
+    t.update(.Do(.TrimIn))
+    assert t.message == "Trimmed to the playhead, nothing would be left of the clip."
+}
+
+test "a key that can't do anything says why, and its button looks like it" {
+    let t = three()
+    t.playhead = zonda.time.Ticks.new(10 * SECOND)
+    assert !t.can(.Split) && !t.can(.TrimIn) && !t.can(.Undo) && !t.can(.Redo)
+    let said: Vec<str> = []
+    for act in [Act.Split, .TrimIn, .TrimOut, .Undo, .Redo] { t.update(.Do(act)); said.push(t.message.clone()) }
+    assert said[0] == "The clip starts here already, so there is nothing to cut."
+    assert said[1] == "The clip starts here already."
+    assert said[2] == "Trimmed to the playhead, nothing would be left of the clip."
+    assert said[3] == "There is nothing to undo." && said[4] == "There is nothing to redo."
+    t.playhead = zonda.time.Ticks.new(35 * SECOND)
+    t.update(.Do(.Split))
+    assert t.message == "There is no clip under the playhead."
+    t.undo = .Foreign { label: "Add captions" }
+    t.redo = .Ready
+    t.update(.Do(.Undo))
+    assert t.message == "Zonda can't undo \"Add captions\" in this window yet." && !t.can(.Undo) && t.can(.Redo)
+    assert t.take_wishes().edits.is_empty()
+    t.update(.Do(.Redo))
+    assert t.take_wishes().edits == [.Redo] && t.message == ""
+}
+
+test "a clip that can't be cut says so, also when its edge is pressed" {
+    let t = three()
+    t.clips[1].unmeasured = true
+    assert !t.can(.Split)
+    t.update(.Point { at: .Lane, x: 299.0 })
+    assert t.cursor() == .Default
+    t.update(.Press(299.0))
+    assert t.drag is .None && t.selected == .Some("b") && t.message.starts_with("The project doesn't say how long the media of \"Clip b\" is")
+    t.update(.Release(299.0))
+    t.locked = "This timeline has transitions."
+    for act in [Act.Split, .TrimIn, .TrimOut] { t.update(.Do(act)); assert t.message == t.locked && !t.can(act) }
+    drag(mut t, 500.0, 530.0)
+    assert t.drag is .None && t.message == t.locked && t.take_wishes().edits.is_empty()
+}
+
+test "with the playhead on empty space, [ and ] make the selected clip longer up to it" {
+    let t = three()
+    t.playhead = zonda.time.Ticks.new(35 * SECOND)
+    assert !t.can(.TrimOut)
+    t.selected = .Some("b")
+    assert t.can(.TrimOut) && !t.can(.TrimIn)
+    t.update(.Do(.TrimOut))
+    assert t.take_wishes().edits == [.Trim { clip: "b", side: .End, to: 35 * SECOND }]
+    t.playhead = zonda.time.Ticks.new(42 * SECOND)
+    t.update(.Do(.TrimOut))
+    assert t.message == "\"Clip b\" can't reach the playhead: another clip is in between, or its media file is too short."
+    t.selected = .Some("c")
+    t.playhead = zonda.time.Ticks.new(47 * SECOND)
+    t.update(.Do(.TrimIn))
+    assert t.take_wishes().edits == [.Trim { clip: "c", side: .Start, to: 47 * SECOND }]
+}
+
+test "an answer replaces the clips, selects what changed and lets go of the edge" {
+    let t = three()
+    drag(mut t, 299.0, 250.0)
+    let cut = Cut { duration: zonda.time.Ticks.new(100 * SECOND), clips: [Clip { id: "new", name: "New", start: zonda.time.ZERO, length: zonda.time.Ticks.new(SECOND) }], ..empty_cut() }
+    let _ = t.take_wishes()
+    t.show(Now { cut, revision: 3, undo: .Ready, redo: .Nothing, era: 0 }, .Some("new"))
+    assert t.drag is .None && t.selected == .Some("new") && t.can(.Undo) && t.take_wishes().peek == .Some(.None)
+    t.update(.Release(250.0))
+    assert t.take_wishes().edits.is_empty()
+    t.show(Now { cut: empty_cut(), revision: 4, undo: .Ready, redo: .Nothing, era: 0 }, .None)
+    assert t.selected is .None
+}

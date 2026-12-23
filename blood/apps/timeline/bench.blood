@@ -15,42 +15,168 @@ fn at(xs: [u64], percent: u64) -> str { ms3(xs[std.num.min(xs.len() * percent / 
 fn line(name: str, mut xs: Vec<u64>) needs { std.sys.Stdio } {
     if xs.is_empty() { return }
     xs.sort()
-    say("  ${name}: p50 ${at(xs, 50)}  p95 ${at(xs, 95)}  p99 ${at(xs, 99)}  max ${at(xs, 100)} ms")
+    say("  ${name}: median ${at(xs, 50)}  p95 ${at(xs, 95)}  p99 ${at(xs, 99)}  max ${at(xs, 100)} ms")
 }
 
-fn bench(mut s: Stage, count: u64, paced: bool) -> bool needs { ui.WindowHost, Sleep, std.sys.Stdio } {
+/// Refreshes at 120 Hz until playing has really begun. Returns the time the next one is due.
+fn Stage.begin(mut s: Stage, from: i64) -> Option<u64> needs { ui.WindowHost, player.Media, Sleep } {
+    let now = ui.WindowHost.now_ns()
+    let told = try s.playback.carry_out(Wishes { playing: .Some(true), seek: .Some(zonda.time.Ticks.new(from)) }, now)
+    if told is .Err(_) { return .None }
+    let deadline = now
+    let running: u64 = 0
+    for _i in 0u64..600 {
+        if !s.listen(0) { return .None }
+        deadline = s.pace(deadline)
+        let _ = s.refresh(ui.WindowHost.now_ns())
+        if s.playback.asked is .None && s.playback.player.started_ns is .Some(_) { running += 1 }
+        if running > WARMUP { return .Some(deadline) }
+    }
+    .None
+}
+
+/// Waits until the next refresh is due. A window waits for its display instead.
+fn Stage.pace(s: Stage, deadline: u64) -> u64 needs { ui.WindowHost, Sleep } {
+    let now = ui.WindowHost.now_ns()
+    let due = deadline + REFRESH_NS
+    if !s.offscreen || now >= due { return now }
+    let _ = Sleep.us(((due - now) / 1000).to_u32())
+    due
+}
+
+fn bench(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio } {
     let size = s.sh.pixel_size()
-    say("${s.demo.clips.len()} clips, ${size.w}x${size.h} pixels, ${count} refreshes each")
+    say("${s.view.clips.len()} clips in ${s.playback.player.schedule.spans.len()} spans, ${size.w}x${size.h} pixels, ${count} refreshes each")
     for round in 0u64..3 {
         say(if round == 0 { "playing, all in view" } else if round == 1 { "playing, zoomed in" } else { "zooming in and out while it plays" })
-        s.demo.playing = true
-        s.demo.at = 0
-        s.demo.from_at = 0
-        s.demo.from_ns = ui.WindowHost.now_ns()
         if round == 1 { s.wheel(0.1, -24 * 5) }
+        // Halfway through the round the first cut comes by, if there is one.
+        let cut = if s.view.clips.len() > 1 { s.view.clips[1].start.value } else { 0 }
+        let from = std.num.max(cut - count.to_i64() * SECOND / 240, 0)
+        let .Some(deadline) = s.begin(from) else {
+            std.sys.Stdio.eprintln("The project did not start to play within five seconds, so there is nothing to measure.")
+            return false
+        }
+        let late = s.playback.player.late()
         let window: Vec<u64> = []
         let submit: Vec<u64> = []
         let whole: Vec<u64> = []
+        let still: Vec<u64> = []
         let picture: Vec<u64> = []
-        let deadline = ui.WindowHost.now_ns()
-        for i in 0..count + WARMUP {
+        for i in 0..count {
             if round == 2 && i % 8 == 0 { s.wheel(0.3, if i / 80 % 2 == 0 { -24 } else { 24 }) }
             if !s.listen(0) { return false }
-            deadline += REFRESH_NS
-            let now = ui.WindowHost.now_ns()
-            // A window waits for its display instead.
-            if paced && now < deadline { let _ = Sleep.us(((deadline - now) / 1000).to_u32()) } else { deadline = now }
+            deadline = s.pace(deadline)
             let c = s.refresh(ui.WindowHost.now_ns())
-            if i < WARMUP || !c.drew { continue }
+            if !c.drew { continue }
             window.push(c.window)
             submit.push(c.submit)
-            whole.push(c.window + c.submit)
-            if c.picture > 20_000 { picture.push(c.picture) }
+            whole.push(c.picture + c.window + c.submit)
+            if c.uploaded { picture.push(c.picture) } else { still.push(c.picture) }
         }
-        line("whole window", mut whole)
+        say("  ${whole.len()} drawn, ${picture.len()} new pictures, ${s.playback.player.late() - late} of them late")
+        line("whole refresh", mut whole)
         line("  layout and drawing", mut window)
         line("  encode and submit", mut submit)
-        line("test picture, when it changes", mut picture)
+        line("  player, new picture", mut picture)
+        line("  player, same picture", mut still)
     }
-    true
+    bench_drag(mut s, count)
+}
+
+/// Drags along the ruler, all the way in five seconds and back, and says how the picture keeps up.
+fn bench_drag(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio } {
+    say("dragging along the ruler")
+    s.view.fitted = true
+    let told = try s.playback.carry_out(Wishes { playing: .Some(false) }, ui.WindowHost.now_ns())
+    if told is .Err(_) { return false }
+    let whole: Vec<u64> = []
+    let between: Vec<u64> = []
+    let deadline = ui.WindowHost.now_ns()
+    let last = deadline
+    let seeks = s.playback.seeks
+    for i in 0..count {
+        let step = i % 1200
+        let along = if step < 600 { step } else { 1200 - step }
+        let x = PAD + (s.w.slab.v.vw - PAD * 2.0) * along.to_f32() / 600.0
+        s.post(ui.engine.EV_MOVE, x.to_i32(), s.ruler_y())
+        if i == 0 { s.post(ui.engine.EV_DOWN, x.to_i32(), s.ruler_y()) }
+        if !s.listen(0) { return false }
+        deadline = s.pace(deadline)
+        let c = s.refresh(ui.WindowHost.now_ns())
+        if c.drew { whole.push(c.picture + c.window + c.submit) }
+        if c.uploaded {
+            let now = ui.WindowHost.now_ns()
+            between.push(now - last)
+            last = now
+        }
+    }
+    s.post(ui.engine.EV_UP, 100, s.ruler_y())
+    say("  ${s.playback.seeks - seeks} seeks, ${between.len()} new pictures")
+    line("whole refresh", mut whole)
+    line("from one picture to the next", mut between)
+    s.listen(0)
+}
+
+/// Plays the same stretch twice: untouched, and then while a cut is made and taken back over and over,
+/// two edits a second and each saved in the folder. A cut must cost no refresh and no sound, as the
+/// player isn't even told of it.
+fn bench_cuts(mut s: Stage, count: u64) -> bool needs { ui.WindowHost, player.Media, Sleep, std.sys.Stdio } {
+    let ok = true
+    for cutting in [false, true] {
+        let .Some(deadline) = s.begin(0) else {
+            std.sys.Stdio.eprintln("The project did not start to play within five seconds, so there is nothing to measure.")
+            return false
+        }
+        let (late, gaps, edits, refused) = (s.playback.player.late(), s.playback.player.underruns(), s.done.len(), 0u64)
+        let (cue, seeks, restarts) = (s.playback.player.cue, s.playback.seeks, s.playback.restarts)
+        let whole: Vec<u64> = []
+        let with: Vec<u64> = []
+        let between: Vec<u64> = []
+        let answers: Vec<u64> = []
+        let last = ui.WindowHost.now_ns()
+        let asked = last
+        // Refreshes that came late, and those of them with an edit or its answer.
+        let missed = (0u64, 0u64)
+        let i: u64 = 0
+        while i < count {
+            if !s.listen(0) { return false }
+            let had = s.awaited
+            let edit = cutting && i % 60 == 30 && had == 0
+            if edit {
+                s.view.update(.Do(if s.done.len() % 2 == edits % 2 { .Split } else { .Undo }))
+                if s.view.message != "" { refused += 1 }
+                asked = ui.WindowHost.now_ns()
+            }
+            deadline = s.pace(deadline)
+            let c = s.refresh(ui.WindowHost.now_ns())
+            let now = ui.WindowHost.now_ns()
+            let heard = had > 0 && s.awaited == 0
+            if heard { answers.push(now - asked) }
+            // A window that opens has no display to wait for yet.
+            if !c.drew { continue }
+            i += 1
+            if edit || heard { with.push(c.picture + c.window + c.submit) } else { whole.push(c.picture + c.window + c.submit) }
+            between.push(now - last)
+            if now - last > REFRESH_NS * 3 / 2 { missed = (missed.0 + 1, missed.1 + (if edit || heard { 1 } else { 0 })) }
+            last = now
+        }
+        let told = s.playback.restarts - restarts + (s.playback.seeks - seeks) + (s.playback.player.cue - cue)
+        say(if cutting { "playing while clips are cut" } else { "playing the same without edits" })
+        say("  ${s.done.len() - edits} edits in ${count} refreshes, ${refused} could not be made; the player was told ${told} times")
+        say("  ${missed.0} refreshes missed, ${missed.1} of them with an edit or its answer; ${s.playback.player.late() - late} pictures late, ${s.playback.player.underruns() - gaps} gaps in the sound")
+        line("refresh without an edit", mut whole)
+        line("refresh with an edit or its answer", mut with)
+        line("from one refresh to the next", mut between)
+        line("from the key to the saved edit", mut answers)
+        ok = ok && told == 0 && refused == 0 && (s.done.len() > edits) == cutting
+        // A pause, so that a recording shows where the second stretch begins.
+        s.view.update(.TogglePlay)
+        for _i in 0u64..60 {
+            if !s.listen(0) { return false }
+            let _ = s.refresh(ui.WindowHost.now_ns())
+            let _ = Sleep.us(8000u32)
+        }
+    }
+    ok
 }

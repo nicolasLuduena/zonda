@@ -34,15 +34,23 @@ priv fn zoom_in(mut t: Timeline, x: f32, notches: i64) {
     settle(mut t)
 }
 
+priv fn click(mut t: Timeline, x: f32) {
+    t.update(.Press(x))
+    t.update(.Release(x))
+}
+
 test "clicking a clip selects it and clicking empty space clears that" {
     let t = sample()
-    t.update(.Press(99.0))
+    click(mut t, 99.0)
     assert t.selected == .Some("c0") && t.take_wishes().select == .Some(.Some("c0"))
-    t.update(.Press(100.0))
+    click(mut t, 100.0)
     assert t.take_wishes().select == .Some(.Some("c10"))
-    t.update(.Press(299.9))
+    click(mut t, 299.9)
     assert t.take_wishes().select == .Some(.Some("c10"))
-    t.update(.Press(300.0))
+    // Just beside a clip is its edge.
+    click(mut t, 300.0)
+    assert t.take_wishes().select == .Some(.Some("c10"))
+    click(mut t, 306.0)
     assert t.selected == .None && t.take_wishes().select == .Some(.None)
     assert t.take_wishes().select == .None
 }
@@ -191,6 +199,121 @@ test "nothing changes on screen until something does" {
     assert pass(mut t, 1)
 }
 
+test "a new picture, size, notice or aside is drawn once" {
+    let t = sample()
+    settle(mut t)
+    t.picture = .Some(ui.ImageId.external(SLOT))
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.picture_w = 1080u32
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.picture_h = 1920u32
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.canvas_w = 1080u32
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.unreadable = true
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.aside = "Not shown: captions."
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.problem = ["There is no folder."]
+    assert pass(mut t, 1) && !pass(mut t, 1)
+    t.picture = .None
+    assert pass(mut t, 1) && !pass(mut t, 1)
+}
+
+test "after the clips are replaced, nothing of the old ones can be hit or drawn" {
+    let t = sample()
+    t.update(.Point { at: .Lane, x: 550.0 })
+    let _ = pass(mut t, 1)
+    assert t.hovered == .Some(2)
+    t.set_clips([Clip { id: "new", name: "New", start: seconds(0), length: seconds(5) }])
+    assert t.blocks.is_empty() && t.hovered is .None
+    // A click that comes before the next refresh.
+    t.update(.Press(550.0))
+    assert t.selected == .None
+    assert pass(mut t, 1) && t.blocks.len() == 1
+    t.update(.Press(20.0))
+    assert t.selected == .Some("new")
+}
+
+test "a drag keeps its place when the window moves to a denser display" {
+    let t = sample()
+    t.update(.Scrub(250.0))
+    let _ = pass(mut t, 1)
+    assert t.playhead == seconds(25)
+    let now = t.now_ns + MS
+    let _ = t.refresh(Room { px_per_pt: 2.0, ..ROOM }, now)
+    assert t.playhead == seconds(25) && t.track_px() == 2000
+}
+
+test "a window without a size or a density breaks nothing" {
+    let none = std.f32.from_bits(0x7fc0_0000u32)
+    for bad in [0.0f32, -1.0, none, std.f32.from_bits(std.f32.INF)] {
+        let t = sample()
+        t.update(.Scrub(250.0))
+        let now = t.now_ns + MS
+        let _ = t.refresh(Room { px_per_pt: bad, ..ROOM }, now)
+        assert t.room == ROOM && t.playhead == seconds(25)
+        let _ = t.refresh(Room { width: bad, height: bad }, now + MS)
+        assert t.room.width == 0.0 && t.track_px() == 1
+        t.update(.Scrub(bad))
+        t.update(.Press(bad))
+        let _ = t.refresh(ROOM, now + 2 * MS)
+        assert t.track_px() == 1000
+    }
+}
+
+/// The label at the left edge of the ruler, if one is there.
+priv fn first_label(t: Timeline) -> str { if t.labels.is_empty() { "" } else { t.labels[0].text.clone() } }
+
+test "zoomed in to single frames, the ruler always says which second it is" {
+    let t = sample()
+    t.rate = Rate { num: 24u32, den: 1u32 }
+    zoom_in(mut t, 0.0, 60)
+    let frame = t.rate.frame_ticks()
+    // Across the start of the third second, a pixel at a time.
+    t.goal.origin = seconds(2).value - 300 * t.goal.per_px
+    let last: Option<i64> = .None
+    for _i in 0u64..600 {
+        t.goal.origin += t.goal.per_px
+        t.scale = t.goal
+        let _ = pass(mut t, 1)
+        let second = t.scale.origin / SECOND
+        let at = (seconds(2).value - t.scale.origin) / t.scale.per_px
+        if at < 0 {
+            assert first_label(t) == "00:02" && t.labels[0].px == 0
+        } else if at >= 39 {
+            assert first_label(t) == "00:01" && t.labels[0].px == 0
+        } else {
+            assert first_label(t) == "00:02"
+            // The next second's label pushes the last one's away and stops at the edge.
+            if last is .Some(px) { assert t.labels[0].px <= px && px - t.labels[0].px <= 1 }
+            last = .Some(t.labels[0].px)
+        }
+        for i in 1..t.labels.len() { assert t.labels[i].px - t.labels[i - 1].px >= 39 }
+        assert second <= 2 && frame > 0
+    }
+    assert last == .Some(0)
+}
+
+test "the picture fits the canvas, and the canvas the window, on whole pixels" {
+    let t = sample()
+    let c = t.canvas_rect(424.0)
+    // 400 points high and as wide as 16:9 makes that, but for a pixel that would leave an odd rest.
+    assert c.h == 400.0 && c.w == 710.0 && c.x == 159.0 && c.y == 12.0
+    // A picture of the canvas's shape covers it, at any window size.
+    for height in 100i64..500 {
+        let all = t.canvas_rect(height.to_f32())
+        let whole = t.picture_size(height.to_f32())
+        assert whole.w == all.w && whole.h == all.h
+    }
+    t.picture_w = 1080u32
+    t.picture_h = 1920u32
+    let p = t.picture_size(424.0)
+    assert p.h == 400.0 && p.w == 224.0
+    t.picture_h = 0u32
+    assert t.picture_size(0.0).h == 0.0
+}
+
 test "notices and the note are sentences" {
     assert Timeline {}.notice()[0] == "This timeline has no clips yet."
     let t = sample()
@@ -199,6 +322,16 @@ test "notices and the note are sentences" {
     t.playhead = seconds(12)
     assert t.notice()[0] == "Zonda can't find the media file for \"Clip 10\"."
     assert t.notice()[1] == "Put the file back where it was to see this clip."
+    t.clips[1].missing = false
+    t.clips[1].other_speed = true
+    assert t.notice()[0] == "\"Clip 10\" runs faster or slower than it was filmed."
+    t.clips[1].other_speed = false
+    t.unreadable = true
+    assert t.notice()[0] == "Zonda can't show a picture from the media file for \"Clip 10\"."
+    t.unreadable = false
+    t.clips[1].missing = true
+    t.aside = "Not shown: captions."
+    assert t.note() == t.aside
     assert shortened("añejo", 5) == "añejo" && shortened("añejo", 2) == "añ…"
     t.selected = .Some("c10")
     assert t.note() == "Clip 10 · starts at 00:00:10.000 · lasts 00:00:20.000 · media file not found"

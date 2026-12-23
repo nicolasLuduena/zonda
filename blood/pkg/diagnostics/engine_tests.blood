@@ -1,0 +1,971 @@
+// Unit tests ported from `crates/zonda-proto/src/layout_diagnostics.rs` (`mod tests`).
+namespace zonda.diagnostics
+
+priv fn t_sample_style(font_size: f32, max_width: Option<f32>) -> zonda.doc.TextStyle {
+    zonda.doc.TextStyle {
+        font_family: "Liberation Sans",
+        font_size,
+        font_weight: 700,
+        color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        alignment: .Center,
+        max_width,
+    }
+}
+
+priv fn t_sample_text(id: str, text: str, x: f32, y: f32, max_width: Option<f32>) -> zonda.doc.EvaluatedTextLayer {
+    zonda.doc.EvaluatedTextLayer {
+        layer_id: id.clone(),
+        text: text.clone(),
+        language: "en",
+        style: t_sample_style(24.0f32, max_width),
+        transform: zonda.doc.Transform2D {
+            x,
+            y,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    }
+}
+
+priv fn t_sample_scene(width: u32, height: u32, move layers: Vec<zonda.doc.EvaluatedLayer>) -> zonda.doc.EvaluatedScene {
+    zonda.doc.EvaluatedScene {
+        time_ticks: 0,
+        composition_id: "comp-reg",
+        page_id: "page-1",
+        canvas_width: width,
+        canvas_height: height,
+        output_width: width,
+        output_height: height,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: move layers,
+    }
+}
+
+priv fn t_dummy_shader(id: str, kind: zonda.doc.ShaderKind) -> zonda.doc.EvaluatedShaderPass {
+    zonda.doc.EvaluatedShaderPass {
+        binding_id: "bind-$id",
+        shader_id: id.clone(),
+        kind,
+        source: .AssetFile { path: "plugins/$id.wgsl" },
+        expected_sha256: .None,
+        uniform_params: [
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+        ],
+    }
+}
+
+priv fn t_pad4(i: u64) -> str {
+    let s = "$i"
+    if s.len() == 1 {
+        "000$s"
+    } else if s.len() == 2 {
+        "00$s"
+    } else if s.len() == 3 {
+        "0$s"
+    } else {
+        s
+    }
+}
+
+priv fn t_make_word(idx: u64, text: str, start: u64, end: u64, scale: f32, weight: u16) -> zonda.doc.EvaluatedCaptionWord {
+    zonda.doc.EvaluatedCaptionWord {
+        clip_id: "w-$idx",
+        word_index: idx,
+        text: text.clone(),
+        byte_start: start,
+        byte_end: end,
+        state: if scale > 1.0f32 { .Active } else { .Upcoming },
+        timeline_in: zonda.time.ZERO,
+        duration: zonda.time.Ticks.new(100),
+        elapsed_ticks: zonda.time.Ticks.new(50),
+        progress_bps: 5_000,
+        progress: 0.5f32,
+        scale,
+        color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        font_weight: weight,
+    }
+}
+
+priv fn t_make_caption_frame(active_scale: f32, active_weight: u16) -> zonda.doc.EvaluatedFrame {
+    let words: Vec<zonda.doc.EvaluatedCaptionWord> = [
+        t_make_word(0, "Go", 0, 2, 1.0f32, 400),
+        t_make_word(1, "BIG", 3, 6, active_scale, active_weight),
+    ]
+    zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(50),
+        composition_id: "comp-cap",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [
+            .Caption(zonda.doc.EvaluatedCaptionLayer {
+                track_id: "track-cap",
+                active_clip_id: .Some("clip-cap"),
+                active_word_index: .Some(1),
+                full_text: "Go BIG",
+                language: "en",
+                mode: .Pop,
+                font_family: "Liberation Sans",
+                font_size: 40.0f32,
+                alignment: .Center,
+                max_width: .Some(165.0f32),
+                base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+                active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+                spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+                background_pill: .None,
+                outline: .None,
+                shadow: .None,
+                words: move words,
+                transform: zonda.doc.Transform2D {
+                    x: 540.0f32,
+                    y: 960.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg: 0.0f32,
+                },
+                opacity: 1.0f32,
+            }),
+        ],
+    }
+}
+
+priv fn t_proportional_measure(text: str, _lang: str, style: zonda.doc.TextStyle) -> [f32; 2] {
+    let weight_factor = if style.font_weight >= 700 { 1.15f32 } else { 1.0f32 }
+    let count: u64 = 0
+    for _c in text.chars() {
+        count += 1
+    }
+    let effective = if count < 1 { 1u64 } else { count }
+    let w = effective.to_f32() * style.font_size * 0.65f32 * weight_factor
+    [w, style.font_size * 1.2f32]
+}
+
+priv fn t_base_caption() -> zonda.doc.EvaluatedCaptionLayer {
+    zonda.doc.EvaluatedCaptionLayer {
+        track_id: "track-cap",
+        active_clip_id: .Some("clip-cap"),
+        active_word_index: .Some(0),
+        full_text: "hello world",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 40.0f32,
+        alignment: .Center,
+        max_width: .Some(400.0f32),
+        base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+        spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+        background_pill: .None,
+        outline: .None,
+        shadow: .None,
+        words: [t_make_word(0, "w", 0, 5, 1.0f32, 700)],
+        transform: zonda.doc.Transform2D {
+            x: 540.0f32,
+            y: 960.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    }
+}
+
+priv fn t_eval_cap(move cap: zonda.doc.EvaluatedCaptionLayer) -> Result<LayoutDiagnosticReport, zonda.proto.ProtoError> {
+    let frame = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(50),
+        composition_id: "comp-cap",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [.Caption(move cap)],
+    }
+    try evaluate_frame_layout_diagnostics(frame, LayoutDiagnosticsConfig.default(), { _t, _l, style =>
+        assert std.f32.is_finite(style.font_size)
+            && style.font_size >= zonda.doc.MIN_FONT_SIZE
+            && style.font_size <= zonda.doc.MAX_FONT_SIZE
+        [120.0f32, 40.0f32]
+    })
+}
+
+priv fn t_diagnose_transparent_stroke(alpha: f32) -> u64 fails { zonda.proto.ProtoError } {
+    let color = zonda.doc.ColorRgba.from_u8(255, 255, 255, 255)
+    let stroke_color = zonda.doc.ColorRgba { a: alpha, ..color }
+    let shape = zonda.doc.EvaluatedLayer.Shape(zonda.doc.EvaluatedShapeLayer {
+        layer_id: "background",
+        shape: zonda.doc.ShapeLayer {
+            geometry: .Rect { width: 400.0f32, height: 300.0f32, corner_radius: 0.0f32 },
+            fill: .Solid(color),
+            stroke: .Some(zonda.doc.ShapeStroke { color: stroke_color, width: 8.0f32 }),
+        },
+        transform: zonda.doc.Transform2D {
+            x: 200.0f32,
+            y: 150.0f32,
+            ..zonda.doc.Transform2D.identity()
+        },
+        opacity: 1.0f32,
+    })
+    let scene = t_sample_scene(400, 300, [move shape])
+    let report = evaluate_scene_layout_diagnostics(scene, LayoutDiagnosticsConfig.default(), { _t, _l, _s => [1.0f32, 1.0f32] })?
+    report.diagnostics.len()
+}
+
+test "a fully transparent stroke does not put a full bleed shape out of bounds" {
+    assert t_diagnose_transparent_stroke(0.0f32)? == 0
+    assert t_diagnose_transparent_stroke(1.0f32)? == 4
+}
+
+test "bounded collision cap handles thousands of overlapping and disjoint text layers" {
+    let config = LayoutDiagnosticsConfig.default()
+
+    // 2,000 overlapping text layers would generate ~2,000,000 pairs if unbounded.
+    let overlapping: Vec<zonda.doc.EvaluatedLayer> = Vec.with_capacity(2_000)
+    for i in 0..2_000u64 {
+        overlapping.push(.Text(t_sample_text("overlap-${t_pad4(i)}", "Stacked", 540.0f32, 540.0f32, .Some(200.0f32))))
+    }
+    let report = evaluate_scene_layout_diagnostics(
+        t_sample_scene(1080, 1080, move overlapping),
+        config,
+        { _t, _l, _s => [180.0f32, 40.0f32] },
+    )?
+    report.validate()?
+    assert report.diagnostics.len() == MAX_LAYOUT_DIAGNOSTICS
+    assert report.truncated
+    assert report.total_count > MAX_LAYOUT_DIAGNOSTICS
+
+    // 1,000 vertically stacked full-width disjoint layers + 1 colliding pair must still find
+    // the exact collision quickly without hitting O(N^2) X-axis overlap blowup.
+    let stacked: Vec<zonda.doc.EvaluatedLayer> = Vec.with_capacity(1_001)
+    for i in 0..1_000u64 {
+        stacked.push(.Text(t_sample_text(
+            "row-${t_pad4(i)}",
+            "Row",
+            540.0f32,
+            100.0f32 + i.to_f32() * 10.0f32,
+            .Some(800.0f32),
+        )))
+    }
+    stacked.push(.Text(t_sample_text(
+        "row-collider",
+        "Collider",
+        540.0f32,
+        100.0f32 + 500.0f32 * 10.0f32,
+        .Some(800.0f32),
+    )))
+    let tall_cfg = LayoutDiagnosticsConfig {
+        text_safe_margin_ratio: 0.0f32,
+        ..LayoutDiagnosticsConfig.default()
+    }
+    let stacked_report = evaluate_scene_layout_diagnostics(
+        t_sample_scene(1080, 12_000, move stacked),
+        tall_cfg,
+        { _t, _l, _s => [800.0f32, 6.0f32] },
+    )?
+    stacked_report.validate()?
+    let found_collider = false
+    for d in stacked_report.diagnostics {
+        if d is .TextShapeCollision { layer_id, other_layer_id, .. } {
+            if layer_id == "row-0500" && other_layer_id == "row-collider" {
+                found_collider = true
+            }
+        }
+    }
+    assert found_collider
+}
+
+test "f64 to f32 overflow clamps to f32 max instead of silently suppressing" {
+    let config = LayoutDiagnosticsConfig {
+        safe_zones: .Some(SafeZoneBounds.standard_90_80()),
+        ..LayoutDiagnosticsConfig.default()
+    }
+    let huge_a = t_sample_text("huge-a", "EXTREME", 540.0f32, 540.0f32, .Some(100.0f32))
+    huge_a.transform.scale_x = 1e38f32
+    huge_a.transform.scale_y = 1e38f32
+    let huge_b = t_sample_text("huge-b", "EXTREME", 540.0f32, 540.0f32, .Some(100.0f32))
+    huge_b.transform.scale_x = 1e38f32
+    huge_b.transform.scale_y = 1e38f32
+
+    let report = evaluate_scene_layout_diagnostics(
+        t_sample_scene(1080, 1080, [.Text(move huge_a), .Text(move huge_b)]),
+        config,
+        { _t, _l, _s => [250.0f32, 80.0f32] },
+    )?
+    report.validate()?
+
+    let saw_overflow = false
+    let saw_oob = false
+    let saw_safe = false
+    let saw_collision = false
+    for d in report.diagnostics {
+        match d {
+            .TextOverflow { layer_id, overflow_x_px, overflow_y_px } => {
+                if layer_id == "huge-a" && overflow_x_px == std.f32.MAX && overflow_y_px == std.f32.MAX {
+                    saw_overflow = true
+                }
+            },
+            .OutOfBounds { layer_id, overshoot_px, .. } => {
+                if layer_id == "huge-a" && overshoot_px == std.f32.MAX {
+                    saw_oob = true
+                }
+            },
+            .SafeZoneViolation { layer_id, zone_kind: .TitleSafe, overlap_px } => {
+                if layer_id == "huge-a" && overlap_px == std.f32.MAX {
+                    saw_safe = true
+                }
+            },
+            .TextShapeCollision { layer_id, other_layer_id, overlap_area_px, .. } => {
+                if layer_id == "huge-a" && other_layer_id == "huge-b" && overlap_area_px == std.f32.MAX {
+                    saw_collision = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_overflow
+    assert saw_oob
+    assert saw_safe
+    assert saw_collision
+}
+
+test "valid zonda doc layer ids with spaces dots and long names are accepted" {
+    let long_id = "L".repeat(200)
+    let config = LayoutDiagnosticsConfig.default()
+    let scene = t_sample_scene(
+        1080,
+        1080,
+        [
+            .Text(t_sample_text("Hero Title", "OVERFLOW", 540.0f32, 200.0f32, .Some(100.0f32))),
+            .Text(t_sample_text(".dotted.id.", "OVERFLOW", 540.0f32, 500.0f32, .Some(100.0f32))),
+            .Text(t_sample_text(long_id, "OVERFLOW", 540.0f32, 800.0f32, .Some(100.0f32))),
+        ],
+    )
+    let report = evaluate_scene_layout_diagnostics(scene, config, { _t, _l, _s => [300.0f32, 40.0f32] })?
+    report.validate()?
+
+    let expected_ids: Vec<str> = ["Hero Title", ".dotted.id.", long_id.clone()]
+    for expected_id in expected_ids {
+        let found = false
+        for d in report.diagnostics {
+            if d is .TextOverflow { layer_id, .. } && layer_id == expected_id {
+                found = true
+            }
+        }
+        assert found
+    }
+
+    let oversized_id = "L".repeat(2_048)
+    let bad_ids: Vec<str> = [
+        "",
+        "   ",
+        "../escape",
+        "a..b",
+        "dir/file",
+        "dir\\file",
+        "bad\u{0000}id",
+        oversized_id,
+    ]
+    for bad_id in bad_ids {
+        let res = try evaluate_scene_layout_diagnostics(
+            t_sample_scene(1080, 1080, [.Text(t_sample_text(bad_id, "Hi", 540.0f32, 540.0f32, .None))]),
+            config,
+            { _t, _l, _s => [80.0f32, 24.0f32] },
+        )
+        assert res is .Err(.InvalidField { .. })
+    }
+}
+
+test "filtered and transition layers emit diagnostics without same transition false collision" {
+    let config = LayoutDiagnosticsConfig {
+        safe_zones: .Some(SafeZoneBounds.standard_90_80()),
+        ..LayoutDiagnosticsConfig.default()
+    }
+
+    let filtered_img = zonda.doc.EvaluatedLayer.Filtered(zonda.doc.EvaluatedFilteredLayer {
+        source: .Image(zonda.doc.EvaluatedImageLayer {
+            layer_id: "filtered-badge",
+            media_id: "media-1",
+            asset_path: "assets/badge.png",
+            source_width: 120,
+            source_height: 120,
+            transform: zonda.doc.Transform2D {
+                x: 10.0f32,
+                y: 540.0f32,
+                scale_x: 1.0f32,
+                scale_y: 1.0f32,
+                rotation_deg: 0.0f32,
+            },
+            opacity: 1.0f32,
+        }),
+        filters: [t_dummy_shader("glow", .Filter)],
+    })
+    let filtered_txt = zonda.doc.EvaluatedLayer.Filtered(zonda.doc.EvaluatedFilteredLayer {
+        source: .Text(t_sample_text(
+            "filtered-title",
+            "Overflowing filtered title",
+            540.0f32,
+            300.0f32,
+            .Some(120.0f32),
+        )),
+        filters: [t_dummy_shader("blur", .Filter)],
+    })
+    let tr_layer = zonda.doc.EvaluatedLayer.Transition(zonda.doc.EvaluatedTransitionLayer {
+        transition_id: "tr-1",
+        from: zonda.doc.EvaluatedTransitionInput {
+            source: .Text(t_sample_text("tr-from", "From Title", 540.0f32, 700.0f32, .Some(240.0f32))),
+            filters: [],
+        },
+        to: zonda.doc.EvaluatedTransitionInput {
+            source: .Text(t_sample_text("tr-to", "To Title", 540.0f32, 700.0f32, .Some(240.0f32))),
+            filters: [],
+        },
+        shader: t_dummy_shader("crossfade", .Transition),
+        overlap_start: zonda.time.ZERO,
+        overlap_duration: zonda.time.Ticks.new(100),
+        elapsed_ticks: zonda.time.Ticks.new(50),
+        progress_bps: 5_000,
+        progress: 0.5f32,
+    })
+    let unrelated_collider = zonda.doc.EvaluatedLayer.Text(t_sample_text(
+        "unrelated-overlay",
+        "Overlapping Third Text",
+        540.0f32,
+        700.0f32,
+        .Some(240.0f32),
+    ))
+
+    let report = evaluate_scene_layout_diagnostics(
+        t_sample_scene(1080, 1080, [move filtered_img, move filtered_txt, move tr_layer, move unrelated_collider]),
+        config,
+        { _t, _l, _s => [220.0f32, 50.0f32] },
+    )?
+    report.validate()?
+
+    let saw_img_oob = false
+    let saw_txt_overflow = false
+    let saw_same_tr_collision = false
+    let saw_unrelated_collision = false
+    for d in report.diagnostics {
+        match d {
+            .OutOfBounds { layer_id, edge: .Left, .. } => {
+                if layer_id == "filtered-badge" { saw_img_oob = true }
+            },
+            .TextOverflow { layer_id, .. } => {
+                if layer_id == "filtered-title" { saw_txt_overflow = true }
+            },
+            .TextShapeCollision { layer_id, other_layer_id, .. } => {
+                if (layer_id == "tr-from" && other_layer_id == "tr-to")
+                    || (layer_id == "tr-to" && other_layer_id == "tr-from")
+                {
+                    saw_same_tr_collision = true
+                }
+                if (layer_id == "tr-from" || layer_id == "tr-to") && other_layer_id == "unrelated-overlay" {
+                    saw_unrelated_collision = true
+                }
+            },
+            _ => {},
+        }
+    }
+    assert saw_img_oob
+    assert saw_txt_overflow
+    assert !saw_same_tr_collision
+    assert saw_unrelated_collision
+}
+
+test "animated caption per word scale and weight affect overflow diagnostics" {
+    let config = LayoutDiagnosticsConfig.default()
+
+    let unscaled = evaluate_frame_layout_diagnostics(
+        t_make_caption_frame(1.0f32, 400),
+        config,
+        { t, l, s => t_proportional_measure(t, l, s) },
+    )?
+    let unscaled_overflow = false
+    for d in unscaled.diagnostics {
+        if d is .TextOverflow { .. } { unscaled_overflow = true }
+    }
+    assert !unscaled_overflow
+
+    let scaled = evaluate_frame_layout_diagnostics(
+        t_make_caption_frame(2.0f32, 900),
+        config,
+        { t, l, s => t_proportional_measure(t, l, s) },
+    )?
+    let scaled_overflow = false
+    for d in scaled.diagnostics {
+        if d is .TextOverflow { layer_id, overflow_x_px, .. } && layer_id == "clip-cap" && overflow_x_px > 0.0f32 {
+            scaled_overflow = true
+        }
+    }
+    assert scaled_overflow
+
+    let saw_scaled_word = false
+    let with_cb = evaluate_frame_layout_diagnostics_with_captions(
+        t_make_caption_frame(2.0f32, 900),
+        config,
+        { t, l, s => zonda.doc.TextMeasurement.from(t_proportional_measure(t, l, s)) },
+        { cap =>
+            for w in cap.words {
+                if std.f32.abs(w.scale - 2.0f32) < 1e-6f32 && w.font_weight == 900 {
+                    saw_scaled_word = true
+                }
+            }
+            zonda.doc.TextMeasurement.from([240.0f32, 96.0f32])
+        },
+    )?
+    assert saw_scaled_word
+    let saw_cb_overflow = false
+    for d in with_cb.diagnostics {
+        if d is .TextOverflow { layer_id, overflow_x_px, .. }
+            && layer_id == "clip-cap"
+            && std.f32.abs(overflow_x_px - 75.0f32) <= 0.1f32
+        {
+            saw_cb_overflow = true
+        }
+    }
+    assert saw_cb_overflow
+}
+
+test "sweep pair check cap marks report truncated without dropping silently" {
+    let layers: Vec<zonda.doc.EvaluatedLayer> = Vec.with_capacity(802)
+    for i in 0..400u64 {
+        layers.push(.Text(t_sample_text("tall-${t_pad4(i)}", "T", 1000.0f32 + i.to_f32() * 10.0f32, 5000.0f32, .None)))
+        layers.push(.Text(t_sample_text("wide-${t_pad4(i)}", "W", 5000.0f32, 1000.0f32 + i.to_f32() * 10.0f32, .None)))
+    }
+    layers.push(.Text(t_sample_text("late-collide-a", "C", 9500.0f32, 9500.0f32, .None)))
+    layers.push(.Text(t_sample_text("late-collide-b", "C", 9500.0f32, 9500.0f32, .None)))
+
+    let config = LayoutDiagnosticsConfig {
+        text_safe_margin_ratio: 0.0f32,
+        ..LayoutDiagnosticsConfig.default()
+    }
+    let report = evaluate_scene_layout_diagnostics(
+        t_sample_scene(10_000, 10_000, move layers),
+        config,
+        { text, _l, _s =>
+            match text {
+                "T" => [4.0f32, 8_000.0f32],
+                "W" => [8_000.0f32, 4.0f32],
+                _ => [100.0f32, 100.0f32],
+            }
+        },
+    )?
+    report.validate()?
+    assert report.truncated
+}
+
+test "caption fallback validation rejects nan infinity out of range and oversized word list" {
+    // Non-finite or out-of-range caption font_size must be rejected.
+    let bad_sizes: [f32; 5] = [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, 0.0f32, zonda.doc.MAX_FONT_SIZE + 1.0f32]
+    for bad_font_size in bad_sizes {
+        let cap = t_base_caption()
+        cap.font_size = bad_font_size
+        let res = t_eval_cap(move cap)
+        assert res is .Err(.InvalidField { field: "caption_layer.font_size", .. })
+    }
+
+    // Non-finite or out-of-range word.scale must be rejected.
+    let bad_scales: [f32; 5] = [std.f32.NAN, std.f32.INFINITY, 0.0f32, zonda.doc.MIN_CAPTION_SCALE - 0.1f32, zonda.doc.MAX_CAPTION_SCALE + 0.1f32]
+    for bad_scale in bad_scales {
+        let cap = t_base_caption()
+        cap.words[0].scale = bad_scale
+        let res = t_eval_cap(move cap)
+        assert res is .Err(.InvalidField { field: "caption_layer.word.scale", .. })
+    }
+
+    // Out-of-range word.font_weight must be rejected.
+    let bad_weights: [u16; 2] = [0u16, zonda.doc.MAX_FONT_WEIGHT + 1]
+    for bad_weight in bad_weights {
+        let cap = t_base_caption()
+        cap.words[0].font_weight = bad_weight
+        let res = t_eval_cap(move cap)
+        assert res is .Err(.InvalidField { field: "caption_layer.word.font_weight", .. })
+    }
+
+    // Empty word byte range must be rejected.
+    let cap_empty = t_base_caption()
+    cap_empty.words[0].byte_start = 2
+    cap_empty.words[0].byte_end = 2
+    assert t_eval_cap(move cap_empty) is .Err(.InvalidField { field: "caption_layer.word.range", .. })
+
+    // Oversized word list (> MAX_CAPTION_WORDS_PER_LINE) must be rejected.
+    let word_count = zonda.doc.MAX_CAPTION_WORDS_PER_LINE.to_u64() + 1
+    let full_text = ""
+    let words: Vec<zonda.doc.EvaluatedCaptionWord> = Vec.with_capacity(word_count)
+    for i in 0..word_count {
+        if i > 0 { full_text.push(" ") }
+        let start = i * 2
+        full_text.push("a")
+        words.push(t_make_word(i, "w", start, start + 1, 1.0f32, 700))
+    }
+    let cap_many = t_base_caption()
+    cap_many.full_text = move full_text
+    cap_many.words = move words
+    assert t_eval_cap(move cap_many) is .Err(.InvalidField { field: "caption_layer.words", .. })
+
+    // Uncapped newline amplification must be rejected BEFORE splitting or invoking measure_text.
+    let cap_nl = t_base_caption()
+    cap_nl.full_text = "a\n".repeat(32_768)
+    cap_nl.words = [t_make_word(0, "w", 0, 1, 1.25f32, 800)]
+    let nl_frame = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(50),
+        composition_id: "comp-cap",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [.Caption(move cap_nl)],
+    }
+    let measure_calls: u64 = 0
+    let nl_err = try evaluate_frame_layout_diagnostics(nl_frame, LayoutDiagnosticsConfig.default(), { _t, _l, _s =>
+        measure_calls += 1
+        [10.0f32, 40.0f32]
+    })
+    assert nl_err is .Err(.InvalidField { field: "caption_layer.full_text", .. })
+    assert measure_calls == 0
+}
+
+test "caption fallback discards trailing space on wrap and preserves blank line height" {
+    let wrap_cap = zonda.doc.EvaluatedCaptionLayer {
+        track_id: "track-cap",
+        active_clip_id: .Some("clip-wrap"),
+        active_word_index: .Some(0),
+        full_text: "ALPHA BETA",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 40.0f32,
+        alignment: .Center,
+        max_width: .Some(100.0f32),
+        base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+        spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+        background_pill: .None,
+        outline: .None,
+        shadow: .None,
+        words: [
+            t_make_word(0, "w", 0, 5, 1.2f32, 800),
+            t_make_word(1, "w", 6, 10, 1.0f32, 700),
+        ],
+        transform: zonda.doc.Transform2D {
+            x: 540.0f32,
+            y: 960.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    }
+    let wrap_frame = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(50),
+        composition_id: "comp-cap",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [.Caption(move wrap_cap)],
+    }
+    let wrap_report = evaluate_frame_layout_diagnostics(wrap_frame, LayoutDiagnosticsConfig.default(), { text, _l, _s =>
+        match text {
+            "ALPHA" => [95.0f32, 48.0f32],
+            " " => [10.0f32, 40.0f32],
+            "BETA" => [70.0f32, 40.0f32],
+            _ => {
+                assert false
+                [1.0f32, 1.0f32]
+            },
+        }
+    })?
+    assert wrap_report.diagnostics.is_empty()
+
+    let blank_cap = zonda.doc.EvaluatedCaptionLayer {
+        track_id: "track-cap",
+        active_clip_id: .Some("clip-blank"),
+        active_word_index: .Some(0),
+        full_text: "HELLO\n\nWORLD",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 40.0f32,
+        alignment: .Center,
+        max_width: .Some(400.0f32),
+        base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+        spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+        background_pill: .None,
+        outline: .None,
+        shadow: .None,
+        words: [
+            t_make_word(0, "w", 0, 5, 1.2f32, 800),
+            t_make_word(1, "w", 7, 12, 1.0f32, 700),
+        ],
+        transform: zonda.doc.Transform2D {
+            x: 540.0f32,
+            y: 960.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    }
+    let sz = measure_caption_via_text_callback(blank_cap, { text, _l, _s =>
+        match text {
+            "HELLO" => [120.0f32, 48.0f32],
+            "WORLD" => [120.0f32, 44.0f32],
+            _ => {
+                assert false
+                [1.0f32, 1.0f32]
+            },
+        }
+    })?
+    assert sz[0] == 400.0f32
+    assert std.f32.abs(sz[1] - 132.0f32) < 1e-3f32
+}
+
+test "count explicit lines handles crlf and unicode line breaks" {
+    assert count_explicit_lines("") == 0
+    assert count_explicit_lines("hello") == 1
+    assert count_explicit_lines("a\nb") == 2
+    assert count_explicit_lines("a\r\nb") == 2
+    assert count_explicit_lines("a\rb") == 2
+    assert count_explicit_lines("a\u{2028}b") == 2
+    assert count_explicit_lines("a\u{2029}b") == 2
+    assert count_explicit_lines("a\n\r") == 3
+    assert count_explicit_lines("a\r\r\n") == 3
+    assert count_explicit_lines("${"a\r\n".repeat(MAX_TEXT_LINES - 1)}a") == MAX_TEXT_LINES
+    assert count_explicit_lines("a\r\n".repeat(MAX_TEXT_LINES)) == MAX_TEXT_LINES + 1
+}
+
+priv fn t_make_amp_frame(move full_text: str) -> zonda.doc.EvaluatedFrame {
+    zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(50),
+        composition_id: "comp-cap",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [
+            .Caption(zonda.doc.EvaluatedCaptionLayer {
+                track_id: "track-cap",
+                active_clip_id: .Some("clip-cap"),
+                active_word_index: .Some(0),
+                full_text: move full_text,
+                language: "en",
+                mode: .Pop,
+                font_family: "Liberation Sans",
+                font_size: 40.0f32,
+                alignment: .Center,
+                max_width: .Some(400.0f32),
+                base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+                active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+                spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+                background_pill: .None,
+                outline: .None,
+                shadow: .None,
+                words: [t_make_word(0, "a", 0, 1, 1.25f32, 800)],
+                transform: zonda.doc.Transform2D {
+                    x: 540.0f32,
+                    y: 960.0f32,
+                    scale_x: 1.0f32,
+                    scale_y: 1.0f32,
+                    rotation_deg: 0.0f32,
+                },
+                opacity: 1.0f32,
+            }),
+        ],
+    }
+}
+
+test "caption explicit line break amplification rejected before measurement on both paths" {
+    let payloads: Vec<str> = [
+        "a\n".repeat(32_768),
+        "a\r".repeat(3_000),
+        "a\u{2028}".repeat(3_000),
+        "a\u{2029}".repeat(3_000),
+        "a\r\n".repeat(MAX_TEXT_LINES),
+    ]
+    let config = LayoutDiagnosticsConfig.default()
+    for text in move payloads {
+        let frame = t_make_amp_frame(move text)
+        let fallback_calls: u64 = 0
+        let fallback_err = try evaluate_frame_layout_diagnostics(frame, config, { _t, _l, _s =>
+            fallback_calls += 1
+            [10.0f32, 40.0f32]
+        })
+        assert fallback_err is .Err(.InvalidField { field: "caption_layer.full_text", .. })
+        assert fallback_calls == 0
+
+        let text_calls: u64 = 0
+        let caption_calls: u64 = 0
+        let dedicated_err = try evaluate_frame_layout_diagnostics_with_captions(
+            frame,
+            config,
+            { _t, _l, _s =>
+                text_calls += 1
+                zonda.doc.TextMeasurement.from([10.0f32, 40.0f32])
+            },
+            { _c =>
+                caption_calls += 1
+                zonda.doc.TextMeasurement.from([10.0f32, 40.0f32])
+            },
+        )
+        assert dedicated_err is .Err(.InvalidField { field: "caption_layer.full_text", .. })
+        assert text_calls == 0
+        assert caption_calls == 0
+    }
+
+    let at_limit_frame = t_make_amp_frame("${"a\r\n".repeat(MAX_TEXT_LINES - 1)}a")
+    let caption_calls: u64 = 0
+    let ok = evaluate_frame_layout_diagnostics_with_captions(
+        at_limit_frame,
+        config,
+        { _t, _l, _s => zonda.doc.TextMeasurement.from([10.0f32, 40.0f32]) },
+        { _c =>
+            caption_calls += 1
+            zonda.doc.TextMeasurement.from([120.0f32, 40.0f32])
+        },
+    )?
+    assert ok.canvas_width == 1080
+    assert caption_calls == 1
+}
+
+test "caption fallback wraps non word gap span without false overflow" {
+    let cap = zonda.doc.EvaluatedCaptionLayer {
+        track_id: "track-cap",
+        active_clip_id: .Some("clip-paren"),
+        active_word_index: .Some(0),
+        full_text: "ALPHA (BETA)",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 40.0f32,
+        alignment: .Center,
+        max_width: .Some(100.0f32),
+        base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        active_color: zonda.doc.ColorRgba.from_u8(255, 220, 0, 255),
+        spoken_color: zonda.doc.ColorRgba.from_u8(255, 240, 120, 255),
+        background_pill: .None,
+        outline: .None,
+        shadow: .None,
+        words: [
+            t_make_word(0, "ALPHA", 0, 5, 1.2f32, 800),
+            t_make_word(1, "BETA", 7, 11, 1.0f32, 700),
+        ],
+        transform: zonda.doc.Transform2D {
+            x: 540.0f32,
+            y: 960.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    }
+    let frame = zonda.doc.EvaluatedFrame {
+        time: zonda.time.Ticks.new(50),
+        composition_id: "comp-cap",
+        page_id: .None,
+        canvas_width: 1080,
+        canvas_height: 1920,
+        output_width: 1080,
+        output_height: 1920,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [.Caption(move cap)],
+    }
+    let report = evaluate_frame_layout_diagnostics(frame, LayoutDiagnosticsConfig.default(), { text, _l, _s =>
+        match text {
+            "ALPHA" => [90.0f32, 48.0f32],
+            " (" => [15.0f32, 40.0f32],
+            "(" => [8.0f32, 40.0f32],
+            "BETA" => [60.0f32, 40.0f32],
+            ")" => [8.0f32, 40.0f32],
+            _ => {
+                assert false
+                [1.0f32, 1.0f32]
+            },
+        }
+    })?
+    let has_overflow = false
+    for d in report.diagnostics {
+        if d is .TextOverflow { .. } { has_overflow = true }
+    }
+    assert !has_overflow
+}
+
+priv fn t_caption_pill_overshoot(
+    pill_scope: zonda.doc.CaptionPillScope,
+    active_word_index: Option<u64>,
+) -> Option<f32> fails { zonda.proto.ProtoError } {
+    let layer = zonda.doc.EvaluatedLayer.Caption(zonda.doc.EvaluatedCaptionLayer {
+        track_id: "captions",
+        active_clip_id: .None,
+        active_word_index,
+        full_text: "Hi",
+        language: "en",
+        mode: .Pop,
+        font_family: "Liberation Sans",
+        font_size: 40.0f32,
+        alignment: .Center,
+        max_width: .None,
+        base_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        active_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        spoken_color: zonda.doc.ColorRgba.from_u8(255, 255, 255, 255),
+        background_pill: .Some(zonda.doc.CaptionPillStyle {
+            scope: pill_scope,
+            color: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+            padding_x: 30.0f32,
+            padding_y: 4.0f32,
+            corner_radius: 0.0f32,
+        }),
+        outline: .None,
+        shadow: .None,
+        words: [],
+        transform: zonda.doc.Transform2D {
+            x: 930.0f32,
+            y: 500.0f32,
+            scale_x: 1.0f32,
+            scale_y: 1.0f32,
+            rotation_deg: 0.0f32,
+        },
+        opacity: 1.0f32,
+    })
+    let frame = zonda.doc.EvaluatedFrame {
+        composition_id: "comp",
+        page_id: .None,
+        time: zonda.time.ZERO,
+        canvas_width: 1000,
+        canvas_height: 1000,
+        output_width: 1000,
+        output_height: 1000,
+        background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+        layers: [move layer],
+    }
+    let report = evaluate_frame_layout_diagnostics(frame, LayoutDiagnosticsConfig.default(), { _t, _l, _s => [100.0f32, 50.0f32] })?
+    for d in report.diagnostics {
+        if d is .OutOfBounds { overshoot_px, .. } {
+            return .Some(overshoot_px)
+        }
+    }
+    .None
+}
+
+test "caption decorations count without a caption measurer" {
+    assert t_caption_pill_overshoot(.Phrase, .None)? == .Some(10.0f32)
+    assert t_caption_pill_overshoot(.ActiveWord, .Some(0))? == .Some(10.0f32)
+    assert t_caption_pill_overshoot(.ActiveWord, .None)? == .None
+    assert t_caption_pill_overshoot(.None, .None)? == .None
+}

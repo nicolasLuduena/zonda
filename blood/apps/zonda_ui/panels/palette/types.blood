@@ -1,0 +1,240 @@
+/// Types, constants, and daemon response codecs for the Command Palette (U16).
+///
+/// Mirrors `crates/zonda-ui/src/palette.rs` and the palette-related wire types in
+/// `crates/zonda-ui/src/daemon.rs`, omitting dropped Brand Kit (#214) and External MCP (#210)
+/// palette entries.
+namespace zonda_ui.panels.palette
+
+/// Upper bound on snapshot restore items expanded directly into the Command Palette so fuzzy
+/// filtering stays well within the 120Hz frame budget.
+pub const MAX_PALETTE_SNAPSHOT_ITEMS: u64 = 64
+
+/// Command Palette item ID for opening the Providers & API Keys drawer.
+pub const PALETTE_CMD_OPEN_PROVIDERS_ID: str = "providers.open"
+
+/// Command Palette item ID for opening the Generate Image (`image_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_IMAGE_ID: str = "media.generate_image"
+
+/// Command Palette item ID for opening the Generate Video (`video_gen`) drawer.
+pub const PALETTE_CMD_GENERATE_VIDEO_ID: str = "media.generate_video"
+
+/// Command Palette item ID for running `matte_segment` background removal on the selected layer.
+pub const PALETTE_CMD_REMOVE_BACKGROUND_ID: str = "layer.remove_background"
+
+/// Command Palette item ID for synthesizing voiceover audio from text or a Copy Doc.
+pub const PALETTE_CMD_GENERATE_VOICEOVER_ID: str = "audio_synth.generate"
+
+/// Command Palette item ID for reloading declarative plugins and skills.
+pub const PALETTE_CMD_RELOAD_PLUGINS_ID: str = "plugins.reload"
+
+/// Command Palette item ID for toggling Platform Preset Safe-Zone Guides.
+pub const PALETTE_CMD_TOGGLE_SAFE_ZONES_ID: str = "view.toggle_safe_zones"
+
+/// Command Palette item ID for entering the Magic Erase / Generative Fill mask overlay.
+pub const PALETTE_CMD_INPAINT_MASK_OVERLAY_ID: str = "inpaint.mask_overlay"
+
+/// Quick shape presets exposed when a project is open.
+@derive(Copy, Eq, Show)
+pub enum QuickShapePreset {
+    Rect
+    RoundedRect
+    Ellipse
+    Line
+}
+
+pub fn QuickShapePreset.title_key(p: QuickShapePreset) -> str {
+    match p {
+        .Rect => "cmd-shape-insert-rect-title"
+        .RoundedRect => "cmd-shape-insert-rounded-rect-title"
+        .Ellipse => "cmd-shape-insert-ellipse-title"
+        .Line => "cmd-shape-insert-line-title"
+    }
+}
+
+/// Typed argument kind advertised inside a daemon `CommandArgSpec`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CommandArgKind {
+    @std.Json(rename: "string")
+    String
+    @std.Json(rename: "path")
+    Path
+    @std.Json(rename: "bcp47_locale")
+    Bcp47Locale
+}
+
+/// Argument specification advertised inside a daemon `CommandDescriptor`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CommandArgSpec {
+    pub name: str
+    pub label_key: str
+    pub kind: CommandArgKind
+    pub required: bool
+    pub default_value: Option<str> = .None
+}
+
+/// One command advertised by `GET /v1/commands`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CommandDescriptor {
+    pub id: str
+    pub title_key: str
+    pub category_key: str
+    pub keywords: Vec<str> = []
+    pub shortcut: Option<str> = .None
+    pub enabled: bool
+    pub requires_project: bool
+    pub args: Vec<CommandArgSpec> = []
+}
+
+/// One searchable Project advertised alongside commands by `GET /v1/commands`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SearchableProject {
+    pub path: str
+    pub title: str
+    pub last_opened: str
+    pub is_active: bool
+}
+
+/// Response returned by `GET /v1/commands`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct CommandRegistryResponse {
+    pub schema_version: u32
+    pub active_project: Option<str> = .None
+    pub commands: Vec<CommandDescriptor>
+    pub projects: Vec<SearchableProject>
+}
+
+/// Origin classification of a Time Travel Snapshot in `.zonda/history.db`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TimeTravelSnapshotKind {
+    Named
+    Auto
+}
+
+/// Metadata describing one persisted Time Travel Snapshot returned by `zondad`.
+@derive(Eq, Show)
+pub struct TimeTravelSnapshot {
+    pub snapshot_id: str
+    pub label: str
+    pub kind: TimeTravelSnapshotKind = .Named
+    pub created_at: str = ""
+    pub revision: u64 = 0
+    pub uncompressed_bytes: u64 = 0
+    pub compressed_bytes: u64 = 0
+    pub payload_sha256: str = ""
+}
+
+/// Decoded response returned by `POST /v1/projects/snapshots/list`.
+@derive(Eq, Show)
+pub struct SnapshotListResponse {
+    pub project_dir: str
+    pub snapshots: Vec<TimeTravelSnapshot>
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RawSnapshot {
+    snapshot_id: str
+    label: str
+    kind: TimeTravelSnapshotKind
+    created_at: str
+    revision: u64
+    uncompressed_bytes: u64
+    compressed_bytes: u64
+    payload_sha256: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RawSnapshotList {
+    project_dir: str
+    snapshots: Vec<RawSnapshot>
+}
+
+/// Decodes a `GET /v1/commands` JSON payload. Returns `.None` on empty or malformed input.
+pub fn parse_command_registry(text: str) -> Option<CommandRegistryResponse> {
+    if zonda.doc.is_blank(text) { return .None }
+    try { .Some(std.json.decode<CommandRegistryResponse>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Decodes a `POST /v1/projects/snapshots/list` JSON payload, retaining `project_dir` for
+/// stale-project reply validation. Returns `.None` on empty or malformed input.
+pub fn parse_snapshot_list(text: str) -> Option<SnapshotListResponse> {
+    if zonda.doc.is_blank(text) { return .None }
+    let raw = try { std.json.decode<RawSnapshotList>(text)? } catch { std.json.Bad { .. } => return .None }
+    let out: Vec<TimeTravelSnapshot> = []
+    for s in move raw.snapshots {
+        out.push(TimeTravelSnapshot {
+            snapshot_id: s.snapshot_id
+            label: s.label
+            kind: s.kind
+            created_at: s.created_at
+            revision: s.revision
+            uncompressed_bytes: s.uncompressed_bytes
+            compressed_bytes: s.compressed_bytes
+            payload_sha256: s.payload_sha256
+        })
+    }
+    .Some(SnapshotListResponse { project_dir: raw.project_dir, snapshots: move out })
+}
+
+/// Executable action represented by a Command Palette item.
+///
+/// Includes clean extension variants (`PanelCall`, `PanelShowOverlay`, `PanelShowTab`,
+/// `PanelShowSection`) so other panels can contribute palette entries without coupling to
+/// `panels/palette` internals.
+@derive(Eq, Show)
+pub enum PaletteAction {
+    CreateProject { suggested_name: Option<str> }
+    SwitchProject { path: str, title: str }
+    Undo
+    Redo
+    OpenTimeTravel
+    CreateTimeTravelSnapshot
+    RestoreTimeTravelSnapshot { snapshot_id: str, label: str }
+    SwitchLocale { tag: str }
+    ApplyPlatformPreset { preset_id: str }
+    ReloadPlugins
+    ToggleSafeZones
+    InsertShape { preset: QuickShapePreset }
+    OpenProviders
+    OpenImageGen
+    GenerateVideo
+    RemoveBackground
+    GenerateVoiceover
+    EnterInpaintMaskOverlay
+    /// Extensible hook for daemon commands registered by later slices.
+    DaemonCommand { id: str }
+    /// Extension hook: invoke a daemon HTTP route (read-only or project-scoped edit).
+    PanelCall { tag: str, route: str, body: Option<str>, project_scoped: bool, edits: bool }
+    /// Extension hook: open an overlay.
+    PanelShowOverlay { overlay: zonda_ui.Overlay }
+    /// Extension hook: switch the chat pane tab.
+    PanelShowTab { tab: zonda.layout.ChatPaneTab }
+    /// Extension hook: switch the resource sidebar section.
+    PanelShowSection { section: zonda.layout.ResourceSection }
+}
+
+/// One searchable, localized Command Palette entry.
+@derive(Eq, Show)
+pub struct PaletteItem {
+    pub id: str
+    pub title: str
+    pub category: str
+    pub subtitle: Option<str> = .None
+    pub shortcut: Option<str> = .None
+    pub keywords: Vec<str> = []
+    pub enabled: bool = true
+    pub action: PaletteAction
+}
+
+/// A fuzzy-matched `PaletteItem` paired with its deterministic ranking score.
+@derive(Eq, Show)
+pub struct PaletteMatch {
+    pub item: PaletteItem
+    pub score: i64
+}
