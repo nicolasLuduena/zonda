@@ -10,8 +10,9 @@ struct CffIndex { count: u64 = 0, off_size: u64 = 0, offsets: u64 = 0, data: u64
 fn read_index(t: [u8], at: u64, cff2: bool) -> Option<CffIndex> {
     let left = if at > t.len() { 0 } else { t.len() - at }
     let head: u64 = if cff2 { 4 } else { 2 }
+    if left < head { return .None }
     let count = if cff2 { u32_at(t, at).to_u64() } else { u16_at(t, at).to_u64() }
-    if left == head && count == 0 { return .Some(CffIndex {}) }
+    if count == 0 { return .Some(CffIndex {}) }
     if left < head + 1 { return .None }
     let off_size = t[at + head].to_u64()
     let offsets = at + head + 1
@@ -30,14 +31,14 @@ fn CffIndex.offset(x: CffIndex, t: [u8], i: u64) -> Option<u64> {
 fn CffIndex.get(x: CffIndex, t: [u8], i: u64) -> Option<Range> {
     let .Some(start) = x.offset(t, i) else { return .None }
     let .Some(end) = x.offset(t, i + 1) else { return .None }
-    if start > end || x.data + end > t.len() { .None } else { .Some(Range { start: x.data + start, end: x.data + end }) }
+    if start > end || end > t.len() - x.data { .None } else { .Some(Range { start: x.data + start, end: x.data + end }) }
 }
 
 /// Where the INDEX ends, when it starts at `at`.
 fn CffIndex.end(x: CffIndex, t: [u8], at: u64) -> Option<u64> {
-    if x.count == 0 { return .Some(at + 2) }
+    if x.count == 0 { return if at > t.len() || t.len() - at < 2 { .None } else { .Some(at + 2) } }
     let .Some(size) = x.offset(t, x.count) else { return .None }
-    if x.data + size > t.len() { .None } else { .Some(x.data + size) }
+    if size > t.len() - x.data { .None } else { .Some(x.data + size) }
 }
 
 /// What a charstring calls with `number`.
@@ -188,21 +189,24 @@ fn CffStack.blend(mut s: CffStack, t: [u8], blend: CffBlend) -> bool {
 struct StoreRegions { said: u64, at: u64, count: u64 }
 
 fn store_entries(t: [u8], store: u64) -> u64 {
+    if store > t.len() || t.len() - store < 8 { return 0 }
     let n = u16_at(t, store + 6).to_u64()
-    if store + 8 + n * 4 > t.len() { 0 } else { n }
+    if n * 4 > t.len() - (store + 8) { 0 } else { n }
 }
 fn store_regions(t: [u8], store: u64, entry: u64) -> Option<StoreRegions> {
     if entry >= store_entries(t, store) { return .None }
     let offset = u32_at(t, store + 8 + entry * 4).to_u64()
+    if offset == 0 || offset > t.len() - store { return .None }
     let at = store + offset
-    if offset == 0 || at + 6 > t.len() { return .None }
+    if t.len() - at < 6 { return .None }
     let said = u16_at(t, at + 4).to_u64()
-    .Some(StoreRegions { said, at: at + 6, count: if at + 6 + said * 2 > t.len() { 0 } else { said } })
+    .Some(StoreRegions { said, at: at + 6, count: if said * 2 > t.len() - (at + 6) { 0 } else { said } })
 }
 /// Where the list of regions is.
 fn store_list(t: [u8], store: u64) -> Option<u64> {
+    if store > t.len() || t.len() - store < 6 { return .None }
     let offset = u32_at(t, store + 2).to_u64()
-    if offset == 0 || store + offset + 4 > t.len() { .None } else { .Some(store + offset) }
+    if offset == 0 || offset > t.len() - store || t.len() - (store + offset) < 4 { .None } else { .Some(store + offset) }
 }
 fn store_axes(t: [u8], store: u64) -> u64 { if store_list(t, store) is .Some(list) { u16_at(t, list).to_u64() } else { 0 } }
 
@@ -211,7 +215,7 @@ fn region_scalar(t: [u8], store: u64, coords: [i32], number: u64) -> Option<i32>
     let .Some(list) = store_list(t, store) else { return .None }
     let axes = u16_at(t, list).to_u64()
     let regions = u16_at(t, list + 2).to_u64()
-    if number >= regions || list + 4 + regions * axes * 6 > t.len() { return .None }
+    if number >= regions || regions * axes * 6 > t.len() - (list + 4) { return .None }
     let scalar: i64 = 65536
     let i: u64 = 0
     while i < axes {
@@ -380,15 +384,19 @@ fn DictReader.entry(mut r: DictReader, op: u32) -> Option<DictEntry> {
 
 /// Which Font DICT a glyph uses.
 fn font_select(t: [u8], at: u64, glyph: u32) -> Option<u64> {
+    if at >= t.len() { return .None }
     let g = glyph.to_u64()
     let format = t[at]
-    if format == 0 { return if at + 1 + g < t.len() { .Some(t[at + 1 + g].to_u64()) } else { .None } }
+    if format == 0 { return if g < t.len() - at - 1 { .Some(t[at + 1 + g].to_u64()) } else { .None } }
     let wide = format == 4
+    let header: u64 = if wide { 5 } else { 3 }
+    if t.len() - at < header { return .None }
     let count = if wide { u32_at(t, at + 1).to_u64() } else { u16_at(t, at + 1).to_u64() }
     let size: u64 = if wide { 6 } else { 3 }
-    let first = at + if wide { 5 } else { 3 }
-    let end = first + count * size
-    if end > t.len() || count == 0 { return .None }
+    let first = at + header
+    let bytes = count * size
+    if bytes > t.len() - first || count == 0 { return .None }
+    let end = first + bytes
     // The last range that starts at or before the glyph.
     let low: u64 = 0
     let high = count
@@ -405,7 +413,8 @@ fn font_select(t: [u8], at: u64, glyph: u32) -> Option<u64> {
 }
 fn can_select(t: [u8], at: u64) -> bool {
     if at >= t.len() { return false }
-    match t[at] { 0 => true, 3 => at + 5 <= t.len(), 4 => at + 9 <= t.len(), _ => false }
+    let left = t.len() - at
+    match t[at] { 0 => true, 3 => left >= 5, 4 => left >= 9, _ => false }
 }
 
 /// Codes `first..first + count` name the strings from `sid` on.
@@ -474,7 +483,7 @@ fn Charset.look(c: Charset, t: [u8], name: u32) -> Option<u64> {
     let at = c.at + 1
     let glyph: u64 = 1
     if format == 0 {
-        while glyph < c.glyphs && at + 2 <= t.len() {
+        while glyph < c.glyphs && t.len() - at >= 2 {
             if u16_at(t, at) == name { return .Some(glyph) }
             at += 2
             glyph += 1
@@ -482,7 +491,7 @@ fn Charset.look(c: Charset, t: [u8], name: u32) -> Option<u64> {
         return .None
     }
     let size: u64 = if format == 1 { 3 } else { 4 }
-    while at + size <= t.len() {
+    while t.len() - at >= size {
         let first = u16_at(t, at)
         let more = if format == 1 { t[at + 2].to_u32() } else { u16_at(t, at + 2) }
         if name >= first && name <= first + more { return .Some(glyph + (name - first).to_u64()) }

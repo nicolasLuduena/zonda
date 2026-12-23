@@ -409,3 +409,124 @@ test "a family name with hidden or reordering characters is not usable" {
         for code in hidden { assert named(code)? == "" }
     }
 }
+
+/// Builds a CFF table whose Top DICT is `top` verbatim and whose optional Private DICT bytes sit at
+/// the end of the table.
+fn raw_cff_table(top: Vec<u8>, charstrings: Vec<Vec<u8>>, private: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = [1u8, 0, 4, 4]
+    out.push_bytes(index_of([letters("Fixture", false)], false).view_of())
+    out.push_bytes(index_of([top.clone()], false).view_of())
+    out.push_bytes(index_of([], false).view_of())
+    out.push_bytes(index_of([], false).view_of())
+    if !charstrings.is_empty() { out.push_bytes(index_of(charstrings, false).view_of()) }
+    out.push_bytes(private.view_of())
+    out
+}
+
+test "hostile CFF negative DICT offsets fail cleanly without trapping" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+        // Top DICT specifies -1 (0x8a) for CharStrings (0x11): as_offset(-1) == u64.MAX.
+        let neg_charstrings = raw_cff_table([0x8au8, 0x11, 139, 139, 18], [], [])
+        let font1 = font_with_cff(move neg_charstrings, 1)?
+        assert hit(render_quickly(font1.view_of(), "!", 20.0)?, "outlines")
+
+        // Private DICT specifies -1 (0x8a) for Subrs (0x13).
+        let glyphs = copies([14u8], 3) // endchar for glyphs 0..2
+        let probe_top: Vec<u8> = [29u8, 0, 0, 0, 0, 17, 29, 0, 0, 0, 2, 29, 0, 0, 0, 0, 18]
+        let base_len = raw_cff_table(probe_top, [], []).len()
+        let cs_index = index_of(glyphs, false)
+        let private_at = base_len + cs_index.len()
+        let top2: Vec<u8> = []
+        top2.push_bytes(long(base_len).view_of())
+        top2.push(17) // CharStrings
+        top2.push_bytes(long(2).view_of())
+        top2.push_bytes(long(private_at).view_of())
+        top2.push(18) // Private (size=2, offset=private_at)
+        let font2 = font_with_cff(raw_cff_table(top2, glyphs, [0x8au8, 0x13]), 1)?
+        assert !(render_quickly(font2.view_of(), "!", 20.0)? is .Refused { limit: false, .. })
+
+        // Private DICT specifies -(private_at + 1) for Subrs so private.start + offset == u64.MAX,
+        // directly reaching read_index(t, u64.MAX, false).
+        let neg = (65536 - (private_at + 1)).to_u16()
+        let private3: Vec<u8> = [28u8]
+        private3.push_u16_be(neg)
+        private3.push(19) // Subrs
+        let top3: Vec<u8> = []
+        top3.push_bytes(long(base_len).view_of())
+        top3.push(17)
+        top3.push_bytes(long(private3.len()).view_of())
+        top3.push_bytes(long(private_at).view_of())
+        top3.push(18)
+        let font3 = font_with_cff(raw_cff_table(top3, glyphs, private3), 1)?
+        assert !(render_quickly(font3.view_of(), "!", 20.0)? is .Refused { limit: false, .. })
+    }
+}
+
+/// Builds a hostile CFF table whose charstrings exceed OutlineCosts.
+fn hostile_cff_bomb() -> Vec<u8> {
+    let roll = repeated([28u8, 1, 244, 140, 12, 30], 200)
+    roll.push(11)
+    let first = repeated(call(0).view_of(), 70)
+    first.push(11)
+    let second = repeated(call(1).view_of(), 70)
+    second.push(11)
+    let glyph: Vec<u8> = Vec.filled(500, 139u8)
+    glyph.push_bytes(call(2).view_of())
+    glyph.push(14)
+    cff_table([], [roll, first, second], copies(glyph, 94))
+}
+
+test "dual-table hostile fonts cannot bypass outline cost accounting" {
+    provide { HarfBuzz, Memory, Pens, BundledFiles, Clock, std.Unsafe, std.sys.Host } {
+        // Baseline: the CFF fixture draws visible pixels on "!".
+        let slab = font_bytes("zonda-fixture-slab.otf")?
+        assert render_quickly(slab.view_of(), "!", 48.0)? == .Light
+
+        // Case 1: Empty glyf+loca alongside a populated CFF table.
+        // glyf+loca wins, so loaded_tables drops CFF and HarfBuzz cannot fall through into CFF.
+        let t1 = fixture_tables("zonda-fixture-slab.otf")?
+        t1.set("glyf", [])
+        t1.set("loca", [])
+        let dual_glyf = t1.font()
+        let stripped1 = loaded_tables(dual_glyf.view_of())
+        assert has_table(stripped1.view_of(), "glyf") && has_table(stripped1.view_of(), "loca")
+        assert !has_table(stripped1.view_of(), "CFF ")
+        assert render_quickly(dual_glyf.view_of(), "!", 48.0)? == .Dark
+
+        // Same with a hostile CFF bomb: CFF is stripped and never executed.
+        let t1b = fixture_tables("zonda-fixture-slab.otf")?
+        t1b.set("CFF ", hostile_cff_bomb())
+        t1b.set("glyf", [])
+        t1b.set("loca", [])
+        map_glyphs(mut t1b, 94)
+        assert render_quickly(t1b.font().view_of(), ascii_lines(), 20.0)? == .Dark
+
+        // Case 2: Valid-header empty CFF2 alongside a populated CFF table.
+        // CFF2 wins, so loaded_tables drops CFF and HarfBuzz cannot fall through into CFF.
+        let empty_cff2: Vec<u8> = [2u8, 0, 5, 0, 0, 0, 0, 0, 0]
+        let t2 = fixture_tables("zonda-fixture-slab.otf")?
+        t2.set("CFF2", empty_cff2.clone())
+        let dual_cff2 = t2.font()
+        let stripped2 = loaded_tables(dual_cff2.view_of())
+        assert has_table(stripped2.view_of(), "CFF2") && !has_table(stripped2.view_of(), "CFF ")
+        assert render_quickly(dual_cff2.view_of(), "!", 48.0)? == .Dark
+
+        // Same with a hostile CFF bomb: CFF is stripped and never executed.
+        let t2b = fixture_tables("zonda-fixture-slab.otf")?
+        t2b.set("CFF ", hostile_cff_bomb())
+        t2b.set("CFF2", move empty_cff2)
+        map_glyphs(mut t2b, 94)
+        assert render_quickly(t2b.font().view_of(), ascii_lines(), 20.0)? == .Dark
+
+        // Case 3: Unusable 0-byte CFF2 alongside a hostile CFF bomb.
+        // CFF wins, so loaded_tables drops CFF2 and OutlineCosts charges and refuses CFF.
+        let t3 = fixture_tables("zonda-fixture-slab.otf")?
+        t3.set("CFF ", hostile_cff_bomb())
+        t3.set("CFF2", [])
+        map_glyphs(mut t3, 94)
+        let dual_empty_cff2 = t3.font()
+        let stripped3 = loaded_tables(dual_empty_cff2.view_of())
+        assert !has_table(stripped3.view_of(), "CFF2") && has_table(stripped3.view_of(), "CFF ")
+        assert hit(render_quickly(dual_empty_cff2.view_of(), ascii_lines(), 20.0)?, "outlines")
+    }
+}

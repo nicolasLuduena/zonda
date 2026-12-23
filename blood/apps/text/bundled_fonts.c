@@ -27,5 +27,11 @@ static const struct { const unsigned char *data; size_t size; } files[] = {
     {serif_bold, sizeof serif_bold}, {mono, sizeof mono}, {mono_bold, sizeof mono_bold},
 };
 
-uint64_t zonda_text_bundled_font(uint32_t index) { return (uint64_t)(uintptr_t)files[index].data; }
-uint64_t zonda_text_bundled_font_size(uint32_t index) { return files[index].size; }
+uint64_t zonda_text_bundled_font(uint32_t index) {
+    if (index >= sizeof(files) / sizeof(files[0])) return 0;
+    return (uint64_t)(uintptr_t)files[index].data;
+}
+uint64_t zonda_text_bundled_font_size(uint32_t index) {
+    if (index >= sizeof(files) / sizeof(files[0])) return 0;
+    return files[index].size;
+}
