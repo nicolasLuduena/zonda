@@ -1,0 +1,1034 @@
+// `zonda.snapshots`: turn-diff, snapshot-id, and SQLite Time Travel Snapshot storage operations.
+namespace zonda.subject
+
+priv fn run_snapshots(op: str, a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    match op {
+        "snapshots.validate_id" => {
+            let id = text_arg(a, "id")?
+            let res = try zonda.snapshots.validate_snapshot_id(id)
+            match res {
+                .Ok(valid) => std.json.encode(valid),
+                .Err(e) => fail snap_fail(e),
+            }
+        },
+        "snapshots.turn_link" => {
+            let pre_rev = int_arg(a, "pre_revision")?
+            let post_rev = int_arg(a, "post_revision")?
+            if pre_rev < 0 { fail .BadRequest("negative pre_revision") }
+            if post_rev < 0 { fail .BadRequest("negative post_revision") }
+            let link = zonda.snapshots.TurnSnapshotLink {
+                pre_snapshot_id: text_arg(a, "pre_snapshot_id")?,
+                post_snapshot_id: text_arg(a, "post_snapshot_id")?,
+                pre_revision: pre_rev.to_u64(),
+                post_revision: post_rev.to_u64(),
+            }
+            let res = try link.validate()
+            match res {
+                .Ok(_) => std.json.encode(link),
+                .Err(e) => fail snap_fail(e),
+            }
+        },
+        "snapshots.turn_diff" => {
+            let b_json = json_text_arg(a, "before_project")?
+            let a_json = json_text_arg(a, "after_project")?
+            let b_docs = copy_docs_arg(a, "before_copy_docs")?
+            let a_docs = copy_docs_arg(a, "after_copy_docs")?
+            let res = try zonda.snapshots.compute_turn_diff_summary_json(b_json, b_docs, a_json, a_docs)
+            match res {
+                .Ok(summary) => summary.to_json(),
+                .Err(e) => fail snap_doc_fail(e),
+            }
+        },
+        "snapshots.create" => run_snapshots_create(a)?,
+        "snapshots.list" => run_snapshots_list(a)?,
+        "snapshots.load" => run_snapshots_load(a)?,
+        "snapshots.restore" => run_snapshots_restore(a)?,
+        _ => fail unknown(op),
+    }
+}
+
+priv fn copy_docs_arg(a: std.json.Value, key: str) -> Map<str, str> fails { Fail } {
+    let .Some(v) = a.get_view(key) else { fail missing(key) }
+    let encoded = std.json.encode(v)
+    let raw: [u8] = encoded
+    let doc = try {
+        std.json.Doc.parse_bytes(raw)?
+    } catch {
+        _ => fail .BadRequest("`$key` must be an object")
+    }
+    let root = doc.root()
+    if !root.is_object() { fail .BadRequest("`$key` must be an object") }
+    let out: Map<str, str> = Map.new()
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        let .Some(node) = root.get(k) else { fail .BadRequest("`$key.$k` missing") }
+        let .Some(s) = node.as_str() else { fail .BadRequest("`$key.$k` must be a string") }
+        out.insert(k, s)
+    }
+    out
+}
+
+priv fn opt_string_map_arg(a: std.json.Value, key: str) -> Map<str, str> fails { Fail } {
+    if a.get_view(key) is .None { return Map.new() }
+    copy_docs_arg(a, key)?
+}
+
+priv fn limits_from_args(a: std.json.Value) -> zonda.snapshots.ParseLimits fails { Fail } {
+    let max_bytes = opt_u64_arg(a, "max_bytes")? ?? zonda.snapshots.DEFAULT_MAX_JSON_BYTES
+    let max_depth = opt_u64_arg(a, "max_depth")? ?? zonda.snapshots.DEFAULT_MAX_JSON_DEPTH
+    zonda.snapshots.ParseLimits { max_bytes, max_depth }
+}
+
+priv fn parse_snap_kind(raw: str) -> zonda.snapshots.SnapshotKind fails { Fail } {
+    match raw {
+        "named" => .Named,
+        "auto" => .Auto,
+        other => fail .BadRequest("unknown snapshot kind `$other`"),
+    }
+}
+
+priv fn snap_fail(e: zonda.snapshots.SnapshotError) -> Fail {
+    let foreign: Option<Foreign> = match zonda.snapshots.error_foreign(e) {
+        .Some((class, text)) => Option.Some(Foreign { class, text }),
+        .None => Option.None,
+    }
+    Fail.Domain(Problem {
+        kind: zonda.snapshots.error_kind(e),
+        message: zonda.snapshots.error_message(e),
+        foreign,
+    })
+}
+
+priv fn snap_doc_fail(e: zonda.snapshots.SnapshotError) -> Fail {
+    let foreign: Option<Foreign> = match zonda.snapshots.error_foreign(e) {
+        .Some((class, text)) => Option.Some(Foreign { class, text }),
+        .None => Option.None,
+    }
+    Fail.Domain(Problem {
+        kind: zonda.snapshots.doc_error_kind(e),
+        message: zonda.snapshots.error_message(e),
+        foreign,
+    })
+}
+
+priv fn rewrite_temp_fail(move f: Fail, temp_project: str) -> Fail {
+    match f {
+        .Domain(p) => {
+            let new_foreign: Option<Foreign> = match p.foreign {
+                .Some(fr) => .Some(Foreign {
+                    class: fr.class,
+                    text: fr.text.replace(temp_project, "<project>"),
+                }),
+                .None => .None,
+            }
+            Fail.Domain(Problem {
+                kind: p.kind,
+                message: p.message.replace(temp_project, "<project>"),
+                foreign: new_foreign,
+            })
+        },
+        .BadRequest(m) => Fail.BadRequest(m),
+    }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn remove_tree_if_exists(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn make_ephemeral_project() -> (str, str) needs { std.sys.Fs } fails { Fail } {
+    let (pid, seed) = std.sys.Fs.temp_seed("zonda-snap-subj")
+    let now = std.perf.now_ns()
+    let base = "/tmp/zonda-snap-subj-${pid}-${seed}-${now}"
+    let project = "${base}/project"
+    try {
+        std.sys.Fs.make_dir_all("${project}/.zonda")?
+        let canon_proj = std.path.resolve(project)?
+        let canon_base = std.path.resolve(base)?
+        (canon_base, canon_proj)
+    } catch {
+        e => fail Fail.BadRequest("temp project dir failed: ${e.kind.message()}")
+    }
+}
+
+priv fn cleanup_ephemeral(base: str) needs { std.sys.Fs } {
+    remove_tree_if_exists(base)
+}
+
+priv fn snap_default_project_json() -> str {
+    "{\n  \"schema_version\": 1,\n  \"title\": \"Snap Harness\",\n  \"created_at\": \"2026-01-01T00:00:00Z\",\n  \"updated_at\": \"2026-01-01T00:00:00Z\",\n  \"compositions\": {\n    \"c1\": {\n      \"id\": \"c1\",\n      \"name\": \"Static\",\n      \"body\": {\n        \"kind\": \"static\",\n        \"pages\": [\n          {\n            \"id\": \"p1\",\n            \"name\": \"Page 1\",\n            \"width\": 320,\n            \"height\": 240,\n            \"background\": { \"r\": 0.0, \"g\": 0.0, \"b\": 0.0, \"a\": 1.0 },\n            \"layers\": []\n          }\n        ]\n      }\n    }\n  },\n  \"deliverables\": {\n    \"d1\": {\n      \"id\": \"d1\",\n      \"name\": \"Poster\",\n      \"composition_id\": \"c1\",\n      \"format\": \"png\",\n      \"width\": 320,\n      \"height\": 240\n    }\n  },\n  \"ext\": {}\n}\n"
+}
+
+priv fn snap_project_with_copy_doc_json() -> str {
+    "{\n  \"schema_version\": 1,\n  \"title\": \"Snap CopyDoc\",\n  \"created_at\": \"2026-01-01T00:00:00Z\",\n  \"updated_at\": \"2026-01-01T00:00:00Z\",\n  \"compositions\": {\n    \"c1\": {\n      \"id\": \"c1\",\n      \"name\": \"Static\",\n      \"body\": {\n        \"kind\": \"static\",\n        \"pages\": [\n          {\n            \"id\": \"p1\",\n            \"name\": \"Page 1\",\n            \"width\": 320,\n            \"height\": 240,\n            \"background\": { \"r\": 0.0, \"g\": 0.0, \"b\": 0.0, \"a\": 1.0 },\n            \"layers\": []\n          }\n        ]\n      }\n    }\n  },\n  \"deliverables\": {\n    \"d1\": {\n      \"id\": \"d1\",\n      \"name\": \"Poster\",\n      \"composition_id\": \"c1\",\n      \"format\": \"png\",\n      \"width\": 320,\n      \"height\": 240,\n      \"copy_docs\": [\n        { \"id\": \"cd1\", \"title\": \"Brief\", \"path\": \"docs/brief.md\", \"language\": \"es\" }\n      ]\n    }\n  },\n  \"ext\": {}\n}\n"
+}
+
+priv fn snap_valid_transcript_json() -> str {
+    "{\n  \"schema_version\": 1,\n  \"id\": \"tr-1\",\n  \"language\": \"es-419\",\n  \"words\": [\n    {\n      \"index\": 0,\n      \"text\": \"Hola\",\n      \"start\": 0,\n      \"end\": 500000\n    }\n  ]\n}\n"
+}
+
+priv fn snap_project_with_transcript_json() -> str {
+    let tr = snap_valid_transcript_json()
+    let tr_bytes: [u8] = tr
+    let sha = zonda.snapshots.sha256_hex(tr_bytes)
+    "{\n  \"schema_version\": 1,\n  \"title\": \"Snap Transcript\",\n  \"created_at\": \"2026-01-01T00:00:00Z\",\n  \"updated_at\": \"2026-01-01T00:00:00Z\",\n  \"transcripts\": {\n    \"tr-1\": {\n      \"id\": \"tr-1\",\n      \"language\": \"es-419\",\n      \"asset_path\": \"assets/transcripts/tr-1.json\",\n      \"sha256\": \"${sha}\",\n      \"size_bytes\": ${tr_bytes.len},\n      \"word_count\": 1,\n      \"duration\": 500000\n    }\n  },\n  \"ext\": {}\n}\n"
+}
+
+priv fn write_snap_project_files(
+    dir: str,
+    project_json: str,
+    copy_docs: Map<str, str>,
+    transcript_docs: Map<str, str>,
+    revision: Option<u64>,
+) needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.make_dir_all("${dir}/.zonda")?
+        let _ = zonda.doc.write_atomic(dir, "zonda.json", std.bytes.of_str(project_json))?
+        for rel in zonda.doc.sorted_keys(copy_docs) {
+            let .Some(body) = copy_docs.get_view(rel) else { continue }
+            let full = "${dir}/${rel}"
+            let p_res = try std.path.parent(full)
+            match p_res {
+                .Ok(parent) => {
+                    std.sys.Fs.make_dir_all(parent)?
+                    let fname = std.path.file_name_view_in(std.path.host_flavor(), full) ?? rel
+                    let _ = zonda.doc.write_atomic(parent, fname.to_owned(), std.bytes.of_str(body))?
+                },
+                .Err(_) => {
+                    let _ = zonda.doc.write_atomic(dir, rel, std.bytes.of_str(body))?
+                },
+            }
+        }
+        for tid in zonda.doc.sorted_keys(transcript_docs) {
+            let .Some(body) = transcript_docs.get_view(tid) else { continue }
+            std.sys.Fs.make_dir_all("${dir}/assets/transcripts")?
+            let _ = zonda.doc.write_atomic("${dir}/assets/transcripts", "${tid}.json", std.bytes.of_str(body))?
+        }
+        if revision is .Some(rev) {
+            let hist = "{\n  \"schema_version\": 1,\n  \"revision\": ${rev},\n  \"undo_stack\": [],\n  \"redo_stack\": []\n}\n"
+            let _ = zonda.doc.write_atomic("${dir}/.zonda", "undo_history.json", std.bytes.of_str(hist))?
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fail.BadRequest("write_snap_project_files failed: ${kind.message()}"),
+        de => fail Fail.BadRequest("write_snap_project_files failed: ${de.message()}"),
+    }
+}
+
+/// Recursively collects all `docs/**/*.md` files inside `dir` as relative POSIX paths.
+priv fn scan_copy_docs_in_dir(dir: str) -> Map<str, str> needs { std.sys.Fs } fails { Fail } {
+    let out: Map<str, str> = Map.new()
+    let docs_root = "${dir}/docs"
+    let exists = try { std.sys.Fs.exists(docs_root)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+    if !exists { return out }
+    scan_copy_docs_walk(docs_root, "docs", mut out)?
+    out
+}
+
+priv fn scan_copy_docs_walk(abs_dir: str, rel_prefix: str, mut out: Map<str, str>) needs { std.sys.Fs } fails { Fail } {
+    let entries = try { std.sys.Fs.list(abs_dir)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+    for entry in entries {
+        let abs = "${abs_dir}/${entry.name}"
+        let rel = "${rel_prefix}/${entry.name}"
+        let st = try { std.sys.Fs.lstat(abs)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        if st.kind is .Dir {
+            scan_copy_docs_walk(abs, rel, mut out)?
+        } else if st.kind is .File && entry.name.ends_with(".md") {
+            match (try zonda.snapshots.validate_copy_doc_path(rel)) {
+                .Ok(_) => (),
+                .Err(_) => continue,
+            }
+            let text = try {
+                std.sys.Fs.read_text(abs)?
+            } catch {
+                std.sys.IoError { kind, .. } => fail Fail.BadRequest(kind.message()),
+                std.Malformed { .. } => fail Fail.BadRequest("copy doc not utf8"),
+            }
+            out.insert(rel, text)
+        }
+    }
+}
+
+priv fn read_transcripts_for_project(
+    dir: str,
+    vp: zonda.snapshots.ValidatedProject,
+    limits: zonda.snapshots.ParseLimits,
+) -> Map<str, str> needs { std.sys.Fs } fails { Fail } {
+    let out: Map<str, str> = Map.new()
+    for tid in zonda.doc.sorted_keys(vp.project.transcripts) {
+        let .Some(asset) = vp.project.transcripts.get_view(tid) else { continue }
+        let full = "${dir}/${asset.asset_path}"
+        let exists = try { std.sys.Fs.exists(full)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        if !exists { continue }
+        let raw = try { std.sys.Fs.read(full)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        let (canon, _) = try {
+            zonda.snapshots.parse_and_validate_transcript_bytes(raw.view_of(), limits)?
+        } catch {
+            se => fail snap_fail(se),
+        }
+        out.insert(tid.clone(), canon)
+    }
+    out
+}
+
+priv fn read_revision_and_undo_entries(dir: str) -> (u64, Vec<str>) needs { std.sys.Fs } fails { Fail } {
+    let path = "${dir}/.zonda/undo_history.json"
+    let exists = try { std.sys.Fs.exists(path)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+    if !exists { return (0u64, []) }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fail.BadRequest(kind.message()),
+        std.Malformed { .. } => fail Fail.BadRequest("undo_history not utf8"),
+    }
+    let raw: [u8] = text
+    let doc = try { std.json.Doc.parse_bytes(raw)? } catch { _ => fail Fail.BadRequest("bad undo_history") }
+    let root = doc.root()
+    let rev = match root.get("revision") {
+        .Some(n) => n.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+    let entries: Vec<str> = []
+    if root.get("undo_stack") is .Some(us) && us.is_array() {
+        let it = us.elems()
+        while it.next(us) is .Some(elem) {
+            entries.push(elem.encode())
+        }
+    }
+    (rev, entries)
+}
+
+priv fn encode_meta_json(m: zonda.snapshots.SnapshotMetadata, include_compressed_bytes: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if include_compressed_bytes {
+        w.field_u64("compressed_bytes", m.compressed_bytes)
+    } else {
+        w.field_bool("compressed_ok", m.compressed_bytes > 0)
+    }
+    w.field_str("created_at", m.created_at)
+    w.field_str("kind", m.kind.as_str())
+    w.field_str("label", m.label)
+    w.field_str("payload_sha256", m.payload_sha256)
+    w.field_u64("revision", m.revision)
+    w.field_str("snapshot_id", m.snapshot_id)
+    w.field_u64("uncompressed_bytes", m.uncompressed_bytes)
+    w.end_object()
+    w.finish()
+}
+
+priv fn encode_str_map_sorted(m: Map<str, str>) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for k in zonda.doc.sorted_keys(m) {
+        if m.get_view(k) is .Some(v) {
+            w.field_str(k, v)
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn plant_tamper_payload(db_path: str, snap_id: str, raw: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let gz = zonda.snapshots.compress_gzip(raw)
+    let sha = zonda.snapshots.sha256_hex(raw)
+    try {
+        let db = bsqlite.Database.open_writer(db_path, "")?
+        defer bsqlite.Database.close(move db)
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.blob(gz.view_of()),
+            bsqlite.OwnedVal.Int(gz.len().to_i64()),
+            bsqlite.OwnedVal.Int(raw.len.to_i64()),
+            bsqlite.OwnedVal.text(sha),
+            bsqlite.OwnedVal.text(snap_id),
+        ]
+        let _ = db.exec_params(
+            "UPDATE snapshots SET payload_compressed = ?1, compressed_bytes = ?2, uncompressed_bytes = ?3, payload_sha256 = ?4 WHERE snapshot_id = ?5",
+            p.view_of(),
+        )?
+    } catch {
+        e => fail Fail.BadRequest("plant_tamper_payload failed: ${std.text.show(e)}")
+    }
+}
+
+priv fn plant_tamper_bad_transcript(db_path: str, snap_id: str, raw: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let gz = zonda.snapshots.compress_gzip(raw)
+    let sha = zonda.snapshots.sha256_hex(raw)
+    try {
+        let db = bsqlite.Database.open_writer(db_path, "")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("DELETE FROM snapshot_transcript_docs")?
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(snap_id),
+            bsqlite.OwnedVal.Int(raw.len.to_i64()),
+            bsqlite.OwnedVal.Int(gz.len().to_i64()),
+            bsqlite.OwnedVal.text(sha),
+            bsqlite.OwnedVal.blob(gz.view_of()),
+        ]
+        let _ = db.exec_params(
+            "INSERT INTO snapshot_transcript_docs (snapshot_id, transcript_id, uncompressed_bytes, compressed_bytes, payload_sha256, payload_compressed) VALUES (?1, 'tr-1', ?2, ?3, ?4, ?5)",
+            p.view_of(),
+        )?
+    } catch {
+        e => fail Fail.BadRequest("plant_tamper_bad_transcript failed: ${std.text.show(e)}")
+    }
+}
+
+priv fn repeat_s(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+priv fn repeat_b(b: u8, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(b) }
+    out
+}
+
+priv fn pad6_i64(n: i64) -> str {
+    let d = "${n}"
+    let out = ""
+    let need = if d.len() >= 6 { 0u64 } else { 6u64 - d.len() }
+    for _ in 0..need { out.push("0") }
+    out.push(d)
+    out
+}
+
+priv fn apply_post_open_tamper(base: str, project_dir: str, setup: str) needs { std.sys.Fs } fails { Fail } {
+    let zonda_dir = "${project_dir}/.zonda"
+    let db_path = "${zonda_dir}/history.db"
+    match setup {
+        "" | "empty" | "valid" | "two_snaps" | "valid_with_copy_docs" | "valid_with_transcripts"
+        | "revision_max" | "missing_copy_doc" | "missing" => (),
+        "no_zonda" => {
+            remove_tree_if_exists(zonda_dir)
+        },
+        "file_zonda" => {
+            remove_tree_if_exists(zonda_dir)
+            try { std.sys.Fs.write(zonda_dir, std.bytes.of_str("not a dir"))? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "dir_db" => {
+            remove_if_exists(db_path)
+            try { std.sys.Fs.make_dir_all(db_path)? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "dir_sidecar" => {
+            try { std.sys.Fs.make_dir_all("${zonda_dir}/history.db-journal")? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "symlink_db" => {
+            let outside = "${base}/outside.db"
+            try {
+                std.sys.Fs.write(outside, std.bytes.of_str("outside"))?
+                remove_if_exists(db_path)
+                std.sys.Fs.symlink(outside, db_path)?
+            } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "symlink_sidecar" => {
+            let outside = "${base}/outside.wal"
+            try {
+                std.sys.Fs.write(outside, std.bytes.of_str("evil"))?
+                std.sys.Fs.symlink(outside, "${zonda_dir}/history.db-wal")?
+            } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "dangling_sidecar" => {
+            try {
+                std.sys.Fs.symlink("${zonda_dir}/nonexistent-target", "${zonda_dir}/history.db-shm")?
+            } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "junk_db" => {
+            try { std.sys.Fs.write(db_path, std.bytes.of_str("this is not a sqlite database at all"))? } catch { e => fail Fail.BadRequest(e.kind.message()) }
+        },
+        "alien_db" => {
+            remove_if_exists(db_path)
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("CREATE TABLE alien (id INTEGER PRIMARY KEY)")?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "partial_db" => {
+            remove_if_exists(db_path)
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("CREATE TABLE history_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL) STRICT")?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "db_v99" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE history_meta SET value = '99' WHERE key = 'schema_version'")?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "tamper_label_nbsp" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("\u{A0}")]
+                let _ = db.exec_params("UPDATE snapshots SET label = ?1", p.view_of())?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "tamper_ts_ideographic" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("\u{3000}")]
+                let _ = db.exec_params("UPDATE snapshots SET created_at = ?1", p.view_of())?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "too_many_rows" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("BEGIN IMMEDIATE")?
+                let sha = repeat_s("a", 64)
+                let seq: i64 = 2
+                let end_seq: i64 = (zonda.snapshots.MAX_SNAPSHOTS + 5).to_i64()
+                while seq <= end_seq {
+                    let sid = "snap-${pad6_i64(seq)}"
+                    let p: Vec<bsqlite.OwnedVal> = [
+                        bsqlite.OwnedVal.Int(seq),
+                        bsqlite.OwnedVal.text(sid),
+                        bsqlite.OwnedVal.text(sha),
+                    ]
+                    let _ = db.exec_params(
+                        "INSERT INTO snapshots (seq, snapshot_id, label, kind, created_at, revision, compression, uncompressed_bytes, compressed_bytes, payload_sha256, payload_compressed) VALUES (?1, ?2, 'Flood', 'auto', '2026-01-01T00:00:00Z', 0, 'gzip', 10, 4, ?3, X'1F8B0800')",
+                        p.view_of(),
+                    )?
+                    seq += 1
+                }
+                let _ = db.exec("COMMIT")?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "corrupt_gzip" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let bad = b"not valid gzip bytes"
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.blob(bad), bsqlite.OwnedVal.Int(bad.len.to_i64())]
+                let _ = db.exec_params("UPDATE snapshots SET payload_compressed = ?1, compressed_bytes = ?2 WHERE snapshot_id = 'snap-000001'", p.view_of())?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "bad_sha256" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(repeat_s("0", 64))]
+                let _ = db.exec_params("UPDATE snapshots SET payload_sha256 = ?1 WHERE snapshot_id = 'snap-000001'", p.view_of())?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "bad_comp_len" => {
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("UPDATE snapshots SET compressed_bytes = compressed_bytes + 1 WHERE snapshot_id = 'snap-000001'")?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "gzip_bomb" => {
+            let raw = repeat_b(32u8, 524_288)
+            plant_tamper_payload(db_path, "snap-000001", raw.view_of())?
+        },
+        "lying_gzip_bomb" => {
+            let raw = repeat_b(97u8, 262_144)
+            let gz = zonda.snapshots.compress_gzip(raw.view_of())
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.blob(gz.view_of()), bsqlite.OwnedVal.Int(gz.len().to_i64())]
+                let _ = db.exec_params("UPDATE snapshots SET payload_compressed = ?1, compressed_bytes = ?2, uncompressed_bytes = 64 WHERE snapshot_id = 'snap-000001'", p.view_of())?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        "bad_utf8" => {
+            let b: Vec<u8> = [0x7Bu8, 0x22u8, 0x74u8, 0x69u8, 0x74u8, 0x6Cu8, 0x65u8, 0x22u8, 0x3Au8, 0x22u8, 0xFFu8, 0x22u8, 0x7Du8]
+            plant_tamper_payload(db_path, "snap-000001", b.view_of())?
+        },
+        "bad_json_syntax" => plant_tamper_payload(db_path, "snap-000001", b"{not valid json")?,
+        "bad_json_unknown_field" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"Bad\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"unknown_field\":true}")?,
+        "bad_json_dup_key" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"A\",\"title\":\"B\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}")?,
+        "bad_json_surrogate" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"\\ud800\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}")?,
+        "bad_schema_v99" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":99,\"title\":\"Future\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{}}")?,
+        "bad_deep_json" => {
+            let deep = "{\"schema_version\":1,\"title\":\"D\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ext\":{\"a\":${repeat_s("[", 70)}1${repeat_s("]", 70)}}}"
+            plant_tamper_payload(db_path, "snap-000001", deep)?
+        },
+        "bad_compositions" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"compositions\":[1],\"ext\":{}}")?,
+        "bad_asset_path" => {
+            let sha = repeat_s("a", 64)
+            let p = "{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"media\":{\"m1\":{\"id\":\"m1\",\"kind\":\"image\",\"storage\":\"copied_asset\",\"asset_path\":\"assets/../escape.png\",\"sha256\":\"${sha}\",\"size_bytes\":10,\"width\":16,\"height\":16}},\"ext\":{}}"
+            plant_tamper_payload(db_path, "snap-000001", p)?
+        },
+        "dangling_deliv" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"deliverables\":{\"d1\":{\"id\":\"d1\",\"name\":\"D\",\"composition_id\":\"missing-comp\",\"format\":\"png\",\"width\":100,\"height\":100}},\"ext\":{}}")?,
+        "bad_variables" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"variables\":{\"v1\":1},\"ext\":{}}")?,
+        "bad_transcripts" => plant_tamper_payload(db_path, "snap-000001", "{\"schema_version\":1,\"title\":\"A\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"transcripts\":{\"t1\":1},\"ext\":{}}")?,
+        "bad_tr_lang" => plant_tamper_bad_transcript(db_path, "snap-000001", "{\"schema_version\":1,\"id\":\"tr-1\",\"language\":\"!!\",\"words\":[{\"index\":0,\"text\":\"Hi\",\"start\":0,\"end\":100}]}")?,
+        "bad_tr_word_key" => plant_tamper_bad_transcript(db_path, "snap-000001", "{\"schema_version\":1,\"id\":\"tr-1\",\"language\":\"en\",\"words\":[{\"index\":0,\"text\":\"Hi\",\"start\":0,\"end\":100,\"extra\":1}]}")?,
+        "legacy_bundle_ok" => {
+            let bundle = "{\"bundle_version\":1,\"project\":${snap_default_project_json()},\"copy_docs\":{\"docs/legacy.md\":\"# Legacy\\n\"}}"
+            plant_tamper_payload(db_path, "snap-000001", bundle)?
+        },
+        "legacy_bundle_traversal" => {
+            let bundle = "{\"bundle_version\":1,\"project\":${snap_default_project_json()},\"copy_docs\":{\"../outside.md\":\"TAMPERED\"}}"
+            plant_tamper_payload(db_path, "snap-000001", bundle)?
+        },
+        "legacy_bundle_v9" => {
+            let bundle = "{\"bundle_version\":9,\"project\":${snap_default_project_json()}}"
+            plant_tamper_payload(db_path, "snap-000001", bundle)?
+        },
+        "missing_copy_doc_row" => plant_tamper_payload(db_path, "snap-000001", snap_project_with_copy_doc_json())?,
+        "tamper_copy_doc_nbsp" => {
+            let gz = zonda.snapshots.compress_gzip(b"hi")
+            let sha = zonda.snapshots.sha256_hex(b"hi")
+            try {
+                let db = bsqlite.Database.open_writer(db_path, "")?
+                defer bsqlite.Database.close(move db)
+                let p: Vec<bsqlite.OwnedVal> = [
+                    bsqlite.OwnedVal.text("docs/\u{A0}.md"),
+                    bsqlite.OwnedVal.Int(gz.len().to_i64()),
+                    bsqlite.OwnedVal.text(sha),
+                    bsqlite.OwnedVal.blob(gz.view_of()),
+                ]
+                let _ = db.exec_params(
+                    "INSERT INTO snapshot_copy_docs (snapshot_id, rel_path, uncompressed_bytes, compressed_bytes, payload_sha256, payload_compressed) VALUES ('snap-000001', ?1, 2, ?2, ?3, ?4)",
+                    p.view_of(),
+                )?
+            } catch { e => fail Fail.BadRequest(std.text.show(e)) }
+        },
+        other => fail .BadRequest("unknown setup `$other`"),
+    }
+}
+
+priv fn load_project_and_docs_from_dir(
+    dir: str,
+    limits: zonda.snapshots.ParseLimits,
+) -> (zonda.snapshots.ValidatedProject, Map<str, str>, Map<str, str>, u64, Vec<str>) needs { std.sys.Fs } fails { Fail } {
+    let raw = try {
+        zonda.doc.read_bounded_file("${dir}/zonda.json", zonda.snapshots.to_doc_limits(limits))?
+    } catch {
+        de => fail snap_fail(zonda.snapshots.SnapshotError.Doc(de)),
+    }
+    let vp = try {
+        zonda.snapshots.parse_and_validate_project(raw.view_of(), limits)?
+    } catch {
+        se => fail snap_fail(se),
+    }
+    let copy_docs = scan_copy_docs_in_dir(dir)?
+    for deliv_id in zonda.doc.sorted_keys(vp.project.deliverables) {
+        let .Some(deliv) = vp.project.deliverables.get_view(deliv_id) else { continue }
+        for cd in deliv.copy_docs {
+            let full = "${dir}/${cd.path}"
+            let bytes = try {
+                zonda.doc.read_bounded_file(full, zonda.snapshots.to_doc_limits(limits))?
+            } catch {
+                de => fail snap_fail(zonda.snapshots.SnapshotError.Doc(de)),
+            }
+            let text = try {
+                zonda.snapshots.decode_utf8_bytes(bytes.view_of())?
+            } catch {
+                se => fail snap_fail(se),
+            }
+            copy_docs.insert(cd.path.clone(), text)
+        }
+    }
+    try {
+        zonda.snapshots.validate_copy_docs_consistency(vp, copy_docs)?
+    } catch {
+        se => fail snap_fail(se),
+    }
+    let transcripts = read_transcripts_for_project(dir, vp, limits)?
+    let (rev, undo_entries) = read_revision_and_undo_entries(dir)?
+    (vp, copy_docs, transcripts, rev, undo_entries)
+}
+
+priv fn run_snapshots_create(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let label = text_arg(a, "label")?
+    let kind = parse_snap_kind(text_arg(a, "kind")?)?
+    let at = text_arg(a, "at")?
+    let limits = limits_from_args(a)?
+    let setup = opt_str_arg(a, "setup")? ?? ""
+
+    if opt_str_arg(a, "dir")? is .Some(dir) {
+        if a.get_view("project") is .Some(_) {
+            let raw_proj = json_text_arg(a, "project")?
+            let raw_bytes: [u8] = raw_proj
+            let proj = match (try zonda.snapshots.parse_and_validate_project(raw_bytes, limits)) {
+                .Ok(parsed) => parsed.canonical_json,
+                .Err(_) => raw_proj,
+            }
+            let copy_docs = opt_string_map_arg(a, "copy_docs")?
+            let tr_docs = opt_string_map_arg(a, "transcript_docs")?
+            write_snap_project_files(dir, proj, copy_docs, tr_docs, .None)?
+        }
+        let (vp, copy_docs, tr_docs, rev, _) = load_project_and_docs_from_dir(dir, limits)?
+        let res = try zonda.snapshots.create_snapshot(dir, vp.canonical_json, copy_docs, tr_docs, rev, label, kind, at, limits)
+        return match res {
+            .Ok(meta) => encode_meta_json(meta, true),
+            .Err(e) => fail snap_fail(e),
+        }
+    }
+
+    let (base, proj_dir) = make_ephemeral_project()?
+    defer cleanup_ephemeral(base)
+
+    let proj = if a.get_view("project") is .Some(_) {
+        json_text_arg(a, "project")?
+    } else if setup == "missing_copy_doc" {
+        snap_project_with_copy_doc_json()
+    } else {
+        snap_default_project_json()
+    }
+    let copy_docs = opt_string_map_arg(a, "copy_docs")?
+    let tr_docs = opt_string_map_arg(a, "transcript_docs")?
+    let rev: Option<u64> = if setup == "revision_max" { .Some(std.u64.MAX) } else { opt_u64_arg(a, "revision")? }
+    write_snap_project_files(proj_dir, proj, copy_docs, tr_docs, rev)?
+
+    let inner: Result<str, Fail> = try {
+        let (vp, loaded_docs, loaded_trs, loaded_rev, _) = load_project_and_docs_from_dir(proj_dir, limits)?
+        if setup == "db_v99" {
+            let _ = try {
+                zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, loaded_docs, loaded_trs, loaded_rev, "Seed", .Named, "2026-01-01T00:00:01Z", limits)?
+            } catch { se => fail snap_fail(se) }
+        }
+        apply_post_open_tamper(base, proj_dir, setup)?
+        let meta = try {
+            zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, loaded_docs, loaded_trs, loaded_rev, label, kind, at, limits)?
+        } catch { se => fail snap_fail(se) }
+        encode_meta_json(meta, false)
+    }
+    match inner {
+        .Ok(s) => s,
+        .Err(f) => fail rewrite_temp_fail(move f, proj_dir),
+    }
+}
+
+priv fn run_snapshots_list(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let setup = opt_str_arg(a, "setup")? ?? ""
+    if opt_str_arg(a, "dir")? is .Some(dir) {
+        let res = try zonda.snapshots.list_snapshots(dir)
+        let metas = match res {
+            .Ok(v) => v,
+            .Err(e) => fail snap_fail(e),
+        }
+        let items: Vec<str> = [encode_meta_json(m, true) for m in metas]
+        return "[${std.text.join(items, ",")}]"
+    }
+
+    let (base, proj_dir) = make_ephemeral_project()?
+    defer cleanup_ephemeral(base)
+    write_snap_project_files(proj_dir, snap_default_project_json(), Map.new(), Map.new(), .None)?
+
+    let inner: Result<str, Fail> = try {
+        let limits = zonda.snapshots.ParseLimits.default()
+        let (vp, cdocs, tdocs, rev, _) = load_project_and_docs_from_dir(proj_dir, limits)?
+        match setup {
+            "two_snaps" => {
+                try {
+                    let _ = zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, cdocs, tdocs, rev, "First", .Named, "2026-01-01T00:01:00Z", limits)?
+                    let _ = zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, cdocs, tdocs, rev, "Second", .Auto, "2026-01-01T00:02:00Z", limits)?
+                } catch { se => fail snap_fail(se) }
+            },
+            "db_v99" | "tamper_label_nbsp" | "tamper_ts_ideographic" | "too_many_rows" => {
+                try {
+                    let _ = zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, cdocs, tdocs, rev, "Seed", .Named, "2026-01-01T00:01:00Z", limits)?
+                } catch { se => fail snap_fail(se) }
+            },
+            _ => (),
+        }
+        apply_post_open_tamper(base, proj_dir, setup)?
+        let metas = try {
+            zonda.snapshots.list_snapshots(proj_dir)?
+        } catch { se => fail snap_fail(se) }
+        let items: Vec<str> = [encode_meta_json(m, false) for m in metas]
+        "[${std.text.join(items, ",")}]"
+    }
+    match inner {
+        .Ok(s) => s,
+        .Err(f) => fail rewrite_temp_fail(move f, proj_dir),
+    }
+}
+
+priv fn encode_loaded_snapshot(loaded: zonda.snapshots.LoadedSnapshot, include_compressed_bytes: bool) -> str {
+    "{\"copy_docs\":${encode_str_map_sorted(loaded.copy_docs)},\"metadata\":${encode_meta_json(loaded.metadata, include_compressed_bytes)},\"project\":${std.json.encode(loaded.project_json)},\"transcript_docs\":${encode_str_map_sorted(loaded.transcript_docs)}}"
+}
+
+priv fn run_snapshots_load(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let id = text_arg(a, "id")?
+    let limits = limits_from_args(a)?
+    let setup = opt_str_arg(a, "setup")? ?? "valid"
+
+    if opt_str_arg(a, "dir")? is .Some(dir) {
+        let loaded = try {
+            zonda.snapshots.load_snapshot(dir, id, limits)?
+        } catch { se => fail snap_fail(se) }
+        return encode_loaded_snapshot(loaded, true)
+    }
+
+    let (base, proj_dir) = make_ephemeral_project()?
+    defer cleanup_ephemeral(base)
+
+    let proj = if setup == "valid_with_copy_docs" {
+        snap_project_with_copy_doc_json()
+    } else if setup == "valid_with_transcripts" {
+        snap_project_with_transcript_json()
+    } else {
+        snap_default_project_json()
+    }
+    let cdocs: Map<str, str> = Map.new()
+    if setup == "valid_with_copy_docs" {
+        cdocs.insert("docs/brief.md", "# Brief\n¡Hola!\n")
+    }
+    let tdocs: Map<str, str> = Map.new()
+    if setup == "valid_with_transcripts" {
+        tdocs.insert("tr-1", snap_valid_transcript_json())
+    }
+    write_snap_project_files(proj_dir, proj, cdocs, tdocs, .None)?
+
+    let inner: Result<str, Fail> = try {
+        let def_limits = zonda.snapshots.ParseLimits.default()
+        if setup != "empty" && setup != "no_zonda" && setup != "file_zonda" && setup != "dir_db" && setup != "symlink_db" && setup != "junk_db" && setup != "alien_db" && setup != "partial_db" {
+            let (vp, ld, lt, rev, _) = load_project_and_docs_from_dir(proj_dir, def_limits)?
+            let _ = try {
+                zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, ld, lt, rev, "Seed", .Named, "2026-01-01T00:01:00Z", def_limits)?
+            } catch { se => fail snap_fail(se) }
+        }
+        let _ = load_project_and_docs_from_dir(proj_dir, limits)?
+        apply_post_open_tamper(base, proj_dir, setup)?
+        let loaded = try {
+            zonda.snapshots.load_snapshot(proj_dir, id, limits)?
+        } catch { se => fail snap_fail(se) }
+        encode_loaded_snapshot(loaded, false)
+    }
+    match inner {
+        .Ok(s) => s,
+        .Err(f) => fail rewrite_temp_fail(move f, proj_dir),
+    }
+}
+
+priv fn execute_restore_in_dir(
+    dir: str,
+    id: str,
+    limits: zonda.snapshots.ParseLimits,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let (cur_vp, cur_copy_docs, cur_transcripts, cur_rev, prev_undo_entries) =
+        load_project_and_docs_from_dir(dir, limits)?
+    let plan = try {
+        zonda.snapshots.prepare_restore_snapshot(dir, id, cur_copy_docs, cur_transcripts, limits)?
+    } catch { se => fail snap_fail(se) }
+
+    let next_rev = cur_rev + 1
+    // Build DocumentReplaced + optional TranscriptDocsUpdated forward ops matching Rust `DocumentDiff`.
+    let ops_json: Vec<str> = []
+    {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("op", "document_replaced")
+        try {
+            w.field_raw("previous", cur_vp.canonical_json)?
+            w.field_raw("next", plan.loaded.project_json)?
+        } catch { bad => fail Fail.BadRequest(bad.format()) }
+        if plan.copy_doc_diff.previous_copy_docs.len() > 0 {
+            w.key("previous_copy_docs")
+            w.begin_object()
+            for k in zonda.doc.sorted_keys(plan.copy_doc_diff.previous_copy_docs) {
+                if plan.copy_doc_diff.previous_copy_docs.get_view(k) is .Some(v) {
+                    w.field_str(k, v)
+                }
+            }
+            w.end_object()
+        }
+        if plan.copy_doc_diff.next_copy_docs.len() > 0 {
+            w.key("next_copy_docs")
+            w.begin_object()
+            for k in zonda.doc.sorted_keys(plan.copy_doc_diff.next_copy_docs) {
+                if plan.copy_doc_diff.next_copy_docs.get_view(k) is .Some(v) {
+                    w.field_str(k, v)
+                }
+            }
+            w.end_object()
+        }
+        w.end_object()
+        ops_json.push(w.finish())
+    }
+    if plan.transcript_updates.len() > 0 {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("op", "transcript_docs_updated")
+        w.key("updates")
+        w.begin_object()
+        for tid in zonda.doc.sorted_keys(plan.transcript_updates) {
+            w.key(tid)
+            w.begin_object()
+            w.field_str("mode", "replaced")
+            if cur_transcripts.get_view(tid) is .Some(old_tr) {
+                try { w.field_raw("old_transcript_doc", old_tr)? } catch { bad => fail Fail.BadRequest(bad.format()) }
+            }
+            if plan.transcript_updates.get_view(tid) is .Some(.Some(new_tr)) {
+                try { w.field_raw("new_transcript_doc", new_tr)? } catch { bad => fail Fail.BadRequest(bad.format()) }
+            }
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+        ops_json.push(w.finish())
+    }
+
+    // Build DocumentDiff pretty JSON (exact match to Rust `DocumentDiff::to_json_pretty`).
+    let diff_w = std.json.Writer.new()
+    diff_w.begin_object()
+    diff_w.field_u64("base_revision", cur_rev)
+    diff_w.field_u64("revision", next_rev)
+    diff_w.field_str("kind", "commit")
+    diff_w.field_str("label", plan.tx_label)
+    diff_w.key("ops")
+    diff_w.begin_array()
+    for op_s in ops_json {
+        try { diff_w.raw(op_s)? } catch { bad => fail Fail.BadRequest(bad.format()) }
+    }
+    diff_w.end_array()
+    diff_w.end_object()
+    let diff_pretty = try {
+        zonda.doc.format_pretty_newline(diff_w.finish())?
+    } catch { de => fail snap_fail(zonda.snapshots.SnapshotError.Doc(de)) }
+
+    // Build updated `.zonda/undo_history.json` matching `PersistedHistoryRef::to_json_pretty`.
+    let entry_w = std.json.Writer.new()
+    entry_w.begin_object()
+    entry_w.field_str("label", plan.tx_label)
+    entry_w.key("forward_ops")
+    entry_w.begin_array()
+    for op_s in ops_json {
+        try { entry_w.raw(op_s)? } catch { bad => fail Fail.BadRequest(bad.format()) }
+    }
+    entry_w.end_array()
+    entry_w.field_str("previous_updated_at", cur_vp.project.updated_at)
+    entry_w.field_str("next_updated_at", plan.restored_updated_at)
+    entry_w.end_object()
+    let new_entry = entry_w.finish()
+
+    let hist_w = std.json.Writer.new()
+    hist_w.begin_object()
+    hist_w.field_u64("schema_version", 1u64)
+    hist_w.field_u64("revision", next_rev)
+    hist_w.key("undo_stack")
+    hist_w.begin_array()
+    for prev_e in prev_undo_entries {
+        try { hist_w.raw(prev_e)? } catch { bad => fail Fail.BadRequest(bad.format()) }
+    }
+    try { hist_w.raw(new_entry)? } catch { bad => fail Fail.BadRequest(bad.format()) }
+    hist_w.end_array()
+    hist_w.key("redo_stack")
+    hist_w.begin_array()
+    hist_w.end_array()
+    hist_w.end_object()
+    let hist_pretty = try {
+        zonda.doc.format_pretty_newline(hist_w.finish())?
+    } catch { de => fail snap_fail(zonda.snapshots.SnapshotError.Doc(de)) }
+
+    // Apply restored files atomically on disk matching `ProjectEngine::persist_and_swap`.
+    try {
+        // Apply Copy Doc removals and writes.
+        for path in zonda.doc.sorted_keys(plan.copy_doc_diff.previous_copy_docs) {
+            if !plan.copy_doc_diff.next_copy_docs.contains(path) {
+                remove_if_exists("${dir}/${path}")
+            }
+        }
+        for path in zonda.doc.sorted_keys(plan.copy_doc_diff.next_copy_docs) {
+            let .Some(body) = plan.copy_doc_diff.next_copy_docs.get_view(path) else { continue }
+            let full = "${dir}/${path}"
+            let p_res = try std.path.parent(full)
+            match p_res {
+                .Ok(parent) => {
+                    std.sys.Fs.make_dir_all(parent)?
+                    let fname = std.path.file_name_view_in(std.path.host_flavor(), full) ?? path
+                    zonda.doc.write_atomic(parent, fname.to_owned(), std.bytes.of_str(body))?
+                },
+                .Err(_) => (),
+            }
+        }
+        // Apply Transcript Doc removals and writes.
+        for tid in zonda.doc.sorted_keys(plan.transcript_updates) {
+            let tdir = "${dir}/assets/transcripts"
+            match plan.transcript_updates.get_view(tid) {
+                .Some(.Some(tr_body)) => {
+                    std.sys.Fs.make_dir_all(tdir)?
+                    zonda.doc.write_atomic(tdir, "${tid}.json", std.bytes.of_str(tr_body))?
+                },
+                .Some(.None) => {
+                    remove_if_exists("${tdir}/${tid}.json")
+                },
+                .None => (),
+            }
+        }
+        // Write zonda.json and .zonda/undo_history.json atomically.
+        zonda.doc.write_atomic(dir, "zonda.json", std.bytes.of_str(plan.loaded.project_json))?
+        zonda.doc.write_atomic("${dir}/.zonda", "undo_history.json", std.bytes.of_str(hist_pretty))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fail.BadRequest("restore write failed: ${kind.message()}"),
+        de => fail snap_fail(zonda.snapshots.SnapshotError.Doc(de)),
+    }
+
+    std.json.encode(diff_pretty)
+}
+
+priv fn run_snapshots_restore(a: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock } fails { Fail } {
+    let id = text_arg(a, "id")?
+    let limits = limits_from_args(a)?
+    let setup = opt_str_arg(a, "setup")? ?? "valid_with_copy_docs"
+
+    if opt_str_arg(a, "dir")? is .Some(dir) {
+        return execute_restore_in_dir(dir, id, limits)?
+    }
+
+    let (base, proj_dir) = make_ephemeral_project()?
+    defer cleanup_ephemeral(base)
+
+    let proj = if setup == "valid_with_copy_docs" {
+        snap_project_with_copy_doc_json()
+    } else if setup == "valid_with_transcripts" {
+        snap_project_with_transcript_json()
+    } else {
+        snap_default_project_json()
+    }
+    let cdocs: Map<str, str> = Map.new()
+    if setup == "valid_with_copy_docs" {
+        cdocs.insert("docs/brief.md", "# Original Brief\n")
+    }
+    let tdocs: Map<str, str> = Map.new()
+    if setup == "valid_with_transcripts" {
+        tdocs.insert("tr-1", snap_valid_transcript_json())
+    }
+    write_snap_project_files(proj_dir, proj, cdocs, tdocs, .None)?
+
+    let inner: Result<str, Fail> = try {
+        let def_limits = zonda.snapshots.ParseLimits.default()
+        if setup != "missing" && setup != "symlink_db" && setup != "junk_db" {
+            let (vp, ld, lt, rev, _) = load_project_and_docs_from_dir(proj_dir, def_limits)?
+            let _ = try {
+                zonda.snapshots.create_snapshot(proj_dir, vp.canonical_json, ld, lt, rev, "Checkpoint", .Named, "2026-01-01T00:01:00Z", def_limits)?
+            } catch { se => fail snap_fail(se) }
+        }
+        if setup == "valid_with_copy_docs" {
+            let mutated_docs: Map<str, str> = Map.new()
+            mutated_docs.insert("docs/brief.md", "# Mutated Draft\n")
+            mutated_docs.insert("docs/extra.md", "# Extra\n")
+            let mutated_proj = snap_project_with_copy_doc_json().replace("Snap CopyDoc", "Mutated Title")
+            write_snap_project_files(proj_dir, mutated_proj, mutated_docs, Map.new(), .None)?
+        } else if setup == "valid_with_transcripts" {
+            write_snap_project_files(proj_dir, snap_default_project_json(), Map.new(), Map.new(), .None)?
+            remove_if_exists("${proj_dir}/assets/transcripts/tr-1.json")
+        }
+        apply_post_open_tamper(base, proj_dir, setup)?
+        execute_restore_in_dir(proj_dir, id, limits)?
+    }
+    match inner {
+        .Ok(s) => s,
+        .Err(f) => fail rewrite_temp_fail(move f, proj_dir),
+    }
+}

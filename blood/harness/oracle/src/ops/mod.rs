@@ -16,6 +16,7 @@ mod engine;
 mod i18n;
 mod proto;
 mod proto_layout;
+mod snapshots;
 mod time;
 
 use std::error::Error;
@@ -44,6 +45,7 @@ const TABLES: &[Table] = &[
     i18n::OPS,
     proto::OPS,
     proto_layout::OPS,
+    snapshots::OPS,
     time::OPS,
     FILES,
 ];
