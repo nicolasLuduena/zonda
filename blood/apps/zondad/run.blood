@@ -7,7 +7,7 @@ const AGENT_STATUS_WORKERS: u64 = 3
 /// Runs the daemon until it is asked to stop. Answers `false` when it stops because the Rust
 /// daemon ended by itself: what that one held in memory is gone, so clients must start afresh, as
 /// they do when the Rust version ends.
-fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { Failure } {
+fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: str, me: Discovery) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { Failure } {
     let waker = f.poller.waker(token(KIND_WAKE, 0, 0)) ?? fail Failure { message: "cannot wait for workers" }
     defer { std.sys.Waker.release(move waker) }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { watch(mut f.poller, fd.raw_fd(), token(KIND_SIGNAL, 0, 0), 0, READ) }
@@ -30,6 +30,11 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
     defer { std.sync.Channel.release(move edit_jobs) }
     let registry_lock = std.sync.Shared.new_mutex<u8>(0u8)
     defer { std.sync.Shared.release_mutex<u8>(move registry_lock) }
+    let chat_jobs = std.sync.Channel.new<ChatJob>(0)
+    defer { std.sync.Channel.release(move chat_jobs) }
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let guard = std.sys.Process.self_path() ?? ""
     let rust = RustSide { port: f.port, addr: f.rust, token: f.token.clone() }
     scope {
         let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -60,7 +65,11 @@ fn run(mut f: Front, mut child: Child, signals: std.sys.SignalWatcher, folder: s
                 work_edits(edit_jobs, done, lk, rust.clone(), waker)
             })
         }
-        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, done)
+        workers.push_linear(fork { host_chats(chats, done, waker, rust.clone(), me.port, guard.clone(), chat_jobs) })
+        let clean = f.turn(mut child, signals, folder, me, jobs, agent_status_jobs, agent_install_jobs, secret_jobs, edit_jobs, chat_jobs, done)
+        // An agent that is only starting cannot be told to stop. The system ends it with us.
+        if !f.chats_ended { child.leave_now(folder, me, clean) }
+        std.sync.Channel.close(chat_jobs)
         std.sync.Channel.close(edit_jobs)
         std.sync.Channel.close(jobs)
         std.sync.Channel.close(agent_status_jobs)
@@ -131,6 +140,7 @@ fn Front.turn(
     agent_install_jobs: std.sync.Channel<Job>,
     secret_jobs: std.sync.Channel<SecretRefreshJob>,
     edit_jobs: std.sync.Channel<EditJob>,
+    chat_jobs: std.sync.Channel<ChatJob>,
     done: std.sync.Channel<Done>,
 ) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } {
     let events: Vec<std.sys.PollEvent> = []
@@ -139,6 +149,7 @@ fn Front.turn(
     // Once stopping: when the Rust daemon is killed, and when we stop waiting for clients.
     let last_call: Option<u64> = .None
     let gone_at: Option<u64> = .None
+    let farewell: u64 = 0
     let clean = true
     loop {
         // The first round only starts listening.
@@ -154,6 +165,8 @@ fn Front.turn(
         f.send_late()
         let given_edits = std.mem.take(mut f.edits.jobs)
         for job in move given_edits { let _ = edit_jobs.send(move job) }
+        let given_chats = std.mem.take(mut f.chat_jobs)
+        for job in move given_chats { let _ = chat_jobs.send(move job) }
         let given = std.mem.take(mut f.jobs)
         for job in move given { let _ = jobs.send(move job) }
         let given_status = std.mem.take(mut f.agent_status_jobs)
@@ -185,11 +198,13 @@ fn Front.turn(
         if last_call is .None {
             last_call = .Some(f.now.ms + CHILD_STOP_MS)
             f.say_goodbye()
+            let _ = chat_jobs.send(.Stop)
             if gone_at is .None { child.ask_to_stop() }
         }
-        if gone_at is .Some(at) {
-            if !f.busy() || f.now.ms > at + FAREWELL_MS { return clean }
-        } else if last_call is .Some(at) && f.now.ms > at { return clean }
+        if last_call is .Some(at) && f.now.ms > at { return clean }
+        // Clients get to read what the end of the chats means for them.
+        if !f.chats_ended { farewell = f.now.ms + FAREWELL_MS; continue }
+        if gone_at is .Some(at) && (!f.busy() || (f.now.ms > at + FAREWELL_MS && f.now.ms > farewell)) { return clean }
     }
 }
 

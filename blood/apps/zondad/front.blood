@@ -145,6 +145,14 @@ enum Done {
     /// The Rust daemon is about to notice a change of Blood's.
     Expect { project: str, revision: u64 },
     Edited { done: EditDone },
+    /// Something in a chat that the project's followers hear of.
+    ChatEvent { project: str, event: str },
+    /// A chat's turn began (1) or is over (-1).
+    ChatTurn { project: str, change: i64 },
+    /// An agent's tool call is over. The client may be gone.
+    Tooled { who: u64, reply: Reply },
+    /// Every chat is closed, for good.
+    ChatsEnded,
 }
 
 /// Where a client's one request is.
@@ -186,7 +194,7 @@ struct Client {
     watching: u8 = 0,
     shut: bool = false,
     request: Option<Request> = .None,
-    /// An agent's own token, sent on with its request instead of ours.
+    /// An agent's own token, if that is what the request came with.
     agent: str = "",
     /// The project whose queue this request is in, or `""`.
     project: str = "",
@@ -195,6 +203,8 @@ struct Client {
     writes: bool = false,
     /// Whether Blood may answer it: it is one of [[edits]].
     edits: bool = false,
+    /// Whether a task that works on chats has it (`chats/host.blood`).
+    chats: bool = false,
     /// Whether finishing this request should refresh `Front.secret_cache` from disk.
     refreshes_secrets: bool = false,
     /// Whether the upstream HTTP response body must be buffered and scrubbed before returning.
@@ -237,6 +247,11 @@ struct Front {
     agent_install_jobs: Vec<Job> = [],
     /// Secret-store refresh jobs isolated onto their own dedicated worker channel.
     secret_jobs: Vec<SecretRefreshJob> = [],
+    /// Work for the task that hands out what is about chats.
+    chat_jobs: Vec<ChatJob> = [],
+    /// How many turns run in the chats of each project.
+    chat_turns: Map<str, i64> = Map.new(),
+    chats_ended: bool = false,
     now: http.Now,
     stopping: bool,
 }
@@ -493,12 +508,13 @@ fn Front.free(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     match f.clients[i].stage {
         .Listening => { f.unsubscribe(i); f.free(i) }
-        .Waiting => { f.unsubscribe(i); f.end_turn(i); f.free(i) }
+        .Waiting => { f.tell_chats_it_left(i); f.unsubscribe(i); f.end_turn(i); f.free(i) }
         .Passed => {
             // The Rust daemon stops its work when a client leaves, so it is told that ours did.
             // If it was writing, the project's turn lasts until it confirms by closing its side.
             let busy = (f.clients[i].project != "" || f.clients[i].everywhere) && f.clients[i].up.connected && f.clients[i].up.sent == f.clients[i].up.tx.len()
             if !busy { f.end_turn(i); f.free(i); return }
+            f.tell_chats_it_left(i)
             hang_up(mut f.poller, f.clients[i].fd)
             f.clients[i].fd = -1
             f.clients[i].stage = .Abandoned
@@ -509,6 +525,8 @@ fn Front.lost(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
         _ => (),
     }
 }
+
+fn Front.tell_chats_it_left(mut f: Front, i: u64) { if f.clients[i].chats { f.chat_jobs.push(.Left { who: f.name(i) }) } }
 
 // ---- Requests ----
 
@@ -571,6 +589,11 @@ fn Front.dispatch(mut f: Front, i: u64, move request: Request) needs { std.sys.N
         .Blood => {
             if group == "events" { f.subscribe(i, move request); return }
             if group == "edits" { f.edit(i, move request); return }
+            if group == "chats" || group == "chat_session_settings" {
+                f.clients[i].chats = true
+                f.chat_jobs.push(.Ask { who: f.name(i), request: move request, facts: f.facts() })
+                return
+            }
             let queue = queue_for_blood_request(group, request.path)
             let job = Job.Answer {
                 who: f.name(i),
@@ -613,6 +636,9 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Net, std.sys.Po
                     f.secret_cache.remember_active(eager_secrets)
                 }
                 f.enqueue_secret_refresh()
+                // No turn may show a secret once its owner knows that it is one.
+                f.chat_jobs.push(.Secrets { secrets: eager_secrets, who, reply: .Some(reply) })
+                return
             }
             let .Some(i) = f.find(who) else { if reply.stops { f.stopping = true }; return }
             f.answer(i, reply)
@@ -629,9 +655,24 @@ fn Front.finished(mut f: Front, move done: Done) needs { std.sys.Net, std.sys.Po
         }
         .Secrets { gen, outcome } => {
             let _ = f.secret_cache.apply(gen, outcome)
+            f.chat_jobs.push(.Secrets { secrets: f.secret_cache.all_secrets(), who: NO_CLIENT, reply: .None })
         }
         .Expect { project, revision } => f.expect_notice(project, revision),
         .Edited { done: ended } => f.edited(move ended),
+        .ChatEvent { project, event } => f.show_chat_event(project, event),
+        .ChatTurn { project, change } => {
+            let n = (f.chat_turns.remove(project) ?? 0) + change
+            if n != 0 { f.chat_turns.insert(project, n) }
+        }
+        .Tooled { who, reply } => {
+            let .Some(i) = f.find(who) else { return }
+            f.end_turn(i)
+            if f.clients[i].stage is .Abandoned { f.free(i); return }
+            f.clients[i].up = Upstream {}
+            f.answer(i, reply)
+            f.settle(i)
+        }
+        .ChatsEnded => f.chats_ended = true,
     }
 }
 
@@ -648,10 +689,17 @@ fn Front.end_turn(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
 /// Sends client `i`'s request to the Rust daemon, on a connection of its own.
 fn Front.pass_on(mut f: Front, i: u64) needs { std.sys.Net, std.sys.Poll } {
     let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
+    if request.path == MCP_PATH && !is_plain_tool_call(f.clients[i].agent, request.body.view_of()) {
+        // The task has the connection; to us it is one that is up and has sent everything.
+        f.clients[i].up = Upstream { connected: true }
+        f.clients[i].stage = .Passed
+        f.clients[i].chats = true
+        f.chat_jobs.push(.Tool { who: f.name(i), token: f.clients[i].agent.clone(), request: move request })
+        return
+    }
     let .Some((fd, connected)) = dial(f.rust) else { f.unreachable(i); return }
-    let bearer = if f.clients[i].agent != "" { f.clients[i].agent } else { f.token }
     let tx = std.bytes.Bytes.new()
-    tx.push_str("${request.method_text} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAuthorization: Bearer ${bearer}\r\nConnection: close\r\nContent-Length: ${request.body.len()}\r\n")
+    tx.push_str("${request.method_text} ${request.target} HTTP/1.1\r\nHost: 127.0.0.1:${f.port}\r\nAuthorization: Bearer ${f.token}\r\nConnection: close\r\nContent-Length: ${request.body.len()}\r\n")
     tx.push_bytes(request.headers.view_of())
     tx.push_str("\r\n")
     tx.push_bytes(request.body.view_of())

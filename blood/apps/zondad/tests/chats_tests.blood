@@ -1,0 +1,636 @@
+/// Whole chats, with `host_chats` as the daemon runs it and agents that are shell scripts. They
+/// cover what `crates/zondad/tests` cannot, because it runs the Rust daemon beside this one: the
+/// skills and languages of `acp_context_injection_and_reload.rs` without its brand kits, and
+/// `set_config_mid_turn_scrubs_active_session_secret_after_disable_and_rotation` without external
+/// MCP servers. The rest is a quick form of what those tests check with real daemons.
+namespace zondad
+
+const PATIENCE_NS: u64 = 20_000_000_000
+const KEY: str = "sk-live-0123456789abcdef-chat"
+
+struct Heard { who: u64, status: u16, body: str }
+
+// `assert` does not work beside a running task, so these fail instead, and say what they saw.
+
+fn sure(is_so: bool, what: str) fails { Failure } { if !is_so { fail Failure { message: "not so: ${what}" } } }
+
+fn has(text: str, parts: Vec<str>) fails { Failure } {
+    for p in parts { if !text.contains(p) { fail Failure { message: "`${p}` is missing in ${text}" } } }
+}
+
+fn lacks(text: str, parts: Vec<str>) fails { Failure } {
+    for p in parts { if text.contains(p) { fail Failure { message: "`${p}` is in ${text}" } } }
+}
+
+/// Checks the status and what the body has in it.
+fn Heard.is(h: Heard, status: u16, part: str) fails { Failure } {
+    if h.status != status { fail Failure { message: "status ${h.status} and not ${status}: ${h.body}" } }
+    has(h.body, [part.clone()])?
+}
+
+/// A person at a client of one project. They hear all events and get all answers.
+struct Talk {
+    jobs: view std.sync.Channel<ChatJob>,
+    done: view std.sync.Channel<Done>,
+    project: str,
+    /// The daemon's configuration folder.
+    config: str,
+    asked: u64 = 0,
+    answers: Vec<Heard> = [],
+    events: Vec<str> = [],
+    /// How many of `events` [[Talk.event]] has gone past.
+    seen: u64 = 0,
+    /// Turns begun and not over.
+    turns: i64 = 0,
+    ended: bool = false,
+}
+
+/// Takes in what the chats report next. Fails when nothing comes.
+fn Talk.listen(mut t: Talk) fails { Failure } {
+    let .Ok(news) = t.done.recv_timeout(PATIENCE_NS) else { fail Failure { message: "nothing happens. Events: ${std.text.join(t.events, "\n")}" } }
+    match move news {
+        .Answered { who, reply, .. } | .Tooled { who, reply } => t.answers.push(Heard { who, status: reply.status, body: reply.body.clone() }),
+        .ChatEvent { event, .. } => t.events.push(event),
+        .ChatTurn { change, .. } => t.turns += change,
+        .ChatsEnded => t.ended = true,
+        _ => (),
+    }
+}
+
+/// Sends a request and does not wait. `fields` follow `project_dir` in the body.
+fn Talk.send(mut t: Talk, path: str, fields: str) -> u64 {
+    t.asked += 1
+    let facts = Facts { pid: 1, stopping: false, chat_config_dir: .Some(t.config.clone()) }
+    let _ = t.jobs.send(.Ask { who: t.asked, request: post_request(path, "{\"project_dir\":${quoted(t.project)}${fields}}"), facts })
+    t.asked
+}
+
+fn Talk.answer(mut t: Talk, who: u64) -> Heard fails { Failure } {
+    loop {
+        for a in t.answers { if a.who == who { return Heard { who, status: a.status, body: a.body.clone() } } }
+        t.listen()?
+    }
+}
+
+fn Talk.ask(mut t: Talk, path: str, fields: str) -> Heard fails { Failure } {
+    let who = t.send(path, fields)
+    t.answer(who)?
+}
+
+/// Waits for an event with `what` in it and answers it. The next wait goes on after it.
+fn Talk.event(mut t: Talk, what: str) -> str fails { Failure } {
+    loop {
+        while t.seen < t.events.len() {
+            t.seen += 1
+            if t.events[t.seen - 1].contains(what) { return t.events[t.seen - 1].clone() }
+        }
+        t.listen()?
+    }
+}
+
+fn Talk.start(mut t: Talk, thread: str, agent: str) fails { Failure } {
+    let got = t.ask(START_PATH, ",\"profile\":\"mock\",\"thread_id\":${quoted(thread)},\"program\":${quoted(agent)}")?
+    if got.status != 200 { fail Failure { message: got.body } }
+}
+
+fn Talk.prompt(mut t: Talk, thread: str, text: str) -> Heard fails { Failure } {
+    t.ask(PROMPT_PATH, ",\"thread_id\":${quoted(thread)},\"prompt\":${quoted(text)}")?
+}
+
+fn Talk.read(mut t: Talk, thread: str) -> str fails { Failure } { t.ask(GET_PATH, ",\"thread_id\":${quoted(thread)}")?.body }
+
+/// Calls a tool as the agent with `token` does.
+fn Talk.use_tool(mut t: Talk, token: str, body: str) -> Heard fails { Failure } {
+    t.asked += 1
+    let _ = t.jobs.send(.Tool { who: t.asked, token: token.clone(), request: post_request(MCP_PATH, body) })
+    t.answer(t.asked)?
+}
+
+fn Talk.file(t: Talk, thread: str) -> str { "${t.project}/.zonda/chats/${thread}.json" }
+
+fn Talk.saved(t: Talk, thread: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(t.file(thread))? }
+
+/// What a test does with a [[Talk]]. A closure cannot run beside a task.
+@derive(Copy)
+enum Scene { Streamed, Secret, Changed_secret, Permissions, Abandoned, Torn, Closed, Left, Unsaved, Token, Changed_skill }
+
+fn Scene.play(s: Scene, mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.Malformed, std.sys.IoError } {
+    match s {
+        .Streamed => play_streamed(mut t)?,
+        .Secret => play_secret(mut t)?,
+        .Changed_secret => play_changed_secret(mut t)?,
+        .Permissions => play_permissions(mut t)?,
+        .Abandoned => play_abandoned(mut t)?,
+        .Torn => play_torn(mut t)?,
+        .Closed => play_closed(mut t)?,
+        .Left => play_left(mut t)?,
+        .Unsaved => play_unsaved(mut t)?,
+        .Token => play_token(mut t)?,
+        .Changed_skill => play_changed_skill(mut t)?,
+    }
+}
+
+/// Plays `scene` with the chats of a daemon that has one project in a new folder, and then closes them.
+fn with_chats(scene: Scene) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Failure, std.sys.IoError, zonda.doc.DocError } {
+    let folder = std.test.TempDir.new_in("/tmp", "zonda-chats-")?
+    defer std.test.TempDir.close_quiet(move folder)
+    let project = "${std.sys.Fs.resolve(folder.path())?}/project"
+    make_test_project(project, "Chats")?
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(token(KIND_WAKE, 0, 0))?
+    defer { std.sys.Waker.release(move waker) }
+    let jobs = std.sync.Channel.new<ChatJob>(0)
+    defer { std.sync.Channel.release(move jobs) }
+    let done = std.sync.Channel.new<Done>(0)
+    defer { std.sync.Channel.release(move done) }
+    let chats = std.sync.Mutex.new(Chats.new())
+    defer { Chats.release(std.sync.Mutex.into_inner(move chats)) }
+    let outcome = scope {
+        let host = fork { host_chats(chats, done, waker, RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }, 1, "", jobs) }
+        let talk = Talk { jobs, done, project, config: "${folder.path()}/config" }
+        let said: Option<str> = try { scene.play(mut talk)?; .None } catch {
+            Failure { message } => .Some(message),
+            std.Malformed { .. } => .Some("text is not UTF-8"),
+            std.sys.IoError { kind, .. } => .Some(kind.message()),
+        }
+        let _ = jobs.send(.Stop)
+        let last: Option<str> = try { while !talk.ended { talk.listen()? }; .None } catch { Failure { message } => .Some(message) }
+        std.sync.Channel.close(jobs)
+        std.tasks.Task.join_ok(move host)
+        (move said, move last, talk.turns)
+    }
+    let (said, last, turns) = move outcome
+    for trouble in [said, last] {
+        if trouble is .Some(message) {
+            std.sys.Stdio.eprintln(message)
+            fail Failure { message: message.clone() }
+        }
+    }
+    sure(turns == 0, "every turn that began is over")?
+}
+
+/// An agent that streams `parts[0]` for a prompt and then waits for the file `gate-1` in `folder`
+/// before `parts[1]`, and so on, with a last gate before the end of the turn. It ignores requests
+/// to stop, and keeps the lines it gets in the file `heard`.
+fn write_gated_agent(folder: str, parts: Vec<Vec<str>>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for i in 0..parts.len() {
+        let lines = ""
+        for update in parts[i] { lines.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":${update}}}\n") }
+        std.sys.write_text("${folder}/part-${i}", lines)?
+    }
+    let script = "#!/bin/sh\ntrap '' TERM\ndir='${folder}'\n"
+    script.push(r###"echo $$ > "$dir/pid"
+wait_for() {
+  tries=0
+  while [ ! -f "$1" ]; do
+    tries=$((tries + 1))
+    if [ ! -d "$dir" ] || [ "$tries" -gt 1200 ]; then exit 0; fi
+    sleep 0.05
+  done
+}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/heard"
+  id=${line#*\"id\":}
+  id=${id%%[,\}]*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      if [ -f "$dir/slow" ]; then wait_for "$dir/ready"; fi
+      if [ -f "$dir/tools" ]; then can='"mcpCapabilities":{"http":true}'; else can=; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{%s}}}\n' "$id" "$can" ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s"}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      part=0
+      while [ -f "$dir/part-$part" ]; do
+        if [ "$part" -gt 0 ]; then wait_for "$dir/gate-$part"; fi
+        cat "$dir/part-$part"
+        part=$((part + 1))
+      done
+      wait_for "$dir/gate-$part"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+  esac
+done
+"###)
+    write_exec_script("${folder}/agent.sh", script)?
+    "${folder}/agent.sh"
+}
+
+fn open_gate(folder: str, gate: u64) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("${folder}/gate-${gate}", "")? }
+
+fn says(text: str) -> str { "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${quoted(text)}}}" }
+
+fn step(update: str, status: str, more: str) -> str {
+    "{\"sessionUpdate\":\"${update}\",\"toolCallId\":\"one\",\"title\":\"Step one\",\"kind\":\"execute\",\"status\":\"${status}\"${more}}"
+}
+
+/// Whether the process that wrote `pid` into `folder` is there.
+fn is_running(folder: str) -> bool needs { std.sys.Fs } {
+    let pid = std.sys.Fs.read_text("${folder}/pid") ?? return false
+    std.sys.Fs.exists("/proc/${pid.trim()}") ?? false
+}
+
+test "a turn is streamed and saved while it runs, and who reads the chat learns which events are in it" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Streamed)? }
+}
+
+fn play_streamed(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("Hello"), step("tool_call", "in_progress", "")], [step("tool_call_update", "completed", ",\"rawOutput\":{\"ok\":true}"), says(" world")]])?
+    t.start("chat", agent)?
+    t.ask(START_PATH, ",\"profile\":\"mock\",\"thread_id\":\"chat\"")?.is(409, "already exists")?
+    t.prompt("chat", "Go")?.is(200, "\"turn_id\":\"turn-1\"")?
+    has(t.event("\"tool_call\"")?, ["\"sequence\":2"])?
+    has(t.read("chat")?, ["\"live_sequence\":2", "\"assistant_text\":\"Hello\"", "\"status\":\"running\"", "Step one"])?
+    has(t.prompt("chat", "Again")?.body, ["in progress"])?
+    // What has arrived is in the file soon, for the case that the daemon is killed.
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while !t.saved("chat")?.contains("Step one") && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(20)) }
+    has(t.saved("chat")?, ["Hello", "Step one", "\"running\""])?
+
+    open_gate(folder, 1)?
+    open_gate(folder, 2)?
+    let _ = t.event("\"turn_completed\"")?
+    let whole = t.read("chat")?
+    has(whole, ["\"assistant_text\":\"Hello world\"", "\"status\":\"completed\""])?
+    lacks(whole, ["live_sequence"])?
+    let told = [e.clone() for e in t.events if e.contains("\"agent_event\"")]
+    for i in 0..told.len() { has(told[i], ["\"sequence\":${i + 1}"])? }
+    t.ask(LIST_PATH, "")?.is(200, "\"id\":\"chat\"")?
+    // The same agent takes the next prompt.
+    let first = std.sys.Fs.read_text("${folder}/pid")?
+    t.prompt("chat", "More")?.is(200, "\"turn_id\":\"turn-2\"")?
+    let _ = t.event("\"turn_completed\"")?
+    sure(std.sys.Fs.read_text("${folder}/pid")? == first, "one agent has both turns")?
+}
+
+test "no secret leaves the chat, whatever the agent does with it" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Secret)? }
+}
+
+fn play_secret(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    write_secret_store(t.config, "{\"openai\":\"${KEY}\"}")?
+    let folder = "${t.project}/agent"
+    let half = KEY.len() / 2
+    let start = std.text.from_utf8_lossy(std.bytes.of_str(KEY)[0..half])
+    let rest = std.text.from_utf8_lossy(std.bytes.of_str(KEY)[half..KEY.len()])
+    let agent = write_gated_agent(folder, [
+        [says("The key is ${start}")],
+        [says("${rest}!"), step("tool_call", "in_progress", ",\"rawInput\":{\"header\":\"Bearer ${KEY}\"}"), step("tool_call_update", "completed", ",\"rawOutput\":{\"echo\":\"${KEY}\"}")],
+    ])?
+    t.start("chat", agent)?
+    t.prompt("chat", "Use ${KEY}")?.is(200, "turn-1")?
+    let _ = t.event("The key is ")?
+    lacks(t.read("chat")?, [start.clone()])?
+    open_gate(folder, 1)?
+    open_gate(folder, 2)?
+    let _ = t.event("\"turn_completed\"")?
+    has(t.read("chat")?, ["The key is ${zonda.redact.REDACTED_VALUE}!"])?
+    for e in t.events { lacks(e, [start.clone(), rest.clone()])? }
+    for a in t.answers { lacks(a.body, [start.clone(), rest.clone()])? }
+    lacks(t.saved("chat")?, [start, rest])?
+    // The agent itself gets what the person wrote.
+    has(std.sys.Fs.read_text("${folder}/heard")?, ["Use ${KEY}"])?
+}
+
+test "a secret that changes during a turn stays out of errors, and so does the new one" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Changed_secret)? }
+}
+
+fn play_changed_secret(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let old = "figd_active_session_secret_1111"
+    let new = "figd_rotated_session_secret_2222"
+    write_secret_store(t.config, "{\"figma\":\"${old}\"}")?
+    let agent = "${t.project}/agent.sh"
+    write_mock_agent_script(agent, "full")?
+    t.start("chat", agent)?
+    t.prompt("chat", "[permission]")?.is(200, "turn-1")?
+    let _ = t.event("\"options\"")?
+    write_secret_store(t.config, "{}")?
+    let gone = t.ask(CONFIG_PATH, ",\"thread_id\":\"chat\",\"config_id\":\"model\",\"value\":\"bad-${old}\"")?
+    sure(gone.status != 200, "a model that is not there is refused")?
+    has(gone.body, [zonda.redact.REDACTED_VALUE])?
+    lacks(gone.body, [old.clone()])?
+    write_secret_store(t.config, "{\"figma\":\"${new}\"}")?
+    let changed = t.ask(CONFIG_PATH, ",\"thread_id\":\"chat\",\"config_id\":\"model\",\"value\":\"bad-${old}-and-${new}\"")?
+    sure(changed.status != 200, "a model that is not there is refused")?
+    has(changed.body, [zonda.redact.REDACTED_VALUE])?
+    lacks(changed.body, [old, new])?
+    let id = t.events[t.seen - 1].split("\"request_id\":\"")[1].split("\"")[0].clone()
+    t.ask(PERMISSION_PATH, ",\"thread_id\":\"chat\",\"request_id\":${quoted(id)},\"option_id\":\"allow\"")?.is(200, "\"answered\":true")?
+    let _ = t.event("\"turn_completed\"")?
+    // A good change reaches the agent, the file and everyone who listens.
+    t.ask(CONFIG_PATH, ",\"thread_id\":\"chat\",\"config_id\":\"model\",\"value\":\"opus-4\"")?.is(200, "opus-4")?
+    let _ = t.event("chat_session_config_updated")?
+    has(t.saved("chat")?, ["opus-4"])?
+    t.ask(CANCEL_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"cancelled\":false")?
+}
+
+test "permissions are given, refused and taken back, and only the options on offer count" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Permissions)? }
+}
+
+fn play_permissions(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let agent = "${t.project}/agent.sh"
+    write_mock_agent_script(agent, "none")?
+    t.start("chat", agent)?
+    for (choice, result) in [("\"allow\"", "Permission granted (allow)."), ("\"reject\"", "Permission denied (reject)."), ("null", "Permission request cancelled.")] {
+        t.prompt("chat", "[permission]")?.is(200, "turn_id")?
+        let id = t.event("\"options\"")?.split("\"request_id\":\"")[1].split("\"")[0].clone()
+        let fields = ",\"thread_id\":\"chat\",\"request_id\":${quoted(id)}"
+        t.ask(PERMISSION_PATH, "${fields},\"option_id\":\"allow_everything\"")?.is(400, "allow_everything")?
+        t.ask(PERMISSION_PATH, "${fields},\"option_id\":${choice}")?.is(200, "\"answered\":true")?
+        let _ = t.event("\"turn_completed\"")?
+        has(t.read("chat")?, [result.clone()])?
+        t.ask(PERMISSION_PATH, "${fields},\"option_id\":\"allow\"")?.is(200, "\"answered\":false")?
+    }
+    t.ask(PERMISSION_PATH, ",\"thread_id\":\"nobody\",\"request_id\":\"1\",\"option_id\":\"allow\"")?.is(404, "nobody")?
+}
+
+test "a turn that a dead daemon left running is ended once, with all that had arrived" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Abandoned)? }
+}
+
+fn play_abandoned(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("fresh")]])?
+    open_gate(folder, 1)?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    let _ = t.event("\"turn_completed\"")?
+    // The file as a daemon that is killed leaves it.
+    let left = try {
+        let store = zonda.chats.ChatStore.new(t.project)?
+        let chat = store.load_thread("chat")?
+        chat.turns[0].status = .Running
+        chat.turns[0].stop_reason = .None
+        chat.turns[0].completed_at = .None
+        chat.turns[0].assistant_text = "had arrived"
+        let _ = store.save_thread(chat)?
+    }
+    if left is .Err(e) { fail Failure { message: e.message() } }
+    let seen = t.read("chat")?
+    has(seen, ["had arrived"])?
+    lacks(seen, ["\"running\"", "live_sequence"])?
+    let once = t.saved("chat")?
+    has(once, ["had arrived"])?
+    lacks(once, ["\"running\""])?
+    let _ = t.read("chat")?
+    sure(t.saved("chat")? == once, "a second read changes nothing")?
+    t.prompt("chat", "Go on")?.is(200, "\"turn_id\":\"turn-2\"")?
+    let _ = t.event("\"turn_completed\"")?
+    has(t.saved("chat")?, ["had arrived", "fresh"])?
+}
+
+test "a chat file that cannot be read stays as it is" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Torn)? }
+}
+
+fn play_torn(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let torn = "{\"schema_version\":1,\"thread"
+    std.sys.Fs.make_dir_all("${t.project}/.zonda/chats")?
+    std.sys.write_text(t.file("torn"), torn)?
+    for path in [GET_PATH, CANCEL_PATH, CLOSE_PATH] { sure(t.ask(path, ",\"thread_id\":\"torn\"")?.status != 200, path)? }
+    sure(t.prompt("torn", "Go")?.status != 200, "a prompt is refused")?
+    sure(t.saved("torn")? == torn, "the file is as it was")?
+    t.ask(LIST_PATH, "")?.is(200, "\"unreadable\":[")?
+    t.ask(GET_PATH, ",\"thread_id\":\"../project\"")?.is(400, "error")?
+    let home = t.project.clone()
+    t.project = "${home}/none/../../elsewhere"
+    let up = t.ask(LIST_PATH, "")?
+    t.project = home
+    up.is(400, "error")?
+}
+
+test "closing a chat ends its turn, keeps what was said, and leaves no agent" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Closed)? }
+}
+
+fn play_closed(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("so far")]])?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    let _ = t.event("so far")?
+    sure(is_running(folder), "the agent runs")?
+    t.ask(CLOSE_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"closed\":true")?
+    sure(!is_running(folder), "the agent is gone")?
+    let read = t.read("chat")?
+    // It would not stop.
+    has(read, ["so far", "\"failed\"", AGENT_GONE])?
+    lacks(read, ["\"running\""])?
+    t.ask(CLOSE_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"closed\":false")?
+    t.ask(CLOSE_PATH, ",\"thread_id\":\"nobody\"")?.is(404, "nobody")?
+}
+
+test "a client that leaves while the agent starts leaves an interrupted turn and no prompt" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Left)? }
+}
+
+fn play_left(mut t: Talk) needs { std.sys.Clock, std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("never")]])?
+    std.sys.write_text("${folder}/slow", "")?
+    t.start("chat", agent)?
+    let who = t.send(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Go\"")
+    let limit = std.sys.Clock.now() + PATIENCE_NS
+    while !(std.sys.Fs.exists("${folder}/heard") ?? false) && std.sys.Clock.now() < limit { std.sys.Clock.sleep(std.time.millis(10)) }
+    has(t.read("chat")?, ["\"running\""])?
+    let _ = t.jobs.send(.Left { who })
+    while t.turns != 0 { t.listen()? }
+    std.sys.write_text("${folder}/ready", "")?
+    has(t.read("chat")?, ["\"failed\"", "Zonda stopped"])?
+    lacks(t.saved("chat")?, ["\"running\""])?
+    let next = write_gated_agent("${folder}-2", [[says("free again")]])?
+    open_gate("${folder}-2", 1)?
+    t.ask(PROMPT_PATH, ",\"thread_id\":\"chat\",\"prompt\":\"Again\",\"program\":${quoted(next)}")?.is(200, "turn-2")?
+    let _ = t.event("\"turn_completed\"")?
+    lacks(std.sys.Fs.read_text("${folder}/heard")?, ["session/prompt"])?
+}
+
+test "a turn that cannot be saved is shown as failed with its text, and saved when that works again" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Unsaved)? }
+}
+
+fn play_unsaved(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("precious")]])?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    let _ = t.event("precious")?
+    let chats = std.sys.Fs.open("${t.project}/.zonda/chats", .Read)?
+    defer std.sys.Fs.close_quiet(move chats)
+    std.sys.set_file_mode(chats, 0o555u32)?
+    open_gate(folder, 1)?
+    let told = try { t.event("\"turn_failed\"")? }
+    let read = try { t.read("chat")? }
+    std.sys.set_file_mode(chats, 0o755u32)?
+    has(told?, ["failed to persist"])?
+    has(read?, ["precious", "\"failed\""])?
+    has(t.read("chat")?, ["precious", "\"status\":\"completed\""])?
+    has(t.saved("chat")?, ["precious", "\"completed\""])?
+}
+
+// ---- What an agent's token opens ----
+
+fn tool_text(name: str, args: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}" }
+
+test "an agent's token opens its own project only" {
+    provide { Machine } {
+        let folder = std.test.TempDir.new_in("/tmp", "zonda-scope-")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        std.sys.Fs.make_dir_all("${root}/own")?
+        std.sys.Fs.make_dir_all("${root}/other")?
+        std.sys.write_text("${root}/own/clip.mp4", "")?
+        std.sys.write_text("${root}/other/clip.mp4", "")?
+        let own = "${root}/own"
+
+        let plain = tool_call(std.bytes.of_str(tool_text("get_project", "{}")), own)?
+        assert plain.body.contains("\"project_dir\":${quoted(own)}")
+        let elsewhere = try tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":\"${root}/other\"}")), own)
+        assert elsewhere is .Err(.Tool { message }) && message.contains("scoped strictly")
+        // Of two folders the last one counts, here and for the Rust daemon.
+        let twice = try tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":${quoted(own)},\"project_dir\":\"${root}/other\"}")), own)
+        assert twice is .Err(_)
+        let up = try tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":\"${root}/own/../other\"}")), own)
+        assert up is .Err(_)
+        assert (try tool_call(std.bytes.of_str(tool_text("import_media", "{\"source_path\":\"${root}/own/clip.mp4\"}")), own)) is .Ok(_)
+        assert (try tool_call(std.bytes.of_str(tool_text("import_media", "{\"source_path\":\"${root}/other/clip.mp4\"}")), own)) is .Err(_)
+        assert (try tool_call(std.bytes.of_str(tool_text("import_media", "{\"source_path\":\"clip.mp4\"}")), own)) is .Err(_)
+        assert (try tool_call(std.bytes.of_str(tool_text("delete_project", "{\"project_dir\":${quoted(own)}}")), own)) is .Err(_)
+        // The person may do all of it.
+        assert tool_call(std.bytes.of_str(tool_text("get_project", "{\"project_dir\":\"${root}/other\"}")), "")?.body.contains("/other")
+
+        assert is_plain_tool_call("", std.bytes.of_str(tool_text("get_project", "{}")))
+        assert !is_plain_tool_call("", std.bytes.of_str(tool_text("delete_project", "{}")))
+        assert !is_plain_tool_call("", b"{\"method\":\"tools/call\",\"params\":{\"name\":\"\\u0064elete_project\"}}")
+        assert !is_plain_tool_call("token", std.bytes.of_str(tool_text("get_project", "{}")))
+    }
+}
+
+test "an agent's token is good while its chat is open" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Token)? }
+}
+
+fn play_token(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("hi")]])?
+    std.sys.write_text("${folder}/tools", "")?
+    t.start("chat", agent)?
+    t.prompt("chat", "Go")?.is(200, "turn-1")?
+    let given = std.sys.Fs.read_text("${folder}/heard")?.split("Bearer ")
+    sure(given.len() == 2, "the agent got a token")?
+    let token = given[1].split("\"")[0].clone()
+    let abroad = tool_text("get_project", "{\"project_dir\":\"/\"}")
+    t.use_tool("made-up", abroad)?.is(401, "token")?
+    t.use_tool(token, abroad)?.is(200, "scoped strictly")?
+    t.ask(CLOSE_PATH, ",\"thread_id\":\"chat\"")?.is(200, "\"closed\":true")?
+    t.use_tool(token, abroad)?.is(401, "token")?
+}
+
+// ---- Skills and languages (`acp_context_injection_and_reload.rs`) ----
+
+/// Gives the project a title, a language and skills that are off in it.
+fn describe_project(folder: str, title: str, locale: str, off: str) needs { std.sys.Fs } fails { std.sys.IoError, zonda.doc.DocError, Failure } {
+    make_test_project(folder, title)?
+    let text = std.sys.Fs.read_text("${folder}/zonda.json") ?? fail Failure { message: "no project" }
+    let project = std.json.Value.parse(text) ?? fail Failure { message: "no JSON" }
+    let ext = "{\"zonda.locale\":${quoted(locale)}${off}}"
+    let made = with_field(project, "ext", std.json.Value.parse(ext) ?? fail Failure { message: "no JSON" })
+    std.sys.write_text("${folder}/zonda.json", made.encode())?
+}
+
+fn write_skill(folder: str, id: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text("${folder}/${id}.md", "---\nid: ${id}\nname: ${name}\n---\n\n${text}\n")?
+}
+
+fn context_of(folder: str, config: str) -> zonda.acp.ClientSessionContext needs { std.sys.Fs } fails { zonda.doc.DocError, zonda.acp.AcpError } {
+    session_context(folder, zonda.doc.load_project_dir(folder)?, .Some(config.clone()), .None)?
+}
+
+/// The ids of the skills that the agent gets to read, in their order.
+fn skill_ids(context: zonda.acp.ClientSessionContext) -> Vec<str> {
+    let parts = context.rendered_markdown.split("<zonda-skill id=\"")
+    [parts[i].split("\"")[0].clone() for i in 1..parts.len()]
+}
+
+test "each project's agent gets the skills that are on, in the project's language" {
+    provide { Machine } {
+        let folder = std.test.TempDir.new_in("/tmp", "zonda-skills-")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        let config = "${root}/config"
+        write_skill("${config}/skills", "visual-brand-qa", "Global Brand QA Override", "GLOBAL-QA-MARKER: verify WCAG contrast >= 4.5:1.")?
+        std.sys.write_text("${config}/skills-state.json", "{\"schema_version\":1,\"disabled\":[\"repurposer\"]}")?
+        describe_project("${root}/en", "Launch Campaign EN", "en", ",\"zonda.skills\":{\"disabled\":[\"ad-variant-matrix\"]}")?
+        write_skill("${root}/en/plugins/skills", "hook-writer", "EN Project Hook Override", "PROJECT-HOOK-OVERRIDE-EN: lead with 1-sentence measurable proof.")?
+        describe_project("${root}/es", "Campaña Lanzamiento ES", "es", "")?
+        describe_project("${root}/fr", "Campagne Lancement FR", "fr-CA", "")?
+
+        let en = context_of("${root}/en", config)?
+        assert skill_ids(en) == ["design-cheat-sheet", "hook-writer", "visual-brand-qa"]
+        assert en.rendered_markdown.contains("Locale: en") && en.rendered_markdown.contains("Launch Campaign EN")
+        assert en.rendered_markdown.contains("PROJECT-HOOK-OVERRIDE-EN") && en.rendered_markdown.contains("GLOBAL-QA-MARKER")
+        assert !en.rendered_markdown.contains("Generate 5 Distinct Hook Angles")
+        assert !en.rendered_markdown.contains("repurposer") && !en.rendered_markdown.contains("ad-variant-matrix")
+        assert en.meta_json.contains("\"source\":\"project\"") && en.meta_json.contains("\"source\":\"global\"")
+
+        let es = context_of("${root}/es", config)?
+        assert skill_ids(es).contains("ad-variant-matrix") && skill_ids(es).contains("visual-brand-qa") && !skill_ids(es).contains("repurposer")
+        assert es.rendered_markdown.contains("Locale: es") && es.rendered_markdown.contains("Redactor de Ganchos")
+        assert !es.rendered_markdown.contains("PROJECT-HOOK-OVERRIDE-EN")
+
+        let fr = context_of("${root}/fr", config)?
+        assert fr.rendered_markdown.contains("Locale: fr-CA") && fr.meta_json.contains("\"locale\":\"fr-CA\"")
+    }
+}
+
+test "a changed skill reaches the agent that is running, and the chat keeps only what the person wrote" {
+    provide { Machine, std.tasks.PoolTasks } { with_chats(.Changed_skill)? }
+}
+
+fn play_changed_skill(mut t: Talk) needs { std.sys.Fs } fails { Failure, std.sys.IoError, std.Malformed } {
+    let folder = "${t.project}/agent"
+    let agent = write_gated_agent(folder, [[says("ok")]])?
+    open_gate(folder, 1)?
+    let skills = "${t.project}/plugins/skills"
+    write_skill(skills, "hook-writer", "Hook V1", "FORMULA-V1-ALPHA: open with a bold statistic.")?
+    t.start("chat", agent)?
+    t.prompt("chat", "First")?.is(200, "turn-1")?
+    let _ = t.event("\"turn_completed\"")?
+    has(std.sys.Fs.read_text("${folder}/heard")?, ["FORMULA-V1-ALPHA"])?
+    // It is not told the same again.
+    let before = std.sys.Fs.read_text("${folder}/heard")?.len()
+    t.prompt("chat", "Second")?.is(200, "turn-2")?
+    let _ = t.event("\"turn_completed\"")?
+    let second = std.sys.Fs.read_text("${folder}/heard")?
+    lacks(std.text.from_utf8_lossy(std.bytes.of_str(second)[before..second.len()]), ["FORMULA-V1-ALPHA"])?
+
+    write_skill(skills, "hook-writer", "Hook V2", "FORMULA-V2-BETA: start with a pattern interrupt.")?
+    t.prompt("chat", "Third")?.is(200, "turn-3")?
+    let _ = t.event("\"turn_completed\"")?
+    let all = std.sys.Fs.read_text("${folder}/heard")?
+    has(all, ["FORMULA-V2-BETA"])?
+    sure(all.split("\"method\":\"initialize\"").len() == 2, "one agent heard it all")?
+    let kept = t.saved("chat")?
+    has(kept, ["\"prompt\": \"Third\""])?
+    lacks(kept, ["FORMULA"])?
+}
+
+test "a skill without readable text is left out and does not stand in the way" {
+    provide { Machine } {
+        let folder = std.test.TempDir.new_in("/tmp", "zonda-skills-")?
+        defer std.test.TempDir.close_quiet(move folder)
+        let root = std.sys.Fs.resolve(folder.path())?
+        describe_project("${root}/p", "Resilience", "en", "")?
+        write_skill("${root}/config/skills", "hook-writer", "Global Healthy Hook", "HEALTHY-GLOBAL-HOOK-BODY")?
+        write_skill("${root}/p/plugins/skills", "hook-writer", "Broken Control Override", "\u{0007}")?
+        write_skill("${root}/p/plugins/skills", "control-only", "Control Only", "\u{0001}")?
+        let context = context_of("${root}/p", "${root}/config")?
+        assert skill_ids(context).contains("hook-writer") && !skill_ids(context).contains("control-only")
+        assert context.rendered_markdown.contains("HEALTHY-GLOBAL-HOOK-BODY") && !context.rendered_markdown.contains("control-only")
+        assert context_of("${root}/p", "${root}/other-config")?.rendered_markdown.contains("hook-writer")
+    }
+}

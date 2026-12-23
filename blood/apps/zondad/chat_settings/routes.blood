@@ -1,9 +1,7 @@
 /// Route table and HTTP handler for the stateless Blood-owned chat settings endpoints
 /// (`/v1/chats/agent-status` and `/v1/chats/agent-install`).
 ///
-/// Stateful chat routes (`/v1/chats/config`, `/v1/chats/permission`, `/v1/chats/start`,
-/// `/v1/chats/prompt`, etc.) stay on `.Rust` until S5 moves live chat turns into Blood so
-/// live ACP sessions and WebSocket broadcasts remain unified.
+/// The routes that work with a chat's running agent are answered in `chats/`.
 namespace zondad
 
 pub fn chat_settings() -> Group {
@@ -14,8 +12,7 @@ pub fn chat_settings() -> Group {
     }
 }
 
-/// Stateful chat settings routes (`/v1/chats/config`, `/v1/chats/permission`).
-/// Stays `.Rust` in [[routes]] until S5 unifies live ACP sessions in Blood, then flips to `.Blood`.
+/// Chat settings that a chat's running agent has to take in, which [[ChatDesk.attend]] answers.
 pub fn chat_session_settings() -> Group {
     Group {
         name: "chat_session_settings",
@@ -113,127 +110,4 @@ pub fn answer_chat_settings(
         },
         _ => Reply.error(404, "not found"),
     }
-}
-
-/// Answers requests for `chat_session_settings` (`/v1/chats/config`, `/v1/chats/permission`).
-/// Currently `chat_session_settings` stays `.Rust` in [[routes]] until S5 unifies live ACP
-/// sessions in Blood; when S5 flips that line to `.Blood`, this handler plugs into S5's live
-/// session map.
-pub fn answer_chat_session_settings(
-    request: Request,
-    facts: Facts,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !(request.method is .Post) {
-        return Reply.error(405, "method not allowed")
-    }
-    let cfg = settings_config_from_facts(facts)
-    match request.path {
-        "/v1/chats/config" => {
-            let parsed = try ChatSetConfigRequest.decode_bytes(request.body.view_of())
-            let req = match parsed {
-                .Ok(r) => r,
-                .Err(e) => return Reply.error(400, e.message),
-            }
-            let canonical = match validate_chat_project_dir(req.project_dir) {
-                .Ok(dir) => dir,
-                .Err(reply) => return reply,
-            }
-            let res = try chat_set_config_stateless(cfg, canonical, req)
-            match res {
-                .Ok(outcome) => Reply { status: 200, body: outcome.response.encode_json() },
-                .Err(err) => acp_error_reply(err),
-            }
-        },
-        "/v1/chats/permission" => {
-            let parsed = try ChatPermissionAnswerRequest.decode_bytes(request.body.view_of())
-            let req = match parsed {
-                .Ok(r) => r,
-                .Err(e) => return Reply.error(400, e.message),
-            }
-            let canonical = match validate_chat_project_dir(req.project_dir) {
-                .Ok(dir) => dir,
-                .Err(reply) => return reply,
-            }
-            let slot = SessionSlot.empty()
-            defer slot.close()
-            let res = try chat_answer_permission(canonical, req, mut slot, [])
-            match res {
-                .Ok(resp) => Reply { status: 200, body: resp.encode_json() },
-                .Err(err) => acp_error_reply(err),
-            }
-        },
-        _ => Reply.error(404, "not found"),
-    }
-}
-
-/// Maps `ChatAttachmentError` to HTTP status + JSON error body matching Rust `ApiError`.
-priv fn chat_attachment_error_reply(err: ChatAttachmentError) -> Reply {
-    Reply.error(err.http_status(), err.message())
-}
-
-/// S5 prompt helper bridge for `chats` (`/v1/chats/prompt`).
-/// Currently `chats` stays `.Rust` in [[routes]] until S5 unifies live chat turns and disk
-/// persistence in Blood; this wires [[resolve_chat_attachments]], [[build_prompt_blocks]], and
-/// [[try_cautious_auto_approve]] into the Blood daemon's request path ready for S5's flip.
-pub fn answer_chats_bridge(
-    request: Request,
-    facts: Facts,
-) -> Reply needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if !(request.method is .Post) {
-        return Reply.error(405, "method not allowed")
-    }
-    if request.path != "/v1/chats/prompt" {
-        return Reply.error(501, "chat route `${request.path}` awaits S5 Blood cutover")
-    }
-    let body = request.body.view_of()
-    let obj_res = try {
-        let text = std.text.from_utf8_slice(body) ?? fail Failure { message: "invalid UTF-8" }
-        std.json.Value.parse(text) ?? fail Failure { message: "malformed JSON" }
-    }
-    let .Ok(obj) = obj_res else { return Reply.error(400, "malformed JSON payload") }
-    let .Some(proj_v) = obj.get_view("project_dir") else { return Reply.error(400, "missing field `project_dir`") }
-    let .Some(raw_proj) = proj_v.as_str() else { return Reply.error(400, "expected string for `project_dir`") }
-    let canonical = match validate_chat_project_dir(raw_proj) {
-        .Ok(dir) => dir,
-        .Err(reply) => return reply,
-    }
-    let loaded = try zonda.doc.load_project_dir(canonical)
-    let project = match loaded {
-        .Ok(p) => p,
-        .Err(err) => return doc_error_reply(err),
-    }
-    let prompt = match obj.get_view("prompt") {
-        .Some(pv) => pv.as_str() ?? "",
-        .None => "",
-    }
-    let inputs: Vec<ChatAttachmentInput> = []
-    if obj.get_view("attachments") is .Some(av) {
-        let dec = try std.json.decode<Vec<ChatAttachmentInput>>(av.encode())
-        match dec {
-            .Ok(list) => inputs = list,
-            .Err(_) => return Reply.error(400, "malformed `attachments` array"),
-        }
-    }
-    let copy_docs: Map<str, str> = Map.new()
-    let resolved = match (try resolve_chat_attachments(canonical, project, copy_docs, inputs)) {
-        .Ok(list) => list,
-        .Err(err) => return chat_attachment_error_reply(err),
-    }
-    let cfg = settings_config_from_facts(facts)
-    let profile = match (try resolve_agent_profile(.Mock, .None, .None, cfg.agents_dir)) {
-        .Ok(p) => p,
-        .Err(err) => return acp_error_reply(err),
-    }
-    let session = match (try zonda.acp.AcpSession.spawn(profile, canonical, [])) {
-        .Ok(s) => s,
-        .Err(err) => return acp_error_reply(err),
-    }
-    defer session.close()
-    let built = try build_prompt_blocks(session, prompt, resolved)
-    if built is .Err(err) {
-        return acp_error_reply(err)
-    }
-    let empty_req = zonda.acp.PermissionRequest { request_id: "", tool_call_id: "", options: [] }
-    let _ = try_cautious_auto_approve(mut session, ChatThreadPreferences.default(), empty_req)
-    Reply.error(501, "live chat turns await S5 Blood cutover")
 }
