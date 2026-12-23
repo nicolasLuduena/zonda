@@ -30,7 +30,7 @@ pub struct Project {
     pub variables: Map<str, str>
     pub variable_bindings: Vec<str>
     pub compositions: Map<str, Composition>
-    pub audio_tracks: Map<str, str>
+    pub audio_tracks: Map<str, Vec<AudioTrack>>
     pub timed_shapes: Map<str, str>
     pub deliverables: Map<str, str>
     pub ext: Map<str, str>
@@ -84,7 +84,46 @@ pub fn Project.validate(p: Project) fails { DocError } {
         if key != comp.id {
             fail .InvalidField { field: "compositions", reason: "compositions map key must match Composition.id" }
         }
-        comp.validate_structure()?
+        comp.validate_with_transcripts(p.media, p.transcripts)?
+    }
+    for comp_id in sorted_keys(p.audio_tracks) {
+        let .Some(tracks) = p.audio_tracks.get_view(comp_id) else { continue }
+        let .Some(comp) = p.compositions.get_view(comp_id) else {
+            fail .MissingReference { kind: "composition", id: comp_id.clone() }
+        }
+        let timeline = match comp.body {
+            .Timed { timeline } => timeline,
+            .Static { .. } => fail .InvalidField {
+                field: "audio_tracks",
+                reason: "audio tracks require a timed composition",
+            },
+        }
+        if tracks.len() > MAX_AUDIO_TRACKS {
+            fail .InvalidField {
+                field: "audio_tracks",
+                reason: "composition exceeds maximum allowed audio tracks",
+            }
+        }
+        let seen_track_ids: Set<str> = Set.new()
+        let seen_clip_ids: Set<str> = Set.new()
+        for t in timeline.tracks {
+            let _ = seen_track_ids.insert(t.id.clone())
+            for c in t.clips { let _ = seen_clip_ids.insert(c.id.clone()) }
+        }
+        for track in tracks.view_of() {
+            track.validate(p.media, timeline.duration)?
+            if !seen_track_ids.insert(track.id.clone()) {
+                fail .InvalidField { field: "audio_tracks", reason: "duplicate track id within composition" }
+            }
+            for clip in track.clips {
+                if !seen_clip_ids.insert(clip.id.clone()) {
+                    fail .InvalidField {
+                        field: "audio_tracks",
+                        reason: "duplicate clip id across tracks in composition",
+                    }
+                }
+            }
+        }
     }
     for key in sorted_keys(p.ext) {
         if is_blank(key) || contains_nul(key) || contains_control(key) {
@@ -142,12 +181,62 @@ pub fn Project.to_json_pretty(p: Project) -> str fails { DocError } {
     write_raw_map_opt(mut w, "variables", p.variables)?
     write_raw_array_opt(mut w, "variable_bindings", p.variable_bindings)?
     write_compositions_map_opt(mut w, p.compositions)?
-    write_raw_map_opt(mut w, "audio_tracks", p.audio_tracks)?
+    write_audio_tracks_map_opt(mut w, p.audio_tracks)
     write_raw_map_opt(mut w, "timed_shapes", p.timed_shapes)?
     write_raw_map_opt(mut w, "deliverables", p.deliverables)?
     write_raw_map_always(mut w, "ext", p.ext)?
     w.end_object()
     format_pretty_newline(w.finish())?
+}
+
+/// Returns the audio tracks attached to `composition_id` (empty if none).
+pub fn Project.audio_tracks_for(p: Project, composition_id: str) -> Vec<AudioTrack> {
+    p.audio_tracks.lookup(composition_id) ?? []
+}
+
+/// Validates and appends an `AudioTrack` to a timed `Composition` without mutating on error.
+pub fn Project.add_audio_track(mut p: Project, composition_id: str, move track: AudioTrack) fails { DocError } {
+    let .Some(comp) = p.compositions.get_view(composition_id) else {
+        fail .MissingReference { kind: "composition", id: composition_id.clone() }
+    }
+    let timeline = match comp.body {
+        .Timed { timeline } => timeline,
+        .Static { .. } => fail .InvalidField {
+            field: "audio_tracks",
+            reason: "audio tracks require a timed composition",
+        },
+    }
+    track.validate(p.media, timeline.duration)?
+    let existing = p.audio_tracks.lookup(composition_id) ?? []
+    if existing.len() >= MAX_AUDIO_TRACKS {
+        fail .InvalidField {
+            field: "audio_tracks",
+            reason: "composition exceeds maximum allowed audio tracks",
+        }
+    }
+    let seen_track_ids: Set<str> = Set.new()
+    let seen_clip_ids: Set<str> = Set.new()
+    for t in timeline.tracks {
+        let _ = seen_track_ids.insert(t.id.clone())
+        for c in t.clips { let _ = seen_clip_ids.insert(c.id.clone()) }
+    }
+    for t in existing {
+        let _ = seen_track_ids.insert(t.id.clone())
+        for c in t.clips { let _ = seen_clip_ids.insert(c.id.clone()) }
+    }
+    if !seen_track_ids.insert(track.id.clone()) {
+        fail .InvalidField { field: "audio_tracks", reason: "duplicate track id within composition" }
+    }
+    for clip in track.clips {
+        if !seen_clip_ids.insert(clip.id.clone()) {
+            fail .InvalidField {
+                field: "audio_tracks",
+                reason: "duplicate clip id across tracks in composition",
+            }
+        }
+    }
+    existing.push(move track)
+    p.audio_tracks.insert(composition_id.clone(), move existing)
 }
 
 /// Reads `composition_id` from a raw deliverable entry, for selecting which composition to open.
@@ -258,6 +347,20 @@ priv fn write_compositions_map_opt(mut w: std.json.Writer, map: Map<str, Composi
     w.end_object()
 }
 
+priv fn write_audio_tracks_map_opt(mut w: std.json.Writer, map: Map<str, Vec<AudioTrack>>) {
+    if map.len() == 0 { return () }
+    w.key("audio_tracks")
+    w.begin_object()
+    for k in sorted_keys(map) {
+        let .Some(tracks) = map.get_view(k) else { continue }
+        w.key(k)
+        w.begin_array()
+        for track in tracks.view_of() { write_audio_track(track, mut w) }
+        w.end_array()
+    }
+    w.end_object()
+}
+
 priv fn write_raw_map_opt(mut w: std.json.Writer, name: str, map: Map<str, str>) fails { DocError } {
     if map.len() == 0 { return () }
     write_raw_map_always(mut w, name, map)?
@@ -295,7 +398,7 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
     let variables: Option<Map<str, str>> = .None
     let variable_bindings: Option<Vec<str>> = .None
     let compositions: Option<Map<str, Composition>> = .None
-    let audio_tracks: Option<Map<str, str>> = .None
+    let audio_tracks: Option<Map<str, Vec<AudioTrack>>> = .None
     let timed_shapes: Option<Map<str, str>> = .None
     let deliverables: Option<Map<str, str>> = .None
     let ext: Option<Map<str, str>> = .None
@@ -341,7 +444,7 @@ priv fn decode_project(text: str) -> Project fails { DocError } {
             },
             "audio_tracks" => {
                 if audio_tracks is .Some(_) { fail malformed(.Data, "duplicate field `audio_tracks`") }
-                audio_tracks = .Some(r.read_raw_map()?)
+                audio_tracks = .Some(read_audio_tracks_map(mut r)?)
             },
             "timed_shapes" => {
                 if timed_shapes is .Some(_) { fail malformed(.Data, "duplicate field `timed_shapes`") }
@@ -400,6 +503,24 @@ priv fn read_compositions_map(mut r: JsonReader) -> Map<str, Composition> fails 
         first = false
         let comp = decode_composition(mut r)?
         out.insert(move key, move comp)
+    }
+    out
+}
+
+priv fn read_audio_tracks_map(mut r: JsonReader) -> Map<str, Vec<AudioTrack>> fails { DocError } {
+    r.begin_object()?
+    let out: Map<str, Vec<AudioTrack>> = Map.new()
+    let first = true
+    while r.next_key(first)? is .Some(key) {
+        first = false
+        r.begin_array()?
+        let list: Vec<AudioTrack> = []
+        let first_t = true
+        while r.next_elem(first_t)? {
+            first_t = false
+            list.push(decode_audio_track(mut r)?)
+        }
+        out.insert(move key, move list)
     }
     out
 }

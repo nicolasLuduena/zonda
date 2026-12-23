@@ -26,11 +26,11 @@ pub fn parse_track_kind(s: str) -> TrackKind fails { DocError } {
     }
 }
 
-/// Composition body: static pages (kept as raw JSON array per D3) or a timed timeline.
+/// Composition body: static pages (kept as raw JSON array per D3) or a timed `Timeline`.
 @derive(Eq, Show)
 pub enum CompositionKind {
     Static { raw_pages: str }
-    Timed { raw_timeline: str }
+    Timed { timeline: Timeline }
 }
 
 /// Bounded spatial and/or temporal canvas inside `Project.compositions`.
@@ -41,9 +41,17 @@ pub struct Composition {
     pub body: CompositionKind
 }
 
-pub fn Composition.validate_structure(c: Composition) fails { DocError } {
+pub fn Composition.validate_with_transcripts(
+    c: Composition,
+    media: Map<str, SmartMedia>,
+    transcripts: Map<str, str>,
+) fails { DocError } {
     validate_identifier(c.id, "composition.id")?
     validate_label(c.name, "composition.name")?
+    match c.body {
+        .Static { .. } => {},
+        .Timed { timeline } => timeline.validate_with_transcripts(media, transcripts)?,
+    }
 }
 
 pub fn decode_composition(mut r: JsonReader) -> Composition fails { DocError } {
@@ -80,7 +88,7 @@ priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { Do
     r.begin_object()?
     let kind: Option<str> = .None
     let pages: Option<str> = .None
-    let timeline: Option<str> = .None
+    let timeline: Option<Timeline> = .None
     let first = true
     while r.next_key(first)? is .Some(key) {
         first = false
@@ -103,15 +111,7 @@ priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { Do
             },
             "timeline" => {
                 if timeline is .Some(_) { fail malformed(.Data, "duplicate field `timeline`") }
-                r.skip_ws()
-                let start = r.at
-                r.begin_object()?
-                let first_t = true
-                while r.next_key(first_t)? is .Some(_) {
-                    first_t = false
-                    r.skip_any_value()?
-                }
-                timeline = .Some("${r.src[start..r.at]}")
+                timeline = .Some(decode_timeline(mut r)?)
             },
             _ => fail malformed(.Data, "unknown field `$key`"),
         }
@@ -126,7 +126,7 @@ priv fn decode_composition_kind(mut r: JsonReader) -> CompositionKind fails { Do
         "timed" => {
             if pages is .Some(_) { fail malformed(.Data, "unknown field `pages`") }
             let .Some(t) = timeline else { fail malformed(.Data, "missing field `timeline`") }
-            .Timed { raw_timeline: move t }
+            .Timed { timeline: move t }
         },
         _ => fail malformed(.Data, "unknown CompositionKind variant `$k`"),
     }
@@ -143,9 +143,10 @@ pub fn write_composition(c: Composition, mut w: std.json.Writer) fails { DocErro
             w.field_str("kind", "static")
             try { w.field_raw("pages", raw_pages)? } catch { bad => fail malformed(.Syntax, bad.format()) }
         },
-        .Timed { raw_timeline } => {
+        .Timed { timeline } => {
             w.field_str("kind", "timed")
-            try { w.field_raw("timeline", raw_timeline)? } catch { bad => fail malformed(.Syntax, bad.format()) }
+            w.key("timeline")
+            write_timeline(timeline, mut w)
         },
     }
     w.end_object()
