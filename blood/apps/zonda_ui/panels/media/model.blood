@@ -1,0 +1,792 @@
+/// Pure Smart Media sidebar view model, input validation, key allocation, and wire codecs.
+/// Ported from `crates/zonda-ui/src/media.rs` and the daemon media wire protocol.
+///
+/// Kept strictly free of UI, renderer, engine, and daemon imports (ADR-0001 layer firewall).
+namespace zonda_ui.panels.media
+
+/// Localized storage badge classification for a `zonda.doc.SmartMedia` asset.
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaStorageBadge {
+    Copied
+    Reflinked
+    Linked
+}
+
+/// Maps a `MediaStorage` mode into its corresponding sidebar badge.
+pub fn MediaStorageBadge.from_storage(storage: zonda.doc.MediaStorage) -> MediaStorageBadge {
+    match storage {
+        .CopiedAsset => .Copied
+        .ReflinkedAsset => .Reflinked
+        .PathReference => .Linked
+    }
+}
+
+/// Returns the Fluent `.ftl` key for this storage badge's localized label.
+pub fn MediaStorageBadge.label_key(b: MediaStorageBadge) -> str {
+    match b {
+        .Copied => "media-storage-copied"
+        .Reflinked => "media-storage-reflinked"
+        .Linked => "media-storage-linked"
+    }
+}
+
+/// Returns the Fluent `.ftl` key for a `MediaKind` label (`Image` / `Video` / `Audio` / `Font`).
+pub fn media_kind_label_key(kind: zonda.doc.MediaKind) -> str {
+    match kind {
+        .Image => "media-kind-image"
+        .Video => "media-kind-video"
+        .Audio => "media-kind-audio"
+        .Font => "media-kind-font"
+    }
+}
+
+/// Returns the Fluent `.ftl` key describing a `MissingMediaReason`.
+pub fn missing_media_reason_key(reason: zonda.doc.MissingMediaReason) -> str {
+    match reason {
+        .NotFound => "media-missing-reason-not-found"
+        .UnsafePath => "media-missing-reason-unsafe-path"
+        .NotAFile => "media-missing-reason-not-a-file"
+        .Unreadable => "media-missing-reason-unreadable"
+    }
+}
+
+/// Returns the Fluent `.ftl` keys of the badge and tooltip for an imported font that text does not
+/// use first, if it does not.
+pub fn font_problem_keys(usage: zonda.doc.FontUsage) -> Option<(str, str)> {
+    match usage {
+        .Used => .None
+        .Shadowed => .Some(("media-font-shadowed-badge", "media-font-shadowed-tooltip"))
+        .NotLoaded => .Some(("media-font-not-loaded-badge", "media-font-not-loaded-tooltip"))
+    }
+}
+
+/// Read-only view model for a single Project Smart Media entry in the Left Sidebar.
+@derive(Eq, Show)
+pub struct SmartMediaListItem {
+    pub id: str
+    pub display_name: str
+    pub kind: zonda.doc.MediaKind
+    pub storage: zonda.doc.MediaStorage
+    pub storage_badge: MediaStorageBadge
+    pub asset_path: str
+    pub size_bytes: u64
+    pub width: u32
+    pub height: u32
+    pub missing_reason: Option<zonda.doc.MissingMediaReason> = .None
+}
+
+/// Last path component as Rust's `Path::file_name` resolves it (ignoring trailing `/` and `.`).
+pub fn path_file_name(path: str) -> Option<str> {
+    let scan = path.len()
+    loop {
+        while scan > 0 && path.byte(scan - 1) == '/' { scan -= 1 }
+        if scan == 0 { return .None }
+        let seg_end = scan
+        while scan > 0 && path.byte(scan - 1) != '/' { scan -= 1 }
+        let seg = "${path[scan..seg_end]}"
+        if seg == "." { continue }
+        if seg == ".." { return .None }
+        return .Some(move seg)
+    }
+}
+
+/// Projects all Smart Media records in `project` into deterministic sorted-id `SmartMediaListItem`
+/// entries joined with any active `MissingMedia` diagnostics.
+pub fn list_project_smart_media(
+    project: zonda.doc.Project,
+    missing_media: [zonda.doc.MissingMedia],
+) -> Vec<SmartMediaListItem> {
+    let missing_by_id: Map<str, zonda.doc.MissingMediaReason> = Map.new()
+    for m in missing_media {
+        missing_by_id.insert(m.media_id.clone(), m.reason)
+    }
+
+    let keys = zonda.doc.sorted_keys(project.media)
+    let items: Vec<SmartMediaListItem> = Vec.with_capacity(keys.len())
+    for id in keys {
+        let .Some(media) = project.media.get_view(id) else { continue }
+        let display_name = match path_file_name(media.asset_path) {
+            .Some(name) if !name.is_empty() => name
+            _ => id.clone()
+        }
+        let missing_reason = missing_by_id.get_cloned(id)
+        items.push(SmartMediaListItem {
+            id: id.clone()
+            display_name
+            kind: media.kind
+            storage: media.storage
+            storage_badge: MediaStorageBadge.from_storage(media.storage)
+            asset_path: media.asset_path.clone()
+            size_bytes: media.size_bytes
+            width: media.width
+            height: media.height
+            missing_reason
+        })
+    }
+    items
+}
+
+/// Counts external path-referenced (`MediaStorage.PathReference`) Smart Media records in `project`.
+pub fn count_linked_media(project: zonda.doc.Project) -> u64 {
+    let n: u64 = 0
+    for key in zonda.doc.sorted_keys(project.media) {
+        if project.media.get_view(key) is .Some(m) && m.storage == .PathReference {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn format_one_decimal(value: f64) -> str {
+    let tenths = (value * 10.0).round().to_u64()
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "$whole.$frac"
+}
+
+/// Formats a byte size into a concise human-readable unit string (`B`, `KB`, `MB`, `GB`).
+pub fn format_media_size(size_bytes: u64) -> str {
+    let kib: u64 = 1024
+    let mib: u64 = 1024 * 1024
+    let gib: u64 = 1024 * 1024 * 1024
+    if size_bytes < kib {
+        "$size_bytes B"
+    } else if size_bytes < mib {
+        "${format_one_decimal(size_bytes.to_f64() / kib.to_f64())} KB"
+    } else if size_bytes < gib {
+        "${format_one_decimal(size_bytes.to_f64() / mib.to_f64())} MB"
+    } else {
+        "${format_one_decimal(size_bytes.to_f64() / gib.to_f64())} GB"
+    }
+}
+
+/// Formats a Smart Media asset path for sidebar display.
+///
+/// Project-relative `assets/...` paths render verbatim. External `PathReference` paths strip
+/// ephemeral machine/temp directory prefixes in headless mode so snapshot goldens remain
+/// pixel-deterministic across runs.
+pub fn display_media_path(raw: str, storage: zonda.doc.MediaStorage, headless: bool) -> str {
+    match storage {
+        .CopiedAsset | .ReflinkedAsset => raw.clone()
+        .PathReference => {
+            if headless {
+                let file_name = match path_file_name(raw) {
+                    .Some(name) if !name.is_empty() => name
+                    _ => raw.clone()
+                }
+                "…/$file_name"
+            } else {
+                raw.clone()
+            }
+        }
+    }
+}
+
+priv fn is_ascii_key_char(cp: u32) -> bool {
+    (cp >= 48u32 && cp <= 57u32)
+        || (cp >= 65u32 && cp <= 90u32)
+        || (cp >= 97u32 && cp <= 122u32)
+        || cp == 45u32
+        || cp == 95u32
+        || cp == 46u32
+}
+
+/// Sanitizes a media identifier segment for stable UI element keys.
+pub fn sanitize_media_key_segment(raw: str) -> str {
+    let out = ""
+    for cp in raw.chars() {
+        if is_ascii_key_char(cp) {
+            out.push_scalar(cp)
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+/// Returns the stable UI element key for a Smart Media list row.
+pub fn media_item_element_key(media_id: str) -> str {
+    "media-item-${sanitize_media_key_segment(media_id)}"
+}
+
+/// Returns the stable UI element key for a Smart Media row's storage badge.
+pub fn media_storage_badge_key(media_id: str) -> str {
+    "media-storage-badge-${sanitize_media_key_segment(media_id)}"
+}
+
+/// Returns the stable UI element key for a Smart Media row's missing indicator badge.
+pub fn media_missing_badge_key(media_id: str) -> str {
+    "media-missing-badge-${sanitize_media_key_segment(media_id)}"
+}
+
+/// Deduplicated, sanitized UI element keys allocated for a single Smart Media row.
+@derive(Eq, Show)
+pub struct MediaRowKeys {
+    pub item: str
+    pub row_top: str
+    pub row_meta: str
+    pub name: str
+    pub storage_badge: str
+    pub missing_badge: str
+    pub font_badge: str
+    pub path: str
+}
+
+/// Allocates deterministic, collision-free UI element keys across all rendered Smart Media items.
+///
+/// Distinct `SmartMedia.id` values that sanitize to the same base segment (for example `"cam-1"`
+/// and `"cam:1"`) receive a unique `-{n}` suffix applied consistently across the card, badges,
+/// and inner rows.
+pub fn allocate_media_row_keys(items: [SmartMediaListItem]) -> Vec<MediaRowKeys> {
+    let used: Map<str, bool> = Map.new()
+    let out: Vec<MediaRowKeys> = Vec.with_capacity(items.len)
+    for item in items {
+        let base = sanitize_media_key_segment(item.id)
+        let seg = if !used.contains(base) {
+            used.insert(base.clone(), true)
+            base
+        } else {
+            let suffix: u64 = 2
+            loop {
+                let candidate = "$base-$suffix"
+                if !used.contains(candidate) {
+                    used.insert(candidate.clone(), true)
+                    break candidate
+                }
+                suffix = zonda.client.saturating_add_u64(suffix, 1)
+            }
+        }
+        out.push(MediaRowKeys {
+            item: media_item_element_key(seg)
+            row_top: "media-row-top-$seg"
+            row_meta: "media-row-meta-$seg"
+            name: "media-name-$seg"
+            storage_badge: media_storage_badge_key(seg)
+            missing_badge: media_missing_badge_key(seg)
+            font_badge: "media-font-badge-$seg"
+            path: "media-path-$seg"
+        })
+    }
+    out
+}
+
+/// Client-side validation error for Smart Media import and relink path inputs.
+@derive(Copy, Eq, Hash, Show)
+pub enum MediaInputError {
+    EmptyPath
+    ContainsNul
+    NotAbsolute
+    PathTraversal
+}
+
+/// Returns the Fluent `.ftl` key for this validation error.
+pub fn MediaInputError.label_key(err: MediaInputError) -> str {
+    match err {
+        .EmptyPath => "media-err-empty-path"
+        .ContainsNul => "media-err-nul-byte"
+        .NotAbsolute => "media-err-not-absolute"
+        .PathTraversal => "media-err-path-traversal"
+    }
+}
+
+/// Trims Unicode `White_Space` scalars like Rust's `str::trim`.
+pub fn trim_unicode(s: str) -> str {
+    let n = s.len()
+    let start: u64 = n
+    let end: u64 = 0
+    let seen = false
+    let at: u64 = 0
+    while at < n {
+        let d = std.text.decode_char(s, at)
+        if !zonda.doc.is_unicode_whitespace(d.c) {
+            if !seen {
+                start = at
+                seen = true
+            }
+            end = at + d.len
+        }
+        at += d.len
+    }
+    if !seen { return "" }
+    "${s[start..end]}"
+}
+
+priv fn contains_nul_byte(raw: str) -> bool {
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn has_parent_dir_component(path: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && path.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && path.byte(i) != '/' { i += 1 }
+        if "${path[start..i]}" == ".." { return true }
+    }
+    false
+}
+
+/// Validates a user-entered absolute path for Smart Media Import or Relink without panicking.
+pub fn validate_media_input_path(raw: str) -> Result<str, MediaInputError> {
+    if contains_nul_byte(raw) {
+        return .Err(.ContainsNul)
+    }
+    let trimmed = trim_unicode(raw)
+    if trimmed.is_empty() {
+        return .Err(.EmptyPath)
+    }
+    if !trimmed.starts_with("/") {
+        return .Err(.NotAbsolute)
+    }
+    if has_parent_dir_component(trimmed) {
+        return .Err(.PathTraversal)
+    }
+    .Ok(move trimmed)
+}
+
+/// Pure transient state for the Left Sidebar Smart Media panel.
+@derive(Eq, Show)
+pub struct SmartMediaPanelState {
+    priv notice: Option<str> = .None
+    priv error: Option<str> = .None
+    priv busy: bool = false
+}
+
+pub fn SmartMediaPanelState.new() -> SmartMediaPanelState { SmartMediaPanelState {} }
+
+pub fn SmartMediaPanelState.notice(s: SmartMediaPanelState) -> Option<str> { s.notice.clone() }
+
+pub fn SmartMediaPanelState.set_notice(mut s: SmartMediaPanelState, notice: Option<str>) {
+    s.notice = notice.clone()
+}
+
+pub fn SmartMediaPanelState.error(s: SmartMediaPanelState) -> Option<str> { s.error.clone() }
+
+pub fn SmartMediaPanelState.set_error(mut s: SmartMediaPanelState, error: Option<str>) {
+    s.error = error.clone()
+}
+
+pub fn SmartMediaPanelState.busy(s: SmartMediaPanelState) -> bool { s.busy }
+
+pub fn SmartMediaPanelState.set_busy(mut s: SmartMediaPanelState, busy: bool) {
+    s.busy = busy
+}
+
+pub fn SmartMediaPanelState.reset(mut s: SmartMediaPanelState) {
+    s.notice = .None
+    s.error = .None
+    s.busy = false
+}
+
+// --- Wire request builders and JSON response decoders ---
+
+priv fn json_str(value: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(value.len() + 2)
+    std.json.push_str(mut b, value)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Builds JSON payload for `POST /v1/projects/media/import`.
+pub fn build_import_media_body(
+    project_dir: str,
+    source_path: str,
+    media_id: Option<str> = .None,
+    asset_file_name: Option<str> = .None,
+    is_ai_generated: bool = false,
+) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    zonda.client.validate_no_traversal(source_path)?
+    if !source_path.starts_with("/") {
+        fail zonda.client.ClientError.PathTraversal { path: source_path.clone() }
+    }
+    let parts: Vec<str> = [
+        "\"project_dir\":${json_str(project_dir)}"
+        "\"source_path\":${json_str(source_path)}"
+        "\"is_ai_generated\":${if is_ai_generated { "true" } else { "false" }}"
+    ]
+    if media_id is .Some(id) { parts.push("\"media_id\":${json_str(id)}") }
+    if asset_file_name is .Some(name) { parts.push("\"asset_file_name\":${json_str(name)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Builds JSON payload for `POST /v1/projects/media/relink`.
+pub fn build_relink_media_body(
+    project_dir: str,
+    media_id: Option<str>,
+    candidate_path: Option<str>,
+    search_dir: Option<str>,
+    require_checksum_match: bool,
+) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    if candidate_path is .Some(cand) {
+        zonda.client.validate_no_traversal(cand)?
+        if !cand.starts_with("/") {
+            fail zonda.client.ClientError.PathTraversal { path: cand.clone() }
+        }
+    }
+    if search_dir is .Some(dir) {
+        zonda.client.validate_no_traversal(dir)?
+        if !dir.starts_with("/") {
+            fail zonda.client.ClientError.PathTraversal { path: dir.clone() }
+        }
+    }
+    let parts: Vec<str> = [
+        "\"project_dir\":${json_str(project_dir)}"
+        "\"require_checksum_match\":${if require_checksum_match { "true" } else { "false" }}"
+    ]
+    if media_id is .Some(id) { parts.push("\"media_id\":${json_str(id)}") }
+    if candidate_path is .Some(cand) { parts.push("\"candidate_path\":${json_str(cand)}") }
+    if search_dir is .Some(dir) { parts.push("\"search_dir\":${json_str(dir)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Builds JSON payload for `POST /v1/projects/media/consolidate`.
+pub fn build_consolidate_media_body(
+    project_dir: str,
+    media_ids: [str],
+) -> str fails { zonda.client.ClientError } {
+    zonda.client.validate_no_traversal(project_dir)?
+    let encoded_ids: Vec<str> = [json_str(id) for id in media_ids]
+    "{\"project_dir\":${json_str(project_dir)},\"media_ids\":[${std.text.join(encoded_ids, ",")}]}"
+}
+
+priv fn parse_media_kind_str(raw: str) -> Option<zonda.doc.MediaKind> {
+    match raw {
+        "image" => .Some(.Image)
+        "video" => .Some(.Video)
+        "audio" => .Some(.Audio)
+        "font" => .Some(.Font)
+        _ => .None
+    }
+}
+
+priv fn parse_media_storage_str(raw: str) -> Option<zonda.doc.MediaStorage> {
+    match raw {
+        "copied_asset" => .Some(.CopiedAsset)
+        "reflinked_asset" => .Some(.ReflinkedAsset)
+        "path_reference" => .Some(.PathReference)
+        _ => .None
+    }
+}
+
+priv fn parse_missing_reason_str(raw: str) -> Option<zonda.doc.MissingMediaReason> {
+    match raw {
+        "not_found" => .Some(.NotFound)
+        "unsafe_path" => .Some(.UnsafePath)
+        "not_a_file" => .Some(.NotAFile)
+        "unreadable" => .Some(.Unreadable)
+        _ => .None
+    }
+}
+
+priv fn parse_font_usage_str(raw: str) -> Option<zonda.doc.FontUsage> {
+    match raw {
+        "used" => .Some(.Used)
+        "shadowed" => .Some(.Shadowed)
+        "not_loaded" => .Some(.NotLoaded)
+        _ => .None
+    }
+}
+
+priv fn decode_missing_media_elem(cur: std.json.Cursor) -> Option<zonda.doc.MissingMedia> fails { std.json.Bad } {
+    if !(cur.kind()? is .Object) { return .None }
+    let iter = cur
+    let media_id: Option<str> = .None
+    let kind: Option<zonda.doc.MediaKind> = .None
+    let storage: Option<zonda.doc.MediaStorage> = .None
+    let expected_path: Option<str> = .None
+    let last_known_sha256: Option<str> = .None
+    let last_known_size_bytes: Option<u64> = .None
+    let reason: Option<zonda.doc.MissingMediaReason> = .None
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("media_id") { media_id = .Some(f.value.as_str()?) }
+        else if f.key_eq("kind") { kind = parse_media_kind_str(f.value.as_str()?) }
+        else if f.key_eq("storage") { storage = parse_media_storage_str(f.value.as_str()?) }
+        else if f.key_eq("expected_path") { expected_path = .Some(f.value.as_str()?) }
+        else if f.key_eq("last_known_sha256") { last_known_sha256 = .Some(f.value.as_str()?) }
+        else if f.key_eq("last_known_size_bytes") { last_known_size_bytes = .Some(f.value.as_u64()?) }
+        else if f.key_eq("reason") { reason = parse_missing_reason_str(f.value.as_str()?) }
+        else { let _ = f.value.raw()? }
+    }
+    let .Some(mid) = media_id else { return .None }
+    let .Some(k) = kind else { return .None }
+    let .Some(st) = storage else { return .None }
+    let .Some(ep) = expected_path else { return .None }
+    let .Some(sha) = last_known_sha256 else { return .None }
+    let .Some(sz) = last_known_size_bytes else { return .None }
+    let .Some(r) = reason else { return .None }
+    .Some(zonda.doc.MissingMedia {
+        media_id: move mid
+        kind: k
+        storage: st
+        expected_path: move ep
+        last_known_sha256: move sha
+        last_known_size_bytes: sz
+        reason: r
+    })
+}
+
+priv fn decode_missing_media_array(cur: std.json.Cursor) -> Vec<zonda.doc.MissingMedia> fails { std.json.Bad } {
+    let out: Vec<zonda.doc.MissingMedia> = []
+    if !(cur.kind()? is .Array) { return out }
+    let iter = cur
+    while iter.next_elem()? is .Some(elem) {
+        if decode_missing_media_elem(elem)? is .Some(m) {
+            out.push(move m)
+        }
+    }
+    out
+}
+
+/// Decodes a `missing_media` JSON array (as stored in `Mirror.missing_media_json`).
+pub fn parse_missing_media_json(raw: str) -> Vec<zonda.doc.MissingMedia> {
+    if raw.trim().is_empty() { return [] }
+    let parsed = try decode_missing_media_array(std.json.Cursor.new(raw))
+    match move parsed {
+        .Ok(items) => move items
+        .Err(_) => []
+    }
+}
+
+/// Decoded response from `POST /v1/projects/media/import`.
+@derive(Eq, Show)
+pub struct ImportMediaReply {
+    pub project_dir: str
+    pub media_id: str
+    pub media_asset_path: str
+    pub media_sha256: str
+    pub media_kind: zonda.doc.MediaKind
+    pub missing_media_count: u64
+    pub revision: u64
+    pub font_family: Option<str> = .None
+    pub font_usage: Option<zonda.doc.FontUsage> = .None
+    pub font_replaces: Vec<str> = []
+}
+
+/// Decodes `POST /v1/projects/media/import` response JSON.
+pub fn decode_import_media_reply(raw: str) -> ImportMediaReply fails { zonda.client.ClientError } {
+    let parsed = try decode_import_media_inner(std.json.Cursor.new(raw))
+    match move parsed {
+        .Ok(.Some(reply)) => move reply
+        _ => fail zonda.client.ClientError.MalformedJson { detail: "invalid import media response" }
+    }
+}
+
+priv fn decode_import_media_inner(cur: std.json.Cursor) -> Option<ImportMediaReply> fails { std.json.Bad } {
+    let iter = cur
+    let project_dir: Option<str> = .None
+    let media_id: Option<str> = .None
+    let media_asset_path: Option<str> = .None
+    let media_sha256: Option<str> = .None
+    let media_kind: Option<zonda.doc.MediaKind> = .None
+    let missing_media_count: u64 = 0
+    let revision: u64 = 0
+    let font_family: Option<str> = .None
+    let font_usage: Option<zonda.doc.FontUsage> = .None
+    let font_replaces: Vec<str> = []
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") { project_dir = .Some(f.value.as_str()?) }
+        else if f.key_eq("revision") { revision = f.value.as_u64()? }
+        else if f.key_eq("missing_media") {
+            let arr = f.value
+            let n: u64 = 0
+            while arr.next_elem()? is .Some(_) { n += 1 }
+            missing_media_count = n
+        } else if f.key_eq("media") {
+            let m = f.value
+            while m.next_field()? is .Some(mf) {
+                if mf.key_eq("id") { media_id = .Some(mf.value.as_str()?) }
+                else if mf.key_eq("asset_path") { media_asset_path = .Some(mf.value.as_str()?) }
+                else if mf.key_eq("sha256") { media_sha256 = .Some(mf.value.as_str()?) }
+                else if mf.key_eq("kind") { media_kind = parse_media_kind_str(mf.value.as_str()?) }
+                else { let _ = mf.value.raw()? }
+            }
+        } else if f.key_eq("font_family") {
+            if !(f.value.kind()? is .Null) { font_family = .Some(f.value.as_str()?) }
+            else { let _ = f.value.raw()? }
+        } else if f.key_eq("font_usage") {
+            if !(f.value.kind()? is .Null) { font_usage = parse_font_usage_str(f.value.as_str()?) }
+            else { let _ = f.value.raw()? }
+        } else if f.key_eq("font_replaces") {
+            if f.value.kind()? is .Array {
+                let arr = f.value
+                while arr.next_elem()? is .Some(e) {
+                    font_replaces.push(e.as_str()?)
+                }
+            } else {
+                let _ = f.value.raw()?
+            }
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    let .Some(pd) = project_dir else { return .None }
+    let .Some(mid) = media_id else { return .None }
+    let .Some(mp) = media_asset_path else { return .None }
+    let .Some(msha) = media_sha256 else { return .None }
+    let .Some(mk) = media_kind else { return .None }
+    .Some(ImportMediaReply {
+        project_dir: move pd
+        media_id: move mid
+        media_asset_path: move mp
+        media_sha256: move msha
+        media_kind: mk
+        missing_media_count
+        revision
+        font_family
+        font_usage
+        font_replaces
+    })
+}
+
+/// Decoded response from `POST /v1/projects/media/relink`.
+@derive(Eq, Show)
+pub struct RelinkMediaReply {
+    pub project_dir: str
+    pub relinked_count: u64
+    pub remaining_missing_count: u64
+    pub revision: u64
+}
+
+/// Decodes `POST /v1/projects/media/relink` response JSON.
+pub fn decode_relink_media_reply(raw: str) -> RelinkMediaReply fails { zonda.client.ClientError } {
+    let parsed = try decode_relink_media_inner(std.json.Cursor.new(raw))
+    match move parsed {
+        .Ok(.Some(reply)) => move reply
+        _ => fail zonda.client.ClientError.MalformedJson { detail: "invalid relink media response" }
+    }
+}
+
+priv fn decode_relink_media_inner(cur: std.json.Cursor) -> Option<RelinkMediaReply> fails { std.json.Bad } {
+    let iter = cur
+    let project_dir: Option<str> = .None
+    let relinked_count: u64 = 0
+    let remaining_missing_count: u64 = 0
+    let revision: u64 = 0
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") { project_dir = .Some(f.value.as_str()?) }
+        else if f.key_eq("revision") { revision = f.value.as_u64()? }
+        else if f.key_eq("relinked") {
+            let arr = f.value
+            let n: u64 = 0
+            while arr.next_elem()? is .Some(_) { n += 1 }
+            relinked_count = n
+        } else if f.key_eq("missing_media") {
+            let arr = f.value
+            let n: u64 = 0
+            while arr.next_elem()? is .Some(_) { n += 1 }
+            remaining_missing_count = n
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    let .Some(pd) = project_dir else { return .None }
+    .Some(RelinkMediaReply { project_dir: move pd, relinked_count, remaining_missing_count, revision })
+}
+
+/// Decoded response from `POST /v1/projects/media/consolidate`.
+@derive(Eq, Show)
+pub struct ConsolidateMediaReply {
+    pub project_dir: str
+    pub consolidated_count: u64
+    pub already_local_count: u64
+    pub revision: u64
+}
+
+/// Decodes `POST /v1/projects/media/consolidate` response JSON.
+pub fn decode_consolidate_media_reply(raw: str) -> ConsolidateMediaReply fails { zonda.client.ClientError } {
+    let parsed = try decode_consolidate_media_inner(std.json.Cursor.new(raw))
+    match move parsed {
+        .Ok(.Some(reply)) => move reply
+        _ => fail zonda.client.ClientError.MalformedJson { detail: "invalid consolidate media response" }
+    }
+}
+
+priv fn decode_consolidate_media_inner(cur: std.json.Cursor) -> Option<ConsolidateMediaReply> fails { std.json.Bad } {
+    let iter = cur
+    let project_dir: Option<str> = .None
+    let consolidated_count: u64 = 0
+    let already_local_count: u64 = 0
+    let revision: u64 = 0
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("project_dir") { project_dir = .Some(f.value.as_str()?) }
+        else if f.key_eq("revision") { revision = f.value.as_u64()? }
+        else if f.key_eq("already_local_count") { already_local_count = f.value.as_u64()? }
+        else if f.key_eq("consolidated") {
+            let arr = f.value
+            let n: u64 = 0
+            while arr.next_elem()? is .Some(_) { n += 1 }
+            consolidated_count = n
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    let .Some(pd) = project_dir else { return .None }
+    .Some(ConsolidateMediaReply { project_dir: move pd, consolidated_count, already_local_count, revision })
+}
+
+/// Summary flags extracted from `GET /v1/plugins` for the Media panel's Generate shortcut buttons:
+/// - `has_image_gen`: at least one `image_gen` tool is registered
+/// - `has_custom_video_gen`: at least one non-built-in (`global` or `project_local`) `video_gen` tool
+///   is registered (matching `BrandPresetsCatalog::has_custom_video_gen_tool`).
+@derive(Copy, Eq, Show)
+pub struct MediaToolsFlags {
+    pub has_image_gen: bool = false
+    pub has_custom_video_gen: bool = false
+}
+
+/// Parses `GET /v1/plugins` JSON to determine whether Generate Image / Generate Video shortcuts
+/// should appear in the Smart Media sidebar panel.
+pub fn parse_media_tools_flags(raw: str) -> MediaToolsFlags {
+    let parsed = try decode_media_tools_flags(std.json.Cursor.new(raw))
+    match parsed {
+        .Ok(flags) => flags
+        .Err(_) => MediaToolsFlags {}
+    }
+}
+
+priv fn decode_media_tools_flags(cur: std.json.Cursor) -> MediaToolsFlags fails { std.json.Bad } {
+    let iter = cur
+    let out = MediaToolsFlags {}
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("media_tools") && f.value.kind()? is .Array {
+            let arr = f.value
+            while arr.next_elem()? is .Some(entry) {
+                if !(entry.kind()? is .Object) {
+                    let _ = entry.raw()?
+                    continue
+                }
+                let is_custom = false
+                let kind = ""
+                let ei = entry
+                while ei.next_field()? is .Some(ef) {
+                    if ef.key_eq("source") && ef.value.kind()? is .Str {
+                        let src = ef.value.as_str()?
+                        is_custom = src == "global" || src == "project_local"
+                    } else if ef.key_eq("tool") && ef.value.kind()? is .Object {
+                        let ti = ef.value
+                        while ti.next_field()? is .Some(tf) {
+                            if tf.key_eq("kind") && tf.value.kind()? is .Str {
+                                kind = tf.value.as_str()?
+                            } else {
+                                let _ = tf.value.raw()?
+                            }
+                        }
+                    } else {
+                        let _ = ef.value.raw()?
+                    }
+                }
+                if kind == "image_gen" { out.has_image_gen = true }
+                if kind == "video_gen" && is_custom { out.has_custom_video_gen = true }
+            }
+        } else {
+            let _ = f.value.raw()?
+        }
+    }
+    out
+}
