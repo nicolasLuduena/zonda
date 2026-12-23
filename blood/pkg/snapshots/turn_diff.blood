@@ -1,0 +1,618 @@
+namespace zonda.snapshots;
+
+/// Validates a `SnapshotId` so it is non-empty, within 64 bytes, begins with an ASCII
+/// alphanumeric character, and contains only ASCII letters, digits, `-`, or `_`.
+/// Exact port of `crates/zonda-proto/src/turn_diff.rs::validate_snapshot_id`.
+pub fn validate_snapshot_id(snapshot_id: str) -> str fails { SnapshotError } {
+    if snapshot_id.is_empty() {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id cannot be empty",
+        }
+    }
+    if snapshot_id.len() > MAX_SNAPSHOT_ID_BYTES {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id exceeds maximum length (64 bytes)",
+        }
+    }
+    if contains_nul(snapshot_id) {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id cannot contain NUL bytes",
+        }
+    }
+    if snapshot_id.contains("/") || snapshot_id.contains("\\") || snapshot_id.contains("..") {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id cannot contain path separators or traversal segments",
+        }
+    }
+    let first = snapshot_id.byte(0)
+    if !is_ascii_alnum(first) {
+        fail SnapshotError.ProtoInvalidField {
+            field: "snapshot_id",
+            reason: "snapshot_id must start with an ASCII letter or digit",
+        }
+    }
+    let i: u64 = 1
+    let n = snapshot_id.len()
+    while i < n {
+        let b = snapshot_id.byte(i)
+        if !is_ascii_alnum(b) && b != 45u8 && b != 95u8 {
+            fail SnapshotError.ProtoInvalidField {
+                field: "snapshot_id",
+                reason: "snapshot_id may contain only ASCII letters, digits, '-' and '_'",
+            }
+        }
+        i += 1
+    }
+    snapshot_id.clone()
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Sorted sets of added, modified, and removed identifiers for one domain entity kind
+/// in a `TurnDiffSummary`.
+@derive(std.Eq, std.Show)
+pub struct EntityDiffIds {
+    pub added: Vec<str>,
+    pub modified: Vec<str>,
+    pub removed: Vec<str>,
+}
+
+pub fn EntityDiffIds.empty() -> EntityDiffIds {
+    EntityDiffIds { added: [], modified: [], removed: [] }
+}
+
+pub fn EntityDiffIds.is_empty(d: EntityDiffIds) -> bool {
+    d.added.is_empty() && d.modified.is_empty() && d.removed.is_empty()
+}
+
+pub fn EntityDiffIds.total_count(d: EntityDiffIds) -> u64 {
+    let sum = d.added.len()
+    let sum2 = if d.modified.len() > std.u64.MAX - sum { std.u64.MAX } else { sum + d.modified.len() }
+    if d.removed.len() > std.u64.MAX - sum2 { std.u64.MAX } else { sum2 + d.removed.len() }
+}
+
+priv fn write_str_array(mut w: std.json.Writer, items: Vec<str>) {
+    w.begin_array()
+    for s in items {
+        w.str(s)
+    }
+    w.end_array()
+}
+
+priv fn write_entity_diff(mut w: std.json.Writer, d: EntityDiffIds) {
+    w.begin_object()
+    if !d.added.is_empty() {
+        w.key("added")
+        write_str_array(mut w, d.added)
+    }
+    if !d.modified.is_empty() {
+        w.key("modified")
+        write_str_array(mut w, d.modified)
+    }
+    if !d.removed.is_empty() {
+        w.key("removed")
+        write_str_array(mut w, d.removed)
+    }
+    w.end_object()
+}
+
+/// Deterministic structural summary of what changed between pre-turn and post-turn snapshots
+/// across Deliverables, Layers, Clips, Variables, and Copy Docs.
+@derive(std.Eq, std.Show)
+pub struct TurnDiffSummary {
+    pub deliverables: EntityDiffIds,
+    pub layers: EntityDiffIds,
+    pub clips: EntityDiffIds,
+    pub variables: EntityDiffIds,
+    pub copy_docs: EntityDiffIds,
+}
+
+pub fn TurnDiffSummary.empty() -> TurnDiffSummary {
+    TurnDiffSummary {
+        deliverables: EntityDiffIds.empty(),
+        layers: EntityDiffIds.empty(),
+        clips: EntityDiffIds.empty(),
+        variables: EntityDiffIds.empty(),
+        copy_docs: EntityDiffIds.empty(),
+    }
+}
+
+pub fn TurnDiffSummary.is_empty(s: TurnDiffSummary) -> bool {
+    s.deliverables.is_empty()
+        && s.layers.is_empty()
+        && s.clips.is_empty()
+        && s.variables.is_empty()
+        && s.copy_docs.is_empty()
+}
+
+pub fn TurnDiffSummary.total_changes(s: TurnDiffSummary) -> u64 {
+    let n = s.deliverables.total_count()
+    let n2 = sat_add(n, s.layers.total_count())
+    let n3 = sat_add(n2, s.clips.total_count())
+    let n4 = sat_add(n3, s.variables.total_count())
+    sat_add(n4, s.copy_docs.total_count())
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+/// Encodes `TurnDiffSummary` to compact JSON matching Rust's `#[serde(skip_serializing_if)]`.
+pub fn TurnDiffSummary.to_json(s: TurnDiffSummary) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !s.deliverables.is_empty() {
+        w.key("deliverables")
+        write_entity_diff(mut w, s.deliverables)
+    }
+    if !s.layers.is_empty() {
+        w.key("layers")
+        write_entity_diff(mut w, s.layers)
+    }
+    if !s.clips.is_empty() {
+        w.key("clips")
+        write_entity_diff(mut w, s.clips)
+    }
+    if !s.variables.is_empty() {
+        w.key("variables")
+        write_entity_diff(mut w, s.variables)
+    }
+    if !s.copy_docs.is_empty() {
+        w.key("copy_docs")
+        write_entity_diff(mut w, s.copy_docs)
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Links a mutating AI agent turn to its immutable pre-turn and post-turn snapshots and revision span.
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct TurnSnapshotLink {
+    pub pre_snapshot_id: str,
+    pub post_snapshot_id: str,
+    pub pre_revision: u64,
+    pub post_revision: u64,
+}
+
+/// Validates both snapshot identifiers and ensures this link represents a forward mutation.
+/// Exact port of `TurnSnapshotLink::validate`.
+pub fn TurnSnapshotLink.validate(link: TurnSnapshotLink) fails { SnapshotError } {
+    let _ = validate_snapshot_id(link.pre_snapshot_id)?
+    let _ = validate_snapshot_id(link.post_snapshot_id)?
+    if link.pre_snapshot_id == link.post_snapshot_id {
+        fail SnapshotError.ProtoInvalidField {
+            field: "post_snapshot_id",
+            reason: "pre_snapshot_id and post_snapshot_id must be distinct",
+        }
+    }
+    if link.post_revision <= link.pre_revision {
+        fail SnapshotError.ProtoInvalidField {
+            field: "post_revision",
+            reason: "post_revision must be strictly greater than pre_revision",
+        }
+    }
+}
+
+/// Canonicalizes a `std.json.DocNode` into a deterministic key-sorted compact JSON string
+/// so structural equality compares values independently of JSON formatting or key order.
+priv fn canonical_json_node(node: std.json.DocNode) -> str {
+    if node.is_object() {
+        let keys: Vec<str> = []
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            keys.push(f.key_str())
+        }
+        keys.sort()
+        let out = "{"
+        let first = true
+        for k in keys {
+            if !first { out.push(",") }
+            first = false
+            let kw = std.json.Writer.new()
+            kw.str(k)
+            out.push(kw.finish())
+            out.push(":")
+            if node.get(k) is .Some(v) {
+                out.push(canonical_json_node(v))
+            } else {
+                out.push("null")
+            }
+        }
+        out.push("}")
+        return out
+    }
+    if node.is_array() {
+        let out = "["
+        let first = true
+        let it = node.elems()
+        while it.next(node) is .Some(elem) {
+            if !first { out.push(",") }
+            first = false
+            out.push(canonical_json_node(elem))
+        }
+        out.push("]")
+        return out
+    }
+    node.encode()
+}
+
+/// Diffs two `Map<str, str>` (where values are canonical fingerprints or raw text) in sorted
+/// lexicographical key order (matching Rust's `BTreeMap` `diff_maps`).
+priv fn diff_string_maps(before: Map<str, str>, after: Map<str, str>) -> EntityDiffIds {
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    let removed: Vec<str> = []
+
+    let before_keys = sorted_keys(before)
+    for k in before_keys {
+        let .Some(bval) = before.get_view(k) else { continue }
+        match after.get_view(k) {
+            .Some(aval) => {
+                if bval != aval {
+                    modified.push(k.clone())
+                }
+            }
+            .None => removed.push(k.clone()),
+        }
+    }
+
+    let after_keys = sorted_keys(after)
+    for k in after_keys {
+        if !before.contains(k) {
+            added.push(k.clone())
+        }
+    }
+
+    EntityDiffIds { added, modified, removed }
+}
+
+priv fn collect_object_map(root: std.json.DocNode, field: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let .Some(obj) = root.get(field) else { return out }
+    if !obj.is_object() { return out }
+    let it = obj.fields()
+    while it.next(obj) is .Some(f) {
+        let k = f.key_str()
+        if obj.get(k) is .Some(v) {
+            let val_canon = canonical_json_node(v)
+            out.insert(k.clone(), val_canon)
+        }
+    }
+    out
+}
+
+/// Collects static composition layers with their variable bindings keyed by `layer_id`,
+/// encoding each layer's occurrence map `(comp_id, page_id) -> (layer, bindings)` canonically.
+/// Exact match to `turn_diff.rs::collect_layers`.
+priv fn collect_layers_map(root: std.json.DocNode) -> Map<str, str> {
+    // target_key ("comp_id\0page_id\0layer_id") -> Map<property, variable_id>
+    let bindings_by_target: Map<str, Map<str, str>> = Map.new()
+    if root.get("variable_bindings") is .Some(vbs) {
+        if vbs.is_array() {
+            let vit = vbs.elems()
+            while vit.next(vbs) is .Some(b) {
+                let comp_id = json_field_str(b, "composition_id") ?? ""
+                let page_id = json_field_str(b, "page_id") ?? ""
+                let layer_id = json_field_str(b, "layer_id") ?? ""
+                let prop = json_field_str(b, "property") ?? ""
+                let var_id = json_field_str(b, "variable_id") ?? ""
+                let tkey = "${comp_id}\u{0}${page_id}\u{0}${layer_id}"
+                let cur: Map<str, str> = match bindings_by_target.remove(tkey) {
+                    .Some(m) => m,
+                    .None => Map.new(),
+                }
+                cur.insert(prop, var_id)
+                bindings_by_target.insert(tkey, cur)
+            }
+        }
+    }
+
+    // layer_id -> Map<"comp_id\0page_id", canonical_entry>
+    let by_layer: Map<str, Map<str, str>> = Map.new()
+    if root.get("compositions") is .Some(comps) {
+        if comps.is_object() {
+            let cit = comps.fields()
+            while cit.next(comps) is .Some(cf) {
+                let comp_id = cf.key_str()
+                let .Some(comp) = comps.get(comp_id) else { continue }
+                let .Some(body) = comp.get("body") else { continue }
+                let comp_kind = json_field_str(body, "kind") ?? ""
+                if comp_kind != "static" { continue }
+                let .Some(pages) = body.get("pages") else { continue }
+                if !pages.is_array() { continue }
+                let pit = pages.elems()
+                while pit.next(pages) is .Some(page) {
+                    let page_id = json_field_str(page, "id") ?? ""
+                    let .Some(layers) = page.get("layers") else { continue }
+                    if !layers.is_array() { continue }
+                    let lit = layers.elems()
+                    while lit.next(layers) is .Some(layer) {
+                        let layer_id = json_field_str(layer, "id") ?? ""
+                        let tkey = "${comp_id}\u{0}${page_id}\u{0}${layer_id}"
+                        let b_str = match bindings_by_target.get_view(tkey) {
+                            .Some(bm) => encode_sorted_str_map(bm),
+                            .None => "{}",
+                        }
+                        let occ_val = "[${canonical_json_node(layer)},${b_str}]"
+                        let occ_key = "${comp_id}\u{0}${page_id}"
+                        let cur: Map<str, str> = match by_layer.remove(layer_id) {
+                            .Some(m) => m,
+                            .None => Map.new(),
+                        }
+                        cur.insert(occ_key, occ_val)
+                        by_layer.insert(layer_id, cur)
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Map<str, str> = Map.new()
+    for lid in by_layer.keys_view() {
+        if by_layer.get_view(lid) is .Some(occ_map) {
+            out.insert(lid.clone(), encode_sorted_str_map(occ_map))
+        }
+    }
+    out
+}
+
+priv fn encode_sorted_str_map(m: Map<str, str>) -> str {
+    let keys = sorted_keys(m)
+    let out = "{"
+    let first = true
+    for k in keys {
+        if !first { out.push(",") }
+        first = false
+        let kw = std.json.Writer.new()
+        kw.str(k)
+        out.push(kw.finish())
+        out.push(":")
+        if m.get_view(k) is .Some(v) {
+            let vw = std.json.Writer.new()
+            vw.str(v)
+            out.push(vw.finish())
+        } else {
+            out.push("null")
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Identifies surviving layers whose relative z-order on the same `(composition_id, page_id)`
+/// changed (matching `turn_diff.rs::collect_reordered_layer_ids`).
+priv fn collect_reordered_layer_ids(
+    before: std.json.DocNode,
+    after: std.json.DocNode,
+) -> Vec<str> {
+    let reordered: Set<str> = Set.new()
+    let .Some(b_comps) = before.get("compositions") else { return [] }
+    let .Some(a_comps) = after.get("compositions") else { return [] }
+    if !b_comps.is_object() || !a_comps.is_object() { return [] }
+
+    let cit = b_comps.fields()
+    while cit.next(b_comps) is .Some(cf) {
+        let comp_id = cf.key_str()
+        let .Some(b_comp) = b_comps.get(comp_id) else { continue }
+        let .Some(a_comp) = a_comps.get(comp_id) else { continue }
+        let .Some(b_body) = b_comp.get("body") else { continue }
+        let .Some(a_body) = a_comp.get("body") else { continue }
+        if (json_field_str(b_body, "kind") ?? "") != "static" { continue }
+        if (json_field_str(a_body, "kind") ?? "") != "static" { continue }
+        let .Some(b_pages) = b_body.get("pages") else { continue }
+        let .Some(a_pages) = a_body.get("pages") else { continue }
+        if !b_pages.is_array() || !a_pages.is_array() { continue }
+
+        let bpit = b_pages.elems()
+        while bpit.next(b_pages) is .Some(b_page) {
+            let pid = json_field_str(b_page, "id") ?? ""
+            // Find matching page in after_pages.
+            let found_after: Option<std.json.DocNode> = .None
+            let apit = a_pages.elems()
+            while apit.next(a_pages) is .Some(ap) {
+                if (json_field_str(ap, "id") ?? "") == pid {
+                    found_after = .Some(ap)
+                    break
+                }
+            }
+            let .Some(a_page) = found_after else { continue }
+            let .Some(b_layers) = b_page.get("layers") else { continue }
+            let .Some(a_layers) = a_page.get("layers") else { continue }
+            if !b_layers.is_array() || !a_layers.is_array() { continue }
+
+            let b_ids_list: Vec<str> = []
+            let b_ids_set: Set<str> = Set.new()
+            let blit = b_layers.elems()
+            while blit.next(b_layers) is .Some(bl) {
+                let lid = json_field_str(bl, "id") ?? ""
+                b_ids_list.push(lid.clone())
+                let _ = b_ids_set.insert(lid)
+            }
+
+            let a_ids_list: Vec<str> = []
+            let a_ids_set: Set<str> = Set.new()
+            let alit = a_layers.elems()
+            while alit.next(a_layers) is .Some(al) {
+                let lid = json_field_str(al, "id") ?? ""
+                a_ids_list.push(lid.clone())
+                let _ = a_ids_set.insert(lid)
+            }
+
+            let surv_b: Vec<str> = []
+            for lid in b_ids_list {
+                if a_ids_set.contains(lid) { surv_b.push(lid.clone()) }
+            }
+            let surv_a: Vec<str> = []
+            for lid in a_ids_list {
+                if b_ids_set.contains(lid) { surv_a.push(lid.clone()) }
+            }
+
+            let n = if surv_b.len() < surv_a.len() { surv_b.len() } else { surv_a.len() }
+            let i: u64 = 0
+            while i < n {
+                if surv_b[i] != surv_a[i] {
+                    let _ = reordered.insert(surv_b[i].clone())
+                    let _ = reordered.insert(surv_a[i].clone())
+                }
+                i += 1
+            }
+        }
+    }
+
+    let out: Vec<str> = []
+    for item in reordered.items_view() {
+        out.push(item.clone())
+    }
+    out.sort()
+    out
+}
+
+/// Collects timeline and audio clips keyed by `clip_id` (matching `turn_diff.rs::collect_clips`).
+priv fn collect_clips_map(root: std.json.DocNode) -> Map<str, str> {
+    let by_clip: Map<str, Map<str, str>> = Map.new()
+
+    if root.get("compositions") is .Some(comps) {
+        if comps.is_object() {
+            let cit = comps.fields()
+            while cit.next(comps) is .Some(cf) {
+                let comp_id = cf.key_str()
+                let .Some(comp) = comps.get(comp_id) else { continue }
+                let .Some(body) = comp.get("body") else { continue }
+                if (json_field_str(body, "kind") ?? "") != "timed" { continue }
+                let .Some(timeline) = body.get("timeline") else { continue }
+                let .Some(tracks) = timeline.get("tracks") else { continue }
+                if !tracks.is_array() { continue }
+                let tit = tracks.elems()
+                while tit.next(tracks) is .Some(track) {
+                    let track_id = json_field_str(track, "id") ?? ""
+                    let .Some(clips) = track.get("clips") else { continue }
+                    if !clips.is_array() { continue }
+                    let clit = clips.elems()
+                    while clit.next(clips) is .Some(clip) {
+                        let clip_id = json_field_str(clip, "id") ?? ""
+                        let occ_key = "${comp_id}\u{0}${track_id}"
+                        let occ_val = "T:${canonical_json_node(clip)}"
+                        let cur: Map<str, str> = match by_clip.remove(clip_id) {
+                            .Some(m) => m,
+                            .None => Map.new(),
+                        }
+                        cur.insert(occ_key, occ_val)
+                        by_clip.insert(clip_id, cur)
+                    }
+                }
+            }
+        }
+    }
+
+    if root.get("audio_tracks") is .Some(atracks_map) {
+        if atracks_map.is_object() {
+            let ait = atracks_map.fields()
+            while ait.next(atracks_map) is .Some(af) {
+                let comp_id = af.key_str()
+                let .Some(tracks) = atracks_map.get(comp_id) else { continue }
+                if !tracks.is_array() { continue }
+                let tit = tracks.elems()
+                while tit.next(tracks) is .Some(track) {
+                    let track_id = json_field_str(track, "id") ?? ""
+                    let .Some(clips) = track.get("clips") else { continue }
+                    if !clips.is_array() { continue }
+                    let clit = clips.elems()
+                    while clit.next(clips) is .Some(clip) {
+                        let clip_id = json_field_str(clip, "id") ?? ""
+                        let occ_key = "${comp_id}\u{0}${track_id}"
+                        let occ_val = "A:${canonical_json_node(clip)}"
+                        let cur: Map<str, str> = match by_clip.remove(clip_id) {
+                            .Some(m) => m,
+                            .None => Map.new(),
+                        }
+                        cur.insert(occ_key, occ_val)
+                        by_clip.insert(clip_id, cur)
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Map<str, str> = Map.new()
+    for cid in by_clip.keys_view() {
+        if by_clip.get_view(cid) is .Some(occ_map) {
+            out.insert(cid.clone(), encode_sorted_str_map(occ_map))
+        }
+    }
+    out
+}
+
+/// Computes a deterministic `TurnDiffSummary` comparing `(before_project_json, before_copy_docs)`
+/// against `(after_project_json, after_copy_docs)` across Deliverables, Layers (including variable
+/// binding edits and z-order reordering), timed/audio Clips, Variables, and Copy Docs.
+/// Exact port of `crates/zonda-proto/src/turn_diff.rs::compute_turn_diff_summary`.
+pub fn compute_turn_diff_summary_json(
+    before_project_json: str,
+    before_copy_docs: Map<str, str>,
+    after_project_json: str,
+    after_copy_docs: Map<str, str>,
+) -> TurnDiffSummary fails { SnapshotError } {
+    let b_bytes: [u8] = before_project_json
+    let a_bytes: [u8] = after_project_json
+    let b_doc = try {
+        std.json.Doc.parse_bytes(b_bytes)?
+    } catch {
+        b => fail SnapshotError.MalformedJson { detail: b.format() }
+    }
+    let a_doc = try {
+        std.json.Doc.parse_bytes(a_bytes)?
+    } catch {
+        b => fail SnapshotError.MalformedJson { detail: b.format() }
+    }
+    let before = b_doc.root()
+    let after = a_doc.root()
+
+    let deliverables = diff_string_maps(
+        collect_object_map(before, "deliverables"),
+        collect_object_map(after, "deliverables"),
+    )
+    let layers = diff_string_maps(
+        collect_layers_map(before),
+        collect_layers_map(after),
+    )
+    let reordered = collect_reordered_layer_ids(before, after)
+    if !reordered.is_empty() {
+        let merged: Set<str> = Set.new()
+        for m in layers.modified {
+            let _ = merged.insert(m.clone())
+        }
+        for r in reordered {
+            let _ = merged.insert(r.clone())
+        }
+        let sorted_mod: Vec<str> = []
+        for item in merged.items_view() {
+            sorted_mod.push(item.clone())
+        }
+        sorted_mod.sort()
+        layers.modified = sorted_mod
+    }
+    let clips = diff_string_maps(
+        collect_clips_map(before),
+        collect_clips_map(after),
+    )
+    let variables = diff_string_maps(
+        collect_object_map(before, "variables"),
+        collect_object_map(after, "variables"),
+    )
+    let copy_docs = diff_string_maps(before_copy_docs, after_copy_docs)
+
+    TurnDiffSummary {
+        deliverables,
+        layers,
+        clips,
+        variables,
+        copy_docs,
+    }
+}

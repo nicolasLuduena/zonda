@@ -1,0 +1,1678 @@
+namespace zonda.snapshots;
+
+/// Exact DDL from `crates/zonda-engine/src/snapshots.rs` (lines 1156-1193) so `sqlite_schema`
+/// matches Rust byte-for-byte in the comparison harness.
+priv const INIT_SCHEMA_SQL: str = "CREATE TABLE history_meta (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    value TEXT NOT NULL
+                ) STRICT;
+
+                CREATE TABLE snapshots (
+                    seq INTEGER PRIMARY KEY NOT NULL,
+                    snapshot_id TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('named', 'auto')),
+                    created_at TEXT NOT NULL,
+                    revision INTEGER NOT NULL CHECK (revision >= 0),
+                    compression TEXT NOT NULL CHECK (compression = 'gzip'),
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes > 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL
+                ) STRICT;
+
+                CREATE TABLE snapshot_copy_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes >= 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, rel_path)
+                ) STRICT;
+
+                CREATE TABLE snapshot_transcript_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    transcript_id TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes > 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, transcript_id)
+                ) STRICT;";
+
+/// Exact upgrade DDL from `crates/zonda-engine/src/snapshots.rs` (lines 1216-1234).
+priv const UPGRADE_TABLES_SQL: str = "CREATE TABLE IF NOT EXISTS snapshot_copy_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    rel_path TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes >= 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, rel_path)
+                ) STRICT;
+
+                CREATE TABLE IF NOT EXISTS snapshot_transcript_docs (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    transcript_id TEXT NOT NULL,
+                    uncompressed_bytes INTEGER NOT NULL CHECK (uncompressed_bytes > 0),
+                    compressed_bytes INTEGER NOT NULL CHECK (compressed_bytes > 0),
+                    payload_sha256 TEXT NOT NULL,
+                    payload_compressed BLOB NOT NULL,
+                    PRIMARY KEY (snapshot_id, transcript_id)
+                ) STRICT;";
+
+/// Compresses `raw` bytes using RFC 1952 gzip at level 9 (matching `flate2::Compression::best()`).
+pub fn compress_gzip(raw: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress_level(raw, 9u8)
+}
+
+/// Bounded gzip decompression enforcing `max_bytes` before full allocation (protecting against
+/// lying or adversarial gzip bombs). Matches `snapshots.rs::decompress_gzip_bounded`.
+pub fn decompress_gzip_bounded(
+    compressed: [u8],
+    max_bytes: u64,
+) -> Vec<u8> fails { SnapshotError } {
+    // Allow reading up to max_bytes + 1 so we distinguish a genuine size overflow (> max_bytes)
+    // from corrupt gzip streams, matching Rust's `GzDecoder::new(compressed).take(max_bytes + 1)`.
+    let limit = if max_bytes < std.u64.MAX { max_bytes + 1 } else { std.u64.MAX }
+    let dec = try {
+        std.compress.gzip.decompress(compressed, limit)?
+    } catch {
+        e => {
+            let msg = std.text.show(e)
+            if msg.contains("Limit") || msg.contains("TooLarge") || msg.contains("MaxOut") || msg.contains("OutputLimit") {
+                fail SnapshotError.FileTooLarge {
+                    actual: limit,
+                    max: max_bytes,
+                }
+            }
+            fail SnapshotError.CorruptSnapshot {
+                reason: "failed to decompress gzip snapshot payload",
+            }
+        }
+    }
+    if dec.len() > max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: dec.len(),
+            max: max_bytes,
+        }
+    }
+    dec
+}
+
+priv fn sorted_keys(m: Map<str, str>) -> Vec<str> {
+    let keys: Vec<str> = []
+    for k in m.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    keys
+}
+
+priv fn pad6(n: i64) -> str {
+    let digits: str = "${n}"
+    let out: str = ""
+    let need: u64 = if digits.len() >= 6 { 0 } else { 6 - digits.len() }
+    let i: u64 = 0
+    while i < need {
+        out.push("0")
+        i += 1
+    }
+    out.push(digits)
+    out
+}
+
+/// Opens a read-only `bsqlite.Database` with a busy-retry loop honoring `busy_timeout_ms`,
+/// because `bsqlite.Database.open` acquires a shared file lock immediately on open whereas
+/// SQLite defers lock acquisition until after `busy_timeout` is configured.
+priv fn open_readonly_with_busy_retry(
+    db_path: str,
+    busy_timeout_ms: i64,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let deadline: u64 = if busy_timeout_ms <= 0 {
+        0
+    } else {
+        let now = std.perf.now_ns()
+        let add = busy_timeout_ms.to_u64() * 1_000_000u64
+        if add > std.u64.MAX - now { std.u64.MAX } else { now + add }
+    }
+    let backoff_ms: i64 = 2
+    loop {
+        let res = try bsqlite.Database.open(db_path)
+        match move res {
+            .Ok(db) => {
+                if busy_timeout_ms > 0 {
+                    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(busy_timeout_ms))
+                }
+                return move db
+            }
+            .Err(e) => {
+                if e is .Busy && deadline > 0 {
+                    let now = std.perf.now_ns()
+                    if now < deadline {
+                        let rem_ms = ((deadline - now) / 1_000_000u64).to_i64()
+                        let nap_ms = if rem_ms < backoff_ms { rem_ms } else { backoff_ms }
+                        if nap_ms > 0 {
+                            std.time.sleep(std.time.millis(nap_ms))
+                        }
+                        if backoff_ms < 50 { backoff_ms = backoff_ms * 2 }
+                        continue
+                    }
+                }
+                fail map_db_error(e)
+            }
+        }
+    }
+}
+
+/// Opens a writable `bsqlite.Database` with a busy-retry loop honoring `busy_timeout_ms`.
+priv fn open_writer_with_busy_retry(
+    db_path: str,
+    busy_timeout_ms: i64,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let deadline: u64 = if busy_timeout_ms <= 0 {
+        0
+    } else {
+        let now = std.perf.now_ns()
+        let add = busy_timeout_ms.to_u64() * 1_000_000u64
+        if add > std.u64.MAX - now { std.u64.MAX } else { now + add }
+    }
+    let backoff_ms: i64 = 2
+    loop {
+        let res = try bsqlite.Database.open_writer(db_path, "")
+        match move res {
+            .Ok(db) => {
+                if busy_timeout_ms > 0 {
+                    bsqlite.Database.set_busy_timeout(mut db, std.time.millis(busy_timeout_ms))
+                }
+                return move db
+            }
+            .Err(e) => {
+                if e is .Busy && deadline > 0 {
+                    let now = std.perf.now_ns()
+                    if now < deadline {
+                        let rem_ms = ((deadline - now) / 1_000_000u64).to_i64()
+                        let nap_ms = if rem_ms < backoff_ms { rem_ms } else { backoff_ms }
+                        if nap_ms > 0 {
+                            std.time.sleep(std.time.millis(nap_ms))
+                        }
+                        if backoff_ms < 50 { backoff_ms = backoff_ms * 2 }
+                        continue
+                    }
+                }
+                fail map_db_error(e)
+            }
+        }
+    }
+}
+
+priv fn db_exec(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { SnapshotError } {
+    try {
+        let _ = db.exec(sql)?
+    } catch {
+        e => fail map_db_error(e)
+    }
+}
+
+priv fn db_exec_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { SnapshotError } {
+    try {
+        db.exec_params(sql, params)?
+    } catch {
+        e => fail map_db_error(e)
+    }
+}
+
+priv fn db_query(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { SnapshotError } {
+    try {
+        db.query(sql)?
+    } catch {
+        e => fail map_db_error(e)
+    }
+}
+
+priv fn db_query_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { SnapshotError } {
+    try {
+        db.query_params(sql, params)?
+    } catch {
+        e => fail map_db_error(e)
+    }
+}
+
+priv fn rollback_if_open(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        match (try db.exec("ROLLBACK")) {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+}
+
+priv fn scalar_i64(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { SnapshotError } {
+    let rs = db_query(mut db, sql)?
+    let .Some(cell) = rs.cell(0, 0) else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_CORRUPT, detail: "missing scalar row" }
+    }
+    let .Some(v) = cell.as_i64() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "expected integer cell" }
+    }
+    v
+}
+
+priv fn scalar_i64_params(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { SnapshotError } {
+    let rs = db_query_params(mut db, sql, params)?
+    let .Some(cell) = rs.cell(0, 0) else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_CORRUPT, detail: "missing scalar row" }
+    }
+    let .Some(v) = cell.as_i64() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "expected integer cell" }
+    }
+    v
+}
+
+priv fn table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } fails { SnapshotError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(name)]
+    let count = scalar_i64_params(
+        mut db,
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        p.view_of(),
+    )?
+    count == 1
+}
+
+priv fn validate_schema_version(mut db: bsqlite.Database) needs { std.sys.Fs } fails { SnapshotError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(META_KEY_SCHEMA_VERSION)]
+    let rs = db_query_params(
+        mut db,
+        "SELECT value FROM history_meta WHERE key = ?1",
+        p.view_of(),
+    )?
+    if rs.len() == 0 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "history.db is missing schema_version metadata",
+        }
+    }
+    let .Some(cell) = rs.cell(0, 0) else {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "history.db is missing schema_version metadata",
+        }
+    }
+    let .Some(version_str) = cell.as_str() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "schema_version is not text" }
+    }
+    let parsed_u64 = try {
+        std.num.parse_u64(version_str)?
+    } catch {
+        _ => fail SnapshotError.CorruptSnapshot {
+            reason: "history.db schema_version metadata is not a valid integer",
+        }
+    }
+    if parsed_u64 > 4_294_967_295u64 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "history.db schema_version metadata is not a valid integer",
+        }
+    }
+    let found = parsed_u64.to_u32()
+    if found != SNAPSHOT_DB_SCHEMA_VERSION {
+        fail SnapshotError.UnsupportedSnapshotDbVersion {
+            found,
+            expected: SNAPSHOT_DB_SCHEMA_VERSION,
+        }
+    }
+}
+
+priv fn validate_existing_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { SnapshotError } {
+    if !table_exists(mut db, "history_meta")? || !table_exists(mut db, "snapshots")? {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "history.db is missing required snapshot tables",
+        }
+    }
+    validate_schema_version(mut db)?
+}
+
+priv fn read_last_seq(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { SnapshotError } {
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(META_KEY_LAST_SEQ)]
+    let rs = db_query_params(
+        mut db,
+        "SELECT value FROM history_meta WHERE key = ?1",
+        p.view_of(),
+    )?
+    if rs.len() == 0 { return 0 }
+    let .Some(cell) = rs.cell(0, 0) else { return 0 }
+    let .Some(text) = cell.as_str() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "last_snapshot_seq is not text" }
+    }
+    let parsed = try {
+        std.num.parse_i64(text)?
+    } catch {
+        _ => fail SnapshotError.CorruptSnapshot {
+            reason: "history.db last_snapshot_seq metadata is not a valid integer",
+        }
+    }
+    if parsed < 0 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "history.db last_snapshot_seq cannot be negative",
+        }
+    }
+    parsed
+}
+
+priv fn open_readonly_if_exists(
+    canonical_project_dir: str,
+    busy_timeout_ms: i64,
+) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let .Some(db_path) = verified_db_path(canonical_project_dir, true)? else {
+        return .None
+    }
+    let db = open_readonly_with_busy_retry(db_path, busy_timeout_ms)?
+    errdefer bsqlite.Database.close(move db)
+    validate_existing_schema(mut db)?
+    .Some(move db)
+}
+
+priv fn open_or_init(
+    canonical_project_dir: str,
+    busy_timeout_ms: i64,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let .Some(db_path) = verified_db_path(canonical_project_dir, false)? else {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "unable to resolve history.db target path",
+        }
+    }
+    let db = open_writer_with_busy_retry(db_path, busy_timeout_ms)?
+    errdefer {
+        rollback_if_open(mut db)
+        bsqlite.Database.close(move db)
+    }
+
+    // Exact pragmas mandated by snapshots.rs and bsqlite safety report.
+    db_exec(mut db, "PRAGMA journal_mode=DELETE")?
+    db_exec(mut db, "PRAGMA synchronous=FULL")?
+    db_exec(mut db, "PRAGMA foreign_keys=ON")?
+
+    db_exec(mut db, "BEGIN IMMEDIATE")?
+    let meta_exists = table_exists(mut db, "history_meta")?
+    let snapshots_exists = table_exists(mut db, "snapshots")?
+
+    if !meta_exists && !snapshots_exists {
+        let user_table_count = scalar_i64(
+            mut db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )?
+        if user_table_count > 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "history.db contains unrecognized tables without snapshot schema",
+            }
+        }
+        db_exec(mut db, INIT_SCHEMA_SQL)?
+        let p1: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(META_KEY_SCHEMA_VERSION),
+            bsqlite.OwnedVal.text("${SNAPSHOT_DB_SCHEMA_VERSION}"),
+        ]
+        let _ = db_exec_params(mut db, "INSERT INTO history_meta (key, value) VALUES (?1, ?2)", p1.view_of())?
+        let p2: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(META_KEY_LAST_SEQ),
+            bsqlite.OwnedVal.text("0"),
+        ]
+        let _ = db_exec_params(mut db, "INSERT INTO history_meta (key, value) VALUES (?1, ?2)", p2.view_of())?
+    } else if meta_exists && snapshots_exists {
+        validate_schema_version(mut db)?
+        db_exec(mut db, UPGRADE_TABLES_SQL)?
+    } else {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "incomplete snapshot schema in history.db",
+        }
+    }
+
+    db_exec(mut db, "COMMIT")?
+    move db
+}
+
+priv fn enforce_retention_cap_in(
+    mut db: bsqlite.Database,
+    max_snapshots: u64,
+) needs { std.sys.Fs } fails { SnapshotError } {
+    let max_i64 = if max_snapshots > 9_223_372_036_854_775_807u64 {
+        9_223_372_036_854_775_807i64
+    } else {
+        max_snapshots.to_i64()
+    }
+    let total = scalar_i64(mut db, "SELECT COUNT(*) FROM snapshots")?
+    if total <= max_i64 { return }
+
+    let overflow = total - max_i64
+    let p_auto: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(overflow)]
+    let deleted_auto = db_exec_params(
+        mut db,
+        "DELETE FROM snapshots WHERE seq IN (
+            SELECT seq FROM snapshots WHERE kind = 'auto' ORDER BY seq ASC LIMIT ?1
+        )",
+        p_auto.view_of(),
+    )?
+
+    let remaining_overflow = if deleted_auto >= overflow { 0i64 } else { overflow - deleted_auto }
+    if remaining_overflow > 0 {
+        let p_any: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(remaining_overflow)]
+        let _ = db_exec_params(
+            mut db,
+            "DELETE FROM snapshots WHERE seq IN (
+                SELECT seq FROM snapshots ORDER BY seq ASC LIMIT ?1
+            )",
+            p_any.view_of(),
+        )?
+    }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str fails { SnapshotError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_CORRUPT, detail: "missing text column" }
+    }
+    let .Some(s) = cell.as_str() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "expected text column" }
+    }
+    if s.len() > MAX_METADATA_SQLITE_LENGTH_BYTES {
+        fail SnapshotError.SnapshotDb { code: SQLITE_TOOBIG, detail: "metadata text exceeds 64 KiB limit" }
+    }
+    s.clone()
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { SnapshotError } {
+    let .Some(cell) = rs.cell(row, col) else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_CORRUPT, detail: "missing integer column" }
+    }
+    let .Some(v) = cell.as_i64() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "expected integer column" }
+    }
+    v
+}
+
+priv fn parse_metadata_row(rs: bsqlite.RowSet, row: u64) -> SnapshotMetadata fails { SnapshotError } {
+    let snapshot_id = cell_str(rs, row, 0)?
+    let label = cell_str(rs, row, 1)?
+    let kind_raw = cell_str(rs, row, 2)?
+    let created_at = cell_str(rs, row, 3)?
+    let revision_i64 = cell_i64(rs, row, 4)?
+    let uncompressed_i64 = cell_i64(rs, row, 5)?
+    let compressed_i64 = cell_i64(rs, row, 6)?
+    let payload_sha256 = cell_str(rs, row, 7)?
+
+    validate_identifier(snapshot_id, "snapshot.snapshot_id")?
+    validate_snapshot_label(label)?
+    let kind = SnapshotKind.parse(kind_raw)?
+    validate_snapshot_timestamp(created_at)?
+
+    if revision_i64 < 0 {
+        fail SnapshotError.CorruptSnapshot { reason: "negative snapshot revision in history.db" }
+    }
+    if uncompressed_i64 < 0 {
+        fail SnapshotError.CorruptSnapshot { reason: "negative uncompressed_bytes in history.db" }
+    }
+    if compressed_i64 < 0 {
+        fail SnapshotError.CorruptSnapshot { reason: "negative compressed_bytes in history.db" }
+    }
+    let revision = revision_i64.to_u64()
+    let uncompressed_bytes = uncompressed_i64.to_u64()
+    let compressed_bytes = compressed_i64.to_u64()
+    if uncompressed_bytes == 0 || compressed_bytes == 0 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot byte sizes in history.db must be greater than zero",
+        }
+    }
+    if !is_valid_sha256_hex(payload_sha256) {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "invalid payload_sha256 checksum in history.db",
+        }
+    }
+
+    SnapshotMetadata {
+        snapshot_id,
+        label,
+        kind,
+        created_at,
+        revision,
+        uncompressed_bytes,
+        compressed_bytes,
+        payload_sha256,
+    }
+}
+
+priv struct EncodedEntry {
+    key: str,
+    uncomp_i64: i64,
+    comp_i64: i64,
+    sha: str,
+    compressed: Vec<u8>,
+}
+
+/// Captures and persists a compressed snapshot of `project_json`, `copy_docs`, and
+/// `transcript_docs` in `<canonical_project_dir>/.zonda/history.db` using default options.
+pub fn create_snapshot(
+    canonical_project_dir: str,
+    project_json: str,
+    copy_docs: Map<str, str>,
+    transcript_docs: Map<str, str>,
+    revision: u64,
+    label: str,
+    kind: SnapshotKind,
+    created_at: str,
+    limits: ParseLimits,
+) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    create_snapshot_with_options(
+        canonical_project_dir,
+        project_json,
+        copy_docs,
+        transcript_docs,
+        revision,
+        label,
+        kind,
+        created_at,
+        SnapshotOptions {
+            limits,
+            max_snapshots: MAX_SNAPSHOTS,
+            busy_timeout_ms: SQLITE_BUSY_TIMEOUT_MS,
+        },
+    )?
+}
+
+/// Captures and persists a compressed snapshot with configurable `SnapshotOptions`
+/// (limits, retention cap, busy timeout).
+pub fn create_snapshot_with_options(
+    canonical_project_dir: str,
+    project_json: str,
+    copy_docs: Map<str, str>,
+    transcript_docs: Map<str, str>,
+    revision: u64,
+    label: str,
+    kind: SnapshotKind,
+    created_at: str,
+    options: SnapshotOptions,
+) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    validate_snapshot_label(label)?
+    validate_snapshot_timestamp(created_at)?
+
+    let raw_bytes: [u8] = project_json
+    let (_, project_summary) = parse_and_validate_project_bytes(raw_bytes, options.limits)?
+    validate_copy_docs_consistency(project_summary, copy_docs)?
+    validate_transcript_docs_consistency(project_summary, transcript_docs, options.limits)?
+    if transcript_docs.len() > MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot transcript count exceeds maximum allowed entries",
+        }
+    }
+
+    let encoded_docs: Vec<EncodedEntry> = Vec.with_capacity(copy_docs.len())
+    for rel_path in sorted_keys(copy_docs) {
+        let .Some(content) = copy_docs.get_view(rel_path) else { continue }
+        let doc_bytes: [u8] = content
+        let doc_sha = sha256_hex(doc_bytes)
+        let doc_compressed = compress_gzip(doc_bytes)
+        if doc_compressed.is_empty() {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "compressed Copy Doc payload cannot be empty",
+            }
+        }
+        if doc_compressed.len() > MAX_COPY_DOC_BYTES + 1024 {
+            fail SnapshotError.FileTooLarge {
+                actual: doc_compressed.len(),
+                max: MAX_COPY_DOC_BYTES,
+            }
+        }
+        encoded_docs.push(EncodedEntry {
+            key: rel_path.clone(),
+            uncomp_i64: doc_bytes.len.to_i64(),
+            comp_i64: doc_compressed.len().to_i64(),
+            sha: doc_sha,
+            compressed: doc_compressed,
+        })
+    }
+
+    let encoded_transcripts: Vec<EncodedEntry> = Vec.with_capacity(transcript_docs.len())
+    for transcript_id in sorted_keys(transcript_docs) {
+        if !project_summary.transcripts.contains(transcript_id) {
+            continue
+        }
+        let .Some(rendered) = transcript_docs.get_view(transcript_id) else { continue }
+        let tr_bytes: [u8] = rendered
+        if tr_bytes.len > MAX_TRANSCRIPT_BYTES {
+            fail SnapshotError.FileTooLarge {
+                actual: tr_bytes.len,
+                max: MAX_TRANSCRIPT_BYTES,
+            }
+        }
+        let tr_sha = sha256_hex(tr_bytes)
+        let tr_compressed = compress_gzip(tr_bytes)
+        if tr_compressed.is_empty() {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "compressed transcript payload cannot be empty",
+            }
+        }
+        if tr_compressed.len() > MAX_TRANSCRIPT_BYTES + 1024 {
+            fail SnapshotError.FileTooLarge {
+                actual: tr_compressed.len(),
+                max: MAX_TRANSCRIPT_BYTES,
+            }
+        }
+        encoded_transcripts.push(EncodedEntry {
+            key: transcript_id.clone(),
+            uncomp_i64: tr_bytes.len.to_i64(),
+            comp_i64: tr_compressed.len().to_i64(),
+            sha: tr_sha,
+            compressed: tr_compressed,
+        })
+    }
+
+    if raw_bytes.len > options.limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: raw_bytes.len,
+            max: options.limits.max_bytes,
+        }
+    }
+    validate_json_depth(raw_bytes, options.limits.max_depth)?
+
+    let payload_sha256 = sha256_hex(raw_bytes)
+    let compressed = compress_gzip(raw_bytes)
+    if compressed.is_empty() {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "compressed snapshot payload cannot be empty",
+        }
+    }
+    if compressed.len() > options.limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: compressed.len(),
+            max: options.limits.max_bytes,
+        }
+    }
+
+    if revision > 9_223_372_036_854_775_807u64 {
+        fail SnapshotError.RevisionOverflow
+    }
+    let revision_i64 = revision.to_i64()
+    let uncompressed_len = raw_bytes.len
+    let compressed_len = compressed.len()
+    let uncompressed_i64 = uncompressed_len.to_i64()
+    let compressed_i64 = compressed_len.to_i64()
+
+    let db = open_or_init(canonical_project_dir, options.busy_timeout_ms)?
+    defer bsqlite.Database.close(move db)
+    errdefer rollback_if_open(mut db)
+
+    db_exec(mut db, "BEGIN IMMEDIATE")?
+
+    let meta_last_seq = read_last_seq(mut db)?
+    let table_max_seq = scalar_i64(mut db, "SELECT COALESCE(MAX(seq), 0) FROM snapshots")?
+    if table_max_seq < 0 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "negative snapshot sequence in history.db",
+        }
+    }
+    let high_seq = if meta_last_seq > table_max_seq { meta_last_seq } else { table_max_seq }
+    if high_seq == 9_223_372_036_854_775_807i64 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot sequence counter overflowed",
+        }
+    }
+    let next_seq = high_seq + 1
+    let snapshot_id = "snap-${pad6(next_seq)}"
+
+    let snap_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(next_seq),
+        bsqlite.OwnedVal.text(snapshot_id),
+        bsqlite.OwnedVal.text(label),
+        bsqlite.OwnedVal.text(kind.as_str()),
+        bsqlite.OwnedVal.text(created_at),
+        bsqlite.OwnedVal.Int(revision_i64),
+        bsqlite.OwnedVal.text(SNAPSHOT_COMPRESSION_GZIP),
+        bsqlite.OwnedVal.Int(uncompressed_i64),
+        bsqlite.OwnedVal.Int(compressed_i64),
+        bsqlite.OwnedVal.text(payload_sha256),
+        bsqlite.OwnedVal.blob(compressed.view_of()),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO snapshots (
+            seq,
+            snapshot_id,
+            label,
+            kind,
+            created_at,
+            revision,
+            compression,
+            uncompressed_bytes,
+            compressed_bytes,
+            payload_sha256,
+            payload_compressed
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        snap_params.view_of(),
+    )?
+
+    for d in encoded_docs {
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(snapshot_id),
+            bsqlite.OwnedVal.text(d.key),
+            bsqlite.OwnedVal.Int(d.uncomp_i64),
+            bsqlite.OwnedVal.Int(d.comp_i64),
+            bsqlite.OwnedVal.text(d.sha),
+            bsqlite.OwnedVal.blob(d.compressed.view_of()),
+        ]
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO snapshot_copy_docs (
+                snapshot_id,
+                rel_path,
+                uncompressed_bytes,
+                compressed_bytes,
+                payload_sha256,
+                payload_compressed
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            p.view_of(),
+        )?
+    }
+
+    for tr in encoded_transcripts {
+        let p: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(snapshot_id),
+            bsqlite.OwnedVal.text(tr.key),
+            bsqlite.OwnedVal.Int(tr.uncomp_i64),
+            bsqlite.OwnedVal.Int(tr.comp_i64),
+            bsqlite.OwnedVal.text(tr.sha),
+            bsqlite.OwnedVal.blob(tr.compressed.view_of()),
+        ]
+        let _ = db_exec_params(
+            mut db,
+            "INSERT INTO snapshot_transcript_docs (
+                snapshot_id,
+                transcript_id,
+                uncompressed_bytes,
+                compressed_bytes,
+                payload_sha256,
+                payload_compressed
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            p.view_of(),
+        )?
+    }
+
+    let meta_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(META_KEY_LAST_SEQ),
+        bsqlite.OwnedVal.text("${next_seq}"),
+    ]
+    let _ = db_exec_params(
+        mut db,
+        "INSERT INTO history_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        meta_params.view_of(),
+    )?
+
+    enforce_retention_cap_in(mut db, options.max_snapshots)?
+    db_exec(mut db, "COMMIT")?
+
+    SnapshotMetadata {
+        snapshot_id,
+        label: label.clone(),
+        kind,
+        created_at: created_at.clone(),
+        revision,
+        uncompressed_bytes: uncompressed_len,
+        compressed_bytes: compressed_len,
+        payload_sha256,
+    }
+}
+
+/// Enforces `max_snapshots` retention cap on `<canonical_project_dir>/.zonda/history.db`,
+/// evicting oldest `auto` snapshots first, then oldest remaining snapshots.
+pub fn enforce_retention_cap(
+    canonical_project_dir: str,
+    max_snapshots: u64,
+    busy_timeout_ms: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let db = open_or_init(canonical_project_dir, busy_timeout_ms)?
+    defer bsqlite.Database.close(move db)
+    errdefer rollback_if_open(mut db)
+    db_exec(mut db, "BEGIN IMMEDIATE")?
+    enforce_retention_cap_in(mut db, max_snapshots)?
+    db_exec(mut db, "COMMIT")?
+}
+
+/// Lists persisted snapshots in `.zonda/history.db`, ordered newest first (`ORDER BY seq DESC`).
+/// Returns an empty vector if `.zonda/history.db` does not yet exist without creating the file.
+pub fn list_snapshots(
+    canonical_project_dir: str,
+) -> Vec<SnapshotMetadata> needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    list_snapshots_with_timeout(canonical_project_dir, SQLITE_BUSY_TIMEOUT_MS)?
+}
+
+pub fn list_snapshots_with_timeout(
+    canonical_project_dir: str,
+    busy_timeout_ms: i64,
+) -> Vec<SnapshotMetadata> needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let maybe_db = open_readonly_if_exists(canonical_project_dir, busy_timeout_ms)?
+    let .Some(db) = move maybe_db else { return [] }
+    defer bsqlite.Database.close(move db)
+
+    let total_count = scalar_i64(mut db, "SELECT COUNT(*) FROM snapshots")?
+    if total_count < 0 || total_count.to_u64() > MAX_SNAPSHOTS {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot count in history.db exceeds maximum allowed entries",
+        }
+    }
+
+    let rs = db_query(
+        mut db,
+        "SELECT
+            snapshot_id,
+            label,
+            kind,
+            created_at,
+            revision,
+            uncompressed_bytes,
+            compressed_bytes,
+            payload_sha256
+         FROM snapshots
+         ORDER BY seq DESC",
+    )?
+
+    let results: Vec<SnapshotMetadata> = Vec.with_capacity(rs.len())
+    let r: u64 = 0
+    while r < rs.len() {
+        results.push(parse_metadata_row(rs, r)?)
+        r += 1
+    }
+    results
+}
+
+/// Fetches metadata for a single snapshot ID without decompressing its document payload.
+pub fn get_snapshot(
+    canonical_project_dir: str,
+    snapshot_id: str,
+) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    get_snapshot_with_timeout(canonical_project_dir, snapshot_id, SQLITE_BUSY_TIMEOUT_MS)?
+}
+
+pub fn get_snapshot_with_timeout(
+    canonical_project_dir: str,
+    snapshot_id: str,
+    busy_timeout_ms: i64,
+) -> SnapshotMetadata needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    validate_identifier(snapshot_id, "snapshot_id")?
+
+    let maybe_db = open_readonly_if_exists(canonical_project_dir, busy_timeout_ms)?
+    let .Some(db) = move maybe_db else {
+        fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let p: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot_id)]
+    let rs = db_query_params(
+        mut db,
+        "SELECT
+            snapshot_id,
+            label,
+            kind,
+            created_at,
+            revision,
+            uncompressed_bytes,
+            compressed_bytes,
+            payload_sha256
+         FROM snapshots
+         WHERE snapshot_id = ?1",
+        p.view_of(),
+    )?
+
+    if rs.len() == 0 {
+        fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
+    }
+    parse_metadata_row(rs, 0)?
+}
+
+priv struct DocRowHeader {
+    key: str,
+    uncomp: u64,
+    comp: u64,
+    sha: str,
+}
+
+priv fn load_snapshot_copy_docs(
+    mut db: bsqlite.Database,
+    snapshot_id: str,
+) -> Map<str, str> needs { std.sys.Fs } fails { SnapshotError } {
+    if !table_exists(mut db, "snapshot_copy_docs")? {
+        return Map.new()
+    }
+    let p_id: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot_id)]
+    let doc_count = scalar_i64_params(
+        mut db,
+        "SELECT COUNT(*) FROM snapshot_copy_docs WHERE snapshot_id = ?1",
+        p_id.view_of(),
+    )?
+    if doc_count < 0 || doc_count.to_u64() > MAX_COPY_DOCS_PER_PROJECT {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot Copy Doc count exceeds maximum allowed entries",
+        }
+    }
+
+    let rs = db_query_params(
+        mut db,
+        "SELECT
+            rel_path,
+            uncompressed_bytes,
+            compressed_bytes,
+            payload_sha256,
+            LENGTH(payload_compressed)
+         FROM snapshot_copy_docs
+         WHERE snapshot_id = ?1
+         ORDER BY rel_path ASC",
+        p_id.view_of(),
+    )?
+
+    let headers: Vec<DocRowHeader> = Vec.with_capacity(rs.len())
+    let r: u64 = 0
+    while r < rs.len() {
+        let rel_path = cell_str(rs, r, 0)?
+        let uncomp_i64 = cell_i64(rs, r, 1)?
+        let comp_i64 = cell_i64(rs, r, 2)?
+        let sha = cell_str(rs, r, 3)?
+        let blob_len_i64 = cell_i64(rs, r, 4)?
+
+        let normalized = validate_copy_doc_path(rel_path)?
+        if normalized != rel_path {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "non-canonical Copy Doc path in history.db",
+            }
+        }
+        if uncomp_i64 < 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "negative Copy Doc uncompressed_bytes in history.db",
+            }
+        }
+        if comp_i64 < 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "negative Copy Doc compressed_bytes in history.db",
+            }
+        }
+        if blob_len_i64 < 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "negative Copy Doc blob length in history.db",
+            }
+        }
+        let uncomp = uncomp_i64.to_u64()
+        let comp = comp_i64.to_u64()
+        let blob_len = blob_len_i64.to_u64()
+        if comp == 0 || blob_len != comp {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "Copy Doc compressed blob length mismatch in history.db",
+            }
+        }
+        if uncomp > MAX_COPY_DOC_BYTES || blob_len > MAX_COPY_DOC_BYTES + 1024 {
+            let actual = if uncomp > blob_len { uncomp } else { blob_len }
+            fail SnapshotError.FileTooLarge {
+                actual,
+                max: MAX_COPY_DOC_BYTES,
+            }
+        }
+        if !is_valid_sha256_hex(sha) {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "invalid Copy Doc sha256 checksum in history.db",
+            }
+        }
+        headers.push(DocRowHeader { key: rel_path, uncomp, comp, sha })
+        r += 1
+    }
+
+    let copy_docs: Map<str, str> = Map.new()
+    for h in headers {
+        let p_blob: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(snapshot_id),
+            bsqlite.OwnedVal.text(h.key),
+        ]
+        let brs = db_query_params(
+            mut db,
+            "SELECT payload_compressed
+             FROM snapshot_copy_docs
+             WHERE snapshot_id = ?1 AND rel_path = ?2",
+            p_blob.view_of(),
+        )?
+        let .Some(cell) = brs.cell(0, 0) else {
+            fail SnapshotError.CorruptSnapshot { reason: "missing Copy Doc blob row" }
+        }
+        let .Some(compressed) = cell.as_blob() else {
+            fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "Copy Doc payload is not BLOB" }
+        }
+        if compressed.len != h.comp {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "Copy Doc compressed blob length does not match metadata",
+            }
+        }
+        let decompressed = decompress_gzip_bounded(compressed, MAX_COPY_DOC_BYTES)?
+        if decompressed.len() != h.uncomp {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "Copy Doc decompressed length does not match metadata",
+            }
+        }
+        if sha256_hex(decompressed.view_of()) != h.sha {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "Copy Doc payload sha256 checksum mismatch",
+            }
+        }
+        let text = decode_utf8_bytes(decompressed.view_of())?
+        validate_copy_doc_content(text)?
+        copy_docs.insert(h.key.clone(), text)
+    }
+
+    copy_docs
+}
+
+priv fn load_snapshot_transcript_docs(
+    mut db: bsqlite.Database,
+    snapshot_id: str,
+    limits: ParseLimits,
+) -> Map<str, str> needs { std.sys.Fs } fails { SnapshotError } {
+    if !table_exists(mut db, "snapshot_transcript_docs")? {
+        return Map.new()
+    }
+    let tr_max_bytes = if limits.max_bytes < MAX_TRANSCRIPT_BYTES {
+        limits.max_bytes
+    } else {
+        MAX_TRANSCRIPT_BYTES
+    }
+    let tr_limits = ParseLimits {
+        max_bytes: tr_max_bytes,
+        max_depth: limits.max_depth,
+    }
+
+    let p_id: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot_id)]
+    let row_count = scalar_i64_params(
+        mut db,
+        "SELECT COUNT(*) FROM snapshot_transcript_docs WHERE snapshot_id = ?1",
+        p_id.view_of(),
+    )?
+    if row_count < 0 || row_count.to_u64() > MAX_SNAPSHOT_TRANSCRIPTS_PER_PROJECT {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot transcript count exceeds maximum allowed entries",
+        }
+    }
+
+    let rs = db_query_params(
+        mut db,
+        "SELECT
+            transcript_id,
+            uncompressed_bytes,
+            compressed_bytes,
+            payload_sha256,
+            LENGTH(payload_compressed)
+         FROM snapshot_transcript_docs
+         WHERE snapshot_id = ?1
+         ORDER BY transcript_id ASC",
+        p_id.view_of(),
+    )?
+
+    let headers: Vec<DocRowHeader> = Vec.with_capacity(rs.len())
+    let r: u64 = 0
+    while r < rs.len() {
+        let transcript_id = cell_str(rs, r, 0)?
+        let uncomp_i64 = cell_i64(rs, r, 1)?
+        let comp_i64 = cell_i64(rs, r, 2)?
+        let sha = cell_str(rs, r, 3)?
+        let blob_len_i64 = cell_i64(rs, r, 4)?
+
+        validate_identifier(transcript_id, "snapshot.transcript_id")?
+        if uncomp_i64 < 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "negative transcript uncompressed_bytes in history.db",
+            }
+        }
+        if comp_i64 < 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "negative transcript compressed_bytes in history.db",
+            }
+        }
+        if blob_len_i64 < 0 {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "negative transcript blob length in history.db",
+            }
+        }
+        let uncomp = uncomp_i64.to_u64()
+        let comp = comp_i64.to_u64()
+        let blob_len = blob_len_i64.to_u64()
+        if uncomp == 0 || comp == 0 || blob_len != comp {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "transcript compressed blob length mismatch in history.db",
+            }
+        }
+        if uncomp > tr_max_bytes || blob_len > tr_max_bytes + 1024 {
+            let actual = if uncomp > blob_len { uncomp } else { blob_len }
+            fail SnapshotError.FileTooLarge {
+                actual,
+                max: tr_max_bytes,
+            }
+        }
+        if !is_valid_sha256_hex(sha) {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "invalid transcript sha256 checksum in history.db",
+            }
+        }
+        headers.push(DocRowHeader { key: transcript_id, uncomp, comp, sha })
+        r += 1
+    }
+
+    let transcripts: Map<str, str> = Map.new()
+    for h in headers {
+        let p_blob: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.text(snapshot_id),
+            bsqlite.OwnedVal.text(h.key),
+        ]
+        let brs = db_query_params(
+            mut db,
+            "SELECT payload_compressed
+             FROM snapshot_transcript_docs
+             WHERE snapshot_id = ?1 AND transcript_id = ?2",
+            p_blob.view_of(),
+        )?
+        let .Some(cell) = brs.cell(0, 0) else {
+            fail SnapshotError.CorruptSnapshot { reason: "missing transcript blob row" }
+        }
+        let .Some(compressed) = cell.as_blob() else {
+            fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "transcript payload is not BLOB" }
+        }
+        if compressed.len != h.comp {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "transcript compressed blob length does not match metadata",
+            }
+        }
+        let decompressed = decompress_gzip_bounded(compressed, tr_max_bytes)?
+        if decompressed.len() != h.uncomp {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "transcript decompressed length does not match metadata",
+            }
+        }
+        if sha256_hex(decompressed.view_of()) != h.sha {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "transcript payload sha256 checksum mismatch",
+            }
+        }
+        let (tr_text, parsed) = parse_and_validate_transcript_bytes(decompressed.view_of(), tr_limits)?
+        if parsed.id != h.key {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "snapshot transcript document id does not match row key",
+            }
+        }
+        transcripts.insert(h.key.clone(), tr_text)
+    }
+
+    transcripts
+}
+
+/// Checks if `root` is a legacy `SnapshotBundle` (`{"bundle_version": ..., "project": ..., "copy_docs": ...}`
+/// with `deny_unknown_fields`).
+priv fn is_snapshot_bundle(root: std.json.DocNode) -> bool {
+    if !root.is_object() { return false }
+    let has_ver = false
+    let has_proj = false
+    let fields = root.fields()
+    while fields.next(root) is .Some(f) {
+        let k = f.key_str()
+        if k == "bundle_version" {
+            has_ver = true
+        } else if k == "project" {
+            has_proj = true
+        } else if k == "copy_docs" {
+            ()
+        } else {
+            return false
+        }
+    }
+    if !has_ver || !has_proj { return false }
+    let .Some(ver) = root.get("bundle_version") else { return false }
+    if ver.as_u64() is .None { return false }
+    let .Some(proj) = root.get("project") else { return false }
+    if !proj.is_object() { return false }
+    if root.get("copy_docs") is .Some(cd) {
+        if !cd.is_object() { return false }
+    }
+    true
+}
+
+priv fn map_consistency_error(err: SnapshotError, fallback_reason: str) -> SnapshotError {
+    match err {
+        .InvalidField { .. }
+        | .PathTraversal { .. }
+        | .NotADirectory { .. }
+        | .FileTooLarge { .. }
+        | .NestingTooDeep { .. }
+        | .UnsupportedSchemaVersion { .. }
+        | .InvalidUtf8 { .. }
+        | .MalformedJson { .. }
+        | .Io { .. } => err,
+        _ => SnapshotError.CorruptSnapshot { reason: fallback_reason.clone() },
+    }
+}
+
+priv fn decode_snapshot_payload(
+    mut db: bsqlite.Database,
+    snapshot_id: str,
+    decompressed: [u8],
+    limits: ParseLimits,
+) -> (str, Map<str, str>, Map<str, str>) needs { std.sys.Fs } fails { SnapshotError } {
+    if decompressed.len > limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: decompressed.len,
+            max: limits.max_bytes,
+        }
+    }
+    let bundle_depth = if limits.max_depth < std.u64.MAX { limits.max_depth + 1 } else { std.u64.MAX }
+    validate_json_depth(decompressed, bundle_depth)?
+    let text = decode_utf8_bytes(decompressed)?
+
+    let parsed_doc = try {
+        std.json.Doc.parse_bytes(decompressed)?
+    } catch {
+        b => fail SnapshotError.MalformedJson { detail: b.format() }
+    }
+    let root = parsed_doc.root()
+
+    if is_snapshot_bundle(root) {
+        let .Some(ver_node) = root.get("bundle_version") else {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "unsupported snapshot bundle version in history.db",
+            }
+        }
+        let .Some(ver_u64) = ver_node.as_u64() else {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "unsupported snapshot bundle version in history.db",
+            }
+        }
+        if ver_u64 != SNAPSHOT_BUNDLE_VERSION.to_u64() {
+            fail SnapshotError.CorruptSnapshot {
+                reason: "unsupported snapshot bundle version in history.db",
+            }
+        }
+        let .Some(proj_node) = root.get("project") else {
+            fail SnapshotError.MalformedJson { detail: "missing project in bundle" }
+        }
+        let proj_summary = validate_project_node(proj_node)?
+        let proj_compact = proj_node.encode()
+        let proj_pretty = try {
+            std.json.format_pretty(proj_compact)?
+        } catch {
+            b => fail SnapshotError.MalformedJson { detail: b.format() }
+        }
+        let proj_text = "${proj_pretty}\n"
+
+        let copy_docs: Map<str, str> = Map.new()
+        if root.get("copy_docs") is .Some(cd_node) {
+            let cit = cd_node.fields()
+            while cit.next(cd_node) is .Some(cf) {
+                let path = cf.key_str()
+                let .Some(val_node) = cd_node.get(path) else {
+                    fail SnapshotError.MalformedJson { detail: "missing copy_doc content" }
+                }
+                let .Some(content) = val_node.as_str() else {
+                    fail SnapshotError.MalformedJson { detail: "copy_doc content must be string" }
+                }
+                let _ = validate_copy_doc_path(path)?
+                validate_copy_doc_content(content)?
+                copy_docs.insert(path, content)
+            }
+        }
+
+        try {
+            validate_copy_docs_consistency(proj_summary, copy_docs)?
+        } catch {
+            err => fail map_consistency_error(
+                err,
+                "snapshot bundle copy_docs do not match attached project copy_docs",
+            )
+        }
+
+        let transcript_docs = load_snapshot_transcript_docs(mut db, snapshot_id, limits)?
+        try {
+            validate_transcript_docs_consistency(proj_summary, transcript_docs, limits)?
+        } catch {
+            err => fail map_consistency_error(
+                err,
+                "snapshot transcript_docs do not match project transcripts",
+            )
+        }
+        return (proj_text, copy_docs, transcript_docs)
+    }
+
+    // Current raw Project JSON payload plus optional `snapshot_copy_docs` and
+    // `snapshot_transcript_docs` rows.
+    validate_json_depth(decompressed, limits.max_depth)?
+    let proj_summary = validate_project_node(root)?
+    let copy_docs = load_snapshot_copy_docs(mut db, snapshot_id)?
+    try {
+        validate_copy_docs_consistency(proj_summary, copy_docs)?
+    } catch {
+        err => fail map_consistency_error(
+            err,
+            "legacy snapshot references attached copy docs without captured content",
+        )
+    }
+    let transcript_docs = load_snapshot_transcript_docs(mut db, snapshot_id, limits)?
+    try {
+        validate_transcript_docs_consistency(proj_summary, transcript_docs, limits)?
+    } catch {
+        err => fail map_consistency_error(
+            err,
+            "snapshot transcript_docs do not match project transcripts",
+        )
+    }
+    (text, copy_docs, transcript_docs)
+}
+
+/// Loads, verifies, decompresses (with pre-decode size/depth bounds), and validates a snapshot
+/// along with all captured `docs/*.md` Copy Docs and `assets/transcripts/*.json` transcripts.
+pub fn load_snapshot(
+    canonical_project_dir: str,
+    snapshot_id: str,
+    limits: ParseLimits,
+) -> LoadedSnapshot needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    load_snapshot_with_options(
+        canonical_project_dir,
+        snapshot_id,
+        SnapshotOptions {
+            limits,
+            max_snapshots: MAX_SNAPSHOTS,
+            busy_timeout_ms: SQLITE_BUSY_TIMEOUT_MS,
+        },
+    )?
+}
+
+pub fn load_snapshot_with_options(
+    canonical_project_dir: str,
+    snapshot_id: str,
+    options: SnapshotOptions,
+) -> LoadedSnapshot needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    validate_identifier(snapshot_id, "snapshot_id")?
+
+    let maybe_db = open_readonly_if_exists(canonical_project_dir, options.busy_timeout_ms)?
+    let .Some(db) = move maybe_db else {
+        fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
+    }
+    defer bsqlite.Database.close(move db)
+
+    let p_id: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(snapshot_id)]
+    let header_rs = db_query_params(
+        mut db,
+        "SELECT
+            snapshot_id,
+            label,
+            kind,
+            created_at,
+            revision,
+            uncompressed_bytes,
+            compressed_bytes,
+            payload_sha256,
+            compression,
+            LENGTH(payload_compressed)
+         FROM snapshots
+         WHERE snapshot_id = ?1",
+        p_id.view_of(),
+    )?
+
+    if header_rs.len() == 0 {
+        fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
+    }
+
+    let meta = parse_metadata_row(header_rs, 0)?
+    let compression = cell_str(header_rs, 0, 8)?
+    let blob_len_i64 = cell_i64(header_rs, 0, 9)?
+
+    if compression != SNAPSHOT_COMPRESSION_GZIP {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "unsupported snapshot compression codec",
+        }
+    }
+    if blob_len_i64 < 0 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "negative compressed blob length in history.db",
+        }
+    }
+    let blob_len = blob_len_i64.to_u64()
+    if blob_len > options.limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: blob_len,
+            max: options.limits.max_bytes,
+        }
+    }
+    if blob_len != meta.compressed_bytes {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "compressed snapshot blob length does not match metadata",
+        }
+    }
+    if meta.uncompressed_bytes == 0 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot uncompressed_bytes must be greater than zero",
+        }
+    }
+    if meta.uncompressed_bytes > options.limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: meta.uncompressed_bytes,
+            max: options.limits.max_bytes,
+        }
+    }
+
+    let blob_rs = db_query_params(
+        mut db,
+        "SELECT payload_compressed FROM snapshots WHERE snapshot_id = ?1",
+        p_id.view_of(),
+    )?
+    if blob_rs.len() == 0 {
+        fail SnapshotError.SnapshotNotFound { snapshot_id: snapshot_id.clone() }
+    }
+    let .Some(cell) = blob_rs.cell(0, 0) else {
+        fail SnapshotError.CorruptSnapshot { reason: "missing snapshot payload blob" }
+    }
+    let .Some(payload_compressed) = cell.as_blob() else {
+        fail SnapshotError.SnapshotDb { code: SQLITE_MISMATCH, detail: "snapshot payload is not BLOB" }
+    }
+
+    if payload_compressed.len > options.limits.max_bytes {
+        fail SnapshotError.FileTooLarge {
+            actual: payload_compressed.len,
+            max: options.limits.max_bytes,
+        }
+    }
+    if payload_compressed.len != meta.compressed_bytes {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "compressed snapshot blob length does not match metadata",
+        }
+    }
+
+    let decompressed = decompress_gzip_bounded(payload_compressed, options.limits.max_bytes)?
+    if decompressed.len() != meta.uncompressed_bytes {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "decompressed snapshot length does not match metadata",
+        }
+    }
+    if sha256_hex(decompressed.view_of()) != meta.payload_sha256 {
+        fail SnapshotError.CorruptSnapshot {
+            reason: "snapshot payload sha256 checksum mismatch",
+        }
+    }
+
+    let (project_json, copy_docs, transcript_docs) =
+        decode_snapshot_payload(mut db, snapshot_id, decompressed.view_of(), options.limits)?
+
+    LoadedSnapshot {
+        metadata: meta,
+        project_json,
+        copy_docs,
+        transcript_docs,
+    }
+}
+
+/// Computes the minimal Copy Doc diff between `current_copy_docs` and `next_copy_docs`
+/// (matching `bus.rs:1132-1162` for `Command::RestoreDocument` -> `DiffOp::DocumentReplaced`).
+pub fn compute_restore_copy_doc_diff(
+    current_copy_docs: Map<str, str>,
+    next_copy_docs: Map<str, str>,
+) -> CopyDocRestoreDiff {
+    let diff_prev: Map<str, str> = Map.new()
+    for path in sorted_keys(current_copy_docs) {
+        let .Some(old_val) = current_copy_docs.get_view(path) else { continue }
+        let same = match next_copy_docs.get_view(path) {
+            .Some(new_val) => new_val == old_val,
+            .None => false,
+        }
+        if !same {
+            diff_prev.insert(path.clone(), old_val.to_owned())
+        }
+    }
+    let diff_next: Map<str, str> = Map.new()
+    for path in sorted_keys(next_copy_docs) {
+        let .Some(new_val) = next_copy_docs.get_view(path) else { continue }
+        let same = match current_copy_docs.get_view(path) {
+            .Some(old_val) => old_val == new_val,
+            .None => false,
+        }
+        if !same {
+            diff_next.insert(path.clone(), new_val.to_owned())
+        }
+    }
+    CopyDocRestoreDiff {
+        previous_copy_docs: diff_prev,
+        next_copy_docs: diff_next,
+    }
+}
+
+/// Returns the inverse `CopyDocRestoreDiff` for undo/redo replay (`bus.rs:1156-1161`).
+pub fn CopyDocRestoreDiff.invert(d: CopyDocRestoreDiff) -> CopyDocRestoreDiff {
+    CopyDocRestoreDiff {
+        previous_copy_docs: d.next_copy_docs.clone(),
+        next_copy_docs: d.previous_copy_docs.clone(),
+    }
+}
+
+/// Applies a `CopyDocRestoreDiff` to `current_copy_docs` with the exact divergence checks of
+/// `bus.rs::apply_diff_op(DiffOp::DocumentReplaced)` (`bus.rs:3725-3748`).
+pub fn apply_restore_copy_doc_diff(
+    current_copy_docs: Map<str, str>,
+    diff: CopyDocRestoreDiff,
+) -> Map<str, str> fails { SnapshotError } {
+    for path in diff.previous_copy_docs.keys_view() {
+        let .Some(expected_old) = diff.previous_copy_docs.get_view(path) else { continue }
+        let matches = match current_copy_docs.get_view(path) {
+            .Some(actual) => actual == expected_old,
+            .None => false,
+        }
+        if !matches {
+            fail SnapshotError.CorruptHistory {
+                reason: "copy doc state diverged from undo history",
+            }
+        }
+    }
+    for path in diff.next_copy_docs.keys_view() {
+        if !diff.previous_copy_docs.contains(path) && current_copy_docs.contains(path) {
+            fail SnapshotError.CorruptHistory {
+                reason: "copy doc state diverged from undo history",
+            }
+        }
+    }
+
+    let updated: Map<str, str> = Map.new()
+    for path in sorted_keys(current_copy_docs) {
+        if diff.previous_copy_docs.contains(path) && !diff.next_copy_docs.contains(path) {
+            continue
+        }
+        if current_copy_docs.get_view(path) is .Some(val) {
+            updated.insert(path.clone(), val.to_owned())
+        }
+    }
+    for path in sorted_keys(diff.next_copy_docs) {
+        if diff.next_copy_docs.get_view(path) is .Some(new_val) {
+            updated.insert(path.clone(), new_val.to_owned())
+        }
+    }
+    updated
+}
+
+/// Computes the `RestoreTranscriptDocs` update map needed to restore `captured_transcripts`
+/// against `current_transcripts` and `captured_project_json` (matching `store.rs:283-304`).
+pub fn compute_restore_transcript_updates(
+    current_transcripts: Map<str, str>,
+    captured_transcripts: Map<str, str>,
+    captured_project_json: str,
+    limits: ParseLimits,
+) -> Map<str, Option<str>> fails { SnapshotError } {
+    let raw: [u8] = captured_project_json
+    let (_, proj_summary) = parse_and_validate_project_bytes(raw, limits)?
+    let updates: Map<str, Option<str>> = Map.new()
+
+    for id in sorted_keys(captured_transcripts) {
+        let .Some(cap_doc) = captured_transcripts.get_view(id) else { continue }
+        let same = match current_transcripts.get_view(id) {
+            .Some(cur_doc) => cur_doc == cap_doc,
+            .None => false,
+        }
+        if !same {
+            updates.insert(id.clone(), .Some(cap_doc.to_owned()))
+        }
+    }
+
+    for id in sorted_keys(current_transcripts) {
+        if captured_transcripts.contains(id) { continue }
+        let .Some(cur_doc) = current_transcripts.get_view(id) else { continue }
+        let still_matches = match proj_summary.transcripts.get_view(id) {
+            .Some(asset) => {
+                let cur_raw: [u8] = cur_doc
+                let parsed = try parse_and_validate_transcript_bytes(cur_raw, limits)
+                match parsed {
+                    .Ok((_, tr_sum)) => {
+                        tr_sum.id == id
+                            && tr_sum.language == asset.language
+                            && tr_sum.word_count == asset.word_count
+                            && tr_sum.duration == asset.duration
+                            && sha256_hex(cur_raw) == asset.sha256
+                    }
+                    .Err(_) => false,
+                }
+            }
+            .None => false,
+        }
+        if !still_matches {
+            updates.insert(id.clone(), .None)
+        }
+    }
+
+    updates
+}
+
+/// Loads a snapshot read-only and builds a complete `RestorePlan` ready for an engine
+/// `Command::RestoreDocument` + optional `Command::RestoreTranscriptDocs` transaction.
+pub fn prepare_restore_snapshot(
+    canonical_project_dir: str,
+    snapshot_id: str,
+    current_copy_docs: Map<str, str>,
+    current_transcripts: Map<str, str>,
+    limits: ParseLimits,
+) -> RestorePlan needs { std.sys.Fs, std.sys.Clock } fails { SnapshotError } {
+    let loaded = load_snapshot(canonical_project_dir, snapshot_id, limits)?
+    let raw: [u8] = loaded.project_json
+    let (_, proj_summary) = parse_and_validate_project_bytes(raw, limits)?
+    let tx_label = restore_transaction_label(loaded.metadata)
+    let copy_doc_diff = compute_restore_copy_doc_diff(current_copy_docs, loaded.copy_docs)
+    let transcript_updates = compute_restore_transcript_updates(
+        current_transcripts,
+        loaded.transcript_docs,
+        loaded.project_json,
+        limits,
+    )?
+    RestorePlan {
+        loaded,
+        tx_label,
+        restored_updated_at: proj_summary.updated_at,
+        copy_doc_diff,
+        transcript_updates,
+    }
+}
