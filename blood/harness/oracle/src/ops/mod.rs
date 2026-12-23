@@ -2,6 +2,7 @@
 //! tickets can add operations without touching the same file: write a function, add a row to `OPS`
 //! of that file. This one holds what they share.
 
+mod acp;
 mod doc;
 mod engine;
 mod proto;
@@ -18,7 +19,7 @@ use crate::{Answer, Args, Fail, files, tamper};
 type Op = fn(&Args) -> Answer;
 type Table = &'static [(&'static str, Op)];
 
-const TABLES: &[Table] = &[doc::OPS, engine::OPS, proto::OPS, time::OPS, FILES];
+const TABLES: &[Table] = &[acp::OPS, doc::OPS, engine::OPS, proto::OPS, time::OPS, FILES];
 
 /// The driver's own helpers, answered only by this program. They look at files, whoever wrote them.
 const FILES: Table = &[

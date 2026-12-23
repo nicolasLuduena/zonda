@@ -1,0 +1,785 @@
+namespace zonda.acp
+
+/// Synthetic config option ID representing a legacy ACP `models` selection.
+pub const LEGACY_MODEL_CONFIG_ID: str = "__legacy_model__"
+
+/// Synthetic config option ID representing a legacy ACP `modes` selection.
+pub const LEGACY_MODE_CONFIG_ID: str = "__legacy_mode__"
+
+/// Semantic category of a session config option.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionConfigCategory {
+    Model
+    ThoughtLevel
+    Mode
+    Other
+}
+
+/// Which ACP method updates a config option.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SessionConfigMechanism {
+    ConfigOption
+    LegacyModel
+    LegacyMode
+}
+
+/// One selectable value offered by a `SessionConfigOption`.
+@derive(Eq, Show)
+pub struct SessionConfigChoice {
+    pub value: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub group: Option<str> = .None
+}
+
+/// One bounded session configuration option reported by an ACP agent.
+@derive(Eq, Show)
+pub struct SessionConfigOption {
+    pub id: str
+    pub name: str
+    pub description: Option<str> = .None
+    pub category: SessionConfigCategory
+    pub mechanism: SessionConfigMechanism
+    pub current_value: str
+    pub options: Vec<SessionConfigChoice> = []
+}
+
+/// Snapshot of all session configuration options reported by an ACP agent.
+@derive(Eq, Show)
+pub struct SessionConfigState {
+    pub options: Vec<SessionConfigOption> = []
+}
+
+/// How a parsed `config_option_update` payload applies to cached session configuration.
+@derive(Eq, Show)
+pub enum ParsedConfigUpdate {
+    /// A complete `configOptions` array replaces all cached options.
+    Replace(SessionConfigState)
+    /// A legacy `models`/`modes` payload merges into cached options without wiping siblings.
+    Merge(SessionConfigState)
+}
+
+/// What Zonda does when an agent asks for permission and no explicit user answer exists.
+@derive(Copy, Eq, Show)
+pub enum FallbackPermissionPolicy {
+    Ask
+    AutoApprove
+}
+
+pub fn FallbackPermissionPolicy.default() -> FallbackPermissionPolicy { .Ask }
+
+pub fn FallbackPermissionPolicy.encode_json(p: FallbackPermissionPolicy) -> str {
+    match p {
+        .Ask => "\"ask\"",
+        .AutoApprove => "\"auto_approve\"",
+    }
+}
+
+/// Fail-closed decoder matching Rust `FallbackPermissionPolicy::deserialize`:
+/// any missing, malformed, or unrecognized JSON value becomes `Ask`.
+pub fn FallbackPermissionPolicy.decode_json_value(v: std.json.Value) -> FallbackPermissionPolicy {
+    match v.as_str() {
+        .Some("auto_approve") => .AutoApprove,
+        _ => .Ask,
+    }
+}
+
+pub fn FallbackPermissionPolicy.decode_json(text: str) -> FallbackPermissionPolicy {
+    let parsed = try std.json.Value.parse(text)
+    match parsed {
+        .Ok(v) => FallbackPermissionPolicy.decode_json_value(v),
+        .Err(_) => .Ask,
+    }
+}
+
+pub fn SessionConfigChoice.push_json(c: SessionConfigChoice, mut out: std.bytes.Bytes) {
+    out.push_str("{\"value\":")
+    out.push_str(std.json.encode(c.value))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(c.name))
+    if c.description is .Some(d) {
+        out.push_str(",\"description\":")
+        out.push_str(std.json.encode(d))
+    }
+    if c.group is .Some(g) {
+        out.push_str(",\"group\":")
+        out.push_str(std.json.encode(g))
+    }
+    out.push_byte('}')
+}
+
+pub fn SessionConfigChoice.encode_json(c: SessionConfigChoice) -> str {
+    let out = std.bytes.Bytes.new()
+    c.push_json(mut out)
+    out.into_str_lossy()
+}
+
+pub fn SessionConfigOption.push_json(o: SessionConfigOption, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    out.push_str(std.json.encode(o.id))
+    out.push_str(",\"name\":")
+    out.push_str(std.json.encode(o.name))
+    if o.description is .Some(d) {
+        out.push_str(",\"description\":")
+        out.push_str(std.json.encode(d))
+    }
+    out.push_str(",\"category\":")
+    out.push_str(std.json.encode(o.category))
+    out.push_str(",\"mechanism\":")
+    out.push_str(std.json.encode(o.mechanism))
+    out.push_str(",\"current_value\":")
+    out.push_str(std.json.encode(o.current_value))
+    out.push_str(",\"options\":[")
+    for i in 0..o.options.len() {
+        if i > 0 { out.push_byte(',') }
+        o.options[i].push_json(mut out)
+    }
+    out.push_str("]}")
+}
+
+pub fn SessionConfigOption.encode_json(o: SessionConfigOption) -> str {
+    let out = std.bytes.Bytes.new()
+    o.push_json(mut out)
+    out.into_str_lossy()
+}
+
+pub fn SessionConfigState.push_json(s: SessionConfigState, mut out: std.bytes.Bytes) {
+    out.push_str("{\"options\":[")
+    for i in 0..s.options.len() {
+        if i > 0 { out.push_byte(',') }
+        s.options[i].push_json(mut out)
+    }
+    out.push_str("]}")
+}
+
+pub fn SessionConfigState.encode_json(s: SessionConfigState) -> str {
+    let out = std.bytes.Bytes.new()
+    s.push_json(mut out)
+    out.into_str_lossy()
+}
+
+pub fn SessionConfigChoice.from_json_value(v: std.json.Value) -> SessionConfigChoice fails { AcpError } {
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for SessionConfigChoice" }
+    }
+    let .Some(val_v) = v.get_view("value") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `value`" }
+    }
+    let .Some(value) = val_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `value`" }
+    }
+    let .Some(name_v) = v.get_view("name") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
+    }
+    let .Some(name) = name_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
+    }
+    let description: Option<str> = match v.get_view("description") {
+        .None => .None,
+        .Some(dv) if dv.is_null() => .None,
+        .Some(dv) => match dv.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `description`" },
+        },
+    }
+    let group: Option<str> = match v.get_view("group") {
+        .None => .None,
+        .Some(gv) if gv.is_null() => .None,
+        .Some(gv) => match gv.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `group`" },
+        },
+    }
+    SessionConfigChoice { value, name, description, group }
+}
+
+pub fn SessionConfigOption.from_json_value(v: std.json.Value) -> SessionConfigOption fails { AcpError } {
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for SessionConfigOption" }
+    }
+    let .Some(id_v) = v.get_view("id") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `id`" }
+    }
+    let .Some(id) = id_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `id`" }
+    }
+    let .Some(name_v) = v.get_view("name") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `name`" }
+    }
+    let .Some(name) = name_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `name`" }
+    }
+    let description: Option<str> = match v.get_view("description") {
+        .None => .None,
+        .Some(dv) if dv.is_null() => .None,
+        .Some(dv) => match dv.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `description`" },
+        },
+    }
+    let .Some(cat_v) = v.get_view("category") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `category`" }
+    }
+    let category: SessionConfigCategory = match cat_v.as_str() {
+        .Some("model") => .Model,
+        .Some("thought_level") => .ThoughtLevel,
+        .Some("mode") => .Mode,
+        .Some("other") => .Other,
+        _ => fail AcpError.MalformedJson { class: "json Data", reason: "invalid `category`" },
+    }
+    let .Some(mech_v) = v.get_view("mechanism") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `mechanism`" }
+    }
+    let mechanism: SessionConfigMechanism = match mech_v.as_str() {
+        .Some("config_option") => .ConfigOption,
+        .Some("legacy_model") => .LegacyModel,
+        .Some("legacy_mode") => .LegacyMode,
+        _ => fail AcpError.MalformedJson { class: "json Data", reason: "invalid `mechanism`" },
+    }
+    let .Some(cv_v) = v.get_view("current_value") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `current_value`" }
+    }
+    let .Some(current_value) = cv_v.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `current_value`" }
+    }
+    let options: Vec<SessionConfigChoice> = []
+    if v.get_view("options") is .Some(opts_v) {
+        if !opts_v.is_array() {
+            fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `options`" }
+        }
+        for i in 0..opts_v.len() {
+            if opts_v.at_view(i) is .Some(item) {
+                options.push(SessionConfigChoice.from_json_value(item)?)
+            }
+        }
+    }
+    SessionConfigOption { id, name, description, category, mechanism, current_value, options }
+}
+
+pub fn SessionConfigState.from_json_value(v: std.json.Value) -> SessionConfigState fails { AcpError } {
+    if !v.is_object() {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for SessionConfigState" }
+    }
+    let options: Vec<SessionConfigOption> = []
+    if v.get_view("options") is .Some(opts_v) {
+        if !opts_v.is_array() {
+            fail AcpError.MalformedJson { class: "json Data", reason: "expected array for `options`" }
+        }
+        for i in 0..opts_v.len() {
+            if opts_v.at_view(i) is .Some(item) {
+                options.push(SessionConfigOption.from_json_value(item)?)
+            }
+        }
+    }
+    SessionConfigState { options }
+}
+
+/// Returns the active model option, if the agent exposes one.
+pub fn SessionConfigState.model_option(s: SessionConfigState) -> Option<SessionConfigOption> {
+    for opt in s.options {
+        if opt.category == .Model { return .Some(opt.clone()) }
+    }
+    .None
+}
+
+/// Returns the active reasoning/thought-level effort option, if present.
+pub fn SessionConfigState.effort_option(s: SessionConfigState) -> Option<SessionConfigOption> {
+    for opt in s.options {
+        if opt.category == .ThoughtLevel { return .Some(opt.clone()) }
+    }
+    .None
+}
+
+/// Returns the active mode option, if the agent exposes one.
+pub fn SessionConfigState.mode_option(s: SessionConfigState) -> Option<SessionConfigOption> {
+    for opt in s.options {
+        if opt.category == .Mode { return .Some(opt.clone()) }
+    }
+    .None
+}
+
+/// Looks up an option by its ACP config ID.
+pub fn SessionConfigState.find_option(s: SessionConfigState, config_id: str) -> Option<SessionConfigOption> {
+    for opt in s.options {
+        if opt.id == config_id { return .Some(opt.clone()) }
+    }
+    .None
+}
+
+/// Applies a `current_mode_update` notification. Returns `false` when the mode option is
+/// missing or the agent reported a mode it did not earlier offer.
+pub fn SessionConfigState.apply_current_mode_update(mut s: SessionConfigState, mode_id: str) -> bool {
+    if mode_id.is_empty() || mode_id.len() > MAX_CONFIG_ID_BYTES {
+        return false
+    }
+    for i in 0..s.options.len() {
+        if s.options[i].category == .Mode {
+            let found = for choice in s.options[i].options {
+                if choice.value == mode_id { break true }
+            } else { false }
+            if found {
+                s.options[i].current_value = mode_id.clone()
+                return true
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Parses a `session/new` (or legacy agent response) JSON object, preferring modern
+/// `configOptions` over legacy `models`/`modes` for the same category.
+///
+/// A present `configOptions` key must be a JSON array; a malformed value is rejected rather
+/// than silently falling back to legacy maps in the same payload.
+pub fn SessionConfigState.parse_from_session_new(result: std.json.Value) -> SessionConfigState {
+    let options: Vec<SessionConfigOption> = match result.get_view("configOptions") {
+        .Some(v) if v.is_array() => SessionConfigState.parse_config_options_array(v),
+        .Some(_) => return SessionConfigState { options: [] },
+        .None => [],
+    }
+
+    let has_model = false
+    let has_mode = false
+    for opt in options {
+        if opt.category == .Model { has_model = true }
+        if opt.category == .Mode { has_mode = true }
+    }
+
+    if !has_model && options.len() < MAX_CONFIG_OPTIONS {
+        if result.get_view("models") is .Some(models_val) {
+            if parse_legacy_models(models_val) is .Some(models) {
+                options.push(move models)
+            }
+        }
+    }
+    if !has_mode && options.len() < MAX_CONFIG_OPTIONS {
+        if result.get_view("modes") is .Some(modes_val) {
+            if parse_legacy_modes(modes_val) is .Some(modes) {
+                options.push(move modes)
+            }
+        }
+    }
+
+    SessionConfigState { options }
+}
+
+/// Parses a `config_option_update` payload, returning `.None` when it is malformed (including
+/// a present but non-array `configOptions` key, even alongside legacy maps) or carries no
+/// usable configuration.
+pub fn SessionConfigState.parse_update(update: std.json.Value) -> Option<ParsedConfigUpdate> {
+    if update.get_view("configOptions") is .Some(options_value) {
+        if !options_value.is_array() {
+            return .None
+        }
+        return .Some(.Replace(SessionConfigState {
+            options: SessionConfigState.parse_config_options_array(options_value),
+        }))
+    }
+    if update.get_view("config") is .Some(config) {
+        if config.get_view("configOptions") is .Some(options_value) {
+            if !options_value.is_array() {
+                return .None
+            }
+            return .Some(.Replace(SessionConfigState {
+                options: SessionConfigState.parse_config_options_array(options_value),
+            }))
+        }
+        if config.get_view("options") is .Some(options_value) {
+            if !options_value.is_array() {
+                return .None
+            }
+            return .Some(.Replace(SessionConfigState {
+                options: SessionConfigState.parse_config_options_array(options_value),
+            }))
+        }
+    }
+    let has_legacy_models = match update.get_view("models") {
+        .Some(models) if models.is_object() => match models.get_view("availableModels") {
+            .Some(avail) => avail.is_array(),
+            .None => false,
+        },
+        _ => false,
+    }
+    let has_legacy_modes = match update.get_view("modes") {
+        .Some(modes) if modes.is_object() => match modes.get_view("availableModes") {
+            .Some(avail) => avail.is_array(),
+            .None => false,
+        },
+        _ => false,
+    }
+    if !has_legacy_models && !has_legacy_modes {
+        return .None
+    }
+    let parsed = SessionConfigState.parse_from_session_new(update)
+    if parsed.options.is_empty() {
+        return .None
+    }
+    .Some(.Merge(move parsed))
+}
+
+/// Returns `true` when an update carries a complete `configOptions` array that must replace
+/// (rather than merge into) cached session configuration.
+pub fn SessionConfigState.update_replaces_config(update: std.json.Value) -> bool {
+    if update.get_view("configOptions") is .Some(options_value) {
+        return options_value.is_array()
+    }
+    if update.get_view("config") is .Some(config) {
+        if config.get_view("configOptions") is .Some(options_value) {
+            return options_value.is_array()
+        }
+        if config.get_view("options") is .Some(options_value) {
+            return options_value.is_array()
+        }
+    }
+    false
+}
+
+/// Parses an ACP `configOptions` array with strict count, byte-length, and UTF-8 bounds.
+pub fn SessionConfigState.parse_config_options_array(value: std.json.Value) -> Vec<SessionConfigOption> {
+    if !value.is_array() {
+        return []
+    }
+    let options: Vec<SessionConfigOption> = []
+    let seen_ids: Set<str> = Set.new()
+
+    for i in 0..value.len() {
+        if options.len() >= MAX_CONFIG_OPTIONS {
+            break
+        }
+        let .Some(entry) = value.at_view(i) else { continue }
+        if !entry.is_object() {
+            continue
+        }
+        let .Some(id_val) = entry.get_view("id") else { continue }
+        let .Some(id_raw) = id_val.as_str() else { continue }
+        let .Some(id) = safe_identifier(id_raw, MAX_CONFIG_ID_BYTES) else { continue }
+        if !seen_ids.insert(id.clone()) {
+            continue
+        }
+        let name = match entry.get_view("name") {
+            .Some(nv) => match nv.as_str() {
+                .Some(raw) => {
+                    let b = bounded_text(raw, MAX_CONFIG_LABEL_BYTES)
+                    if b.is_empty() { id.clone() } else { b }
+                },
+                .None => id.clone(),
+            },
+            .None => id.clone(),
+        }
+        let description: Option<str> = match entry.get_view("description") {
+            .Some(dv) => match dv.as_str() {
+                .Some(raw) => {
+                    let b = bounded_text(raw, MAX_CONFIG_DESC_BYTES)
+                    if b.is_empty() { .None } else { .Some(b) }
+                },
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let explicit_cat: Option<str> = match entry.get_view("category") {
+            .Some(cv) => cv.as_str(),
+            .None => .None,
+        }
+        let category = parse_category(explicit_cat, id)
+        let choices = match entry.get_view("options") {
+            .Some(ov) => parse_choices(ov),
+            .None => [],
+        }
+        let explicit_current: Option<str> = match entry.get_view("currentValue") {
+            .Some(cv) => match cv.as_str() {
+                .Some(raw) => safe_identifier(raw, MAX_CONFIG_ID_BYTES),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let current_value = match explicit_current {
+            .Some(cv) => cv,
+            .None => if choices.is_empty() { "" } else { choices[0].value.clone() },
+        }
+
+        options.push(SessionConfigOption {
+            id,
+            name,
+            description,
+            category,
+            mechanism: .ConfigOption,
+            current_value,
+            options: move choices,
+        })
+    }
+
+    options
+}
+
+priv fn parse_category(explicit: Option<str>, id: str) -> SessionConfigCategory {
+    match explicit {
+        .Some("model") => return .Model,
+        .Some("thought_level") | .Some("thoughtLevel") => return .ThoughtLevel,
+        .Some("mode") => return .Mode,
+        _ => (),
+    }
+    match id {
+        "model" => .Model,
+        "thought_level" | "reasoning_effort" | "effort" | "thoughtLevel" => .ThoughtLevel,
+        "mode" => .Mode,
+        _ => .Other,
+    }
+}
+
+priv fn parse_choices(value: std.json.Value) -> Vec<SessionConfigChoice> {
+    if !value.is_array() {
+        return []
+    }
+    let choices: Vec<SessionConfigChoice> = []
+    let seen_values: Set<str> = Set.new()
+
+    for i in 0..value.len() {
+        if choices.len() >= MAX_CONFIG_CHOICES {
+            break
+        }
+        let .Some(entry) = value.at_view(i) else { continue }
+        if !entry.is_object() {
+            continue
+        }
+        let nested_opt = entry.get_view("options")
+        if nested_opt is .Some(nested) && nested.is_array() {
+            let group: Option<str> = match entry.get_view("group") {
+                .Some(gv) => match gv.as_str() {
+                    .Some(raw) => {
+                        let b = bounded_text(raw, MAX_CONFIG_LABEL_BYTES)
+                        if b.is_empty() { .None } else { .Some(b) }
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            for j in 0..nested.len() {
+                if choices.len() >= MAX_CONFIG_CHOICES {
+                    break
+                }
+                let .Some(nested_entry) = nested.at_view(j) else { continue }
+                if parse_choice(nested_entry, group, mut seen_values) is .Some(choice) {
+                    choices.push(move choice)
+                }
+            }
+        } else if parse_choice(entry, .None, mut seen_values) is .Some(choice) {
+            choices.push(move choice)
+        }
+    }
+
+    choices
+}
+
+priv fn parse_choice(
+    entry: std.json.Value,
+    group: Option<str>,
+    mut seen_values: Set<str>,
+) -> Option<SessionConfigChoice> {
+    if !entry.is_object() { return .None }
+    let .Some(val_v) = entry.get_view("value") else { return .None }
+    let .Some(val_raw) = val_v.as_str() else { return .None }
+    let .Some(value) = safe_identifier(val_raw, MAX_CONFIG_ID_BYTES) else { return .None }
+    if !seen_values.insert(value.clone()) {
+        return .None
+    }
+    let name = match entry.get_view("name") {
+        .Some(nv) => match nv.as_str() {
+            .Some(raw) => {
+                let b = bounded_text(raw, MAX_CONFIG_LABEL_BYTES)
+                if b.is_empty() { value.clone() } else { b }
+            },
+            .None => value.clone(),
+        },
+        .None => value.clone(),
+    }
+    let description: Option<str> = match entry.get_view("description") {
+        .Some(dv) => match dv.as_str() {
+            .Some(raw) => {
+                let b = bounded_text(raw, MAX_CONFIG_DESC_BYTES)
+                if b.is_empty() { .None } else { .Some(b) }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    .Some(SessionConfigChoice {
+        value,
+        name,
+        description,
+        group: group.clone(),
+    })
+}
+
+priv fn parse_legacy_models(models: std.json.Value) -> Option<SessionConfigOption> {
+    if !models.is_object() { return .None }
+    let .Some(available) = models.get_view("availableModels") else { return .None }
+    if !available.is_array() { return .None }
+    let choices: Vec<SessionConfigChoice> = []
+    let seen_values: Set<str> = Set.new()
+    for i in 0..available.len() {
+        if choices.len() >= MAX_CONFIG_CHOICES {
+            break
+        }
+        let .Some(entry) = available.at_view(i) else { continue }
+        if parse_legacy_choice(entry, "modelId", mut seen_values) is .Some(choice) {
+            choices.push(move choice)
+        }
+    }
+    if choices.is_empty() {
+        return .None
+    }
+    let explicit_current: Option<str> = match models.get_view("currentModelId") {
+        .Some(cv) => match cv.as_str() {
+            .Some(raw) => safe_identifier(raw, MAX_CONFIG_ID_BYTES),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let current_value = match explicit_current {
+        .Some(cv) => cv,
+        .None => choices[0].value.clone(),
+    }
+    .Some(SessionConfigOption {
+        id: LEGACY_MODEL_CONFIG_ID.clone(),
+        name: "Model",
+        description: .None,
+        category: .Model,
+        mechanism: .LegacyModel,
+        current_value,
+        options: move choices,
+    })
+}
+
+priv fn parse_legacy_modes(modes: std.json.Value) -> Option<SessionConfigOption> {
+    if !modes.is_object() { return .None }
+    let .Some(available) = modes.get_view("availableModes") else { return .None }
+    if !available.is_array() { return .None }
+    let choices: Vec<SessionConfigChoice> = []
+    let seen_values: Set<str> = Set.new()
+    for i in 0..available.len() {
+        if choices.len() >= MAX_CONFIG_CHOICES {
+            break
+        }
+        let .Some(entry) = available.at_view(i) else { continue }
+        if parse_legacy_choice(entry, "id", mut seen_values) is .Some(choice) {
+            choices.push(move choice)
+        }
+    }
+    if choices.is_empty() {
+        return .None
+    }
+    let explicit_current: Option<str> = match modes.get_view("currentModeId") {
+        .Some(cv) => match cv.as_str() {
+            .Some(raw) => safe_identifier(raw, MAX_CONFIG_ID_BYTES),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let current_value = match explicit_current {
+        .Some(cv) => cv,
+        .None => choices[0].value.clone(),
+    }
+    .Some(SessionConfigOption {
+        id: LEGACY_MODE_CONFIG_ID.clone(),
+        name: "Mode",
+        description: .None,
+        category: .Mode,
+        mechanism: .LegacyMode,
+        current_value,
+        options: move choices,
+    })
+}
+
+priv fn parse_legacy_choice(
+    entry: std.json.Value,
+    id_key: str,
+    mut seen_values: Set<str>,
+) -> Option<SessionConfigChoice> {
+    if !entry.is_object() { return .None }
+    let .Some(val_v) = entry.get_view(id_key) else { return .None }
+    let .Some(val_raw) = val_v.as_str() else { return .None }
+    let .Some(value) = safe_identifier(val_raw, MAX_CONFIG_ID_BYTES) else { return .None }
+    if !seen_values.insert(value.clone()) {
+        return .None
+    }
+    let name = match entry.get_view("name") {
+        .Some(nv) => match nv.as_str() {
+            .Some(raw) => {
+                let b = bounded_text(raw, MAX_CONFIG_LABEL_BYTES)
+                if b.is_empty() { value.clone() } else { b }
+            },
+            .None => value.clone(),
+        },
+        .None => value.clone(),
+    }
+    let description: Option<str> = match entry.get_view("description") {
+        .Some(dv) => match dv.as_str() {
+            .Some(raw) => {
+                let b = bounded_text(raw, MAX_CONFIG_DESC_BYTES)
+                if b.is_empty() { .None } else { .Some(b) }
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    .Some(SessionConfigChoice {
+        value,
+        name,
+        description,
+        group: .None,
+    })
+}
+
+pub fn is_unsafe_format_char(ch: u32) -> bool {
+    ch == 0x00ADu32
+        || ch == 0x061Cu32
+        || ch == 0x180Eu32
+        || (ch >= 0x200Bu32 && ch <= 0x200Fu32)
+        || (ch >= 0x202Au32 && ch <= 0x202Eu32)
+        || (ch >= 0x2060u32 && ch <= 0x2064u32)
+        || (ch >= 0x2066u32 && ch <= 0x206Fu32)
+        || ch == 0xFEFFu32
+        || (ch >= 0xFFF9u32 && ch <= 0xFFFBu32)
+}
+
+/// Accepts an identifier/value only when non-empty, within `max_bytes`, and free of control,
+/// whitespace, and bidi/format characters.
+pub fn safe_identifier(raw: str, max_bytes: u64) -> Option<str> {
+    if raw.is_empty() || raw.len() > max_bytes {
+        return .None
+    }
+    for ch in raw.chars() {
+        if is_rust_control(ch) || is_rust_whitespace(ch) || is_unsafe_format_char(ch) {
+            return .None
+        }
+    }
+    .Some(raw.clone())
+}
+
+/// Produces single-line, control-free display text bounded to at most `max_bytes` on a UTF-8
+/// char boundary.
+pub fn bounded_text(raw: str, max_bytes: u64) -> str {
+    let out = ""
+    let last_was_space = false
+    for ch in raw.chars() {
+        if is_rust_whitespace(ch) {
+            if !out.is_empty() && !last_was_space && out.len() < max_bytes {
+                out.push(" ")
+                last_was_space = true
+            }
+            continue
+        }
+        if is_rust_control(ch) || is_unsafe_format_char(ch) {
+            continue
+        }
+        if out.len() + utf8_len(ch) > max_bytes {
+            break
+        }
+        std.text.push_scalar(mut out, ch)
+        last_was_space = false
+    }
+    trim_end_spaces(out)
+}

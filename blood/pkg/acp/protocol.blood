@@ -1,0 +1,430 @@
+namespace zonda.acp
+
+/// ACP protocol version negotiated during `initialize`.
+pub const ACP_PROTOCOL_VERSION: u32 = 1
+
+/// Prompt content capabilities advertised by an ACP agent during `initialize`.
+@derive(Copy, Eq, Show, Default, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct PromptCapabilities {
+    pub image: bool = false
+    pub audio: bool = false
+    pub embedded_context: bool = false
+}
+
+/// Negotiated metadata returned by the external ACP agent on `initialize`.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct InitializeResult {
+    pub protocol_version: u32
+    pub agent_name: Option<str> = .None
+    pub agent_version: Option<str> = .None
+    pub supports_mcp_http: bool = false
+    pub prompt_capabilities: PromptCapabilities = PromptCapabilities {}
+}
+
+/// Lifecycle state of an agent tool-call step.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ToolCallStatus {
+    Pending
+    InProgress
+    Completed
+    Failed
+    Cancelled
+}
+
+/// Terminal reason reported by an ACP agent when `session/prompt` completes.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum StopReason {
+    EndTurn
+    Cancelled
+    MaxTokens
+    Refusal
+    Error
+}
+
+/// Persisted lifecycle state of a chat turn.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TurnStatus {
+    Running
+    Completed
+    Cancelled
+    Failed
+}
+
+/// Initial structured tool-call step emitted by an ACP agent.
+@derive(Eq)
+pub struct ToolCallStep {
+    pub tool_call_id: str
+    pub title: str
+    pub kind: Option<str> = .None
+    pub status: ToolCallStatus
+    pub raw_input: Option<std.json.Value> = .None
+}
+
+/// Incremental update to a previously reported tool-call step.
+@derive(Eq)
+pub struct ToolCallUpdate {
+    pub tool_call_id: str
+    pub title: Option<str> = .None
+    pub status: Option<ToolCallStatus> = .None
+    pub raw_output: Option<std.json.Value> = .None
+}
+
+/// Ordered event emitted during an ACP prompt turn and forwarded over `zondad`'s WebSocket stream.
+@derive(Eq)
+pub enum AgentEvent {
+    MessageChunk { text: str }
+    ThoughtChunk { text: str }
+    ToolCall(ToolCallStep)
+    ToolCallUpdate(ToolCallUpdate)
+    ConfigOptionsUpdated { config: SessionConfigState }
+    CurrentModeUpdated { mode_id: str }
+    TurnCompleted { stop_reason: StopReason }
+    TurnFailed { error: str }
+}
+
+pub fn AgentEvent.encode_json(ev: AgentEvent) -> str {
+    let out = std.bytes.Bytes.new()
+    match ev {
+        .MessageChunk { text } => {
+            out.push_str("{\"event\":\"message_chunk\",\"text\":")
+            out.push_str(std.json.encode(text))
+            out.push_byte('}')
+        },
+        .ThoughtChunk { text } => {
+            out.push_str("{\"event\":\"thought_chunk\",\"text\":")
+            out.push_str(std.json.encode(text))
+            out.push_byte('}')
+        },
+        .ToolCall(step) => {
+            out.push_str("{\"event\":\"tool_call\",\"tool_call_id\":")
+            out.push_str(std.json.encode(step.tool_call_id))
+            out.push_str(",\"title\":")
+            out.push_str(std.json.encode(step.title))
+            out.push_str(",\"kind\":")
+            match step.kind {
+                .Some(k) => out.push_str(std.json.encode(k)),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"status\":")
+            out.push_str(std.json.encode(step.status))
+            out.push_str(",\"raw_input\":")
+            match step.raw_input {
+                .Some(v) => push_json_value_canonical(mut out, v),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .ToolCallUpdate(upd) => {
+            out.push_str("{\"event\":\"tool_call_update\",\"tool_call_id\":")
+            out.push_str(std.json.encode(upd.tool_call_id))
+            out.push_str(",\"title\":")
+            match upd.title {
+                .Some(t) => out.push_str(std.json.encode(t)),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"status\":")
+            match upd.status {
+                .Some(s) => out.push_str(std.json.encode(s)),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"raw_output\":")
+            match upd.raw_output {
+                .Some(v) => push_json_value_canonical(mut out, v),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .ConfigOptionsUpdated { config } => {
+            out.push_str("{\"event\":\"config_options_updated\",\"config\":")
+            config.push_json(mut out)
+            out.push_byte('}')
+        },
+        .CurrentModeUpdated { mode_id } => {
+            out.push_str("{\"event\":\"current_mode_updated\",\"mode_id\":")
+            out.push_str(std.json.encode(mode_id))
+            out.push_byte('}')
+        },
+        .TurnCompleted { stop_reason } => {
+            out.push_str("{\"event\":\"turn_completed\",\"stop_reason\":")
+            out.push_str(std.json.encode(stop_reason))
+            out.push_byte('}')
+        },
+        .TurnFailed { error } => {
+            out.push_str("{\"event\":\"turn_failed\",\"error\":")
+            out.push_str(std.json.encode(error))
+            out.push_byte('}')
+        },
+    }
+    out.into_str_lossy()
+}
+
+pub fn AgentEvent.decode_json(text: str) -> AgentEvent fails { AcpError } {
+    let parsed = try std.json.Value.parse(text)
+    let v = match parsed {
+        .Ok(val) => val,
+        .Err(bad) => fail AcpError.MalformedJson {
+            class: classify_json_error(text, bad),
+            reason: bad.format(),
+        },
+    }
+    let .Object { keys, values } = v else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected object for AgentEvent" }
+    }
+    let .Some(tag_val) = v.get_view("event") else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing tag `event`" }
+    }
+    let .Some(tag) = tag_val.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `event`" }
+    }
+    match tag {
+        "message_chunk" => {
+            check_known_keys(keys, ["event", "text"])?
+            .MessageChunk { text: require_str(v, "text")? }
+        },
+        "thought_chunk" => {
+            check_known_keys(keys, ["event", "text"])?
+            .ThoughtChunk { text: require_str(v, "text")? }
+        },
+        "tool_call" => {
+            check_known_keys(keys, ["event", "tool_call_id", "title", "kind", "status", "raw_input"])?
+            let tool_call_id = require_str(v, "tool_call_id")?
+            let title = require_str(v, "title")?
+            let kind = optional_str(v, "kind")?
+            let status_str = require_str(v, "status")?
+            let .Some(status) = parse_tool_call_status(status_str) else {
+                fail AcpError.MalformedJson { class: "json Data", reason: "invalid `status`" }
+            }
+            let raw_input: Option<std.json.Value> = match v.get_view("raw_input") {
+                .None => .None,
+                .Some(rv) if rv.is_null() => .None,
+                .Some(rv) => .Some(rv.to_owned()),
+            }
+            .ToolCall(ToolCallStep { tool_call_id, title, kind, status, raw_input })
+        },
+        "tool_call_update" => {
+            check_known_keys(keys, ["event", "tool_call_id", "title", "status", "raw_output"])?
+            let tool_call_id = require_str(v, "tool_call_id")?
+            let title = optional_str(v, "title")?
+            let status: Option<ToolCallStatus> = match v.get_view("status") {
+                .None => .None,
+                .Some(sv) if sv.is_null() => .None,
+                .Some(sv) => match sv.as_str() {
+                    .Some(s) => match parse_tool_call_status(s) {
+                        .Some(st) => .Some(st),
+                        .None => fail AcpError.MalformedJson { class: "json Data", reason: "invalid `status`" },
+                    },
+                    .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `status`" },
+                },
+            }
+            let raw_output: Option<std.json.Value> = match v.get_view("raw_output") {
+                .None => .None,
+                .Some(rv) if rv.is_null() => .None,
+                .Some(rv) => .Some(rv.to_owned()),
+            }
+            .ToolCallUpdate(ToolCallUpdate { tool_call_id, title, status, raw_output })
+        },
+        "config_options_updated" => {
+            check_known_keys(keys, ["event", "config"])?
+            let .Some(cfg_v) = v.get_view("config") else {
+                fail AcpError.MalformedJson { class: "json Data", reason: "missing field `config`" }
+            }
+            .ConfigOptionsUpdated { config: SessionConfigState.from_json_value(cfg_v)? }
+        },
+        "current_mode_updated" => {
+            check_known_keys(keys, ["event", "mode_id"])?
+            .CurrentModeUpdated { mode_id: require_str(v, "mode_id")? }
+        },
+        "turn_completed" => {
+            check_known_keys(keys, ["event", "stop_reason"])?
+            let sr = require_str(v, "stop_reason")?
+            let stop_reason: StopReason = match sr {
+                "end_turn" => .EndTurn,
+                "cancelled" => .Cancelled,
+                "max_tokens" => .MaxTokens,
+                "refusal" => .Refusal,
+                "error" => .Error,
+                _ => fail AcpError.MalformedJson { class: "json Data", reason: "invalid `stop_reason`" },
+            }
+            .TurnCompleted { stop_reason }
+        },
+        "turn_failed" => {
+            check_known_keys(keys, ["event", "error"])?
+            .TurnFailed { error: require_str(v, "error")? }
+        },
+        _ => fail AcpError.MalformedJson { class: "json Data", reason: "unknown event variant `$tag`" },
+    }
+}
+
+priv fn check_known_keys(keys: buf<str>, allowed: [str]) fails { AcpError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let ok = for j in 0..allowed.len {
+            if k == allowed[j] { break true }
+        } else { false }
+        if !ok {
+            fail AcpError.MalformedJson { class: "json Data", reason: "unknown field `$k`" }
+        }
+        if !seen.insert(k.clone()) {
+            fail AcpError.MalformedJson { class: "json Data", reason: "duplicate field `$k`" }
+        }
+    }
+}
+
+priv fn require_str(v: std.json.Value, key: str) -> str fails { AcpError } {
+    let .Some(fv) = v.get_view(key) else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "missing field `$key`" }
+    }
+    let .Some(s) = fv.as_str() else {
+        fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `$key`" }
+    }
+    s
+}
+
+priv fn optional_str(v: std.json.Value, key: str) -> Option<str> fails { AcpError } {
+    match v.get_view(key) {
+        .None => .None,
+        .Some(fv) if fv.is_null() => .None,
+        .Some(fv) => match fv.as_str() {
+            .Some(s) => .Some(s),
+            .None => fail AcpError.MalformedJson { class: "json Data", reason: "expected string for `$key`" },
+        },
+    }
+}
+
+/// Parses an ACP `session/update` notification `params.update` JSON object into a typed `AgentEvent`.
+/// Returns `.None` for valid but unrecognized/informational update variants so future ACP
+/// extensions do not break streaming.
+pub fn parse_session_update(update: std.json.Value) -> Option<AgentEvent> {
+    if !update.is_object() { return .None }
+    let .Some(kind_val) = update.get_view("sessionUpdate") else { return .None }
+    let .Some(kind) = kind_val.as_str() else { return .None }
+
+    match kind {
+        "agent_message_chunk" => {
+            let .Some(text) = extract_text_content(update.get_view("content")) else { return .None }
+            .Some(.MessageChunk { text })
+        },
+        "agent_thought_chunk" => {
+            let .Some(text) = extract_text_content(update.get_view("content")) else { return .None }
+            .Some(.ThoughtChunk { text })
+        },
+        "tool_call" => {
+            let .Some(id_val) = update.get_view("toolCallId") else { return .None }
+            let .Some(tool_call_id) = id_val.as_str() else { return .None }
+            let title = match update.get_view("title") {
+                .Some(tv) => tv.as_str() ?? "Tool call",
+                .None => "Tool call",
+            }
+            let step_kind: Option<str> = match update.get_view("kind") {
+                .Some(kv) => kv.as_str(),
+                .None => .None,
+            }
+            let status: ToolCallStatus = match update.get_view("status") {
+                .Some(sv) => match sv.as_str() {
+                    .Some(s) => parse_tool_call_status(s) ?? .Pending,
+                    .None => .Pending,
+                },
+                .None => .Pending,
+            }
+            let raw_input: Option<std.json.Value> = match update.get_view("rawInput") {
+                .Some(rv) => .Some(rv.to_owned()),
+                .None => .None,
+            }
+            .Some(.ToolCall(ToolCallStep {
+                tool_call_id,
+                title,
+                kind: step_kind,
+                status,
+                raw_input,
+            }))
+        },
+        "tool_call_update" => {
+            let .Some(id_val) = update.get_view("toolCallId") else { return .None }
+            let .Some(tool_call_id) = id_val.as_str() else { return .None }
+            let title: Option<str> = match update.get_view("title") {
+                .Some(tv) => tv.as_str(),
+                .None => .None,
+            }
+            let status: Option<ToolCallStatus> = match update.get_view("status") {
+                .Some(sv) => match sv.as_str() {
+                    .Some(s) => parse_tool_call_status(s),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            let raw_output: Option<std.json.Value> = match update.get_view("rawOutput") {
+                .Some(rv) => .Some(rv.to_owned()),
+                .None => .None,
+            }
+            .Some(.ToolCallUpdate(ToolCallUpdate {
+                tool_call_id,
+                title,
+                status,
+                raw_output,
+            }))
+        },
+        "config_option_update" => {
+            let .Some(parsed) = SessionConfigState.parse_update(update) else { return .None }
+            let config = match parsed {
+                .Replace(cfg) => cfg,
+                .Merge(cfg) => cfg,
+            }
+            .Some(.ConfigOptionsUpdated { config })
+        },
+        "current_mode_update" => {
+            let raw_val = match update.get_view("currentModeId") {
+                .Some(v) => v,
+                .None => match update.get_view("modeId") {
+                    .Some(v) => v,
+                    .None => return .None,
+                },
+            }
+            let .Some(raw_mode) = raw_val.as_str() else { return .None }
+            if raw_mode.is_empty() || raw_mode.len() > MAX_CONFIG_ID_BYTES {
+                return .None
+            }
+            let .Some(mode_id) = safe_identifier(raw_mode, MAX_CONFIG_ID_BYTES) else { return .None }
+            .Some(.CurrentModeUpdated { mode_id })
+        },
+        _ => .None,
+    }
+}
+
+pub fn parse_stop_reason(raw: Option<str>) -> StopReason {
+    match raw {
+        .Some("end_turn") | .None => .EndTurn,
+        .Some("cancelled") => .Cancelled,
+        .Some("max_tokens") => .MaxTokens,
+        .Some("refusal") => .Refusal,
+        .Some(_) => .Error,
+    }
+}
+
+priv fn parse_tool_call_status(raw: str) -> Option<ToolCallStatus> {
+    match raw {
+        "pending" => .Some(.Pending),
+        "in_progress" => .Some(.InProgress),
+        "completed" => .Some(.Completed),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+priv fn extract_text_content(content: Option<view std.json.Value>) -> Option<str> {
+    let .Some(val) = content else { return .None }
+    if val.as_str() is .Some(s) {
+        return .Some(s)
+    }
+    if !val.is_object() { return .None }
+    match val.get_view("text") {
+        .Some(tv) => tv.as_str(),
+        .None => .None,
+    }
+}
