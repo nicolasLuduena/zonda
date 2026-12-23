@@ -1,0 +1,465 @@
+/// Unit and Desk-level integration tests for Phase 2 S3 media import, status, relink,
+/// consolidate, asset rollback, font inspection, and exported MCP tool helpers.
+namespace zondad
+
+const MEDIA_TEST_NOW: str = "2026-12-21T10:00:00Z"
+
+priv fn media_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for candidate in [
+        "../tests/fixtures/${name}",
+        "tests/fixtures/${name}",
+        "../../tests/fixtures/${name}",
+        "../../../tests/fixtures/${name}",
+    ] {
+        if std.sys.Fs.exists(candidate) ?? false {
+            return std.sys.Fs.resolve(candidate)?
+        }
+    }
+    std.sys.Fs.resolve("../tests/fixtures/${name}")?
+}
+
+priv fn dummy_smart_media(id: str) -> zonda.doc.SmartMedia {
+    zonda.doc.SmartMedia {
+        id: id.clone(),
+        kind: .Image,
+        storage: .CopiedAsset,
+        asset_path: "assets/${id}.png",
+        sha256: "a".repeat(64),
+        size_bytes: 16,
+        width: 4,
+        height: 4,
+        duration: .None,
+    }
+}
+
+priv fn copy_fixture_to(fixture_name: str, dst: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = media_fixture(fixture_name)?
+    let bytes = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, bytes)?
+    std.sys.Fs.resolve(dst)?
+}
+
+test "derive_media_id sanitizes stems, caps length, falls back, and deduplicates" {
+    let existing = Map.new<str, zonda.doc.SmartMedia>()
+    assert derive_media_id("/tmp/Hero Quad (Final)!!.PNG", existing) == "media-hero-quad--final"
+    assert derive_media_id("/tmp/---.png", existing) == "media-asset"
+    assert derive_media_id("/", existing) == "media-asset"
+    assert derive_media_id("/tmp/.hidden.png", existing) == "media-hidden"
+    assert derive_media_id("/tmp/.bashrc", existing) == "media-bashrc"
+    assert derive_media_id("/tmp/a_b-c_123.mp4", existing) == "media-a_b-c_123"
+    // 40-char cap trims trailing dashes produced at the truncation boundary.
+    let long_stem = "${"a".repeat(39)}---tail.png"
+    assert derive_media_id("/tmp/${long_stem}", existing) == "media-${"a".repeat(39)}"
+
+    existing.insert("media-clip", dummy_smart_media("media-clip"))
+    assert derive_media_id("/tmp/clip.mp4", existing) == "media-clip-2"
+    existing.insert("media-clip-2", dummy_smart_media("media-clip-2"))
+    assert derive_media_id("/tmp/clip.mp4", existing) == "media-clip-3"
+}
+
+test "commit_imported_smart_media rolls back orphan asset on failure and preserves referenced" {
+    provide { Machine } {
+        let td = std.test.TempDir.with_prefix("zondad_s3_rollback_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let canonical_dir = init_project(std.path.join(td.path(), "proj"), "Import Rollback", MEDIA_TEST_NOW)?
+
+        let assets_dir = std.path.join(canonical_dir, zonda.doc.ASSETS_DIR_NAME)
+        std.sys.Fs.make_dir_all(assets_dir)?
+
+        let existing_file = std.path.join(assets_dir, "existing.png")
+        std.sys.Fs.write(existing_file, b"existing-asset-bytes")?
+        let existing_sha = zonda.doc.sha256_file(existing_file)?
+        let existing_media = zonda.doc.SmartMedia {
+            id: "media-dup",
+            kind: .Image,
+            storage: .CopiedAsset,
+            asset_path: "${zonda.doc.ASSETS_DIR_NAME}/existing.png",
+            sha256: existing_sha,
+            size_bytes: 20,
+            width: 32,
+            height: 32,
+            duration: .None,
+        }
+        let project = zonda.doc.load_project_dir(canonical_dir)?
+        project.media.insert(existing_media.id.clone(), existing_media.clone())
+        let _ = zonda.doc.save_project_dir(canonical_dir, project)?
+
+        let store = zonda.engine.ProjectStore.open(canonical_dir)?
+        let before_assets = asset_files(canonical_dir)
+
+        // 1. Newly created orphan file in assets/ is removed when commit fails with DuplicateId.
+        let orphan_file = std.path.join(assets_dir, "orphan.png")
+        std.sys.Fs.write(orphan_file, b"orphan-asset-bytes")?
+        let orphan_sha = zonda.doc.sha256_file(orphan_file)?
+        let conflicting = zonda.doc.SmartMedia {
+            id: "media-dup",
+            kind: .Image,
+            storage: .CopiedAsset,
+            asset_path: "${zonda.doc.ASSETS_DIR_NAME}/orphan.png",
+            sha256: orphan_sha,
+            size_bytes: 18,
+            width: 32,
+            height: 32,
+            duration: .None,
+        }
+        let detected = detect_newly_created_asset(canonical_dir, conflicting, before_assets)
+        assert detected is .Some(_)
+        assert detect_newly_created_asset(canonical_dir, existing_media, before_assets) is .None
+
+        let failed = try commit_imported_smart_media(
+            canonical_dir,
+            mut store,
+            conflicting,
+            detected,
+            "2026-12-21T10:01:00Z",
+        )
+        assert failed is .Err(.Engine(.DuplicateId { .. }))
+        assert !(std.sys.Fs.exists(orphan_file) ?? true)
+        assert std.sys.Fs.exists(existing_file) ?? false
+
+        // 2. Rollback never deletes a referenced asset in persisted zonda.json.
+        rollback_imported_asset_file(canonical_dir, existing_file)
+        assert std.sys.Fs.exists(existing_file) ?? false
+
+        // 3. Rollback never deletes files outside `<project>/assets/` (even a sibling `assets2/`).
+        let sibling_dir = std.path.join(canonical_dir, "assets2")
+        std.sys.Fs.make_dir_all(sibling_dir)?
+        let outside_file = std.path.join(sibling_dir, "keep.png")
+        std.sys.Fs.write(outside_file, b"keep-me")?
+        rollback_imported_asset_file(canonical_dir, outside_file)
+        assert std.sys.Fs.exists(outside_file) ?? false
+    }
+}
+
+test "media request decoders enforce deny_unknown_fields, duplicate checks, and limits" {
+    let imp = decode_import_media_request(
+        b"{\"project_dir\":\"/p\",\"source_path\":\"/a.png\",\"media_id\":null,\"asset_file_name\":\"x.png\",\"is_ai_generated\":true}",
+    )?
+    assert imp.project_dir == "/p" && imp.source_path == "/a.png"
+    assert imp.media_id is .None && imp.asset_file_name == .Some("x.png") && imp.is_ai_generated
+
+    let rel = decode_relink_media_request(
+        b"{\"project_dir\":\"/p\",\"search_dir\":\"/s\",\"require_checksum_match\":true}",
+    )?
+    assert rel.project_dir == "/p" && rel.search_dir == .Some("/s") && rel.candidate_path is .None && rel.require_checksum_match
+
+    let cons = decode_consolidate_media_request(b"{\"project_dir\":\"/p\",\"media_ids\":[\"m1\",\"m2\"]}")?
+    assert cons.project_dir == "/p" && cons.media_ids == ["m1", "m2"]
+
+    let cons_empty = decode_consolidate_media_request(b"{\"project_dir\":\"/p\"}")?
+    assert cons_empty.media_ids.is_empty()
+
+    for bad_imp in [
+        "{\"project_dir\":\"/p\"}",
+        "{\"project_dir\":\"/p\",\"source_path\":\"/a\",\"extra\":1}",
+        "{\"project_dir\":\"/p\",\"source_path\":\"/a\",\"source_path\":\"/b\"}",
+        "{\"project_dir\":\"/p\",\"source_path\":\"/a\",\"is_ai_generated\":null}",
+    ] {
+        let res = try decode_import_media_request(std.bytes.of_str(bad_imp))
+        assert res is .Err(e) && e.to_reply().status == 400
+    }
+    for bad_rel in [
+        "{}",
+        "{\"project_dir\":\"/p\",\"unknown\":true}",
+        "{\"project_dir\":\"/p\",\"search_dir\":\"/a\",\"search_dir\":\"/b\"}",
+    ] {
+        let res = try decode_relink_media_request(std.bytes.of_str(bad_rel))
+        assert res is .Err(e) && e.to_reply().status == 400
+    }
+    for bad_cons in [
+        "{}",
+        "{\"project_dir\":\"/p\",\"media_ids\":null}",
+        "{\"project_dir\":\"/p\",\"extra\":[]}",
+    ] {
+        let res = try decode_consolidate_media_request(std.bytes.of_str(bad_cons))
+        assert res is .Err(e) && e.to_reply().status == 400
+    }
+}
+
+test "media handlers import image/video/fonts, undo/redo, and reject invalid sources" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_s3_import_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "studio"), "S3 Import", MEDIA_TEST_NOW)?
+        let incoming = std.path.join(td.path(), "incoming")
+        std.sys.Fs.make_dir_all(incoming)?
+
+        let src_img = copy_fixture_to("a2_sample_quad.png", std.path.join(incoming, "quad_src.png"))?
+        let src_vid = copy_fixture_to("v1_bt709_quads.mp4", std.path.join(incoming, "clip_bt709.mp4"))?
+        let font_block = copy_fixture_to("fonts/zonda-fixture-block.ttf", std.path.join(incoming, "zonda-fixture-block.ttf"))?
+        let font_alt = copy_fixture_to("fonts/zonda-fixture-block-alt.ttf", std.path.join(incoming, "zonda-fixture-block-alt.ttf"))?
+        let font_slab = copy_fixture_to("fonts/zonda-fixture-slab.otf", std.path.join(incoming, "zonda-fixture-slab.otf"))?
+
+        let d = desk_for(folder)?
+
+        // 1. Import PNG with explicit media_id & asset_file_name.
+        let (r1, c1) = d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(src_img)},\"media_id\":\"media-quad\",\"asset_file_name\":\"quad.png\"}",
+        )?
+        assert r1.status == 200
+        assert r1.body.contains("\"media_id\"") == false
+        assert r1.body.contains("\"id\":\"media-quad\"")
+        assert r1.body.contains("\"missing_media\":[]")
+        assert r1.body.contains("\"base_revision\":0,\"revision\":1")
+        assert !r1.body.contains("\"font_family\"")
+        let .Some(ch1) = c1 else { fail Failure { message: "expected diff event" } }
+        assert ch1.base == 0 && ch1.revision == 1 && ch1.event.contains("\"type\":\"diff\"")
+
+        // 2. Undo & Redo import cleanly.
+        let (u1, cu1) = d.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder)}}")?
+        assert u1.status == 200 && u1.body.contains("\"revision\":2") && cu1 is .Some(_)
+        let (re1, cre1) = d.told("/v1/projects/redo", "{\"project_dir\":${quoted(folder)}}")?
+        assert re1.status == 200 && re1.body.contains("\"revision\":3") && cre1 is .Some(_)
+
+        // 3. Auto-derived media_id for video.
+        let (r2, c2) = d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(src_vid)}}",
+        )?
+        assert r2.status == 200 && r2.body.contains("\"id\":\"media-clip_bt709\"") && c2 is .Some(_)
+
+        // 4. Font imports: used, shadowed, distinct family used, and earlier-sorting replacement.
+        let (rf1, _) = d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(font_block)}}",
+        )?
+        assert rf1.status == 200
+        assert rf1.body.contains("\"font_family\":\"Zonda Fixture Block\"")
+        assert rf1.body.contains("\"font_usage\":\"used\"")
+        assert !rf1.body.contains("\"font_replaces\"")
+
+        let (rf2, _) = d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(font_alt)}}",
+        )?
+        assert rf2.status == 200
+        assert rf2.body.contains("\"font_family\":\"Zonda Fixture Block\"")
+        assert rf2.body.contains("\"font_usage\":\"shadowed\"")
+
+        let (rf3, _) = d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(font_slab)}}",
+        )?
+        assert rf3.status == 200
+        assert rf3.body.contains("\"font_family\":\"Zonda Fixture Slab\"")
+        assert rf3.body.contains("\"font_usage\":\"used\"")
+
+        let alt_bytes = std.sys.Fs.read(font_alt)?
+        alt_bytes.push(0u8)
+        let other_font = std.path.join(incoming, "other.ttf")
+        std.sys.Fs.write(other_font, alt_bytes)?
+        let (rf4, _) = d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(other_font)},\"media_id\":\"a-font\"}",
+        )?
+        assert rf4.status == 200
+        assert rf4.body.contains("\"font_usage\":\"used\"")
+        assert rf4.body.contains("\"font_replaces\":[\"media-zonda-fixture-block\"]")
+
+        // 5. Security & validation refusals on import.
+        let link = std.path.join(incoming, "link.png")
+        std.sys.Fs.symlink(src_img, link)?
+        for (bad_src, expect_status) in [
+            ("", 400u16),
+            ("relative/quad.png", 400u16),
+            ("/tmp/../etc/passwd", 400u16),
+            (link.clone(), 400u16),
+            (incoming.clone(), 400u16),
+            (std.path.join(incoming, "does_not_exist.png"), 404u16),
+        ] {
+            let err = try d.told(
+                "/v1/projects/media/import",
+                "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(bad_src)}}",
+            )
+            assert err is .Err(e) && e.to_reply().status == expect_status
+        }
+
+        // Duplicate media_id rejected cleanly.
+        let dup = try d.told(
+            "/v1/projects/media/import",
+            "{\"project_dir\":${quoted(folder)},\"source_path\":${quoted(src_img)},\"media_id\":\"media-quad\"}",
+        )
+        assert dup is .Err(e) && e.to_reply().status == 400
+    }
+}
+
+test "media status, relink, and consolidate handlers and MCP tool helpers work end-to-end" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_s3_relink_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = init_project(std.path.join(td.path(), "proj"), "S3 Relink", MEDIA_TEST_NOW)?
+        let dir_a = std.path.join(td.path(), "ext_a")
+        let dir_b = std.path.join(td.path(), "ext_b")
+        std.sys.Fs.make_dir_all(dir_a)?
+        std.sys.Fs.make_dir_all(dir_b)?
+
+        let vid_a = copy_fixture_to("v1_bt709_quads.mp4", std.path.join(dir_a, "cam_a.mp4"))?
+        let vid_sha = zonda.doc.sha256_file(vid_a)?
+        let vid_size = std.sys.Fs.stat(vid_a)?.len
+        let project = zonda.doc.load_project_dir(folder)?
+        project.media.insert("media-cam-a", zonda.doc.SmartMedia {
+            id: "media-cam-a",
+            kind: .Video,
+            storage: .PathReference,
+            asset_path: vid_a.clone(),
+            sha256: vid_sha.clone(),
+            size_bytes: vid_size,
+            width: 128,
+            height: 96,
+            duration: .None,
+        })
+        let _ = zonda.doc.save_project_dir(folder, project)?
+
+        // Move file to dir_b with a different name.
+        let vid_moved = std.path.join(dir_b, "cam_a_renamed.mp4")
+        std.sys.Fs.rename(vid_a, vid_moved)?
+
+        let d = desk_for(folder)?
+
+        // 1. media/status reports the missing PathReference asset.
+        let (st1, ch_st) = d.told("/v1/projects/media/status", "{\"project_dir\":${quoted(folder)}}")?
+        assert st1.status == 200 && ch_st is .None
+        assert st1.body.contains("\"total_media\":1")
+        assert st1.body.contains("\"media_id\":\"media-cam-a\"")
+        assert st1.body.contains("\"reason\":\"not_found\"")
+
+        // 2. Validation refusals on relink.
+        let both = try d.told(
+            "/v1/projects/media/relink",
+            "{\"project_dir\":${quoted(folder)},\"candidate_path\":${quoted(vid_moved)},\"search_dir\":${quoted(dir_b)}}",
+        )
+        assert both is .Err(e) && e.to_reply().status == 400
+        let neither = try d.told("/v1/projects/media/relink", "{\"project_dir\":${quoted(folder)}}")
+        assert neither is .Err(e) && e.to_reply().status == 400
+        let no_id = try d.told(
+            "/v1/projects/media/relink",
+            "{\"project_dir\":${quoted(folder)},\"candidate_path\":${quoted(vid_moved)}}",
+        )
+        assert no_id is .Err(e) && e.to_reply().status == 400
+        let rel_dir = try d.told(
+            "/v1/projects/media/relink",
+            "{\"project_dir\":${quoted(folder)},\"search_dir\":\"relative/dir\"}",
+        )
+        assert rel_dir is .Err(e) && e.to_reply().status == 400
+
+        // 3. Relink via search_dir locates renamed file by SHA-256 and emits diff.
+        let (rl1, ch_rl) = d.told(
+            "/v1/projects/media/relink",
+            "{\"project_dir\":${quoted(folder)},\"search_dir\":${quoted(dir_b)},\"require_checksum_match\":true}",
+        )?
+        assert rl1.status == 200 && ch_rl is .Some(_)
+        assert rl1.body.contains("\"match_kind\":\"search_sha256\"")
+        assert rl1.body.contains("\"missing_media\":[]")
+        assert rl1.body.contains("\"revision\":1")
+
+        // 4. Second relink finds no missing media -> no-op, no diff, no WS change.
+        let (rl_noop, ch_noop) = d.told(
+            "/v1/projects/media/relink",
+            "{\"project_dir\":${quoted(folder)},\"search_dir\":${quoted(dir_b)}}",
+        )?
+        assert rl_noop.status == 200 && ch_noop is .None
+        assert rl_noop.body.contains("\"relinked\":[]")
+        assert !rl_noop.body.contains("\"diff\"")
+
+        // 5. Consolidate materializes into assets/ and emits diff.
+        let (co1, ch_co) = d.told(
+            "/v1/projects/media/consolidate",
+            "{\"project_dir\":${quoted(folder)}}",
+        )?
+        assert co1.status == 200 && ch_co is .Some(_)
+        assert co1.body.contains("\"new_path\":\"assets/")
+        assert co1.body.contains("\"revision\":2")
+
+        // 6. Second consolidate is a no-op with already_local_count: 1.
+        let (co2, ch_co2) = d.told(
+            "/v1/projects/media/consolidate",
+            "{\"project_dir\":${quoted(folder)}}",
+        )?
+        assert co2.status == 200 && ch_co2 is .None
+        assert co2.body.contains("\"consolidated\":[]")
+        assert co2.body.contains("\"already_local_count\":1")
+        assert !co2.body.contains("\"diff\"")
+
+        // 7. Exported MCP tool helpers with pre-turn snapshot capture.
+        let quad = copy_fixture_to("a2_sample_quad.png", std.path.join(dir_b, "mcp_quad.png"))?
+        let imp_tool = import_media_tool(
+            mut d,
+            folder,
+            quad,
+            .Some("mcp-img"),
+            .Some("AI turn t1 (turn-1): pre-turn"),
+            false,
+        )?
+        assert imp_tool.change is .Some(_) && imp_tool.pre_snapshot_id is .Some(_)
+        assert imp_tool.json.contains("\"id\":\"mcp-img\"")
+
+        let status_tool = media_status_tool(mut d, folder, false)?
+        assert status_tool.change is .None && status_tool.json.contains("\"total_media\":2")
+
+        // relink_media_tool enforces require_checksum_match=true and rejects wrong checksum.
+        let av_vid = copy_fixture_to("p5_av_sample.mp4", std.path.join(dir_b, "different.mp4"))?
+        let wrong_relink = try relink_media_tool(mut d, folder, "media-cam-a", av_vid, .None, false)
+        assert wrong_relink is .Err(e) && e.to_reply().status == 400
+
+        // relink_media_tool succeeds with matching checksum file and captures pre-turn snapshot.
+        let ok_relink = relink_media_tool(
+            mut d,
+            folder,
+            "media-cam-a",
+            vid_moved,
+            .Some("AI turn t1 (turn-2): pre-turn"),
+            false,
+        )?
+        assert ok_relink.change is .Some(_) && ok_relink.pre_snapshot_id is .Some(_)
+
+        // consolidate_media_tool consolidates the single relinked media_id back into assets/.
+        let ok_cons = consolidate_media_tool(
+            mut d,
+            folder,
+            .Some("media-cam-a"),
+            .Some("AI turn t1 (turn-3): pre-turn"),
+            false,
+        )?
+        assert ok_cons.change is .Some(_) && ok_cons.pre_snapshot_id is .Some(_)
+
+        // export_status_tool validates project_dir and job_id.
+        let (exp_dir, exp_id) = export_status_tool(mut d, folder, .Some("export-1"), false)?
+        assert exp_dir == folder && exp_id == .Some("export-1")
+        assert (try export_status_tool(mut d, folder, .Some("../bad"), false)) is .Err(e) && e.to_reply().status == 400
+    }
+}
+
+test "export format and validation helpers omit PDF and reject traversal" {
+    assert parse_export_format("png")? == .Png
+    assert parse_export_format(" JPG ")? == .Jpg
+    assert parse_export_format("WebP")? == .Webp
+    assert parse_export_format("mp4")? == .Mp4
+    // PDF is intentionally left out in Phase 2 (#212).
+    assert (try parse_export_format("pdf")) is .Err(e) && e.to_reply().status == 400
+    assert (try parse_export_format("gif")) is .Err(_)
+    assert (try parse_export_format("")) is .Err(_)
+
+    validate_export_output_name("hero.png")?
+    validate_export_output_name("social/instagram-story.png")?
+    for bad in [
+        "",
+        "   ",
+        "../escape.png",
+        "a/../../escape.png",
+        "/absolute.png",
+        "a\\b.png",
+        ".hidden.png",
+        "dir/.hidden/file.png",
+        "a//b.png",
+        "nul\0.png",
+    ] {
+        assert (try validate_export_output_name(bad)) is .Err(e) && e.to_reply().status == 400
+    }
+    assert (try validate_export_output_name("${"a".repeat(256)}.png")) is .Err(_)
+
+    validate_export_job_id("export-1")?
+    for bad in ["", "   ", "job/1", "job\\1", "..", "job..1", "job\0"] {
+        assert (try validate_export_job_id(bad)) is .Err(e) && e.to_reply().status == 400
+    }
+}

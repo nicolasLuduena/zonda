@@ -1,0 +1,507 @@
+/// Smart Media import, status, relink, and consolidate handlers for `zondad`,
+/// ported from `crates/zondad/src/server.rs` (`derive_media_id`, `rollback_imported_asset_file`,
+/// `commit_imported_smart_media`, `describe_imported_font`, `handle_media_import`,
+/// `handle_media_status`, `handle_media_relink`, `handle_media_consolidate`).
+namespace zondad
+
+/// Extracts the file stem of `path`, matching Rust's `Path::file_stem` semantics:
+/// strips trailing slashes, takes the final segment, and splits at the last `.` except when
+/// the only `.` is at index 0 (e.g. `".bashrc"` -> `".bashrc"`, `".hidden.png"` -> `".hidden"`).
+priv fn path_file_stem(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let name = "${path[start..end]}"
+    if name == "." || name == ".." { return .None }
+    let dot: Option<u64> = .None
+    let i: u64 = 0
+    while i < name.len() {
+        if name.byte(i) == '.' { dot = .Some(i) }
+        i += 1
+    }
+    match dot {
+        .Some(pos) if pos > 0 => .Some("${name[0..pos]}"),
+        _ => .Some(name),
+    }
+}
+
+priv fn trim_dashes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '-' { start += 1 }
+    while end > start && s.byte(end - 1) == '-' { end -= 1 }
+    "${s[start..end]}"
+}
+
+/// Derives a unique, sanitized Smart Media identifier from `source_path` against `existing`,
+/// matching `derive_media_id` in `crates/zondad/src/server.rs`.
+pub fn derive_media_id(source_path: str, existing: Map<str, zonda.doc.SmartMedia>) -> str {
+    let raw_stem = path_file_stem(source_path) ?? "asset"
+    let sanitized = std.bytes.Bytes.new()
+    for ch in raw_stem.chars() {
+        if (ch >= 'a' && ch <= 'z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '-'
+            || ch == '_'
+        {
+            sanitized.push_byte(ch.to_u8())
+        } else if ch >= 'A' && ch <= 'Z' {
+            sanitized.push_byte((ch + 32u32).to_u8())
+        } else {
+            sanitized.push_byte('-')
+        }
+    }
+    let clean = sanitized.to_str() ?? ""
+    let trimmed = trim_dashes(clean)
+    let capped = if trimmed.len() > 40 { "${trimmed[0..40]}" } else { trimmed }
+    let slug = trim_dashes(capped)
+    let base = if slug.is_empty() { "media-asset" } else { "media-${slug}" }
+    if !existing.contains(base) { return base }
+    let suffix: u32 = 2
+    loop {
+        let candidate = "${base}-${suffix}"
+        if !existing.contains(candidate) { return candidate }
+        suffix = if suffix < std.u32.MAX { suffix + 1 } else { std.u32.MAX }
+    }
+}
+
+/// Component-wise directory containment check matching Rust's `Path::starts_with`.
+priv fn path_within_dir(path: str, dir: str) -> bool {
+    if dir == "/" { return path.starts_with("/") }
+    path == dir || (path.starts_with(dir) && path.len() > dir.len() && path.byte(dir.len()) == '/')
+}
+
+priv fn remove_media_file_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Removes a newly created asset file inside `<project>/assets/` when a commit fails,
+/// never deleting files outside `assets/` or files referenced by persisted `zonda.json`
+/// (`rollback_imported_asset_file` in `crates/zondad/src/server.rs`).
+pub fn rollback_imported_asset_file(canonical_project: str, created_file: str) needs { std.sys.Fs } {
+    let loaded = try zonda.doc.load_project_dir(canonical_project)
+    let persisted = match loaded {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    let proj_res = try zonda.doc.canonicalize_existing(canonical_project)
+    let canon_proj = match proj_res {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    let assets_res = try zonda.doc.canonicalize_existing(std.path.join(canon_proj, zonda.doc.ASSETS_DIR_NAME))
+    let canon_assets = match assets_res {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    let created_res = try zonda.doc.canonicalize_existing(created_file)
+    let canon_created = match created_res {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    if !path_within_dir(canon_created, canon_assets) { return }
+
+    let referenced = Set.new<str>()
+    let keys = persisted.media.keys_view()
+    for i in 0..keys.len {
+        let .Some(media) = persisted.media.get_view(keys[i]) else { continue }
+        if !(media.storage is .CopiedAsset) && !(media.storage is .ReflinkedAsset) { continue }
+        let candidate = std.path.join(canon_proj, media.asset_path)
+        let _ = referenced.insert(candidate.clone())
+        if (try zonda.doc.canonicalize_existing(candidate)) is .Ok(canon) {
+            let _ = referenced.insert(canon)
+        }
+    }
+    if !referenced.contains(created_file) && !referenced.contains(canon_created) {
+        let _ = remove_media_file_quiet(canon_created)
+    }
+}
+
+/// Identifies a newly created file inside `<project>/assets/` by comparing against S2's
+/// `asset_files` snapshot taken before `smart_media_import`.
+pub fn detect_newly_created_asset(
+    canonical_dir: str,
+    imported: zonda.doc.SmartMedia,
+    existing_assets_before: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    match imported.storage {
+        .CopiedAsset | .ReflinkedAsset => {
+            let candidate = std.path.join(canonical_dir, imported.asset_path)
+            let canon_res = try zonda.doc.canonicalize_existing(candidate)
+            let existed = existing_assets_before.contains(candidate)
+                || match canon_res {
+                    .Ok(canon) => existing_assets_before.contains(canon),
+                    .Err(_) => false,
+                }
+            if existed { .None } else { .Some(candidate) }
+        }
+        .PathReference => .None,
+    }
+}
+
+/// Commits an imported `SmartMedia` record via `Command.AddSmartMedia`, rolling back any newly
+/// created asset file in `<project>/assets/` if transaction construction or commit fails.
+pub fn commit_imported_smart_media(
+    canonical_project: str,
+    mut store: zonda.engine.ProjectStore,
+    imported: zonda.doc.SmartMedia,
+    newly_created_asset: Option<str>,
+    timestamp: str,
+) -> zonda.proto.DocumentDiff needs { std.sys.Fs } fails { EditError } {
+    let built = try zonda.proto.Transaction.single(
+        "Import smart media `${imported.id}`",
+        zonda.proto.Command.AddSmartMedia { media: imported.clone() },
+    )
+    let tx = match built {
+        .Ok(tx) => tx,
+        .Err(err) => {
+            if newly_created_asset is .Some(created) {
+                rollback_imported_asset_file(canonical_project, created)
+            }
+            fail EditError.Proto(err)
+        }
+    }
+    let committed = try store.commit(tx, timestamp)
+    match committed {
+        .Ok(diff) => diff,
+        .Err(err) => {
+            if newly_created_asset is .Some(created) {
+                rollback_imported_asset_file(canonical_project, created)
+            }
+            fail engine_failure(move err)
+        }
+    }
+}
+
+/// Describes `media` when it is a font, for the caller that just imported it into `project`.
+pub fn describe_imported_font(
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    media: zonda.doc.SmartMedia,
+) -> Option<zonda.doc.ImportedFont> needs { text.TextFfi, std.sys.Fs } {
+    if !(media.kind is .Font) { return .None }
+    let engine = text.TextEngine.new()
+    defer { engine.close() }
+    let cache = text.FontCache.new()
+    engine.imported_font(mut cache, canonical_dir, project, media)
+}
+
+/// Validates a source file path before reading or importing: non-empty, no NUL, no traversal,
+/// absolute, exists, not a symlink, and is a regular file.
+pub fn validate_regular_source_path(raw_path: str, field_name: str) fails { EditError } {
+    if zonda.doc.is_blank(raw_path) || zonda.doc.contains_nul(raw_path) {
+        fail EditError.Refused { status: 400, message: "invalid media request: ${field_name} must be a non-empty valid path" }
+    }
+    try { zonda.doc.validate_no_traversal_str(raw_path)? } catch { e => fail EditError.Doc(e) }
+    if !raw_path.starts_with("/") {
+        fail EditError.Refused { status: 400, message: "invalid media request: ${field_name} must be an absolute path" }
+    }
+}
+
+/// Performs `lstat` on an already-validated absolute path and rejects missing files, symlinks,
+/// and non-regular files with the exact error variants and status codes of Rust `zondad`.
+pub fn check_regular_source_lstat(raw_path: str, field_name: str) needs { std.sys.Fs } fails { EditError } {
+    let st = try std.sys.Fs.stat(raw_path)
+    let meta = match st {
+        .Ok(m) => m,
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => {
+            fail EditError.Media(.Io {
+                path: raw_path.clone(),
+                errno: std.os.ENOENT,
+                detail: "No such file or directory (os error ${std.os.ENOENT})",
+            })
+        }
+        .Err(std.sys.IoError { kind, .. }) => {
+            fail EditError.Refused { status: 500, message: "I/O error at ${raw_path}: ${kind.message()}" }
+        }
+    }
+    if meta.kind is .Symlink {
+        fail EditError.Doc(.PathTraversal { path: raw_path.clone() })
+    }
+    if !(meta.kind is .File) {
+        fail EditError.Refused { status: 400, message: "invalid media request: ${field_name} must refer to a regular file" }
+    }
+}
+
+/// `POST /v1/projects/media/import`.
+pub fn Desk.handle_media_import(
+    mut d: Desk,
+    body: [u8],
+    check: bool,
+) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, text.TextFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let req = decode_import_media_request(body)?
+    if req.asset_file_name is .None && !req.is_ai_generated {
+        let out = import_media_tool(mut d, req.project_dir, req.source_path, req.media_id, .None, check)?
+        return (Reply { status: 200, body: out.json }, out.change)
+    }
+    validate_regular_source_path(req.source_path, "source_path")?
+    if req.media_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
+    }
+    if req.asset_file_name is .Some(name) {
+        try { let _ = zonda.doc.validate_asset_file_name(name)? } catch { e => fail EditError.Doc(e) }
+    }
+    check_regular_source_lstat(req.source_path, "source_path")?
+
+    d.open(req.project_dir, check)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+
+    let chosen_id = match req.media_id {
+        .Some(id) => {
+            if s.store.project().media.contains(id) {
+                d.session = .Some(move s)
+                fail EditError.Engine(.DuplicateId { kind: "smart_media", id })
+            }
+            id
+        }
+        .None => derive_media_id(req.source_path, s.store.project().media),
+    }
+
+    let existing_assets_before = asset_files(d.project)
+    let options = media_import.ImportOptions {
+        asset_file_name: req.asset_file_name,
+        is_ai_generated: req.is_ai_generated,
+    }
+    let imported_res = try media_import.smart_media_import(d.project, req.source_path, chosen_id, options)
+    let imported = match imported_res {
+        .Ok(m) => m,
+        .Err(err) => {
+            d.session = .Some(move s)
+            fail EditError.Media(err)
+        }
+    }
+
+    let newly_created_asset = detect_newly_created_asset(d.project, imported, existing_assets_before)
+    let made = try commit_imported_smart_media(
+        d.project,
+        mut s.store,
+        imported,
+        newly_created_asset,
+        zonda.secrets.now_rfc3339(),
+    )
+    let kept = try s.wrote()
+    match made {
+        .Err(err) => {
+            d.news.wrote = kept is .Err(_) || s.seen != before
+            if kept is .Ok(_) && !d.news.wrote { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok(diff) => {
+            d.news.wrote = true
+            let project = s.store.project()
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
+            let (_, change) = Change.of(d.project, diff)?
+            let font = describe_imported_font(d.project, project, imported)
+            let json = import_media_json(d.project, imported, missing, diff, font)?
+            (Reply { status: 200, body: json }, .Some(change))
+        }
+    }
+}
+
+/// `POST /v1/projects/media/status`.
+pub fn Desk.handle_media_status(
+    mut d: Desk,
+    body: [u8],
+    check: bool,
+) -> (Reply, Option<Change>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let asked = read_edit_body(body, ["project_dir"], [])?
+    let out = media_status_tool(mut d, asked.text("project_dir"), check)?
+    (Reply { status: 200, body: out.json }, out.change)
+}
+
+/// `POST /v1/projects/media/relink`.
+pub fn Desk.handle_media_relink(
+    mut d: Desk,
+    body: [u8],
+    check: bool,
+) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let req = decode_relink_media_request(body)?
+    if req.candidate_path is .Some(_) && req.search_dir is .Some(_) {
+        fail EditError.Refused { status: 400, message: "invalid media request: specify either candidate_path or search_dir, not both" }
+    }
+    if req.candidate_path is .None && req.search_dir is .None {
+        fail EditError.Refused { status: 400, message: "invalid media request: must specify candidate_path or search_dir" }
+    }
+    if req.media_id is .Some(id) {
+        try { zonda.doc.validate_identifier(id, "media_id")? } catch { e => fail EditError.Doc(e) }
+    }
+
+    d.open(req.project_dir, check)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+    let options = media_import.RelinkOptions { require_checksum_match: req.require_checksum_match }
+
+    let outcomes_res: Result<Vec<media_import.RelinkOutcome>, EditError> = try {
+        if req.candidate_path is .Some(raw_candidate) {
+            let .Some(media_id) = req.media_id else {
+                fail EditError.Refused { status: 400, message: "invalid media request: media_id is required when candidate_path is provided" }
+            }
+            try { zonda.doc.validate_no_traversal_str(raw_candidate)? } catch { e => fail EditError.Doc(e) }
+            if !raw_candidate.starts_with("/") {
+                fail EditError.Refused { status: 400, message: "invalid media request: candidate_path must be an absolute path" }
+            }
+            let .Some(existing) = s.store.project().media.get_cloned(media_id) else {
+                fail EditError.Media(.MediaNotFound { media_id })
+            }
+            let outcome = try {
+                media_import.relink_smart_media(d.project, existing, raw_candidate, options)?
+            } catch {
+                e => fail EditError.Media(e),
+            }
+            [outcome]
+        } else if req.search_dir is .Some(raw_search_dir) {
+            try { zonda.doc.validate_no_traversal_str(raw_search_dir)? } catch { e => fail EditError.Doc(e) }
+            if !raw_search_dir.starts_with("/") {
+                fail EditError.Refused { status: 400, message: "invalid media request: search_dir must be an absolute path" }
+            }
+            try {
+                media_import.relink_missing_media_from_dir(d.project, s.store.project(), raw_search_dir, req.media_id, options)?
+            } catch {
+                e => fail EditError.Media(e),
+            }
+        } else {
+            []
+        }
+    }
+    let outcomes = match outcomes_res {
+        .Ok(o) => o,
+        .Err(err) => {
+            d.session = .Some(move s)
+            fail err
+        }
+    }
+
+    if outcomes.is_empty() {
+        let rev = s.store.revision()
+        let project = s.store.project()
+        d.session = .Some(move s)
+        let missing = missing_media(d.project, project)?
+        let json = relink_media_json(d.project, [], missing, rev, rev, .None)?
+        return (Reply { status: 200, body: json }, .None)
+    }
+
+    let label = if outcomes.len() == 1 {
+        "Relink missing media `${outcomes[0].media_id}`"
+    } else {
+        "Relink ${outcomes.len()} missing media assets"
+    }
+    let commands: Vec<zonda.proto.Command> = []
+    for o in outcomes {
+        commands.push(zonda.proto.Command.UpdateSmartMedia { media: o.media.clone() })
+    }
+    let made: Result<zonda.proto.DocumentDiff, EditError> = try {
+        let tx = try { zonda.proto.Transaction.new(label, move commands)? } catch { e => fail EditError.Proto(e) }
+        try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail engine_failure(move e) }
+    }
+    if made is .Err(_) {
+        media_import.rollback_relinked_files(outcomes, d.project)
+    }
+    let kept = try s.wrote()
+    match made {
+        .Err(err) => {
+            d.news.wrote = kept is .Err(_) || s.seen != before
+            if kept is .Ok(_) && !d.news.wrote { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok(diff) => {
+            d.news.wrote = true
+            let project = s.store.project()
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let missing = (try zonda.doc.inspect_missing_media(d.project, project)).ok() ?? []
+            let base_revision = diff.base_revision
+            let revision = diff.revision
+            let (_, change) = Change.of(d.project, diff)?
+            let json = relink_media_json(d.project, outcomes, missing, base_revision, revision, .Some(diff))?
+            (Reply { status: 200, body: json }, .Some(change))
+        }
+    }
+}
+
+/// `POST /v1/projects/media/consolidate`.
+pub fn Desk.handle_media_consolidate(
+    mut d: Desk,
+    body: [u8],
+    check: bool,
+) -> (Reply, Option<Change>) needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } fails { EditError } {
+    let req = decode_consolidate_media_request(body)?
+    if req.media_ids.is_empty() {
+        let out = consolidate_media_tool(mut d, req.project_dir, .None, .None, check)?
+        return (Reply { status: 200, body: out.json }, out.change)
+    }
+    if req.media_ids.len() == 1 {
+        let out = consolidate_media_tool(mut d, req.project_dir, .Some(req.media_ids[0].clone()), .None, check)?
+        return (Reply { status: 200, body: out.json }, out.change)
+    }
+    for id in req.media_ids {
+        try { zonda.doc.validate_identifier(id, "media_ids")? } catch { e => fail EditError.Doc(e) }
+    }
+
+    d.open(req.project_dir, check)?
+    let .Some(s) = std.mem.take(mut d.session) else { fail not_open() }
+    let before = s.seen.clone()
+
+    let report_res = try media_import.consolidate_project_media(d.project, s.store.project(), req.media_ids)
+    let report = match report_res {
+        .Ok(r) => r,
+        .Err(err) => {
+            d.session = .Some(move s)
+            fail EditError.Media(err)
+        }
+    }
+
+    if report.consolidated.is_empty() {
+        let rev = s.store.revision()
+        d.session = .Some(move s)
+        let json = consolidate_media_json(d.project, [], report.already_local_count, rev, rev, .None)?
+        return (Reply { status: 200, body: json }, .None)
+    }
+
+    let commands: Vec<zonda.proto.Command> = []
+    for entry in report.consolidated {
+        commands.push(zonda.proto.Command.UpdateSmartMedia { media: entry.media.clone() })
+    }
+    let made: Result<zonda.proto.DocumentDiff, EditError> = try {
+        let tx = try {
+            zonda.proto.Transaction.new("Consolidate media into project", move commands)?
+        } catch {
+            e => fail EditError.Proto(e),
+        }
+        try { s.store.commit(tx, zonda.secrets.now_rfc3339())? } catch { e => fail engine_failure(move e) }
+    }
+    if made is .Err(_) {
+        report.rollback_created_files(d.project)
+    }
+    let kept = try s.wrote()
+    match made {
+        .Err(err) => {
+            d.news.wrote = kept is .Err(_) || s.seen != before
+            if kept is .Ok(_) && !d.news.wrote { d.session = .Some(move s) }
+            fail err
+        }
+        .Ok(diff) => {
+            d.news.wrote = true
+            if kept is .Ok(_) { d.session = .Some(move s) }
+            let base_revision = diff.base_revision
+            let revision = diff.revision
+            let (_, change) = Change.of(d.project, diff)?
+            let json = consolidate_media_json(
+                d.project,
+                report.consolidated,
+                report.already_local_count,
+                base_revision,
+                revision,
+                .Some(diff),
+            )?
+            (Reply { status: 200, body: json }, .Some(change))
+        }
+    }
+}
