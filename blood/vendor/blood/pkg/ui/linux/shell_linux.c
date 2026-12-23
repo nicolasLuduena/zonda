@@ -57,6 +57,8 @@ static pthread_mutex_t g_linux_slot_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_linux_slot_handle[UI_MAX_WINDOWS];
 static LinuxShell *g_linux_shell_at[UI_MAX_WINDOWS];
 static bool g_linux_resize_synthetic[UI_MAX_WINDOWS];
+static UiLinuxDialogCloseHook g_dialog_close_hook = NULL;
+static UiLinuxDialogActiveHook g_dialog_active_hook = NULL;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
 static pthread_mutex_t g_linux_a11y_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
@@ -838,7 +840,12 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
         if (empty && wait_ms > 0) {
-            sleep_or_wake(s, wait_ms > 2000u ? 2000 : (int)wait_ms);
+            int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+            pthread_mutex_lock(&g_linux_slot_mu);
+            UiLinuxDialogActiveHook active_hook = g_dialog_active_hook;
+            pthread_mutex_unlock(&g_linux_slot_mu);
+            if (active_hook && active_hook(host) && timeout > 16) timeout = 16;
+            sleep_or_wake(s, timeout);
         } else if (!empty) {
             drain_wake(s);
         }
@@ -868,6 +875,10 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             int t = ms_until(s->rep_next_ns, now);
             if (t < timeout) timeout = t;
         }
+        pthread_mutex_lock(&g_linux_slot_mu);
+        UiLinuxDialogActiveHook active_hook = g_dialog_active_hook;
+        pthread_mutex_unlock(&g_linux_slot_mu);
+        if (active_hook && active_hook(host) && timeout > 16) timeout = 16;
         if (s->dead) {
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
             sleep_or_wake(s, timeout);
@@ -1604,6 +1615,18 @@ static void destroy_shell(LinuxShell *s, bool save_png) {
                    (unsigned long long)s->gpu_us[(s->gpu_n * 99u) / 100u], (unsigned long long)s->gpu_us[s->gpu_n - 1u]);
         }
     }
+    // Notify any active portal dialog before tearing down the Wayland/X11 surface.
+    uint64_t closing_handle = 0uLL;
+    pthread_mutex_lock(&g_linux_slot_mu);
+    for (uint32_t i = 0u; i < UI_MAX_WINDOWS; i++) {
+        if (g_linux_shell_at[i] == s) {
+            closing_handle = g_linux_slot_handle[i];
+            break;
+        }
+    }
+    UiLinuxDialogCloseHook close_hook = g_dialog_close_hook;
+    pthread_mutex_unlock(&g_linux_slot_mu);
+    if (closing_handle != 0uLL && close_hook != NULL) close_hook(closing_handle);
     // The renderer goes first: its swapchain presents to the surface torn down below.
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     pthread_mutex_lock(&g_linux_a11y_mu);
@@ -2222,6 +2245,31 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     return 0uLL;
 }
 
+void ui_linux_dialog_set_hooks(UiLinuxDialogCloseHook on_close, UiLinuxDialogActiveHook is_active) {
+    pthread_mutex_lock(&g_linux_slot_mu);
+    g_dialog_close_hook = on_close;
+    g_dialog_active_hook = is_active;
+    pthread_mutex_unlock(&g_linux_slot_mu);
+}
+
+bool ui_linux_shell_surface_info(uint64_t host, UiLinuxSurfaceInfo *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    BORROW_SHELL(s, host);
+    if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
+        return false;
+    }
+    out->kind = s->kind;
+    if (s->kind == UI_SURFACE_WAYLAND) {
+        out->wl_display = s->wl_dpy;
+        out->wl_surface = s->wl_surf;
+        out->wl_has_toplevel = (s->xdg_top != NULL);
+    } else if (s->kind == UI_SURFACE_XCB) {
+        out->xcb_window = (uint32_t)s->xwin;
+    }
+    return true;
+}
+
 
 #else
 #include <errno.h>
@@ -2522,6 +2570,14 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     (void)host; (void)text; (void)len;
     errno = ENOSYS;
     return 0uLL;
+}
+void ui_linux_dialog_set_hooks(UiLinuxDialogCloseHook on_close, UiLinuxDialogActiveHook is_active) {
+    (void)on_close; (void)is_active;
+}
+bool ui_linux_shell_surface_info(uint64_t host, UiLinuxSurfaceInfo *out) {
+    (void)host;
+    if (out) memset(out, 0, sizeof(*out));
+    return false;
 }
 #endif
 

@@ -1,0 +1,226 @@
+/// Tests for Zonda's Linux desktop portal host (FileChooser, OpenURI, reveal-file, notify stub).
+/// Runs strictly against a hermetic private dbus-daemon + fake_portal.py, never the user's live
+/// session and never auto-activating system D-Bus services.
+namespace dialog_check
+
+fn run_cmd(argv: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    std.sys.Process.run_status(cmd)?
+}
+
+fn compile_dialog_test(bin: str, portal_enabled: bool, asan: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let host = "vendor/blood/pkg/ui/linux"
+    let flags = run_cmd([
+        "pkg-config", "--cflags", "--libs",
+        "freetype2", "harfbuzz", "fontconfig", "wayland-client", "xkbcommon", "xcb", "xcb-randr", "libsystemd",
+    ])?
+    let argv: Vec<str> = [
+        "clang", "-std=c23", "-O1", "-Wall", "-Wextra", "-Wshadow", "-Werror",
+        "-I${host}", "-I${host}/third_party", "-I${host}/../mac",
+    ]
+    if asan {
+        argv.push("-g")
+        argv.push("-fsanitize=address,undefined")
+        argv.push("-fno-omit-frame-pointer")
+    }
+    if !portal_enabled {
+        let stub_obj = "${bin}.stub.o"
+        let stub_argv: Vec<str> = [
+            "clang", "-std=c23", "-O1", "-c", "-DUI_LINUX_HAS_PORTAL=0",
+            "-Wall", "-Wextra", "-Wshadow", "-Werror",
+            "-I${host}", "-I${host}/third_party", "-I${host}/../mac",
+            "${host}/dialog_linux.c", "-o", stub_obj.clone(),
+        ]
+        let sb = run_cmd(stub_argv.view_of())?
+        assert sb.status is std.sys.Exit.Code { code: 0 }
+        assert sb.stderr == ""
+        argv.push("apps/dialog_check/dialog_test.c")
+        argv.push(stub_obj)
+    } else {
+        argv.push("apps/dialog_check/dialog_test.c")
+        argv.push("${host}/dialog_linux.c")
+    }
+    for f in ["shell_linux.c", "wgpu_linux.c", "text_linux.c", "a11y_linux.c", "protocols_linux.c", "third_party/lib/libwgpu_native.a"] {
+        argv.push("${host}/${f}")
+    }
+    for f in std.text.split_whitespace(flags.stdout) { argv.push(f.clone()) }
+    for f in ["-lm", "-o", bin.clone()] { argv.push(f.clone()) }
+    let built = run_cmd(argv.view_of())?
+    assert built.status is std.sys.Exit.Code { code: 0 }
+    assert built.stderr == ""
+}
+
+fn run_private_portal(td: str, body: str, arg1: str, arg2: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let script = r#"
+set -euo pipefail
+TD="$1"
+BODY="$2"
+ARG1="$3"
+ARG2="$4"
+SOCK="zonda_dlg_$$"
+CONF="$TD/bus.conf"
+cat > "$CONF" <<EOF
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:abstract=$SOCK</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+EOF
+
+DBUS_PID=""
+PORTAL_PID=""
+cleanup() {
+    [ -n "$PORTAL_PID" ] && kill "$PORTAL_PID" 2>/dev/null || true
+    [ -n "$PORTAL_PID" ] && wait "$PORTAL_PID" 2>/dev/null || true
+    [ -n "$DBUS_PID" ] && kill "$DBUS_PID" 2>/dev/null || true
+    [ -n "$DBUS_PID" ] && wait "$DBUS_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+dbus-daemon --config-file="$CONF" --nofork --nopidfile --print-address=4 4>"$TD/addr" &
+DBUS_PID=$!
+for _ in $(seq 1 50); do [ -s "$TD/addr" ] && break; sleep 0.02; done
+export DBUS_SESSION_BUS_ADDRESS=$(cat "$TD/addr")
+
+start_portal() {
+    python3 apps/dialog_check/fake_portal.py >"$TD/portal.out" 2>"$TD/portal.err" &
+    PORTAL_PID=$!
+    for _ in $(seq 1 100); do grep -q READY "$TD/portal.out" 2>/dev/null && break; sleep 0.02; done
+    grep -q READY "$TD/portal.out"
+}
+
+eval "$BODY"
+"#
+    run_cmd(["bash", "-c", script, "_", td.clone(), body.clone(), arg1.clone(), arg2.clone()])?
+}
+
+test "portal host passes all file-chooser, OpenURI, reveal, hostile-answer, frame-drawing, and missing-portal checks" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("dialog_real")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("dialog_test_real")?
+        compile_dialog_test(bin.clone(), true, false)?
+        let ran = run_private_portal(
+            dir.path().clone(),
+            r#""$ARG1" "$TD" --no-portal && start_portal && "$ARG1" "$TD""#,
+            bin,
+            "",
+        )?
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("real stderr:\n${ran.stderr}")
+        }
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "every portal check fails on the stubs without touching D-Bus" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("dialog_stub")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("dialog_test_stub")?
+        compile_dialog_test(bin.clone(), false, false)?
+        let ran = run_private_portal(
+            dir.path().clone(),
+            r#"start_portal && "$ARG1" "$TD" --expect-stubs"#,
+            bin,
+            "",
+        )?
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("stub stderr:\n${ran.stderr}")
+        }
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "portal host has zero memory errors or leaks under AddressSanitizer" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("dialog_asan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("dialog_test_asan")?
+        compile_dialog_test(bin.clone(), true, true)?
+        let ran = run_private_portal(
+            dir.path().clone(),
+            r#"start_portal && ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$ARG1" "$TD" --leak-check && ASAN_OPTIONS=detect_leaks=0:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$ARG1" "$TD""#,
+            bin,
+            "",
+        )?
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("asan stderr:\n${ran.stderr}")
+        }
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "compiled Blood dialog_check binary completes non-blocking FileChooser, OpenURI, and reveal against private fake portal" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.with_prefix("dialog_blood")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bin = dir.join("dialog_check")?
+        let sample = dir.join("export clip.mp4")?
+        std.sys.write_text(sample.clone(), "ok")?
+        let built = run_cmd(["tools/blood", "build", "dialog_check.main", "-o", bin.clone()])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let body = r#"
+start_portal
+python3 - <<'PY'
+import dbus, json
+bus = dbus.SessionBus()
+ctrl = dbus.Interface(bus.get_object("org.zonda.FakePortalControl", "/org/zonda/FakePortalControl"),
+                      "org.zonda.FakePortalControl")
+ctrl.SetScenario(json.dumps({
+    "response": 0,
+    "delay_ms": 60,
+    "uris": [
+        "file:///home/user/my%20clip%20100%25%20caf%C3%A9.mp4",
+        "file:///tmp/second.mov",
+    ],
+}))
+PY
+"$ARG1" --headless-e2e "$ARG2"
+"#
+        let ran = run_private_portal(dir.path().clone(), body, bin, sample)?
+        if !(ran.status is std.sys.Exit.Code { code: 0 }) {
+            std.sys.Stdio.eprintln("blood e2e stderr:\n${ran.stderr}")
+        }
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}
+
+test "Blood ui.Window dialog API validates inputs and returns clear errors without a live session" {
+    provide { ui.WindowHost, ui.LinuxDesktop, std.sys.SystemEnv } {
+        let sh = ui.Window.open(64.0, 48.0, "dialog_blood_test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        assert sh.is_open()
+        let nr = try sh.notify(ui.Notification { title: "Zonda", body: "Done" })
+        assert nr is .Err(.Unsupported)
+        let bad_file = try sh.open_url("file:///etc/hosts")
+        assert bad_file is .Err(.InvalidUrl { .. })
+        let bad_mailto = try sh.open_url("mailto:user@example.com")
+        assert bad_mailto is .Err(.InvalidUrl { .. })
+        let bad_js = try sh.open_url("javascript:alert(1)")
+        assert bad_js is .Err(.InvalidUrl { .. })
+        let bad_miss = try sh.reveal_file("/nonexistent/zonda_test_missing.mp4")
+        assert bad_miss is .Err(.InvalidInput { .. })
+        let bad_trav = try sh.reveal_file("/tmp/../etc/hosts")
+        assert bad_trav is .Err(.InvalidInput { .. })
+        let both = try sh.start_open_files(ui.OpenFileOptions {
+            can_choose_files: true,
+            can_choose_directories: true,
+        })
+        assert both is .Err(.Unsupported)
+        let bad_ext = try sh.start_open_files(ui.OpenFileOptions {
+            allowed_extensions: [".mp4"],
+        })
+        assert bad_ext is .Err(.InvalidInput { .. })
+        sh.close()
+        let closed = try sh.start_open_files(ui.OpenFileOptions { title: .Some("Closed") })
+        assert closed is .Err(.WindowClosed)
+    }
+}

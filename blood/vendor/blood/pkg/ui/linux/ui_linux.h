@@ -43,6 +43,9 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  if !defined(UI_LINUX_HAS_WGPU) && __has_include(<webgpu/webgpu.h>) && __has_include(<webgpu/wgpu.h>)
 #    define UI_LINUX_HAS_WGPU 1
 #  endif
+#  if !defined(UI_LINUX_HAS_PORTAL) && __has_include(<systemd/sd-bus.h>)
+#    define UI_LINUX_HAS_PORTAL 1
+#  endif
 #  if __has_include(<fontconfig/fontconfig.h>) && __has_include(<ft2build.h>) && \
       __has_include(<hb.h>) && __has_include(<hb-ft.h>)
 #    define UI_LINUX_HAS_TEXT 1
@@ -62,6 +65,9 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #endif
 #ifndef UI_LINUX_HAS_WGPU
 #  define UI_LINUX_HAS_WGPU 0
+#endif
+#ifndef UI_LINUX_HAS_PORTAL
+#  define UI_LINUX_HAS_PORTAL 0
 #endif
 #ifndef UI_LINUX_HAS_TEXT
 #  define UI_LINUX_HAS_TEXT 0
@@ -124,6 +130,57 @@ uint64_t blood_linux_screenshot(uint64_t host, const uint8_t *path, uint64_t pat
 uint64_t blood_linux_read_pixels(uint64_t host, uint8_t *dst, uint64_t dst_cap);
 uint64_t blood_linux_display_at_pointer(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
 uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64_t out_cap);
+
+// Desktop portal integration (dialog_linux.c): non-blocking FileChooser dialogs, OpenURI links,
+// file-manager reveal, and notification stub.
+#define BLOOD_LINUX_DIALOG_OK              0
+#define BLOOD_LINUX_DIALOG_CANCELLED       1
+#define BLOOD_LINUX_DIALOG_PENDING         2
+#define BLOOD_LINUX_DIALOG_ERR_UNSUPPORTED (-1)
+#define BLOOD_LINUX_DIALOG_ERR_INVALID_URL (-2)
+#define BLOOD_LINUX_DIALOG_ERR_INVALID_ARG (-3)
+#define BLOOD_LINUX_DIALOG_ERR_FAILED      (-4)
+#define BLOOD_LINUX_DIALOG_ERR_NO_PORTAL   (-5)
+#define BLOOD_LINUX_DIALOG_ERR_BUSY        (-6)
+#define BLOOD_LINUX_DIALOG_ERR_CLOSED      (-7)
+
+#define BLOOD_LINUX_DIALOG_OPEN_FILES      1u
+#define BLOOD_LINUX_DIALOG_OPEN_DIRS       2u
+#define BLOOD_LINUX_DIALOG_OPEN_MULTI      4u
+
+#define BLOOD_LINUX_DIALOG_MAX_INPUT_BYTES  ((uint64_t)1048576u)
+#define BLOOD_LINUX_DIALOG_MAX_URL_BYTES    ((uint64_t)65536u)
+#define BLOOD_LINUX_DIALOG_MAX_RESULT_BYTES ((uint64_t)16777216u)
+#define BLOOD_LINUX_DIALOG_MAX_URIS         4096u
+
+int32_t blood_linux_dialog_open(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len,
+    uint32_t flags
+);
+int32_t blood_linux_dialog_save(
+    uint64_t host,
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *prompt, uint64_t prompt_len,
+    const uint8_t *dir, uint64_t dir_len,
+    const uint8_t *default_name, uint64_t default_name_len,
+    const uint8_t *exts_nl, uint64_t exts_nl_len
+);
+int32_t  blood_linux_dialog_poll(uint64_t host, uint64_t *out_token, uint64_t *out_len);
+int32_t  blood_linux_dialog_cancel(uint64_t host);
+uint64_t blood_linux_dialog_result_copy(uint64_t token, uint8_t *out, uint64_t out_cap);
+void     blood_linux_dialog_result_free(uint64_t token);
+int32_t  blood_linux_open_url(uint64_t host, const uint8_t *url, uint64_t url_len);
+int32_t  blood_linux_reveal_file(uint64_t host, const uint8_t *path, uint64_t path_len);
+int32_t  blood_linux_notify(
+    const uint8_t *title, uint64_t title_len,
+    const uint8_t *body, uint64_t body_len,
+    uint32_t has_subtitle, const uint8_t *subtitle, uint64_t subtitle_len,
+    uint32_t has_identifier, const uint8_t *identifier, uint64_t identifier_len
+);
 
 // TextRun.face slots 0..3 are the system sans at regular, medium, semibold and bold, 4 the system
 // monospace, 5 light sans, 6 tabular-digits mono; from UI_FACE_USER on an app registers its own.
@@ -205,6 +262,20 @@ typedef struct {
     void         *wl_surface; // struct wl_surface *
     uint32_t      xcb_window;
 } UiSurface;
+
+// Thin join between shell_linux.c and dialog_linux.c (link-safe when dialog_linux.c is omitted).
+typedef struct {
+    UiSurfaceKind kind;
+    void         *wl_display;
+    void         *wl_surface;
+    bool          wl_has_toplevel;
+    uint32_t      xcb_window;
+} UiLinuxSurfaceInfo;
+
+typedef void (*UiLinuxDialogCloseHook)(uint64_t host);
+typedef bool (*UiLinuxDialogActiveHook)(uint64_t host);
+void ui_linux_dialog_set_hooks(UiLinuxDialogCloseHook on_close, UiLinuxDialogActiveHook is_active);
+bool ui_linux_shell_surface_info(uint64_t host, UiLinuxSurfaceInfo *out);
 
 // GPU (wgpu_linux.c, for shell_linux.c): instanced quads, glyphs, strokes and images through the
 // WGSL port of mac/shaders.metal.inc, into a Vulkan swapchain or an offscreen target.

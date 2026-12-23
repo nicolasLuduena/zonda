@@ -1,0 +1,287 @@
+/// Zonda's Linux desktop portal integration on `ui.Window`: non-blocking FileChooser dialogs,
+/// strict `http`/`https` link opening, existing-file reveal in the file manager, and the
+/// notification stub. Mirrors upstream `ui.desktop` option/error shapes while keeping the window
+/// drawing while a dialog is open. The C side is `blood_linux_*` in `linux/dialog_linux.c`.
+namespace ui
+
+priv const DLG_OK: i32 = 0i32
+priv const DLG_CANCELLED: i32 = 1i32
+priv const DLG_PENDING: i32 = 2i32
+priv const DLG_ERR_UNSUPPORTED: i32 = -1i32
+priv const DLG_ERR_INVALID_URL: i32 = -2i32
+priv const DLG_ERR_INVALID_ARG: i32 = -3i32
+priv const DLG_ERR_FAILED: i32 = -4i32
+priv const DLG_ERR_NO_PORTAL: i32 = -5i32
+priv const DLG_ERR_BUSY: i32 = -6i32
+priv const DLG_ERR_CLOSED: i32 = -7i32
+
+priv const DLG_OPEN_FILES: u32 = 1u32
+priv const DLG_OPEN_DIRS: u32 = 2u32
+priv const DLG_OPEN_MULTI: u32 = 4u32
+
+priv const DLG_MAX_INPUT_BYTES: u64 = 1048576u64
+priv const DLG_MAX_RESULT_BYTES: u64 = 16777216u64
+
+/// Low-level C ABI backed by `linux/dialog_linux.c`.
+pub extern service LinuxDesktop {
+    fn dialog_open(
+        host: u64,
+        title: [u8],
+        prompt: [u8],
+        dir: [u8],
+        exts_nl: [u8],
+        flags: u32,
+    ) -> i32 = "blood_linux_dialog_open"
+
+    fn dialog_save(
+        host: u64,
+        title: [u8],
+        prompt: [u8],
+        dir: [u8],
+        default_name: [u8],
+        exts_nl: [u8],
+    ) -> i32 = "blood_linux_dialog_save"
+
+    fn dialog_poll(host: u64, mut out_token: u64, mut out_len: u64) -> i32 = "blood_linux_dialog_poll"
+    fn dialog_cancel(host: u64) -> i32 = "blood_linux_dialog_cancel"
+    fn result_copy(token: u64, mut out: [u8]) -> u64 = "blood_linux_dialog_result_copy"
+    fn result_free(token: u64) = "blood_linux_dialog_result_free"
+    fn open_url(host: u64, url: [u8]) -> i32 = "blood_linux_open_url"
+    fn reveal_file(host: u64, path: [u8]) -> i32 = "blood_linux_reveal_file"
+    fn notify(
+        title: [u8],
+        body: [u8],
+        has_subtitle: u32,
+        subtitle: [u8],
+        has_identifier: u32,
+        identifier: [u8],
+    ) -> i32 = "blood_linux_notify"
+}
+
+/// Failure returned by a Linux desktop portal operation.
+@derive(Eq, Show)
+pub enum DesktopError {
+    /// Operation is unsupported on this host (for example notifications, or choosing files and
+    /// folders in one portal dialog).
+    Unsupported,
+    /// URL failed strict `http://` / `https://` validation.
+    InvalidUrl { message: str },
+    /// Option, filter, or path failed validation (or no dialog is active on poll).
+    InvalidInput { message: str },
+    /// No D-Bus session bus or desktop portal (`org.freedesktop.portal.Desktop`) is available.
+    NoPortal,
+    /// A file dialog is already open for this window.
+    Busy,
+    /// The parent window closed before or during the dialog.
+    WindowClosed,
+    /// Portal error, disconnect, or malformed/hostile response.
+    Failed { message: str },
+}
+
+/// Options for `Window.start_open_files` (matching upstream `ui.desktop.OpenFileOptions`).
+@derive(Eq, Show)
+pub struct OpenFileOptions {
+    title: Option<str> = .None,
+    prompt: Option<str> = .None,
+    directory: Option<str> = .None,
+    can_choose_files: bool = true,
+    can_choose_directories: bool = false,
+    allows_multiple: bool = false,
+    allowed_extensions: Vec<str> = [],
+}
+
+/// Options for `Window.start_save_file` (matching upstream `ui.desktop.SaveFileOptions`).
+@derive(Eq, Show)
+pub struct SaveFileOptions {
+    title: Option<str> = .None,
+    prompt: Option<str> = .None,
+    directory: Option<str> = .None,
+    default_name: Option<str> = .None,
+    allowed_extensions: Vec<str> = [],
+}
+
+/// Content for a local desktop notification (matching upstream `ui.desktop.Notification`).
+@derive(Eq, Show)
+pub struct Notification {
+    title: str,
+    body: str,
+    subtitle: Option<str> = .None,
+    identifier: Option<str> = .None,
+}
+
+/// Outcome of polling an active non-blocking file dialog.
+@derive(Eq, Show)
+pub enum DialogPoll {
+    /// Dialog is still open; keep polling events and drawing frames.
+    Pending,
+    /// User cancelled the dialog.
+    Cancelled,
+    /// User chose one or more validated local UTF-8 filesystem paths.
+    Selected { paths: Vec<str> },
+}
+
+priv fn desktop_status_error(code: i32) -> ui.DesktopError {
+    if code == DLG_ERR_UNSUPPORTED {
+        .Unsupported
+    } else if code == DLG_ERR_INVALID_URL {
+        .InvalidUrl { message: "URL rejected by Linux desktop host" }
+    } else if code == DLG_ERR_INVALID_ARG {
+        .InvalidInput { message: "argument rejected by Linux desktop host" }
+    } else if code == DLG_ERR_NO_PORTAL {
+        .NoPortal
+    } else if code == DLG_ERR_BUSY {
+        .Busy
+    } else if code == DLG_ERR_CLOSED {
+        .WindowClosed
+    } else {
+        .Failed { message: "Linux desktop portal operation failed (code $code)" }
+    }
+}
+
+priv fn opt_str_view(value: Option<str>) -> view str from { value } {
+    match value {
+        .Some(s) => s
+        .None => ""
+    }
+}
+
+priv fn encode_dialog_exts(exts: [str]) -> str fails { ui.DesktopError } {
+    let total: u64 = 0u64
+    for i in 0..exts.len() {
+        let sep: u64 = if i > 0u64 { 1u64 } else { 0u64 }
+        let elen: u64 = exts[i].len()
+        if elen == 0u64 {
+            fail .InvalidInput { message: "allowed_extensions contains an empty entry" }
+        }
+        let rem: u64 = DLG_MAX_INPUT_BYTES - total
+        if sep > rem || elen > rem - sep {
+            fail .InvalidInput { message: "allowed_extensions exceeds maximum length" }
+        }
+        total += sep + elen
+    }
+    if total == 0u64 { return "" }
+    let raw = std.bytes.Bytes.with_capacity(total)
+    for i in 0..exts.len() {
+        if i > 0u64 { raw.push_byte('\n') }
+        raw.push_str(exts[i])
+    }
+    try {
+        std.bytes.Bytes.into_str(move raw)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidInput { message: "allowed_extensions is not valid UTF-8" }
+    }
+}
+
+priv fn decode_dialog_paths(bytes: [u8]) -> Vec<str> fails { ui.DesktopError } {
+    let out: Vec<str> = []
+    if bytes.is_empty() { return out }
+    loop (start: u64 = 0u64) {
+        let end: u64 = std.bytes.find_byte(bytes, start, bytes.len(), 0u8)
+        if end == start {
+            fail .Failed { message: "desktop host returned empty path segment" }
+        }
+        let path: str = try {
+            std.bytes.to_str(bytes[start..end])?
+        } catch {
+            std.Malformed { .. } => fail .Failed { message: "desktop host returned invalid UTF-8 path" }
+        }
+        out.push(move path)
+        if end == bytes.len() { break out }
+        continue(end + 1u64)
+    }
+}
+
+/// Starts a non-blocking open file or folder dialog parented to this window. Keep drawing frames
+/// and call `Window.poll_dialog` until it leaves `.Pending`.
+pub fn Window.start_open_files(sh: ui.Window, opts: ui.OpenFileOptions) needs { ui.LinuxDesktop } fails { ui.DesktopError } {
+    if !sh.is_open() { fail .WindowClosed }
+    let flags: u32 = 0u32
+    if opts.can_choose_files { flags = flags | DLG_OPEN_FILES }
+    if opts.can_choose_directories { flags = flags | DLG_OPEN_DIRS }
+    if opts.allows_multiple { flags = flags | DLG_OPEN_MULTI }
+    let exts: str = encode_dialog_exts(opts.allowed_extensions.view_of())?
+    let rc: i32 = ui.LinuxDesktop.dialog_open(
+        sh.core.host_handle(),
+        opt_str_view(opts.title),
+        opt_str_view(opts.prompt),
+        opt_str_view(opts.directory),
+        exts,
+        flags,
+    )
+    if rc != DLG_PENDING { fail desktop_status_error(rc) }
+}
+
+/// Starts a non-blocking save-file dialog parented to this window. Keep drawing frames and call
+/// `Window.poll_dialog` until it leaves `.Pending`.
+pub fn Window.start_save_file(sh: ui.Window, opts: ui.SaveFileOptions) needs { ui.LinuxDesktop } fails { ui.DesktopError } {
+    if !sh.is_open() { fail .WindowClosed }
+    let exts: str = encode_dialog_exts(opts.allowed_extensions.view_of())?
+    let rc: i32 = ui.LinuxDesktop.dialog_save(
+        sh.core.host_handle(),
+        opt_str_view(opts.title),
+        opt_str_view(opts.prompt),
+        opt_str_view(opts.directory),
+        opt_str_view(opts.default_name),
+        exts,
+    )
+    if rc != DLG_PENDING { fail desktop_status_error(rc) }
+}
+
+/// Polls the active file dialog on this window without blocking.
+pub fn Window.poll_dialog(sh: ui.Window) -> ui.DialogPoll needs { ui.LinuxDesktop } fails { ui.DesktopError } {
+    if !sh.is_open() { fail .WindowClosed }
+    let token: u64 = 0u64
+    let n: u64 = 0u64
+    let rc: i32 = ui.LinuxDesktop.dialog_poll(sh.core.host_handle(), mut token, mut n)
+    defer ui.LinuxDesktop.result_free(token)
+    if rc == DLG_PENDING { return .Pending }
+    if rc == DLG_CANCELLED { return .Cancelled }
+    if rc != DLG_OK { fail desktop_status_error(rc) }
+    if n == 0u64 || n > DLG_MAX_RESULT_BYTES {
+        fail .Failed { message: "desktop dialog result size out of bounds" }
+    }
+    let raw = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = raw.slice_mut(0u64, n)
+    let got: u64 = ui.LinuxDesktop.result_copy(token, mut dst)
+    if got != n {
+        fail .Failed { message: "desktop dialog result copy failed" }
+    }
+    let paths: Vec<str> = decode_dialog_paths(raw.view_of())?
+    .Selected { paths }
+}
+
+/// Cancels any active file dialog on this window. Returns `true` if a dialog was active.
+pub fn Window.cancel_dialog(sh: ui.Window) -> bool needs { ui.LinuxDesktop } {
+    if !sh.is_open() { return false }
+    ui.LinuxDesktop.dialog_cancel(sh.core.host_handle()) == DLG_OK
+}
+
+/// Opens a strictly validated `http://` or `https://` URL through `org.freedesktop.portal.OpenURI`.
+pub fn Window.open_url(sh: ui.Window, url: str) needs { ui.LinuxDesktop } fails { ui.DesktopError } {
+    if !sh.is_open() { fail .WindowClosed }
+    let rc: i32 = ui.LinuxDesktop.open_url(sh.core.host_handle(), url)
+    if rc != DLG_OK { fail desktop_status_error(rc) }
+}
+
+/// Reveals an existing regular (non-symlink) file in its folder through
+/// `org.freedesktop.portal.OpenURI.OpenDirectory`.
+pub fn Window.reveal_file(sh: ui.Window, path: str) needs { ui.LinuxDesktop } fails { ui.DesktopError } {
+    if !sh.is_open() { fail .WindowClosed }
+    let rc: i32 = ui.LinuxDesktop.reveal_file(sh.core.host_handle(), path)
+    if rc != DLG_OK { fail desktop_status_error(rc) }
+}
+
+/// Notification stub: Zonda's Rust UI does not send desktop notifications; returns `.Unsupported`.
+pub fn Window.notify(_sh: ui.Window, note: ui.Notification) needs { ui.LinuxDesktop } fails { ui.DesktopError } {
+    let has_sub: u32 = if note.subtitle is .Some(_) { 1u32 } else { 0u32 }
+    let has_id: u32 = if note.identifier is .Some(_) { 1u32 } else { 0u32 }
+    let rc: i32 = ui.LinuxDesktop.notify(
+        note.title,
+        note.body,
+        has_sub,
+        opt_str_view(note.subtitle),
+        has_id,
+        opt_str_view(note.identifier),
+    )
+    if rc != DLG_OK { fail desktop_status_error(rc) }
+}
