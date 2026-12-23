@@ -121,6 +121,7 @@ priv fn composer_stage(launch: zonda_ui.LaunchConfig) -> probe.Stage<zonda_ui.Sh
         enabled_commands: [],
     }
     stage.app.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    stage.app.errands.clear()
     stage.scene.invalidate()
     stage.pass(0.1)
     stage
@@ -255,10 +256,31 @@ test "composer_model_effort_mode_pickers_and_dynamic_effort_hide_and_reappear" {
     s.pass(0.1)
     assert s.tree().find("chat-effort-picker-btn") is .Some(_)
 
-    // Switch effort (`max`) and mode (`plan`).
+    // Switch effort (`max`) and mode (`plan`): waits for daemon confirmation (`TAG_CONFIG:mock`).
+    s.app.errands.clear()
     s.play("[{\"key\": \"chat-effort-picker-btn\"}, {\"t\": 0.1, \"key\": \"chat-effort-option-max\"}]")?
+    assert s.app.errands.len() == 1
+    assert s.app.errands[0].ask is .Call { route: "/v1/chats/start", edits: true, .. }
+    // Before daemon confirms, effort stays `Medium` (no unrolled-back optimistic mutation).
+    assert s.get("chat-effort-picker-btn")?.label == .Some("Effort: Medium")
+    s.app.errands.clear()
+
+    // Daemon confirms `max` effort and `plan` mode via `TAG_CONFIG:mock`.
+    let max_plan_reply = """
+        {"project_dir":"/projects/ComposerStudio","thread_id":"thread-composer",
+         "session_config":{"options":[
+           {"id":"model","name":"Model","category":"model","mechanism":"config_option","current_value":"opus-4","options":[{"value":"opus-4","name":"Opus 4"}]},
+           {"id":"effort","name":"Effort","category":"thought_level","mechanism":"config_option","current_value":"max","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"max","name":"Max"}]},
+           {"id":"mode","name":"Mode","category":"mode","mechanism":"config_option","current_value":"plan","options":[{"value":"code","name":"Code"},{"value":"plan","name":"Plan"}]}
+         ]},
+         "preferences":{"model_id":"opus-4","effort_id":"max","mode_id":"plan","fallback_permission_policy":"ask"},
+         "prompt_capabilities":{"image":false,"audio":false,"embeddedContext":false}}
+        """
+    let out_cfg = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: config_tag_for(.Mock), result: .Ok(max_plan_reply) }, s.app.desk, mut out_cfg)
+    s.scene.invalidate()
+    s.pass(0.1)
     assert s.get("chat-effort-picker-btn")?.label == .Some("Effort: Max")
-    s.play("[{\"key\": \"chat-mode-picker-btn\"}, {\"t\": 0.1, \"key\": \"chat-mode-option-plan\"}]")?
     assert s.get("chat-mode-picker-btn")?.label == .Some("Mode: Plan")
     let prefs = pane_active_preferences(s.app.panels.chat.pane)
     assert prefs.model_id == .Some("opus-4")
@@ -284,9 +306,22 @@ test "composer_cautious_fallback_mode_picker_in_none_mode" {
     assert s.tree().find("chat-mode-option-ask") is .Some(_)
     assert s.tree().find("chat-mode-option-auto_approve") is .Some(_)
     s.play("[{\"key\": \"chat-mode-option-auto_approve\"}]")?
+    // Waits for daemon confirmation; fallback policy remains `.Ask` until confirmed.
+    assert pane_active_fallback_policy(s.app.panels.chat.pane) == .Ask
+    assert s.app.errands.len() == 1 && s.app.errands[0].ask is .Call { edits: true, .. }
+
+    let fallback_reply = """
+        {"project_dir":"/projects/ComposerStudio","thread_id":"thread-fallback",
+         "session_config":{"options":[]},
+         "preferences":{"fallback_permission_policy":"auto_approve"},
+         "prompt_capabilities":{"image":false,"audio":false,"embeddedContext":false}}
+        """
+    let out_fb = zonda_ui.Out.new()
+    hear(mut s.app.panels.chat, .Answer { tag: config_tag_for(.Mock), result: .Ok(fallback_reply) }, s.app.desk, mut out_fb)
+    s.scene.invalidate()
+    s.pass(0.1)
     assert pane_active_fallback_policy(s.app.panels.chat.pane) == .AutoApprove
     assert s.get("chat-mode-picker-btn")?.label == .Some("Mode: Auto-approve")
-    assert s.app.errands.len() == 1 && s.app.errands[0].ask is .Call { edits: true, .. }
 }
 
 test "composer_attach_popover_browse_search_project_assets_chips_and_send" {
@@ -486,12 +521,22 @@ test "agent_status_color_and_wire_codecs" {
     assert path_extension_upper("/tmp/.gitignore") == ""
     assert path_extension_upper("/tmp/README") == ""
 
-    // Agent status wire decoding
+    // Agent status wire decoding (U9b-L8 & U9b-M5)
     let ready_json = """
-        {"project_dir":"/p","profile":"mock","state":"ready","program":"mock-acp","session_config":{"options":[]},"prompt_capabilities":{"image":true,"audio":false,"embedded_context":true}}
+        {"project_dir":"/p","profile":"mock","state":"ready","program":"mock-acp","agent_name":"Mock","agent_version":"1.0","session_config":{"options":[]},"prompt_capabilities":{"image":true,"audio":false,"embeddedContext":true}}
         """
     let r1 = decode_agent_status_response(ready_json)
-    assert r1 is .Ok(rep) && rep.profile == .Mock && rep.status == .Ready && rep.session_config.is_some()
+    assert r1 is .Ok(rep)
+        && rep.project_dir == "/p"
+        && rep.profile == .Mock
+        && rep.status == .Ready
+        && rep.session_config.is_some()
+        && rep.prompt_capabilities == .Some(zonda.acp.PromptCapabilities { image: true, audio: false, embedded_context: true })
+    // Rejects missing `project_dir`, non-string `agent_name`/`agent_version`, and unknown fields.
+    assert decode_agent_status_response("{\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\"}") is .Err(_)
+    assert decode_agent_status_response("{\"project_dir\":123,\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\"}") is .Err(_)
+    assert decode_agent_status_response("{\"project_dir\":\"/p\",\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\",\"agent_name\":42}") is .Err(_)
+    assert decode_agent_status_response("{\"project_dir\":\"/p\",\"profile\":\"mock\",\"state\":\"ready\",\"program\":\"mock-acp\",\"agent_version\":true}") is .Err(_)
     assert decode_agent_status_response("{\"unknown\":1}") is .Err(_)
 
     // Active skills wire decoding filters enabled only
@@ -503,4 +548,139 @@ test "agent_status_color_and_wire_codecs" {
         """
     let skills = decode_active_skills_response(skills_json)?
     assert skills.len() == 1u64 && skills[0].id == "hook-writer" && skills[0].name == "Hook Writer"
+}
+
+test "U9b-H1: agent Checking and Installing statuses clear on Refused and Disconnected for all profiles" {
+    let s = composer_stage(zonda_ui.LaunchConfig { check_agents: true })?
+    let out = zonda_ui.Out.new()
+
+    // Begin check for ClaudeCode -> `.Checking`
+    request_chat_agent_check_for(mut s.app.panels.chat, .ClaudeCode, s.app.desk, mut out, true)
+    assert pane_agent_status(s.app.panels.chat.pane, .ClaudeCode) == .Some(.Checking)
+
+    // Refused check clears `.Checking` so a retry is not deadlocked.
+    hear(mut s.app.panels.chat, .Refused { tag: agent_check_tag_for(.ClaudeCode), project_dir: COMPOSER_DIR }, s.app.desk, mut out)
+    assert pane_agent_status(s.app.panels.chat.pane, .ClaudeCode) is .None
+    assert s.app.panels.chat.pane.begin_agent_check(.ClaudeCode, false)
+
+    // Begin install for Codex -> `.Installing`, refused clears it.
+    s.app.panels.chat.pane.set_agent_status(.Codex, .NotInstalled { program: "codex-acp", package: .Some("@pkg/codex") })
+    request_chat_agent_install_for(mut s.app.panels.chat, .Codex, s.app.desk, mut out)
+    assert pane_agent_status(s.app.panels.chat.pane, .Codex) == .Some(.Installing)
+    hear(mut s.app.panels.chat, .Refused { tag: agent_install_tag_for(.Codex), project_dir: COMPOSER_DIR }, s.app.desk, mut out)
+    assert pane_agent_status(s.app.panels.chat.pane, .Codex) is .None
+
+    // Disconnected clears all in-flight `.Checking`/`.Installing` entries while keeping `.Ready`.
+    s.app.panels.chat.pane.set_agent_status(.ClaudeCode, .Checking)
+    s.app.panels.chat.pane.set_agent_status(.Codex, .Installing)
+    s.app.panels.chat.pane.set_agent_status(.OpenCode, .Ready)
+    hear(mut s.app.panels.chat, .Disconnected, s.app.desk, mut out)
+    assert pane_agent_status(s.app.panels.chat.pane, .ClaudeCode) is .None
+    assert pane_agent_status(s.app.panels.chat.pane, .Codex) is .None
+    assert pane_agent_status(s.app.panels.chat.pane, .OpenCode) == .Some(.Ready)
+}
+
+test "U9b-H2: stale-profile TAG_CONFIG reply is ignored and errors leave state unmutated" {
+    let s = composer_stage(zonda_ui.LaunchConfig { chat_profile: .Some("claude-code"), chat_thread: .Some("thread-cfg") })?
+    s.app.panels.chat.pane.apply_agent_status_config(.ClaudeCode, .Some(composer_full_config()), .Some(zonda.acp.PromptCapabilities {}))
+    let out = zonda_ui.Out.new()
+
+    // Pick model `opus-4` on ClaudeCode -> dispatches request without mutating state yet.
+    choose_category_option(mut s.app.panels.chat, s.app.desk, mut out, .Model, "opus-4")
+    assert pane_active_preferences(s.app.panels.chat.pane).model_id == .Some("sonnet-4")
+
+    // Switch profile to Codex before the ClaudeCode config reply returns.
+    s.app.panels.chat.pane.set_selected_profile(.Codex)
+    let stale_reply = """
+        {"project_dir":"/projects/ComposerStudio","thread_id":"thread-cfg",
+         "session_config":{"options":[{"id":"model","name":"Model","category":"model","mechanism":"config_option","current_value":"opus-4","options":[{"value":"opus-4","name":"Opus 4"}]}]},
+         "preferences":{"model_id":"opus-4","fallback_permission_policy":"auto_approve"},
+         "prompt_capabilities":{"image":true,"audio":false,"embeddedContext":false}}
+        """
+    hear(mut s.app.panels.chat, .Answer { tag: config_tag_for(.ClaudeCode), result: .Ok(stale_reply) }, s.app.desk, mut out)
+    // Stale reply for ClaudeCode must NOT overwrite Codex's fallback policy or session config!
+    assert pane_active_fallback_policy(s.app.panels.chat.pane) == .Ask
+    assert s.app.panels.chat.pane.thread_session_config is .None
+    assert !s.app.panels.chat.pane.prompt_capabilities.contains("codex")
+
+    // Error on TAG_CONFIG surfaces error banner and keeps fallback policy at `.Ask`.
+    hear(mut s.app.panels.chat, .Answer { tag: config_tag_for(.Codex), result: .Err("daemon rejected") }, s.app.desk, mut out)
+    assert pane_active_fallback_policy(s.app.panels.chat.pane) == .Ask
+    assert pane_chat_error(s.app.panels.chat.pane) is .Some(err) && err.contains("daemon rejected")
+}
+
+test "U9b-M3 & U9b-M4: floating popovers do not shift transcript, dismiss on outside click, and ES skills truncate cleanly" {
+    let s = composer_stage(zonda_ui.LaunchConfig { locale: .Some("es"), layout: .Some(.EditorFirst) })?
+    s.app.panels.chat.pane.set_active_skills([
+        ActiveSkillBadge { id: "s1", name: "Matriz de variantes de anuncios publicitarios muy extensa", source: "builtin" },
+        ActiveSkillBadge { id: "s2", name: "Hoja de referencia de diseño visual y tipografía", source: "builtin" },
+    ])
+    s.scene.invalidate()
+    s.pass(0.1)
+
+    let t_es = s.tree()
+    assert t_es.warnings == []
+    let badge1 = s.get("chat-skill-badge-s1")?
+    // Truncated with full name preserved on `.Label`.
+    assert badge1.label == .Some("Matriz de variantes de anuncios publicitarios muy extensa")
+
+    // Measure transcript & composer geometry before opening floating attach popover.
+    let content_before = s.get("slot-chat-content")?.rect
+    let composer_before = s.get("slot-chat-composer")?.rect
+
+    s.play("[{\"key\": \"chat-attach-btn\"}]")?
+    let t_pop = s.tree()
+    assert t_pop.warnings == []
+    assert t_pop.find("chat-attach-popover") is .Some(_)
+    assert t_pop.find("chat-attach-popover-backdrop") is .Some(_)
+    assert s.app.panels.chat.composer_ui.overlay_anchor.is_some()
+
+    // Floating popover must NOT shift `slot-chat-content` or `slot-chat-composer`!
+    let content_open = s.get("slot-chat-content")?.rect
+    let composer_open = s.get("slot-chat-composer")?.rect
+    assert std.f64.abs(content_open[3] - content_before[3]) < 0.5
+    assert std.f64.abs(composer_open[1] - composer_before[1]) < 0.5
+
+    // Clicking outside (top-left of window over backdrop) dismisses the popover.
+    s.play("[{\"type\": \"tap\", \"x\": 20, \"y\": 20}]")?
+    assert s.app.panels.chat.composer_ui.open_overlay == .None
+    assert s.tree().find("chat-attach-popover") is .None
+}
+
+test "U9b-M5 & U9b-M6: bootstrap runs without commands_json and stale-project agent status is ignored" {
+    let shell = zonda_ui.Shell.new(zonda_ui.LaunchConfig { check_agents: true }, true)?
+    let m = zonda_ui.Mirror {
+        project_dir: COMPOSER_DIR,
+        revision: 1u64,
+        project: zonda.doc.Project.from_json_str(COMPOSER_PROJECT_JSON)?,
+        project_json: COMPOSER_PROJECT_JSON,
+    }
+    let pic = zonda_ui.Picture {
+        recent: [zonda_ui.Recent { path: COMPOSER_DIR, title: "Composer Studio" }],
+        mirror: .Some(move m),
+        ws_live: true,
+        commands_json: "",
+        enabled_commands: [],
+    }
+    shell.take_in(.Connected { pid: 1u32, port: 2u16, picture: move pic })
+    // Even with `commands_json == ""`, bootstrap queued active skills, list, and agent status!
+    let saw_skills = false
+    let saw_list = false
+    let saw_status = false
+    for e in shell.errands {
+        if e.ask is .Call { tag, .. } {
+            if tag == TAG_SKILLS { saw_skills = true }
+            if tag == TAG_LIST { saw_list = true }
+            if agent_check_tag_profile(tag).is_some() { saw_status = true }
+        }
+    }
+    assert saw_skills && saw_list && saw_status
+
+    // Stale-project agent status reply is ignored (and clears `.Checking`).
+    let stale_status_json = """
+        {"project_dir":"/projects/OtherProject","profile":"claude-code","state":"ready","program":"claude-agent-acp"}
+        """
+    let out = zonda_ui.Out.new()
+    hear(mut shell.panels.chat, .Answer { tag: agent_check_tag_for(.ClaudeCode), result: .Ok(stale_status_json) }, shell.desk, mut out)
+    assert pane_agent_status(shell.panels.chat.pane, .ClaudeCode) is .None
 }
