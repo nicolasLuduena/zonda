@@ -20,9 +20,11 @@ static int read_png(const char *path, struct Img *out) {
     if (!fp) return -1;
     png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
     png_infop info = png ? png_create_info_struct(png) : NULL;
+    png_bytep *volatile rows = NULL;
     if (!png || !info || setjmp(png_jmpbuf(png))) {
         if (png) png_destroy_read_struct(&png, info ? &info : NULL, NULL);
         fclose(fp);
+        free(rows);
         free(out->rgb);
         out->rgb = NULL;
         return -1;
@@ -39,22 +41,33 @@ static int read_png(const char *path, struct Img *out) {
     if (ctype == PNG_COLOR_TYPE_GRAY && depth < 8) png_set_expand_gray_1_2_4_to_8(png);
     if (png_get_valid(png, info, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png);
     if (ctype == PNG_COLOR_TYPE_GRAY || ctype == PNG_COLOR_TYPE_GRAY_ALPHA) png_set_gray_to_rgb(png);
-    if (ctype & PNG_COLOR_MASK_ALPHA) png_set_strip_alpha(png);
+    png_set_strip_alpha(png);
     png_read_update_info(png, info);
 
-    out->w = w;
-    out->h = h;
-    out->rgb = malloc((size_t)w * h * 3);
-    png_bytep *rows = malloc((size_t)h * sizeof(png_bytep));
-    if (!out->rgb || !rows) {
-        free(rows);
+    size_t rowbytes = png_get_rowbytes(png, info);
+    int channels = png_get_channels(png, info);
+    if (w == 0 || h == 0 || channels != 3 || rowbytes != (size_t)w * 3 || h > SIZE_MAX / rowbytes) {
         png_destroy_read_struct(&png, &info, NULL);
         fclose(fp);
         return -1;
     }
-    for (uint32_t y = 0; y < h; y++) rows[y] = out->rgb + (size_t)y * w * 3;
+
+    out->w = w;
+    out->h = h;
+    out->rgb = malloc((size_t)h * rowbytes);
+    rows = malloc((size_t)h * sizeof(png_bytep));
+    if (!out->rgb || !rows) {
+        free(rows);
+        free(out->rgb);
+        out->rgb = NULL;
+        png_destroy_read_struct(&png, &info, NULL);
+        fclose(fp);
+        return -1;
+    }
+    for (uint32_t y = 0; y < h; y++) rows[y] = out->rgb + (size_t)y * rowbytes;
     png_read_image(png, rows);
     free(rows);
+    rows = NULL;
     png_destroy_read_struct(&png, &info, NULL);
     fclose(fp);
     return 0;
