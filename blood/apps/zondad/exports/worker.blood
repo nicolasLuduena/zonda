@@ -1,0 +1,226 @@
+/// Background export worker and its `ExportControl` layer; renders and encodes one job at a time
+/// off the daemon's event loop, reporting throttled progress and honoring cancellation.
+namespace zondad
+
+pub enum ExportWorkerOutcome {
+    Completed { output_paths: Vec<str> }
+    Cancelled { current_frame: u64 }
+    Failed { current_frame: u64, error: str }
+}
+
+/// `ExportControl` layer for one worker job: reads the shared cancel flag, records the last
+/// completed page/frame, and sends throttled progress updates to the event loop.
+priv layer ExportJobControl(
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+    last_frame: std.sync.Shared<std.sync.Atomic<u64>>,
+    sink: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    project_dir: str,
+    job_id: str,
+): export.ExportControl {
+    fn is_cancelled() -> bool {
+        export_cancel_requested(cancel)
+    }
+    fn on_progress(current_frame: u64, total_frames: u64) {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(
+            last_frame,
+            |stored: std.sync.Atomic<u64>| -> () {
+                std.sync.Atomic.store(stored, current_frame, std.sync.Ordering.Release)
+            },
+        )
+        let stride = std.num.max<u64>(total_frames / 100u64, 1u64)
+        if current_frame == 1u64 || current_frame == total_frames || current_frame % stride == 0u64 {
+            let _ = sink.send(Done.ExportProgress {
+                project_dir: project_dir.clone(),
+                job_id: job_id.clone(),
+                current_frame,
+                total_frames,
+            })
+            waker.wake()
+        }
+    }
+}
+
+fn last_frame_of(last_frame: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(last_frame, |stored: std.sync.Atomic<u64>| -> u64 {
+        std.sync.Atomic.load(stored, std.sync.Ordering.Acquire)
+    })
+}
+
+fn send_export_finished(
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    project_dir: str,
+    job_id: str,
+    move outcome: ExportWorkerOutcome,
+) {
+    let _ = done.send(Done.ExportFinished {
+        project_dir: project_dir.clone(),
+        job_id: job_id.clone(),
+        outcome: move outcome,
+    })
+    waker.wake()
+}
+
+/// One long-lived export worker: one GPU export at a time, mirroring Rust's serialized
+/// `offscreen_gpu` mutex while up to `MAX_ACTIVE_EXPORT_JOBS` jobs stay tracked.
+pub fn work_exports(
+    jobs: std.sync.Channel<ExportRun>,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    export.ExportFastFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    text.TextFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Stdio
+} {
+    loop {
+        let job = jobs.recv() ?? return
+        run_export_job(move job, done, waker, cancel)
+    }
+}
+
+fn run_export_job(
+    move job: ExportRun,
+    done: std.sync.Channel<Done>,
+    waker: std.sys.Waker,
+    cancel: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    export.ExportFastFfi,
+    render.Wgpu,
+    render.Memory,
+    render.WgpuCallbacks,
+    text.TextFfi,
+    frames.FramesFfi,
+    mix.MixFfi,
+    encode.EncodeFfi,
+    std.Unsafe,
+    std.sys.Fs,
+    std.sys.Stdio
+} {
+    let ExportRun {
+        job_id,
+        project_dir,
+        deliverable_id,
+        composition_id,
+        format,
+        total_frames,
+        project,
+        plan,
+    } = move job
+
+    if export_cancel_requested(cancel) {
+        send_export_finished(
+            done,
+            waker,
+            project_dir,
+            job_id,
+            ExportWorkerOutcome.Cancelled { current_frame: 0u64 },
+        )
+        return
+    }
+
+    let _ = done.send(Done.ExportRunning { project_dir: project_dir.clone(), job_id: job_id.clone() })
+    waker.wake()
+
+    let gpu_res = try render.OffscreenGpu.new()
+    let gpu = match gpu_res {
+        .Ok(created) => created,
+        .Err(err) => {
+            send_export_finished(
+                done,
+                waker,
+                project_dir,
+                job_id,
+                ExportWorkerOutcome.Failed {
+                    current_frame: 0u64,
+                    error: export.ExportError.Render(err).message(),
+                },
+            )
+            return
+        },
+    }
+
+    let last_frame = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move last_frame)
+
+    let outcome: ExportWorkerOutcome = match plan {
+        .Static { base_rel_out } => {
+            let req = export.StaticExportRequest {
+                project_dir: project_dir.clone(),
+                project,
+                deliverable_id: .Some(deliverable_id),
+                composition_id: .None,
+                format,
+                base_rel_out: .Some(base_rel_out),
+                out_dir: .None,
+                guides: .None,
+                effect_policy: .Built_in,
+                jpg_quality: export.DEFAULT_JPG_QUALITY,
+            }
+            let res = provide {
+                ExportJobControl(cancel, last_frame, done, waker, project_dir.clone(), job_id.clone())
+            } {
+                try export.run_static_export(mut gpu, req)
+            }
+            match res {
+                .Ok(.Completed(report)) => ExportWorkerOutcome.Completed {
+                    output_paths: report.output_paths,
+                },
+                .Ok(.Cancelled { current_page, total_pages: _ }) => ExportWorkerOutcome.Cancelled {
+                    current_frame: current_page,
+                },
+                .Err(err) => ExportWorkerOutcome.Failed {
+                    current_frame: last_frame_of(last_frame),
+                    error: err.message(),
+                },
+            }
+        },
+        .TimedMp4 { rel_out, output_width, output_height } => {
+            let req = export.TimedMp4ExportRequest {
+                project_dir: project_dir.clone(),
+                project,
+                deliverable_id: .Some(deliverable_id),
+                composition_id,
+                output_width,
+                output_height,
+                rel_out,
+                out_dir: .None,
+                guides: .None,
+                effect_policy: .Built_in,
+                crf: export.DEFAULT_CRF,
+            }
+            let res = provide {
+                ExportJobControl(cancel, last_frame, done, waker, project_dir.clone(), job_id.clone())
+            } {
+                try export.run_timed_mp4_export(mut gpu, req)
+            }
+            match res {
+                .Ok(.Completed(report)) => {
+                    let raw = report.encode_report.output_path.clone()
+                    let canonical = std.sys.Fs.resolve(raw) ?? raw
+                    ExportWorkerOutcome.Completed { output_paths: [canonical] }
+                },
+                .Ok(.Cancelled { current_frame, total_frames: _ }) => ExportWorkerOutcome.Cancelled {
+                    current_frame,
+                },
+                .Err(err) => ExportWorkerOutcome.Failed {
+                    current_frame: last_frame_of(last_frame),
+                    error: err.message(),
+                },
+            }
+        },
+    }
+
+    gpu.close()
+    let _ = total_frames
+    send_export_finished(done, waker, project_dir, job_id, move outcome)
+}

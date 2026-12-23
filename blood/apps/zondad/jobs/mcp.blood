@@ -14,8 +14,9 @@ enum McpCall {
     Get { job_id: str },
     Cancel { job_id: str },
     Delete { project_dir: str },
-    /// To delete a project where one of our jobs is active. The Rust daemon gets a `ping` instead.
-    Refuse_delete { project_dir: str },
+    /// To delete a project where a job of ours, of the kind `active`, is not over. The Rust daemon
+    /// gets a `ping` instead.
+    Refuse_delete { project_dir: str, active: str = "media" },
 }
 
 /// Whether we have to see the whole answer of the Rust daemon.
@@ -123,15 +124,16 @@ fn body_of(text: str) -> std.bytes.Bytes {
     out
 }
 
-/// Keeps client `i` from deleting a project while a job of ours is active there. What the Rust
+/// Keeps client `i` from deleting a project while a media or export job of ours is active there. What the Rust
 /// daemon gets then is harmless and only shows that the token is good.
 fn Front.guard_delete(mut f: Front, i: u64) {
     let .Delete { project_dir } = f.clients[i].mcp.clone() else { return }
-    if !f.media.store.active_in(project_dir) { return }
+    let exporting = export_has_active_for_project(f.exports, project_dir)
+    if !exporting && !f.media.store.active_in(project_dir) { return }
     let .Some(request) = std.mem.take(mut f.clients[i].request) else { return }
     request.body = body_of(f.clients[i].mcp_instead)
     f.clients[i].request = .Some(move request)
-    f.clients[i].mcp = .Refuse_delete { project_dir }
+    f.clients[i].mcp = .Refuse_delete { project_dir, active: if exporting { "export" } else { "media" } }
     f.clients[i].scrub_response = true
 }
 
@@ -157,8 +159,8 @@ fn Front.mcp_reply(mut f: Front, call: McpCall, raw: [u8]) -> str needs { std.sy
     let answer = std.json.Cursor.new(ok_body(raw)?)
     let id = std.text.from_utf8_slice(answer.field("id")?.raw()?)?
     let result = answer.field("result")?
-    if call is .Refuse_delete { project_dir } {
-        return mcp_refusal(id, "project `${project_dir}` is currently active and cannot be deleted: project has an active media job")
+    if call is .Refuse_delete { project_dir, active } {
+        return mcp_refusal(id, "project `${project_dir}` is currently active and cannot be deleted: project has an active ${active} job")
     }
     if result.bool_or("isError", true)? { fail std.Malformed { at: 0 } }
     let list = result.field("structuredContent")?

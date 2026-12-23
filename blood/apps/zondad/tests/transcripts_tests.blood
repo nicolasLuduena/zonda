@@ -1,0 +1,339 @@
+// Unit tests for the S6 transcript routes: strict request decoding, MCP argument parsing,
+// path validation, Media Tool discovery, transcript cut responses, and synchronous transcription
+// request validation.
+namespace zondad
+
+const TT_NOW: str = "2026-12-20T12:00:00Z"
+
+fn tt_ms(ms: i64) -> zonda.time.Ticks { zonda.time.Ticks.new(ms * 705_600) }
+
+fn tt_transcribe(mut d: Desk, body: str, cfg: str) -> Reply needs { media_import.MediaImportFfi, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random } fails { EditError } {
+    let req = posted(TRANSCRIBE_PATH, body)
+    let (reply, _) = transcribe_request(mut d, req.body.view_of(), Facts { pid: 1, stopping: false, config_dir: cfg.clone() }, false)?
+    reply
+}
+
+test "transcribe and transcript-cut requests are decoded with Rust's strict fields" {
+    let good = decode_transcribe_request(std.bytes.of_str("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"source_path\":null,\"tool_id\":null,\"model_path\":\"/m.bin\",\"transcript_id\":\"tr-1\",\"track_id\":null,\"track_name\":\"Caps\",\"config_dir\":null}"))?
+    assert good.project_dir == "/p" && good.composition_id == "c" && good.language == "en"
+    assert good.media_id == .Some("m") && good.source_path == .None
+    assert good.tool_id == .None && good.model_path == .Some("/m.bin")
+    assert good.transcript_id == .Some("tr-1") && good.track_id == .None
+    assert good.track_name == .Some("Caps") && good.config_dir == .None
+
+    for (body, word) in [
+        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"language\":\"en\",\"x\":1}", "unknown field `x`"),
+        ("{\"project_dir\":\"/p\",\"project_dir\":\"/q\",\"composition_id\":\"c\",\"language\":\"en\"}", "duplicate field `project_dir`"),
+        ("{\"project_dir\":\"/p\",\"language\":\"en\"}", "missing field `composition_id`"),
+        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\"}", "missing field `language`"),
+        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"language\":\"en\"} x", "malformed JSON payload"),
+        ("[]", "malformed JSON payload"),
+    ] {
+        let res = try decode_transcribe_request(std.bytes.of_str(body))
+        assert res is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(word)
+    }
+
+    let cut = decode_transcript_cut_request(std.bytes.of_str("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":1,\"end_index\":2},{\"kind\":\"silence\",\"after_word_index\":0}],\"timeline_offset\":100,\"label\":\"Trim\"}"))?
+    assert cut.mode is .DeleteSpans && cut.spans.len() == 2
+    assert cut.timeline_offset is .Some(ticks) && ticks.as_i64() == 100
+    assert cut.label == .Some("Trim")
+
+    let keep = decode_transcript_cut_request(std.bytes.of_str("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"keep_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":0,\"end_index\":0}]}"))?
+    assert keep.mode is .KeepSpans && keep.timeline_offset is .None && keep.label is .None
+
+    for (body, word) in [
+        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"bogus\",\"spans\":[]}", "malformed JSON payload"),
+        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\",\"spans\":[],\"x\":1}", "unknown field `x`"),
+        ("{\"project_dir\":\"/p\",\"composition_id\":\"c\",\"transcript_id\":\"tr\",\"mode\":\"delete_spans\"}", "missing field `spans`"),
+    ] {
+        let res = try decode_transcript_cut_request(std.bytes.of_str(body))
+        assert res is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains(word)
+    }
+}
+
+test "MCP transcribe_media arguments parse with Rust's required and optional fields" {
+    let parsed = parse_transcribe_mcp_args("{\"composition_id\":\"comp-1\",\"language\":\"es-419\",\"media_id\":\"m\",\"source_path\":null,\"tool_id\":\"zonda.tool.whisper\",\"model_path\":\"/m.bin\"}")?
+    assert parsed.composition_id == "comp-1" && parsed.language == "es-419"
+    assert parsed.media_id == .Some("m") && parsed.source_path == .None
+    assert parsed.tool_id == .Some("zonda.tool.whisper") && parsed.model_path == .Some("/m.bin")
+    assert parsed.transcript_id is .None && parsed.track_id is .None && parsed.track_name is .None
+
+    let res = try parse_transcribe_mcp_args("{\"language\":\"en\"}")
+    assert res is .Err(e) && e.message.contains("missing required string argument `composition_id`")
+    let res2 = try parse_transcribe_mcp_args("{\"composition_id\":\"c\",\"language\":\"en\",\"x\":1}")
+    assert res2 is .Err(e) && e.message.contains("unknown argument `x`")
+    let res3 = try parse_transcribe_mcp_args("[]")
+    assert res3 is .Err(e) && e.message.contains("invalid transcribe_media args")
+}
+
+test "model and source paths reject traversal, symlinks, folders and blank values" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_tr_paths_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let real = std.path.join(root, "model.bin")
+        std.sys.write_text(real, "weights")?
+        let link = std.path.join(root, "link.bin")
+        std.sys.Fs.symlink(real, link)?
+        let dir = std.path.join(root, "folder")
+        std.sys.Fs.make_dir_all(dir)?
+
+        assert validate_transcript_model_path(.None)? is .None
+        let absent = std.path.join(root, "not-there.bin")
+        assert validate_transcript_model_path(.Some(absent.clone()))? == .Some(absent.clone())
+        assert validate_transcript_model_path(.Some(real.clone()))? == .Some(real.clone())
+
+        let blank = try validate_transcript_model_path(.Some("   "))
+        assert blank is .Err(e) && e.to_reply().status == 400 && e.to_reply().body.contains("non-empty")
+        let rel = try validate_transcript_model_path(.Some("models/a.bin"))
+        assert rel is .Err(e) && e.to_reply().body.contains("absolute")
+        let trav = try validate_transcript_model_path(.Some("/a/../b.bin"))
+        assert trav is .Err(.Doc(.PathTraversal { .. }))
+        let sym = try validate_transcript_model_path(.Some(link.clone()))
+        assert sym is .Err(.Doc(.PathTraversal { .. }))
+        let folder = try validate_transcript_model_path(.Some(dir.clone()))
+        assert folder is .Err(e) && e.to_reply().body.contains("regular file")
+
+        let src = validate_transcript_source_path(real)?
+        assert src == real
+        let src_sym = try validate_transcript_source_path(link)
+        assert src_sym is .Err(.Doc(.PathTraversal { .. }))
+        let src_dir = try validate_transcript_source_path(dir)
+        assert src_dir is .Err(e) && e.to_reply().status == 400
+        let src_rel = try validate_transcript_source_path("clip.mp4")
+        assert src_rel is .Err(e) && e.to_reply().body.contains("absolute")
+        let missing = try validate_transcript_source_path(std.path.join(root, "nope.mp4"))
+        assert missing is .Err(e) && e.to_reply().status == 404
+
+        assert validate_transcript_selectors(.None, .Some(real.clone()))? == .Some(real.clone())
+        let no_selector = try validate_transcript_selectors(.None, .None)
+        assert no_selector is .Err(e) && e.to_reply().body.contains("either media_id or source_path")
+        let both_selectors = try validate_transcript_selectors(.Some("m"), .Some(real))
+        assert both_selectors is .Err(e) && e.to_reply().body.contains("not both")
+    }
+}
+
+fn tt_tool_json(id: str, binary: str) -> str {
+    "{\"schema_version\":1,\"id\":\"${id}\",\"name\":\"Mock Whisper\",\"version\":\"1.0.0\",\"kind\":\"transcribe\",\"binary\":\"${binary}\",\"args_template\":[\"--audio\",\"{audio_path}\",\"--language\",\"{language}\"],\"timeout_ms\":10000,\"max_output_bytes\":65536,\"output_format\":\"whisper_json\",\"default_model_path\":null}"
+}
+
+test "Media Tool discovery overrides builtin with global and project manifests" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("zondad_tr_tools_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        let project = std.path.join(root, "project")
+        let global_dir = std.path.join(cfg, "plugins")
+        let global_tool = std.path.join(global_dir, "whisper-global")
+        std.sys.Fs.make_dir_all(global_tool)?
+        let project_dir = std.path.join(project, "plugins")
+        let project_tool = std.path.join(project_dir, "whisper-project")
+        std.sys.Fs.make_dir_all(project_tool)?
+
+        std.sys.write_text(std.path.join(global_tool, "tool.json"), tt_tool_json("zonda.tool.whisper", "global-whisper"))?
+        std.sys.write_text(std.path.join(global_tool, "broken.json"), "not json")?
+        std.sys.write_text(std.path.join(project_dir, "other.json"), tt_tool_json("custom.whisper", "custom-whisper"))?
+
+        let .Some(from_global) = find_transcript_tool("zonda.tool.whisper", cfg, project) else { assert false; return }
+        assert from_global.binary == "global-whisper"
+        let .Some(custom) = find_transcript_tool("custom.whisper", cfg, project) else { assert false; return }
+        assert custom.binary == "custom-whisper"
+        let .Some(builtin) = find_transcript_tool("zonda.tool.whisper", std.path.join(root, "no-cfg"), std.path.join(root, "no-project")) else { assert false; return }
+        assert builtin.binary == "whisper-cli"
+
+        std.sys.write_text(std.path.join(project_tool, "tool.json"), tt_tool_json("zonda.tool.whisper", "project-whisper"))?
+        let .Some(from_project) = find_transcript_tool("zonda.tool.whisper", cfg, project) else { assert false; return }
+        assert from_project.binary == "project-whisper"
+        assert find_transcript_tool("missing.tool", cfg, project) is .None
+    }
+}
+
+test "default transcript ids carry the language slug and lowercase hex suffix" {
+    provide { std.sys.Random.Fixed } {
+        let id = generate_default_transcript_id("es-419")
+        assert id.starts_with("tr-es-419-") && id.len() == 18u64
+        for i in 10u64..id.len() {
+            let b = id.byte(i)
+            assert (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        }
+        zonda.doc.validate_identifier(id, "transcript_id")?
+        let long = generate_default_transcript_id("zh-Hant-TW-extra-long")
+        assert long.starts_with("tr-zh-Hant-TW-extra-") && long.len() == 28u64
+    }
+}
+
+fn tt_doc() -> zonda.doc.TranscriptDocument {
+    let words: Vec<zonda.doc.TranscriptWord> = [
+        zonda.doc.TranscriptWord { index: 0, text: "uno", start: tt_ms(0), end: tt_ms(300), confidence_bps: .Some(9900) },
+        zonda.doc.TranscriptWord { index: 1, text: "dos", start: tt_ms(300), end: tt_ms(600), confidence_bps: .Some(9800) },
+        zonda.doc.TranscriptWord { index: 2, text: "tres", start: tt_ms(600), end: tt_ms(900), confidence_bps: .Some(9700) },
+    ]
+    zonda.doc.TranscriptDocument {
+        schema_version: zonda.doc.TRANSCRIPT_SCHEMA_VERSION,
+        id: "tr-1",
+        source_media_id: .Some("m"),
+        language: "es",
+        words,
+    }
+}
+
+fn tt_caption_clips(doc: zonda.doc.TranscriptDocument) -> Vec<zonda.doc.Clip> fails { zonda.time.TimeError } {
+    let clips: Vec<zonda.doc.Clip> = []
+    let rate = zonda.time.Rational.new(1, 1)?
+    for word in doc.words {
+        clips.push(zonda.doc.Clip {
+            id: "cap-${word.index}",
+            name: word.text.clone(),
+            media_id: doc.id.clone(),
+            timeline_in: word.start,
+            duration: word.end.checked_sub(word.start)?,
+            source_in: word.start,
+            playback_rate: rate,
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 64.0f32, y: 80.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        })
+    }
+    clips
+}
+
+fn tt_project(root: str, name: str, with_composition: bool) -> str needs { std.sys.Fs } fails { EditError } {
+    let folder = init_project_in(root, name, TT_NOW)?
+    let doc = tt_doc()
+    let saved = try { zonda.doc.save_transcript_asset(folder, doc, .None)? } catch { e => fail EditError.Doc(e) }
+    let project = try { zonda.doc.Project.new("Transcripts", TT_NOW)? } catch { e => fail EditError.Doc(e) }
+    project.media.insert("m", zonda.doc.SmartMedia {
+        id: "m",
+        kind: .Video,
+        storage: .CopiedAsset,
+        asset_path: "assets/m.mp4",
+        sha256: "a".repeat(64),
+        size_bytes: 4096,
+        width: 128,
+        height: 96,
+        duration: .Some(tt_ms(1000)),
+    })
+    project.transcripts.insert("tr-1", saved.clone())
+    if with_composition {
+        let video_clips: Vec<zonda.doc.Clip> = [zonda.doc.Clip {
+            id: "v-1",
+            name: "Video",
+            media_id: "m",
+            timeline_in: zonda.time.ZERO,
+            duration: tt_ms(1000),
+            source_in: zonda.time.ZERO,
+            playback_rate: zonda.time.Rational.new(1, 1) ?? fail EditError.Refused { status: 500, message: "bad rational" },
+            opacity: 1.0f32,
+            transform: zonda.doc.Transform2D { x: 64.0f32, y: 48.0f32, scale_x: 1.0f32, scale_y: 1.0f32, rotation_deg: 0.0f32 },
+        }]
+        let caption_clips = try { tt_caption_clips(doc)? } catch { e => fail EditError.Refused { status: 500, message: "bad caption clip" } }
+        let tracks: Vec<zonda.doc.Track> = [
+            zonda.doc.Track { id: "track-video", name: "Video", kind: .Video, visible: true, clips: video_clips },
+            zonda.doc.Track { id: "track-captions", name: "Captions", kind: .Caption, visible: true, clips: caption_clips },
+        ]
+        project.compositions.insert("c", zonda.doc.Composition {
+            id: "c",
+            name: "Main",
+            body: .Timed {
+                timeline: zonda.doc.Timeline {
+                    width: 128,
+                    height: 96,
+                    background: zonda.doc.ColorRgba.from_u8(0, 0, 0, 255),
+                    frame_rate: zonda.time.FrameRate.new(30, 1) ?? fail EditError.Refused { status: 500, message: "bad fps" },
+                    duration: tt_ms(1000),
+                    tracks,
+                },
+            },
+        })
+    }
+    let _ = try { zonda.doc.save_project_dir(folder, project)? } catch { e => fail EditError.Doc(e) }
+    folder
+}
+
+test "transcript cut through Desk commits, returns the cut transcript, and undo restores it" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi, text.HarfBuzz, text.Memory, text.Pens, text.BundledFiles, std.Unsafe } {
+        let td = std.test.TempDir.with_prefix("zondad_tr_cut_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let folder = tt_project(std.path.join(td.path(), "projects"), "cut", true)?
+        let d = desk_for(folder)?
+        let body = "{\"project_dir\":${quoted(folder)},\"composition_id\":\"c\",\"transcript_id\":\"tr-1\",\"mode\":\"delete_spans\",\"spans\":[{\"kind\":\"words\",\"start_index\":1,\"end_index\":1}],\"label\":\"Cut middle\"}"
+        let (reply, change) = d.told(TRANSCRIPT_CUT_PATH, body)?
+        assert reply.status == 200
+        assert reply.body.contains("\"remaining_word_count\":2")
+        assert reply.body.contains("\"removed_ranges\":[{\"start\":211680000,\"end\":423360000}]")
+        assert reply.body.contains("\"base_revision\":0,\"revision\":1")
+        assert reply.body.contains("\"transcript\":{\"id\":\"tr-1\"")
+        assert reply.body.contains("\"diff\":{\"base_revision\":0,\"revision\":1")
+        let .Some(ch) = change else { assert false; return }
+        assert ch.base == 0 && ch.revision == 1
+
+        let (doc_reply, _) = d.told("/v1/projects/transcript/doc", "{\"project_dir\":${quoted(folder)},\"transcript_id\":\"tr-1\"}")?
+        assert doc_reply.status == 200
+        assert doc_reply.body.contains("\"words\":[{")
+        assert !doc_reply.body.contains("\"text\":\"dos\"")
+        assert doc_reply.body.contains("\"text\":\"tres\"")
+
+        let (undo_reply, _) = d.told("/v1/projects/undo", "{\"project_dir\":${quoted(folder)}}")?
+        assert undo_reply.status == 200 && undo_reply.body.contains("\"revision\":2")
+        let (restored, _) = d.told("/v1/projects/transcript/doc", "{\"project_dir\":${quoted(folder)},\"transcript_id\":\"tr-1\"}")?
+        assert restored.body.contains("\"text\":\"dos\"") && restored.body.contains("\"text\":\"tres\"")
+    }
+}
+
+test "transcription request validation rejects bad inputs before audio extraction" {
+    provide { Machine, std.tasks.PoolTasks, media_import.MediaImportFfi } {
+        let td = std.test.TempDir.with_prefix("zondad_tr_errors_")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = std.sys.Fs.resolve(td.path())?
+        let cfg = std.path.join(root, "cfg")
+        std.sys.Fs.make_dir_all(cfg)?
+        let plain = tt_project(root, "plain", false)?
+        let timed = tt_project(root, "timed", true)?
+        let nobody = RustSide { port: 1, addr: std.sys.SocketAddr.localhost(1), token: "" }
+
+        let d1 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let hostile = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en; touch /tmp/pwn\"}"
+        let bad_lang = try { tt_transcribe(mut d1, hostile, cfg)? }
+        assert bad_lang is .Err(e) && e.to_reply().status == 400 && std.text.ascii_lower_str(e.to_reply().body).contains("language")
+
+        let d2 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let both = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"source_path\":\"/tmp/a.wav\"}"
+        let bad_both = try { tt_transcribe(mut d2, both, cfg)? }
+        assert bad_both is .Err(e) && e.to_reply().body.contains("not both")
+
+        let d3 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let model = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"model_path\":\"../escape.bin\"}"
+        let bad_model = try { tt_transcribe(mut d3, model, cfg)? }
+        assert bad_model is .Err(.Doc(.PathTraversal { .. }))
+
+        let d4 = Desk { project: plain.clone(), session: .Some(Session.open(plain)?), rust: nobody.clone(), news: News {} }
+        let unknown = "{\"project_dir\":${quoted(plain)},\"composition_id\":\"c\",\"language\":\"en\",\"media_id\":\"m\",\"tool_id\":\"missing.tool\"}"
+        let missing_tool = try { tt_transcribe(mut d4, unknown, cfg)? }
+        assert missing_tool is .Err(e) && e.to_reply().status == 404 && e.to_reply().body.contains("media tool `missing.tool` not found")
+
+        let d5 = Desk { project: timed.clone(), session: .Some(Session.open(timed)?), rust: nobody.clone(), news: News {} }
+        let static_comp = "{\"project_dir\":${quoted(timed)},\"composition_id\":\"nope\",\"language\":\"en\",\"media_id\":\"m\"}"
+        let bad_comp = try { tt_transcribe(mut d5, static_comp, cfg)? }
+        assert bad_comp is .Err(e) && e.to_reply().status == 400
+        let never_wrote = project_hashes(timed)?
+        assert never_wrote.doc.len() == 64
+    }
+}
+
+test "a transcription tool that fails is answered with the Rust daemon's status" {
+    let tool = "zonda.tool.whisper"
+    for (e, status) in [
+        (zonda.run_tool.RunToolError.ToolFailed { tool_id: tool.clone(), exit_code: .Some(1), signal: .None, stderr: "no" }, 500u16),
+        (.Timeout { tool_id: tool.clone(), timeout_ms: 1 }, 504),
+        (.OutputTooLarge { tool_id: tool.clone(), max_bytes: 1 }, 413),
+        (.Secret(.MissingReference { reference: "KEY" }), 400),
+        (.Secret(.Io { path: "/x", kind: .Denied }), 500),
+        (.Tool(.ManifestTooLarge { actual: 2, max: 1 }), 413),
+        (.Tool(.Doc(.FileTooLarge { actual: 2, max: 1 })), 413),
+        (.Tool(.InvalidField { field: "id", reason: "bad" }), 400),
+        (.InvalidRequest { reason: "bad" }, 400),
+        (.Io { path: "/x", kind: "Other", detail: "bad" }, 500),
+    ] {
+        assert transcript_run_tool_error(e).to_reply().status == status
+    }
+}

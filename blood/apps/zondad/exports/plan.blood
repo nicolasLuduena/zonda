@@ -1,0 +1,193 @@
+/// Export request validation and execution planning, ported from
+/// `crates/zondad/src/export.rs` (`validate_output_name`, `resolve_base_output_name`,
+/// `start_export` validation/planning).
+namespace zondad
+
+/// What an export worker needs to execute a job.
+pub enum ExportPlan {
+    Static { base_rel_out: str }
+    TimedMp4 { rel_out: str, output_width: u32, output_height: u32 }
+}
+
+/// Validated start request, ready to become a tracked job and exported asynchronously.
+pub struct ExportStartPlan {
+    pub project_dir: str
+    pub project: zonda.doc.Project
+    pub deliverable_id: str
+    pub deliverable_name: str
+    pub composition_id: str
+    pub format: zonda.doc.ExportFormat
+    pub total_frames: u64
+    pub plan: ExportPlan
+}
+
+/// `validate_output_name` of `crates/zondad/src/export.rs`.
+pub fn validate_output_name(raw: str) -> str fails { ExportFailure } {
+    if zonda.doc.is_blank(raw) {
+        fail ExportFailure.InvalidExportRequest { reason: "output_name cannot be empty or whitespace" }
+    }
+    if raw.len() > MAX_OUTPUT_NAME_BYTES {
+        fail ExportFailure.InvalidExportRequest { reason: "output_name exceeds maximum allowed byte length" }
+    }
+    if zonda.doc.contains_nul(raw) || raw.contains("\\") || raw.starts_with("/") {
+        fail ExportFailure.InvalidExportRequest {
+            reason: "output_name must be a safe relative path within exports/",
+        }
+    }
+    for segment in raw.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.starts_with(".") {
+            fail ExportFailure.InvalidExportRequest { reason: "output_name contains forbidden path segment" }
+        }
+    }
+    raw.clone()
+}
+
+/// `resolve_base_output_name` of `crates/zondad/src/export.rs`.
+pub fn resolve_base_output_name(
+    explicit: Option<str>,
+    deliverable_id: str,
+    format: zonda.doc.ExportFormat,
+    page_count: u64,
+) -> str fails { ExportFailure } {
+    match explicit {
+        .Some(raw) => validate_output_name(raw)?,
+        .None => {
+            if (format is .Mp4) || (format is .Pdf) || page_count <= 1u64 {
+                "${deliverable_id}.${format.extension()}"
+            } else {
+                deliverable_id.clone()
+            }
+        },
+    }
+}
+
+/// Opens and validates a project directory for an export request (`get_or_open_session` plus
+/// bounded project loading).
+pub fn open_export_project(raw_project_dir: str) -> (str, zonda.doc.Project) needs { std.sys.Fs } fails { ExportFailure } {
+    let canonical = try {
+        zonda.doc.validate_no_traversal_str(raw_project_dir)?
+        zonda.doc.canonicalize_existing(raw_project_dir)?
+    } catch { e => fail ExportFailure.Doc(e) }
+    let project = try {
+        zonda.doc.load_project_dir(canonical)?
+    } catch { e => fail ExportFailure.Doc(e) }
+    (canonical, project)
+}
+
+/// Validates an HTTP `POST /v1/exports/start` request into an execution plan without creating
+/// files or directories.
+pub fn build_export_plan(
+    raw_project_dir: str,
+    deliverable_id: str,
+    format: Option<str>,
+    output_name: Option<str>,
+) -> ExportStartPlan needs { std.sys.Fs } fails { ExportFailure } {
+    let parsed: Option<zonda.doc.ExportFormat> = match format {
+        .Some(raw) => .Some(parse_export_format_wire(raw)?),
+        .None => .None,
+    }
+    let (canonical, project) = open_export_project(raw_project_dir)?
+    build_export_plan_for(canonical, project, deliverable_id, parsed, output_name)?
+}
+
+/// Validates a request whose format has already been parsed (HTTP or MCP) and builds the plan.
+pub fn build_export_plan_for(
+    canonical_dir: str,
+    project: zonda.doc.Project,
+    deliverable_id: str,
+    format_override: Option<zonda.doc.ExportFormat>,
+    output_name: Option<str>,
+) -> ExportStartPlan needs { std.sys.Fs } fails { ExportFailure } {
+    try { project.validate()? } catch { e => fail ExportFailure.Doc(e) }
+    try { zonda.doc.validate_identifier(deliverable_id, "deliverable_id")? } catch { e => fail ExportFailure.Doc(e) }
+
+    let .Some(deliverable) = project.deliverables.get_cloned(deliverable_id) else {
+        fail ExportFailure.Doc(zonda.doc.DocError.MissingReference {
+            kind: "deliverable",
+            id: deliverable_id.clone(),
+        })
+    }
+    let .Some(composition) = project.compositions.get_cloned(deliverable.composition_id) else {
+        fail ExportFailure.Doc(zonda.doc.DocError.MissingReference {
+            kind: "composition",
+            id: deliverable.composition_id.clone(),
+        })
+    }
+
+    let format: zonda.doc.ExportFormat = match format_override {
+        .Some(f) => f,
+        .None => deliverable.format,
+    }
+    if format is .Pdf {
+        fail ExportFailure.UnsupportedPdf
+    }
+
+    let total_frames: u64 = 0u64
+    let plan: ExportPlan = match composition.body {
+        .Static { pages } => {
+            if format is .Mp4 {
+                fail ExportFailure.InvalidExportRequest { reason: "MP4 export requires a timed composition" }
+            }
+            let page_count = pages.len()
+            if page_count == 0u64 {
+                fail ExportFailure.InvalidExportRequest { reason: "static composition has zero pages to export" }
+            }
+            let base_rel_out = resolve_base_output_name(output_name, deliverable.id, format, page_count)?
+            for idx in 0..page_count {
+                let rel = try {
+                    zonda.doc.format_export_page_rel_path(base_rel_out, format, idx, page_count)?
+                } catch { e => fail ExportFailure.Doc(e) }
+                let _ = try {
+                    zonda.doc.resolve_project_export_path(canonical_dir, rel)?
+                } catch { e => fail ExportFailure.Doc(e) }
+            }
+            total_frames = page_count
+            ExportPlan.Static { base_rel_out }
+        },
+        .Timed { timeline } => {
+            if format != .Mp4 {
+                fail ExportFailure.InvalidExportRequest { reason: "timed composition export requires MP4 format" }
+            }
+            total_frames = try {
+                timeline.frame_count()?
+            } catch { e => fail ExportFailure.Doc(e) }
+            let probe_cfg = encode.Mp4EncodeConfig.new(
+                deliverable.width,
+                deliverable.height,
+                encode.FrameRate { num: timeline.frame_rate.num, den: timeline.frame_rate.den },
+                total_frames,
+            )
+            let _ = try {
+                probe_cfg.validate()?
+            } catch { e => fail ExportFailure.Encode(e) }
+            let base_rel_out = resolve_base_output_name(
+                output_name,
+                deliverable.id,
+                zonda.doc.ExportFormat.Mp4,
+                1u64,
+            )?
+            let rel_out = try {
+                zonda.doc.format_export_page_rel_path(base_rel_out, zonda.doc.ExportFormat.Mp4, 0u64, 1u64)?
+            } catch { e => fail ExportFailure.Doc(e) }
+            let _ = try {
+                zonda.doc.resolve_project_export_path(canonical_dir, rel_out)?
+            } catch { e => fail ExportFailure.Doc(e) }
+            ExportPlan.TimedMp4 {
+                rel_out,
+                output_width: deliverable.width,
+                output_height: deliverable.height,
+            }
+        },
+    }
+
+    ExportStartPlan {
+        project_dir: canonical_dir.clone(),
+        project: project.clone(),
+        deliverable_id: deliverable.id.clone(),
+        deliverable_name: deliverable.name.clone(),
+        composition_id: deliverable.composition_id.clone(),
+        format,
+        total_frames,
+        plan,
+    }
+}
