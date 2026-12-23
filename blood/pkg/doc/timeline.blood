@@ -1,55 +1,6 @@
 // `Clip`, `Track`, and `Timeline`, ported from `crates/zonda-doc/src/document.rs`.
 namespace zonda.doc
 
-/// Internal half-open tick interval `[start, end)` used until `zonda.time.TimeRange` is merged.
-@derive(Copy, Eq, Show)
-pub struct TickSpan {
-    pub start: zonda.time.Ticks
-    pub end: zonda.time.Ticks
-}
-
-pub fn TickSpan.from_start_duration(start: zonda.time.Ticks, duration: zonda.time.Ticks) -> TickSpan fails { DocError } {
-    if duration < zonda.time.ZERO {
-        fail .Time(.NegativeDuration { duration })
-    }
-    let end = try { start.checked_add(duration)? } catch { te => fail .Time(te) }
-    TickSpan { start, end }
-}
-
-pub fn TickSpan.intersects(a: TickSpan, b: TickSpan) -> bool {
-    a.start < b.end && b.start < a.end
-}
-
-/// Scales `ticks` by an exact `Rational` with Euclidean floor division toward `-infinity`,
-/// matching `zonda_time::Ticks::checked_mul_rational`.
-pub fn scale_ticks_rational(ticks: zonda.time.Ticks, rate: zonda.time.Rational) -> zonda.time.Ticks fails { DocError } {
-    let num = rate.num()
-    let den = rate.den()
-    if den == 0 { fail .Time(.ZeroDenominator) }
-    if ticks.as_i64() == 0 || num == 0 { return zonda.time.ZERO }
-    let negative = (ticks.as_i64() < 0) != (num < 0)
-    let wide = std.u64.mul_wide(ticks.as_i64().unsigned_abs(), num.unsigned_abs())
-    let (q, rem) = try {
-        std.u64.div_rem_wide(wide, den.unsigned_abs())?
-    } catch {
-        std.DivByZero { .. } => fail .Time(.ZeroDenominator),
-        std.Overflow { .. } => fail .Time(.Overflow),
-    }
-    let mag = if negative && rem != 0 {
-        try { q.checked_add(1)? } catch { std.Overflow { .. } => fail .Time(.Overflow) }
-    } else {
-        q
-    }
-    let limit = std.i64.MIN.unsigned_abs()
-    if negative && mag <= limit {
-        return zonda.time.Ticks.new(0u64.wrapping_sub(mag).cast_signed())
-    }
-    if !negative && mag < limit {
-        return zonda.time.Ticks.new(mag.cast_signed())
-    }
-    fail .Time(.Overflow)
-}
-
 /// Exact 128-bit rational inequality matching `document.rs:855-875`:
 /// `source_in + duration * (num / den) <= media_duration`.
 priv fn check_source_within_media_duration(
@@ -95,16 +46,16 @@ pub struct Clip {
     pub transform: Transform2D
 }
 
-pub fn Clip.timeline_span(c: Clip) -> TickSpan fails { DocError } {
-    TickSpan.from_start_duration(c.timeline_in, c.duration)?
+pub fn Clip.timeline_range(c: Clip) -> zonda.time.TimeRange fails { DocError } {
+    try { zonda.time.TimeRange.from_start_duration(c.timeline_in, c.duration)? } catch { te => fail .Time(te) }
 }
 
 pub fn Clip.source_out(c: Clip) -> zonda.time.Ticks fails { DocError } {
-    let scaled = scale_ticks_rational(c.duration, c.playback_rate)?
+    let scaled = try { c.duration.checked_mul_rational(c.playback_rate)? } catch { te => fail .Time(te) }
     try { c.source_in.checked_add(scaled)? } catch { te => fail .Time(te) }
 }
 
-pub fn Clip.validate_structure(c: Clip) -> TickSpan fails { DocError } {
+pub fn Clip.validate_structure(c: Clip) -> zonda.time.TimeRange fails { DocError } {
     validate_identifier(c.id, "clip.id")?
     validate_label(c.name, "clip.name")?
     validate_identifier(c.media_id, "clip.media_id")?
@@ -124,8 +75,8 @@ pub fn Clip.validate_structure(c: Clip) -> TickSpan fails { DocError } {
         fail .InvalidField { field: "clip.opacity", reason: "opacity must be finite and within [0.0, 1.0]" }
     }
     c.transform.validate()?
-    let range = c.timeline_span()?
-    let scaled_dur = scale_ticks_rational(c.duration, c.playback_rate)?
+    let range = c.timeline_range()?
+    let scaled_dur = try { c.duration.checked_mul_rational(c.playback_rate)? } catch { te => fail .Time(te) }
     if scaled_dur <= zonda.time.ZERO {
         fail .InvalidField { field: "clip.duration", reason: "clip source span must be strictly positive" }
     }
@@ -139,7 +90,7 @@ pub fn Clip.validate_with_transcripts(
     transcripts: Map<str, str>,
     timeline_duration: zonda.time.Ticks,
     track_kind: TrackKind,
-) -> TickSpan fails { DocError } {
+) -> zonda.time.TimeRange fails { DocError } {
     let range = c.validate_structure()?
     if range.end > timeline_duration {
         fail .InvalidField { field: "clip.duration", reason: "clip interval exceeds timeline duration" }
@@ -198,7 +149,7 @@ pub fn Track.validate_with_transcripts(
     validate_identifier(t.id, "track.id")?
     validate_label(t.name, "track.name")?
     let seen_clip_ids: Set<str> = Set.new()
-    let ranges: Vec<TickSpan> = Vec.with_capacity(t.clips.len())
+    let ranges: Vec<zonda.time.TimeRange> = Vec.with_capacity(t.clips.len())
     for clip in t.clips {
         let range = clip.validate_with_transcripts(media, transcripts, timeline_duration, t.kind)?
         if !seen_clip_ids.insert(clip.id.clone()) {
