@@ -1,0 +1,315 @@
+// Tests for `zonda.run_tool`: wall-clock timeout & process-group termination, exact stdout/stderr
+// byte caps, no-shell direct OS argv execution, environment sanitization, secret redaction,
+// output-file modes, symlink rejection, and temporary file cleanup.
+namespace zonda.run_tool
+
+priv fn python_bin() -> str { "/usr/bin/python3" }
+
+test "rejects shell binaries and metacharacters at runner layer" {
+    provide { std.sys.Host } {
+        let forbidden: Vec<str> = ["sh", "/bin/sh", "bash", "/usr/bin/env", "whisper; rm -rf /"]
+        for bin in forbidden {
+            let res = try run_bounded_subprocess(BoundedSubprocessRequest {
+                tool_id: "test.shell",
+                program: bin.clone(),
+                args: ["-c", "echo hi"],
+                timeout_ms: 1_000,
+                max_output_bytes: 1024,
+            })
+            assert res is .Err(.Transcribe(_))
+        }
+    }
+}
+
+test "enforces exact wall-clock timeout and kills child process group including grandchildren" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-timeout-")?
+        defer tmp.close()?
+        let grandchild_pid_file = "${tmp.path()}/grandchild.pid"
+        let script = "import os, subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdout=sys.stdout); open(sys.argv[1], 'w').write(str(p.pid)); time.sleep(30)"
+
+        let started = std.sys.Clock.now()
+        let res = try run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.timeout",
+            program: python_bin(),
+            args: ["-c", script, grandchild_pid_file.clone()],
+            timeout_ms: 250,
+            max_output_bytes: 65_536,
+        })
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+
+        assert res is .Err(.Timeout { tool_id: "test.timeout", timeout_ms: 250 })
+        assert elapsed_ms < 2_500u64
+
+        // If the grandchild started before kill, confirm the process-group kill terminated it too.
+        let pid_text_opt: Option<str> = try std.sys.Fs.read_text(grandchild_pid_file)
+        if pid_text_opt is .Some(pid_str) {
+            let pid_opt: Option<u64> = try std.num.parse_u64(pid_str.trim())
+            if pid_opt is .Some(gpid) && gpid > 0 {
+                let alive = true
+                for _ in 0..20 {
+                    let probe = try std.sys.Process.kill(gpid, 0)
+                    if probe is .Err(_) {
+                        alive = false
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                assert !alive
+            }
+        }
+    }
+}
+
+test "enforces exact stdout byte cap without buffering runaway child output" {
+    provide { std.sys.Host } {
+        // 1. Exactly max_output_bytes succeeds.
+        let ok_res = run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.exact",
+            program: python_bin(),
+            args: ["-c", "import sys; sys.stdout.buffer.write(b'a' * 1024)"],
+            timeout_ms: 5_000,
+            max_output_bytes: 1024,
+        })?
+        assert ok_res.stdout.len() == 1024
+        assert ok_res.exit_code == 0
+
+        // 2. max_output_bytes + 1 fails with OutputTooLarge.
+        let over_one = try run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.over1",
+            program: python_bin(),
+            args: ["-c", "import sys; sys.stdout.buffer.write(b'a' * 1025)"],
+            timeout_ms: 5_000,
+            max_output_bytes: 1024,
+        })
+        assert over_one is .Err(.OutputTooLarge { tool_id: "test.over1", max_bytes: 1024 })
+
+        // 3. Runaway continuous writer (20 MiB) is killed promptly under a 1 KiB cap.
+        let started = std.sys.Clock.now()
+        let runaway = try run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.runaway",
+            program: python_bin(),
+            args: ["-c", "import sys; chunk = b'x' * 65536\nfor _ in range(320): sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()"],
+            timeout_ms: 5_000,
+            max_output_bytes: 1024,
+        })
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+        assert runaway is .Err(.OutputTooLarge { tool_id: "test.runaway", max_bytes: 1024 })
+        assert elapsed_ms < 2_500u64
+    }
+}
+
+test "bounds stderr capture without deadlock and redacts secrets on failure" {
+    provide { std.sys.Host } {
+        let res = try run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.big_stderr",
+            program: python_bin(),
+            args: ["-c", "import sys; sys.stderr.write('SECRET_TOKEN_12345 ' + ('E' * 131072)); sys.stderr.flush(); sys.exit(7)"],
+            redactions: ["SECRET_TOKEN_12345"],
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })
+        match res {
+            .Err(.ToolFailed { tool_id, exit_code, stderr, .. }) => {
+                assert tool_id == "test.big_stderr"
+                assert exit_code == .Some(7)
+                assert stderr.len() <= MAX_STDERR_CAPTURE_BYTES
+                assert stderr.contains("[REDACTED]")
+                assert !stderr.contains("SECRET_TOKEN_12345")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "preserves literal shell metacharacters in argv without invoking a shell" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-noshell-")?
+        defer tmp.close()?
+        let sentinel = "${tmp.path()}/pwned_sentinel"
+        let hostile_arg = "clip; touch $sentinel; $$(touch ${sentinel}_sub); 'quoted'.wav"
+
+        let out = run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.argv",
+            program: python_bin(),
+            args: ["-c", "import sys; sys.stdout.write(sys.argv[1])", hostile_arg.clone()],
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })?
+        let echoed = std.text.from_utf8_slice(out.stdout.view_of())?
+        assert echoed == hostile_arg
+        assert !std.sys.Fs.exists(sentinel)?
+        assert !std.sys.Fs.exists("${sentinel}_sub")?
+    }
+}
+
+test "sanitizes inherited environment and supports explicit-only environment" {
+    provide { std.sys.Host } {
+        let overrides: Map<str, str> = Map.new()
+        overrides.insert("ZONDA_TEST_CUSTOM", "hello-env")
+
+        let explicit_out = run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.env.explicit",
+            program: python_bin(),
+            args: ["-c", "import os, sys; sys.stdout.write(os.environ.get('ZONDA_TEST_CUSTOM', '') + '|' + os.environ.get('HOME', 'MISSING'))"],
+            env_policy: .ExplicitOnly,
+            env_overrides: overrides.clone(),
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })?
+        let explicit_str = std.text.from_utf8_slice(explicit_out.stdout.view_of())?
+        assert explicit_str == "hello-env|MISSING"
+
+        let inherited_out = run_bounded_subprocess(BoundedSubprocessRequest {
+            tool_id: "test.env.sanitized",
+            program: python_bin(),
+            args: ["-c", "import os, sys; sys.stdout.write(os.environ.get('ZONDA_TEST_CUSTOM', '') + '|' + os.environ.get('LD_PRELOAD', 'STRIPPED'))"],
+            env_policy: .InheritSanitized,
+            env_overrides: move overrides,
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+        })?
+        let inherited_str = std.text.from_utf8_slice(inherited_out.stdout.view_of())?
+        assert inherited_str == "hello-env|STRIPPED"
+    }
+}
+
+test "run_media_tool_subprocess handles output_prefix, output_path, oversized file, secrets, and cleanup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-mt-")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        let audio_wav = "$dir/sample.wav"
+        std.sys.write_text(audio_wav, "RIFF0000WAVEfmt ")?
+
+        // 1. `{output_prefix}` mode: writes noisy stdout (drained) and valid JSON to `<prefix>.json`, cleans up temp file.
+        let prefix_script = "import json, sys; print('console log ' * 500); open(sys.argv[1] + '.json', 'w').write(json.dumps(dict(language=sys.argv[2], words=[dict(text='hola', start_ms=0, end_ms=200)])))"
+        let prefix_tool = zonda.transcribe.MediaToolManifest {
+            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "mock.prefix",
+            name: "Mock Prefix",
+            version: "0.1.0",
+            kind: .Transcribe,
+            binary: python_bin(),
+            args_template: ["-c", prefix_script, "{output_prefix}", "{language_primary}", "{audio_path}"],
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+            output_format: .WhisperJson,
+        }
+        let prefix_bytes = run_media_tool_subprocess(prefix_tool, audio_wav, "es-419", .None)?
+        let parsed = zonda.transcribe.parse_whisper_output_bytes(
+            prefix_bytes.view_of(),
+            4096,
+            "es-419",
+            "tr-1",
+            .None,
+        )?
+        assert parsed.language == "es-419"
+        assert parsed.words.len() == 1
+        assert parsed.words[0].text == "hola"
+
+        let entries1 = std.sys.Fs.list(dir)?
+        assert entries1.len() == 1
+
+        // 2. Oversized `{output_path}` file rejected AND cleaned up.
+        let big_file_script = "import sys; open(sys.argv[1], 'w').write('x' * 4096)"
+        let big_tool = zonda.transcribe.MediaToolManifest {
+            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "mock.big_file",
+            name: "Mock Big File",
+            version: "0.1.0",
+            kind: .Transcribe,
+            binary: python_bin(),
+            args_template: ["-c", big_file_script, "{output_path}", "{audio_path}"],
+            timeout_ms: 5_000,
+            max_output_bytes: 512,
+            output_format: .WhisperJson,
+        }
+        let big_res = try run_media_tool_subprocess(big_tool, audio_wav, "en", .None)
+        assert big_res is .Err(.OutputTooLarge { tool_id: "mock.big_file", max_bytes: 512 })
+        let entries2 = std.sys.Fs.list(dir)?
+        assert entries2.len() == 1
+
+        // 3. Subprocess backend with `${secret:...}` env template: resolved for child, redacted in error stderr.
+        let store = zonda.secrets.UserSecretStore.new()
+        let _ = store.set_secret_at("whisper_api_key", "sk-super-secret-xyz987", "2026-12-20T00:00:00Z")?
+        let env_map: Map<str, str> = Map.new()
+        env_map.insert("MY_API_KEY", "$${secret:whisper_api_key}")
+        let secret_tool = zonda.transcribe.MediaToolManifest {
+            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "mock.secret_fail",
+            name: "Mock Secret Fail",
+            version: "0.1.0",
+            kind: .Transcribe,
+            output_format: .WhisperJson,
+            backend: .Some(.Subprocess(zonda.transcribe.SubprocessBackendConfig {
+                binary: python_bin(),
+                args_template: ["-c", "import os, sys; sys.stderr.write('failed with key ' + os.environ['MY_API_KEY']); sys.exit(2)", "{audio_path}"],
+                env: move env_map,
+                timeout_ms: 5_000,
+                max_output_bytes: 4096,
+            })),
+        }
+        let sec_res = try run_media_tool_subprocess_with_secrets(
+            secret_tool,
+            audio_wav,
+            "en",
+            .None,
+            .Some(store),
+        )
+        match sec_res {
+            .Err(.ToolFailed { exit_code, stderr, .. }) => {
+                assert exit_code == .Some(2)
+                assert stderr.contains("[REDACTED]")
+                assert !stderr.contains("sk-super-secret-xyz987")
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "allocate_temp_audio_wav_path sanitizes stems and read_bounded_output_file rejects non-files" {
+    assert sanitize_single_segment_stem("hello/world\\..\\a") == "hello_world____a"
+    assert sanitize_single_segment_stem("   ") == "audio"
+    assert sanitize_single_segment_stem(".") == "audio"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("zonda-rt-wav-")?
+        defer tmp.close()?
+        let canonical_root = zonda.doc.canonicalize_existing(tmp.path())?
+        let wav = allocate_temp_audio_wav_path(canonical_root, "/media/clip; $$(id) 'q'.mp4")?
+        assert wav.path.starts_with("$canonical_root/.zonda/cache/audio/extract-")
+        assert wav.path.ends_with(".wav")
+        std.sys.write_text(wav.path, "RIFF")?
+        std.sys.write_text("${wav.path}.json", "{}")?
+        wav.cleanup()
+        assert !std.sys.Fs.exists(wav.path)?
+        assert !std.sys.Fs.exists("${wav.path}.json")?
+
+        let dir_res = try read_bounded_output_file(canonical_root, "t", 1024)
+        assert dir_res is .Err(.NotAFile { .. })
+
+        // Output file symlink escape rejected with PathTraversal AND cleaned up.
+        let outside = "$canonical_root/outside.json"
+        std.sys.write_text(outside, "{\"words\":[{\"text\":\"x\",\"start_ms\":0,\"end_ms\":10}]}")?
+        let sym_script = "import os, sys; os.symlink(sys.argv[2], sys.argv[1])"
+        let sym_wav = "$canonical_root/sym.wav"
+        std.sys.write_text(sym_wav, "RIFF")?
+        let sym_tool = zonda.transcribe.MediaToolManifest {
+            schema_version: zonda.transcribe.PLUGIN_MANIFEST_SCHEMA_VERSION,
+            id: "mock.symlink_out",
+            name: "Mock Symlink Out",
+            version: "0.1.0",
+            kind: .Transcribe,
+            binary: python_bin(),
+            args_template: ["-c", sym_script, "{output_path}", outside.clone(), "{audio_path}"],
+            timeout_ms: 5_000,
+            max_output_bytes: 4096,
+            output_format: .WhisperJson,
+        }
+        let sym_res = try run_media_tool_subprocess(sym_tool, sym_wav, "en", .None)
+        assert sym_res is .Err(.PathTraversal { .. })
+        // Outside file untouched and symlink removed.
+        assert std.sys.Fs.exists(outside)?
+    }
+}

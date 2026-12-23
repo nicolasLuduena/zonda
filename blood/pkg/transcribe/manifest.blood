@@ -1,0 +1,1171 @@
+// Declarative Whisper / Media Tool manifest, binary and argument template validation, and
+// direct OS argv rendering (zero shell interpolation), ported from
+// `crates/zonda-plugin/src/media_tool.rs` and `builtin.rs`.
+namespace zonda.transcribe
+
+/// Current declarative plugin manifest schema version.
+pub const PLUGIN_MANIFEST_SCHEMA_VERSION: u32 = 1
+
+/// Default maximum byte size allowed when loading untrusted plugin manifests (256 KiB).
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_BYTES: u64 = 256 * 1024
+
+/// Default maximum JSON container nesting depth allowed when loading untrusted plugin manifests.
+pub const DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH: u64 = 32
+
+/// Built-in Whisper Media Tool identifier (`zonda.tool.whisper`).
+pub const BUILTIN_WHISPER_TOOL_ID: str = "zonda.tool.whisper"
+
+/// Standard manifest filename for standalone Media Tool packs (`<plugins>/<pack>/tool.json`).
+pub const MEDIA_TOOL_MANIFEST_FILE_NAME: str = "tool.json"
+
+/// Default bounded execution timeout for an external Media Tool subprocess (5 minutes).
+pub const DEFAULT_MEDIA_TOOL_TIMEOUT_MS: u64 = 300_000
+
+/// Maximum allowed execution timeout for an external Media Tool subprocess (1 hour).
+pub const MAX_MEDIA_TOOL_TIMEOUT_MS: u64 = 3_600_000
+
+/// Default maximum stdout/JSON byte limit read from an external Media Tool subprocess (4 MiB).
+pub const DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES: u64 = 4 * 1024 * 1024
+
+/// Hard upper bound on `max_output_bytes` configurable in a Media Tool manifest (16 MiB).
+pub const MAX_MEDIA_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+
+const MAX_MEDIA_TOOL_ARGS: u64 = 64
+const MAX_MEDIA_TOOL_ARG_BYTES: u64 = 1024
+const MAX_SUBPROCESS_ENV_ENTRIES: u64 = 32
+const MAX_SUBPROCESS_ENV_VALUE_BYTES: u64 = 4096
+const MAX_OUTPUT_EXT_BYTES: u64 = 16
+
+/// Capability classification of a declarative Media Tool plugin.
+@derive(Copy, Eq, Show)
+pub enum MediaToolKind {
+    Transcribe
+    ImageGen
+    MatteSegment
+    AudioSynth
+    VideoGen
+    InpaintEdit
+}
+
+pub fn MediaToolKind.as_str(k: MediaToolKind) -> str {
+    match k {
+        .Transcribe => "transcribe",
+        .ImageGen => "image_gen",
+        .MatteSegment => "matte_segment",
+        .AudioSynth => "audio_synth",
+        .VideoGen => "video_gen",
+        .InpaintEdit => "inpaint_edit",
+    }
+}
+
+/// Structured output schema expected from a Media Tool plugin.
+@derive(Copy, Eq, Show)
+pub enum MediaToolOutputFormat {
+    /// Accepts either Zonda's canonical word-timing JSON or `whisper.cpp` `whisper-cli -ojf` JSON.
+    WhisperJson
+    /// Binary media artifact (image, audio, video, matte) imported via Smart Media Import.
+    BinaryArtifact
+}
+
+pub fn MediaToolOutputFormat.as_str(f: MediaToolOutputFormat) -> str {
+    match f {
+        .WhisperJson => "whisper_json",
+        .BinaryArtifact => "binary_artifact",
+    }
+}
+
+/// Coarse execution backend kind for a generalized Media Tool.
+@derive(Copy, Eq, Show)
+pub enum MediaToolBackendKind {
+    Subprocess
+    HttpAsync
+}
+
+/// Declarative local external-process Media Tool backend configuration.
+@derive(Eq, Show)
+pub struct SubprocessBackendConfig {
+    pub binary: str
+    pub args_template: Vec<str>
+    pub env: Map<str, str> = Map.new()
+    pub timeout_ms: u64
+    pub max_output_bytes: u64
+    pub output_extension: Option<str> = .None
+}
+
+/// Declarative execution backend for a Media Tool manifest.
+@derive(Eq, Show)
+pub enum MediaToolBackend {
+    Subprocess(SubprocessBackendConfig)
+    HttpAsync
+}
+
+pub fn MediaToolBackend.kind(b: MediaToolBackend) -> MediaToolBackendKind {
+    match b {
+        .Subprocess(_) => .Subprocess,
+        .HttpAsync => .HttpAsync,
+    }
+}
+
+/// Declarative Media Tool plugin manifest supporting local external processes (and legacy
+/// flat Whisper manifests where `backend` is `.None`).
+@derive(Eq, Show)
+pub struct MediaToolManifest {
+    pub schema_version: u32
+    pub id: str
+    pub name: str
+    pub version: str
+    pub description: Option<str> = .None
+    pub kind: MediaToolKind
+    pub binary: str = ""
+    pub args_template: Vec<str> = []
+    pub timeout_ms: u64 = DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+    pub max_output_bytes: u64 = DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+    pub output_format: MediaToolOutputFormat = .WhisperJson
+    pub default_model_path: Option<str> = .None
+    pub backend: Option<MediaToolBackend> = .None
+}
+
+/// Constructs the built-in declarative Whisper external-process Media Tool manifest
+/// (`whisper-cli`, ADR-0003).
+pub fn builtin_whisper_media_tool_manifest() -> MediaToolManifest {
+    MediaToolManifest {
+        schema_version: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        id: BUILTIN_WHISPER_TOOL_ID,
+        name: "Local Whisper Transcription",
+        version: "0.1.0",
+        description: .Some(
+            "Declarative external-process Whisper CLI Media Tool supporting any BCP-47/ISO language tag (ADR-0003).",
+        ),
+        kind: .Transcribe,
+        binary: "whisper-cli",
+        args_template: [
+            "-m",
+            "{model_path}",
+            "-l",
+            "{language_primary}",
+            "-f",
+            "{audio_path}",
+            "-of",
+            "{output_prefix}",
+            "--output-json-full",
+            "--split-on-word",
+        ],
+        timeout_ms: DEFAULT_MEDIA_TOOL_TIMEOUT_MS,
+        max_output_bytes: DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES,
+        output_format: .WhisperJson,
+        default_model_path: .None,
+        backend: .None,
+    }
+}
+
+/// Returns the effective `MediaToolBackend`, resolving legacy flat manifests (`backend: .None`)
+/// to `MediaToolBackend.Subprocess`.
+pub fn MediaToolManifest.effective_backend(m: MediaToolManifest) -> MediaToolBackend {
+    match m.backend {
+        .Some(explicit) => explicit.clone(),
+        .None => .Subprocess(SubprocessBackendConfig {
+            binary: m.binary.clone(),
+            args_template: m.args_template.clone(),
+            env: Map.new(),
+            timeout_ms: m.timeout_ms,
+            max_output_bytes: m.max_output_bytes,
+            output_extension: .None,
+        }),
+    }
+}
+
+/// Returns the coarse `MediaToolBackendKind` for this manifest.
+pub fn MediaToolManifest.backend_kind(m: MediaToolManifest) -> MediaToolBackendKind {
+    match m.backend {
+        .Some(explicit) => explicit.kind(),
+        .None => .Subprocess,
+    }
+}
+
+/// Returns `true` when `args_template` writes structured output to a file via `{output_prefix}`
+/// or `{output_path}` rather than stdout.
+pub fn MediaToolManifest.uses_output_file(m: MediaToolManifest) -> bool {
+    match m.effective_backend() {
+        .Subprocess(cfg) => {
+            for arg in cfg.args_template.view_of() {
+                if arg.contains("{output_prefix}") || arg.contains("{output_path}") {
+                    return true
+                }
+            }
+            false
+        },
+        .HttpAsync => false,
+    }
+}
+
+/// Validates a plugin identifier (`validate_identifier`, no `..`, no whitespace).
+pub fn validate_plugin_identifier(id: str, field: str) fails { TranscribeError } {
+    try { zonda.doc.validate_identifier(id, field)? } catch { de => fail .Doc(de) }
+    if id.contains("..") {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "identifier cannot contain parent-directory traversal segments",
+        }
+    }
+    for cp in id.chars() {
+        if std.text.is_whitespace(cp) {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "identifier cannot contain whitespace",
+            }
+        }
+    }
+}
+
+/// Validates a subprocess executable name or absolute path, forbidding shell interpreters,
+/// shell metacharacters, path traversal, control bytes, and whitespace in relative names.
+pub fn validate_tool_binary(binary: str) fails { TranscribeError } {
+    if zonda.doc.is_blank(binary) {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "binary cannot be empty or whitespace",
+        }
+    }
+    if zonda.doc.contains_nul(binary) || zonda.doc.contains_control(binary) {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "binary cannot contain NUL or control characters",
+        }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(binary) {
+        fail .PathTraversal { path: binary.clone() }
+    }
+    for i in 0..binary.len() {
+        let b = binary.byte(i)
+        if is_shell_meta(b) {
+            fail .InvalidField {
+                field: "media_tool.binary",
+                reason: "binary path cannot contain shell metacharacters",
+            }
+        }
+    }
+    if !binary.starts_with("/") {
+        for cp in binary.chars() {
+            if std.text.is_whitespace(cp) {
+                fail .InvalidField {
+                    field: "media_tool.binary",
+                    reason: "relative binary name cannot contain whitespace (pass arguments in args_template)",
+                }
+            }
+        }
+    }
+
+    let .Some(file_name) = path_file_name(binary) else {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "binary must resolve to a valid UTF-8 executable name",
+        }
+    }
+    if is_forbidden_shell_binary(ascii_lower(file_name)) {
+        fail .InvalidField {
+            field: "media_tool.binary",
+            reason: "shell interpreters are forbidden as Media Tool executables (ADR-0003)",
+        }
+    }
+}
+
+/// Validates a model path string against blank/NUL/control/traversal violations.
+pub fn validate_model_path_str(path_str: str, field: str) fails { TranscribeError } {
+    if zonda.doc.is_blank(path_str) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "model path cannot be empty or whitespace",
+        }
+    }
+    if zonda.doc.contains_nul(path_str) || zonda.doc.contains_control(path_str) {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "model path cannot contain NUL or control characters",
+        }
+    }
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(path_str) {
+        fail .PathTraversal { path: path_str.clone() }
+    }
+}
+
+/// Validates a Whisper subprocess `args_template` array (1..=64 args, <= 1024 bytes each,
+/// no NUL bytes, balanced supported placeholders, requires `{audio_path}`, cannot mix
+/// `{output_prefix}` and `{output_path}`).
+pub fn validate_args_template(args_template: Vec<str>) fails { TranscribeError } {
+    if args_template.is_empty() || args_template.len() > MAX_MEDIA_TOOL_ARGS {
+        fail .InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template must contain between 1 and 64 arguments",
+        }
+    }
+
+    let references_audio = false
+    let references_output_prefix = false
+    let references_output_path = false
+
+    for arg in args_template.view_of() {
+        if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES {
+            fail .InvalidField {
+                field: "media_tool.args_template",
+                reason: "args_template entry exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(arg) {
+            fail .InvalidField {
+                field: "media_tool.args_template",
+                reason: "args_template entry cannot contain NUL bytes",
+            }
+        }
+
+        let pos: u64 = 0
+        let n = arg.len()
+        while pos < n {
+            let open = find_byte_from(arg, pos, '{')
+            if open == n {
+                // Check for stray closing brace in remaining tail.
+                if find_byte_from(arg, pos, '}') != n {
+                    fail .InvalidField {
+                        field: "media_tool.args_template",
+                        reason: "unmatched closing brace in args_template",
+                    }
+                }
+                break
+            }
+            // Note: Rust's loop checks `rest.contains('}')` only on the final tail after the last
+            // placeholder; if a stray `}` appears before `{` in Rust, it is not caught by the
+            // while loop unless after the last `{...}` — wait: check Rust carefully!
+            let close = find_byte_from(arg, open, '}')
+            if close == n {
+                fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unclosed placeholder in args_template",
+                }
+            }
+            let token = "${arg[open..close + 1]}"
+            match token {
+                "{audio_path}" => { references_audio = true },
+                "{output_prefix}" => { references_output_prefix = true },
+                "{output_path}" => { references_output_path = true },
+                "{language}" | "{language_primary}" | "{model_path}" => {},
+                _ => {
+                    fail .InvalidField {
+                        field: "media_tool.args_template",
+                        reason: "unsupported placeholder in args_template (allowed: {audio_path}, {language}, {language_primary}, {model_path}, {output_prefix}, {output_path})",
+                    }
+                },
+            }
+            pos = close + 1
+        }
+    }
+
+    if !references_audio {
+        fail .InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template must reference {audio_path} at least once",
+        }
+    }
+    if references_output_prefix && references_output_path {
+        fail .InvalidField {
+            field: "media_tool.args_template",
+            reason: "args_template cannot combine both {output_prefix} and {output_path}",
+        }
+    }
+}
+
+/// Validates a `SubprocessBackendConfig` (binary, args, env, timeout/output bounds, extension).
+pub fn SubprocessBackendConfig.validate(cfg: SubprocessBackendConfig) fails { TranscribeError } {
+    validate_tool_binary(cfg.binary)?
+    validate_general_args_template(cfg.args_template)?
+    validate_subprocess_env(cfg.env)?
+    if cfg.timeout_ms == 0 || cfg.timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+        fail .InvalidField {
+            field: "media_tool.backend.timeout_ms",
+            reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+        }
+    }
+    if cfg.max_output_bytes == 0 || cfg.max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+        fail .InvalidField {
+            field: "media_tool.backend.max_output_bytes",
+            reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+        }
+    }
+    if cfg.output_extension is .Some(ext) {
+        validate_output_extension(ext, "media_tool.backend.output_extension")?
+    }
+}
+
+/// Validates all manifest fields, bounds, binary safety, and kind/backend rules.
+pub fn MediaToolManifest.validate(m: MediaToolManifest) fails { TranscribeError } {
+    if m.schema_version != PLUGIN_MANIFEST_SCHEMA_VERSION {
+        fail .UnsupportedSchemaVersion {
+            found: m.schema_version,
+            expected: PLUGIN_MANIFEST_SCHEMA_VERSION,
+        }
+    }
+    validate_plugin_identifier(m.id, "media_tool.id")?
+    try { zonda.doc.validate_label(m.name, "media_tool.name")? } catch { de => fail .Doc(de) }
+    try { zonda.doc.validate_label(m.version, "media_tool.version")? } catch { de => fail .Doc(de) }
+    if m.description is .Some(desc) && zonda.doc.contains_nul(desc) {
+        fail .InvalidField {
+            field: "media_tool.description",
+            reason: "description cannot contain NUL bytes",
+        }
+    }
+    if m.default_model_path is .Some(model_path) {
+        validate_model_path_str(model_path, "media_tool.default_model_path")?
+    }
+
+    match m.backend {
+        .Some(.Subprocess(cfg)) => { cfg.validate()? },
+        .Some(.HttpAsync) => {},
+        .None => {
+            validate_tool_binary(m.binary)?
+            validate_args_template(m.args_template)?
+            if m.timeout_ms == 0 || m.timeout_ms > MAX_MEDIA_TOOL_TIMEOUT_MS {
+                fail .InvalidField {
+                    field: "media_tool.timeout_ms",
+                    reason: "timeout_ms must be within 1..=MAX_MEDIA_TOOL_TIMEOUT_MS",
+                }
+            }
+            if m.max_output_bytes == 0 || m.max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+                fail .InvalidField {
+                    field: "media_tool.max_output_bytes",
+                    reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+                }
+            }
+        },
+    }
+
+    match m.kind {
+        .ImageGen => {
+            if !(m.output_format is .BinaryArtifact) {
+                fail .InvalidField {
+                    field: "media_tool.output_format",
+                    reason: "image_gen media tools require binary_artifact output_format",
+                }
+            }
+            if m.backend is .Some(.Subprocess(cfg)) {
+                if cfg.output_extension is .Some(ext) && !is_supported_image_gen_extension(ext) {
+                    fail .InvalidField {
+                        field: "media_tool.backend.output_extension",
+                        reason: "image_gen output_extension must be png, jpg, jpeg, or webp",
+                    }
+                }
+            }
+        },
+        .AudioSynth => {
+            if !(m.output_format is .BinaryArtifact) {
+                fail .InvalidField {
+                    field: "media_tool.output_format",
+                    reason: "AudioSynth Media Tools require output_format = \"binary_artifact\"",
+                }
+            }
+            match m.backend {
+                .Some(.Subprocess(cfg)) => {
+                    if cfg.output_extension is .Some(ext) && !is_supported_audio_synth_extension(ext) {
+                        fail .InvalidField {
+                            field: "media_tool.backend.output_extension",
+                            reason: "AudioSynth subprocess output_extension must be one of wav, mp3, flac, m4a, ogg",
+                        }
+                    }
+                },
+                .Some(.HttpAsync) => {},
+                .None => {
+                    fail .InvalidField {
+                        field: "media_tool.backend",
+                        reason: "AudioSynth Media Tools require an explicit backend (subprocess or http_async)",
+                    }
+                },
+            }
+        },
+        .Transcribe | .MatteSegment | .VideoGen | .InpaintEdit => {},
+    }
+}
+
+/// Extracts the lowercased primary language subtag from a BCP-47 tag (e.g. `"es-419"` -> `"es"`).
+pub fn primary_language_subtag(tag: str) -> str {
+    let dash = find_byte_from(tag, 0, '-')
+    ascii_lower("${tag[..dash]}")
+}
+
+/// Renders direct OS argv values from `args_template` with zero shell interpolation.
+pub fn MediaToolManifest.render_argv(
+    m: MediaToolManifest,
+    audio_path: str,
+    language: str,
+    model_path: Option<str>,
+) -> Vec<str> fails { TranscribeError } {
+    m.render_argv_with_output(audio_path, language, model_path, .None)?
+}
+
+/// Renders direct OS argv values from `args_template` with optional temporary output prefix
+/// (`{output_prefix}`) or exact output JSON path (`{output_path}` = `<output_prefix>.json`).
+pub fn MediaToolManifest.render_argv_with_output(
+    m: MediaToolManifest,
+    audio_path: str,
+    language: str,
+    model_path: Option<str>,
+    output_prefix: Option<str>,
+) -> Vec<str> fails { TranscribeError } {
+    m.validate()?
+    if zonda.doc.has_forbidden_path_bytes_or_parent_segment(audio_path) {
+        fail .PathTraversal { path: audio_path.clone() }
+    }
+    try { zonda.doc.validate_bcp47_language_tag(language)? } catch { de => fail .Doc(de) }
+    let language_primary = primary_language_subtag(language)
+
+    let effective_model: Option<str> = match model_path {
+        .Some(path) => {
+            if zonda.doc.has_forbidden_path_bytes_or_parent_segment(path) {
+                fail .PathTraversal { path: path.clone() }
+            }
+            .Some(path.clone())
+        },
+        .None => m.default_model_path.clone(),
+    }
+
+    let validated_output_prefix: Option<str> = match output_prefix {
+        .Some(prefix) => {
+            if zonda.doc.has_forbidden_path_bytes_or_parent_segment(prefix) {
+                fail .PathTraversal { path: prefix.clone() }
+            }
+            .Some(prefix.clone())
+        },
+        .None => .None,
+    }
+    let validated_output_json: Option<str> = match validated_output_prefix {
+        .Some(p) => .Some("$p.json"),
+        .None => .None,
+    }
+
+    let effective_args: Vec<str> = match m.effective_backend() {
+        .Subprocess(cfg) => cfg.args_template,
+        .HttpAsync => {
+            fail .InvalidField {
+                field: "media_tool.backend",
+                reason: "HttpAsync Media Tools cannot render subprocess argv",
+            }
+        },
+    }
+
+    let rendered: Vec<str> = Vec.with_capacity(effective_args.len())
+    for template in effective_args.view_of() {
+        if template == "{audio_path}" {
+            rendered.push(audio_path.clone())
+            continue
+        }
+        if template == "{language}" {
+            rendered.push(language.clone())
+            continue
+        }
+        if template == "{language_primary}" {
+            rendered.push(language_primary.clone())
+            continue
+        }
+        if template == "{model_path}" {
+            let .Some(model) = effective_model else {
+                fail .InvalidField {
+                    field: "model_path",
+                    reason: "media tool args_template requires {model_path} but none was configured",
+                }
+            }
+            rendered.push(model.clone())
+            continue
+        }
+        if template == "{output_prefix}" {
+            let .Some(prefix) = validated_output_prefix else {
+                fail .InvalidField {
+                    field: "output_prefix",
+                    reason: "media tool args_template requires {output_prefix} but none was provided",
+                }
+            }
+            rendered.push(prefix.clone())
+            continue
+        }
+        if template == "{output_path}" {
+            let .Some(out_path) = validated_output_json else {
+                fail .InvalidField {
+                    field: "output_path",
+                    reason: "media tool args_template requires {output_path} but none was provided",
+                }
+            }
+            rendered.push(out_path.clone())
+            continue
+        }
+
+        let arg: str = ""
+        let pos: u64 = 0
+        let n = template.len()
+        while pos < n {
+            let open = find_byte_from(template, pos, '{')
+            if open == n {
+                arg.push("${template[pos..n]}")
+                break
+            }
+            if open > pos {
+                arg.push("${template[pos..open]}")
+            }
+            let close = find_byte_from(template, open, '}')
+            if close == n {
+                fail .InvalidField {
+                    field: "media_tool.args_template",
+                    reason: "unclosed placeholder in args_template",
+                }
+            }
+            let token = "${template[open..close + 1]}"
+            match token {
+                "{audio_path}" => arg.push(audio_path),
+                "{language}" => arg.push(language),
+                "{language_primary}" => arg.push(language_primary),
+                "{model_path}" => {
+                    let .Some(model) = effective_model else {
+                        fail .InvalidField {
+                            field: "model_path",
+                            reason: "media tool args_template requires {model_path} but none was configured",
+                        }
+                    }
+                    arg.push(model)
+                },
+                "{output_prefix}" => {
+                    let .Some(prefix) = validated_output_prefix else {
+                        fail .InvalidField {
+                            field: "output_prefix",
+                            reason: "media tool args_template requires {output_prefix} but none was provided",
+                        }
+                    }
+                    arg.push(prefix)
+                },
+                "{output_path}" => {
+                    let .Some(out_path) = validated_output_json else {
+                        fail .InvalidField {
+                            field: "output_path",
+                            reason: "media tool args_template requires {output_path} but none was provided",
+                        }
+                    }
+                    arg.push(out_path)
+                },
+                _ => {
+                    fail .InvalidField {
+                        field: "media_tool.args_template",
+                        reason: "unsupported placeholder in args_template",
+                    }
+                },
+            }
+            pos = close + 1
+        }
+        rendered.push(move arg)
+    }
+    rendered
+}
+
+/// Parses and validates an untrusted Media Tool manifest byte slice using default pre-decode bounds.
+pub fn MediaToolManifest.from_json_bytes(bytes: [u8]) -> MediaToolManifest fails { TranscribeError } {
+    MediaToolManifest.from_json_bytes_with_limits(
+        bytes,
+        DEFAULT_MAX_PLUGIN_MANIFEST_BYTES,
+        DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH,
+    )?
+}
+
+/// Parses and validates an untrusted Media Tool manifest UTF-8 string using default pre-decode bounds.
+pub fn MediaToolManifest.from_json_str(input: str) -> MediaToolManifest fails { TranscribeError } {
+    MediaToolManifest.from_json_bytes(input)?
+}
+
+/// Parses and validates an untrusted Media Tool manifest byte slice with explicit pre-decode bounds.
+pub fn MediaToolManifest.from_json_bytes_with_limits(
+    bytes: [u8],
+    max_bytes: u64,
+    max_depth: u64,
+) -> MediaToolManifest fails { TranscribeError } {
+    if bytes.len() > max_bytes {
+        fail .ManifestTooLarge { actual: bytes.len(), max: max_bytes }
+    }
+    check_json_depth(bytes, max_depth)?
+    let text = decode_utf8_strict(bytes)?
+    let r = zonda.doc.JsonReader.new(text)
+    let manifest = decode_manifest_object(mut r)?
+    try { r.expect_eof()? } catch { de => fail map_doc_json_error(de) }
+    manifest.validate()?
+    manifest
+}
+
+priv fn decode_manifest_object(mut r: zonda.doc.JsonReader) -> MediaToolManifest fails { TranscribeError } {
+    try { r.begin_object()? } catch { de => fail map_doc_json_error(de) }
+    let schema_version: Option<u32> = .None
+    let id: Option<str> = .None
+    let name: Option<str> = .None
+    let version: Option<str> = .None
+    let seen_description = false
+    let description: Option<str> = .None
+    let kind: Option<MediaToolKind> = .None
+    let seen_binary = false
+    let binary: str = ""
+    let seen_args = false
+    let args_template: Vec<str> = []
+    let seen_timeout = false
+    let timeout_ms: u64 = DEFAULT_MEDIA_TOOL_TIMEOUT_MS
+    let seen_max_out = false
+    let max_output_bytes: u64 = DEFAULT_MEDIA_TOOL_MAX_OUTPUT_BYTES
+    let seen_format = false
+    let output_format: MediaToolOutputFormat = .WhisperJson
+    let seen_default_model = false
+    let default_model_path: Option<str> = .None
+    let seen_backend = false
+    let backend: Option<MediaToolBackend> = .None
+
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { de => fail map_doc_json_error(de) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "schema_version" => {
+                if schema_version is .Some(_) {
+                    fail .MalformedJson { class: .Data, detail: "duplicate field `schema_version`" }
+                }
+                let v = try { zonda.doc.doc_json_read_u32(mut r)? } catch { de => fail map_doc_json_error(de) }
+                schema_version = .Some(v)
+            },
+            "id" => {
+                if id is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `id`" } }
+                let v = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                id = .Some(v)
+            },
+            "name" => {
+                if name is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `name`" } }
+                let v = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                name = .Some(v)
+            },
+            "version" => {
+                if version is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `version`" } }
+                let v = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                version = .Some(v)
+            },
+            "description" => {
+                if seen_description { fail .MalformedJson { class: .Data, detail: "duplicate field `description`" } }
+                seen_description = true
+                description = try { zonda.doc.doc_json_read_opt_str(mut r)? } catch { de => fail map_doc_json_error(de) }
+            },
+            "kind" => {
+                if kind is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `kind`" } }
+                let s = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                kind = .Some(parse_media_tool_kind(s)?)
+            },
+            "binary" => {
+                if seen_binary { fail .MalformedJson { class: .Data, detail: "duplicate field `binary`" } }
+                seen_binary = true
+                binary = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+            },
+            "args_template" => {
+                if seen_args { fail .MalformedJson { class: .Data, detail: "duplicate field `args_template`" } }
+                seen_args = true
+                args_template = read_str_array(mut r)?
+            },
+            "timeout_ms" => {
+                if seen_timeout { fail .MalformedJson { class: .Data, detail: "duplicate field `timeout_ms`" } }
+                seen_timeout = true
+                timeout_ms = try { zonda.doc.doc_json_read_u64(mut r)? } catch { de => fail map_doc_json_error(de) }
+            },
+            "max_output_bytes" => {
+                if seen_max_out { fail .MalformedJson { class: .Data, detail: "duplicate field `max_output_bytes`" } }
+                seen_max_out = true
+                max_output_bytes = try { zonda.doc.doc_json_read_u64(mut r)? } catch { de => fail map_doc_json_error(de) }
+            },
+            "output_format" => {
+                if seen_format { fail .MalformedJson { class: .Data, detail: "duplicate field `output_format`" } }
+                seen_format = true
+                let s = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                output_format = parse_output_format(s)?
+            },
+            "default_model_path" => {
+                if seen_default_model { fail .MalformedJson { class: .Data, detail: "duplicate field `default_model_path`" } }
+                seen_default_model = true
+                default_model_path = try { zonda.doc.doc_json_read_opt_str(mut r)? } catch { de => fail map_doc_json_error(de) }
+            },
+            "backend" => {
+                if seen_backend { fail .MalformedJson { class: .Data, detail: "duplicate field `backend`" } }
+                seen_backend = true
+                if !zonda.doc.doc_json_try_null(mut r) {
+                    backend = .Some(decode_backend_object(mut r)?)
+                }
+            },
+            _ => fail .MalformedJson { class: .Data, detail: "unknown field `$key`" },
+        }
+    }
+
+    let .Some(sv) = schema_version else { fail .MalformedJson { class: .Data, detail: "missing field `schema_version`" } }
+    let .Some(idv) = id else { fail .MalformedJson { class: .Data, detail: "missing field `id`" } }
+    let .Some(nv) = name else { fail .MalformedJson { class: .Data, detail: "missing field `name`" } }
+    let .Some(vv) = version else { fail .MalformedJson { class: .Data, detail: "missing field `version`" } }
+    let .Some(kv) = kind else { fail .MalformedJson { class: .Data, detail: "missing field `kind`" } }
+
+    MediaToolManifest {
+        schema_version: sv,
+        id: move idv,
+        name: move nv,
+        version: move vv,
+        description: move description,
+        kind: kv,
+        binary: move binary,
+        args_template: move args_template,
+        timeout_ms,
+        max_output_bytes,
+        output_format,
+        default_model_path: move default_model_path,
+        backend: move backend,
+    }
+}
+
+priv fn decode_backend_object(mut r: zonda.doc.JsonReader) -> MediaToolBackend fails { TranscribeError } {
+    try { r.begin_object()? } catch { de => fail map_doc_json_error(de) }
+    let kind_tag: Option<str> = .None
+    let binary: Option<str> = .None
+    let args_template: Option<Vec<str>> = .None
+    let seen_env = false
+    let env: Map<str, str> = Map.new()
+    let timeout_ms: Option<u64> = .None
+    let max_output_bytes: Option<u64> = .None
+    let seen_ext = false
+    let output_extension: Option<str> = .None
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { de => fail map_doc_json_error(de) }
+        let .Some(key) = key_opt else { break }
+        first = false
+        match key {
+            "type" => {
+                if kind_tag is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `type`" } }
+                let s = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                kind_tag = .Some(s)
+            },
+            "binary" => {
+                if binary is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `binary`" } }
+                let s = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+                binary = .Some(s)
+            },
+            "args_template" => {
+                if args_template is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `args_template`" } }
+                args_template = .Some(read_str_array(mut r)?)
+            },
+            "env" => {
+                if seen_env { fail .MalformedJson { class: .Data, detail: "duplicate field `env`" } }
+                seen_env = true
+                env = read_str_map(mut r)?
+            },
+            "timeout_ms" => {
+                if timeout_ms is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `timeout_ms`" } }
+                let v = try { zonda.doc.doc_json_read_u64(mut r)? } catch { de => fail map_doc_json_error(de) }
+                timeout_ms = .Some(v)
+            },
+            "max_output_bytes" => {
+                if max_output_bytes is .Some(_) { fail .MalformedJson { class: .Data, detail: "duplicate field `max_output_bytes`" } }
+                let v = try { zonda.doc.doc_json_read_u64(mut r)? } catch { de => fail map_doc_json_error(de) }
+                max_output_bytes = .Some(v)
+            },
+            "output_extension" => {
+                if seen_ext { fail .MalformedJson { class: .Data, detail: "duplicate field `output_extension`" } }
+                seen_ext = true
+                output_extension = try { zonda.doc.doc_json_read_opt_str(mut r)? } catch { de => fail map_doc_json_error(de) }
+            },
+            _ => fail .MalformedJson { class: .Data, detail: "unknown field `$key`" },
+        }
+    }
+    let .Some(tag) = kind_tag else { fail .MalformedJson { class: .Data, detail: "missing field `type`" } }
+    match tag {
+        "subprocess" => {
+            let .Some(b) = binary else { fail .MalformedJson { class: .Data, detail: "missing field `binary`" } }
+            let .Some(args) = args_template else { fail .MalformedJson { class: .Data, detail: "missing field `args_template`" } }
+            let .Some(t) = timeout_ms else { fail .MalformedJson { class: .Data, detail: "missing field `timeout_ms`" } }
+            let .Some(mo) = max_output_bytes else { fail .MalformedJson { class: .Data, detail: "missing field `max_output_bytes`" } }
+            .Subprocess(SubprocessBackendConfig {
+                binary: move b,
+                args_template: move args,
+                env: move env,
+                timeout_ms: t,
+                max_output_bytes: mo,
+                output_extension: move output_extension,
+            })
+        },
+        _ => fail .MalformedJson { class: .Data, detail: "unknown backend type `$tag`" },
+    }
+}
+
+priv fn read_str_array(mut r: zonda.doc.JsonReader) -> Vec<str> fails { TranscribeError } {
+    try { r.begin_array()? } catch { de => fail map_doc_json_error(de) }
+    let items: Vec<str> = []
+    let first = true
+    loop {
+        let more = try { r.next_elem(first)? } catch { de => fail map_doc_json_error(de) }
+        if !more { break }
+        first = false
+        let s = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+        items.push(move s)
+    }
+    items
+}
+
+priv fn read_str_map(mut r: zonda.doc.JsonReader) -> Map<str, str> fails { TranscribeError } {
+    try { r.begin_object()? } catch { de => fail map_doc_json_error(de) }
+    let out: Map<str, str> = Map.new()
+    let first = true
+    loop {
+        let key_opt = try { r.next_key(first)? } catch { de => fail map_doc_json_error(de) }
+        let .Some(k) = key_opt else { break }
+        first = false
+        let v = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+        out.insert(move k, move v)
+    }
+    out
+}
+
+priv fn parse_media_tool_kind(s: str) -> MediaToolKind fails { TranscribeError } {
+    match s {
+        "transcribe" => .Transcribe,
+        "image_gen" => .ImageGen,
+        "matte_segment" => .MatteSegment,
+        "audio_synth" => .AudioSynth,
+        "video_gen" => .VideoGen,
+        "inpaint_edit" => .InpaintEdit,
+        _ => fail .MalformedJson { class: .Data, detail: "unknown MediaToolKind `$s`" },
+    }
+}
+
+priv fn parse_output_format(s: str) -> MediaToolOutputFormat fails { TranscribeError } {
+    match s {
+        "whisper_json" => .WhisperJson,
+        "binary_artifact" => .BinaryArtifact,
+        _ => fail .MalformedJson { class: .Data, detail: "unknown MediaToolOutputFormat `$s`" },
+    }
+}
+
+priv fn is_shell_meta(b: u8) -> bool {
+    b == ';' || b == '|' || b == '&' || b == '$' || b == '`' || b == '<' || b == '>' || b == '(' || b == ')' || b == '\'' || b == '"'
+}
+
+priv fn is_forbidden_shell_binary(lower: str) -> bool {
+    match lower {
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ksh" | "csh" | "tcsh" | "ash" | "env"
+        | "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => true,
+        _ => false,
+    }
+}
+
+/// Mirrors Unix `std::path::Path::file_name()` on UTF-8 paths.
+priv fn path_file_name(path: str) -> Option<str> {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let seg = "${path[start..end]}"
+    if seg == "." || seg == ".." { return .None }
+    .Some(move seg)
+}
+
+priv fn validate_general_args_template(args_template: Vec<str>) fails { TranscribeError } {
+    if args_template.is_empty() || args_template.len() > MAX_MEDIA_TOOL_ARGS {
+        fail .InvalidField {
+            field: "media_tool.backend.args_template",
+            reason: "args_template must contain between 1 and 64 arguments",
+        }
+    }
+    for arg in args_template.view_of() {
+        if arg.len() > MAX_MEDIA_TOOL_ARG_BYTES {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "args_template entry exceeds maximum byte length",
+            }
+        }
+        if zonda.doc.contains_nul(arg) {
+            fail .InvalidField {
+                field: "media_tool.backend.args_template",
+                reason: "args_template entry cannot contain NUL bytes",
+            }
+        }
+    }
+}
+
+priv fn validate_subprocess_env(env: Map<str, str>) fails { TranscribeError } {
+    if env.len() > MAX_SUBPROCESS_ENV_ENTRIES {
+        fail .InvalidField {
+            field: "media_tool.backend.env",
+            reason: "subprocess env cannot declare more than 32 entries",
+        }
+    }
+    let keys = env.keys_view()
+    for key in keys {
+        validate_env_var_name(key)?
+        let .Some(val) = env.get_view(key) else { continue }
+        if val.len() > MAX_SUBPROCESS_ENV_VALUE_BYTES {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "subprocess env value exceeds maximum allowed byte length (4096 bytes)",
+            }
+        }
+        if zonda.doc.contains_nul(val) {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "subprocess env value cannot contain NUL bytes",
+            }
+        }
+    }
+}
+
+priv fn validate_env_var_name(name: str) fails { TranscribeError } {
+    if name.is_empty() || name.len() > 64 {
+        fail .InvalidField {
+            field: "media_tool.backend.env",
+            reason: "environment variable name must be 1..=64 ASCII characters",
+        }
+    }
+    let first = name.byte(0)
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_') {
+        fail .InvalidField {
+            field: "media_tool.backend.env",
+            reason: "environment variable name must start with an ASCII letter or underscore",
+        }
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            fail .InvalidField {
+                field: "media_tool.backend.env",
+                reason: "environment variable name must contain only ASCII alphanumerics and underscores",
+            }
+        }
+    }
+}
+
+priv fn validate_output_extension(ext: str, field: str) fails { TranscribeError } {
+    if ext.is_empty() || ext.len() > MAX_OUTPUT_EXT_BYTES {
+        fail .InvalidField {
+            field: field.clone(),
+            reason: "output_extension must be 1..=16 ASCII alphanumeric characters",
+        }
+    }
+    for i in 0..ext.len() {
+        let b = ext.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok {
+            fail .InvalidField {
+                field: field.clone(),
+                reason: "output_extension must be 1..=16 ASCII alphanumeric characters",
+            }
+        }
+    }
+}
+
+priv fn is_supported_image_gen_extension(ext: str) -> bool {
+    if ext.is_empty() || zonda.doc.contains_nul(ext) { return false }
+    match ascii_lower(ext) {
+        "png" | "jpg" | "jpeg" | "webp" => true,
+        _ => false,
+    }
+}
+
+priv fn is_supported_audio_synth_extension(ext: str) -> bool {
+    match ascii_lower(ext) {
+        "wav" | "mp3" | "flac" | "m4a" | "ogg" => true,
+        _ => false,
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn find_byte_from(s: str, from: u64, needle: u8) -> u64 {
+    let i = from
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == needle { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn check_json_depth(bytes: [u8], max_depth: u64) fails { TranscribeError } {
+    try {
+        zonda.doc.validate_json_depth(bytes, max_depth)?
+    } catch {
+        zonda.doc.DocError.NestingTooDeep { max_depth: d } => fail .NestingTooDeep { max_depth: d },
+        other => fail .Doc(other),
+    }
+}
+
+priv fn map_doc_json_error(de: zonda.doc.DocError) -> TranscribeError {
+    match de {
+        .MalformedJson { class, detail } => .MalformedJson { class, detail: detail.clone() },
+        other => .Doc(other.clone()),
+    }
+}
+
+priv fn decode_utf8_strict(bytes: [u8]) -> str fails { TranscribeError } {
+    try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { at } => {
+            let valid = utf8_valid_up_to(bytes, at)
+            fail .InvalidUtf8 { valid_up_to: valid, detail: "invalid utf-8 sequence at byte $valid" }
+        },
+    }
+}
+
+/// Computes Rust's `std::str::Utf8Error::valid_up_to()` byte offset for invalid UTF-8 input.
+priv fn utf8_valid_up_to(bytes: [u8], hint: u64) -> u64 {
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let b0 = bytes[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n || (bytes[i + 1] & 0xC0) != 0x80 { return i }
+            i += 2
+        } else if b0 == 0xE0 {
+            if i + 2 >= n || bytes[i + 1] < 0xA0 || bytes[i + 1] > 0xBF || (bytes[i + 2] & 0xC0) != 0x80 {
+                return i
+            }
+            i += 3
+        } else if (b0 >= 0xE1 && b0 <= 0xEC) || (b0 >= 0xEE && b0 <= 0xEF) {
+            if i + 2 >= n || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 {
+                return i
+            }
+            i += 3
+        } else if b0 == 0xED {
+            if i + 2 >= n || bytes[i + 1] < 0x80 || bytes[i + 1] > 0x9F || (bytes[i + 2] & 0xC0) != 0x80 {
+                return i
+            }
+            i += 3
+        } else if b0 == 0xF0 {
+            if i + 3 >= n || bytes[i + 1] < 0x90 || bytes[i + 1] > 0xBF || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
+                return i
+            }
+            i += 4
+        } else if b0 >= 0xF1 && b0 <= 0xF3 {
+            if i + 3 >= n || (bytes[i + 1] & 0xC0) != 0x80 || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
+                return i
+            }
+            i += 4
+        } else if b0 == 0xF4 {
+            if i + 3 >= n || bytes[i + 1] < 0x80 || bytes[i + 1] > 0x8F || (bytes[i + 2] & 0xC0) != 0x80 || (bytes[i + 3] & 0xC0) != 0x80 {
+                return i
+            }
+            i += 4
+        } else {
+            return i
+        }
+    }
+    hint
+}

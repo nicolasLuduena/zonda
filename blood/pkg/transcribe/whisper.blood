@@ -1,0 +1,1150 @@
+// Whisper JSON transcript parser (canonical word-timing JSON and `whisper.cpp -ojf` JSON)
+// and caption proto command/transaction builders, ported from
+// `crates/zonda-plugin/src/media_tool.rs`.
+namespace zonda.transcribe
+
+/// Layout parameters used when converting a parsed `TranscriptDocument` into caption `Clip`s
+/// on a `TrackKind.Caption` `Track`.
+@derive(Eq, Show)
+pub struct CaptionLayoutOptions {
+    pub track_id: str
+    pub track_name: str
+    pub clip_id_prefix: str
+    pub canvas_width: u32
+    pub canvas_height: u32
+    pub timeline_offset: zonda.time.Ticks
+}
+
+pub fn CaptionLayoutOptions.validate(o: CaptionLayoutOptions) fails { TranscribeError } {
+    try { zonda.doc.validate_identifier(o.track_id, "caption_layout.track_id")? } catch { de => fail .Doc(de) }
+    try { zonda.doc.validate_label(o.track_name, "caption_layout.track_name")? } catch { de => fail .Doc(de) }
+    try { zonda.doc.validate_identifier(o.clip_id_prefix, "caption_layout.clip_id_prefix")? } catch { de => fail .Doc(de) }
+    if o.canvas_width == 0
+        || o.canvas_height == 0
+        || o.canvas_width > zonda.doc.MAX_CANVAS_DIMENSION
+        || o.canvas_height > zonda.doc.MAX_CANVAS_DIMENSION
+    {
+        fail .InvalidField {
+            field: "caption_layout.dimensions",
+            reason: "canvas dimensions must be within 1..=MAX_CANVAS_DIMENSION",
+        }
+    }
+    if o.timeline_offset < zonda.time.ZERO {
+        fail .InvalidField {
+            field: "caption_layout.timeline_offset",
+            reason: "timeline_offset cannot be negative",
+        }
+    }
+}
+
+/// Parses bounded untrusted Whisper JSON output into a validated `TranscriptDocument` using
+/// exact `zonda.time.Ticks`. Supports both Zonda's canonical word-timing JSON and
+/// `whisper.cpp` `whisper-cli -ojf` JSON.
+pub fn parse_whisper_output_bytes(
+    bytes: [u8],
+    max_output_bytes: u64,
+    fallback_language: str,
+    transcript_id: str,
+    source_media_id: Option<str>,
+) -> zonda.doc.TranscriptDocument fails { TranscribeError } {
+    if max_output_bytes == 0 || max_output_bytes > MAX_MEDIA_TOOL_OUTPUT_BYTES {
+        fail .InvalidField {
+            field: "max_output_bytes",
+            reason: "max_output_bytes must be within 1..=MAX_MEDIA_TOOL_OUTPUT_BYTES",
+        }
+    }
+    if bytes.len() > max_output_bytes {
+        fail .OutputTooLarge { actual: bytes.len(), max: max_output_bytes }
+    }
+    check_json_depth(bytes, DEFAULT_MAX_PLUGIN_MANIFEST_DEPTH)?
+
+    try { zonda.doc.validate_bcp47_language_tag(fallback_language)? } catch { de => fail .Doc(de) }
+    try { zonda.doc.validate_identifier(transcript_id, "transcript.id")? } catch { de => fail .Doc(de) }
+    if source_media_id is .Some(media_id) {
+        try { zonda.doc.validate_identifier(media_id, "transcript.source_media_id")? } catch { de => fail .Doc(de) }
+    }
+
+    let text = decode_utf8_strict(bytes)?
+    let payload = decode_raw_whisper_payload(text)?
+
+    let (language, words) = match move payload {
+        .Canonical(raw) => {
+            let lang = resolve_transcript_language(raw.language, fallback_language)
+            try { zonda.doc.validate_bcp47_language_tag(lang)? } catch { de => fail .Doc(de) }
+            if raw.words.len() > zonda.doc.MAX_TRANSCRIPT_WORDS {
+                fail .InvalidField {
+                    field: "whisper.words",
+                    reason: "word count exceeds MAX_TRANSCRIPT_WORDS",
+                }
+            }
+            let out: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(raw.words.len())
+            let idx: u64 = 0
+            for word in raw.words {
+                let start = match (word.start_ticks, word.start_ms) {
+                    (.Some(ticks), .None) => zonda.time.Ticks.new(ticks),
+                    (.None, .Some(ms)) => {
+                        try { zonda.time.Ticks.from_millis(ms)? } catch {
+                            _ => fail .InvalidField {
+                                field: "whisper.words.start_ms",
+                                reason: "word start_ms overflowed zonda-time Ticks",
+                            },
+                        }
+                    },
+                    _ => fail .InvalidField {
+                        field: "whisper.words.start",
+                        reason: "each word must specify exactly one of start_ms or start_ticks",
+                    },
+                }
+                let end = match (word.end_ticks, word.end_ms) {
+                    (.Some(ticks), .None) => zonda.time.Ticks.new(ticks),
+                    (.None, .Some(ms)) => {
+                        try { zonda.time.Ticks.from_millis(ms)? } catch {
+                            _ => fail .InvalidField {
+                                field: "whisper.words.end_ms",
+                                reason: "word end_ms overflowed zonda-time Ticks",
+                            },
+                        }
+                    },
+                    _ => fail .InvalidField {
+                        field: "whisper.words.end",
+                        reason: "each word must specify exactly one of end_ms or end_ticks",
+                    },
+                }
+                if idx > 4_294_967_295u64 {
+                    fail .InvalidField {
+                        field: "whisper.words",
+                        reason: "word index overflow",
+                    }
+                }
+                out.push(zonda.doc.TranscriptWord {
+                    index: idx.to_u32(),
+                    text: trim_unicode(word.text),
+                    start,
+                    end,
+                    confidence_bps: word.confidence_bps,
+                })
+                idx += 1
+            }
+            (move lang, move out)
+        },
+        .WhisperCpp(raw) => {
+            let reported: Option<str> = match raw.result {
+                .Some(r) => r.language,
+                .None => .None,
+            }
+            let lang = resolve_transcript_language(reported, fallback_language)
+            try { zonda.doc.validate_bcp47_language_tag(lang)? } catch { de => fail .Doc(de) }
+            let out = assemble_whisper_cpp_words(raw.transcription)?
+            (move lang, move out)
+        },
+    }
+
+    let doc = zonda.doc.TranscriptDocument {
+        schema_version: zonda.doc.TRANSCRIPT_SCHEMA_VERSION,
+        id: transcript_id.clone(),
+        source_media_id: source_media_id.clone(),
+        language: move language,
+        words: move words,
+    }
+    try { doc.validate()? } catch { de => fail .Doc(de) }
+    doc
+}
+
+/// Emits typed `zonda.proto.Command`s registering `transcript_asset` and inserting a caption
+/// `Track` with word-timed `Clip`s in exact `zonda.time.Ticks`.
+pub fn build_transcript_caption_commands(
+    composition_id: str,
+    transcript_asset: zonda.doc.TranscriptAsset,
+    transcript_doc: zonda.doc.TranscriptDocument,
+    options: CaptionLayoutOptions,
+) -> Vec<zonda.proto.Command> fails { TranscribeError } {
+    try { zonda.doc.validate_identifier(composition_id, "composition_id")? } catch { de => fail .Doc(de) }
+    try { transcript_asset.validate_structure()? } catch { de => fail .Doc(de) }
+    try { transcript_doc.validate()? } catch { de => fail .Doc(de) }
+    options.validate()?
+
+    if transcript_asset.id != transcript_doc.id {
+        fail .InvalidField {
+            field: "transcript.id",
+            reason: "transcript_asset.id must match transcript_doc.id",
+        }
+    }
+    if transcript_asset.language != transcript_doc.language {
+        fail .InvalidField {
+            field: "transcript.language",
+            reason: "transcript_asset.language must match transcript_doc.language",
+        }
+    }
+
+    let caption_transform = zonda.doc.Transform2D {
+        x: options.canvas_width.to_f32() * 0.5f32,
+        y: options.canvas_height.to_f32() * 0.85f32,
+        scale_x: 1.0f32,
+        scale_y: 1.0f32,
+        rotation_deg: 0.0f32,
+    }
+    let one_rate = try { zonda.time.Rational.new(1, 1)? } catch { te => fail .Doc(.Time(te)) }
+
+    let clips: Vec<zonda.doc.Clip> = Vec.with_capacity(transcript_doc.words.len())
+    for word in transcript_doc.words.view_of() {
+        let timeline_in = try { options.timeline_offset.checked_add(word.start)? } catch {
+            _ => fail .InvalidField {
+                field: "caption_layout.timeline_offset",
+                reason: "caption clip timeline_in overflowed zonda-time Ticks",
+            },
+        }
+        let duration = try { word.end.checked_sub(word.start)? } catch {
+            _ => fail .InvalidField {
+                field: "transcript.words",
+                reason: "caption clip duration overflowed zonda-time Ticks",
+            },
+        }
+        clips.push(zonda.doc.Clip {
+            id: "${options.clip_id_prefix}-${word.index}",
+            name: word.text.clone(),
+            media_id: transcript_asset.id.clone(),
+            timeline_in,
+            duration,
+            source_in: word.start,
+            playback_rate: one_rate,
+            opacity: 1.0f32,
+            transform: caption_transform,
+        })
+    }
+
+    let track = zonda.doc.Track {
+        id: options.track_id.clone(),
+        name: options.track_name.clone(),
+        kind: .Caption,
+        visible: true,
+        clips: move clips,
+    }
+
+    let register_cmd = zonda.proto.Command.RegisterTranscript {
+        transcript: transcript_asset.clone(),
+    }
+    let add_track_cmd = zonda.proto.Command.AddTrack {
+        composition_id: composition_id.clone(),
+        track: move track,
+        index: .None,
+    }
+    try { register_cmd.validate()? } catch { pe => fail .Proto(pe) }
+    try { add_track_cmd.validate()? } catch { pe => fail .Proto(pe) }
+
+    [move register_cmd, move add_track_cmd]
+}
+
+/// Builds a validated atomic `zonda.proto.Transaction` registering `transcript_asset` and
+/// inserting word-timed caption `Clip`s onto a caption `Track`.
+pub fn build_transcript_caption_transaction(
+    composition_id: str,
+    transcript_asset: zonda.doc.TranscriptAsset,
+    transcript_doc: zonda.doc.TranscriptDocument,
+    options: CaptionLayoutOptions,
+) -> zonda.proto.Transaction fails { TranscribeError } {
+    let commands = build_transcript_caption_commands(
+        composition_id,
+        transcript_asset,
+        transcript_doc,
+        options,
+    )?
+    let label = "Transcribe (${transcript_doc.language}) ${transcript_asset.id}"
+    try { zonda.proto.Transaction.new(label, move commands)? } catch { pe => fail .Proto(pe) }
+}
+
+// ---------------------------------------------------------------------------
+// Internal untagged JSON AST matching `serde::__private::de::Content`
+// ---------------------------------------------------------------------------
+
+priv enum RawJsonVal {
+    Null
+    Bool(bool)
+    IntI64(i64)
+    IntU64(u64)
+    Float(f64)
+    Str(str)
+    Array(Vec<RawJsonVal>)
+    Object(Vec<(str, RawJsonVal)>)
+}
+
+priv enum RawWhisperPayload {
+    Canonical(RawCanonicalWhisperOutput)
+    WhisperCpp(RawWhisperCppOutput)
+}
+
+priv struct RawCanonicalWhisperOutput {
+    language: Option<str>
+    words: Vec<RawCanonicalWord>
+}
+
+priv struct RawCanonicalWord {
+    text: str
+    start_ms: Option<i64>
+    end_ms: Option<i64>
+    start_ticks: Option<i64>
+    end_ticks: Option<i64>
+    confidence_bps: Option<u16>
+}
+
+priv struct RawWhisperCppOutput {
+    result: Option<RawWhisperCppResult>
+    transcription: Vec<RawWhisperCppSegment>
+}
+
+priv struct RawWhisperCppResult {
+    language: Option<str>
+}
+
+priv struct RawWhisperCppSegment {
+    offsets: Option<RawWhisperCppOffsets>
+    text: Option<str>
+    tokens: Vec<RawWhisperCppToken>
+}
+
+priv struct RawWhisperCppToken {
+    text: str
+    offsets: RawWhisperCppOffsets
+    p: Option<f64>
+}
+
+@derive(Copy)
+priv struct RawWhisperCppOffsets {
+    from: i64
+    to: i64
+}
+
+priv fn decode_raw_whisper_payload(text: str) -> RawWhisperPayload fails { TranscribeError } {
+    let r = zonda.doc.JsonReader.new(text)
+    let root = parse_raw_json_val(mut r)?
+    try { r.expect_eof()? } catch { de => fail map_doc_json_error(de) }
+
+    let canon_res = try decode_canonical_output(root)
+    match move canon_res {
+        .Ok(c) => return .Canonical(move c),
+        .Err(_) => {},
+    }
+    let cpp_res = try decode_whisper_cpp_output(root)
+    match move cpp_res {
+        .Ok(w) => return .WhisperCpp(move w),
+        .Err(_) => {},
+    }
+    fail .MalformedJson {
+        class: .Data,
+        detail: "data did not match any variant of untagged enum RawWhisperPayload",
+    }
+}
+
+priv fn parse_raw_json_val(mut r: zonda.doc.JsonReader) -> RawJsonVal fails { TranscribeError } {
+    r.skip_ws()
+    if r.at >= r.src.len() {
+        fail .MalformedJson { class: .Eof, detail: "EOF while parsing a value" }
+    }
+    let b = r.src.byte(r.at)
+    match b {
+        'n' => {
+            consume_literal(mut r, "null")?
+            .Null
+        },
+        't' => {
+            consume_literal(mut r, "true")?
+            .Bool(true)
+        },
+        'f' => {
+            consume_literal(mut r, "false")?
+            .Bool(false)
+        },
+        '"' => {
+            let s = try { r.read_str()? } catch { de => fail map_doc_json_error(de) }
+            .Str(move s)
+        },
+        '[' => {
+            try { r.begin_array()? } catch { de => fail map_doc_json_error(de) }
+            let items: Vec<RawJsonVal> = []
+            let first = true
+            loop {
+                let more = try { r.next_elem(first)? } catch { de => fail map_doc_json_error(de) }
+                if !more { break }
+                first = false
+                items.push(parse_raw_json_val(mut r)?)
+            }
+            .Array(move items)
+        },
+        '{' => {
+            try { r.begin_object()? } catch { de => fail map_doc_json_error(de) }
+            let pairs: Vec<(str, RawJsonVal)> = []
+            let first = true
+            loop {
+                let key_opt = try { r.next_key(first)? } catch { de => fail map_doc_json_error(de) }
+                let .Some(k) = key_opt else { break }
+                first = false
+                let v = parse_raw_json_val(mut r)?
+                pairs.push((move k, move v))
+            }
+            .Object(move pairs)
+        },
+        x if x == '-' || (x >= '0' && x <= '9') => parse_raw_json_number(mut r)?,
+        _ => fail .MalformedJson { class: .Syntax, detail: "expected value at byte ${r.at}" },
+    }
+}
+
+priv fn consume_literal(mut r: zonda.doc.JsonReader, lit: str) fails { TranscribeError } {
+    let n = r.src.len()
+    for i in 0..lit.len() {
+        if r.at >= n {
+            fail .MalformedJson { class: .Eof, detail: "EOF while parsing literal" }
+        }
+        if r.src.byte(r.at) != lit.byte(i) {
+            fail .MalformedJson { class: .Syntax, detail: "expected `$lit` at byte ${r.at}" }
+        }
+        r.at += 1
+    }
+}
+
+priv fn parse_raw_json_number(mut r: zonda.doc.JsonReader) -> RawJsonVal fails { TranscribeError } {
+    let n = r.src.len()
+    let start = r.at
+    let neg = false
+    if r.src.byte(r.at) == '-' {
+        neg = true
+        r.at += 1
+        if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
+    }
+    let first = r.src.byte(r.at)
+    if first == '0' {
+        r.at += 1
+    } else if first >= '1' && first <= '9' {
+        r.at += 1
+        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    } else {
+        fail .MalformedJson { class: .Syntax, detail: "invalid number at byte ${r.at}" }
+    }
+    let is_float = false
+    if r.at < n && r.src.byte(r.at) == '.' {
+        is_float = true
+        r.at += 1
+        if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
+        let d = r.src.byte(r.at)
+        if !(d >= '0' && d <= '9') {
+            fail .MalformedJson { class: .Syntax, detail: "invalid decimal fraction at byte ${r.at}" }
+        }
+        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    }
+    if r.at < n && (r.src.byte(r.at) == 'e' || r.src.byte(r.at) == 'E') {
+        is_float = true
+        r.at += 1
+        if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
+        let sign = r.src.byte(r.at)
+        if sign == '+' || sign == '-' {
+            r.at += 1
+            if r.at >= n { fail .MalformedJson { class: .Eof, detail: "EOF while parsing a number" } }
+        }
+        let d = r.src.byte(r.at)
+        if !(d >= '0' && d <= '9') {
+            fail .MalformedJson { class: .Syntax, detail: "invalid exponent at byte ${r.at}" }
+        }
+        while r.at < n && r.src.byte(r.at) >= '0' && r.src.byte(r.at) <= '9' { r.at += 1 }
+    }
+
+    let token = "${r.src[start..r.at]}"
+    if is_float {
+        return .Float(parse_finite_f64(token)?)
+    }
+    if token == "-0" {
+        return .Float(-0.0f64)
+    }
+    if neg {
+        let parsed: Option<i64> = try std.num.parse_i64(token)
+        match parsed {
+            .Some(v) => return .IntI64(v),
+            .None => return .Float(parse_finite_f64(token)?),
+        }
+    }
+    let parsed_u: Option<u64> = try std.num.parse_u64(token)
+    match parsed_u {
+        .Some(v) => .IntU64(v),
+        .None => .Float(parse_finite_f64(token)?),
+    }
+}
+
+priv fn parse_finite_f64(token: str) -> f64 fails { TranscribeError } {
+    let parsed = try { std.num.parse_f64(token)? } catch {
+        _ => fail .MalformedJson { class: .Syntax, detail: "number out of range" },
+    }
+    if !is_finite_f64(parsed) {
+        fail .MalformedJson { class: .Syntax, detail: "number out of range" }
+    }
+    parsed
+}
+
+priv fn is_finite_f64(x: f64) -> bool {
+    (x.to_bits() & std.f64.INF) != std.f64.INF
+}
+
+// ---------------------------------------------------------------------------
+// Variant decoders (from `RawJsonVal`)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum DataMismatch {
+    Mismatch
+}
+
+priv fn val_as_str(v: RawJsonVal) -> str fails { DataMismatch } {
+    match v {
+        .Str(s) => s.clone(),
+        _ => fail .Mismatch,
+    }
+}
+
+priv fn val_as_opt_str(v: RawJsonVal) -> Option<str> fails { DataMismatch } {
+    match v {
+        .Null => .None,
+        .Str(s) => .Some(s.clone()),
+        _ => fail .Mismatch,
+    }
+}
+
+priv fn val_as_i64(v: RawJsonVal) -> i64 fails { DataMismatch } {
+    match v {
+        .IntI64(n) => n,
+        .IntU64(u) => {
+            if u > 9_223_372_036_854_775_807u64 { fail .Mismatch }
+            u.to_i64()
+        },
+        _ => fail .Mismatch,
+    }
+}
+
+priv fn val_as_opt_i64(v: RawJsonVal) -> Option<i64> fails { DataMismatch } {
+    match v {
+        .Null => .None,
+        other => .Some(val_as_i64(other)?),
+    }
+}
+
+priv fn val_as_opt_u16(v: RawJsonVal) -> Option<u16> fails { DataMismatch } {
+    match v {
+        .Null => .None,
+        .IntU64(u) => {
+            if u > 65_535u64 { fail .Mismatch }
+            .Some(u.to_u16())
+        },
+        .IntI64(n) => {
+            if n < 0 || n > 65_535 { fail .Mismatch }
+            .Some(n.to_u16())
+        },
+        _ => fail .Mismatch,
+    }
+}
+
+priv fn val_as_opt_f64(v: RawJsonVal) -> Option<f64> fails { DataMismatch } {
+    match v {
+        .Null => .None,
+        .Float(f) => .Some(f),
+        .IntI64(n) => .Some(n.to_f64()),
+        .IntU64(u) => .Some(u.to_f64()),
+        _ => fail .Mismatch,
+    }
+}
+
+priv fn decode_canonical_output(v: RawJsonVal) -> RawCanonicalWhisperOutput fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let seen_language = false
+    let language: Option<str> = .None
+    let words: Option<Vec<RawCanonicalWord>> = .None
+
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "language" => {
+                if seen_language { fail .Mismatch }
+                seen_language = true
+                language = val_as_opt_str(val)?
+            },
+            "words" => {
+                if words is .Some(_) { fail .Mismatch }
+                let .Array(items) = val else { fail .Mismatch }
+                let out: Vec<RawCanonicalWord> = Vec.with_capacity(items.len())
+                for item in items.view_of() {
+                    out.push(decode_canonical_word(item)?)
+                }
+                words = .Some(move out)
+            },
+            // `#[serde(deny_unknown_fields)]`
+            _ => fail .Mismatch,
+        }
+    }
+
+    let .Some(w) = words else { fail .Mismatch }
+    RawCanonicalWhisperOutput { language: move language, words: move w }
+}
+
+priv fn decode_canonical_word(v: RawJsonVal) -> RawCanonicalWord fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let text: Option<str> = .None
+    let seen_start_ms = false
+    let start_ms: Option<i64> = .None
+    let seen_end_ms = false
+    let end_ms: Option<i64> = .None
+    let seen_start_ticks = false
+    let start_ticks: Option<i64> = .None
+    let seen_end_ticks = false
+    let end_ticks: Option<i64> = .None
+    let seen_conf = false
+    let confidence_bps: Option<u16> = .None
+
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "text" => {
+                if text is .Some(_) { fail .Mismatch }
+                text = .Some(val_as_str(val)?)
+            },
+            "start_ms" => {
+                if seen_start_ms { fail .Mismatch }
+                seen_start_ms = true
+                start_ms = val_as_opt_i64(val)?
+            },
+            "end_ms" => {
+                if seen_end_ms { fail .Mismatch }
+                seen_end_ms = true
+                end_ms = val_as_opt_i64(val)?
+            },
+            "start_ticks" => {
+                if seen_start_ticks { fail .Mismatch }
+                seen_start_ticks = true
+                start_ticks = val_as_opt_i64(val)?
+            },
+            "end_ticks" => {
+                if seen_end_ticks { fail .Mismatch }
+                seen_end_ticks = true
+                end_ticks = val_as_opt_i64(val)?
+            },
+            "confidence_bps" => {
+                if seen_conf { fail .Mismatch }
+                seen_conf = true
+                confidence_bps = val_as_opt_u16(val)?
+            },
+            // `#[serde(deny_unknown_fields)]`
+            _ => fail .Mismatch,
+        }
+    }
+
+    let .Some(t) = text else { fail .Mismatch }
+    RawCanonicalWord {
+        text: move t,
+        start_ms,
+        end_ms,
+        start_ticks,
+        end_ticks,
+        confidence_bps,
+    }
+}
+
+priv fn decode_whisper_cpp_output(v: RawJsonVal) -> RawWhisperCppOutput fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let seen_result = false
+    let result: Option<RawWhisperCppResult> = .None
+    let transcription: Option<Vec<RawWhisperCppSegment>> = .None
+
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "result" => {
+                if seen_result { fail .Mismatch }
+                seen_result = true
+                if !(val is .Null) {
+                    result = .Some(decode_whisper_cpp_result(val)?)
+                }
+            },
+            "transcription" => {
+                if transcription is .Some(_) { fail .Mismatch }
+                let .Array(items) = val else { fail .Mismatch }
+                let segs: Vec<RawWhisperCppSegment> = Vec.with_capacity(items.len())
+                for item in items.view_of() {
+                    segs.push(decode_whisper_cpp_segment(item)?)
+                }
+                transcription = .Some(move segs)
+            },
+            // Unknown fields ignored on `RawWhisperCppOutput`.
+            _ => {},
+        }
+    }
+
+    let .Some(tr) = transcription else { fail .Mismatch }
+    RawWhisperCppOutput { result: move result, transcription: move tr }
+}
+
+priv fn decode_whisper_cpp_result(v: RawJsonVal) -> RawWhisperCppResult fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let seen_lang = false
+    let language: Option<str> = .None
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "language" => {
+                if seen_lang { fail .Mismatch }
+                seen_lang = true
+                language = val_as_opt_str(val)?
+            },
+            _ => {},
+        }
+    }
+    RawWhisperCppResult { language: move language }
+}
+
+priv fn decode_whisper_cpp_segment(v: RawJsonVal) -> RawWhisperCppSegment fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let seen_offsets = false
+    let offsets: Option<RawWhisperCppOffsets> = .None
+    let seen_text = false
+    let text: Option<str> = .None
+    let seen_tokens = false
+    let tokens: Vec<RawWhisperCppToken> = []
+
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "offsets" => {
+                if seen_offsets { fail .Mismatch }
+                seen_offsets = true
+                if !(val is .Null) {
+                    offsets = .Some(decode_whisper_cpp_offsets(val)?)
+                }
+            },
+            "text" => {
+                if seen_text { fail .Mismatch }
+                seen_text = true
+                text = val_as_opt_str(val)?
+            },
+            "tokens" => {
+                if seen_tokens { fail .Mismatch }
+                seen_tokens = true
+                let .Array(items) = val else { fail .Mismatch }
+                for item in items.view_of() {
+                    tokens.push(decode_whisper_cpp_token(item)?)
+                }
+            },
+            _ => {},
+        }
+    }
+
+    RawWhisperCppSegment { offsets, text: move text, tokens: move tokens }
+}
+
+priv fn decode_whisper_cpp_token(v: RawJsonVal) -> RawWhisperCppToken fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let text: Option<str> = .None
+    let offsets: Option<RawWhisperCppOffsets> = .None
+    let seen_p = false
+    let p: Option<f64> = .None
+
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "text" => {
+                if text is .Some(_) { fail .Mismatch }
+                text = .Some(val_as_str(val)?)
+            },
+            "offsets" => {
+                if offsets is .Some(_) { fail .Mismatch }
+                offsets = .Some(decode_whisper_cpp_offsets(val)?)
+            },
+            "p" => {
+                if seen_p { fail .Mismatch }
+                seen_p = true
+                p = val_as_opt_f64(val)?
+            },
+            _ => {},
+        }
+    }
+
+    let .Some(t) = text else { fail .Mismatch }
+    let .Some(o) = offsets else { fail .Mismatch }
+    RawWhisperCppToken { text: move t, offsets: o, p }
+}
+
+priv fn decode_whisper_cpp_offsets(v: RawJsonVal) -> RawWhisperCppOffsets fails { DataMismatch } {
+    let .Object(pairs) = v else { fail .Mismatch }
+    let from: Option<i64> = .None
+    let to: Option<i64> = .None
+    for pair in pairs.view_of() {
+        let (k, val) = pair
+        match k {
+            "from" => {
+                if from is .Some(_) { fail .Mismatch }
+                from = .Some(val_as_i64(val)?)
+            },
+            "to" => {
+                if to is .Some(_) { fail .Mismatch }
+                to = .Some(val_as_i64(val)?)
+            },
+            _ => {},
+        }
+    }
+    let .Some(f) = from else { fail .Mismatch }
+    let .Some(t) = to else { fail .Mismatch }
+    RawWhisperCppOffsets { from: f, to: t }
+}
+
+// ---------------------------------------------------------------------------
+// Whisper.cpp BPE word assembly & normalization (exact parity with Rust)
+// ---------------------------------------------------------------------------
+
+priv struct PendingWhisperWord {
+    text: str
+    start: zonda.time.Ticks
+    end: zonda.time.Ticks
+    confidence_bps: Option<u16>
+}
+
+priv fn prob_to_bps(p: f64) -> Option<u16> {
+    if !is_finite_f64(p) || p < 0.0f64 || p > 1.0f64 {
+        return .None
+    }
+    let scaled = std.f64.round(p * 10_000.0f64)
+    if scaled < 0.0f64 || scaled > 10_000.0f64 {
+        return .None
+    }
+    .Some(scaled.to_u16())
+}
+
+priv fn resolve_transcript_language(reported: Option<str>, requested: str) -> str {
+    let .Some(raw) = reported else { return requested.clone() }
+    let trimmed = trim_unicode(raw)
+    if trimmed.is_empty() { return requested.clone() }
+    if !trimmed.contains("-")
+        && requested.contains("-")
+        && ascii_lower(trimmed) == primary_language_subtag(requested)
+    {
+        return requested.clone()
+    }
+    trimmed
+}
+
+priv fn merge_confidence(a: Option<u16>, b: Option<u16>) -> Option<u16> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(if x < y { x } else { y }),
+        (.Some(x), .None) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn is_whisper_control_token(trimmed: str) -> bool {
+    trimmed.is_empty() || (trimmed.starts_with("[") && trimmed.ends_with("]"))
+}
+
+priv fn is_punctuation_only(text: str) -> bool {
+    if text.is_empty() { return false }
+    for cp in text.chars() {
+        if std.text.is_alphanumeric(cp) { return false }
+    }
+    true
+}
+
+priv fn fold_zero_duration_into_prev(mut prev: PendingWhisperWord, zero: PendingWhisperWord) {
+    let punct_only = is_punctuation_only(zero.text)
+    let sep_len: u64 = if punct_only { 0 } else { 1 }
+    if prev.text.len().saturating_add(sep_len).saturating_add(zero.text.len())
+        <= zonda.doc.MAX_TRANSCRIPT_WORD_BYTES
+    {
+        if !punct_only { prev.text.push(" ") }
+        prev.text.push(zero.text)
+        prev.confidence_bps = merge_confidence(prev.confidence_bps, zero.confidence_bps)
+    }
+}
+
+priv fn prepend_leading_zero_durations(
+    mut leading: Vec<PendingWhisperWord>,
+    mut target: PendingWhisperWord,
+) {
+    if leading.is_empty() { return () }
+    let combined: str = ""
+    let conf = target.confidence_bps
+    for item in leading.view_of() {
+        if !combined.is_empty() { combined.push(" ") }
+        combined.push(item.text)
+        conf = merge_confidence(conf, item.confidence_bps)
+    }
+    leading.clear()
+    if !combined.is_empty() { combined.push(" ") }
+    combined.push(target.text)
+    if combined.len() <= zonda.doc.MAX_TRANSCRIPT_WORD_BYTES {
+        target.text = move combined
+        target.confidence_bps = conf
+    }
+}
+
+priv fn assemble_whisper_cpp_words(
+    segments: Vec<RawWhisperCppSegment>,
+) -> Vec<zonda.doc.TranscriptWord> fails { TranscribeError } {
+    let assembled: Vec<PendingWhisperWord> = []
+
+    for segment in segments {
+        if !segment.tokens.is_empty() {
+            // Phase 1: merge BPE subword continuation tokens into whole words.
+            let seg_words: Vec<PendingWhisperWord> = []
+            let force_new_word = true
+
+            for token in segment.tokens {
+                let trimmed = trim_unicode(token.text)
+                if !token.text.is_empty() && trimmed.is_empty() {
+                    force_new_word = true
+                    continue
+                }
+                if is_whisper_control_token(trimmed) {
+                    continue
+                }
+
+                let start = try { zonda.time.Ticks.from_millis(token.offsets.from)? } catch {
+                    _ => fail .InvalidField {
+                        field: "whisper.tokens.offsets.from",
+                        reason: "token offset overflowed zonda-time Ticks",
+                    },
+                }
+                let raw_end = try { zonda.time.Ticks.from_millis(token.offsets.to)? } catch {
+                    _ => fail .InvalidField {
+                        field: "whisper.tokens.offsets.to",
+                        reason: "token offset overflowed zonda-time Ticks",
+                    },
+                }
+                if start < zonda.time.ZERO || raw_end < zonda.time.ZERO {
+                    fail .InvalidField {
+                        field: "whisper.tokens.offsets",
+                        reason: "token offsets cannot be negative",
+                    }
+                }
+                let end = if raw_end > start { raw_end } else { start }
+                let token_bps: Option<u16> = match token.p {
+                    .Some(p) => prob_to_bps(p),
+                    .None => .None,
+                }
+
+                let starts_with_ws = starts_with_unicode_ws(token.text)
+                let ends_with_ws = ends_with_unicode_ws(token.text)
+                let starts_new_word = force_new_word || starts_with_ws || seg_words.is_empty()
+
+                let merged = false
+                if !starts_new_word && !seg_words.is_empty() {
+                    let last_idx = seg_words.len() - 1
+                    let prev_len = seg_words[last_idx].text.len()
+                    if prev_len.saturating_add(trimmed.len()) <= zonda.doc.MAX_TRANSCRIPT_WORD_BYTES {
+                        let prev = seg_words[last_idx].clone()
+                        prev.text.push(trimmed)
+                        if end > prev.end { prev.end = end }
+                        prev.confidence_bps = merge_confidence(prev.confidence_bps, token_bps)
+                        seg_words[last_idx] = move prev
+                        merged = true
+                    }
+                }
+                if !merged {
+                    if assembled.len().saturating_add(seg_words.len()) >= zonda.doc.MAX_TRANSCRIPT_WORDS {
+                        fail .InvalidField {
+                            field: "whisper.transcription",
+                            reason: "word count exceeds MAX_TRANSCRIPT_WORDS",
+                        }
+                    }
+                    seg_words.push(PendingWhisperWord {
+                        text: move trimmed,
+                        start,
+                        end,
+                        confidence_bps: token_bps,
+                    })
+                }
+                force_new_word = ends_with_ws
+            }
+
+            // Phase 2: fold or drop zero-duration words (`end <= start`) and maintain monotonicity.
+            let seg_emitted: Vec<PendingWhisperWord> = []
+            let pending_leading: Vec<PendingWhisperWord> = []
+
+            for word in seg_words {
+                let min_start = if !seg_emitted.is_empty() {
+                    seg_emitted[seg_emitted.len() - 1].end
+                } else if !assembled.is_empty() {
+                    assembled[assembled.len() - 1].end
+                } else {
+                    zonda.time.ZERO
+                }
+                let clamped_start = if word.start > min_start { word.start } else { min_start }
+                if word.end > clamped_start {
+                    let w = PendingWhisperWord {
+                        text: word.text.clone(),
+                        start: clamped_start,
+                        end: word.end,
+                        confidence_bps: word.confidence_bps,
+                    }
+                    prepend_leading_zero_durations(mut pending_leading, mut w)
+                    seg_emitted.push(move w)
+                } else if !seg_emitted.is_empty() {
+                    let last_idx = seg_emitted.len() - 1
+                    let prev = seg_emitted[last_idx].clone()
+                    fold_zero_duration_into_prev(mut prev, word)
+                    seg_emitted[last_idx] = move prev
+                } else {
+                    pending_leading.push(word.clone())
+                }
+            }
+
+            if seg_emitted.is_empty() && !pending_leading.is_empty() {
+                let recovered = false
+                if segment.offsets is .Some(offsets) {
+                    let seg_start = try { zonda.time.Ticks.from_millis(offsets.from)? } catch {
+                        _ => fail .InvalidField {
+                            field: "whisper.transcription.offsets.from",
+                            reason: "segment offset overflowed zonda-time Ticks",
+                        },
+                    }
+                    let seg_end = try { zonda.time.Ticks.from_millis(offsets.to)? } catch {
+                        _ => fail .InvalidField {
+                            field: "whisper.transcription.offsets.to",
+                            reason: "segment offset overflowed zonda-time Ticks",
+                        },
+                    }
+                    let min_start = if !assembled.is_empty() {
+                        assembled[assembled.len() - 1].end
+                    } else {
+                        zonda.time.ZERO
+                    }
+                    let clamped_start = if seg_start > min_start { seg_start } else { min_start }
+                    if seg_start >= zonda.time.ZERO && seg_end > clamped_start {
+                        let joined: str = ""
+                        let conf: Option<u16> = .None
+                        for item in pending_leading.view_of() {
+                            if !joined.is_empty() { joined.push(" ") }
+                            joined.push(item.text)
+                            conf = merge_confidence(conf, item.confidence_bps)
+                        }
+                        if !joined.is_empty() && joined.len() <= zonda.doc.MAX_TRANSCRIPT_WORD_BYTES {
+                            seg_emitted.push(PendingWhisperWord {
+                                text: move joined,
+                                start: clamped_start,
+                                end: seg_end,
+                                confidence_bps: conf,
+                            })
+                            recovered = true
+                        }
+                    }
+                }
+                if !recovered && !assembled.is_empty() {
+                    let last_idx = assembled.len() - 1
+                    let prev = assembled[last_idx].clone()
+                    for item in pending_leading {
+                        fold_zero_duration_into_prev(mut prev, item)
+                    }
+                    assembled[last_idx] = move prev
+                }
+            }
+
+            if assembled.len().saturating_add(seg_emitted.len()) > zonda.doc.MAX_TRANSCRIPT_WORDS {
+                fail .InvalidField {
+                    field: "whisper.transcription",
+                    reason: "word count exceeds MAX_TRANSCRIPT_WORDS",
+                }
+            }
+            for w in seg_emitted { assembled.push(w.clone()) }
+        } else if segment.text is .Some(seg_text) && segment.offsets is .Some(offsets) {
+            let trimmed = trim_unicode(seg_text)
+            if is_whisper_control_token(trimmed) {
+                continue
+            }
+            let start = try { zonda.time.Ticks.from_millis(offsets.from)? } catch {
+                _ => fail .InvalidField {
+                    field: "whisper.transcription.offsets.from",
+                    reason: "segment offset overflowed zonda-time Ticks",
+                },
+            }
+            let end = try { zonda.time.Ticks.from_millis(offsets.to)? } catch {
+                _ => fail .InvalidField {
+                    field: "whisper.transcription.offsets.to",
+                    reason: "segment offset overflowed zonda-time Ticks",
+                },
+            }
+            if start < zonda.time.ZERO || end < zonda.time.ZERO {
+                fail .InvalidField {
+                    field: "whisper.transcription.offsets",
+                    reason: "segment offsets cannot be negative",
+                }
+            }
+            let min_start = if !assembled.is_empty() {
+                assembled[assembled.len() - 1].end
+            } else {
+                zonda.time.ZERO
+            }
+            let clamped_start = if start > min_start { start } else { min_start }
+            if end <= clamped_start { continue }
+            if assembled.len() >= zonda.doc.MAX_TRANSCRIPT_WORDS {
+                fail .InvalidField {
+                    field: "whisper.transcription",
+                    reason: "segment count exceeds MAX_TRANSCRIPT_WORDS",
+                }
+            }
+            assembled.push(PendingWhisperWord {
+                text: move trimmed,
+                start: clamped_start,
+                end,
+                confidence_bps: .None,
+            })
+        }
+    }
+
+    let out: Vec<zonda.doc.TranscriptWord> = Vec.with_capacity(assembled.len())
+    let idx: u64 = 0
+    for word in assembled {
+        if idx > 4_294_967_295u64 {
+            fail .InvalidField {
+                field: "whisper.transcription",
+                reason: "word index overflow",
+            }
+        }
+        out.push(zonda.doc.TranscriptWord {
+            index: idx.to_u32(),
+            text: word.text.clone(),
+            start: word.start,
+            end: word.end,
+            confidence_bps: word.confidence_bps,
+        })
+        idx += 1
+    }
+    out
+}
+
+/// Trims leading and trailing Unicode `White_Space` characters (matching Rust's `str::trim()`).
+priv fn trim_unicode(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let dec = std.text.decode_char(s, start)
+        if !std.text.is_whitespace(dec.c) { break }
+        start += dec.len
+    }
+    if start >= n { return "" }
+    let end = start
+    let pos = start
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        if !std.text.is_whitespace(dec.c) {
+            end = pos
+        }
+    }
+    "${s[start..end]}"
+}
+
+priv fn starts_with_unicode_ws(s: str) -> bool {
+    if s.is_empty() { return false }
+    std.text.is_whitespace(std.text.decode_char(s, 0).c)
+}
+
+priv fn ends_with_unicode_ws(s: str) -> bool {
+    if s.is_empty() { return false }
+    let pos: u64 = 0
+    let last_ws = false
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        last_ws = std.text.is_whitespace(dec.c)
+        pos += dec.len
+    }
+    last_ws
+}

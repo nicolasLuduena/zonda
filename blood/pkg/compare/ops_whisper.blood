@@ -1,0 +1,343 @@
+// Whisper transcript parsing operations and seeded generator (`whisper.words`).
+namespace zonda.compare
+
+priv fn whisper_ops() -> Vec<Op> {
+    [
+        Op { name: "whisper.words", ported: true, cases: 5000, least_ok: 40 },
+    ]
+}
+
+priv fn generate_whisper(op: str, mut r: std.rand.Rng) -> str {
+    match op {
+        "whisper.words" => generate_whisper_words_case(mut r),
+        _ => "{}",
+    }
+}
+
+priv fn generate_whisper_words_case(mut r: std.rand.Rng) -> str {
+    let roll = r.below(1000)
+    if roll < 260 {
+        whisper_valid_canonical_case(mut r)
+    } else if roll < 540 {
+        whisper_valid_cpp_case(mut r)
+    } else if roll < 680 {
+        whisper_invalid_field_case(mut r)
+    } else if roll < 800 {
+        whisper_doc_invalid_field_case(mut r)
+    } else if roll < 900 {
+        whisper_malformed_json_case(mut r)
+    } else if roll < 950 {
+        whisper_limits_and_depth_case(mut r)
+    } else {
+        whisper_invalid_utf8_case(mut r)
+    }
+}
+
+priv fn whisper_args_full(
+    text: str,
+    max_output_bytes: Option<u64>,
+    fallback_language: Option<str>,
+    transcript_id: Option<str>,
+    source_media_id: Option<str>,
+) -> str {
+    let parts: Vec<str> = ["\"text\":${std.json.encode(text)}"]
+    if max_output_bytes is .Some(m) { parts.push("\"max_output_bytes\":$m") }
+    if fallback_language is .Some(l) { parts.push("\"fallback_language\":${std.json.encode(l)}") }
+    if transcript_id is .Some(id) { parts.push("\"transcript_id\":${std.json.encode(id)}") }
+    if source_media_id is .Some(mid) { parts.push("\"source_media_id\":${std.json.encode(mid)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn whisper_args_text(text: str) -> str {
+    "{\"text\":${std.json.encode(text)}}"
+}
+
+priv fn whisper_valid_canonical_case(mut r: std.rand.Rng) -> str {
+    let word_pool = [
+        "hello",
+        " ¡Hola ",
+        "\u{00A0}niño,\u{3000}",
+        "acción",
+        "rápida,",
+        "días",
+        "música",
+        "¿qué?",
+        "日本語",
+        "  trimmed\t\n ",
+        "word-1",
+    ]
+    let langs = ["en", "es", "es-419", "fr-CA", "zh-Hant-TW", "ja-JP", "de-DE-1901", "pt-BR"]
+    let fallback = langs[r.below(langs.len())]
+    let reported_field = match r.below(5) {
+        0 => "",
+        1 => "\"language\":null,",
+        2 => "\"language\":\"   \",",
+        3 => {
+            // Primary subtag matching regional fallback (preserves regional fallback).
+            let primary = fallback.split("-")[0]
+            "\"language\":${std.json.encode(primary)},"
+        },
+        _ => "\"language\":${std.json.encode(langs[r.below(langs.len())])},",
+    }
+
+    let count = r.below(6) + 1
+    let words: Vec<str> = []
+    let t_ms: i64 = r.below(500).to_i64()
+    for _ in 0..count {
+        let dur_ms = (r.below(400) + 1).to_i64()
+        let end_ms = t_ms + dur_ms
+        let text = word_pool[r.below(word_pool.len())]
+        let use_start_ticks = r.below(3) == 0
+        let use_end_ticks = r.below(3) == 0
+        let fields: Vec<str> = ["\"text\":${std.json.encode(text)}"]
+        if use_start_ticks {
+            fields.push("\"start_ticks\":${t_ms * 705_600}")
+        } else {
+            fields.push("\"start_ms\":$t_ms")
+        }
+        if use_end_ticks {
+            fields.push("\"end_ticks\":${end_ms * 705_600}")
+        } else {
+            fields.push("\"end_ms\":$end_ms")
+        }
+        match r.below(5) {
+            0 => fields.push("\"confidence_bps\":0"),
+            1 => fields.push("\"confidence_bps\":10000"),
+            2 => fields.push("\"confidence_bps\":${r.below(10_001)}"),
+            3 => fields.push("\"confidence_bps\":null"),
+            _ => {},
+        }
+        words.push("{${std.text.join(fields, ",")}}")
+        t_ms = end_ms + r.below(100).to_i64()
+    }
+
+    let payload = "{${reported_field}\"words\":[${std.text.join(words, ",")}]}"
+    let tid: Option<str> = if r.below(2) == 0 { .Some("tr-${r.below(99)}") } else { .None }
+    let smid: Option<str> = match r.below(3) {
+        0 => .Some("media-${r.below(9)}"),
+        _ => .None,
+    }
+    // Sometimes test exact max_output_bytes == payload.len().
+    let max_b: Option<u64> = if r.below(8) == 0 { .Some(payload.len()) } else { .None }
+    whisper_args_full(payload, max_b, .Some(fallback.clone()), tid, smid)
+}
+
+priv fn whisper_valid_cpp_case(mut r: std.rand.Rng) -> str {
+    let langs = ["en", "es-419", "fr-CA", "de", "ja-JP", "zh-Hant-TW"]
+    let fallback = langs[r.below(langs.len())]
+    let result_part = match r.below(5) {
+        0 => "",
+        1 => "\"result\":null,",
+        2 => "\"result\":{\"language\":null,\"extra_ignored\":123},",
+        3 => {
+            let primary = fallback.split("-")[0]
+            "\"result\":{\"language\":${std.json.encode(primary)},\"model\":\"base\"},"
+        },
+        _ => "\"result\":{\"language\":${std.json.encode(langs[r.below(langs.len())])}},",
+    }
+
+    let seg_count = r.below(4) + 1
+    let segs: Vec<str> = []
+    let cursor_ms: i64 = r.below(200).to_i64()
+
+    for seg_i in 0..seg_count {
+        let mode = r.below(6)
+        if mode == 0 {
+            // Segment fallback (no tokens): includes control token or valid text, plus unknown fields.
+            let seg_end = cursor_ms + (r.below(300) + 50).to_i64()
+            let seg_text = [" Hallo ", "\u{00A0}Welt\u{3000}", " ¡Acción! "][r.below(3)]
+            segs.push("{\"offsets\":{\"from\":$cursor_ms,\"to\":$seg_end,\"extra\":true},\"text\":${std.json.encode(seg_text)},\"timestamps\":{\"from\":\"00:00:00,000\"}}")
+            cursor_ms = seg_end
+        } else if mode == 1 && seg_i > 0 {
+            // All-zero-duration segment that recovers from segment offsets OR folds into previous word.
+            let recover = r.below(2) == 0
+            let seg_end = if recover { cursor_ms + 250 } else { cursor_ms }
+            let tok_text = if r.below(2) == 0 { " fin" } else { "!" }
+            let off_part = if r.below(3) == 0 {
+                ""
+            } else {
+                "\"offsets\":{\"from\":$cursor_ms,\"to\":$seg_end},"
+            }
+            segs.push("{${off_part}\"text\":\" fin\",\"tokens\":[{\"text\":${std.json.encode(tok_text)},\"offsets\":{\"from\":$cursor_ms,\"to\":$cursor_ms},\"p\":0.92505}]}")
+            cursor_ms = seg_end
+        } else {
+            // Realistic token stream with BPE subwords, zero-duration punct/words, control tokens,
+            // overlapping/inverted token offsets, and boundary probabilities.
+            let toks: Vec<str> = []
+            if r.below(2) == 0 {
+                toks.push("{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":$cursor_ms,\"to\":$cursor_ms},\"p\":1.0}")
+            }
+            if r.below(3) == 0 {
+                // Leading zero-duration token.
+                toks.push("{\"text\":\" Oh\",\"offsets\":{\"from\":$cursor_ms,\"to\":$cursor_ms},\"p\":0.88}")
+            }
+            // Main BPE word split across 2 tokens.
+            let mid = cursor_ms + (r.below(150) + 30).to_i64()
+            let end1 = mid + (r.below(150) + 30).to_i64()
+            let p_choices = ["0.0", "1.0", "0.5", "0.00005", "0.00015", "0.99995", "-0.0", "-0.2", "1.5", "null", "1", "0", "0.975"]
+            let p1 = p_choices[r.below(p_choices.len())]
+            let p2 = p_choices[r.below(p_choices.len())]
+            let bpe_a = [" Z", " acc", " Bon", "\u{00A0}caf"][r.below(4)]
+            let bpe_b = ["onda", "ión", "jour", "é"][r.below(4)]
+            toks.push("{\"text\":${std.json.encode(bpe_a)},\"offsets\":{\"from\":$cursor_ms,\"to\":$mid},\"p\":$p1,\"id\":42}")
+            toks.push("{\"text\":${std.json.encode(bpe_b)},\"offsets\":{\"from\":$mid,\"to\":$end1},\"p\":$p2}")
+
+            // Optional zero-duration punctuation or standalone word.
+            match r.below(4) {
+                0 => toks.push("{\"text\":\",\",\"offsets\":{\"from\":$end1,\"to\":$end1},\"p\":0.95}"),
+                1 => toks.push("{\"text\":\" ?\",\"offsets\":{\"from\":$end1,\"to\":$end1},\"p\":0.91}"),
+                2 => toks.push("{\"text\":\" y\",\"offsets\":{\"from\":$end1,\"to\":$end1},\"p\":0.85}"),
+                _ => {},
+            }
+
+            // Optional whitespace-only token + second word with slight overlap (clamped to monotonic).
+            if r.below(2) == 0 {
+                if r.below(2) == 0 {
+                    toks.push("{\"text\":\"   \",\"offsets\":{\"from\":$end1,\"to\":$end1}}")
+                }
+                let ov_start = if end1 >= 20 { end1 - 20 } else { 0 }
+                let end2 = end1 + (r.below(200) + 40).to_i64()
+                // Also test inverted raw_end < start occasionally (clamped to zero-duration and folded).
+                let tok_to = if r.below(5) == 0 { ov_start } else { end2 }
+                toks.push("{\"text\":\"next \",\"offsets\":{\"from\":$ov_start,\"to\":$tok_to},\"p\":0.75}")
+                toks.push("{\"text\":\"after\",\"offsets\":{\"from\":$end1,\"to\":$end2},\"p\":0.80}")
+                cursor_ms = end2
+            } else {
+                cursor_ms = end1
+            }
+
+            if r.below(2) == 0 {
+                toks.push("{\"text\":\"[_TT_45]\",\"offsets\":{\"from\":$cursor_ms,\"to\":$cursor_ms},\"p\":1}")
+            }
+            segs.push("{\"offsets\":{\"from\":0,\"to\":$cursor_ms},\"tokens\":[${std.text.join(toks, ",")}]}")
+        }
+    }
+
+    let extra_top = if r.below(3) == 0 { ",\"systeminfo\":\"avx2\"" } else { "" }
+    let payload = "{${result_part}\"transcription\":[${std.text.join(segs, ",")}]${extra_top}}"
+    whisper_args_full(payload, .None, .Some(fallback.clone()), .Some("tr-cpp"), .None)
+}
+
+priv fn whisper_invalid_field_case(mut r: std.rand.Rng) -> str {
+    match r.below(18) {
+        0 => whisper_args_full("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10}]}", .Some(0u64), .None, .None, .None),
+        1 => whisper_args_full("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10}]}", .Some(16_777_217u64), .None, .None, .None),
+        2 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"start_ticks\":0,\"end_ms\":10}]}"),
+        3 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"end_ms\":10}]}"),
+        4 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10,\"end_ticks\":10}]}"),
+        5 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0}]}"),
+        6 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":9223372036854775807,\"end_ms\":10}]}"),
+        7 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":-9223372036854775808,\"end_ms\":10}]}"),
+        8 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":9223372036854775807}]}"),
+        9 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":13075498918460}]}"),
+        10 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":-1,\"to\":100}}]}]}"),
+        11 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":0,\"to\":-5}}]}]}"),
+        12 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":9223372036854775807,\"to\":100}}]}]}"),
+        13 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":0,\"to\":9223372036854775807}}]}]}"),
+        14 => whisper_args_text("{\"transcription\":[{\"offsets\":{\"from\":-1,\"to\":100},\"text\":\"hi\"}]}"),
+        15 => whisper_args_text("{\"transcription\":[{\"offsets\":{\"from\":0,\"to\":-1},\"text\":\"hi\"}]}"),
+        16 => whisper_args_text("{\"transcription\":[{\"offsets\":{\"from\":9223372036854775807,\"to\":100},\"text\":\"hi\"}]}"),
+        _ => whisper_args_text("{\"transcription\":[{\"offsets\":{\"from\":0,\"to\":9223372036854775807},\"tokens\":[{\"text\":\" a\",\"offsets\":{\"from\":0,\"to\":0}}]}]}"),
+    }
+}
+
+priv fn whisper_doc_invalid_field_case(mut r: std.rand.Rng) -> str {
+    let ok = "{\"words\":[{\"text\":\"hi\",\"start_ms\":0,\"end_ms\":100}]}"
+    match r.below(18) {
+        0 => whisper_args_full(ok, .None, .Some("bad_lang"), .None, .None),
+        1 => whisper_args_full(ok, .None, .Some(""), .None, .None),
+        2 => whisper_args_full(ok, .None, .None, .Some("bad/id"), .None),
+        3 => whisper_args_full(ok, .None, .None, .Some(" "), .None),
+        4 => whisper_args_full(ok, .None, .None, .None, .Some("../escape")),
+        5 => whisper_args_text("{\"language\":\"en_US\",\"words\":[{\"text\":\"hi\",\"start_ms\":0,\"end_ms\":100}]}"),
+        6 => whisper_args_text("{\"result\":{\"language\":\"x\"},\"transcription\":[{\"offsets\":{\"from\":0,\"to\":100},\"text\":\"hi\"}]}"),
+        7 => whisper_args_text("{\"words\":[]}"),
+        8 => whisper_args_text("{\"transcription\":[]}"),
+        9 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0}}]}]}"),
+        10 => whisper_args_text("{\"transcription\":[{\"offsets\":{\"from\":0,\"to\":0},\"tokens\":[{\"text\":\" onlyzero\",\"offsets\":{\"from\":0,\"to\":0}}]}]}"),
+        11 => whisper_args_text("{\"words\":[{\"text\":\"   \",\"start_ms\":0,\"end_ms\":100}]}"),
+        12 => whisper_args_text("{\"words\":[{\"text\":\"a\\u0000b\",\"start_ms\":0,\"end_ms\":100}]}"),
+        13 => whisper_args_text("{\"words\":[{\"text\":\"${"x".repeat(257)}\",\"start_ms\":0,\"end_ms\":100}]}"),
+        14 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":-1,\"end_ms\":100}]}"),
+        15 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":100,\"end_ms\":100}]}"),
+        16 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":100,\"confidence_bps\":10001}]}"),
+        _ => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":500},{\"text\":\"b\",\"start_ms\":400,\"end_ms\":800}]}"),
+    }
+}
+
+priv fn whisper_malformed_json_case(mut r: std.rand.Rng) -> str {
+    match r.below(30) {
+        // Eof
+        0 => whisper_args_text(""),
+        1 => whisper_args_text("   "),
+        2 => whisper_args_text("{\"words\":[{\"text\":\"a\""),
+        3 => whisper_args_text("{\"words\":[{\"text\":\"unterminated"),
+        4 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":1."),
+        5 => whisper_args_text("{\"result\":tru"),
+        // Syntax
+        6 => whisper_args_text("{not valid json"),
+        7 => whisper_args_text("{\"words\":[]} trailing"),
+        8 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10,}]}"),
+        9 => whisper_args_text("{\"words\":[{\"text\":\"a\\uD800b\",\"start_ms\":0,\"end_ms\":10}]}"),
+        10 => whisper_args_text("{\"words\":[{\"text\":\"a\nb\",\"start_ms\":0,\"end_ms\":10}]}"),
+        11 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\"a\",\"offsets\":{\"from\":0,\"to\":10},\"p\":1e400}]}]}"),
+        12 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\"a\",\"offsets\":{\"from\":0,\"to\":10},\"p\":-1e400}]}]}"),
+        13 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":01,\"end_ms\":10}]}"),
+        14 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":1e400,\"end_ms\":10}]}"),
+        // Data
+        15 => whisper_args_text("[]"),
+        16 => whisper_args_text("\"hello\""),
+        17 => whisper_args_text("null"),
+        18 => whisper_args_text("123"),
+        19 => whisper_args_text("{}"),
+        20 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10}],\"rogue\":1}"),
+        21 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10,\"rogue\":true}]}"),
+        22 => whisper_args_text("{\"words\":null}"),
+        23 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":1.5,\"end_ms\":10}]}"),
+        24 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":-0,\"end_ms\":10}]}"),
+        25 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10,\"confidence_bps\":-1}]}"),
+        26 => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10,\"confidence_bps\":65536}]}"),
+        27 => whisper_args_text("{\"transcription\":[{\"tokens\":null}]}"),
+        28 => whisper_args_text("{\"transcription\":[{\"tokens\":[{\"text\":\"a\",\"offsets\":{\"from\":0,\"to\":10,\"from\":0}}]}]}"),
+        // Both words and transcription: Canonical fails deny_unknown_fields -> falls back to WhisperCpp!
+        _ => whisper_args_text("{\"words\":[{\"text\":\"a\",\"start_ms\":0,\"end_ms\":10}],\"transcription\":[{\"offsets\":{\"from\":0,\"to\":100},\"text\":\"fallback\"}]}"),
+    }
+}
+
+priv fn whisper_limits_and_depth_case(mut r: std.rand.Rng) -> str {
+    match r.below(4) {
+        0 => {
+            // OutputTooLarge by 1 byte.
+            let payload = "{\"words\":[{\"text\":\"hi\",\"start_ms\":0,\"end_ms\":100}]}"
+            whisper_args_full(payload, .Some(payload.len() - 1), .None, .None, .None)
+        },
+        1 => {
+            // Exact limit accepted.
+            let payload = "{\"words\":[{\"text\":\"hi\",\"start_ms\":0,\"end_ms\":100}]}"
+            whisper_args_full(payload, .Some(payload.len()), .None, .None, .None)
+        },
+        2 => {
+            // NestingTooDeep (depth 33 > 32).
+            let deep = "${"[".repeat(33)}${"]".repeat(33)}"
+            whisper_args_text(deep)
+        },
+        _ => {
+            // Depth 32 passes depth check -> fails JSON Data (not an object).
+            let ok_depth = "${"[".repeat(32)}${"]".repeat(32)}"
+            whisper_args_text(ok_depth)
+        },
+    }
+}
+
+priv fn whisper_invalid_utf8_case(mut r: std.rand.Rng) -> str {
+    let hexes = [
+        "ff",
+        "7bff7d",
+        "7b22776f726473223a5b7b2274657874223a22c328227d5d7d",
+        "7b2261223a22eda080227d",
+        "7b2261223a22f0808080227d",
+        "7b2261223a22e282",
+    ]
+    let h = hexes[r.below(hexes.len())]
+    "{\"hex\":\"$h\"}"
+}
